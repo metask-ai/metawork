@@ -1,6 +1,7 @@
 import {
   Activity,
   Archive,
+  ArchiveRestore,
   ArrowLeft,
   ArrowRight,
   ArrowDown,
@@ -73,6 +74,7 @@ type IconName =
   | "restore"
   | "activity"
   | "archive"
+  | "archive-restore"
   | "sidebar-right"
   | "file-tree"
   | "loading"
@@ -144,6 +146,7 @@ const icons: Record<IconName, LucideIcon> = {
   restore: Copy,
   activity: Activity,
   archive: Archive,
+  "archive-restore": ArchiveRestore,
   "sidebar-right": PanelRight,
   "file-tree": ListTree,
   loading: LoaderCircle,

@@ -1,4 +1,4 @@
-import type { TaskActionBlocker } from "../bridge/contracts.ts";
+import type { TaskActionBlocker } from "../contracts/contracts.ts";
 import type { MessageId } from "./context.ts";
 import type { Locale } from "./runtime.ts";
 
@@ -19,6 +19,13 @@ export function formatInteger(locale: string, value: bigint | number): string {
   return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(
     value,
   );
+}
+
+export function formatDateTime(locale: Locale, date: Date): string {
+  return new Intl.DateTimeFormat(locale === "pseudo" ? "en-US" : locale, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(date);
 }
 
 const sizeUnits = ["B", "KB", "MB", "GB", "TB"];

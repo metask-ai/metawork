@@ -1,4 +1,10 @@
-param([Parameter(Mandatory)][string]$Target)
+param(
+    [Parameter(Mandatory)][string]$Target,
+    # The installer's app_id: the new installation's folder under LocalAppData.
+    [Parameter(Mandatory)][string]$AppId,
+    # The identity the Inno-era payloads ran as.
+    [Parameter(Mandatory)][string]$InnoAppId
+)
 
 $ErrorActionPreference = 'Stop'
 # Installers launched from pwsh can inherit its incompatible module search path.
@@ -9,8 +15,8 @@ $reparsePoint = 0x400
 $legacyKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1'
 $recovery = 'HKCU:\Software\Metask\MetaWork\InnoMigration'
 $scheme = 'HKCU:\Software\Classes\metawork'
-$identity = 'HKCU:\Software\Classes\AppUserModelId\com.metask.metawork.dev'
-$application = Join-Path $env:LOCALAPPDATA 'com.metask.metawork.dev'
+$identity = "HKCU:\Software\Classes\AppUserModelId\$InnoAppId"
+$application = Join-Path $env:LOCALAPPDATA $AppId
 
 function Write-MigrationLog($Message) {
     Add-Content -LiteralPath (Join-Path $application 'migration.log') -Value $Message
@@ -144,7 +150,7 @@ function Clear-LegacyRegistration($Root, $Snapshot) {
         $manifest = Join-Path $Root 'package-manifest.zon'
         Assert-PlainPath $manifest
         $metadata = Get-Content -LiteralPath $manifest -Raw
-        if ($metadata -notmatch '\.app_id\s*=\s*"com\.metask\.metawork\.dev"' -or
+        if ($metadata -notmatch ('\.app_id\s*=\s*"' + [regex]::Escape($InnoAppId) + '"') -or
             $metadata -notmatch '\.executable\s*=\s*"metawork\.exe"') { throw 'Cannot identify legacy payload' }
         Remove-LegacyRenderer $Root
         $readme = Join-Path $Root 'README.txt'
@@ -244,6 +250,9 @@ function Invoke-Migration {
 if ($MyInvocation.InvocationName -ne '.') {
     try {
         Set-Content -LiteralPath (Join-Path $PSScriptRoot 'migration.started') -Value 'started'
+        foreach ($id in @($AppId, $InnoAppId)) {
+            if ($id -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$' -or $id -match '\.\.') { throw 'Invalid identity' }
+        }
         exit (Invoke-Migration)
     }
     catch {

@@ -1,4 +1,4 @@
-import type { AccountErrorCode } from "../bridge/contracts.ts";
+import type { AccountErrorCode } from "../contracts/contracts.ts";
 import type { MessageId, useI18n } from "./context.ts";
 
 export function accountErrorMessageId(code: AccountErrorCode): MessageId {

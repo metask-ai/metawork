@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 
 import { JSDOM } from "jsdom";
 import { createElement } from "react";
@@ -28,7 +28,7 @@ Object.defineProperty(globalThis, "navigator", {
   value: dom.window.navigator,
 });
 
-const { cleanup, fireEvent, render, screen, waitFor } =
+const { act, cleanup, fireEvent, render, screen, waitFor } =
   await import("./renderer-testing-library.mjs");
 
 const vite = await createServer({
@@ -37,16 +37,32 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
-const { GlobalInstructionsSettings } = await vite.ssrLoadModule(
-  "/src/features/settings/GlobalInstructionsSettings.tsx",
+const { GlobalInstructions } = await vite.ssrLoadModule(
+  "/src/features/instructions/GlobalInstructions.tsx",
+);
+const { HostProvider } = await vite.ssrLoadModule(
+  "/src/services/react/host.tsx",
+);
+const { AppConnection } = await vite.ssrLoadModule(
+  "/src/services/connection.ts",
 );
 const { decodeGlobalInstructions, decodeGlobalInstructionsSaveResult } =
-  await vite.ssrLoadModule("/src/bridge/decode-contracts.ts");
+  await vite.ssrLoadModule("/src/contracts/decode-contracts.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
 test.after(async () => vite.close());
 test.afterEach(() => cleanup());
+
+// The editor runs under a HostProvider whose connection never talks to a
+// Host; each editor's session begins ready in generation "1", security
+// epoch "1". The Host's requests are the actions a test gives.
+const connections = [];
+mock.method(AppConnection.prototype, "start", function () {
+  connections.push(this);
+  return Promise.resolve();
+});
+mock.method(AppConnection.prototype, "stop", async () => {});
 
 const path = "/home/user/.metawork/AGENTS.md";
 const digest = (fill) => fill.repeat(64);
@@ -65,7 +81,10 @@ function view(overrides = {}) {
 }
 
 function editor(actions, locale = "en-US") {
-  return render(
+  const client = {
+    instructions: { readGlobal: actions.read, saveGlobal: actions.save },
+  };
+  const view = render(
     createElement(
       I18nContext.Provider,
       {
@@ -75,9 +94,20 @@ function editor(actions, locale = "en-US") {
           t: (id, values) => translate(locale, id, values),
         },
       },
-      createElement(GlobalInstructionsSettings, { actions, disabled: false }),
+      createElement(
+        HostProvider,
+        { client },
+        createElement(GlobalInstructions),
+      ),
     ),
   );
+  const { callbacks } = connections.at(-1);
+  act(() => {
+    callbacks.onGeneration("1");
+    callbacks.onSecurityInvalidated("1", "1");
+    callbacks.onReady(true);
+  });
+  return view;
 }
 
 function actions(

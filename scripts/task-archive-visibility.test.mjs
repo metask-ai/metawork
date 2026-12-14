@@ -82,13 +82,16 @@ const vite = await createServer({
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
-  "/src/bridge/client.ts",
+  "/src/services/client.ts",
+);
+const { WorkspaceRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/workspaces.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const initialSnapshot = JSON.parse(
   readFileSync(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
     "utf8",
   ),
 );
@@ -96,7 +99,6 @@ const initialSnapshot = JSON.parse(
 test.beforeEach(() => {
   window.localStorage.clear();
   window.sessionStorage.clear();
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
 });
 test.afterEach(() => cleanup());
 test.after(async () => {
@@ -126,6 +128,7 @@ async function renderApp(
   ctx,
   {
     archivedTask = {},
+    lastReplyAtUnixMs,
     workspace = {},
     emptyProject = false,
     historyRuns = [],
@@ -174,7 +177,7 @@ async function renderApp(
       snapshot.tasks = snapshot.tasks.filter((task) => task.id !== taskId);
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
     },
-    removeProject: async (workspaceId, expectedWorkspaceEpoch) => {
+    "workspaces.removeProject": async (workspaceId, expectedWorkspaceEpoch) => {
       projectRemovals.push({ workspaceId, expectedWorkspaceEpoch });
       snapshot.workspaces.find(
         (entry) => entry.id === workspaceId,
@@ -187,18 +190,18 @@ async function renderApp(
         reason: null,
       };
     },
-    addProject: async () => {
+    "workspaces.addProject": async () => {
       snapshot.workspaces[0].projectEntry = true;
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       return { selected: true, workspaceId: snapshot.workspaces[0].id };
     },
-    chooseWorkspace: async () => ({
+    "workspaces.choose": async () => ({
       selected: true,
       workspaceId: snapshot.workspaces[0].id,
     }),
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
-    onWorkbenchRevision: (callback) => {
+    onAppRevision: (callback) => {
       onRevision = callback;
       return () => {};
     },
@@ -211,7 +214,13 @@ async function renderApp(
         const searchIndex = await searchPage(scope);
         return productStateFixture({ ...snapshot, searchIndex }, scope);
       }
-      return productStateFixture(snapshot, scope);
+      const view = productStateFixture(snapshot, scope);
+      const archivedSummary = view.taskIndex.find(
+        (item) => item.id === "4" && item.archived,
+      );
+      if (archivedSummary && lastReplyAtUnixMs)
+        archivedSummary.lastReplyAtUnixMs = lastReplyAtUnixMs;
+      return view;
     },
     renameTask: async (taskId, title) => {
       const result = await new Promise((resolve) =>
@@ -235,7 +244,13 @@ async function renderApp(
       if (result.error) throw result.error;
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("workspaces."))
+      ctx.mock.method(
+        WorkspaceRequests.prototype,
+        name.slice("workspaces.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
       I18nContext.Provider,
@@ -410,16 +425,8 @@ test("Global search restores the opener on cancellation and focuses an accepted 
   snapshot.searchIndex.results[0].taskId = "4";
   await user.click(launcher);
   await user.type(query(), "earlier");
-  await screen.findByRole("option", { name: /Earlier archive/ });
-  await user.keyboard("{Enter}");
-  const archived = await screen.findByRole("group", {
-    name: "Earlier archive",
-  });
-  await waitFor(() => assertFocused(archived));
-  assert.equal(
-    within(archived).queryByRole("combobox", { name: /instruction/i }),
-    null,
-  );
+  await screen.findByText("No matching work found.");
+  assert.equal(screen.queryByRole("option", { name: /Earlier archive/ }), null);
 });
 
 test("Global search skips filtered pages and discards a closed search session", async (ctx) => {
@@ -441,6 +448,7 @@ test("Global search skips filtered pages and discards a closed search session", 
   const requests = [];
   let resolveLate;
   const { user } = await renderApp(ctx, {
+    archivedTask: { archived: false },
     searchPage({ searchQuery, searchCursor }) {
       requests.push([searchQuery, searchCursor?.task ?? null]);
       if (searchQuery === "late") {
@@ -918,14 +926,14 @@ test("archive hides Task from Recent and Projects and settings manages the same 
   await app.settle({ archived: true });
   await waitFor(() => assert.equal(taskRows("3").length, 0));
   await app.openArchives();
-  assert.ok(screen.getByRole("button", { name: "Archive target" }));
-  assert.ok(screen.getByRole("button", { name: "Earlier archive" }));
+  assert.ok(screen.getByText("Archive target"));
+  assert.ok(screen.getByText("Earlier archive"));
   await app.user.type(
     screen.getByRole("searchbox", { name: "Search archived tasks" }),
     "Earlier",
   );
-  assert.equal(screen.queryByRole("button", { name: "Archive target" }), null);
-  assert.ok(screen.getByRole("button", { name: "Earlier archive" }));
+  assert.equal(screen.queryByText("Archive target"), null);
+  assert.ok(screen.getByText("Earlier archive"));
   const search = screen.getByRole("searchbox", {
     name: "Search archived tasks",
   });
@@ -933,7 +941,7 @@ test("archive hides Task from Recent and Projects and settings manages the same 
   await screen.findByText("No matching tasks.");
   assert.ok(screen.getByText("0 of 2"));
   await app.user.clear(search);
-  assert.ok(screen.getByRole("button", { name: "Archive target" }));
+  assert.ok(screen.getByText("Archive target"));
 });
 
 test("settings restore keeps its page and returns the same Task to navigation", async (ctx) => {
@@ -985,9 +993,17 @@ test("settings deletes an archived Task without leaving settings or restoring it
   await app.user.click(
     screen.getByRole("button", { name: "Permanently delete", exact: true }),
   );
-  await screen.findByRole("alertdialog");
+  const confirmation = await screen.findByRole("alertdialog");
+  assert.ok(
+    within(confirmation).getByRole("heading", {
+      name: "Delete task “Earlier archive”?",
+    }),
+  );
   await app.user.click(
-    screen.getByRole("button", { name: "Permanently delete", exact: true }),
+    within(confirmation).getByRole("button", {
+      name: "Permanently delete",
+      exact: true,
+    }),
   );
   await waitFor(() => assert.deepEqual(app.deletions, ["4"]));
   await screen.findByText("Archived tasks will appear here.");
@@ -1017,15 +1033,21 @@ for (const archived of [false, true]) {
   });
 }
 
-test("confirmed archive offers undo for its exact Task and keeps the history read-only", async (ctx) => {
+test("confirmed archive leaves the conversation and offers undo for its exact Task", async (ctx) => {
   const app = await renderApp(ctx);
   await app.invoke("3", "Archive");
   await app.settle({ archived: true });
   await screen.findByText(
     "Task archived. Find it in Settings → Archived tasks.",
   );
-  assert.ok(screen.getByText("This task is archived. Restore it to continue."));
-  assert.equal(screen.queryByRole("textbox"), null);
+  assert.equal(
+    document.querySelector(".workbench-view")?.dataset.view,
+    "new-task",
+  );
+  assert.equal(
+    screen.queryByRole("button", { name: "View", exact: true }),
+    null,
+  );
   assert.equal(taskRows("3").length, 0);
   await app.user.click(
     screen.getByRole("button", { name: "Undo", exact: true }),
@@ -1043,42 +1065,38 @@ test("confirmed archive offers undo for its exact Task and keeps the history rea
   );
 });
 
-test("archive notice View opens the archived settings section", async (ctx) => {
-  const app = await renderApp(ctx);
+test("archived rows show static titles and recorded reply times beside restore and delete", async (ctx) => {
+  const timestamp = Date.UTC(2026, 11, 10, 6, 35);
+  const app = await renderApp(ctx, { lastReplyAtUnixMs: String(timestamp) });
   await app.invoke("3", "Archive");
   await app.settle({ archived: true });
-  await app.user.click(
-    await screen.findByRole("button", { name: "View", exact: true }),
-  );
-  await screen.findByRole("heading", { name: "Archived tasks" });
-  assert.ok(screen.getByRole("button", { name: "Archive target" }));
-});
-
-test("archived history returns to settings with query, scroll and focus preserved", async (ctx) => {
-  const app = await renderApp(ctx);
   await app.openArchives();
-  await app.user.type(
-    screen.getByRole("searchbox", { name: "Search archived tasks" }),
-    "Earlier",
-  );
-  const content = document.querySelector(".settings-content");
-  content.scrollTop = 240;
-  fireEvent.scroll(content);
-  await app.user.click(screen.getByRole("button", { name: "Earlier archive" }));
-  await screen.findByText("This task is archived. Restore it to continue.");
-  assert.equal(screen.queryByRole("textbox"), null);
-  await app.user.click(
-    screen.getByRole("button", { name: "Back to archived tasks" }),
-  );
-  await screen.findByRole("heading", { name: "Archived tasks" });
+  const dated = screen.getByText("Earlier archive").closest("li");
+  const undated = screen.getByText("Archive target").closest("li");
   assert.equal(
-    screen.getByRole("searchbox", { name: "Search archived tasks" }).value,
-    "Earlier",
+    dated.querySelector("time").dateTime,
+    new Date(timestamp).toISOString(),
   );
-  assert.equal(document.querySelector(".settings-content").scrollTop, 240);
-  await waitFor(() =>
-    assert.equal(document.activeElement.textContent, "Earlier archive"),
+  assert.equal(undated.querySelector("time"), null);
+  const [restore, remove] = within(dated).getAllByRole("button");
+  assert.equal(restore.getAttribute("aria-label"), "Restore");
+  assert.equal(remove.getAttribute("aria-label"), "Permanently delete");
+  assert.equal(restore.textContent + remove.textContent, "");
+  assert.ok(restore.querySelector(".lucide-archive-restore"));
+  assert.ok(remove.querySelector(".lucide-trash-2"));
+
+  await app.user.hover(remove);
+  assert.ok(await screen.findByRole("tooltip", { name: "Permanently delete" }));
+  await app.user.unhover(remove);
+  act(() =>
+    screen.getByRole("searchbox", { name: "Search archived tasks" }).focus(),
   );
+  await app.user.tab();
+  assert.equal(document.activeElement.getAttribute("aria-label"), "Restore");
+  assert.ok(await screen.findByRole("tooltip", { name: "Restore" }));
+  assert.equal(within(dated).queryByRole("combobox"), null);
+  await app.user.click(within(dated).getByText("Earlier archive"));
+  assert.ok(screen.getByRole("heading", { name: "Archived tasks" }));
 });
 
 test("archive timeout shows success only when canonical archive is confirmed", async (ctx) => {
@@ -1114,7 +1132,6 @@ test("archive notice pauses dismissal while hovered or keyboard-focused", async 
         notice: { id: 1, taskId: "3", kind: "archived" },
         disabled: false,
         onUndo() {},
-        onView() {},
         onDismiss() {
           dismissed++;
         },
@@ -1148,14 +1165,47 @@ test("restore failure stays actionable on the archived settings row", async (ctx
   await waitFor(() => assert.equal(app.requests.length, 1));
   await app.settle({ error: new Error("Host refused restore") });
   await screen.findByText("The task could not be restored. Try again.");
-  assert.ok(screen.getByRole("button", { name: "Earlier archive" }));
+  assert.ok(screen.getByText("Earlier archive"));
   assert.equal(
     within(list).getByRole("button", { name: "Restore", exact: true }).disabled,
     false,
   );
 });
 
-test("newer-version archived history remains readable without mutation controls", async (ctx) => {
+test("the Task list first shows with the session ready", async (ctx) => {
+  // Every state the DOM settles in while the App starts: once the Task list
+  // shows, actions are open. A render of the list ahead of readiness let a
+  // shortcut sent as soon as the list appeared be dropped as unavailable.
+  const newTask = () =>
+    [...document.querySelectorAll("button")].find(
+      (button) =>
+        (button.getAttribute("aria-label") ?? button.textContent.trim()) ===
+        "New task",
+    );
+  const seen = [];
+  const observer = new MutationObserver(() => {
+    if (taskRows("3").length > 0) seen.push(newTask()?.disabled ?? null);
+  });
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["disabled"],
+  });
+  try {
+    await renderApp(ctx);
+    await waitFor(() => assert.equal(newTask()?.disabled, false));
+  } finally {
+    observer.disconnect();
+  }
+  assert.ok(seen.length > 0);
+  assert.deepEqual(
+    seen.filter((disabled) => disabled !== false),
+    [],
+  );
+});
+
+test("newer-version archived records remain listed with disabled actions", async (ctx) => {
   const app = await renderApp(ctx, {
     archivedTask: {
       continuationUnavailableReason: "history_read_only",
@@ -1176,10 +1226,7 @@ test("newer-version archived history remains readable without mutation controls"
     }).disabled,
     true,
   );
-  assert.equal(
-    within(list).getByRole("button", { name: "Earlier archive" }).disabled,
-    false,
-  );
+  assert.ok(within(list).getByText("Earlier archive"));
 });
 
 test("deleting another Task in settings preserves the selected conversation", async (ctx) => {
@@ -1491,8 +1538,12 @@ for (const emptyProject of [false, true])
     const { user, snapshot } = await renderApp(ctx, { emptyProject });
     const before = structuredClone(snapshot);
     let hostCalls = 0;
-    for (const command of ["chooseWorkspace", "createTask", "sendInput"])
-      ctx.mock.method(BridgeClient.prototype, command, async () => {
+    for (const [requests, command] of [
+      [WorkspaceRequests.prototype, "choose"],
+      [BridgeClient.prototype, "createTask"],
+      [BridgeClient.prototype, "sendInput"],
+    ])
+      ctx.mock.method(requests, command, async () => {
         hostCalls++;
       });
     assert.ok(
@@ -1598,14 +1649,10 @@ for (const emptyProject of [false, true])
     if (!emptyProject) await user.click(taskRows("3")[0]);
     const before = structuredClone(snapshot);
     const calls = [];
-    ctx.mock.method(
-      BridgeClient.prototype,
-      "openWorkspace",
-      async (...args) => {
-        calls.push(args);
-        return { opened: true };
-      },
-    );
+    ctx.mock.method(WorkspaceRequests.prototype, "open", async (...args) => {
+      calls.push(args);
+      return { opened: true };
+    });
     await user.click(
       screen.getByRole("button", { name: "Project actions for metawork-test" }),
     );
@@ -1627,7 +1674,7 @@ test("unavailable project directory cannot be opened but its entry can still be 
     workspace: { authorization: "reauthorization_required" },
   });
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "openWorkspace", async () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "open", async () => {
     calls++;
     return { opened: true };
   });
@@ -1665,11 +1712,11 @@ for (const [failure, message] of projectOpenFailures)
     const { user, snapshot } = await renderApp(ctx);
     const before = structuredClone(snapshot);
     let removals = 0;
-    for (const method of ["removeProject", "removeWorkspace"])
-      ctx.mock.method(BridgeClient.prototype, method, async () => {
+    for (const method of ["removeProject", "remove"])
+      ctx.mock.method(WorkspaceRequests.prototype, method, async () => {
         removals++;
       });
-    ctx.mock.method(BridgeClient.prototype, "openWorkspace", async () => {
+    ctx.mock.method(WorkspaceRequests.prototype, "open", async () => {
       if (failure === "rejected") throw new Error("Host unavailable");
       return { opened: false, reason: failure };
     });
@@ -1699,8 +1746,8 @@ test("project folder notice reappears on another failure and clears after a succ
   const { user } = await renderApp(ctx);
   let result = { opened: false, reason: "system_open_failed" };
   const open = ctx.mock.method(
-    BridgeClient.prototype,
-    "openWorkspace",
+    WorkspaceRequests.prototype,
+    "open",
     async () => result,
   );
   async function openFolder() {
@@ -1733,7 +1780,7 @@ test("project folder notice reappears on another failure and clears after a succ
 test("project removal requires confirmation and Cancel restores focus without a command", async (ctx) => {
   const { user } = await renderApp(ctx);
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "removeWorkspace", async () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "remove", async () => {
     calls++;
   });
   const dialog = await openProjectRemoval(user);
@@ -1764,7 +1811,7 @@ for (const emptyProject of [false, true])
     if (!emptyProject) await user.click(taskRows("3")[0]);
     const before = structuredClone(snapshot);
     const calls = [];
-    ctx.mock.method(BridgeClient.prototype, "removeWorkspace", async () =>
+    ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
     ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
@@ -1802,7 +1849,7 @@ for (const phase of ["queued", "running", "waiting_ui", "stopping"])
     const draft = editor?.value;
     const before = structuredClone(snapshot);
     const calls = [];
-    ctx.mock.method(BridgeClient.prototype, "removeWorkspace", async () =>
+    ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
     ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
@@ -1825,7 +1872,7 @@ test("project removal waits for Host acceptance and allows retry after rejection
   const { user, snapshot } = await renderApp(ctx);
   let resolveRemoval;
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "removeProject", () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "removeProject", () => {
     calls++;
     return new Promise((resolve) => {
       resolveRemoval = resolve;
@@ -1866,7 +1913,7 @@ test("project removal waits for Host acceptance and allows retry after rejection
 test("timed out project removal reconciles the Host state without resending", async (ctx) => {
   const { user, snapshot } = await renderApp(ctx);
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "removeProject", async () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "removeProject", async () => {
     calls++;
     snapshot.workspaces[0].projectEntry = false;
     snapshot.revision = String(BigInt(snapshot.revision) + 1n);
@@ -1909,8 +1956,8 @@ for (const outcome of ["selected", "cancelled", "superseded"])
     );
     let resolveChoice;
     ctx.mock.method(
-      BridgeClient.prototype,
-      "chooseWorkspace",
+      WorkspaceRequests.prototype,
+      "choose",
       () =>
         new Promise((resolve) => {
           resolveChoice = resolve;
@@ -2351,12 +2398,12 @@ test("a loaded empty index confirms the last Task removal and closes its deletio
 });
 
 test("generation replacement isolates old archive replies from a newer operation", async (ctx) => {
-  const { WorkbenchConnection } = await vite.ssrLoadModule(
-    "/src/bridge/connection.ts",
+  const { AppConnection } = await vite.ssrLoadModule(
+    "/src/services/connection.ts",
   );
-  const start = WorkbenchConnection.prototype.start;
+  const start = AppConnection.prototype.start;
   let connection;
-  ctx.mock.method(WorkbenchConnection.prototype, "start", function () {
+  ctx.mock.method(AppConnection.prototype, "start", function () {
     connection = this;
     return start.call(this);
   });
@@ -2597,7 +2644,7 @@ test("project selection is keyboard accessible and returns focus to the same cha
   assert.equal(snapshot.tasks[0].workspaceId, "1");
 });
 
-test("opening archived history with revoked directory never requests its files", async (ctx) => {
+test("archived records remain listed after the workspace is revoked", async (ctx) => {
   const fixture = await renderApp(ctx);
   fixture.snapshot.workspaces = [];
   await fixture.publishTask("4", {});
@@ -2615,26 +2662,8 @@ test("opening archived history with revoked directory never requests its files",
     return { state: "missing" };
   });
   await fixture.openArchives();
-  await fixture.user.click(
-    screen.getByRole("button", { name: "Earlier archive", exact: true }),
-  );
-  await waitFor(() =>
-    assert.equal(
-      document.querySelector(".workbench-view").dataset.view,
-      "task",
-    ),
-  );
-  await fixture.user.click(
-    screen.getByRole("button", { name: "Open side panel", exact: true }),
-  );
-  const show = screen.queryByRole("button", {
-    name: "Show file tree",
-    exact: true,
-  });
-  if (show) await fixture.user.click(show);
-  await screen.findByText(
-    "Select a task with an available workspace to browse files.",
-  );
+  assert.ok(screen.getByText("Earlier archive"));
+  assert.equal(screen.queryByRole("button", { name: "Earlier archive" }), null);
   assert.deepEqual(requests, []);
 });
 
@@ -2718,7 +2747,7 @@ test("working directories are selectable in a new task and have no settings sect
 
 test("Add project explains directory capacity in the sidebar", async (ctx) => {
   const { user } = await renderApp(ctx);
-  ctx.mock.method(BridgeClient.prototype, "addProject", async () => {
+  ctx.mock.method(WorkspaceRequests.prototype, "addProject", async () => {
     throw new Error("WorkspaceDirectoryCapacity");
   });
   const projects = within(screen.getByRole("region", { name: "Projects" }));
@@ -2732,7 +2761,14 @@ test("Add project explains directory capacity in the sidebar", async (ctx) => {
   );
 });
 
-function pinGroups() {
+function assertPinnedGroupHidden() {
+  assert.equal(
+    screen.queryByRole("region", { name: "Pinned" })?.textContent,
+    undefined,
+  );
+}
+
+function taskGroups() {
   const recentToggle = screen.getByRole("button", {
     name: "Collapse recent conversations",
     exact: true,
@@ -2742,7 +2778,6 @@ function pinGroups() {
     exact: true,
   });
   return {
-    pinned: document.querySelector(".task-pinned-projects"),
     projects: document.getElementById(
       projectsToggle.getAttribute("aria-controls"),
     ),
@@ -2773,9 +2808,8 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
   fireEvent.change(editor, {
     target: { value: "Keep this draft while pinning" },
   });
-  const { pinned, recent } = pinGroups();
-  const taskIn = (group, id = "3") =>
-    group.querySelector(`[data-task-id="${id}"]`);
+  const { recent } = taskGroups();
+  const taskIn = (group) => group.querySelector('[data-task-id="3"]');
   const recentRows = () =>
     [...recent.querySelectorAll("[data-task-id]")].map(
       (row) => row.dataset.taskId,
@@ -2783,13 +2817,11 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
   const originalOrder = recentRows();
   const project = document.querySelector(".task-project[data-workspace-id]");
   assert.ok(taskIn(project));
+  assertPinnedGroupHidden();
 
-  // An archived Task keeps its pin but stays out of the pinned group.
+  // An archived Task's pin alone cannot make the group appear.
   await app.publishTask("4", { pinned: true });
-  assert.ok(
-    taskIn(pinned, "4") === null,
-    "taskIn(pinned, '4') should be absent",
-  );
+  assertPinnedGroupHidden();
 
   fireEvent.contextMenu(taskIn(recent));
   await app.user.click(
@@ -2800,9 +2832,10 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
   );
   await waitFor(() => assert.deepEqual(pins, [{ taskId: "3", pinned: true }]));
   // Nothing moves until the Host publishes the pin.
-  assert.ok(taskIn(pinned) === null, "taskIn(pinned) should be absent");
+  assertPinnedGroupHidden();
   await app.publishTask("3", { pinned: true });
-  await waitFor(() => assert.ok(taskIn(pinned)));
+  const pinned = await screen.findByRole("region", { name: "Pinned" });
+  assert.ok(taskIn(pinned));
   assert.ok(taskIn(recent));
   assert.ok(taskIn(project));
   assert.deepEqual(recentRows(), originalOrder);
@@ -2820,9 +2853,7 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
     assert.deepEqual(pins.at(-1), { taskId: "3", pinned: false }),
   );
   await app.publishTask("3", { pinned: false });
-  await waitFor(() =>
-    assert.ok(taskIn(pinned) === null, "taskIn(pinned) should be absent"),
-  );
+  await waitFor(assertPinnedGroupHidden);
   assert.ok(taskIn(recent));
   assert.equal(editor.value, "Keep this draft while pinning");
   assertNoLocalPins();
@@ -2832,14 +2863,14 @@ test("pinning a project asks the Host with its epoch and moves it to the pinned 
   const app = await renderApp(ctx);
   const pins = [];
   ctx.mock.method(
-    BridgeClient.prototype,
+    WorkspaceRequests.prototype,
     "setProjectPinned",
     async (workspaceId, expectedWorkspaceEpoch, pinned) => {
       pins.push({ workspaceId, expectedWorkspaceEpoch, pinned });
       return { accepted: true, workspaceId, reason: null };
     },
   );
-  const { pinned, projects } = pinGroups();
+  const { projects } = taskGroups();
   const workspace = app.snapshot.workspaces[0];
   const projectIn = (group) =>
     group.querySelector(`.task-project[data-workspace-id="${workspace.id}"]`);
@@ -2857,10 +2888,11 @@ test("pinning a project asks the Host with its epoch and moves it to the pinned 
       },
     ]),
   );
-  assert.ok(projectIn(pinned) === null, "projectIn(pinned) should be absent");
+  assertPinnedGroupHidden();
   workspace.projectPinned = true;
   await app.publishTask("3", {});
-  await waitFor(() => assert.ok(projectIn(pinned)));
+  const pinned = await screen.findByRole("region", { name: "Pinned" });
+  assert.ok(projectIn(pinned));
   assert.ok(
     projectIn(projects) === null,
     "projectIn(projects) should be absent",
@@ -2878,7 +2910,7 @@ test("pinning a project asks the Host with its epoch and moves it to the pinned 
   workspace.projectPinned = false;
   await app.publishTask("3", {});
   await waitFor(() => assert.ok(projectIn(projects)));
-  assert.ok(projectIn(pinned) === null, "projectIn(pinned) should be absent");
+  assertPinnedGroupHidden();
 });
 
 test("pin rejections and unconfirmed timeouts explain themselves without retrying", async (ctx) => {
@@ -2895,7 +2927,6 @@ test("pin rejections and unconfirmed timeouts explain themselves without retryin
     if (outcome instanceof Error) throw outcome;
     return outcome;
   });
-  const { pinned } = pinGroups();
   const pin = async () => {
     fireEvent.contextMenu(taskRows("3")[0]);
     await app.user.click(
@@ -2907,18 +2938,12 @@ test("pin rejections and unconfirmed timeouts explain themselves without retryin
   };
   await pin();
   await screen.findByText("Could not update the pin. Refresh and try again.");
-  assert.ok(
-    pinned.querySelector('[data-task-id="3"]') === null,
-    "pinned.querySelector('[data-task-id='3']') should be absent",
-  );
+  assertPinnedGroupHidden();
   outcome = new BridgeCommandTimeoutError("metawork.tasks.setPinned", 10000);
   await pin();
   await screen.findByText(
     "The pin change is not confirmed. Refresh to check whether it is pinned.",
   );
   assert.equal(calls, 2);
-  assert.ok(
-    pinned.querySelector('[data-task-id="3"]') === null,
-    "pinned.querySelector('[data-task-id='3']') should be absent",
-  );
+  assertPinnedGroupHidden();
 });

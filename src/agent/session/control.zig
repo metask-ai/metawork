@@ -52,7 +52,6 @@ pub const CredentialUpdateFailure = enum { rejected, resource_limit, dependency_
 /// This is execution control state, not a durable outcome.
 pub const TerminationSignal = union(enum) {
     interrupted: ExternalInterruption,
-    permission_required,
     callback_failure: CallbackFailure,
     event_pump_failure: EventPumpFailure,
     event_consumer_notification_failure: EventConsumerNotificationFailure,
@@ -68,7 +67,7 @@ pub const HostFailure = union(enum) {
 
     pub fn fromSignal(signal: TerminationSignal) ?HostFailure {
         return switch (signal) {
-            .interrupted, .permission_required => null,
+            .interrupted => null,
             .callback_failure => |reason| .{ .callback_failure = reason },
             .event_pump_failure => |reason| .{ .event_pump_failure = reason },
             .event_consumer_notification_failure => |reason| .{ .event_consumer_notification_failure = reason },

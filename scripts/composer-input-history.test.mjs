@@ -19,7 +19,7 @@ const loadTaskInputHistory = (...args) =>
 test.after(() => vite.close());
 const base = JSON.parse(
   readFileSync(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
     "utf8",
   ),
 );

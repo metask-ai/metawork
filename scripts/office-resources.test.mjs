@@ -189,21 +189,24 @@ test(
   },
 );
 
-test("Office resource generation still requires both locked Node and zlib versions", (t) => {
+test("Office resource generation requires the manifest's Node major version only", (t) => {
   const root = resourceFixture(t);
   const file = path.join(root, "src/app/office-skills.tar.gz");
   const original = readFileSync(file);
   const { generator } = JSON.parse(
     readFileSync(path.join(root, "build_support/office-environment.json")),
   );
-  for (const name of ["node", "zlib"]) {
+  for (const node of [
+    `${generator.nodeMajor - 1}.99.0`,
+    `${generator.nodeMajor + 1}.0.0`,
+  ]) {
     assert.throws(
       () =>
         execFileSync(
           process.execPath,
           [
             "--import",
-            reportedVersions({ ...generator, [name]: "0.0.0" }),
+            reportedVersions({ node }),
             "scripts/build-office-skills.mjs",
           ],
           { cwd: root, stdio: "pipe" },
@@ -211,10 +214,36 @@ test("Office resource generation still requires both locked Node and zlib versio
       (error) =>
         error.stderr
           .toString()
-          .includes("Use the canonical Office resource generator Node/zlib"),
+          .includes(
+            `Generate Office resources with Node ${generator.nodeMajor}`,
+          ),
     );
     assert.deepEqual(readFileSync(file), original);
   }
+  // Any minor release and zlib of that major generates the same tar.
+  execFileSync(
+    process.execPath,
+    [
+      "--import",
+      reportedVersions({
+        node: `${generator.nodeMajor}.0.0`,
+        zlib: "different-zlib",
+      }),
+      "scripts/build-office-skills.mjs",
+    ],
+    { cwd: root, stdio: "pipe" },
+  );
+  const generated = readFileSync(file);
+  assert.equal(generated[9], 255);
+  assert.deepEqual(gunzipSync(generated), gunzipSync(original));
+  execFileSync(
+    process.execPath,
+    ["scripts/build-office-skills.mjs", "--check"],
+    {
+      cwd: root,
+      stdio: "pipe",
+    },
+  );
 });
 
 test("Office dependencies are complete minimal locks, independent of application development packages", () => {

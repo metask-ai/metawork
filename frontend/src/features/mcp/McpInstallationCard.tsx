@@ -2,10 +2,11 @@ import { useEffect, useId, useState } from "react";
 import type {
   McpInstallationOperation,
   McpMutationResult,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import { McpAuthorizationFailureDetail } from "./McpAuthorizationFailure.tsx";
 
 export type McpInstallationActions = {
@@ -72,7 +73,9 @@ export function McpInstallationCard({
         result.outcome !== "saved_recovery_required"
       )
         setFailed(true);
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setFailed(true);
     } finally {
       setPending(false);
@@ -152,7 +155,9 @@ export function McpInstallationCard({
                 result.outcome !== "unchanged"
               )
                 setFailed(true);
-            } catch {
+            } catch (caught) {
+              // A result of an older generation: nothing of it is shown.
+              if (isStaleHostCommand(caught)) return;
               setFailed(true);
             } finally {
               setPending(false);

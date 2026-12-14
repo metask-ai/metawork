@@ -1,0 +1,205 @@
+[
+  {
+    "path": "user_answer",
+    "phase": "never",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "review": null
+  },
+  {
+    "path": "user_answer",
+    "phase": "reviewing",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "review": {
+      "outcome": "superseded",
+      "cause": null,
+      "reason": false,
+      "durationMs": true,
+      "usage": false
+    }
+  },
+  {
+    "path": "user_answer",
+    "phase": "handed_concern",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "review": {
+      "outcome": "needs_user",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "user_answer",
+    "phase": "handed_failure",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "review": {
+      "outcome": "failed",
+      "cause": "timeout",
+      "reason": false,
+      "durationMs": true,
+      "usage": false
+    }
+  },
+  {
+    "path": "user_answer",
+    "phase": "handed_limit",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "review": {
+      "outcome": "deny",
+      "cause": "rejection_limit",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "user_answer",
+    "phase": "not_started",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "review": {
+      "outcome": "not_started",
+      "cause": "sensitive_location",
+      "reason": false,
+      "durationMs": false,
+      "usage": false
+    }
+  },
+  {
+    "path": "reviewer_answer",
+    "phase": "decided_allow",
+    "state": "allowed_once",
+    "answeredBy": "reviewer",
+    "review": {
+      "outcome": "allow_once",
+      "cause": null,
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "reviewer_answer",
+    "phase": "decided_deny",
+    "state": "denied",
+    "answeredBy": "reviewer",
+    "review": {
+      "outcome": "deny",
+      "cause": null,
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "stop",
+    "phase": "never",
+    "state": "cancelled",
+    "answeredBy": null,
+    "review": null
+  },
+  {
+    "path": "stop",
+    "phase": "reviewing",
+    "state": "cancelled",
+    "answeredBy": null,
+    "review": {
+      "outcome": "superseded",
+      "cause": null,
+      "reason": false,
+      "durationMs": true,
+      "usage": false
+    }
+  },
+  {
+    "path": "stop",
+    "phase": "handed_concern",
+    "state": "cancelled",
+    "answeredBy": null,
+    "review": {
+      "outcome": "needs_user",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "close",
+    "phase": "reviewing",
+    "state": "cancelled",
+    "answeredBy": null,
+    "review": {
+      "outcome": "superseded",
+      "cause": null,
+      "reason": false,
+      "durationMs": true,
+      "usage": false
+    }
+  },
+  {
+    "path": "mode_switch_answer",
+    "phase": "reviewing",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "review": {
+      "outcome": "superseded",
+      "cause": null,
+      "reason": false,
+      "durationMs": true,
+      "usage": false
+    }
+  },
+  {
+    "path": "mode_switch_answer",
+    "phase": "handed_concern",
+    "state": "allowed_once",
+    "answeredBy": "user",
+    "review": {
+      "outcome": "needs_user",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
+    "path": "policy_answer",
+    "phase": "never",
+    "state": "allowed_once",
+    "answeredBy": "policy",
+    "review": null
+  },
+  {
+    "path": "unattended_release",
+    "phase": "reviewing",
+    "state": "unanswered",
+    "answeredBy": null,
+    "review": {
+      "outcome": "superseded",
+      "cause": null,
+      "reason": false,
+      "durationMs": true,
+      "usage": false
+    }
+  },
+  {
+    "path": "unattended_release",
+    "phase": "handed_concern",
+    "state": "unanswered",
+    "answeredBy": null,
+    "review": {
+      "outcome": "needs_user",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  }
+]

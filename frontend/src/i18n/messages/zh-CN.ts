@@ -87,6 +87,25 @@ export const zhCN: Record<MessageId, string> = {
     "请在官网选择对应充值金额，活动和最终到账额度以官网结算为准。",
   "membership.open_checkout": "前往官网充值",
   "membership.login": "登录后充值",
+  "model_picker.close": "关闭模型菜单",
+  "model_picker.back": "返回模型列表",
+  "model_picker.unknown": "未提供",
+  "model_picker.details": "模型详情",
+  "model_picker.inputs": "支持能力",
+  "model_picker.text": "文字",
+  "model_picker.image": "识图",
+  "model_picker.audio": "理解声音",
+  "model_picker.video": "理解视频",
+  "model_picker.pdf": "读 PDF",
+  "model_picker.reasoning_effort": "推理强度",
+  "model_picker.effort.minimal": "极低",
+  "model_picker.effort.low": "低",
+  "model_picker.effort.medium": "中",
+  "model_picker.effort.high": "高",
+  "model_picker.effort.xhigh": "超高",
+  "model_picker.effort.max": "最高",
+  "model_picker.effort_unavailable": "这个推理强度现在不能设置。",
+  "model_picker.effort_not_saved": "推理强度没有保存，仍按原来的设置。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
   "task.project_change_not_confirmed":
     "项目归属变更尚未确认，请刷新查看当前归属。",
@@ -218,10 +237,6 @@ export const zhCN: Record<MessageId, string> = {
 
   "archive.success": "任务已归档，可在“设置 → 已归档任务”中查看。",
   "archive.undo": "撤销",
-  "archive.view": "查看",
-  "archive.reading": "此任务已归档。恢复后可以继续。",
-  "archive.back": "返回已归档任务",
-  "archive.restore": "恢复任务",
 
   "settings.archived_tasks": "已归档任务",
   "archive.search": "搜索已归档任务",
@@ -453,17 +468,17 @@ export const zhCN: Record<MessageId, string> = {
   "about.current_version": "当前版本",
   "about.visit_website": "前往官网",
   "about.contact_us": "联系我们",
+  "about.about_us": "关于我们",
   "report.entry": "反馈建议",
-  "report.report_problem": "报告问题",
-  "report.report_error": "上报此错误",
+  "report.report_problem": "反馈问题",
+  "report.report_error": "反馈此错误",
   "report.title.suggestion": "反馈建议",
-  "report.title.error": "上报错误",
-  "report.title.bug": "报告问题",
-  "report.title.crash": "MetaWork 上次异常退出",
-  "report.crash_description":
-    "MetaWork 上次没有正常关闭。要把崩溃记录发给 Metask 吗？记录里是调用栈和当时在运行的任务、Run 编号，不含对话内容。",
+  "report.title.error": "反馈错误",
+  "report.title.bug": "反馈问题",
   "report.privacy_note":
-    "报告会带上 MetaWork 版本、系统和 AgentCore 版本。只有在下方勾选附上时，才会发送对话内容。",
+    "报告会带上 MetaWork 版本、系统信息和运行日志。日志不含对话内容、文件路径和密钥。只有在下方勾选附上时，才会发送对话内容。",
+  "report.detail_logs_note":
+    "日志中有详细诊断记录，可能含有文件路径和外部服务返回的原文。",
   "report.description_label": "描述",
   "report.description_placeholder": "遇到了什么问题，或者希望有什么改进？",
   "report.description_optional": "补充说明（可选）",
@@ -496,22 +511,24 @@ export const zhCN: Record<MessageId, string> = {
   "report.result.saved": "报告已保存。",
   "report.result.cancelled": "已取消保存。",
   "report.result.failed": "报告没能准备好。",
-  "report.automatic_errors": "自动上报运行错误",
-  "report.automatic_errors_help":
-    "Run 出错时发送错误类型、错误码、HTTP 状态和请求 ID，以及版本和系统信息。不发送错误消息原文和对话内容。",
-  "report.attach_crash_session": "附上崩溃时正在运行的任务「{title}」的会话",
+  "report.automatic_errors": "自动发送诊断报告",
+  "report.automatic_errors_summary":
+    "开启后，MetaWork 会在模型错误导致运行失败，或启动时发现上次异常退出时，自动发送诊断报告。",
+  "report.automatic_errors_details": "查看上报内容",
+  "report.automatic_errors_model": "模型错误",
+  "report.automatic_errors_model_fields":
+    "错误类型、错误码、HTTP 状态、请求 ID、尝试次数和所用模型。",
+  "report.automatic_errors_exit": "异常退出",
+  "report.automatic_errors_exit_fields":
+    "上次运行的版本、进程号和启动时间。如有崩溃记录，还会附上故障类型、代码地址，以及被中断的任务和运行编号。",
+  "report.automatic_errors_shared": "每份报告都包含",
+  "report.automatic_errors_shared_fields":
+    "MetaWork 和 AgentCore 的版本、构建类型、操作系统和处理器架构。",
+  "report.automatic_errors_excluded":
+    "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
   "report.attach_recent_session": "附上一个任务的会话",
   "report.no_session": "不附会话",
   "report.session_task": "任务 {id}",
-  "report.session_prompt.title":
-    "要不要把这次任务的会话也发给我们，帮助改进产品？",
-  "report.session_prompt.message": "上传前会先让你预览内容，并再次确认。",
-  "report.session_prompt.attach": "附上会话发送",
-  "report.session_prompt.dismiss": "不用了",
-  "report.session_prompt.never": "不再提示",
-  "report.ask_sessions": "出错后询问是否附上会话",
-  "report.ask_sessions_help":
-    "Run 因模型错误结束时，询问是否把这个任务的会话也发给我们。每个任务最多询问一次。",
   "about.developer": "开发者",
   "about.developer_name": "Metask",
   "about.version": "版本",
@@ -1002,10 +1019,8 @@ export const zhCN: Record<MessageId, string> = {
   "skills.working": "正在处理…",
   "skills.no_description": "未提供说明。",
   "skills.section.skills": "技能",
-  "skills.enablement.inherit": "使用个人设置",
-  "skills.scope_label": "技能范围",
   "skills.source_directory_error": "技能目录检查失败：{reason}。",
-  "skills.scope.personal": "个人",
+  "skills.import_target.personal": "安装到个人技能",
   "skills.status.pending": "等待验证",
   "skills.status.recovery_required": "需要恢复",
   "skills.restart_recovery_body":
@@ -1023,7 +1038,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.choose_folder_body":
     "选择根目录或唯一一层子目录含 SKILL.md 的文件夹。",
   "skills.choose_again": "重新选择",
-  "skills.import_error.invalid_scope": "请选择可用的个人或工作目录范围。",
+  "skills.import_error.invalid_scope": "当前无法导入到个人技能，请刷新后重试。",
   "skills.import_error.invalid_preview": "这次确认已失效，请重新选择来源。",
   "skills.import_error.source_unavailable":
     "无法读取所选来源，请检查文件是否存在和访问权限，再重新选择。",
@@ -1055,9 +1070,9 @@ export const zhCN: Record<MessageId, string> = {
   "skills.import_error.catalog_loading":
     "技能仍在查询或验证，请等待完成后再次确认。",
   "skills.import_error.workspace_changed":
-    "工作目录授权已改变，请重新选择目录并确认。",
+    "安装目录的授权已改变，请重新选择导入来源。",
   "skills.import_error.workspace_unavailable":
-    "工作目录当前不可用，请恢复目录授权后重试。",
+    "安装目录当前不可用，请检查目录访问权限后重试。",
   "skills.import_error.capacity_reached":
     "当前没有足够的处理容量，请稍后重试。",
   "skills.import_error.shutting_down": "应用正在关闭，本次操作未接纳。",
@@ -1097,7 +1112,7 @@ export const zhCN: Record<MessageId, string> = {
   "skills.detail.unavailable": "暂时无法读取技能文件。",
   "skills.uninstall_confirm_title": "卸载「{skill}」？",
   "skills.uninstall_confirm":
-    "将从个人技能目录删除由 MetaWork 管理的文件。此操作无法在 MetaWork 中撤销。",
+    ".agents\\skills 是共享目录。卸载会从该目录移除此技能，使用该目录的其他客户端也将无法再从这里加载它。",
   "skills.exported": "已导出 {file}",
   "skills.error.preview": "无法将所选来源验证为技能。",
   "skills.error.mutation": "未能完成技能变更。",
@@ -1375,7 +1390,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.terminal.partial_failed": "工作失败，回复未完整生成",
   "run.conversation_history_excluded":
     "本轮消息仍保留在任务记录中，但未包含在恢复后的模型上下文中。后续消息仍可继续。",
-  "process.complete": "已完成",
   "process.kinds": "{n} 类操作",
   "process.failed": "{n} 项失败",
   "process.unfinished": "{n} 项未完成",
@@ -1474,7 +1488,6 @@ export const zhCN: Record<MessageId, string> = {
   "process.other.count": "已调用 {n} 次",
   "process.other.one": "已调用 {n} 次",
   "run.process.title": "执行详情",
-  "run.process.elapsed": "本轮用时 {duration}",
   "run.process.toggle_tool": "展开或收起 {name} 的详情",
   "run.process.tool_detail": "{name} 的详情",
   "run.process.tools_loading": "正在读取工具调用…",
@@ -1742,24 +1755,28 @@ export const zhCN: Record<MessageId, string> = {
   "outputs.view_all": "查看全部成果（{count}）",
   "outputs.empty": "暂无成果，生成的文件会显示在这里。",
   "task_panel.close": "关闭右侧栏",
-  "approval.action.command": "允许运行这条命令吗？",
-  "approval.action.read": "允许读取《{target}》吗？",
-  "approval.action.write": "允许写入《{target}》吗？",
-  "approval.action.edit": "允许修改《{target}》吗？",
-  "approval.action.web_fetch": "允许访问这个网址吗？",
+  "approval.action.command": "是否授权运行这条命令？",
+  "approval.action.read": "是否授权读取《{target}》？",
+  "approval.action.write": "是否授权写入《{target}》？",
+  "approval.action.edit": "是否授权修改《{target}》？",
+  "approval.action.web_fetch": "是否授权访问这个网址？",
   "approval.manual_mode": "当前为人工审批模式，请确认本次操作。",
   "approval.confirm_request": "请确认是否继续执行本次操作。",
   "approval.tool_not_run": "你拒绝了授权，本次 {tool} 未执行。",
   "approval.operation_not_run": "你拒绝了授权，本次操作未执行。",
+  "approval.tool_unanswered": "没人确认，本次 {tool} 已跳过。",
+  "approval.operation_unanswered": "没人确认，这一步已跳过。",
+  "approval.unattended_deadline":
+    "这是无人值守的定时任务：{time} 前没人确认，这一步会被跳过，任务继续。",
   "approval.reviewer_note": "审核意见：",
   "approval.agent_purpose": "Agent 说明：",
   "approval.command": "将执行的命令",
-  "approval.partial_preview":
-    "仅显示部分操作内容，展开“查看具体操作”可查看全文。",
+  "approval.partial_preview": "仅显示部分操作内容，展开“请求信息”可查看全文。",
   "approval.command_effects": "系统未验证这条命令的完整影响。",
-  "approval.command_unavailable": "暂时无法显示命令，请查看具体操作。",
-  "approval.full_request": "查看具体操作",
-  "approval.hide_request": "收起具体操作",
+  "approval.command_unavailable":
+    "暂时无法显示命令，请展开「请求信息」核对参数。",
+  "approval.full_request": "请求信息",
+  "approval.hide_request": "收起请求信息",
   "approval.handoff.rejection_limit":
     "连续审核未通过，请确认本次操作。处理后将恢复自动审批。",
   "approval.handoff.unavailable": "自动审核未能完成，需要你确认。",
@@ -1771,7 +1788,7 @@ export const zhCN: Record<MessageId, string> = {
   "approval.handoff.capacity": "自动审核繁忙，需要你确认。",
   "approval.handoff.input_changed": "自动审核尚未考虑你的新指令，需要你确认。",
   "approval.handoff.state_changed": "授权设置已变化，需要你重新确认。",
-  "approval.allow_tool": "允许 {tool}？",
+  "approval.allow_tool": "是否授权使用 {tool} 工具？",
   "approval.arguments": "参数",
   "approval.deny": "拒绝",
   "approval.allow_once": "允许一次",
@@ -1783,7 +1800,43 @@ export const zhCN: Record<MessageId, string> = {
   "approval.more_allow_options": "更多授权选项",
   "approval.scope_once": "只允许当前这一次操作",
   "approval.scope_session_available": "操作内容必须与本次完全一致。",
-  "approval.session_expiry": "当前会话结束后失效，不会用于新对话。",
+  "approval.session_expiry": "只对当前任务有效，不会用于其他任务。",
+  "approval.handoff.sensitive_location": "涉及敏感位置，需要你确认。",
+  "approval.handoff.unverifiable_target":
+    "无法核对这次操作的目标，需要你确认。",
+  "approval.note.sensitive_location": "这是敏感位置：{place}。",
+  "approval.note.sensitive_search": "搜索范围包含敏感位置：{place}。",
+  "approval.note.sensitive_command": "命令中写到了敏感位置：{place}。",
+  "approval.note.unverifiable_path": "无法核对这个路径是否指向敏感位置。",
+  "approval.note.unverifiable_url": "无法核对这个网址实际访问的网站。",
+  "approval.allow_session_place": "后续读取此位置，直接允许",
+  "approval.deny_session_place": "后续读取此位置，直接拒绝",
+  "approval.allow_session_host": "后续访问 {host}，直接允许",
+  "approval.deny_session_host": "后续访问 {host}，直接拒绝",
+  "approval.scope_place_read":
+    "只限读取这个文件，不包括同一敏感位置里的其他文件。",
+  "approval.scope_place_list":
+    "只限列出这个范围里的文件名，不包括读取文件内容。",
+  "approval.scope_place_search":
+    "只限在这个范围里搜索文件内容，搜索结果会显示匹配到的内容。",
+  "approval.scope_host_session":
+    "只限访问 {host}。允许一个网站，也就允许了它跳转去的网站。",
+  "approval.place.ssh": "SSH 密钥（~/.ssh）",
+  "approval.place.gnupg": "GPG 密钥（~/.gnupg）",
+  "approval.place.aws": "AWS 凭据（~/.aws）",
+  "approval.place.azure": "Azure 凭据（~/.azure）",
+  "approval.place.gcloud": "Google Cloud 凭据",
+  "approval.place.kube": "Kubernetes 配置（~/.kube）",
+  "approval.place.docker": "Docker 登录信息（~/.docker）",
+  "approval.place.gh": "GitHub CLI 令牌",
+  "approval.place.git_credentials": "Git 凭据（~/.git-credentials）",
+  "approval.place.netrc": "登录凭据文件（.netrc）",
+  "approval.place.package_tokens": "软件包仓库令牌（.npmrc、.pypirc）",
+  "approval.place.ai_tools": "其他 AI 工具的凭据和对话",
+  "approval.place.browser_profiles": "浏览器资料（Cookie、密码、浏览记录）",
+  "approval.place.os_credentials": "系统凭据库",
+  "approval.place.metawork_data":
+    "MetaWork 的数据（其他任务的记录、设置和日志）",
   "approval.why_again": "为什么 MetaWork 再次询问",
   "approval.reason_allowed_once": "上次批准仅对当次请求有效。",
   "approval.reason_denied_once": "上次拒绝仅对当次请求有效。",
@@ -1835,6 +1888,18 @@ export const zhCN: Record<MessageId, string> = {
   "account.api_fallback": "Metask API",
   "account.model_fallback": "可用模型",
   "account.unknown_provider": "来源未知",
+  "legacy_import.notice_title": "旧版保存的密钥需要你确认后导入",
+  "legacy_import.notice_body":
+    "旧版 MetaWork 保存了 {count} 项模型 API Key 和连接器密钥，macOS 要你逐项确认后，新版才能读取。选择「导入」后，请退出并重新打开 MetaWork：每一项都会弹出一个钥匙串对话框，输入这台 Mac 的登录密码，再点「允许」。点「拒绝」的那一项不会导入，之后可以在设置里再次导入，或者重新填写。",
+  "legacy_import.sign_in": "请重新登录。使用登录授权的连接器也需要重新授权。",
+  "legacy_import.import": "导入",
+  "legacy_import.later": "以后再说",
+  "legacy_import.failed": "未能安排导入，请重试。",
+  "legacy_import.settings_title": "从旧版导入",
+  "legacy_import.settings_help":
+    "旧版保存的 {count} 项模型 API Key 和连接器密钥还没有导入。导入时，每一项都会弹出一个钥匙串对话框：输入这台 Mac 的登录密码，再点「允许」。",
+  "legacy_import.requested":
+    "退出并重新打开 MetaWork 后开始导入。每一项都会弹出一个钥匙串对话框：输入这台 Mac 的登录密码，再点「允许」；点「拒绝」的不会导入。",
   "settings.title": "设置",
   "settings.back": "返回主界面",
   "settings.sections": "设置分区",
@@ -1869,6 +1934,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.instructions.contains_credential":
     "文件里含有 MetaWork 保存的凭据，所以不在这里显示。请用其他编辑器打开上面的路径修改。",
   "settings.general_basics": "常规",
+  "settings.privacy_diagnostics": "隐私与诊断",
   "settings.automatic_workspace.title": "自动工作区位置",
   "settings.automatic_workspace.help":
     "新自动工作区会在此位置下继续创建随机目录；已有任务和会话不会移动。",
@@ -1931,13 +1997,12 @@ export const zhCN: Record<MessageId, string> = {
   "settings.models_reset_action": "恢复模型配置",
   "settings.models_reset_dialog_title": "恢复模型配置？",
   "settings.models_reset_dialog_body":
-    "MetaWork 会先验证并恢复现有配置。本版本读不了的配置会另存原文件，再清空自定义模型，其中能识别的自定义模型 Key 会从系统凭据库删除；账户、Task、Workspace 与对话会保留。",
+    "MetaWork 会先验证并恢复现有配置。本版本读不了的配置会另存原文件，再清空自定义模型，原文件里的自定义模型 Key 仍保留在系统凭据库中；账户、Task、Workspace 与对话会保留。",
   "settings.models_credentials_retained":
-    "可能仍有凭据未清理：原配置文件里有本版本识别不了的自定义模型 Key，它们可能还在系统凭据库中。原文件已另存。",
+    "原配置文件已另存，其中的自定义模型 Key 仍在系统凭据库中。",
   "settings.models_reset_confirm": "恢复并继续",
   "settings.models_reset_pending": "正在恢复…",
   "settings.models_reset_failed": "模型配置恢复结果尚未确认",
-  "permission.profile.approval_required": "请求批准",
   "permission.mode.manual": "人工审批",
   "permission.mode.manual.help": "常规编辑自动执行，其他操作按需确认",
   "permission.mode.auto_review": "自动审批",
@@ -1946,11 +2011,6 @@ export const zhCN: Record<MessageId, string> = {
   "permission.mode.full_access.help": "常规操作无需审批，系统保护仍生效",
   "permission.auto_review.boundary":
     "自动评审使用任务模型，产生额外调用费用；不是安全保证，仅决定本次操作。按任务自动审核内置、Host 和连接器工具；需要你决定或评审失败时转人工。",
-  "permission.profile.approval_required.help":
-    "常规工作区编辑自动执行；当前策略之外的其他操作需要批准。",
-  "permission.profile.full_access": "完全访问",
-  "permission.profile.full_access.help":
-    "MetaWork 跳过常规工具操作的批准；AgentCore 核心保护及系统或服务权限仍可阻止操作。",
   "permission.new_task.label": "审批模式",
   "permission.new_task.help":
     "记住本次选择，重启后用于新任务。已有会话可单独切换。",
@@ -2072,7 +2132,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.custom_model_image_input.unsupported": "不支持",
   "settings.custom_model_image_input.unknown": "不确定",
   "settings.custom_model_image_input_help":
-    "选“不确定”时按模型名称自动判断，判断不了的按不支持处理。",
+    "选“不确定”时由模型名称自动判断；判断不了时，带图片的消息会提示无法接收图片，可改为“支持”后重试。",
   "settings.custom_model_remove_confirm": "删除模型？",
   "settings.custom_model_remove_description":
     "删除“{model}”后，新任务将无法再选择它。已有任务和历史记录会保留。",
@@ -2202,8 +2262,12 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.instruction_placeholder": "描述希望 MetaWork 完成什么…",
   "scheduled.instruction": "任务指令",
   "scheduled.permission": "权限",
-  "scheduled.permission.approval_required.help": "需要审批时停止，转为待处理。",
-  "scheduled.permission.full_access.help": "无需常规审批，系统保护仍生效。",
+  "scheduled.permission.manual.help":
+    "需要审批时通知你并等待，最长 2 小时或到下一次运行；没人确认就跳过这一步，任务继续。",
+  "scheduled.permission.auto_review.help":
+    "先由模型自动评审；评审拒绝或拿不准时通知你并等待，最长 2 小时或到下一次运行，没人确认就跳过这一步。",
+  "scheduled.permission.full_access.help":
+    "无需常规审批，系统保护仍生效。读取敏感位置（如 SSH 密钥）或命令写到敏感位置时仍会通知你，最长等 2 小时或到下一次运行，没人确认就跳过这一步。",
   "scheduled.when": "运行时间",
   "scheduled.weekday.1": "周一",
   "scheduled.weekday.2": "周二",
@@ -2264,6 +2328,8 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.open_task": "查看结果",
   "scheduled.open_run": "查看运行",
   "scheduled.occurrence.completed": "已完成",
+  "scheduled.occurrence.completed_unapproved": "已完成 · 有步骤未获批准",
+  "scheduled.occurrence.awaiting_approval": "等待你的确认",
   "scheduled.occurrence.failed": "运行失败",
   "scheduled.occurrence.failed_with_cause": "运行失败 · {cause}",
   "scheduled.occurrence.running": "正在运行",
@@ -2429,6 +2495,8 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.notification_unavailable":
     "通知中的任务当前不可用，请刷新并查看任务列表。",
   "notification.schedule.completed": "定时任务已完成",
+  "notification.schedule.completed_unapproved":
+    "定时任务已完成，有步骤未获批准",
   "notification.schedule.failed": "定时任务失败",
   "notification.schedule.skipped": "上一次运行仍在进行，本次运行已跳过",
   "notification.schedule.model_unavailable": "所选模型已不可用，本次运行已跳过",

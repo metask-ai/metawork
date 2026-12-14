@@ -181,7 +181,7 @@ migration version 从 1 严格连续。checksum 是 SHA-256，输入依次为 bi
 
 ### 5.1 迁移能力边界
 
-迁移支持符合 authority 规则的建表、普通加列、索引、触发器、视图与数据回填，并支持 `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL` 和 `DROP NOT NULL`。SET NOT NULL 必须校验已有数据，存在 NULL 时整批 pending migration 失败并回滚。
+迁移支持符合 authority 规则的建表、普通加列、索引、触发器、视图与数据回填，并支持 `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL` 和 `DROP NOT NULL`，以及 `ALTER TABLE ... ADD CONSTRAINT ... CHECK` 和 `DROP CONSTRAINT`。SET NOT NULL 与 ADD CONSTRAINT 必须校验已有数据，不满足时整批 pending migration 失败并回滚。新列需要 CHECK 时先普通加列，再对它 ADD CONSTRAINT。
 
 当前迁移不承诺 SQLite 的全部 DDL。以下能力缺口由既定权限边界产生，必须明确拒绝并回滚：
 

@@ -20,7 +20,7 @@ pub const Name = enum {
     PreviewCapacityError,
     PreviewImageSecurityError,
     RendererBridgeContractError,
-    WorkbenchScopeSupersededError,
+    AppScopeSupersededError,
 
     pub const Source = enum { standard, owned_private, owned_public };
 
@@ -28,7 +28,7 @@ pub const Name = enum {
         return switch (self) {
             .Unknown, .Error, .SyntaxError, .TypeError, .RangeError, .ReferenceError, .URIError, .EvalError, .AggregateError, .AbortError, .DOMException => .standard,
             .RendererBridgeContractError => .owned_private,
-            .AttachmentCleanupError, .BridgeCommandTimeoutError, .PreviewCapacityError, .PreviewImageSecurityError, .WorkbenchScopeSupersededError => .owned_public,
+            .AttachmentCleanupError, .BridgeCommandTimeoutError, .PreviewCapacityError, .PreviewImageSecurityError, .AppScopeSupersededError => .owned_public,
         };
     }
 };

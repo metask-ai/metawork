@@ -9,7 +9,7 @@ const wire = sdk.types;
 
 // Accepting a new Core ABI revision requires explicit product approval.
 comptime {
-    if (sdk.types.ABI_REVISION != 31) @compileError("MetaWork expects AgentCore ABI revision 31");
+    if (sdk.types.ABI_REVISION != 34) @compileError("MetaWork expects AgentCore ABI revision 34");
 }
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");
@@ -72,13 +72,133 @@ const McpRefreshLease = struct {
     registry_generation: ?u64,
 };
 
-const read_allow = [_]wire.BytesViewV1{ sdk.bytesView(vision_tool.name), sdk.bytesView(contract.read_office.name) };
-const host_rules = blk: {
-    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
-    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
-    rules.allow = &read_allow;
-    rules.allow_count = read_allow.len;
-    break :blk rules;
+/// The Host rules every Session of one Runtime opens with, fixed for the
+/// Runtime's life so they never change mid-Session (a rule update would clear
+/// Core's Session grants and its policy). They deny built-in Write and Edit
+/// on the protected paths.
+///
+/// They also route every read, search, fetch and Host
+/// read into the permission callback with whole-tool ask rules, plus every
+/// command that names a sensitive location in its text, so MetaWork decides
+/// them (Core alone would allow them in `accept_edits` and `full_access`).
+/// The ask rules replace the read-only Host tools' allow, which an ask would
+/// beat anyway. A command rule matches only the spelling it names; it routes
+/// calls, it is not a boundary.
+///
+/// Every Session carries the same set, a scheduled Task's too: every Session
+/// waits for an answer, and Product decides how long an unattended Run's
+/// request waits (`releaseUiUnanswered`).
+const PermissionRules = struct {
+    text: []u8 = &.{},
+    deny: []wire.BytesViewV1 = &.{},
+    ask: []wire.BytesViewV1 = &.{},
+    rules: wire.PermissionRuleSetV1 = routed_rules,
+
+    const write_tools = [_][]const u8{ "Write", "Edit" };
+    /// Every tool whose target MetaWork establishes and decides.
+    const routed_tools = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", vision_tool.name, contract.read_office.name };
+    const routed_rules = blk: {
+        var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+        rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+        break :blk rules;
+    };
+
+    fn init(
+        allocator: std.mem.Allocator,
+        patterns: []const []const u8,
+        command_words: []const []const u8,
+    ) std.mem.Allocator.Error!PermissionRules {
+        var anchored: [patterns_capacity][]const u8 = undefined;
+        var buffers: [patterns_capacity][max_pattern_bytes]u8 = undefined;
+        var count: usize = 0;
+        var text_bytes: usize = 0;
+        for (patterns) |pattern| {
+            if (count == patterns_capacity) break;
+            const value = anchoredPattern(&buffers[count], pattern) orelse continue;
+            anchored[count] = value;
+            count += 1;
+            for (write_tools) |tool| text_bytes += tool.len + "()".len + value.len;
+        }
+        var words: [command_words_capacity][]const u8 = undefined;
+        var word_count: usize = 0;
+        for (command_words) |word| {
+            if (word_count == command_words_capacity) break;
+            if (!commandWordFits(word)) continue;
+            words[word_count] = word;
+            word_count += 1;
+            text_bytes += "Bash(**)".len + word.len;
+        }
+        for (routed_tools) |tool| text_bytes += tool.len;
+        const text = try allocator.alloc(u8, text_bytes);
+        errdefer allocator.free(text);
+        const deny = try allocator.alloc(wire.BytesViewV1, count * write_tools.len);
+        errdefer allocator.free(deny);
+        const ask = try allocator.alloc(wire.BytesViewV1, routed_tools.len + word_count);
+        var used: usize = 0;
+        for (anchored[0..count], 0..) |value, index| {
+            for (write_tools, 0..) |tool, tool_index| {
+                const rule = std.fmt.bufPrint(text[used..], "{s}({s})", .{ tool, value }) catch unreachable;
+                deny[index * write_tools.len + tool_index] = sdk.bytesView(rule);
+                used += rule.len;
+            }
+        }
+        for (routed_tools, 0..) |tool, index| {
+            @memcpy(text[used..][0..tool.len], tool);
+            ask[index] = sdk.bytesView(text[used..][0..tool.len]);
+            used += tool.len;
+        }
+        for (words[0..word_count], routed_tools.len..) |word, index| {
+            const rule = std.fmt.bufPrint(text[used..], "Bash(*{s}*)", .{word}) catch unreachable;
+            ask[index] = sdk.bytesView(rule);
+            used += rule.len;
+        }
+        std.debug.assert(used == text.len);
+        var rules = routed_rules;
+        rules.deny = if (deny.len == 0) null else deny.ptr;
+        rules.deny_count = deny.len;
+        rules.ask = ask.ptr;
+        rules.ask_count = ask.len;
+        return .{ .text = text, .deny = deny, .ask = ask, .rules = rules };
+    }
+
+    fn deinit(self: *PermissionRules, allocator: std.mem.Allocator) void {
+        allocator.free(self.ask);
+        allocator.free(self.deny);
+        allocator.free(self.text);
+        self.* = .{};
+    }
+
+    /// A word the command rule syntax carries as written: a parenthesis
+    /// would end the specifier, and a `*` would widen it.
+    fn commandWordFits(word: []const u8) bool {
+        if (word.len == 0 or word.len > max_pattern_bytes) return false;
+        for (word) |byte| if (byte == '(' or byte == ')' or byte == '*' or byte < 0x20) return false;
+        return true;
+    }
+
+    const command_words_capacity = 128;
+    const patterns_capacity = 16;
+    const max_pattern_bytes = 4096;
+
+    /// `//` and the pattern from its root, with `/` separators. On Windows
+    /// AgentCore's `//` is the root of the target's own drive, written
+    /// without the drive letter, so the letter is dropped (the rule then holds
+    /// for that path on every drive). Null for a pattern that has no root to
+    /// anchor at (relative, UNC) or that the rule syntax cannot carry (a
+    /// parenthesis would end the specifier).
+    fn anchoredPattern(buffer: *[max_pattern_bytes]u8, pattern: []const u8) ?[]const u8 {
+        var rest = pattern;
+        if (std.mem.startsWith(u8, rest, "\\\\?\\")) rest = rest[4..];
+        if (rest.len >= 3 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and (rest[2] == '\\' or rest[2] == '/'))
+            rest = rest[2..]
+        else if (rest.len == 0 or rest[0] != '/' or (rest.len > 1 and (rest[1] == '/' or rest[1] == '\\')))
+            return null;
+        if (std.mem.indexOfAny(u8, rest, "()") != null) return null;
+        if (rest.len + 1 > buffer.len) return null;
+        buffer[0] = '/';
+        for (rest, buffer[1 .. rest.len + 1]) |byte, *target| target.* = if (byte == '\\') '/' else byte;
+        return buffer[0 .. rest.len + 1];
+    }
 };
 
 const max_mcp_configuration_applies: usize = 128;
@@ -93,6 +213,7 @@ fn wireBudget(profile: SessionOpenOptions.DurableBudget) wire.DurableBudgetProfi
 
 pub const Runtime = struct {
     log_sink: ?@import("metawork_log_contract").Sink,
+    permission_rules: PermissionRules = .{},
     image_test: ?root.ImageGenerationTestOptions = null,
     image_budget: image.Budget = .{ .limit = 0 },
     image_results_created: std.atomic.Value(usize) = .init(0),
@@ -188,6 +309,8 @@ pub const Runtime = struct {
             return error.InvalidLimits;
         const self = try allocator.create(Runtime);
         errdefer allocator.destroy(self);
+        var permission_rules = try PermissionRules.init(allocator, limits.protected_write_patterns, limits.sensitive_command_words);
+        errdefer permission_rules.deinit(allocator);
         const sessions = try allocator.alloc(?*Session, limits.max_sessions);
         errdefer allocator.free(sessions);
         @memset(sessions, null);
@@ -305,6 +428,7 @@ pub const Runtime = struct {
 
         self.* = .{
             .log_sink = limits.log_sink,
+            .permission_rules = permission_rules,
             .image_test = image_test,
             .image_budget = .{ .limit = if (image_test) |options| options.limits.memory_bytes else image.production_limits.memory_bytes },
             .io = io,
@@ -1005,7 +1129,6 @@ pub const Runtime = struct {
             .workspace_root = workspace_root,
             .workspace_home = workspace_home,
             .workspace_epoch = workspace_epoch,
-            .permission_interaction = options.permission_interaction,
             .shell_policy = options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
             .control_block = control_block,
@@ -1047,7 +1170,7 @@ pub const Runtime = struct {
             &skill_policy
         else
             null;
-        host_config.permission_rules = &host_rules;
+        host_config.permission_rules = &self.permission_rules.rules;
         const raw_mcp_selection = if (options.mcp_selection != null)
             mcp_catalog.rawSelectionReplacement(options.mcp_selection)
         else
@@ -1258,7 +1381,6 @@ pub const Runtime = struct {
             .workspace_root = workspace_root,
             .workspace_home = workspace_home,
             .workspace_epoch = workspace_epoch,
-            .permission_interaction = session_options.permission_interaction,
             .shell_policy = session_options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
             .control_block = control_block,
@@ -1296,7 +1418,7 @@ pub const Runtime = struct {
             &skill_policy
         else
             null;
-        host_config.permission_rules = &host_rules;
+        host_config.permission_rules = &self.permission_rules.rules;
         const raw_mcp_selection = if (session_options.mcp_selection != null)
             mcp_catalog.rawSelectionReplacement(session_options.mcp_selection)
         else
@@ -1601,6 +1723,7 @@ pub const Runtime = struct {
         self.retired_mcp_servers.deinit(self.allocator);
         self.allocator.free(self.session_reservations);
         self.allocator.free(self.sessions);
+        self.permission_rules.deinit(self.allocator);
         const allocator = self.allocator;
         allocator.destroy(self);
     }
@@ -1843,4 +1966,37 @@ test "model declarations fill the canonical capability table in AgentCore's toke
     configureModelDeclarations(&empty_host, &nothing, &storage);
     try std.testing.expect(empty_host.model_capabilities == null);
     try std.testing.expectEqual(@as(u64, 0), empty_host.model_capability_count);
+}
+
+test "protected write patterns anchor at the filesystem root, drive letter dropped" {
+    var buffer: [PermissionRules.max_pattern_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("//Users/me/Data/*", PermissionRules.anchoredPattern(&buffer, "C:\\Users\\me\\Data/*").?);
+    try std.testing.expectEqualStrings("//Users/me/Data/mcp/**", PermissionRules.anchoredPattern(&buffer, "\\\\?\\C:\\Users\\me\\Data/mcp/**").?);
+    try std.testing.expectEqualStrings("//Users/me/Library/Application Support/MetaWork/*", PermissionRules.anchoredPattern(&buffer, "/Users/me/Library/Application Support/MetaWork/*").?);
+    // No root to anchor at, or a parenthesis that would end the specifier.
+    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "relative/*") == null);
+    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "\\\\server\\share\\*") == null);
+    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "//double/*") == null);
+    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "C:\\Users\\Me (Work)\\*") == null);
+
+    var rules = try PermissionRules.init(std.testing.allocator, &.{ "C:\\D/*", "relative", "/e/**" }, &.{});
+    defer rules.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 4), rules.rules.deny_count);
+    const expected = [_][]const u8{ "Write(//D/*)", "Edit(//D/*)", "Write(//e/**)", "Edit(//e/**)" };
+    for (expected, rules.deny) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
+
+    var none = try PermissionRules.init(std.testing.allocator, &.{}, &.{});
+    defer none.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 0), none.rules.deny_count);
+}
+
+test "every Session routes reads, fetches and named locations, a scheduled Task's too" {
+    var rules = try PermissionRules.init(std.testing.allocator, &.{"C:\\D/*"}, &.{ ".ssh", "User Data", "bad(word", "", "wide*" });
+    defer rules.deinit(std.testing.allocator);
+    const routed = &rules.rules;
+    try std.testing.expectEqual(@as(u64, 0), routed.allow_count);
+    try std.testing.expectEqual(@as(u64, 2), routed.deny_count);
+    const expected_ask = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice", "Bash(*.ssh*)", "Bash(*User Data*)" };
+    try std.testing.expectEqual(@as(u64, expected_ask.len), routed.ask_count);
+    for (expected_ask, routed.ask.?[0..routed.ask_count]) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
 }

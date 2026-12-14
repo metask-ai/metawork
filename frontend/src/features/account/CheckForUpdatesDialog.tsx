@@ -1,6 +1,6 @@
 import { UpdateButtons } from "./UpdateButtons.tsx";
 import type { RefObject } from "react";
-import type { UpdateView } from "../../bridge/contracts.ts";
+import type { UpdateView } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";

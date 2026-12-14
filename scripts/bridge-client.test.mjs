@@ -6,8 +6,8 @@ import {
   BridgeClient,
   BridgeCommandTimeoutError,
   RendererBridgeContractError,
-} from "../frontend/src/bridge/client.ts";
-import { declareImageInput } from "../frontend/src/features/settings/model-declaration.ts";
+} from "../frontend/src/services/client.ts";
+import { declareImageInput } from "../frontend/src/features/models/model-declaration.ts";
 
 function bridgeWith(invoke) {
   return {
@@ -43,7 +43,7 @@ test("notification navigation decodes an exact connection-scoped Task identity",
     JSON.parse(
       readFileSync(
         new URL(
-          "../frontend/src/bridge/__fixtures__/task-open.fixture",
+          "../frontend/src/contracts/__fixtures__/task-open.fixture",
           import.meta.url,
         ),
         "utf8",
@@ -134,7 +134,7 @@ test("Account summary refresh uses the exact empty revision-one command", async 
       return { accepted: true, errorCode: "none", attemptId: "19" };
     }),
   });
-  assert.deepEqual(await client.refreshAccountSummary(), {
+  assert.deepEqual(await client.account.refreshSummary(), {
     accepted: true,
     errorCode: "none",
     attemptId: "19",
@@ -152,7 +152,7 @@ test("Account recharge opens through one fixed empty-payload command", async () 
       return { accepted: true, errorCode: "none", attemptId: null };
     }),
   });
-  assert.deepEqual(await client.openAccountRecharge(), {
+  assert.deepEqual(await client.account.openRecharge(), {
     accepted: true,
     errorCode: "none",
     attemptId: null,
@@ -201,7 +201,7 @@ test("Product store recovery uses revision-bound typed commands", async () => {
   assert.deepEqual(await client.recoverTaskHistory("17"), {
     outcome: "recovered",
   });
-  assert.deepEqual(await client.recoverScheduledTaskStore("18"), {
+  assert.deepEqual(await client.scheduledTasks.recoverStore("18"), {
     outcome: "recovered",
   });
   assert.deepEqual(calls, [
@@ -225,7 +225,7 @@ test("Task completion acknowledgement preserves exact Task and Run identity", as
     }),
   });
 
-  assert.deepEqual(await client.markTaskCompletionSeen("11", "17"), {
+  assert.deepEqual(await client.tasks.markCompletionSeen("11", "17"), {
     taskId: "11",
     runId: "17",
     marked: true,
@@ -244,7 +244,7 @@ test("Task completion acknowledgement preserves exact Task and Run identity", as
       marked: false,
     })),
   });
-  await assert.rejects(mismatched.markTaskCompletionSeen("11", "17"));
+  await assert.rejects(mismatched.tasks.markCompletionSeen("11", "17"));
 });
 
 test("attachment release carries only its opaque grant", async () => {
@@ -315,14 +315,14 @@ test("Provider creation can carry its first model without a second command", asy
     id: "custom-model",
     metadata: declareImageInput(undefined, true),
   };
-  await client.createCustomProvider({
+  await client.models.createCustomProvider({
     displayName: "Custom",
     protocol: "openai_responses",
     normalizedBaseUrl: "https://example.com/responses",
     apiKey: "fixture-secret",
     model: vision,
   });
-  await client.createBuiltinProvider({
+  await client.models.createBuiltinProvider({
     providerId: "deepseek",
     baseUrl: "https://api.deepseek.com",
     apiKey: "fixture-secret",
@@ -346,53 +346,53 @@ test("Custom Provider and model commands carry split source-qualified revisions"
     }),
   });
 
-  await client.createCustomProvider({
+  await client.models.createCustomProvider({
     displayName: "Provider",
     protocol: "openai_responses",
     normalizedBaseUrl: "https://api.example.com/v1/responses",
     apiKey: "create-secret",
   });
-  await client.createBuiltinProvider({
+  await client.models.createBuiltinProvider({
     providerId: "deepseek",
     baseUrl: "https://api.deepseek.com",
     apiKey: "builtin-secret",
   });
-  await client.updateBuiltinProviderBaseUrl({
+  await client.models.updateBuiltinProviderBaseUrl({
     providerId: "source-2",
     expectedProviderRevision: "29",
     baseUrl: "https://gateway.example.com/deepseek/v1",
   });
-  await client.updateCustomProvider({
+  await client.models.updateCustomProvider({
     providerId: "source-1",
     expectedProviderRevision: "2",
     displayName: "Provider 2",
     protocol: "openai_responses",
     normalizedBaseUrl: "https://api.example.com/v1/responses",
   });
-  await client.replaceCustomProviderCredential(
+  await client.models.replaceCustomProviderCredential(
     "source-1",
     "3",
     "replacement-secret",
   );
-  await client.testCustomModel("source-1", "3", "model-a", "5", "7");
-  await client.addCustomModel({
+  await client.models.testCustomModel("source-1", "3", "model-a", "5", "7");
+  await client.models.addCustomModel({
     providerId: "source-1",
     expectedProviderRevision: "3",
     expectedCatalogGeneration: "7",
     model: { id: "model-b" },
   });
-  await client.replaceCustomModel({
+  await client.models.replaceCustomModel({
     selection: { sourceId: "source-1", modelId: "model-b" },
     expectedProviderRevision: "11",
     expectedCatalogGeneration: "13",
     replacement: { id: "model-c" },
   });
-  await client.removeCustomModel({
+  await client.models.removeCustomModel({
     selection: { sourceId: "source-1", modelId: "model-c" },
     expectedProviderRevision: "17",
     expectedCatalogGeneration: "19",
   });
-  await client.removeCustomProvider("source-1", "23");
+  await client.models.removeCustomProvider("source-1", "23");
 
   assert.deepEqual(calls, [
     {
@@ -546,7 +546,7 @@ test("a wedged mutation times out once and is never replayed by the Bridge clien
   });
 
   await assert.rejects(
-    client.beginLogin(),
+    client.account.beginLogin(),
     (error) =>
       error instanceof BridgeCommandTimeoutError &&
       error.command === "metawork.account.beginLogin",
@@ -563,7 +563,7 @@ test("Account refresh retry uses one explicit empty-payload command", async () =
     }),
   });
 
-  assert.deepEqual(await client.retryAccountRefresh(), {
+  assert.deepEqual(await client.account.retryRefresh(), {
     accepted: true,
     errorCode: "none",
     attemptId: null,
@@ -584,7 +584,7 @@ test("a native Workspace picker remains user-controlled instead of command-timed
     commandTimeoutMs: 5,
   });
 
-  assert.deepEqual(await client.chooseWorkspace(), { selected: false });
+  assert.deepEqual(await client.workspaces.choose(), { selected: false });
 });
 
 test("MCP native approval remains user-controlled instead of command-timed", async () => {
@@ -600,7 +600,7 @@ test("MCP native approval remains user-controlled instead of command-timed", asy
     ),
     commandTimeoutMs: 5,
   });
-  assert.deepEqual(await client.approveMcpConnection("7", "server-1"), {
+  assert.deepEqual(await client.mcp.approveConnection("7", "server-1"), {
     outcome: "cancelled",
     desiredGeneration: null,
   });
@@ -663,7 +663,7 @@ test("MCP management uses only typed revision 1 commands", async () => {
     headerNames: [],
     registration: { kind: "automatic" },
   };
-  await client.createMcpStdioServer("7", {
+  await client.mcp.createStdioServer("7", {
     displayName: "Files",
     negotiation: "modern_only",
     timeoutMs: 5000,
@@ -673,12 +673,12 @@ test("MCP management uses only typed revision 1 commands", async () => {
     environmentNames: ["TOKEN"],
   });
   assert.deepEqual(
-    await client.probeMcpHttpDraft("7", http.displayName, http.endpoint),
+    await client.mcp.probeHttpDraft("7", http.displayName, http.endpoint),
     { outcome: "redirected", endpoint: "https://mcp.example.test/connect" },
   );
   const headers = [{ name: "Authorization", value: "Bearer fixture-draft" }];
   assert.deepEqual(
-    await client.verifyAndAddMcpHttpDraft(
+    await client.mcp.verifyAndAddHttpDraft(
       "7",
       http.displayName,
       http.endpoint,
@@ -686,11 +686,11 @@ test("MCP management uses only typed revision 1 commands", async () => {
     ),
     { outcome: "failed" },
   );
-  await client.createMcpHttpServer("7", http);
-  await client.updateMcpHttpConnection("7", "server-1", http);
-  await client.renameMcpServer("7", "server-1", "Search API");
-  await client.approveMcpConnection("7", "server-1");
-  await client.captureMcpSecret(
+  await client.mcp.createHttpServer("7", http);
+  await client.mcp.updateHttpConnection("7", "server-1", http);
+  await client.mcp.renameServer("7", "server-1", "Search API");
+  await client.mcp.approveConnection("7", "server-1");
+  await client.mcp.captureSecret(
     "7",
     "server-1",
     {
@@ -698,15 +698,15 @@ test("MCP management uses only typed revision 1 commands", async () => {
     },
     "fixture-client-secret",
   );
-  await client.authorizeMcpOAuth("7", "server-1");
-  await client.cancelMcpAuthorization("oauth-op");
-  await client.setMcpServerEnabled("7", "server-1", true);
-  await client.setMcpAllowedTools("7", "server-1", ["search", "fetch"]);
-  await client.removeMcpServer("7", "server-1");
-  await client.testMcpConnection("7", "server-1");
-  await client.applyMcpConfiguration();
-  await client.applyMcpConfiguration("server-1");
-  await client.refreshMcpCatalog();
+  await client.mcp.authorizeOAuth("7", "server-1");
+  await client.mcp.cancelAuthorization("oauth-op");
+  await client.mcp.setServerEnabled("7", "server-1", true);
+  await client.mcp.setAllowedTools("7", "server-1", ["search", "fetch"]);
+  await client.mcp.removeServer("7", "server-1");
+  await client.mcp.testConnection("7", "server-1");
+  await client.mcp.applyConfiguration();
+  await client.mcp.applyConfiguration("server-1");
+  await client.mcp.refreshCatalog();
 
   assert.deepEqual(calls, [
     {
@@ -927,17 +927,17 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
     reason: null,
   });
   await client.cancelCompact("11", "19");
-  assert.deepEqual(await client.refreshWorkspaceSkillCatalog("7", "29"), {
+  assert.deepEqual(await client.workspaces.refreshSkillCatalog("7", "29"), {
     accepted: true,
     workspaceId: "7",
     reason: null,
   });
-  assert.deepEqual(await client.refreshSkillCatalog(), {
+  assert.deepEqual(await client.skills.refreshCatalog(), {
     accepted: true,
     reason: null,
   });
   assert.deepEqual(
-    await client.setSkillEnabled(
+    await client.skills.setEnabled(
       {
         scope: "project",
         workspaceId: "7",
@@ -1036,7 +1036,7 @@ test("Models recovery keeps exact CAS while retired default setters have no clie
       return { accepted: true, errorCode: "none", attemptId: null };
     }),
   });
-  assert.deepEqual(await client.resetModelsStore("41"), {
+  assert.deepEqual(await client.models.resetStore("41"), {
     accepted: true,
     errorCode: "none",
     attemptId: null,
@@ -1049,6 +1049,41 @@ test("Models recovery keeps exact CAS while retired default setters have no clie
   ]);
   assert.equal(client.selectModelsDefault, undefined);
   assert.equal(client.configureMetaskSelection, undefined);
+});
+
+test("a model's reasoning effort is set through Models and its two refusals stay distinct", async () => {
+  const calls = [];
+  const results = [
+    { accepted: true, errorCode: "none" },
+    { accepted: false, errorCode: "unavailable" },
+    { accepted: false, errorCode: "persistence_failed" },
+  ];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return results[calls.length - 1];
+    }),
+  });
+  const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  for (const expected of results)
+    assert.deepEqual(
+      await client.models.setReasoningEffort(kimi, "max"),
+      expected,
+    );
+  assert.deepEqual(calls[0], {
+    command: "metawork.models.setReasoningEffort",
+    payload: { modelRef: kimi, reasoningEffort: "max" },
+  });
+  for (const malformed of [
+    { accepted: true, errorCode: "unavailable" },
+    { accepted: false, errorCode: "custom_provider_persistence_unavailable" },
+    { accepted: true, errorCode: "none", attemptId: null },
+  ]) {
+    const rejecting = new BridgeClient({
+      bridge: bridgeWith(async () => malformed),
+    });
+    await assert.rejects(rejecting.models.setReasoningEffort(kimi, "low"));
+  }
 });
 
 test("Run wire preserves expanded UTF-8 text with JSON escapes", async () => {
@@ -1154,7 +1189,7 @@ test("input timeout and late response never resend or retarget", async () => {
   assert.equal(calls, 1);
 });
 
-test("Workbench security notifications are strict and bound to the connected document", async () => {
+test("App security notifications are strict and bound to the connected document", async () => {
   let listener;
   const client = new BridgeClient({
     bridge: {
@@ -1175,7 +1210,7 @@ test("Workbench security notifications are strict and bound to the connected doc
   await client.connect();
   const observed = [],
     rejected = [];
-  client.onWorkbenchRevision(
+  client.onAppRevision(
     (revision, epoch) => observed.push([revision, epoch]),
     (error) => rejected.push(error),
   );
@@ -1197,7 +1232,7 @@ test("Skill import commands bind targets and revisions without source authority 
   const preview = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/skill-import-preview.fixture",
+        "../frontend/src/contracts/__fixtures__/skill-import-preview.fixture",
         import.meta.url,
       ),
       "utf8",
@@ -1216,15 +1251,28 @@ test("Skill import commands bind targets and revisions without source authority 
       };
     }),
   });
-  await client.chooseSkillImport("package", {
+  await client.skills.chooseImport("package", {
     kind: "project",
     workspaceId: "1",
     workspaceEpoch: "3",
   });
-  await client.prepareSkillImport("7", "2", { kind: "personal" });
-  await client.installSkill("7", "3", "replace_directory");
-  await client.reimportSkill("8", "1", "update");
-  await client.prepareSkillImport("9", "4", null);
+  await client.skills.prepareImport("7", "2", { kind: "personal" });
+  await client.skills.install("7", "3", "replace_directory");
+  await client.skills.reimport("8", "1", "update");
+  await client.skills.prepareImport("9", "4", null);
+  const externalUninstall = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/bridge/skill_uninstall_external.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  await client.skills.uninstallExternal(
+    externalUninstall.skillId,
+    externalUninstall.expectedCatalogRevision,
+  );
   assert.deepEqual(calls, [
     {
       command: "metawork.skills.chooseImport",
@@ -1270,6 +1318,10 @@ test("Skill import commands bind targets and revisions without source authority 
     {
       command: "metawork.skills.prepareImport",
       payload: { previewId: "9", preparationRevision: "4", target: null },
+    },
+    {
+      command: "metawork.skills.uninstallExternal",
+      payload: externalUninstall,
     },
   ]);
 });
@@ -1333,7 +1385,7 @@ test("Workspace opening sends only identity and epoch and decodes shared Host re
       return response;
     }),
   });
-  assert.deepEqual(await client.openWorkspace("1", "7"), fixture.opened);
+  assert.deepEqual(await client.workspaces.open("1", "7"), fixture.opened);
   assert.deepEqual(calls, [
     {
       command: "metawork.workspaces.open",
@@ -1346,7 +1398,7 @@ test("Workspace opening sends only identity and epoch and decodes shared Host re
     "system_open_failed",
   ]) {
     response = fixture[reason];
-    assert.deepEqual(await client.openWorkspace("1", "7"), {
+    assert.deepEqual(await client.workspaces.open("1", "7"), {
       opened: false,
       reason,
     });
@@ -1364,17 +1416,17 @@ test("Workspace opening sends only identity and epoch and decodes shared Host re
   ]) {
     response = invalid;
     await assert.rejects(
-      client.openWorkspace("1", "7"),
+      client.workspaces.open("1", "7"),
       /Invalid Host contract/,
     );
   }
 });
 
 for (const [method, command] of [
-  ["removeWorkspace", "metawork.workspaces.remove"],
+  ["remove", "metawork.workspaces.remove"],
   ["removeProject", "metawork.workspaces.removeProject"],
 ])
-  test(`${method} sends exact identity and epoch and decodes shared Host results`, async () => {
+  test(`workspaces.${method} sends exact identity and epoch and decodes shared Host results`, async () => {
     const fixture = JSON.parse(
       readFileSync(
         new URL("../src/bridge/workspace_removal.fixture", import.meta.url),
@@ -1389,7 +1441,10 @@ for (const [method, command] of [
         return response;
       }),
     });
-    assert.deepEqual(await client[method]("1", "7"), fixture.accepted);
+    assert.deepEqual(
+      await client.workspaces[method]("1", "7"),
+      fixture.accepted,
+    );
     assert.deepEqual(calls, [
       {
         command,
@@ -1398,7 +1453,7 @@ for (const [method, command] of [
     ]);
     for (const result of Object.values(fixture)) {
       response = result;
-      assert.deepEqual(await client[method]("1", "7"), result);
+      assert.deepEqual(await client.workspaces[method]("1", "7"), result);
     }
     for (const invalid of [
       { ...fixture.accepted, workspaceId: "2" },
@@ -1409,7 +1464,10 @@ for (const [method, command] of [
       { ...fixture.accepted, path: "/tmp/project" },
     ]) {
       response = invalid;
-      await assert.rejects(client[method]("1", "7"), /Invalid Host contract/);
+      await assert.rejects(
+        client.workspaces[method]("1", "7"),
+        /Invalid Host contract/,
+      );
     }
   });
 
@@ -1424,7 +1482,10 @@ test("pin commands send exact targets and decode strict Host results", async () 
   });
   assert.deepEqual(await client.setTaskPinned("3", true), response);
   response = { accepted: false, workspaceId: "1", reason: "workspace_changed" };
-  assert.deepEqual(await client.setProjectPinned("1", "7", false), response);
+  assert.deepEqual(
+    await client.workspaces.setProjectPinned("1", "7", false),
+    response,
+  );
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.setPinned",
@@ -1442,7 +1503,7 @@ test("pin commands send exact targets and decode strict Host results", async () 
   );
   response = { accepted: true, workspaceId: "1", reason: "workspace_changed" };
   await assert.rejects(
-    client.setProjectPinned("1", "7", true),
+    client.workspaces.setProjectPinned("1", "7", true),
     /Invalid Host contract/,
   );
 });
@@ -1456,14 +1517,17 @@ test("MCP installation cancellation carries exact identity and strict results", 
       return result;
     }),
   });
-  assert.deepEqual(await client.cancelMcpInstallation("server-1", "7"), result);
+  assert.deepEqual(
+    await client.mcp.cancelInstallation("server-1", "7"),
+    result,
+  );
   assert.deepEqual(calls[0], {
     command: "metawork.mcp.cancelInstallation",
     payload: { serverId: "server-1", installationRevision: "7" },
   });
   result = { outcome: "saved", desiredGeneration: "9", secret: "unexpected" };
   await assert.rejects(
-    client.cancelMcpInstallation("server-1", "7"),
+    client.mcp.cancelInstallation("server-1", "7"),
     /Invalid Host contract/,
   );
 });

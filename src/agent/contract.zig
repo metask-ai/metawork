@@ -108,6 +108,7 @@ pub const InputPart = multimodal.InputPart;
 pub const InstructionDocument = surface.InstructionDocument;
 pub const Instructions = surface.Instructions;
 pub const InstructionsApplied = surface.InstructionsApplied;
+pub const ReasoningEffort = surface.ReasoningEffort;
 pub const max_instruction_path_bytes = surface.max_instruction_path_bytes;
 pub const max_instruction_text_bytes = surface.max_instruction_text_bytes;
 pub const validateInstructions = surface.validateInstructions;
@@ -141,11 +142,12 @@ pub const ModelError = control.ModelError;
 pub const EnvironmentFault = control.EnvironmentFault;
 pub const OwnedCoreEvent = event_pump.OwnedCoreEvent;
 pub const PendingUiRequest = surface.PendingUiRequest;
+pub const PermissionFacts = surface.PermissionFacts;
+pub const permission_facts = surface.permission_facts;
 pub const PermissionCallbackOutcome = sdk.protocol.PermissionCallbackOutcome;
 pub const PermissionChoice = sdk.protocol.PermissionChoice;
 pub const PermissionDecision = sdk.protocol.PermissionDecision;
 pub const PermissionDecisionSource = sdk.protocol.PermissionDecisionSource;
-pub const PermissionInteraction = surface.PermissionInteraction;
 pub const PermissionMode = control.PermissionMode;
 pub const PermissionModeUpdate = surface.PermissionModeUpdate;
 pub const PermissionProvenance = sdk.protocol.PermissionProvenance;
@@ -197,4 +199,5 @@ test {
     _ = generate_image;
     _ = generate_video;
     _ = mcp_install;
+    _ = read_office;
 }

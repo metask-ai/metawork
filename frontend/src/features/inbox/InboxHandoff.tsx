@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { BridgeClient } from "../../bridge/client.ts";
+import type { BridgeClient } from "../../services/client.ts";
 import type {
   HandoffSource,
   HandoffSessions,
@@ -15,7 +15,7 @@ import type {
   InboxTaskView,
   TaskSummary,
   WorkspaceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Menu } from "../../components/ui/menu.tsx";

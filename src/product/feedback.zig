@@ -17,13 +17,20 @@ pub const Limits = struct {
     pub const crash_bytes = 8 * 1024;
     /// A staged transcript; larger sessions are exported, not uploaded.
     pub const transcript_bytes = 32 * 1024 * 1024;
+    /// One request the service accepts.
+    pub const upload_bytes = 64 * 1024 * 1024;
+    /// Kept free in a request for the report, its framing and the headers.
+    pub const upload_reserve = 256 * 1024;
 };
 
 pub const Kind = enum { suggestion, @"error", bug };
 
 /// Where an error report's diagnostics came from. Every field is a closed
 /// identifier or a number: no message text and no conversation content.
-pub const Source = enum { run, connection, crash };
+/// `crash` is a previous run whose fault was recorded; `abnormal_exit` is
+/// one that ended without a clean exit and without a fault record, such as
+/// a process the system killed.
+pub const Source = enum { run, connection, crash, abnormal_exit };
 
 pub const Diagnostics = struct {
     source: Source,
@@ -44,12 +51,43 @@ pub const Environment = struct {
     abi_revision: u32,
 };
 
+/// What a report the user sends is about, as identifiers only.
+pub const Subject = struct {
+    /// This launch's log session, which every log line names.
+    log_session: ?[]const u8 = null,
+    task_id: ?u64 = null,
+    run_id: ?u64 = null,
+};
+
+/// Why a report the user sends carries no logs. It is sent all the same.
+pub const LogsOmitted = enum {
+    /// This launch has no log directory.
+    unavailable,
+    /// The directory or a file in it could not be read.
+    unreadable,
+    /// Even the files being written do not fit the report.
+    too_large,
+    /// There was no memory to pack them.
+    failed,
+};
+
+pub const Logs = union(enum) {
+    /// `complete` is false when a process did not finish writing its log in
+    /// time, so its last records may be missing.
+    attached: struct { complete: bool },
+    omitted: LogsOmitted,
+};
+
 pub const Report = struct {
     kind: Kind,
     description: []const u8,
     environment: Environment,
     model: ?[]const u8 = null,
     diagnostics: ?Diagnostics = null,
+    subject: Subject = .{},
+    /// Only a report the user sends carries logs; null for one MetaWork
+    /// sends on its own.
+    logs: ?Logs = null,
 };
 
 /// One Renderer request: upload the report, or save it as a local archive
@@ -67,7 +105,29 @@ pub const Submission = struct {
     diagnostics: ?Diagnostics = null,
     key: []const u8,
     transcript_bytes: ?u64 = null,
+    /// The previous run's crash summary, which only an automatic report
+    /// carries.
     crash: bool = false,
+    /// Sent by MetaWork on its own, under the user's automatic reporting
+    /// setting: no account, no logs, no session and no description.
+    automatic: bool = false,
+    /// The Task, and Run, the user reported from.
+    task_id: ?u64 = null,
+    run_id: ?u64 = null,
+
+    /// Whether these fields belong together. An automatic report carries
+    /// closed diagnostics or the crash summary and nothing the user wrote or
+    /// chose; a crash summary goes only that way.
+    pub fn coherent(self: Submission) bool {
+        if (self.run_id != null and self.task_id == null) return false;
+        if (self.crash and !self.automatic) return false;
+        // Only the Host reports a previous run that did not exit cleanly.
+        if (self.diagnostics) |diagnostics| if (diagnostics.source == .crash or diagnostics.source == .abnormal_exit) return false;
+        if (!self.automatic) return true;
+        return self.delivery == .upload and self.kind == .@"error" and self.description.len == 0 and
+            self.transcript_bytes == null and self.task_id == null and
+            (self.crash or self.diagnostics != null);
+    }
 };
 
 pub const Attachment = struct {
@@ -77,6 +137,7 @@ pub const Attachment = struct {
 
 pub const transcript_name = "transcript.jsonl";
 pub const crash_name = "crash.txt";
+pub const logs_name = "logs.zip";
 
 /// The characters the service accepts in `product`, `version` and
 /// `session_id`. Diagnostics identifiers use the same set.
@@ -105,6 +166,8 @@ pub fn validate(report: Report) ValidationError!void {
         return error.InvalidReport;
     if (report.kind != .@"error" and std.mem.trim(u8, report.description, " \t\r\n").len == 0) return error.InvalidReport;
     if (report.model) |model| if (!validToken(model, Limits.token_bytes)) return error.InvalidReport;
+    if (report.subject.log_session) |session| if (!validToken(session, Limits.token_bytes)) return error.InvalidReport;
+    if (report.subject.run_id != null and report.subject.task_id == null) return error.InvalidReport;
     const diagnostics = report.diagnostics orelse return;
     if (report.kind == .suggestion) return error.InvalidReport;
     for ([_]?[]const u8{ diagnostics.category, diagnostics.code }) |value|
@@ -140,6 +203,32 @@ fn writeReport(writer: *std.Io.Writer, report: Report) std.Io.Writer.Error!void 
     if (report.model) |model| {
         try json.objectField("model");
         try json.write(model);
+    }
+    if (report.subject.log_session) |session| {
+        try json.objectField("log_session");
+        try json.write(session);
+    }
+    inline for (.{ "task_id", "run_id" }) |field| if (@field(report.subject, field)) |id| {
+        var digits: [20]u8 = undefined;
+        try json.objectField(field);
+        try json.write(std.fmt.bufPrint(&digits, "{d}", .{id}) catch unreachable);
+    };
+    if (report.logs) |logs| {
+        try json.objectField("logs");
+        try json.beginObject();
+        try json.objectField("state");
+        try json.write(@tagName(logs));
+        switch (logs) {
+            .attached => |attached| {
+                try json.objectField("complete");
+                try json.write(attached.complete);
+            },
+            .omitted => |reason| {
+                try json.objectField("reason");
+                try json.write(@tagName(reason));
+            },
+        }
+        try json.endObject();
     }
     try json.endObject();
     if (report.diagnostics) |diagnostics| {
@@ -243,38 +332,139 @@ pub fn archive(allocator: std.mem.Allocator, report_json: []const u8, attachment
         if (entry.bytes.len > std.math.maxInt(u32) or output.written().len > std.math.maxInt(u32)) return error.ArchiveTooLarge;
         offset.* = @intCast(output.written().len);
         crc.* = std.hash.Crc32.hash(entry.bytes);
-        writeHeader(writer, 0x04034b50, entry, crc.*, null) catch return error.OutOfMemory;
+        writeHeader(writer, local_header, .stored(entry, crc.*), null) catch return error.OutOfMemory;
         writer.writeAll(entry.bytes) catch return error.OutOfMemory;
     }
     const directory_start = output.written().len;
     for (entries.items, offsets, crcs) |entry, offset, crc|
-        writeHeader(writer, 0x02014b50, entry, crc, offset) catch return error.OutOfMemory;
+        writeHeader(writer, central_header, .stored(entry, crc), offset) catch return error.OutOfMemory;
     const directory_end = output.written().len;
     if (directory_end > std.math.maxInt(u32)) return error.ArchiveTooLarge;
-    const count: u16 = @intCast(entries.items.len);
-    writer.writeInt(u32, 0x06054b50, .little) catch return error.OutOfMemory;
-    for ([_]u16{ 0, 0, count, count }) |value| writer.writeInt(u16, value, .little) catch return error.OutOfMemory;
-    writer.writeInt(u32, @intCast(directory_end - directory_start), .little) catch return error.OutOfMemory;
-    writer.writeInt(u32, @intCast(directory_start), .little) catch return error.OutOfMemory;
-    writer.writeInt(u16, 0, .little) catch return error.OutOfMemory;
+    writeEnd(writer, entries.items.len, directory_start, directory_end) catch return error.OutOfMemory;
     return output.toOwnedSlice();
 }
 
-fn writeHeader(writer: *std.Io.Writer, signature: u32, entry: Attachment, crc: u32, central_offset: ?u32) std.Io.Writer.Error!void {
-    const size: u32 = @intCast(entry.bytes.len);
+/// `logs.zip`: log files added one after another and compressed through
+/// one compressor straight into the zip. Adding stops with TooLarge once
+/// the finished zip would pass `limit`.
+pub const LogZip = struct {
+    const flate = std.compress.flate;
+    const Entry = struct { header: ZipHeader, offset: u32 };
+
+    allocator: std.mem.Allocator,
+    limit: u64,
+    output: std.Io.Writer.Allocating,
+    window: []u8,
+    compressor: *flate.Compress,
+    entries: std.ArrayList(Entry) = .empty,
+    /// The central directory and end record still to be written.
+    trailer: u64 = end_record_bytes,
+
+    pub fn init(allocator: std.mem.Allocator, limit: u64) std.mem.Allocator.Error!LogZip {
+        var output = try std.Io.Writer.Allocating.initCapacity(allocator, 64 * 1024);
+        errdefer output.deinit();
+        const window = try allocator.alloc(u8, flate.max_window_len);
+        errdefer allocator.free(window);
+        return .{ .allocator = allocator, .limit = limit, .output = output, .window = window, .compressor = try allocator.create(flate.Compress) };
+    }
+
+    pub fn deinit(self: *LogZip) void {
+        for (self.entries.items) |entry| self.allocator.free(entry.header.name);
+        self.entries.deinit(self.allocator);
+        self.allocator.destroy(self.compressor);
+        self.allocator.free(self.window);
+        self.output.deinit();
+    }
+
+    pub fn add(self: *LogZip, name: []const u8, bytes: []const u8) (error{TooLarge} || std.mem.Allocator.Error)!void {
+        if (bytes.len > std.math.maxInt(u32) or name.len > std.math.maxInt(u16) or
+            self.entries.items.len == std.math.maxInt(u16) or self.output.written().len > std.math.maxInt(u32))
+            return error.TooLarge;
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        const offset = self.output.written().len;
+        const writer = &self.output.writer;
+        // The CRC and the sizes are filled in once the file is compressed.
+        var header: ZipHeader = .{ .name = owned, .deflated = true, .crc = 0, .compressed = 0, .size = 0 };
+        writeHeader(writer, local_header, header, null) catch return error.OutOfMemory;
+        const start = self.output.written().len;
+        self.compressor.* = flate.Compress.init(writer, self.window, .raw, .default) catch return error.OutOfMemory;
+        self.compressor.writer.writeAll(bytes) catch return error.OutOfMemory;
+        self.compressor.finish() catch return error.OutOfMemory;
+        const compressed = self.output.written().len - start;
+        const trailer = self.trailer + central_header_bytes + name.len;
+        if (self.output.written().len + trailer > self.limit or compressed > std.math.maxInt(u32)) return error.TooLarge;
+        header.crc = std.hash.Crc32.hash(bytes);
+        header.compressed = @intCast(compressed);
+        header.size = @intCast(bytes.len);
+        const local = self.output.written()[offset..];
+        std.mem.writeInt(u32, local[14..18], header.crc, .little);
+        std.mem.writeInt(u32, local[18..22], header.compressed, .little);
+        std.mem.writeInt(u32, local[22..26], header.size, .little);
+        self.entries.appendAssumeCapacity(.{ .header = header, .offset = @intCast(offset) });
+        self.trailer = trailer;
+    }
+
+    /// The finished zip, which the caller frees.
+    pub fn finish(self: *LogZip) (error{TooLarge} || std.mem.Allocator.Error)![]u8 {
+        const writer = &self.output.writer;
+        const directory_start = self.output.written().len;
+        for (self.entries.items) |entry|
+            writeHeader(writer, central_header, entry.header, entry.offset) catch return error.OutOfMemory;
+        const directory_end = self.output.written().len;
+        if (directory_end > std.math.maxInt(u32)) return error.TooLarge;
+        writeEnd(writer, self.entries.items.len, directory_start, directory_end) catch return error.OutOfMemory;
+        return self.output.toOwnedSlice();
+    }
+};
+
+/// The room left for `logs.zip` in one request of at most `limit` bytes
+/// beside the report and the other attachments.
+pub fn logRoom(limit: u64, other_attachments: u64) u64 {
+    return limit -| Limits.upload_reserve -| other_attachments;
+}
+
+const local_header = 0x04034b50;
+const central_header = 0x02014b50;
+const central_header_bytes = 46;
+const end_record_bytes = 22;
+
+const ZipHeader = struct {
+    name: []const u8,
+    deflated: bool = false,
+    crc: u32,
+    compressed: u32,
+    size: u32,
+
+    fn stored(entry: Attachment, crc: u32) ZipHeader {
+        const size: u32 = @intCast(entry.bytes.len);
+        return .{ .name = entry.name, .crc = crc, .compressed = size, .size = size };
+    }
+};
+
+fn writeHeader(writer: *std.Io.Writer, signature: u32, header: ZipHeader, central_offset: ?u32) std.Io.Writer.Error!void {
     try writer.writeInt(u32, signature, .little);
     if (central_offset != null) try writer.writeInt(u16, 20, .little);
-    // Version needed, UTF-8 names, stored, no timestamp.
-    for ([_]u16{ 20, 0x0800, 0, 0, 0x21 }) |value| try writer.writeInt(u16, value, .little);
-    for ([_]u32{ crc, size, size }) |value| try writer.writeInt(u32, value, .little);
-    try writer.writeInt(u16, @intCast(entry.name.len), .little);
+    // Version needed, UTF-8 names, stored or deflated, no timestamp.
+    for ([_]u16{ 20, 0x0800, if (header.deflated) 8 else 0, 0, 0x21 }) |value| try writer.writeInt(u16, value, .little);
+    for ([_]u32{ header.crc, header.compressed, header.size }) |value| try writer.writeInt(u32, value, .little);
+    try writer.writeInt(u16, @intCast(header.name.len), .little);
     try writer.writeInt(u16, 0, .little);
     if (central_offset) |offset| {
         for ([_]u16{ 0, 0, 0 }) |value| try writer.writeInt(u16, value, .little);
         try writer.writeInt(u32, 0, .little);
         try writer.writeInt(u32, offset, .little);
     }
-    try writer.writeAll(entry.name);
+    try writer.writeAll(header.name);
+}
+
+fn writeEnd(writer: *std.Io.Writer, count: usize, directory_start: usize, directory_end: usize) std.Io.Writer.Error!void {
+    try writer.writeInt(u32, 0x06054b50, .little);
+    for ([_]u16{ 0, 0, @intCast(count), @intCast(count) }) |value| try writer.writeInt(u16, value, .little);
+    try writer.writeInt(u32, @intCast(directory_end - directory_start), .little);
+    try writer.writeInt(u32, @intCast(directory_start), .little);
+    try writer.writeInt(u16, 0, .little);
 }
 
 const testing = std.testing;
@@ -344,14 +534,14 @@ test "feedback classifies the service answer" {
 }
 
 test "feedback archive is a stored zip the standard reader extracts" {
-    const zip = try archive(testing.allocator, "{\"kind\":\"bug\"}", &.{
+    const bundle = try archive(testing.allocator, "{\"kind\":\"bug\"}", &.{
         .{ .name = transcript_name, .bytes = "{\"role\":\"user\",\"blocks\":[]}\n" },
         .{ .name = crash_name, .bytes = "\x00\x01\x02" },
     });
-    defer testing.allocator.free(zip);
+    defer testing.allocator.free(bundle);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle.zip", .data = zip });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle.zip", .data = bundle });
     try tmp.dir.createDir(testing.io, "out", .default_dir);
     var out = try tmp.dir.openDir(testing.io, "out", .{});
     defer out.close(testing.io);
@@ -363,4 +553,115 @@ test "feedback archive is a stored zip the standard reader extracts" {
     var read_buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("{\"kind\":\"bug\"}", try out.readFile(testing.io, "report.json", &read_buffer));
     try testing.expectEqualStrings("\x00\x01\x02", try out.readFile(testing.io, "files/crash.txt", &read_buffer));
+}
+
+test "a report the user sends names the launch, the Task and Run, and what became of the logs" {
+    const attached = try encodeReport(testing.allocator, .{
+        .kind = .bug,
+        .description = "wrong file",
+        .environment = test_environment,
+        .subject = .{ .log_session = "0123456789abcdef0123456789abcdef", .task_id = 3, .run_id = 7 },
+        .logs = .{ .attached = .{ .complete = false } },
+    });
+    defer testing.allocator.free(attached);
+    try testing.expect(std.mem.indexOf(u8, attached, "\"abi_revision\":31,\"log_session\":\"0123456789abcdef0123456789abcdef\",\"task_id\":\"3\",\"run_id\":\"7\",\"logs\":{\"state\":\"attached\",\"complete\":false}}") != null);
+    const omitted = try encodeReport(testing.allocator, .{
+        .kind = .suggestion,
+        .description = "more themes",
+        .environment = test_environment,
+        .logs = .{ .omitted = .unreadable },
+    });
+    defer testing.allocator.free(omitted);
+    try testing.expect(std.mem.indexOf(u8, omitted, "\"logs\":{\"state\":\"omitted\",\"reason\":\"unreadable\"}}") != null);
+    try testing.expect(std.mem.indexOf(u8, omitted, "task_id") == null);
+    const run_without_task: Report = .{ .kind = .bug, .description = "x", .environment = test_environment, .subject = .{ .run_id = 7 } };
+    try testing.expectError(error.InvalidReport, encodeReport(testing.allocator, run_without_task));
+    const free_session: Report = .{ .kind = .bug, .description = "x", .environment = test_environment, .subject = .{ .log_session = "a b" } };
+    try testing.expectError(error.InvalidReport, encodeReport(testing.allocator, free_session));
+}
+
+test "an automatic report carries closed diagnostics or the crash summary and nothing the user chose" {
+    const key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
+    const run_error: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .@"error", .description = "", .key = key, .automatic = true, .diagnostics = .{ .source = .run } };
+    try testing.expect(run_error.coherent());
+    const crash: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .@"error", .description = "", .key = key, .automatic = true, .crash = true };
+    try testing.expect(crash.coherent());
+    var changed = run_error;
+    changed.description = "words";
+    try testing.expect(!changed.coherent());
+    changed = run_error;
+    changed.transcript_bytes = 10;
+    try testing.expect(!changed.coherent());
+    changed = run_error;
+    changed.task_id = 3;
+    try testing.expect(!changed.coherent());
+    changed = run_error;
+    changed.delivery = .archive;
+    try testing.expect(!changed.coherent());
+    changed = run_error;
+    changed.diagnostics = null;
+    try testing.expect(!changed.coherent());
+    // Only the Host reports a crash or an abnormal exit.
+    changed = run_error;
+    changed.diagnostics = .{ .source = .abnormal_exit };
+    try testing.expect(!changed.coherent());
+    // The crash summary goes only automatically, and a Run needs its Task.
+    var user: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .bug, .description = "x", .key = key, .task_id = 3, .run_id = 7 };
+    try testing.expect(user.coherent());
+    user.crash = true;
+    try testing.expect(!user.coherent());
+    user.crash = false;
+    user.task_id = null;
+    try testing.expect(!user.coherent());
+}
+
+fn extractTo(dir: std.Io.Dir, bytes: []const u8) !void {
+    try dir.writeFile(testing.io, .{ .sub_path = "bundle.zip", .data = bytes });
+    try dir.createDir(testing.io, "out", .default_dir);
+    var out = try dir.openDir(testing.io, "out", .{});
+    defer out.close(testing.io);
+    const file = try dir.openFile(testing.io, "bundle.zip", .{});
+    defer file.close(testing.io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(testing.io, &buffer);
+    try std.zip.extract(out, &reader, .{});
+}
+
+test "log files go into logs.zip in the order given, compressed through one compressor" {
+    const newest = "{\"event\":\"app.started\"}\n" ** 200;
+    const older = "{\"event\":\"app.exited\"}\n" ** 50;
+    var logs = try LogZip.init(testing.allocator, 1024 * 1024);
+    defer logs.deinit();
+    try logs.add("ui.log", newest);
+    try logs.add("execution.8.log", "");
+    try logs.add("ui.1765000000000.42.0.log", older);
+    const bytes = try logs.finish();
+    defer testing.allocator.free(bytes);
+    try testing.expect(bytes.len < newest.len / 4);
+    // Entries keep their order in the zip.
+    const first = std.mem.indexOf(u8, bytes, "ui.log").?;
+    const second = std.mem.indexOf(u8, bytes, "execution.8.log").?;
+    const third = std.mem.indexOf(u8, bytes, "ui.1765000000000.42.0.log").?;
+    try testing.expect(first < second and second < third);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try extractTo(tmp.dir, bytes);
+    const extracted = try tmp.dir.readFileAlloc(testing.io, "out/ui.log", testing.allocator, .unlimited);
+    defer testing.allocator.free(extracted);
+    try testing.expectEqualStrings(newest, extracted);
+    var buffer: [2048]u8 = undefined;
+    try testing.expectEqualStrings(older, try tmp.dir.readFile(testing.io, "out/ui.1765000000000.42.0.log", &buffer));
+    try testing.expectEqualStrings("", try tmp.dir.readFile(testing.io, "out/execution.8.log", &buffer));
+}
+
+test "logs.zip stops at its limit, which leaves room for the report and its other files" {
+    var logs = try LogZip.init(testing.allocator, 256);
+    defer logs.deinit();
+    try logs.add("ui.log", "small\n");
+    var noise: [4096]u8 = undefined;
+    var prng: std.Random.DefaultPrng = .init(7);
+    prng.random().bytes(&noise);
+    try testing.expectError(error.TooLarge, logs.add("ui.1.1.0.log", &noise));
+    try testing.expectEqual(@as(u64, 10 * 1024 * 1024), logRoom(64 * 1024 * 1024, 54 * 1024 * 1024 - Limits.upload_reserve));
+    try testing.expectEqual(@as(u64, 0), logRoom(64 * 1024 * 1024, 64 * 1024 * 1024));
 }

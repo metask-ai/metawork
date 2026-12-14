@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { UpdateView } from "../../bridge/contracts.ts";
+import type { UpdateView } from "../../contracts/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 
 type UpdateAction =

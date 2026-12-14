@@ -12,10 +12,12 @@ import {
 
 import type {
   MediaTarget,
+  ReasoningEffort,
+  ReasoningEffortChoice,
   SkillCatalogView,
   TaskView,
-} from "../../bridge/contracts.ts";
-import { maxPreviewImageBytes } from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
+import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
 import { Composer } from "../../components/ai/index.ts";
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -183,6 +185,9 @@ export function ComposerFooter({
   onConfirmAccess,
   onSelectWorkspace,
   onSelectModel,
+  reasoningEffort = null,
+  reasoningEffortPending = false,
+  onSelectReasoningEffort,
 }: {
   contextHeader?: ReactNode;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -264,6 +269,9 @@ export function ComposerFooter({
   onConfirmAccess: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
   onSelectModel: (id: string) => void;
+  reasoningEffort?: ReasoningEffortChoice | null;
+  reasoningEffortPending?: boolean;
+  onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
   const { t } = useI18n();
   const [referenceScope, setReferenceScope] = useState<string | null>(null);
@@ -1134,6 +1142,9 @@ export function ComposerFooter({
                     pending={modelSelectionPending}
                     contextTitle={modelContextTitle}
                     onSelect={onSelectModel}
+                    reasoningEffort={reasoningEffort}
+                    reasoningEffortPending={reasoningEffortPending}
+                    onSelectReasoningEffort={onSelectReasoningEffort}
                   />
                 </span>
               )}

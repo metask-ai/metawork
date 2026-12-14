@@ -1,14 +1,14 @@
-import { decodeProductStateFixture as decodeWorkbenchSnapshot } from "./test-support/decode-product-state-fixture.mjs";
+import { decodeProductStateFixture as decodeAppSnapshot } from "./test-support/decode-product-state-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { TaskApprovalRequests } from "../frontend/src/features/approvals/mode-state.ts";
-import { decodeTaskApprovalModeResult } from "../frontend/src/bridge/decode-contracts.ts";
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
+import { decodeTaskApprovalModeResult } from "../frontend/src/contracts/decode-contracts.ts";
+import { BridgeClient } from "../frontend/src/services/client.ts";
 const fixture = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -238,7 +238,7 @@ test("approval command is strict, identity-bound and transports the two exact CA
     },
   });
   assert.equal(
-    (await client.setApprovalMode("3", "auto_review", "7", "1"))
+    (await client.tasks.setApprovalMode("3", "auto_review", "7", "1"))
       .approvalRevision,
     "2",
   );
@@ -265,7 +265,7 @@ test("approval command is strict, identity-bound and transports the two exact CA
 });
 
 test("strict Snapshot preserves approval availability, operation and terminal truth", () => {
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(fixture));
+  assert.doesNotThrow(() => decodeAppSnapshot(fixture));
   const pending = snapshot(
     task({
       availableApprovalModes: [],
@@ -276,7 +276,7 @@ test("strict Snapshot preserves approval availability, operation and terminal tr
       },
     }),
   );
-  assert.doesNotThrow(() => decodeWorkbenchSnapshot(pending));
+  assert.doesNotThrow(() => decodeAppSnapshot(pending));
   for (const mutate of [
     (t) => {
       delete t.approvalRevision;
@@ -305,6 +305,6 @@ test("strict Snapshot preserves approval availability, operation and terminal tr
   ]) {
     const invalid = structuredClone(pending);
     mutate(invalid.tasks[0]);
-    assert.throws(() => decodeWorkbenchSnapshot(invalid));
+    assert.throws(() => decodeAppSnapshot(invalid));
   }
 });

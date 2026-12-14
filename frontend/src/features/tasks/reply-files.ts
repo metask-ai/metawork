@@ -7,14 +7,14 @@ import type {
   FileTarget,
   TaskView,
   WorkspaceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import type {
   FileMenuAction,
   FileMenuOutcome,
   MenuFile,
 } from "../../components/FileMenu.tsx";
 import type { MessageId } from "../../i18n/context.ts";
-import { findRunFileReference } from "../../workbench/run-file-references.ts";
+import { findRunFileReference } from "../../stores/run-file-references.ts";
 /** `edit_reported`: it failed, and the Composer already says why. */
 export type FileReferenceResult =
   "edit_prepared" | "cancelled" | "edit_reported" | "edit_unavailable";

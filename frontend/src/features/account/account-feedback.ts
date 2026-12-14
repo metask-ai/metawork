@@ -1,4 +1,4 @@
-import type { AccountView } from "../../bridge/contracts.ts";
+import type { AccountView } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 import { accountErrorMessageId } from "../../i18n/account-error.ts";
 

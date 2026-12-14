@@ -9,9 +9,12 @@ const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
 const task_state = @import("product_task_state");
+const terminal_rules = @import("product_task_terminal");
 pub const security = @import("history_security.zig");
+pub const relocation = @import("history_relocation.zig");
 test {
     _ = security;
+    _ = relocation;
 }
 
 /// Callback-scoped text buffer used while reconstructing Task history. The
@@ -77,6 +80,9 @@ pub const Candidate = struct {
     preserved: PreservedFrames = .{},
     token: ?CommitToken = null,
     failure: ?ValidationFailure = null,
+    /// Output: the rows the store holds once this candidate is written. For
+    /// diagnostics only.
+    rows: usize = 0,
 };
 
 /// Used only by existing cross-thread history jobs, not synchronous commits.
@@ -148,7 +154,10 @@ test "owned history job input does not alias its source" {
     try std.testing.expectEqualStrings("source field", owned.candidate.value.failures[0].reason);
 }
 
-pub const CredentialStatus = struct { epoch: u64, ready: bool, restore_failed: bool = false };
+/// What a credential sync found. `ready` is null when a write or readback
+/// holds the store: whether it is ready is not known now; the holder scrubs
+/// before it releases, and the next sync reads what it found.
+pub const CredentialStatus = struct { epoch: u64, ready: ?bool, restore_failed: bool = false };
 pub const CredentialScrub = struct {
     context: ?*anyopaque = null,
     apply_fn: ?*const fn (?*anyopaque, []const u8) bool = null,
@@ -644,10 +653,67 @@ pub const StateWire = struct {
     next_workspace_recent_order: u64,
     next_task_id: u64,
     next_task_recent_order: u64,
+    /// The lowest Task number whose blob directories this history owns.
+    /// Lower numbers name directories an earlier history of the same data
+    /// directory wrote; nothing here deletes them. A history from before the
+    /// floor existed owns every number, as it always did.
+    owned_task_floor: u64 = 1,
     workspaces: []WorkspaceWire,
     tasks: []TaskWire,
     failures: []TaskFailureWire = &.{},
 };
+
+/// The floor of a history that cannot prove any number free.
+pub const no_owned_tasks: u64 = std.math.maxInt(u64);
+
+/// The lowest Task number that nothing in the data directory still claims.
+/// Blob directories and schedule records outlive the history that numbered
+/// them, so a number they hold is never handed out again.
+pub const TaskNumberReservation = struct {
+    /// The lowest number every source read so far leaves free. Saturates:
+    /// a claim at the top of the range leaves no number to allocate.
+    next: u64 = 1,
+    /// Every source that can hold a blob directory was read.
+    complete: bool = true,
+
+    /// `highest` is the highest number the source claims, 0 for none, or
+    /// null when the source could not be read.
+    pub fn claim(self: *TaskNumberReservation, highest: ?u64) void {
+        const value = highest orelse {
+            self.complete = false;
+            return;
+        };
+        self.next = @max(self.next, value +| 1);
+    }
+
+    /// The floor of a history that starts now: every claimed number stays
+    /// with whoever claimed it. With a source unread no number is provably
+    /// free, so the new history owns none.
+    pub fn newHistoryFloor(self: TaskNumberReservation) u64 {
+        return if (self.complete) self.next else no_owned_tasks;
+    }
+};
+
+test "a Task number reservation keeps every claimed number and owns nothing it could not read" {
+    var reservation: TaskNumberReservation = .{};
+    try std.testing.expectEqual(@as(u64, 1), reservation.newHistoryFloor());
+    reservation.claim(0);
+    reservation.claim(41);
+    reservation.claim(7);
+    try std.testing.expectEqual(@as(u64, 42), reservation.next);
+    try std.testing.expectEqual(@as(u64, 42), reservation.newHistoryFloor());
+    reservation.claim(null);
+    try std.testing.expectEqual(@as(u64, 42), reservation.next);
+    try std.testing.expectEqual(no_owned_tasks, reservation.newHistoryFloor());
+
+    // A claim at the top of the range is kept, not wrapped: nothing is left
+    // to allocate rather than reusing a number.
+    var top: TaskNumberReservation = .{};
+    top.claim(std.math.maxInt(u64) - 1);
+    try std.testing.expectEqual(std.math.maxInt(u64), top.next);
+    top.claim(std.math.maxInt(u64));
+    try std.testing.expectEqual(std.math.maxInt(u64), top.next);
+}
 
 /// Original frames carried beside the understood history. They are never part
 /// of `StateWire`: this build cannot model them, it only writes them back.
@@ -693,6 +759,13 @@ pub const RecoveredState = struct {
     dropped_workspaces: usize = 0,
     dropped_tasks: usize = 0,
     degraded: bool = false,
+    /// A record was dropped without its Task number kept anywhere: the
+    /// recovered history cannot name every Task it held.
+    lost_records: bool = false,
+    /// Where the data root moved as a whole, oldest move first. The paths
+    /// history keeps already follow; readers resolve the old paths that the
+    /// conversation and AgentCore keep through these.
+    relocations: []const relocation.Relocation = &.{},
 
     pub fn deinit(self: *@This()) void {
         const allocator = self.arena.child_allocator;
@@ -761,6 +834,8 @@ pub const TaskWire = struct {
     input_submissions: []InputSubmissionWire = &.{},
     compacts: []CompactWire,
     ui_history: []UiRecordWire,
+    /// Remembered answers of this Task, in creation order.
+    permission_grants: []PermissionGrantWire = &.{},
     checkpoint: ?CheckpointWire = null,
     checkpoint_anchor: []const u8 = "none",
     checkpoint_attempt: []const u8 = "none",
@@ -948,10 +1023,7 @@ pub const EnvironmentFaultWire = struct {
     }
 
     fn toRecord(self: EnvironmentFaultWire) error{Invalid}!agent.EnvironmentFault {
-        const limit = agent.EnvironmentFault.text_bytes;
-        if (self.tool.len == 0 or self.tool.len > limit or self.code.len > limit or
-            !std.unicode.utf8ValidateSlice(self.tool) or !std.unicode.utf8ValidateSlice(self.code))
-            return error.Invalid;
+        if (!terminal_rules.faultTextsLegal(self.tool, self.code)) return error.Invalid;
         // Restored as AgentCore's own breaker observation: it ended the Run.
         return .init(self.tool, self.code, 1, 1);
     }
@@ -1279,6 +1351,10 @@ pub const ReviewWire = struct {
     outcome: []const u8,
     cause: ?[]const u8,
     reason: ?[]const u8,
+    /// How long the request was under review; absent before version 28.
+    duration_ms: ?u64 = null,
+    /// What the reviewer's model reported using; absent when it never replied.
+    usage: ?UsageWire = null,
 };
 
 pub const UiRecordWire = struct {
@@ -1298,7 +1374,29 @@ pub const UiRecordWire = struct {
     review_reason: ?[]const u8 = null,
     review: ?ReviewWire = null,
     review_authority: ?task_state.UiRecord.ReviewAuthority = null,
+    grant_id: ?u64 = null,
+    policy_basis: ?[]const u8 = null,
 };
+
+/// One remembered answer. `schema` is the rule schema of the record.
+pub const PermissionGrantWire = struct {
+    schema: u8,
+    id: u64,
+    effect: []const u8,
+    kind: []const u8,
+    tool_namespace: []const u8,
+    tool_name: []const u8,
+    tool_binding: []const u8,
+    key: []const u8,
+    /// The sensitive place of a `sensitive_read`; null for other kinds.
+    place: ?[]const u8 = null,
+    /// The access a `sensitive_read` covers; null for other kinds.
+    access: ?[]const u8 = null,
+    run_id: u64,
+    request_id: u64,
+};
+
+pub const permission_grant_schema: u8 = 1;
 
 pub const PermissionSummaryWire = struct {
     request_id: []const u8,
@@ -1364,6 +1462,7 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
         allocator.free(task.runs);
         allocator.free(task.compacts);
         allocator.free(task.ui_history);
+        allocator.free(task.permission_grants);
         if (task.checkpoint) |checkpoint|
             allocator.free(@constCast(checkpoint.blob.digest));
     }
@@ -1472,12 +1571,21 @@ pub fn projectTask(
             .state = @tagName(record.state),
             .after_output_count = record.after_output_count,
             .answered_by = if (record.answered_by) |source| @tagName(source) else null,
+            .grant_id = record.grant_id,
+            .policy_basis = if (record.policy_basis) |basis| @tagName(basis) else null,
             .review_reason = record.reviewReason(),
             .review_authority = record.review_authority,
             .review = if (record.review) |*review| .{
                 .outcome = @tagName(review.outcome),
                 .cause = if (review.cause) |cause| @tagName(cause) else null,
                 .reason = review.reasonText(),
+                .duration_ms = review.duration_ms,
+                .usage = if (review.usage) |usage| .{
+                    .input_tokens = usage.input_tokens,
+                    .output_tokens = usage.output_tokens,
+                    .cache_read_input_tokens = usage.cache_read_input_tokens,
+                    .cache_creation_input_tokens = usage.cache_creation_input_tokens,
+                } else null,
             } else null,
             .detail = record.detailSlice(),
             .item_count = record.item_count,
@@ -1513,6 +1621,23 @@ pub fn projectTask(
         };
         submission_index += 1;
     }
+
+    const grants = try allocator.alloc(PermissionGrantWire, task.durable.permission_grants.items.items.len);
+    errdefer allocator.free(grants);
+    for (grants, task.durable.permission_grants.items.items) |*target, *grant| target.* = .{
+        .schema = permission_grant_schema,
+        .id = grant.id,
+        .effect = @tagName(grant.effect),
+        .kind = @tagName(grant.kind),
+        .tool_namespace = @tagName(grant.tool_namespace),
+        .tool_name = grant.toolName(),
+        .tool_binding = grant.toolBinding(),
+        .key = grant.key,
+        .place = if (grant.place) |place| @tagName(place) else null,
+        .access = if (grant.access) |access| @tagName(access) else null,
+        .run_id = grant.run_id,
+        .request_id = grant.request_id,
+    };
 
     return .{
         .id = task.durable.id,
@@ -1558,6 +1683,7 @@ pub fn projectTask(
         .input_submissions = submissions,
         .compacts = compacts,
         .ui_history = ui_history,
+        .permission_grants = grants,
         .checkpoint = if (checkpoint) |value| .{
             .blob = .{
                 .generation = value.blob.generation,
@@ -2212,6 +2338,18 @@ pub fn restoreTask(
             .blocking_task_id = record.blocking_task_id,
         });
     }
+    var grants: task_state.PermissionGrants = .{};
+    errdefer grants.deinit(projection.allocator);
+    if (wire.permission_grants.len > task_state.permission_grant_capacity) return error.TaskStoreCorrupt;
+    try grants.items.ensureTotalCapacityPrecise(projection.allocator, wire.permission_grants.len);
+    for (wire.permission_grants) |record| {
+        const grant = restorePermissionGrant(projection.allocator, record) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Invalid => error.TaskStoreCorrupt,
+        };
+        grants.items.appendAssumeCapacity(grant);
+        grants.next_id = @max(grants.next_id, grant.id + 1);
+    }
     return .{
         .durable = .{
             .id = wire.id,
@@ -2245,6 +2383,7 @@ pub fn restoreTask(
             .ui_history = ui_history,
             .ui_history_count = wire.ui_history.len,
             .ui_history_next = wire.ui_history.len,
+            .permission_grants = grants,
             .checkpoint = checkpoint,
             .checkpoint_anchor = checkpoint_anchor,
             .checkpoint_attempt = checkpoint_attempt,
@@ -2904,6 +3043,61 @@ fn restoreCompact(
     };
 }
 
+fn restorePermissionGrant(allocator: std.mem.Allocator, wire: PermissionGrantWire) (std.mem.Allocator.Error || error{Invalid})!task_state.PermissionGrant {
+    try validatePermissionGrant(wire);
+    var grant: task_state.PermissionGrant = .{
+        .id = wire.id,
+        .effect = parseEnum(task_state.PermissionGrant.Effect, wire.effect).?,
+        .kind = parseEnum(task_state.PermissionGrant.Kind, wire.kind).?,
+        .tool_namespace = parseEnum(agent.PermissionToolNamespace, wire.tool_namespace).?,
+        .key = undefined,
+        .place = if (wire.place) |place| parseEnum(task_state.PermissionGrant.Place, place).? else null,
+        .access = if (wire.access) |access| parseEnum(task_state.PermissionGrant.Access, access).? else null,
+        .run_id = wire.run_id,
+        .request_id = wire.request_id,
+    };
+    @memcpy(grant.tool_name[0..wire.tool_name.len], wire.tool_name);
+    grant.tool_name_len = wire.tool_name.len;
+    @memcpy(grant.tool_binding[0..wire.tool_binding.len], wire.tool_binding);
+    grant.tool_binding_len = wire.tool_binding.len;
+    grant.key = try allocator.dupe(u8, wire.key);
+    return grant;
+}
+
+fn validatePermissionGrant(wire: PermissionGrantWire) error{Invalid}!void {
+    if (wire.schema != permission_grant_schema or wire.id == 0 or wire.run_id == 0 or wire.request_id == 0)
+        return error.Invalid;
+    _ = parseEnum(task_state.PermissionGrant.Effect, wire.effect) orelse return error.Invalid;
+    const kind = parseEnum(task_state.PermissionGrant.Kind, wire.kind) orelse return error.Invalid;
+    _ = parseEnum(agent.PermissionToolNamespace, wire.tool_namespace) orelse return error.Invalid;
+    const storable = task_state.PermissionGrant.storableText;
+    if (!storable(wire.tool_name, task_state.permission_summary_field_capacity, false) or
+        !storable(wire.tool_binding, task_state.permission_summary_field_capacity, true) or
+        !storable(wire.key, task_state.permission_grant_key_capacity, false))
+        return error.Invalid;
+    const place = if (wire.place) |value| parseEnum(task_state.PermissionGrant.Place, value) orelse return error.Invalid else null;
+    const access = if (wire.access) |value| parseEnum(task_state.PermissionGrant.Access, value) orelse return error.Invalid else null;
+    if ((kind == .sensitive_read) != (place != null) or (kind == .sensitive_read) != (access != null)) return error.Invalid;
+    switch (kind) {
+        // Core's canonical arguments digest: SHA-256 in lowercase hex. A
+        // credential scan may have masked part of it (`*` or `?`); such a
+        // grant stays valid history and simply never matches again.
+        .exact_call => {
+            if (wire.key.len != 64) return error.Invalid;
+            for (wire.key) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f') and byte != '*' and byte != '?') return error.Invalid;
+        },
+        .file_target, .sensitive_read => {},
+        // A host as MetaWork reads it from a URL: lower case, no port, no
+        // trailing dot. A credential scan's mask keeps it valid history that
+        // never matches again.
+        .domain => {
+            if (wire.key.len > agent.permission_facts.max_host_bytes) return error.Invalid;
+            for (wire.key) |byte| if (!(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '.' or byte == '-' or byte == '_' or
+                byte == '[' or byte == ']' or byte == ':' or byte == '*' or byte == '?')) return error.Invalid;
+        },
+    }
+}
+
 fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
     var result: task_state.UiRecord = .{
         .request_id = wire.request_id,
@@ -2917,16 +3111,26 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
         .redacted = wire.redacted,
     };
     result.review_authority = wire.review_authority;
+    result.grant_id = wire.grant_id;
+    result.policy_basis = if (wire.policy_basis) |basis| parseEnum(task_state.UiRecord.PolicyBasis, basis).? else null;
     if (wire.answered_by) |source| {
-        result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else .user;
-    } else if (result.state != .cancelled) {
+        result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else if (std.mem.eql(u8, source, "policy")) .policy else .user;
+    } else if (result.state != .cancelled and result.state != .unanswered) {
         // Previously supported history could only contain user answers.
+        // A cancelled or unanswered request names no one: nobody answered.
         result.answered_by = .user;
     }
     if (wire.review) |review| {
         var audit = task_state.UiRecord.Review{
             .outcome = parseEnum(task_state.UiRecord.ReviewOutcome, review.outcome).?,
             .cause = if (review.cause) |cause| parseEnum(task_state.UiRecord.ReviewCause, cause).? else null,
+            .duration_ms = review.duration_ms,
+            .usage = if (review.usage) |usage| .{
+                .input_tokens = usage.input_tokens,
+                .output_tokens = usage.output_tokens,
+                .cache_read_input_tokens = usage.cache_read_input_tokens,
+                .cache_creation_input_tokens = usage.cache_creation_input_tokens,
+            } else null,
         };
         if (review.reason) |reason| {
             @memcpy(audit.reason[0..reason.len], reason);
@@ -3444,6 +3648,7 @@ pub fn decodeRecovering(
     var dropped_tasks: usize = 0;
     var dropped_failures: usize = 0;
     var degraded = false;
+    var lost_records = false;
     var metadata_seen = false;
     var saw_frame = false;
     var offset: usize = 0;
@@ -3452,6 +3657,7 @@ pub fn decodeRecovering(
             std.mem.eql(u8, input[offset .. offset + frame_magic.len], frame_magic);
         if (!has_magic) {
             degraded = true;
+            lost_records = true;
             offset = findNextFrame(input, offset + 1) orelse break;
             continue;
         }
@@ -3461,6 +3667,7 @@ pub fn decodeRecovering(
         saw_frame = true;
         if (input.len - offset < frame_header_bytes) {
             degraded = true;
+            lost_records = true;
             break;
         }
         const header = input[offset .. offset + frame_header_bytes];
@@ -3472,6 +3679,7 @@ pub fn decodeRecovering(
         const payload_checksum = std.mem.readInt(u32, header[32..36], .little);
         if (std.hash.Crc32.hash(header[0..28]) != header_checksum) {
             degraded = true;
+            lost_records = true;
             offset = findNextFrame(input, offset + 1) orelse break;
             continue;
         }
@@ -3489,11 +3697,13 @@ pub fn decodeRecovering(
         const payload_start = offset + frame_header_bytes;
         const payload_end = std.math.add(usize, payload_start, payload_len) catch {
             degraded = true;
+            lost_records = true;
             offset = findNextFrame(input, offset + 1) orelse break;
             continue;
         };
         if (header[4] != 0 or payload_len > max_snapshot_bytes or payload_end > input.len) {
             degraded = true;
+            lost_records = true;
             if (payload_end <= input.len) offset = payload_end else offset = findNextFrame(input, offset + 1) orelse break;
             continue;
         }
@@ -3655,7 +3865,10 @@ pub fn decodeRecovering(
                 }
                 try failure_values.append(arena_allocator, failure);
             },
-            else => degraded = true,
+            else => {
+                degraded = true;
+                lost_records = true;
+            },
         }
         offset = payload_end;
     }
@@ -3787,6 +4000,7 @@ pub fn decodeRecovering(
         .dropped_workspaces = dropped_workspaces,
         .dropped_tasks = dropped_tasks,
         .degraded = degraded or dropped_failures != 0 or failure_values.items.len != 0,
+        .lost_records = lost_records or dropped_failures != 0,
     };
 }
 
@@ -3799,9 +4013,12 @@ fn appendTaskFailure(
     reason: []const u8,
 ) !void {
     // A failure record is itself a Task-scoped fact. If the damaged frame no
-    // longer carries a trustworthy identity, retain only degraded health and
-    // never manufacture an invalid record that could poison restore.
-    if (task_id == 0 or recent_order == 0) return;
+    // longer carries a trustworthy identity, count it dropped and never
+    // manufacture an invalid record that could poison restore.
+    if (task_id == 0 or recent_order == 0) {
+        dropped_failures.* += 1;
+        return;
+    }
     if (failures.items.len < max_failure_records) {
         try failures.append(allocator, .{
             .task_id = task_id,
@@ -3955,7 +4172,7 @@ fn validate(state: *const StateWire, limits: Limits) !void {
     }
     if (!validPermissionProfile(state.default_permission_profile) or
         state.next_workspace_id == 0 or state.next_workspace_recent_order == 0 or state.next_task_id == 0 or
-        state.next_task_recent_order == 0 or state.workspaces.len > limits.max_workspaces or
+        state.next_task_recent_order == 0 or state.owned_task_floor == 0 or state.workspaces.len > limits.max_workspaces or
         state.tasks.len > limits.max_tasks)
         return error.Invalid;
     var max_workspace_id: u64 = 0;
@@ -4095,13 +4312,18 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         for (task.input_submissions[0..index]) |previous| if (std.mem.eql(u8, previous.submission.operation_id, record.submission.operation_id)) return error.Invalid;
     }
     if (task.approval_revision == 0) return error.Invalid;
+    if (task.permission_grants.len > task_state.permission_grant_capacity) return error.Invalid;
+    for (task.permission_grants, 0..) |grant, index| {
+        try validatePermissionGrant(grant);
+        for (task.permission_grants[0..index]) |previous| if (previous.id == grant.id) return error.Invalid;
+    }
     if (task.model_intent) |intent| {
         if (!task_state.ModelIntent.valid(.{ .source_id = intent.source_id, .model_id = intent.model_id }, intent.revision))
             return error.Invalid;
     }
+    // A schedule's auto-review mode delegates its Task too.
     if (task.permission_review_delegated and
-        (!std.mem.eql(u8, task.permission_profile, "approval_required") or
-            !std.mem.eql(u8, task.permission_interaction, "interactive")))
+        !std.mem.eql(u8, task.permission_profile, "approval_required"))
         return error.Invalid;
     var max_generation: u64 = 0;
     var active_count: usize = 0;
@@ -4120,10 +4342,14 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             !validText(run.execution_model, limits.max_execution_model_bytes, false) or
             !validPermissionProfile(run.permission_profile) or
             !validPermissionInteraction(run.permission_interaction) or
-            !std.mem.eql(u8, run.permission_interaction, task.permission_interaction) or
+            // Only a Task a schedule created has an unattended Run: its
+            // occurrence's. A Run the user started in it is attended, and so
+            // was every Run of history written before Runs said so.
+            (std.mem.eql(u8, task.permission_interaction, "interactive") and
+                !std.mem.eql(u8, run.permission_interaction, "interactive")) or
             ((!terminalRunPhase(run.phase) or run.execution_generation == task.binding.execution_generation) and !std.mem.eql(u8, run.execution_protocol, task.binding.protocol)) or
             !validText(run.assistant, limits.max_assistant_message_bytes, true) or
-            !validText(run.diagnostic, limits.max_terminal_diagnostic_bytes, true) or
+            !terminal_rules.diagnosticLegal(run.diagnostic, limits.max_terminal_diagnostic_bytes) or
             run.next_activity_order == 0)
             return error.Invalid;
         if (run.additional_inputs.len > agent.max_submitted_inputs) return error.Invalid;
@@ -4132,7 +4358,8 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             _ = value.toRecord() catch return error.Invalid;
         }
         if (run.environment_fault) |value| {
-            if (run.cause == null or !std.mem.eql(u8, run.cause.?, "environment_unavailable")) return error.Invalid;
+            const cause = if (run.cause) |name| parseEnum(task_state.RunCause, name) else null;
+            if (!terminal_rules.faultBelongsTo(cause)) return error.Invalid;
             _ = try value.toRecord();
         }
         var previous_input_id: u64 = 0;
@@ -4332,7 +4559,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
     for (task.compacts, 0..) |compact, index| {
         if (compact.id == 0 or compact.after_run_id == 0 or
             !oneOf(compact.coverage, &.{ "pending", "covered", "excluded" }) or
-            !validText(compact.diagnostic, limits.max_terminal_diagnostic_bytes, true))
+            !terminal_rules.diagnosticLegal(compact.diagnostic, limits.max_terminal_diagnostic_bytes))
             return error.Invalid;
         for (task.compacts[0..index]) |previous|
             if (previous.id == compact.id) return error.Invalid;
@@ -4374,7 +4601,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         if (record.request_id == 0 or record.run_id == 0 or record.order == 0 or
             (record.after_output_count orelse 0) > limits.max_commentary_segments_per_run + 1 or
             !oneOf(record.kind, &.{"permission"}) or
-            !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled" }) or
+            !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled", "unanswered" }) or
             !validText(record.detail, 512, true) or findRun(task.runs, record.run_id) == null)
             return error.Invalid;
         if (!validText(record.agent_request_id, 128, true)) return error.Invalid;
@@ -4435,27 +4662,66 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
             if (!validText(reason, 512, false) or std.mem.trim(u8, reason, " \t\r\n").len == 0) return error.Invalid;
             for (reason) |byte| if (byte < 0x20 or byte == 0x7f) return error.Invalid;
         }
-        if ((outcome == .failed or outcome == .not_started) and review.reason != null) return error.Invalid;
+        if ((outcome == .failed or outcome == .not_started or outcome == .superseded) and review.reason != null) return error.Invalid;
         if ((outcome == .allow_once or outcome == .deny or outcome == .needs_user) and review.reason == null) return error.Invalid;
+        // A request that never reached the reviewer has no review time and
+        // no usage; one that was superseded ended before any reply counted.
+        if (outcome == .not_started and (review.duration_ms != null or review.usage != null)) return error.Invalid;
+        if (outcome == .superseded and (review.cause != null or review.usage != null)) return error.Invalid;
+        // The reviewer's own decisions and concerns are replies: they
+        // report what they used whenever a duration is known (version 28 on).
+        if ((outcome == .allow_once or outcome == .deny or outcome == .needs_user) and review.duration_ms != null and review.usage == null) return error.Invalid;
+        // Superseded: something other than the reviewer ended the request
+        // first, a person's answer or nobody's (a stop, a close, or an
+        // unattended Run's request released unanswered). The reviewer's own
+        // answers carry its decision and policy answers carry no review,
+        // both checked here and below, so no attribution check of its own.
         if (record.answered_by != null and std.mem.eql(u8, record.answered_by.?, "reviewer")) {
             if (!std.mem.eql(u8, review.outcome, if (std.mem.eql(u8, record.state, "denied")) "deny" else "allow_once")) return error.Invalid;
             if (record.review_reason == null or review.reason == null or !std.mem.eql(u8, record.review_reason.?, review.reason.?)) return error.Invalid;
         }
     }
+    if (record.grant_id) |id| if (id == 0) return error.Invalid;
+    const basis = if (record.policy_basis) |value| parseEnum(task_state.UiRecord.PolicyBasis, value) orelse return error.Invalid else null;
+    if ((basis != null) != std.mem.eql(u8, record.answered_by orelse "", "policy")) return error.Invalid;
     const source = record.answered_by orelse {
-        if (record.review_reason != null) return error.Invalid;
+        if (record.review_reason != null or record.grant_id != null) return error.Invalid;
+        // Nobody answered: only an unattended Run's wait ends that way.
+        if (std.mem.eql(u8, record.state, "unanswered")) {
+            const run = findRun(task.runs, record.run_id) orelse return error.Invalid;
+            if (!std.mem.eql(u8, run.permission_interaction, "noninteractive")) return error.Invalid;
+        }
         return;
     };
+    if (std.mem.eql(u8, record.state, "unanswered")) return error.Invalid;
     if (std.mem.eql(u8, source, "user")) {
         if (record.state.len == 0 or std.mem.eql(u8, record.state, "cancelled") or
             record.review_reason != null) return error.Invalid;
+        // Only a remembered answer creates a grant.
+        if (record.grant_id != null and !oneOf(record.state, &.{ "allowed_always", "denied_session" })) return error.Invalid;
         return;
     }
+    if (std.mem.eql(u8, source, "policy")) {
+        // Answered by MetaWork's decision layer: from a grant, or a hard
+        // limit (no grant). Never remembered, never reviewed.
+        if (!oneOf(record.state, &.{ "allowed_once", "denied" }) or record.review_reason != null or
+            record.review != null or record.review_authority != null) return error.Invalid;
+        switch (basis.?) {
+            .grant => if (record.grant_id == null) return error.Invalid,
+            .hard_limit => if (record.grant_id != null or !std.mem.eql(u8, record.state, "denied")) return error.Invalid,
+            .user_named_host => if (record.grant_id != null or !std.mem.eql(u8, record.state, "allowed_once")) return error.Invalid,
+        }
+        return;
+    }
+    if (record.grant_id != null) return error.Invalid;
     if (!std.mem.eql(u8, source, "reviewer") or
         !oneOf(record.state, &.{ "allowed_once", "denied" })) return error.Invalid;
     const run = findRun(task.runs, record.run_id) orelse return error.Invalid;
-    if ((record.review_authority == null and !std.mem.eql(u8, run.permission_profile, "approval_required")) or
-        !std.mem.eql(u8, run.permission_interaction, "interactive")) return error.Invalid;
+    if (record.review_authority == null and !std.mem.eql(u8, run.permission_profile, "approval_required")) return error.Invalid;
+    // In an unattended Run the reviewer never denies: a step it would
+    // refuse goes to a person, so only its allowances are its answers.
+    if (std.mem.eql(u8, run.permission_interaction, "noninteractive") and
+        !std.mem.eql(u8, record.state, "allowed_once")) return error.Invalid;
     const reason = record.review_reason orelse return error.Invalid;
     if (!validText(reason, task_state.ui_record_detail_capacity, false) or
         std.mem.trim(u8, reason, " \t\r\n").len == 0) return error.Invalid;
@@ -4471,12 +4737,9 @@ fn validPermissionInteraction(value: []const u8) bool {
 }
 
 fn validRunTerminalState(phase: []const u8, outcome: ?[]const u8) bool {
-    const value = outcome orelse return false;
-    if (std.mem.eql(u8, phase, "failed"))
-        return oneOf(value, &.{ "failed", "dependency_contract_failure" });
-    return std.mem.eql(u8, phase, value) and oneOf(phase, &.{
-        "completed", "stopped", "cancelled", "interrupted",
-    });
+    const run_phase = parseEnum(task_state.RunPhase, phase) orelse return false;
+    const run_outcome = parseEnum(task_state.RunOutcome, outcome orelse return false) orelse return false;
+    return terminal_rules.phaseOutcomeLegal(run_phase, run_outcome);
 }
 
 fn validateRunInput(input: RunInputWire, limits: Limits) !void {
@@ -4926,6 +5189,76 @@ test "damaged current-format frames recover an empty projection" {
     try std.testing.expect(recovered.degraded);
     try std.testing.expectEqual(@as(usize, 1), recovered.dropped_workspaces);
     try std.testing.expectEqual(@as(usize, 1), recovered.dropped_tasks);
+}
+
+test "a Task frame dropped without its number is a lost record; one kept as a failure is not" {
+    var workspaces = [_]WorkspaceWire{.{
+        .id = 1,
+        .epoch = 1,
+        .kind = "manual",
+        .canonical_root = "/tmp/repo",
+        .display_name = "repo",
+        .visible = true,
+        .recent_order = 1,
+    }};
+    var tasks = [_]TaskWire{.{
+        .id = 1,
+        .recent_order = 1,
+        .workspace_id = 1,
+        .workspace_epoch = 1,
+        .workspace_root = "/tmp/repo",
+        .title = "task",
+        .title_redacted = false,
+        .archived = false,
+        .permission_profile = "approval_required",
+        .permission_interaction = "interactive",
+        .binding = .{ .epoch = 1, .execution_generation = 1, .protocol = "openai_chat_completions", .model = "m" },
+        .next_run_generation = 0,
+        .active_operation = null,
+        .runs = &.{},
+        .compacts = &.{},
+        .ui_history = &.{},
+    }};
+    var bytes: [64 * 1024]u8 = undefined;
+    const encoded = try encode(&bytes, .{
+        .next_workspace_id = 2,
+        .next_workspace_recent_order = 2,
+        .next_task_id = 2,
+        .next_task_recent_order = 2,
+        .workspaces = &workspaces,
+        .tasks = &tasks,
+    }, testLimits());
+    var task_frame: ?usize = null;
+    var cursor: usize = 0;
+    while (cursor < encoded.len) {
+        if (bytes[cursor + 5] == record_task) task_frame = cursor;
+        const payload_len = std.mem.readInt(u32, @as(*const [4]u8, @ptrCast(encoded[cursor + 24 .. cursor + 28].ptr)), .little);
+        cursor += frame_header_bytes + payload_len;
+    }
+    const frame = task_frame.?;
+    {
+        var clean = try decodeRecovering(std.testing.allocator, encoded, testLimits());
+        defer clean.deinit();
+        try std.testing.expect(!clean.lost_records);
+    }
+    // A damaged payload under an intact header: Task 1 is still named, by a
+    // failure record.
+    bytes[frame + frame_header_bytes] ^= 0xff;
+    {
+        var named = try decodeRecovering(std.testing.allocator, bytes[0..encoded.len], testLimits());
+        defer named.deinit();
+        try std.testing.expect(!named.lost_records);
+        try std.testing.expectEqual(@as(usize, 1), named.value.failures.len);
+        try std.testing.expectEqual(@as(u64, 1), named.value.failures[0].task_id);
+    }
+    bytes[frame + frame_header_bytes] ^= 0xff;
+    // A damaged header: nothing names the Task any more.
+    bytes[frame + 8] ^= 0xff;
+    var lost = try decodeRecovering(std.testing.allocator, bytes[0..encoded.len], testLimits());
+    defer lost.deinit();
+    try std.testing.expect(lost.lost_records);
+    try std.testing.expectEqual(@as(usize, 0), lost.value.tasks.len);
+    try std.testing.expectEqual(@as(usize, 0), lost.value.failures.len);
 }
 
 test "one damaged Task frame does not poison surviving history" {
@@ -6082,7 +6415,7 @@ fn reviewTestTask() TaskWire {
     };
 }
 
-test "permission review delegation persists only for interactive approval-required Tasks" {
+test "permission review delegation persists only for approval-required Tasks, scheduled ones included" {
     var workspaces = [_]WorkspaceWire{.{ .id = 1, .epoch = 1, .kind = "manual", .canonical_root = "/tmp/repo", .display_name = "repo", .visible = true, .recent_order = 1 }};
     var tasks = [_]TaskWire{reviewTestTask()};
     tasks[0].permission_review_delegated = true;
@@ -6100,9 +6433,92 @@ test "permission review delegation persists only for interactive approval-requir
     try std.testing.expect(parsed.value.tasks[0].permission_review_delegated);
     tasks[0].permission_profile = "full_access";
     try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    // A schedule's auto-review mode.
     tasks[0].permission_profile = "approval_required";
     tasks[0].permission_interaction = "noninteractive";
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try validateTask(tasks[0], testLimits());
+}
+
+test "only a scheduled Task holds an unattended Run, and only an unattended Run holds an unanswered request" {
+    var runs = [_]RunWire{ reviewTestRun(), reviewTestRun() };
+    runs[1].id = 2;
+    runs[1].generation = 2;
+    var task = reviewTestTask();
+    task.next_run_generation = 2;
+    task.runs = &runs;
+    // An attended Task's Runs are all attended.
+    runs[0].permission_interaction = "noninteractive";
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    // A scheduled Task: its occurrence's Run is unattended, a Run the user
+    // started is not, and history written before Runs said so has every
+    // Run unattended.
+    task.permission_interaction = "noninteractive";
+    try validateTask(task, testLimits());
+    runs[1].permission_interaction = "noninteractive";
+    try validateTask(task, testLimits());
+    runs[1].permission_interaction = "interactive";
+
+    var records = [_]UiRecordWire{.{
+        .request_id = 1,
+        .run_id = 1,
+        .order = 1,
+        .kind = "permission",
+        .state = "unanswered",
+        .detail = "{}",
+        .item_count = 0,
+        .detail_truncated = false,
+        .redacted = false,
+    }};
+    task.ui_history = &records;
+    try validateTask(task, testLimits());
+    // A restart keeps nobody as its source, so the next commit of this
+    // history writes it back as it was read.
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var restored = try restoreTestTask(&arena, task);
+        try std.testing.expect(restored.durable.ui_history[0].?.answered_by == null);
+        const projected = try projectTask(arena.allocator(), &restored, null);
+        try std.testing.expect(projected.ui_history[0].answered_by == null);
+        try validateTask(projected, testLimits());
+    }
+    // The reviewer handed it to a person, who did not answer.
+    records[0].review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Sends data out." };
+    try validateTask(task, testLimits());
+    records[0].review = null;
+    // Nobody answers in an attended Run: it waits until somebody does.
+    records[0].run_id = 2;
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    records[0].run_id = 1;
+    // Nobody answered, so nobody is named as the answer's source.
+    for ([_][]const u8{ "user", "reviewer", "policy" }) |source| {
+        records[0].answered_by = source;
+        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    }
+
+    // In an unattended Run the reviewer allows; it never denies, because a
+    // step it would refuse goes to a person.
+    records[0] = .{
+        .request_id = 1,
+        .run_id = 1,
+        .order = 1,
+        .kind = "permission",
+        .state = "allowed_once",
+        .detail = "{}",
+        .item_count = 0,
+        .detail_truncated = false,
+        .redacted = false,
+        .answered_by = "reviewer",
+        .review_reason = "Bounded.",
+        .review = .{ .outcome = "allow_once", .cause = null, .reason = "Bounded." },
+    };
+    try validateTask(task, testLimits());
+    records[0].state = "denied";
+    records[0].review = .{ .outcome = "deny", .cause = null, .reason = "Bounded." };
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    // In an attended Run of the same Task it may.
+    records[0].run_id = 2;
+    try validateTask(task, testLimits());
 }
 
 test "permission review audit restores bounded reviewer reasons and rejects invalid attribution" {
@@ -6146,6 +6562,154 @@ test "permission review audit restores bounded reviewer reasons and rejects inva
         wire.answered_by = source;
         try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
     }
+}
+
+test "remembered grants and policy answers restore exactly and reject what history cannot hold" {
+    const a = std.testing.allocator;
+    var runs = [_]RunWire{reviewTestRun()};
+    var task = reviewTestTask();
+    task.runs = &runs;
+    const grants = [_]PermissionGrantWire{
+        .{ .schema = permission_grant_schema, .id = 3, .effect = "deny", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Bash", .tool_binding = "", .key = "3" ** 64, .run_id = 1, .request_id = 1 },
+        .{ .schema = permission_grant_schema, .id = 4, .effect = "allow", .kind = "file_target", .tool_namespace = "builtin", .tool_name = "Write", .tool_binding = "", .key = "c:/w/a.txt", .run_id = 1, .request_id = 2 },
+        .{ .schema = permission_grant_schema, .id = 5, .effect = "allow", .kind = "sensitive_read", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "", .key = "c:/users/me/.ssh/config", .place = "ssh", .access = "read", .run_id = 1, .request_id = 3 },
+        .{ .schema = permission_grant_schema, .id = 6, .effect = "deny", .kind = "domain", .tool_namespace = "builtin", .tool_name = "WebFetch", .tool_binding = "", .key = "example.com", .run_id = 1, .request_id = 4 },
+    };
+    for (grants) |grant| {
+        const json = try std.json.Stringify.valueAlloc(a, grant, .{});
+        defer a.free(json);
+        var parsed = try std.json.parseFromSlice(PermissionGrantWire, a, json, .{});
+        defer parsed.deinit();
+        const restored = try restorePermissionGrant(a, parsed.value);
+        defer a.free(restored.key);
+        try std.testing.expectEqual(grant.id, restored.id);
+        try std.testing.expectEqualStrings(grant.key, restored.key);
+        try std.testing.expectEqualStrings(grant.tool_name, restored.toolName());
+        try std.testing.expectEqualStrings(grant.effect, @tagName(restored.effect));
+        try std.testing.expectEqualStrings(grant.kind, @tagName(restored.kind));
+        if (grant.place) |place| try std.testing.expectEqualStrings(place, @tagName(restored.place.?)) else try std.testing.expect(restored.place == null);
+        if (grant.access) |access| try std.testing.expectEqualStrings(access, @tagName(restored.access.?)) else try std.testing.expect(restored.access == null);
+    }
+    // A sensitive read names its place, and only it does; a host is a host.
+    var placeless = grants[2];
+    placeless.place = null;
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(placeless));
+    var unknown_place = grants[2];
+    unknown_place.place = "anywhere";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(unknown_place));
+    // ... and the access it covers; no other kind names one.
+    var accessless = grants[2];
+    accessless.access = null;
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(accessless));
+    var unknown_access = grants[2];
+    unknown_access.access = "write";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(unknown_access));
+    var accessed_host = grants[3];
+    accessed_host.access = "read";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(accessed_host));
+    var placed_call = grants[0];
+    placed_call.place = "ssh";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(placed_call));
+    for ([_][]const u8{ "Example.com", "example.com/x", "user@example.com", "exa mple.com" }) |host| {
+        var bad_host = grants[3];
+        bad_host.key = host;
+        try std.testing.expectError(error.Invalid, validatePermissionGrant(bad_host));
+    }
+    // A credential scan may mask part of a digest: still history, never a match.
+    var masked = grants[0];
+    masked.key = "3" ** 60 ++ "****";
+    try validatePermissionGrant(masked);
+    const Mutation = struct { field: enum { schema, id, effect, kind, namespace, name, key }, text: []const u8 = "" };
+    for ([_]Mutation{
+        .{ .field = .schema },                      .{ .field = .id },
+        .{ .field = .effect, .text = "always" },    .{ .field = .kind, .text = "folder" },
+        .{ .field = .namespace, .text = "plugin" }, .{ .field = .name, .text = "" },
+        .{ .field = .key, .text = "3" ** 63 },      .{ .field = .key, .text = "G" ** 64 },
+        .{ .field = .key, .text = "" },
+    }) |mutation| {
+        var bad = grants[0];
+        switch (mutation.field) {
+            .schema => bad.schema = permission_grant_schema + 1,
+            .id => bad.id = 0,
+            .effect => bad.effect = mutation.text,
+            .kind => bad.kind = mutation.text,
+            .namespace => bad.tool_namespace = mutation.text,
+            .name => bad.tool_name = mutation.text,
+            .key => bad.key = mutation.text,
+        }
+        try std.testing.expectError(error.Invalid, validatePermissionGrant(bad));
+    }
+    var control_key = grants[1];
+    control_key.key = "c:/w/a\nb";
+    try std.testing.expectError(error.Invalid, validatePermissionGrant(control_key));
+
+    var wire = UiRecordWire{
+        .request_id = 2,
+        .run_id = 1,
+        .order = 1,
+        .kind = "permission",
+        .state = "allowed_once",
+        .detail = "Write",
+        .item_count = 0,
+        .detail_truncated = false,
+        .redacted = false,
+        .answered_by = "policy",
+        .grant_id = 4,
+        .policy_basis = "grant",
+        .after_output_count = 1,
+    };
+    try validateReviewAudit(wire, task);
+    const json = try std.json.Stringify.valueAlloc(a, wire, .{});
+    defer a.free(json);
+    var parsed = try std.json.parseFromSlice(UiRecordWire, a, json, .{});
+    defer parsed.deinit();
+    const record = restoreUiRecord(parsed.value);
+    try std.testing.expectEqual(.policy, record.answered_by.?);
+    try std.testing.expectEqual(@as(?u64, 4), record.grant_id);
+    try std.testing.expectEqual(.grant, record.policy_basis.?);
+    // A policy answer names its basis, and only a policy answer does.
+    wire.policy_basis = null;
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.policy_basis = "whim";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    // A hard limit denies without a grant; a grant answer always names one.
+    wire.policy_basis = "hard_limit";
+    wire.state = "denied";
+    wire.grant_id = null;
+    try validateReviewAudit(wire, task);
+    wire.state = "allowed_once";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    // A host the user wrote allows without a grant.
+    wire.policy_basis = "user_named_host";
+    try validateReviewAudit(wire, task);
+    wire.state = "denied";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.state = "allowed_once";
+    wire.grant_id = 4;
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.policy_basis = "grant";
+    wire.grant_id = null;
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.grant_id = 4;
+    for ([_][]const u8{ "allowed_always", "denied_session", "cancelled" }) |state| {
+        wire.state = state;
+        try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    }
+    wire.state = "allowed_once";
+    wire.review_reason = "Remembered";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.review_reason = null;
+    wire.grant_id = 0;
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    // Only the user's remembered answer creates a grant.
+    wire.answered_by = "user";
+    wire.grant_id = 4;
+    wire.state = "allowed_always";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
+    wire.policy_basis = null;
+    try validateReviewAudit(wire, task);
+    wire.state = "allowed_once";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(wire, task));
 }
 
 test "input anchors require explicit history fields but may outlive discarded output" {
@@ -6882,11 +7446,136 @@ test "a Run ended by the environment-fault breaker keeps the fault AgentCore nam
     try validateTask(tasks[0], testLimits());
 }
 
+// Which terminal values of a Run history accepts. Task's acceptance must only
+// ever store what passes here: these rows are the bound it is held to.
+test "terminal values history accepts are pinned (S2 table)" {
+    const Row = struct {
+        name: []const u8,
+        cause: []const u8 = "environment_unavailable",
+        fault: ?EnvironmentFaultWire = null,
+        diagnostic: []const u8 = "",
+        valid: bool,
+    };
+    const limits = testLimits();
+    const over_limit = "x" ** (agent.EnvironmentFault.text_bytes + 1);
+    const at_limit = "x" ** agent.EnvironmentFault.text_bytes;
+    const long_diagnostic = try std.testing.allocator.alloc(u8, limits.max_terminal_diagnostic_bytes + 1);
+    defer std.testing.allocator.free(long_diagnostic);
+    @memset(long_diagnostic, 'd');
+    for ([_]Row{
+        .{ .name = "fault", .fault = .{ .tool = "Bash", .code = "working_dir_unavailable" }, .valid = true },
+        .{ .name = "fault at the text bound", .fault = .{ .tool = at_limit, .code = at_limit }, .valid = true },
+        .{ .name = "fault without a code", .fault = .{ .tool = "Bash", .code = "" }, .valid = true },
+        .{ .name = "fault without a tool", .fault = .{ .tool = "", .code = "working_dir_unavailable" }, .valid = false },
+        .{ .name = "fault tool over the bound", .fault = .{ .tool = over_limit, .code = "x" }, .valid = false },
+        .{ .name = "fault code over the bound", .fault = .{ .tool = "Bash", .code = over_limit }, .valid = false },
+        .{ .name = "fault tool that is not UTF-8", .fault = .{ .tool = "Ba\xffsh", .code = "x" }, .valid = false },
+        .{ .name = "fault of another cause", .cause = "tool_failure", .fault = .{ .tool = "Bash", .code = "x" }, .valid = false },
+        .{ .name = "breaker cause without a fault", .valid = true },
+        .{ .name = "diagnostic", .diagnostic = "plain", .valid = true },
+        .{ .name = "diagnostic ending in part of a character", .diagnostic = "abc\xc3", .valid = false },
+        .{ .name = "diagnostic holding a byte that is not UTF-8", .diagnostic = "abc\xffdef", .valid = false },
+        .{ .name = "diagnostic over its bound", .diagnostic = long_diagnostic, .valid = false },
+    }) |row| {
+        errdefer std.debug.print("history terminal row {s}\n", .{row.name});
+        var runs = [_]RunWire{reviewTestRun()};
+        runs[0].phase = "failed";
+        runs[0].outcome = "failed";
+        runs[0].cause = row.cause;
+        runs[0].environment_fault = row.fault;
+        runs[0].diagnostic = row.diagnostic;
+        var tasks = [_]TaskWire{reviewTestTask()};
+        tasks[0].runs = &runs;
+        tasks[0].completion_seen_run_id = null;
+        tasks[0].next_run_generation = runs[0].generation;
+        if (row.valid) try validateTask(tasks[0], limits) else try std.testing.expectError(error.Invalid, validateTask(tasks[0], limits));
+    }
+}
+
 test "restored history allocates actual contents without Run execution and preserves wire facts under OOM" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, restoreHistoryAllocationCase, .{false});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, restoreHistoryAllocationCase, .{true});
     // This is a history record memory bound, independent of the input capacity.
     try std.testing.expect(@sizeOf(task_state.RunRecord) < 4096);
+}
+
+test "a review audit keeps its time and usage, and refuses combinations no review produces" {
+    var runs = [_]RunWire{reviewTestRun()};
+    var task = reviewTestTask();
+    task.runs = &runs;
+    const spent: UsageWire = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 };
+    var record = UiRecordWire{
+        .request_id = 1,
+        .run_id = 1,
+        .order = 1,
+        .kind = "permission",
+        .state = "allowed_once",
+        .detail = "Bash",
+        .item_count = 0,
+        .detail_truncated = false,
+        .redacted = false,
+        .answered_by = "user",
+        .review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm this publication.", .duration_ms = 3_250, .usage = spent },
+    };
+    try validateReviewAudit(record, task);
+    const restored = restoreUiRecord(record);
+    try std.testing.expectEqual(@as(?u64, 3_250), restored.review.?.duration_ms);
+    try std.testing.expectEqual(@as(u64, 11), restored.review.?.usage.?.input_tokens);
+    try std.testing.expectEqual(@as(u64, 2), restored.review.?.usage.?.cache_creation_input_tokens);
+    // Written before version 28: neither field.
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm this publication." };
+    try validateReviewAudit(record, task);
+    // A decision that reports its time reports what its reply used.
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm this publication.", .duration_ms = 3_250 };
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    // A failure may have spent tokens, or not.
+    record.review = .{ .outcome = "failed", .cause = "invalid_response", .reason = null, .duration_ms = 60_000, .usage = spent };
+    try validateReviewAudit(record, task);
+    record.review = .{ .outcome = "failed", .cause = "timeout", .reason = null, .duration_ms = 60_000 };
+    try validateReviewAudit(record, task);
+    // Never reviewed: no time, no usage.
+    record.review = .{ .outcome = "not_started", .cause = "sensitive_location", .reason = null, .duration_ms = 1 };
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    record.review = .{ .outcome = "not_started", .cause = "sensitive_location", .reason = null, .usage = spent };
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    // Superseded: a person answered first, or the Run ended.
+    record.review = .{ .outcome = "superseded", .cause = null, .reason = null, .duration_ms = 1_500 };
+    try validateReviewAudit(record, task);
+    try std.testing.expectEqual(task_state.UiRecord.ReviewOutcome.superseded, restoreUiRecord(record).review.?.outcome);
+    record.state = "cancelled";
+    record.answered_by = null;
+    try validateReviewAudit(record, task);
+    record.state = "allowed_once";
+    record.answered_by = "user";
+    for ([_]ReviewWire{
+        .{ .outcome = "superseded", .cause = "state_changed", .reason = null },
+        .{ .outcome = "superseded", .cause = null, .reason = "No reason." },
+        .{ .outcome = "superseded", .cause = null, .reason = null, .usage = spent },
+    }) |review| {
+        record.review = review;
+        try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    }
+    // An unattended request released unanswered while the reviewer held
+    // it (its plan came due again): nobody answered, the review is void.
+    runs[0].permission_interaction = "noninteractive";
+    record.state = "unanswered";
+    record.answered_by = null;
+    record.review = .{ .outcome = "superseded", .cause = null, .reason = null, .duration_ms = 900 };
+    try validateReviewAudit(record, task);
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm.", .duration_ms = 900, .usage = spent };
+    try validateReviewAudit(record, task);
+    runs[0].permission_interaction = "interactive";
+    record.state = "allowed_once";
+    // Never on the reviewer's own answer, nor on a policy answer.
+    record.review = .{ .outcome = "superseded", .cause = null, .reason = null };
+    record.answered_by = "reviewer";
+    record.review_reason = "Bounded.";
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
+    record.answered_by = "policy";
+    record.review_reason = null;
+    record.policy_basis = "grant";
+    record.grant_id = 4;
+    try std.testing.expectError(error.Invalid, validateReviewAudit(record, task));
 }
 
 test "permission handoff summary survives user and cancellation history without reviewer attribution" {

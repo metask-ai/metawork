@@ -1,4 +1,4 @@
-import type { RunInputView, RunView } from "../../bridge/contracts.ts";
+import type { RunInputView, RunView } from "../../contracts/contracts.ts";
 import { renderMarkdownForClipboard } from "../../components/ai/Markdown.tsx";
 import {
   writePlainClipboard,
@@ -13,12 +13,6 @@ export function responseCopyEligible(
     run.output.responseKind !== null &&
     run.output.response.length > 0
   );
-}
-
-export function latestCopyableResponseId(
-  runs: readonly Pick<RunView, "id" | "terminal" | "output">[],
-): string | null {
-  return runs.filter(responseCopyEligible).at(-1)?.id ?? null;
 }
 
 export async function copyResponseMarkdown(markdown: string): Promise<void> {

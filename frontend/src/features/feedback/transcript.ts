@@ -3,8 +3,8 @@ import type {
   RunView,
   ToolView,
   ViewScope,
-  WorkbenchSnapshot,
-} from "../../bridge/contracts.ts";
+  AppSnapshot,
+} from "../../contracts/contracts.ts";
 
 type Block =
   | { type: "text"; text: string }
@@ -41,7 +41,7 @@ async function readTools(
   }
 }
 
-export type SnapshotReader = (scope: ViewScope) => Promise<WorkbenchSnapshot>;
+export type SnapshotReader = (scope: ViewScope) => Promise<AppSnapshot>;
 
 function taskScope(taskId: string, beforeRunId: string | null): ViewScope {
   return {

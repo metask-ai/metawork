@@ -9,6 +9,7 @@ const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const contract = @import("metawork_product_models_contract");
+const ports = @import("product_models_ports");
 
 pub const max_store_bytes: usize = 64 * 1024;
 pub const store_file_name = "models.json";
@@ -296,12 +297,20 @@ pub const Registry = struct {
     /// recovery command. Every credential slot still represented by the
     /// healthy in-memory registry is carried as a pending deletion so the
     /// runtime can scrub Host-owned secrets after the canonical commit.
-    pub fn resetCandidate(self: *const Registry) (std.mem.Allocator.Error || Error)!Registry {
+    /// An empty registry that still owes this one's pending deletions.
+    pub fn pendingDeletionsCandidate(self: *const Registry) (std.mem.Allocator.Error || Error)!Registry {
         var result = Registry.init(self.allocator);
         errdefer result.deinit();
         for (self.pending_credential_deletions.items) |provider_id| {
             try result.reserveCredentialDeletion(provider_id);
         }
+        return result;
+    }
+
+    /// An empty registry that also owes the keys of every provider here.
+    pub fn resetCandidate(self: *const Registry) (std.mem.Allocator.Error || Error)!Registry {
+        var result = try self.pendingDeletionsCandidate();
+        errdefer result.deinit();
         for (self.providers.items) |provider| {
             var duplicate = false;
             for (result.pending_credential_deletions.items) |pending|
@@ -970,6 +979,32 @@ pub fn encodeAlloc(
     return bytes;
 }
 
+/// The credential accounts a Models file refers to: the slot of each custom
+/// provider, and the slots still queued for deletion.
+pub const CredentialAccounts = struct {
+    live: []const []const u8,
+    pending_deletion: []const []const u8,
+};
+
+/// Reads the Models file in `dir` without creating, quarantining or changing
+/// anything, for a move of every Models credential to another service. Null
+/// when there is no file; `error.InvalidData` when this version cannot decode
+/// it, which the Models runtime then handles by its own recovery rules.
+/// Everything returned is allocated in `arena`.
+pub fn readCredentialAccounts(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?CredentialAccounts {
+    var store: FileStore = .{ .io = io, .dir = dir };
+    const bytes = (try store.loadAllocWithCause(arena)) orelse return null;
+    var registry = try decode(arena, bytes);
+    defer registry.deinit();
+    var live: std.ArrayList([]const u8) = .empty;
+    for (registry.providers.items) |provider|
+        if (ports.validCredentialSlot(provider.id)) try live.append(arena, try arena.dupe(u8, provider.id));
+    var pending: std.ArrayList([]const u8) = .empty;
+    for (registry.credentialDeletions()) |slot|
+        if (ports.validCredentialSlot(slot)) try pending.append(arena, try arena.dupe(u8, slot));
+    return .{ .live = live.items, .pending_deletion = pending.items };
+}
+
 pub fn decode(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -1089,90 +1124,6 @@ pub fn canonicalSchema(allocator: std.mem.Allocator, bytes: []const u8) ?i64 {
     return if (schema == .integer) schema.integer else null;
 }
 
-/// Retired metadata contributes cleanup obligations only. No provider, model,
-/// preference or source authority is installed in the replacement registry.
-pub fn collectRetiredCredentialDeletions(registry: *Registry, bytes: []const u8) !void {
-    if (bytes.len == 0 or bytes.len > max_store_bytes) return error.InvalidData;
-    const parsed = try std.json.parseFromSlice(std.json.Value, registry.allocator, bytes, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidData;
-    const schema = parsed.value.object.get("schema") orelse return error.InvalidData;
-    if (schema != .integer or (schema.integer != 1 and schema.integer != 2)) return error.InvalidData;
-    const pending = parsed.value.object.get("pending_credential_deletions") orelse return error.InvalidData;
-    const providers = parsed.value.object.get("custom_providers") orelse return error.InvalidData;
-    if (pending != .array or providers != .array) return error.InvalidData;
-    for (pending.array.items) |id| try reserveRetiredCredentialDeletion(registry, id);
-    for (providers.array.items) |provider| {
-        if (provider != .object) return error.InvalidData;
-        try reserveRetiredCredentialDeletion(registry, provider.object.get("id") orelse return error.InvalidData);
-    }
-}
-
-/// The key identities a file the person discarded names, whatever its shape:
-/// each string where a key's id goes is offered to `sink.offer` as it is
-/// read, and only those ids are read, never anything they grant. False when
-/// a part could not be read or the sink refused an id: keys may stay behind.
-pub fn offerCredentialIds(
-    allocator: std.mem.Allocator,
-    bytes: []const u8,
-    sink: anytype,
-) std.mem.Allocator.Error!bool {
-    if (bytes.len == 0 or bytes.len > max_store_bytes) return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err|
-        return if (err == error.OutOfMemory) error.OutOfMemory else false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    var complete = true;
-    const pending = parsed.value.object.get("pending_credential_deletions") orelse std.json.Value.null;
-    if (pending == .array) {
-        for (pending.array.items) |id| {
-            if (!try offerCredentialId(id, sink)) complete = false;
-        }
-    } else complete = false;
-    const providers = parsed.value.object.get("custom_providers") orelse std.json.Value.null;
-    if (providers == .array) {
-        for (providers.array.items) |provider| {
-            const id = if (provider == .object) provider.object.get("id") orelse .null else .null;
-            if (!try offerCredentialId(id, sink)) complete = false;
-        }
-    } else complete = false;
-    return complete;
-}
-
-fn offerCredentialId(value: std.json.Value, sink: anytype) std.mem.Allocator.Error!bool {
-    return switch (value) {
-        .string => |id| sink.offer(id),
-        else => false,
-    };
-}
-
-fn reserveRetiredCredentialDeletion(registry: *Registry, value: std.json.Value) !void {
-    if (value != .string or value.string.len == 0 or value.string.len > contract.Limits.instance_id_bytes or
-        !std.unicode.utf8ValidateSlice(value.string)) return error.InvalidData;
-    for (value.string) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidData;
-    for (registry.credentialDeletions()) |existing| if (std.mem.eql(u8, existing, value.string)) return;
-    try registry.reserveCredentialDeletion(value.string);
-}
-
-test "retired cleanup validates and deduplicates only credential slot identities" {
-    var registry = Registry.init(std.testing.allocator);
-    defer registry.deinit();
-    try collectRetiredCredentialDeletions(&registry, "{\"schema\":2,\"pending_credential_deletions\":[\"pending\",\"pending\"],\"custom_providers\":[{\"id\":\"pending\"},{\"id\":\"provider\",\"model\":\"must-not-restore\"}]}");
-    try std.testing.expectEqual(@as(usize, 2), registry.credentialDeletions().len);
-    try std.testing.expectEqual(@as(usize, 0), registry.views().len);
-    try std.testing.expect(registry.defaultSelection() == null);
-    for ([_][]const u8{
-        "{\"schema\":3,\"pending_credential_deletions\":[],\"custom_providers\":[]}",
-        "{\"schema\":2,\"pending_credential_deletions\":[],\"custom_providers\":[{\"id\":\"\"}]}",
-        "{\"schema\":2,\"pending_credential_deletions\":[\"bad\\nid\"],\"custom_providers\":[]}",
-        "{\"schema\":2,\"pending_credential_deletions\":[],\"custom_providers\":[{\"id\":7}]}",
-    }) |bytes| {
-        var invalid = Registry.init(std.testing.allocator);
-        defer invalid.deinit();
-        try std.testing.expectError(error.InvalidData, collectRetiredCredentialDeletions(&invalid, bytes));
-    }
-}
-
 test "Metask source generation is one fixed value per account" {
     try std.testing.expectEqual(@as(u64, 2823016248421222614), metaskSourceGeneration("account-1"));
     try std.testing.expectEqual(@as(u64, 4166013085655294001), metaskSourceGeneration("account-2"));
@@ -1276,16 +1227,23 @@ pub const CommitFault = enum {
 pub const FileStore = struct {
     io: std.Io,
     dir: std.Io.Dir,
+    /// The one file this store reads and replaces in `dir`.
+    file_name: []const u8 = store_file_name,
     commit_fault: if (builtin.is_test) CommitFault else void =
         if (builtin.is_test) .none else {},
 
     pub fn init(io: std.Io, absolute_directory: []const u8) FileStoreError!FileStore {
+        return initNamed(io, absolute_directory, store_file_name);
+    }
+
+    /// Another Models file beside models.json, read and replaced the same way.
+    pub fn initNamed(io: std.Io, absolute_directory: []const u8, file_name: []const u8) FileStoreError!FileStore {
         if (!std.fs.path.isAbsolute(absolute_directory)) return error.OpenFailed;
         const dir = std.Io.Dir.cwd().createDirPathOpen(io, absolute_directory, .{
             .open_options = .{ .follow_symlinks = false },
             .permissions = directoryPermissions(),
         }) catch return error.OpenFailed;
-        return .{ .io = io, .dir = dir };
+        return .{ .io = io, .dir = dir, .file_name = file_name };
     }
 
     pub fn deinit(self: *FileStore) void {
@@ -1308,7 +1266,7 @@ pub const FileStore = struct {
         self: *FileStore,
         allocator: std.mem.Allocator,
     ) !?[]u8 {
-        const file = no_follow_file.open(self.dir, self.io, store_file_name, .{
+        const file = no_follow_file.open(self.dir, self.io, self.file_name, .{
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
@@ -1344,7 +1302,7 @@ pub const FileStore = struct {
     /// there is no canonical: `restoreQuarantined` puts it back.
     pub fn quarantineFile(self: *FileStore, storage: *[80]u8) ![]const u8 {
         const name = try self.quarantineName(storage);
-        try std.Io.Dir.rename(self.dir, store_file_name, self.dir, name, self.io);
+        try std.Io.Dir.rename(self.dir, self.file_name, self.dir, name, self.io);
         self.syncDirectory() catch |err| {
             self.restoreQuarantined(name);
             return err;
@@ -1355,7 +1313,7 @@ pub const FileStore = struct {
     /// Best effort: the file `quarantineFile` set aside is the canonical
     /// again, over whatever a failed replacement left.
     pub fn restoreQuarantined(self: *FileStore, name: []const u8) void {
-        std.Io.Dir.rename(self.dir, name, self.dir, store_file_name, self.io) catch return;
+        std.Io.Dir.rename(self.dir, name, self.dir, self.file_name, self.io) catch return;
         self.syncDirectory() catch {};
     }
 
@@ -1406,14 +1364,14 @@ pub const FileStore = struct {
         try file.sync(self.io);
         file.close(self.io);
         file_open = false;
-        try self.dir.rename(temp_name, self.dir, store_file_name, self.io);
+        try self.dir.rename(temp_name, self.dir, self.file_name, self.io);
         temp_exists = false;
         if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
     }
 
     fn syncCommit(self: *FileStore) bool {
         if (builtin.os.tag == .windows) {
-            const file = self.dir.openFile(self.io, store_file_name, .{
+            const file = self.dir.openFile(self.io, self.file_name, .{
                 .mode = .read_write,
                 .follow_symlinks = false,
                 .resolve_beneath = true,
@@ -2230,4 +2188,45 @@ fn testReadyBinding(registry: *Registry) ?Registry.ModelBinding {
             return registry.probeBinding(.{ .model = target, .expected_provider_revision = provider.provider_revision, .expected_source_generation = provider.source_generation, .expected_catalog_generation = provider.catalog_generation }) catch null;
     };
     return null;
+}
+
+test "credential accounts are read from the Models file without changing it" {
+    const live_slot = ports.credential_slot_prefix ++ "0123456789abcdef0123456789abcdef";
+    const pending_slot = ports.credential_slot_prefix ++ "fedcba9876543210fedcba9876543210";
+    var registry = Registry.init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.create(.{
+        .provider_id = live_slot,
+        .spec = .{ .display_name = "Provider", .protocol = .openai_responses, .normalized_base_url = "https://example.test/v1/responses" },
+        .credential_slot = .{ .id = live_slot },
+    }, 1, 2, 3);
+    try registry.reserveCredentialDeletion(pending_slot);
+    // Not slot-shaped: no credential account can be named so.
+    try registry.reserveCredentialDeletion("model-config-one");
+    const bytes = try encodeAlloc(std.testing.allocator, &registry);
+    defer std.testing.allocator.free(bytes);
+
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect(try readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir) == null);
+
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store_file_name, .data = bytes });
+    const accounts = (try readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir)).?;
+    try std.testing.expectEqual(@as(usize, 1), accounts.live.len);
+    try std.testing.expectEqualStrings(live_slot, accounts.live[0]);
+    try std.testing.expectEqual(@as(usize, 1), accounts.pending_deletion.len);
+    try std.testing.expectEqualStrings(pending_slot, accounts.pending_deletion[0]);
+
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store_file_name, .data = "{\"schema\":2}" });
+    try std.testing.expectError(error.InvalidData, readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir));
+    // Nothing was set aside or replaced: the Models runtime decides that.
+    const kept = try temporary.dir.readFileAlloc(std.testing.io, store_file_name, std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings("{\"schema\":2}", kept);
+    var entries = temporary.dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(std.testing.io)) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 1), count);
 }

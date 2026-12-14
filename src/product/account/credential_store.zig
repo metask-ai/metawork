@@ -4,9 +4,6 @@
 //! persists the credential required to restore the company identity session.
 const std = @import("std");
 const oauth = @import("account_oauth");
-const product_identity = @import("metawork_product_identity");
-
-pub const service = product_identity.accountCredentialService();
 pub const refresh_token_account = "metask-refresh-token";
 pub const refresh_in_flight_account = "metask-refresh-in-flight";
 pub const marker_bytes = 67;

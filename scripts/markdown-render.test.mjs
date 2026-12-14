@@ -17,15 +17,19 @@ const { Markdown, renderMarkdownForClipboard } = await vite.ssrLoadModule(
   "/src/components/ai/Markdown.tsx",
 );
 const { runFileReferenceLinks } = await vite.ssrLoadModule(
-  "/src/workbench/run-file-references.ts",
+  "/src/stores/run-file-references.ts",
 );
 const { resolveWorkspaceFileLink } = await vite.ssrLoadModule(
-  "/src/workbench/workspace-file-links.ts",
+  "/src/stores/workspace-file-links.ts",
 );
 
 test.after(async () => {
   await vite.close();
 });
+
+// Interactive Markdown in the product always has the Host's link opener;
+// without one a web link is plain text, and its href could not be checked.
+const webLink = { failedLabel: "Could not open", onOpen: async () => true };
 
 test("renders common Markdown and GFM without raw HTML", () => {
   const markup = renderToStaticMarkup(
@@ -46,7 +50,7 @@ test("drops unsafe link protocols", () => {
   const markup = renderToStaticMarkup(
     createElement(
       Markdown,
-      null,
+      { webLink },
       '[safe](/docs) [scheme-relative](//example.com) [unsafe](javascript:alert("x"))',
     ),
   );
@@ -109,6 +113,7 @@ function referenceMarkup(source, names = ["random_1.txt", "report a.txt"]) {
     createElement(
       Markdown,
       {
+        webLink,
         references: new Map(
           names.map((name) => [
             name,
@@ -205,6 +210,7 @@ function localLinkMarkup(source, resolve, names = ["random_1.txt"]) {
     createElement(
       Markdown,
       {
+        webLink,
         references: new Map(
           names.map((name) => [
             name,

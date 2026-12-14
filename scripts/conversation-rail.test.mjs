@@ -7,7 +7,7 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
 
-import { decodeWorkbenchSnapshot } from "../frontend/src/bridge/decode-contracts.ts";
+import { decodeAppSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
 import {
   createRailPosition,
   pendingRailJumpValid,
@@ -84,13 +84,13 @@ test.afterEach(() => {
 const wire = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/product-view.fixture",
+      "../frontend/src/contracts/__fixtures__/product-view.fixture",
       import.meta.url,
     ),
     "utf8",
   ),
 );
-const decoded = decodeWorkbenchSnapshot(wire).taskPage;
+const decoded = decodeAppSnapshot(wire).taskPage;
 const manifestEntry = (id, excerpt = `message ${id}`, time = null) => ({
   ...structuredClone(decoded.runManifest[0]),
   id,

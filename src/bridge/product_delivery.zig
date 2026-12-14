@@ -1,5 +1,5 @@
 //! Bridge-owned Renderer connection, revision, and snapshot delivery state.
-//! It owns transport bytes and policy-neutral retry facts, never Workbench
+//! It owns transport bytes and policy-neutral retry facts, never Product Control
 //! product truth or any automation-specific transport.
 
 const std = @import("std");

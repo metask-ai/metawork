@@ -1,4 +1,4 @@
-//! Coalesced Workbench revision delivery state.
+//! Coalesced App revision delivery state.
 
 const std = @import("std");
 
@@ -6,7 +6,7 @@ pub const retry_timer_id: u64 = 0x4d57_5245_5652_5952;
 pub const retry_interval_ns: u64 = 50 * std.time.ns_per_ms;
 pub const retry_deadline_ns: u64 = 2 * std.time.ns_per_s;
 pub const max_retry_attempts: u8 = 3;
-pub const event_name = "metawork:workbench-changed";
+pub const event_name = "metawork:app-changed";
 
 pub const FailureDecision = enum { retry, exhausted };
 

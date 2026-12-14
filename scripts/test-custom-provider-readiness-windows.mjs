@@ -71,7 +71,7 @@ try {
       return current.account?.state === "checking" ? null : current;
     },
     commandTimeoutMs,
-    "signed-out Workbench",
+    "signed-out App",
   );
   if (initial.account?.state !== "signed_out")
     throw new Error(
@@ -481,7 +481,7 @@ async function snapshot() {
       return await readSnapshot();
     } catch (error) {
       const stale =
-        error?.bridgeCommand === "metawork.workbench.snapshot.chunk" &&
+        error?.bridgeCommand === "metawork.app.snapshot.chunk" &&
         error?.bridgeResponseError?.code === "handler_failed" &&
         error?.bridgeResponseError?.message === "StaleSnapshot";
       if ((!stale && error?.retryableSnapshotRead !== true) || attempt >= 4)

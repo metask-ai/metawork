@@ -49,7 +49,6 @@ pub const SessionRestoreInputs = struct {
     skill: ?*SkillRestoreInputs,
     permission_mode: session_control.PermissionMode,
     shell_policy: session_control.ShellPolicy,
-    permission_interaction: surface.PermissionInteraction,
 
     /// Releases every part. The value is consumed.
     pub fn release(self: *SessionRestoreInputs) Error!void {
@@ -283,6 +282,7 @@ pub const SessionPort = struct {
         close_outcome: *const fn (?*anyopaque, session_control.ExternalInterruption) surface.CloseOutcome,
         refresh_skill_catalog: *const fn (?*anyopaque, *catalog.Lease, surface.SkillPolicyInput) Allocating!void,
         set_model: *const fn (?*anyopaque, []const u8) Error!void,
+        set_reasoning_effort: *const fn (?*anyopaque, ?surface.ReasoningEffort) Error!void,
         clear_skill_policy: *const fn (?*anyopaque) Allocating!void,
         skill_policy_matches: *const fn (?*anyopaque, *catalog.Lease, surface.SkillPolicyInput) bool,
         update_mcp_selection: *const fn (?*anyopaque, ?*const mcp_catalog.Selection) Allocating!void,
@@ -312,9 +312,9 @@ pub const SessionPort = struct {
         execute_prepared_compact: *const fn (?*anyopaque, u64) Error!session_control.CompactTerminalResult,
         request_compact_cancellation: *const fn (?*anyopaque, u64, session_control.ExternalInterruption) CompactCancellation!void,
         respond_permission: *const fn (?*anyopaque, u64, u64, sdk.protocol.PermissionChoice) Allocating!void,
+        release_ui_unanswered: *const fn (?*anyopaque, u64, u64) Error!void,
         fail_ui_request_identity_contract: *const fn (?*anyopaque, u64) Error!void,
         pending_ui_observation: *const fn (?*anyopaque) ?PendingUiObservation,
-        permission_stop_request: *const fn (?*anyopaque) ?u64,
         copy_pending_ui_request: *const fn (?*anyopaque, std.mem.Allocator) Allocating!surface.PendingUiRequest,
         export_checkpoint: *const fn (?*anyopaque, checkpoint.Limits, checkpoint.Sink, u64, u64, []const u8) Error!checkpoint.Outcome,
     };
@@ -330,6 +330,9 @@ pub const SessionPort = struct {
         /// In process the Agent enqueues directly into that queue.
         events_forwarded: bool = true,
         input_adopted_count: u32 = 0,
+        /// When the Agent raised the request, in milliseconds on the boot
+        /// clock every process on the machine shares; 0 when unknown.
+        raised_boot_ms: u64 = 0,
     };
 
     pub fn retainReference(self: SessionPort) bool {
@@ -354,6 +357,12 @@ pub const SessionPort = struct {
 
     pub fn setModel(self: SessionPort, model: []const u8) Error!void {
         return self.vtable.set_model(self.context, model);
+    }
+
+    /// Sets the effort every later provider request of this idle Session
+    /// carries; null returns it to the provider's default.
+    pub fn setReasoningEffort(self: SessionPort, effort: ?surface.ReasoningEffort) Error!void {
+        return self.vtable.set_reasoning_effort(self.context, effort);
     }
 
     pub fn clearSkillPolicy(self: SessionPort) Allocating!void {
@@ -489,16 +498,18 @@ pub const SessionPort = struct {
         return self.vtable.respond_permission(self.context, run_id, request_id, choice);
     }
 
+    /// Ends the pending request's wait with no answer; AgentCore then
+    /// denies the step as one nobody could be asked about.
+    pub fn releaseUiUnanswered(self: SessionPort, run_id: u64, request_id: u64) Error!void {
+        return self.vtable.release_ui_unanswered(self.context, run_id, request_id);
+    }
+
     pub fn failUiRequestIdentityContract(self: SessionPort, run_id: u64) Error!void {
         return self.vtable.fail_ui_request_identity_contract(self.context, run_id);
     }
 
     pub fn pendingUiObservation(self: SessionPort) ?PendingUiObservation {
         return self.vtable.pending_ui_observation(self.context);
-    }
-
-    pub fn permissionStopRequest(self: SessionPort) ?u64 {
-        return self.vtable.permission_stop_request(self.context);
     }
 
     pub fn copyPendingUiRequest(self: SessionPort, allocator: std.mem.Allocator) Allocating!surface.PendingUiRequest {

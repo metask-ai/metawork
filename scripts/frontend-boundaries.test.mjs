@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { dirname, relative, resolve, sep } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import {
+  checkBoundaries,
+  clientMemberCaps,
+  clientMemberCounts,
+  hostAccessExceptions,
+  layerOf,
+  layers,
+  nativeSdkImportExceptions,
+  registeredDirectories,
+} from "./test-support/frontend-boundaries.mjs";
 
 const sourceRoot = fileURLToPath(new URL("../frontend/src/", import.meta.url));
 
@@ -18,10 +29,6 @@ async function sourceFiles(directory) {
   return files;
 }
 
-function sourceParts(path) {
-  return relative(sourceRoot, path).split(sep);
-}
-
 function relativeImports(source) {
   return new Set(
     [
@@ -33,68 +40,805 @@ function relativeImports(source) {
   );
 }
 
-test("Renderer modules preserve the approved dependency direction", async () => {
-  const files = await sourceFiles(sourceRoot);
-  const paths = new Set(files.map((path) => relative(sourceRoot, path)));
-  assert.equal(paths.has("App.tsx"), false, "App composition belongs in app/");
-  assert.equal(paths.has(`app${sep}App.tsx`), true);
-  assert.equal(
-    [...paths].some(
-      (path) => path.startsWith(`workbench${sep}`) && path.endsWith(".tsx"),
-    ),
-    false,
-    "workbench/ owns projection consumption, not React product views",
-  );
-
-  for (const file of files) {
-    const source = await readFile(file, "utf8");
-    const parts = sourceParts(file);
-    const layer = parts[0];
-    if (layer === "workbench")
-      assert.equal(
-        /from\s+["']react/.test(source),
-        false,
-        `${relative(sourceRoot, file)} must stay React-free`,
+/** Every file under frontend/src; only .ts/.tsx contents are read. */
+async function sourceTree(directory = sourceRoot, tree = new Map()) {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = resolve(directory, entry.name);
+    if (entry.isDirectory()) await sourceTree(path, tree);
+    else
+      tree.set(
+        relative(sourceRoot, path).split(sep).join("/"),
+        /\.(?:ts|tsx)$/.test(entry.name) ? await readFile(path, "utf8") : "",
       );
-    if (layer !== "bridge")
-      assert.equal(
-        source.includes("window.zero"),
-        false,
-        `${relative(sourceRoot, file)} bypasses the Host client boundary`,
-      );
-
-    for (const specifier of relativeImports(source)) {
-      const targetParts = sourceParts(resolve(dirname(file), specifier));
-      if (layer === "bridge")
-        assert.equal(
-          ["app", "features", "workbench", "components", "i18n"].includes(
-            targetParts[0],
-          ),
-          false,
-          `${relative(sourceRoot, file)} imports product layer ${specifier}`,
-        );
-      if (layer === "workbench")
-        assert.equal(
-          ["app", "features", "components", "i18n"].includes(targetParts[0]),
-          false,
-          `${relative(sourceRoot, file)} imports UI layer ${specifier}`,
-        );
-      if (layer === "components")
-        assert.equal(
-          ["app", "features", "bridge", "workbench"].includes(targetParts[0]),
-          false,
-          `${relative(sourceRoot, file)} is not a reusable UI primitive`,
-        );
-      if (
-        layer === "features" &&
-        targetParts[0] === "features" &&
-        targetParts[1] !== parts[1]
-      )
-        assert.fail(
-          `${relative(sourceRoot, file)} reaches into feature ${targetParts[1]}`,
-        );
-    }
   }
+  return tree;
+}
+
+function rulesBroken(files, options) {
+  return checkBoundaries(new Map(Object.entries(files)), options).map(
+    (violation) => violation.rule,
+  );
+}
+
+test("Renderer modules preserve the approved dependency direction", async () => {
+  const tree = await sourceTree();
+  assert.deepEqual(checkBoundaries(tree), []);
+
+  // App composition belongs in app/.
+  assert.equal(tree.has("app/App.tsx"), true);
+  // An R12 exception names a file that exists.
+  for (const path of nativeSdkImportExceptions)
+    assert.equal(tree.has(path), true, path);
+  // An R7 exception is still needed: without it, its file breaks R7.
+  assert.deepEqual(
+    checkBoundaries(tree, { hostAccessExceptions: {} })
+      .map(({ rule, file }) => `${rule} ${file}`)
+      .sort(),
+    Object.keys(hostAccessExceptions)
+      .map((path) => `R7 ${path}`)
+      .sort(),
+  );
+  // Every registered directory has a row in the layer table.
+  for (const directory of registeredDirectories)
+    assert.ok(layers[layerOf(`${directory}/x.ts`)?.layer], directory);
+
+  // The ratchet only goes down: a PR that moves client calls out of an app/
+  // file lowers its cap in the same change, and drops the cap of a file it
+  // removes.
+  const counts = clientMemberCounts(tree);
+  for (const [path, cap] of Object.entries(clientMemberCaps))
+    assert.equal(
+      counts.get(path),
+      cap,
+      `${path}: set its client member cap to what it names now`,
+    );
+});
+
+/**
+ * One synthetic violation per case, and the rule the checker must name. The
+ * assertions of the regex-based check this table replaced are marked "was:".
+ */
+const violationSamples = [
+  // R1: only registered top-level entries; no import may leave the table.
+  ["R1", { "lib/x.ts": "export const x = 1;" }],
+  ["R1", { "stores2/store.ts": "export const x = 1;" }],
+  // The old store directory: its files live in stores/.
+  ["R1", { "app-state/store.ts": "export const x = 1;" }],
+  // The old transport directory: its files live in contracts/ and services/.
+  ["R1", { "bridge/client.ts": "export const x = 1;" }],
+  ["R1", { "features/x/a.ts": 'import { c } from "../../bridge/client.ts";' }],
+  // was: App composition belongs in app/.
+  ["R1", { "App.tsx": "export default function App() { return null; }" }],
+  ["R1", { "features/x/a.ts": 'import { y } from "../../lib/y.ts";' }],
+  [
+    "R1",
+    { "features/x/a.ts": "export const load = (n: string) => import(n);" },
+  ],
+  // R2: features never reach the composition layer, not even for a type.
+  [
+    "R2",
+    {
+      "features/x/A.tsx":
+        'import { useHostSettings } from "../../app/host-settings.ts";',
+    },
+  ],
+  [
+    "R2",
+    {
+      "features/x/A.tsx":
+        'import type { HostSettingsControl } from "../../app/host-settings.ts";',
+    },
+  ],
+  [
+    "R2",
+    {
+      "features/x/a.ts":
+        'export { productVersion } from "../../app/product-identity.ts";',
+    },
+  ],
+  ["R2", { "features/x/a.ts": 'void import("../../main.tsx");' }],
+  // R3, was: features do not reach into each other.
+  ["R3", { "features/mcp/A.tsx": 'import { B } from "../skills/B.ts";' }],
+  ["R3", { "features/mcp/a.ts": 'type S = import("../skills/B.ts").Skill;' }],
+  // R4: lower layers and side branches never import features or app/.
+  ["R4", { "stores/s.ts": 'import { y } from "../features/x/y.ts";' }],
+  ["R4", { "i18n/x.ts": 'import App from "../app/App.tsx";' }],
+  // was: bridge/ (now services/ and contracts/) imports no product layer.
+  ["R4", { "services/client.ts": 'import { y } from "../features/x/y.ts";' }],
+  ["R4", { "contracts/contracts.ts": 'import "../app/App.tsx";' }],
+  // was: components are reusable UI, below app/ and features.
+  [
+    "R4",
+    { "components/ui/x.tsx": 'import { y } from "../../features/x/y.ts";' },
+  ],
+  ["R4", { "components/x.tsx": 'import { App } from "../app/App.tsx";' }],
+  ["R4", { "platform/x.ts": 'import { y } from "../app/y.ts";' }],
+  // R5: the order among lower layers.
+  [
+    "R5",
+    { "services/client.ts": 'import { store } from "../stores/store.ts";' },
+  ],
+  // contracts/ imports no other layer, only platform/ types.
+  [
+    "R5",
+    {
+      "contracts/contracts.ts":
+        'import { BridgeClient } from "../services/client.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "contracts/x.ts":
+        'import type { C } from "../services/snapshot/view-cache.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "contracts/x.ts":
+        'import { readLocalPreference } from "../platform/x.ts";',
+    },
+  ],
+  ["R5", { "contracts/x.ts": 'import { store } from "../stores/store.ts";' }],
+  [
+    "R5",
+    {
+      "stores/x.ts":
+        'import type { BridgeClient } from "../services/client.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "services/connection.ts":
+        'import { readLocalPreference } from "../platform/x.ts";',
+    },
+  ],
+  // was: bridge/ and app-state/ import no UI layer.
+  [
+    "R5",
+    {
+      "services/connection.ts":
+        'import { Icon } from "../components/ui/Icon.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "services/connection.ts":
+        'import type { MessageId } from "../i18n/context.ts";',
+    },
+  ],
+  [
+    "R5",
+    { "stores/x.ts": 'import { Icon } from "../components/ui/Icon.tsx";' },
+  ],
+  ["R5", { "stores/x.ts": 'export * from "../i18n/context.ts";' }],
+  // stores/ names messages by their catalog type, never the catalog itself.
+  ["R5", { "stores/x.ts": 'import { translate } from "../i18n/runtime.ts";' }],
+  [
+    "R5",
+    {
+      "stores/x.ts": 'import { type MessageId, t } from "../i18n/context.ts";',
+    },
+  ],
+  // was: components import neither bridge/ nor app-state/. They may now take
+  // contract types, but no contract value and nothing from services/.
+  [
+    "R5",
+    {
+      "components/FileMenu.tsx":
+        'import { emptyView } from "../contracts/contracts.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/ui/x.tsx":
+        'import type { BridgeClient } from "../../services/client.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/ai/x.tsx":
+        'import { selectors } from "../../stores/selectors.ts";',
+    },
+  ],
+  // i18n may take contract types only.
+  [
+    "R5",
+    { "i18n/x.ts": 'import { commands } from "../contracts/contracts.ts";' },
+  ],
+  ["R5", { "i18n/x.ts": 'import type { C } from "../services/client.ts";' }],
+  ["R5", { "platform/x.ts": 'import { t } from "../i18n/runtime.ts";' }],
+  // services/react/ binds the channel to React: it takes services/ and
+  // contracts/ only, and nothing below it takes it.
+  [
+    "R5",
+    { "services/react/x.ts": 'import { store } from "../../stores/store.ts";' },
+  ],
+  [
+    "R5",
+    {
+      "services/react/x.tsx":
+        'import { Button } from "../../components/ui/button.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "services/connection.ts":
+        'import { useHostSession } from "./react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/x.ts":
+        'import type { HostSession } from "../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/x.tsx":
+        'import { useHostSession } from "../services/react/host.tsx";',
+    },
+  ],
+  // stores/react/ binds the stores to React: it takes stores/ and
+  // contracts/ only, and nothing below it takes it.
+  [
+    "R5",
+    {
+      "stores/selectors.ts": 'import { useStore } from "./react/use-store.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/react/x.ts":
+        'import type { BridgeClient } from "../../services/client.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "stores/react/x.ts":
+        'import { useHostSession } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "services/react/x.ts":
+        'import { useNavigationActions } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R5",
+    {
+      "components/x.tsx":
+        'import { useNavigationActions } from "../stores/react/navigation.ts";',
+    },
+  ],
+  ["R4", { "stores/react/x.ts": 'import { y } from "../../features/x/y.ts";' }],
+  // R6: the transport and the store stay React-free.
+  ["R6", { "services/connection.ts": 'import { useState } from "react";' }],
+  [
+    "R6",
+    {
+      "services/snapshot/view-cache.ts":
+        'import type { ReactNode } from "react";',
+    },
+  ],
+  ["R6", { "services/snapshot/view.tsx": "export const view = <div />;" }],
+  [
+    "R6",
+    {
+      "contracts/decode-contracts.ts":
+        'import { createRoot } from "react-dom/client";',
+    },
+  ],
+  ["R6", { "contracts/view.tsx": "export const view = <div />;" }],
+  // was: app-state/ is React-free and holds no .tsx.
+  ["R6", { "stores/x.ts": 'import { useMemo } from "react";' }],
+  ["R6", { "stores/x.tsx": "export const x = 1;" }],
+  // Their React binding holds no views.
+  ["R6", { "stores/react/view.tsx": "export const view = <div />;" }],
+  // R7: only a feature's hooks and app/provider.tsx get the Host client.
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { useHostClient as host } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import * as host from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/server-row.ts":
+        'export { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/server-row.ts":
+        'export const load = () => import("../../services/react/host.tsx");',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import { BridgeClient } from "../../services/client.ts";',
+    },
+  ],
+  ["R7", { "features/mcp/model.ts": 'import "../../services/client.ts";' }],
+  // The error classes the client re-exports count as the client too: a
+  // feature takes the timeout from services/command-timeout.ts.
+  [
+    "R7",
+    {
+      "features/scheduled-tasks/ScheduledTasksPage.tsx":
+        'import { BridgeCommandTimeoutError } from "../../services/client.ts";',
+    },
+  ],
+  // A hooks file by name only: hooks.ts or a file under hooks/.
+  [
+    "R7",
+    {
+      "features/mcp/hooks.tsx":
+        'import { useHostClient } from "../../services/react/host.tsx";',
+    },
+  ],
+  // An app/ file that R10 does not cap; App.tsx, which it does, is left to it.
+  [
+    "R7",
+    {
+      "app/navigation.ts":
+        'import { useHostClient } from "../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    { "main.tsx": 'import { BridgeClient } from "./services/client.ts";' },
+  ],
+  // The connection handle installs the acceptance hub and sets the view
+  // scope: only app/ takes it, not even a feature's hooks.
+  [
+    "R7",
+    {
+      "features/x/y.tsx":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/x/y.ts":
+        'export { useHostConnection as connect } from "../../services/react/host.tsx";',
+    },
+  ],
+  // The registered exception covers its client.ts import only.
+  [
+    "R7",
+    {
+      "features/scheduled-tasks/ScheduledTasksPage.tsx":
+        'import { useHostConnection } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "main.tsx":
+        'import { useHostConnection } from "./services/react/host.tsx";',
+    },
+  ],
+  // HostProvider makes a connection and takes the command bar port: only
+  // app/ renders it.
+  [
+    "R7",
+    {
+      "features/x/y.tsx":
+        'import { HostProvider } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { HostProvider as Host } from "../../services/react/host.tsx";',
+    },
+  ],
+  [
+    "R7",
+    { "main.tsx": 'import { HostProvider } from "./services/react/host.tsx";' },
+  ],
+  // The runtime of the shared hooks stays inside services/react, types
+  // included, even for a feature's hooks and app/.
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'import { useHostRuntime } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/McpPage.tsx":
+        'import type { HostRuntime } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "features/mcp/hooks.ts":
+        'export { HostPendingContext } from "../../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "app/provider.tsx":
+        'import { HostRuntimeContext } from "../services/react/runtime.ts";',
+    },
+  ],
+  [
+    "R7",
+    {
+      "app/App.tsx":
+        'const runtime = import("../services/react/runtime.ts");\nexport {};',
+    },
+  ],
+  ["R7", { "main.tsx": 'import "./services/react/runtime.ts";' }],
+  // R8: only app/ imports a store's write side, types included.
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import { snapshotWriter } from "../../stores/snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import type { W } from "../../stores/navigation-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/selectors.ts":
+        'import { snapshotWriter } from "./snapshot-writer.ts";',
+    },
+  ],
+  // Only a store's own read module takes from its writer.
+  [
+    "R8",
+    {
+      "stores/navigation.ts":
+        'import { snapshotSource } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "main.tsx":
+        'import { snapshotWriter } from "./stores/snapshot-writer.ts";',
+    },
+  ],
+  // The store's own read module takes the read side alone, so it cannot
+  // hand the writes on.
+  [
+    "R8",
+    {
+      "stores/snapshot.ts": [
+        'import { snapshotWriter } from "./snapshot-writer.ts";',
+        "export const accept = snapshotWriter.accept;",
+      ].join("\n"),
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'export { snapshotWriter as accept } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'import { snapshotSource, snapshotWriter } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    { "stores/snapshot.ts": 'import * as writer from "./snapshot-writer.ts";' },
+  ],
+  ["R8", { "stores/snapshot.ts": 'export * from "./snapshot-writer.ts";' }],
+  ["R8", { "stores/snapshot.ts": 'import "./snapshot-writer.ts";' }],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'import type { SnapshotWrite } from "./snapshot-writer.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "stores/snapshot.ts":
+        'type W = import("./snapshot-writer.ts").SnapshotWrite;\nexport {};',
+    },
+  ],
+  // Only app/ provides what it implements for features.
+  [
+    "R8",
+    {
+      "features/x/y.tsx":
+        'import { NavigationProvider } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'import * as navigation from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "features/x/y.ts":
+        'export { NavigationProvider as Provider } from "../../stores/react/navigation.ts";',
+    },
+  ],
+  [
+    "R8",
+    {
+      "main.tsx":
+        'import { NavigationProvider } from "./stores/react/navigation.ts";',
+    },
+  ],
+  // R9, was: window.zero only in bridge/ (now services/).
+  ["R9", { "features/x/y.ts": 'window.zero.invoke("x");' }],
+  ["R9", { "app/App.tsx": "// window.zero is not ours\nexport {};" }],
+  ["R9", { "contracts/contracts.ts": "export const raw = window.zero;" }],
+  ["R9", { "services/react/host.tsx": "export const raw = window.zero;" }],
+  // R11: services/ holds only its registered Host/SDK channel entries.
+  ["R11", { "services/theme.ts": "export const theme = {};" }],
+  ["R11", { "services/format-date.ts": "export const format = () => '';" }],
+  ["R11", { "services/utils/retry.ts": "export const retry = () => {};" }],
+  ["R11", { "services/README.md": "" }],
+  // R12: only services/ imports the Native SDK package, types included.
+  [
+    "R12",
+    {
+      "features/x/y.ts":
+        'import type { NativeSdkJson } from "@native-sdk/cli";',
+    },
+  ],
+  [
+    "R12",
+    {
+      "contracts/x.ts":
+        'type J = import("@native-sdk/cli").NativeSdkJson;\nexport {};',
+    },
+  ],
+  ["R12", { "app/App.tsx": 'export { type X } from "@native-sdk/cli/x";' }],
+  ["R12", { "main.tsx": 'import "@native-sdk/cli";' }],
+  [
+    "R12",
+    {
+      "services/react/x.ts":
+        'import type { NativeSdkJson } from "@native-sdk/cli";',
+    },
+  ],
+  ["R12", { "vite-env.d.ts": 'import "@native-sdk/cli";\nexport {};' }],
+];
+
+test("each boundary rule rejects its synthetic violation", () => {
+  for (const [rule, files] of violationSamples)
+    assert.deepEqual(
+      rulesBroken(files),
+      [rule],
+      `${rule}: ${JSON.stringify(files)}`,
+    );
+});
+
+test("the boundary check reads real imports, not text", () => {
+  for (const files of [
+    // Comments and strings are not imports.
+    {
+      "features/x/a.ts":
+        '// import { App } from "../../app/App.tsx";\nconst path = "../../app/App.tsx";',
+    },
+    // A feature takes its own files and the lower layers.
+    {
+      "features/mcp/a.ts": [
+        'import { b } from "./b.ts";',
+        'import { c } from "./nested/c.ts";',
+        'import type { BridgeClient } from "../../services/client.ts";',
+        'import { useHostSession } from "../../services/react/host.tsx";',
+        'import { emptyView } from "../../contracts/contracts.ts";',
+        'import { store } from "../../stores/store.ts";',
+        'import { Button } from "../../components/ui/button.tsx";',
+        'import { useI18n } from "../../i18n/context.ts";',
+        'import { readLocalPreference } from "../../platform/local-preferences.ts";',
+      ].join("\n"),
+    },
+    // Type-only, in every spelling, where only types are allowed.
+    {
+      "i18n/a.ts": 'import type { TaskView } from "../contracts/contracts.ts";',
+      "i18n/b.ts": 'import { type TaskView } from "../contracts/contracts.ts";',
+      "i18n/c.ts": 'export type { TaskView } from "../contracts/contracts.ts";',
+      "i18n/d.ts": 'type T = import("../contracts/contracts.ts").TaskView;',
+      "components/FileMenu.tsx":
+        'import type { FileView } from "../contracts/contracts.ts";',
+      "components/ai/x.tsx":
+        'import { type TaskView } from "../../contracts/contracts.ts";',
+      "contracts/settings.ts":
+        'import type { Locale } from "../platform/local-preferences.ts";',
+      "services/client.ts":
+        'import type { P } from "../platform/local-preferences.ts";',
+    },
+    // stores/ takes contract values; services/ takes contract values.
+    {
+      "stores/store.ts":
+        'import { emptyView } from "../contracts/contracts.ts";',
+      // A message named by its catalog type.
+      "stores/feedback-state.ts":
+        'import type { MessageId } from "../i18n/context.ts";',
+      "contracts/contracts.ts": 'import { commands } from "./commands.ts";',
+      "services/client.ts":
+        'import { commands } from "../contracts/commands.ts";',
+      "services/snapshot/view-cache.ts":
+        'import { decode } from "../../contracts/decode-contracts.ts";',
+      "services/requests/mcp.ts":
+        'import { BridgeClient } from "../client.ts";',
+      "services/react/HostProvider.ts": 'import { c } from "../client.ts";',
+    },
+    // The React binding of the session, and who may take what from it.
+    {
+      "services/react/host.tsx": [
+        'import { useState } from "react";',
+        'import { BridgeClient } from "../client.ts";',
+        'import type { ViewScope } from "../../contracts/contracts.ts";',
+        "export const view = <div />;",
+      ].join("\n"),
+      "features/mcp/hooks.ts": [
+        'import { useHostClient } from "../../services/react/host.tsx";',
+        'import { BridgeClient } from "../../services/client.ts";',
+      ].join("\n"),
+      "features/mcp/hooks/server.ts":
+        'import { useHostClient } from "../../../services/react/host.tsx";',
+      "features/mcp/McpPage.tsx": [
+        'import { useHostSession, type HostSession } from "../../services/react/host.tsx";',
+        'import type { BridgeClient } from "../../services/client.ts";',
+        'type C = import("../../services/client.ts").BridgeClient;',
+      ].join("\n"),
+      "app/provider.tsx": [
+        'import { BridgeClient } from "../services/client.ts";',
+        'import { HostProvider } from "../services/react/host.tsx";',
+        'import { snapshotWriter } from "../stores/snapshot-writer.ts";',
+      ].join("\n"),
+      // Capped by R10 while it migrates.
+      "app/App.tsx":
+        'import { useHostClient } from "../services/react/host.tsx";',
+      // The command timeout has a module of its own.
+      "features/scheduled-tasks/ScheduledTasksPage.tsx":
+        'import { BridgeCommandTimeoutError } from "../../services/command-timeout.ts";',
+      "stores/snapshot.ts":
+        'import { snapshotSource } from "./snapshot-writer.ts";',
+      "stores/run-input.ts":
+        'export { runInputSource as runInputStore } from "./run-input-writer.ts";',
+      "features/x/y.ts":
+        'import { snapshotStore } from "../../stores/snapshot.ts";',
+      // app/ holds the Host connection: the acceptance hub and the scope.
+      "app/navigation.ts":
+        'import { useHostConnection } from "../services/react/host.tsx";',
+    },
+    // The shared Host hooks: public to features and app/; their runtime
+    // only to services/react.
+    {
+      "features/mcp/hooks.ts": [
+        'import { useHostCommand } from "../../services/react/host-command.ts";',
+        'import { useHostRead } from "../../services/react/host-read.ts";',
+      ].join("\n"),
+      "features/mcp/McpPage.tsx":
+        'import { useHostCommandPending, type HostCommandOutcome } from "../../services/react/host-command.ts";',
+      "app/App.tsx":
+        'import { useHostCommand } from "../services/react/host-command.ts";',
+      "services/react/host-command.ts":
+        'import { useHostRuntime } from "./runtime.ts";',
+      "services/react/host.tsx":
+        'import { HostRuntimeContext } from "./runtime.ts";',
+    },
+    // The React binding of the stores, and who takes it.
+    {
+      "stores/react/navigation.ts": [
+        'import { createContext, useContext } from "react";',
+        'import type { NavigationActions } from "../navigation.ts";',
+      ].join("\n"),
+      "features/x/y.tsx":
+        'import { useNavigationActions } from "../../stores/react/navigation.ts";',
+      "app/App.tsx":
+        'import { NavigationProvider } from "../stores/react/navigation.ts";',
+    },
+    // services/ and the global declaration entry take the Native SDK types.
+    {
+      "services/client.ts":
+        'import type { NativeSdkJson } from "@native-sdk/cli";',
+      "services/snapshot/snapshot-client.ts":
+        'type J = import("@native-sdk/cli").NativeSdkJson;',
+      "native-sdk.d.ts": 'import "@native-sdk/cli";\n\nexport {};',
+    },
+    // Assets and stylesheets have no layer; the root entries compose all.
+    {
+      "components/ui/Logo.tsx":
+        'import logo from "../../../../assets/brand/logo.svg?url";',
+      "features/inbox/Inbox.tsx": 'import "./inbox.css";',
+      "main.tsx": 'import "./index.css";\nimport App from "./app/App.tsx";',
+      "bootstrap.ts": 'void import("./main.tsx");',
+      "vite-env.d.ts": "declare const version: string;",
+      "index.css": "",
+      "styles/tokens.css": "",
+      "contracts/__fixtures__/view.fixture": "",
+      "components/ai/README.md": "",
+    },
+  ])
+    assert.deepEqual(rulesBroken(files), [], JSON.stringify(files));
+});
+
+test("R10 caps the distinct client members each app/ file names", () => {
+  const app = {
+    "app/App.tsx": [
+      "client.renameTask(id);",
+      "void client",
+      "  .fileChangeDiff(taskId);",
+      "props.client.renameTask(id);",
+      "// client.notCounted()",
+    ].join("\n"),
+  };
+  assert.deepEqual(
+    rulesBroken(app, { clientMemberCaps: { "app/App.tsx": 2 } }),
+    [],
+  );
+  assert.deepEqual(
+    rulesBroken(app, { clientMemberCaps: { "app/App.tsx": 1 } }),
+    ["R10"],
+  );
+  // An app/ file without a cap may name none.
+  assert.deepEqual(rulesBroken({ "app/new.ts": "client.foo();" }), ["R10"]);
+  // Features are not ratcheted: R7 decides which of their files get the client.
+  assert.deepEqual(rulesBroken({ "features/x/hooks.ts": "client.foo();" }), []);
 });
 
 test("AI UI stays above Foundation UI and below product features", async () => {
@@ -122,7 +866,7 @@ test("AI UI stays above Foundation UI and below product features", async () => {
 
     assert.doesNotMatch(
       source,
-      /from\s+["']\.\.\/(?:features|bridge|workbench|app)\//,
+      /from\s+["']\.\.\/(?:features|contracts|services|stores|app)\//,
       `${path} must not import product or transport owners`,
     );
     assert.doesNotMatch(
@@ -173,7 +917,7 @@ test("central conversation paths use only the shared AI UI vocabulary", async ()
   assert.doesNotMatch(composer, legacy);
 });
 
-test("Account states never replace or reinterpret the Workbench", async () => {
+test("Account states never replace or reinterpret the App", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const newTask = await readFile(
     resolve(sourceRoot, "features", "tasks", "NewTaskView.tsx"),
@@ -215,7 +959,7 @@ test("Account states never replace or reinterpret the Workbench", async () => {
 test("Task persistence failure remains diagnostic without blocking mutations", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const store = await readFile(
-    resolve(sourceRoot, "workbench", "store.ts"),
+    resolve(sourceRoot, "stores", "store.ts"),
     "utf8",
   );
   const taskList = await readFile(
@@ -226,17 +970,10 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
     resolve(sourceRoot, "components", "ConfirmationNotice.tsx"),
     "utf8",
   );
-  assert.match(app, /const workbenchMutationDisabled =\s*bridgeUnavailable;/);
+  assert.match(app, /const appMutationDisabled =\s*bridgeUnavailable;/);
   assert.doesNotMatch(app, /taskHistoryMutationBlocked/);
   assert.doesNotMatch(store, /taskHistoryMutationBlocked/);
-  assert.match(
-    app,
-    /const taskMutationDisabled =\s*workbenchMutationDisabled \|\|/,
-  );
-  assert.match(
-    app,
-    /actionDisabled=\{workbenchMutationDisabled \|\| workspaceBusy\}/,
-  );
+  assert.match(app, /const taskMutationDisabled =\s*appMutationDisabled \|\|/);
   assert.match(app, /<TaskList[\s\S]*tasks=\{navigableTaskItems\}/);
   assert.match(taskList, /className="task-list-item focus-ring"/);
   assert.match(taskList, /disabled=\{\s*taskMutationDisabled/);
@@ -256,21 +993,27 @@ test("degraded Task history does not create a permanent sidebar alert", async ()
 });
 
 test("draft Workspace selection stays local until Task creation", async () => {
-  const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
+  const [app, search] = await Promise.all([
+    readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "search", "useGlobalSearch.ts"),
+      "utf8",
+    ),
+  ]);
   assert.match(
     app,
     /function setDraftWorkspaceById\(workspaceId: string\) \{[\s\S]*?newTaskDrafts\.setDirectory\(\{[\s\S]*?kind: "explicit"/,
   );
   assert.doesNotMatch(app, /client\.selectWorkspace|WorkspaceSelectionIntents/);
-  assert.match(app, /onSelectTask=\{\(id\) => \{\s*openTask\(id\)/);
-  assert.match(app, /openTask\(result\.taskId\)/);
+  assert.match(app, /onSelectTask=\{\(id\) => \{\s*navigation\.openTask\(id\)/);
+  assert.match(search, /openTask\(result\.taskId\)/);
 });
 
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
   const [app, store, selectors] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "workbench", "store.ts"), "utf8"),
-    readFile(resolve(sourceRoot, "workbench", "selectors.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "store.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "selectors.ts"), "utf8"),
   ]);
   assert.doesNotMatch(app, /navigationWorkspaceId|activeWorkspaceId/);
   assert.doesNotMatch(store, /activeWorkspaceId/);
@@ -282,33 +1025,27 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
   );
   assert.match(
     app,
-    /const selectedTaskSummary = snapshot\.taskIndex\.find\(\s*\(task\) => task\.id === workbench\.activeTaskId/,
+    /const selectedTaskSummary = snapshot\.taskIndex\.find\(\s*\(task\) => task\.id === appState\.activeTaskId/,
   );
 });
 
-test("Settings is a full content overlay that preserves the Workbench mount", async () => {
-  const [app, shell, status, css] = await Promise.all([
+test("Settings is a full content overlay that preserves the App mount", async () => {
+  const [app, shell, navigation, css] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
     readFile(resolve(sourceRoot, "app", "AppShell.tsx"), "utf8"),
-    readFile(resolve(sourceRoot, "app", "command-bar-status.ts"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "navigation.ts"), "utf8"),
     readFile(resolve(sourceRoot, "index.css"), "utf8"),
   ]);
-  assert.match(
-    app,
-    /const \[settingsOpen, setSettingsOpen\] = useState\(false\)/,
-  );
-  assert.match(
-    app,
-    /settingsRestoreFocus = useRef<HTMLElement \| null>\(null\)/,
-  );
-  assert.match(
-    app,
-    /settingsRestoreFocus\.current\?\.focus\(\);[\s\S]*settingsRestoreFocus\.current = null/,
-  );
-  assert.match(app, /overlay=\{\s*settingsOpen \?/);
+  // Whether Settings is open is navigation state (stores/navigation.ts),
+  // and where focus returns as it closes is navigation's
+  // (app/navigation.ts). That Settings opens over the page, in the overlay
+  // layer with the page inert and still mounted, and that closing it by
+  // Escape or Back returns focus where it was opened from, are
+  // navigation-host's behaviour tests "Settings opens over the page and
+  // keeps it mounted…" and "Back closes Settings and returns focus…".
   assert.doesNotMatch(app, /route === "settings" \?\s*\(/);
   assert.doesNotMatch(app, /settingsOpen \? "settings" : route/);
-  assert.doesNotMatch(status, /export type ShellRoute\s*=[^;]*"settings"/);
+  assert.doesNotMatch(navigation, /export type ShellRoute\s*=[^;]*"settings"/);
   assert.match(
     shell,
     /className="commandbar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
@@ -381,7 +1118,7 @@ test("Settings is a full content overlay that preserves the Workbench mount", as
     /\.settings-nav a\s*\{[\s\S]*grid-template-columns: 22px minmax\(0, 1fr\);[\s\S]*min-height: 36px;/,
   );
   const settings = await readFile(
-    resolve(sourceRoot, "features", "settings", "SettingsPage.tsx"),
+    resolve(sourceRoot, "app", "settings", "SettingsPage.tsx"),
     "utf8",
   );
   assert.match(settings, /role="dialog"/);
@@ -397,7 +1134,7 @@ test("Settings is a full content overlay that preserves the Workbench mount", as
   assert.doesNotMatch(settings, /settings-workspaces|WorkspaceSettings/);
 });
 
-test("workbench columns use bounded proportional Flex without an overlay resizer", async () => {
+test("app columns use bounded proportional Flex without an overlay resizer", async () => {
   const shell = await readFile(
     resolve(sourceRoot, "app", "AppShell.tsx"),
     "utf8",
@@ -445,7 +1182,7 @@ test("workbench columns use bounded proportional Flex without an overlay resizer
   assert.match(shell, /metawork\.panel\.task\.share/);
   assert.doesNotMatch(shell, /metawork\.panel\.task\.width/);
   assert.match(shell, /new ResizeObserver/);
-  assert.match(shell, /ref=\{workbenchElement\}[\s\S]*?className="app-window"/);
+  assert.match(shell, /ref=\{appElement\}[\s\S]*?className="app-window"/);
   assert.doesNotMatch(shell, /<div\s+ref=\{[^}]+\}\s+className="app-columns"/);
   assert.match(shell, /\{effectiveRightPanelOpen && rightPanelDocked && \(/);
 });
@@ -474,7 +1211,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
     "utf8",
   );
   const chromeBridge = await readFile(
-    resolve(sourceRoot, "bridge", "window-chrome.ts"),
+    resolve(sourceRoot, "services", "window-chrome.ts"),
     "utf8",
   );
   const manifest = await readFile(
@@ -482,7 +1219,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
     "utf8",
   );
 
-  assert.match(shell, /workbench-commandbar/);
+  assert.match(shell, /app-commandbar/);
   assert.match(shell, /attentionNotice/);
   assert.match(shell, /commandbar-alert-slot/);
   assert.match(shell, /aria-live="polite"/);
@@ -518,7 +1255,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
   assert.match(css, /--window-bar-height: 52px/);
   assert.doesNotMatch(
     css,
-    /\.workbench-commandbar::before\s*\{[^}]*border-right:/,
+    /\.app-commandbar::before\s*\{[^}]*border-right:/,
     "the resting sidebar divider starts below the titlebar",
   );
   assert.match(
@@ -588,7 +1325,7 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
 test("timed-out mutations resync from Host state without automatic replay", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const client = await readFile(
-    resolve(sourceRoot, "bridge", "client.ts"),
+    resolve(sourceRoot, "services", "client.ts"),
     "utf8",
   );
 
@@ -599,11 +1336,8 @@ test("timed-out mutations resync from Host state without automatic replay", asyn
     app,
     /instanceof BridgeCommandTimeoutError[\s\S]*await refreshSnapshot\(\)/,
   );
-  assert.match(app, /async function cancelAccountOperation\(\)/);
-  assert.doesNotMatch(
-    app,
-    /runAccountCommand\(\(\) => client\.cancelAccountOperation\(\)\)/,
-  );
+  // A cancellation keeps a slot of its own: account-host.test.mjs, "a
+  // cancellation is sent while an operation is in flight, one at a time".
 });
 
 test("product CSS never overrides foundation popup geometry", async () => {
@@ -646,4 +1380,257 @@ test("overlay popups stay mounted while their root can animate closed", async ()
       );
     }
   }
+});
+
+test("the Renderer keeps the retired Workbench names of the whole App out", async () => {
+  assert.equal(existsSync(resolve(sourceRoot, "workbench")), false);
+  const retired =
+    /\bWorkbench(?:Snapshot|Connection\w*|State|Action|ScopeSupersededError)\b|\b(?:decode|fetch)WorkbenchSnapshot\b|\bonWorkbenchRevision\b|\bworkbenchReducer\b|\binitialWorkbenchState\b|\bdispatchWorkbench\b|\bsearchWorkbench\b|\bopenWorkbenchPage\b|\bworkbenchMutationDisabled\b|metawork\.workbench\.|metawork:workbench-changed|\bdesktopWorkbenchWidth\b|\bresolveWorkbenchColumns\b|\bwideWorkbench\b|\bworkbenchElement\b|workbench-commandbar|--workbench-content-surface/;
+  for (const file of [
+    ...(await sourceFiles(sourceRoot)),
+    resolve(sourceRoot, "index.css"),
+  ])
+    assert.doesNotMatch(
+      await readFile(file, "utf8"),
+      retired,
+      relative(sourceRoot, file),
+    );
+});
+
+/**
+ * Transition T6 (frontend/src/app/legacy-preferences-import.ts): only its
+ * module names the localStorage keys of the settings the Host now keeps, and
+ * only the settings hook imports it.
+ */
+const legacyPreferenceModule = "app/legacy-preferences-import.ts";
+const legacyPreferenceImporters = ["app/host-settings.ts"];
+const legacyPreferenceKeys = [
+  "metawork.locale",
+  "metawork.feedback.automatic-error-reports",
+  "metawork.model-setup-handled",
+];
+
+function legacyPreferenceViolations(path, source) {
+  const violations = [];
+  if (path !== legacyPreferenceModule)
+    for (const key of legacyPreferenceKeys)
+      if (new RegExp(`["'\`]${key.replaceAll(".", "\\.")}["'\`]`).test(source))
+        violations.push(`${path} names ${key}`);
+  if (
+    !legacyPreferenceImporters.includes(path) &&
+    [...relativeImports(source)].some((target) =>
+      target.endsWith("legacy-preferences-import.ts"),
+    )
+  )
+    violations.push(`${path} imports ${legacyPreferenceModule}`);
+  return violations;
+}
+
+test("transition T6 keeps the old preference keys and their import in one module", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyPreferenceViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  assert.ok(
+    files.some(
+      (file) =>
+        relative(sourceRoot, file).split(sep).join("/") ===
+        legacyPreferenceModule,
+    ),
+    `${legacyPreferenceModule} is registered but missing`,
+  );
+  for (const [path, source] of [
+    ["i18n/provider.tsx", 'const storageKey = "metawork.locale";'],
+    [
+      "features/feedback/FeedbackReports.tsx",
+      "readLocalPreference('metawork.feedback.automatic-error-reports')",
+    ],
+    ["app/App.tsx", "const key = `metawork.model-setup-handled`;"],
+    [
+      "app/App.tsx",
+      'import { importLegacyPreferences } from "./legacy-preferences-import.ts";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyPreferenceViolations(path, source),
+      [],
+      `the T6 rule must reject ${source} in ${path}`,
+    );
+  // The first-paint hint is a different key, and the owning module may name the old ones.
+  assert.deepEqual(
+    legacyPreferenceViolations(
+      "i18n/provider.tsx",
+      'const hintKey = "metawork.locale-hint";',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    legacyPreferenceViolations(
+      legacyPreferenceModule,
+      'displayLanguage: "metawork.locale",',
+    ),
+    [],
+  );
+});
+
+// Transition T4: the import of old credentials is one feature, used only
+// by the App composition, and only it calls its Bridge command.
+const legacyImportFeature = "features/legacy-import/";
+const legacyImportUsers = ["app/App.tsx"];
+
+function legacyImportViolations(path, source) {
+  const violations = [];
+  if (
+    !path.startsWith(legacyImportFeature) &&
+    !legacyImportUsers.includes(path) &&
+    [...relativeImports(source)].some(
+      (target) =>
+        target.includes("features/legacy-import/") ||
+        target.includes("../legacy-import/"),
+    )
+  )
+    violations.push(`${path} imports ${legacyImportFeature}`);
+  if (
+    !path.startsWith(legacyImportFeature) &&
+    path !== "services/client.ts" &&
+    /\.legacyCredentials\(/u.test(source)
+  )
+    violations.push(`${path} calls the T4 command`);
+  if (
+    path !== "contracts/commands.ts" &&
+    path !== "services/client.ts" &&
+    /identityLegacyCredentials|metawork\.identity\.legacyCredentials/u.test(
+      source,
+    )
+  )
+    violations.push(`${path} names the T4 command`);
+  return violations;
+}
+
+test("transition T4 keeps the import of old credentials in one feature that only the App uses", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyImportViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  const app = await readFile(resolve(sourceRoot, "app/App.tsx"), "utf8");
+  assert.equal(
+    [...relativeImports(app)].filter((target) =>
+      target.includes("features/legacy-import/"),
+    ).length,
+    1,
+  );
+  for (const [path, source] of [
+    [
+      "app/settings/SettingsPage.tsx",
+      'import { LegacyImportSettingsRow } from "../../features/legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "app/AppShell.tsx",
+      'import { LegacyImportNotice } from "../features/legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "features/models/ModelSetup.tsx",
+      'void client.legacyCredentials("request");',
+    ],
+    ["contracts/drafts.ts", "commands.identityLegacyCredentials"],
+  ])
+    assert.notDeepEqual(
+      legacyImportViolations(path, source),
+      [],
+      `the T4 rule must reject ${source} in ${path}`,
+    );
+  for (const [path, source] of [
+    [
+      "app/App.tsx",
+      'import { useLegacyImport } from "../features/legacy-import/LegacyImport.tsx";',
+    ],
+    [
+      "features/legacy-import/LegacyImport.tsx",
+      'void client.legacyCredentials("describe");',
+    ],
+  ])
+    assert.deepEqual(
+      legacyImportViolations(path, source),
+      [],
+      `the T4 rule must accept ${source} in ${path}`,
+    );
+});
+
+const legacyHandoffModule = "app/legacy-handoff-drafts-import.ts";
+const legacyHandoffImporters = ["app/host-drafts.ts"];
+const legacyHandoffPrefixes = [
+  "metawork.handoff.v1.",
+  "metawork.new-task-project-draft.v1.",
+  "metawork.task-draft.",
+];
+
+function legacyHandoffViolations(path, source) {
+  const violations = [];
+  if (path !== legacyHandoffModule)
+    for (const prefix of legacyHandoffPrefixes)
+      if (source.includes(prefix)) violations.push(`${path} names ${prefix}`);
+  if (
+    !legacyHandoffImporters.includes(path) &&
+    [...relativeImports(source)].some((target) =>
+      target.endsWith("legacy-handoff-drafts-import.ts"),
+    )
+  )
+    violations.push(`${path} imports ${legacyHandoffModule}`);
+  return violations;
+}
+
+test("the handoff drafts import keeps the old draft keys and its call in one module", async () => {
+  const files = await sourceFiles(sourceRoot);
+  for (const file of files) {
+    const path = relative(sourceRoot, file).split(sep).join("/");
+    assert.deepEqual(
+      legacyHandoffViolations(path, await readFile(file, "utf8")),
+      [],
+    );
+  }
+  assert.ok(
+    files.some(
+      (file) =>
+        relative(sourceRoot, file).split(sep).join("/") === legacyHandoffModule,
+    ),
+    `${legacyHandoffModule} is registered but missing`,
+  );
+  for (const [path, source] of [
+    [
+      "features/inbox/handoff-drafts.ts",
+      'const prefix = "metawork.handoff.v1.";',
+    ],
+    [
+      "features/composer/drafts.ts",
+      'const newTaskPrefix = "metawork.new-task-project-draft.v1.";',
+    ],
+    [
+      "features/composer/drafts.ts",
+      'const legacyTaskPrefix = "metawork.task-draft.";',
+    ],
+    [
+      "app/App.tsx",
+      'import { importLegacyHandoffDrafts } from "./legacy-handoff-drafts-import.ts";',
+    ],
+  ])
+    assert.notDeepEqual(
+      legacyHandoffViolations(path, source),
+      [],
+      `the handoff import rule must reject ${source} in ${path}`,
+    );
+  assert.deepEqual(
+    legacyHandoffViolations(
+      legacyHandoffModule,
+      'const recordPrefix = "metawork.handoff.v1.";',
+    ),
+    [],
+  );
 });

@@ -6,7 +6,7 @@
 
 const std = @import("std");
 
-const product = @import("metawork_product_identity");
+const product = @import("metawork_app_identity");
 
 pub const protocol_revision: u16 = 2;
 pub const BuildKind = @TypeOf(product.build_kind);

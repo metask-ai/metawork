@@ -1,6 +1,6 @@
 ---
 name: docx
-description: Create, read, edit, revise, and manage comments in Word documents. Use for .docx files, Word documents, tracked changes, comments, images, formatting, and reports, letters, or templates delivered as Word files. Do not use for PDFs, spreadsheets, or Google Docs.
+description: Create, edit, revise and manage comments in Word documents. Use for .docx files, Word documents, tracked changes, comments, images, formatting, and reports, letters or templates delivered as Word files. To read or summarize a .docx, call ReadOffice instead. Do not use for PDFs, spreadsheets or Google Docs.
 ---
 
 # DOCX creation, editing, and analysis

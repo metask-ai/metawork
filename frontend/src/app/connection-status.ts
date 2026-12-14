@@ -1,10 +1,10 @@
-import type { WorkbenchConnectionStatus } from "../bridge/connection.ts";
+import type { AppConnectionStatus } from "../services/connection.ts";
 import type { MessageId } from "../i18n/context.ts";
 import {
   attentionStatus,
   quietStatus,
   type ShellStatus,
-} from "./command-bar-status.ts";
+} from "../stores/feedback-state.ts";
 
 export type ConnectionFailurePresentation = {
   titleId: MessageId;
@@ -12,9 +12,7 @@ export type ConnectionFailurePresentation = {
   retryable: boolean;
 };
 
-export function connectionStatus(
-  status: WorkbenchConnectionStatus,
-): ShellStatus {
+export function connectionStatus(status: AppConnectionStatus): ShellStatus {
   if (status.kind === "recovering")
     return quietStatus("connection.sync_retrying", { scope: "connection" });
   if (status.kind === "connected")

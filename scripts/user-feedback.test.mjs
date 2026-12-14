@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
-import {
-  decodeFeedbackDescription,
-  utf8Parts,
-} from "../frontend/src/bridge/feedback.ts";
+import { BridgeClient, utf8Parts } from "../frontend/src/services/client.ts";
+import { decodeFeedbackDescription } from "../frontend/src/contracts/feedback.ts";
 import { buildTranscript } from "../frontend/src/features/feedback/transcript.ts";
 
 const key = "11111111-2222-4333-8444-555555555555";
@@ -23,7 +20,7 @@ const connected = {
   attachmentInput: { mode: "native_paths", maxChunkBytes: "131072" },
 };
 
-test("a connection failure is reported without a Workbench connection or a session", async () => {
+test("a connection failure is reported without an App connection or a session", async () => {
   const calls = [];
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
@@ -202,17 +199,62 @@ test("a report the service refused as too large is exported with the same key an
   );
 });
 
-test("a crash names the Task it interrupted only alongside its summary", () => {
+test("the description names the crash summary while untaken and whether logs hold detail", () => {
   assert.deepEqual(
-    decodeFeedbackDescription({ crashBytes: "120", crashTaskId: "7" }),
-    { crashBytes: "120", crashTaskId: "7" },
+    decodeFeedbackDescription({
+      crashBytes: "120",
+      detailLogs: false,
+      automaticReports: true,
+    }),
+    { crashBytes: "120", detailLogs: false, automaticReports: true },
   );
   assert.deepEqual(
-    decodeFeedbackDescription({ crashBytes: null, crashTaskId: null }),
-    { crashBytes: null, crashTaskId: null },
-  );
-  assert.throws(() =>
-    decodeFeedbackDescription({ crashBytes: null, crashTaskId: "7" }),
+    decodeFeedbackDescription({
+      crashBytes: null,
+      detailLogs: true,
+      automaticReports: false,
+    }),
+    { crashBytes: null, detailLogs: true, automaticReports: false },
   );
   assert.throws(() => decodeFeedbackDescription({ crashBytes: "120" }));
+  assert.throws(() =>
+    decodeFeedbackDescription({ crashBytes: null, detailLogs: "yes" }),
+  );
+  assert.throws(() =>
+    decodeFeedbackDescription({
+      crashBytes: null,
+      crashTaskId: null,
+      detailLogs: false,
+    }),
+  );
+});
+
+test("a report names its Task and Run, and an automatic one says so", async () => {
+  const calls = [];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push(payload);
+      return { requestId: payload.requestId, state: "sent", reportId: "FB-1" };
+    }),
+  });
+  await client.submitFeedback({
+    kind: "bug",
+    description: "wrong file",
+    key,
+    taskId: "3",
+    runId: "7",
+  });
+  await client.submitFeedback({
+    kind: "error",
+    description: "",
+    key,
+    crash: true,
+    automatic: true,
+  });
+  assert.equal(calls[0].taskId, "3");
+  assert.equal(calls[0].runId, "7");
+  assert.equal("automatic" in calls[0], false);
+  assert.equal(calls[1].automatic, true);
+  assert.equal(calls[1].crash, true);
+  assert.equal("taskId" in calls[1], false);
 });

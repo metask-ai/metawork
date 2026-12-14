@@ -3,8 +3,8 @@ import type {
   FileTarget,
   TaskView,
   RunManifest,
-} from "../../bridge/contracts.ts";
-import { findRunFileReference } from "../../workbench/run-file-references.ts";
+} from "../../contracts/contracts.ts";
+import { findRunFileReference } from "../../stores/run-file-references.ts";
 
 type RunTarget = { taskId: string; runId: string };
 

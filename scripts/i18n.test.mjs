@@ -8,6 +8,7 @@ import { taskCountMessageId } from "../frontend/src/i18n/formatters.ts";
 import { initialLocale, translate } from "../frontend/src/i18n/runtime.ts";
 import {
   readLocalPreference,
+  removeLocalPreference,
   writeLocalPreference,
 } from "../frontend/src/platform/local-preferences.ts";
 
@@ -83,6 +84,7 @@ test("optional local preferences cannot break startup", () => {
   try {
     assert.equal(readLocalPreference("locale"), null);
     assert.doesNotThrow(() => writeLocalPreference("locale", "en-US"));
+    assert.doesNotThrow(() => removeLocalPreference("locale"));
   } finally {
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;

@@ -18,6 +18,13 @@ pub const RendererBridgeConnect = struct {
 };
 pub const EventDisconnect = struct { generation: []const u8 };
 pub const ModelsResetStore = struct { expectedRevision: []const u8 };
+pub const ModelsSetReasoningEffort = struct {
+    modelRef: struct {
+        sourceId: []const u8,
+        modelId: []const u8,
+    },
+    reasoningEffort: models_contract.ReasoningEffort,
+};
 pub const UpdateDownload = struct { expectedVersion: []const u8 };
 
 pub const WireText = struct {
@@ -308,7 +315,9 @@ pub const InboxSend = struct {
 /// One feedback report. `diagnostics` carries closed identifiers and
 /// numbers only; `transcriptBytes` names the session staged under `key`.
 /// Without `generation` it comes from the startup window before any
-/// Workbench connection, and then carries no session.
+/// App connection, and then carries no session. `automatic` marks a
+/// report MetaWork sends on its own; `taskId` and `runId` name what the user
+/// reported from.
 pub const FeedbackSubmit = struct {
     generation: ?[]const u8 = null,
     requestId: []const u8,
@@ -320,6 +329,52 @@ pub const FeedbackSubmit = struct {
     diagnostics: ?FeedbackDiagnostics = null,
     transcriptBytes: ?[]const u8 = null,
     crash: bool = false,
+    automatic: bool = false,
+    taskId: ?[]const u8 = null,
+    runId: ?[]const u8 = null,
+};
+
+/// Transition T4: `describe`, `request` or `dismiss`.
+pub const LegacyCredentials = struct { action: []const u8 };
+
+/// A change to the settings the user decides; absent fields are unchanged.
+pub const SettingsChange = struct {
+    displayLanguage: ?[]const u8 = null,
+    automaticErrorReports: ?bool = null,
+    modelSetupIntroduced: ?bool = null,
+};
+
+/// Which draft: exactly one id, the one its kind names.
+pub const DraftSlot = struct {
+    kind: []const u8,
+    taskId: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+    operationId: ?[]const u8 = null,
+};
+
+pub const DraftRead = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    slot: DraftSlot,
+};
+
+/// `value` null removes the draft; its shape follows the slot's kind.
+pub const DraftWrite = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    slot: DraftSlot,
+    value: std.json.Value,
+};
+
+/// Transition: handoffs an older release kept in the WebView.
+pub const DraftImport = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    items: []const struct {
+        operationId: []const u8,
+        record: std.json.Value,
+        content: std.json.Value,
+    },
 };
 
 /// One part of a report's transcript, appended where the staged bytes end.
@@ -383,6 +438,10 @@ pub const SkillInstall = struct {
 };
 pub const SkillReimport = SkillInstall;
 pub const SkillIdentity = struct { installId: []const u8 };
+pub const ExternalSkillUninstall = struct {
+    skillId: []const u8,
+    expectedCatalogRevision: []const u8,
+};
 pub const McpCreateStdioServer = struct {
     expectedDesiredGeneration: []const u8,
     displayName: []const u8,
@@ -831,7 +890,7 @@ pub const PersistenceRecovery = struct { expectedRevision: []const u8 };
 pub const ScheduledTaskMutation = struct {
     title: []const u8,
     modelSelection: NewTaskModelSelection,
-    permissionProfile: []const u8,
+    approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
 };
@@ -840,7 +899,7 @@ pub const ScheduledTaskUpdate = struct {
     expectedEpoch: []const u8,
     title: []const u8,
     modelSelection: ?NewTaskModelSelection,
-    permissionProfile: []const u8,
+    approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
 };
@@ -876,12 +935,6 @@ pub fn parseWireId(value: []const u8) !u64 {
     if (value.len == 0 or (value.len > 1 and value[0] == '0')) return error.InvalidBridgeId;
     for (value) |byte| if (byte < '0' or byte > '9') return error.InvalidBridgeId;
     return std.fmt.parseInt(u64, value, 10) catch error.InvalidBridgeId;
-}
-
-pub fn permissionProfile(value: []const u8) ?product_control.PermissionProfile {
-    if (std.mem.eql(u8, value, "approval_required")) return .approval_required;
-    if (std.mem.eql(u8, value, "full_access")) return .full_access;
-    return null;
 }
 
 pub fn approvalMode(value: []const u8) ?product_control.ApprovalMode {
@@ -1299,8 +1352,10 @@ test "Task creation requires explicit nullable model and skill selections" {
         product_control.ApprovalMode.manual,
         approvalMode(text.value.approvalMode).?,
     );
-    try std.testing.expect(permissionProfile("full_access") != null);
-    try std.testing.expect(permissionProfile("accept_edits") == null);
+    try std.testing.expect(approvalMode("full_access") != null);
+    // The stored profile names are not modes: a schedule sends its mode too.
+    try std.testing.expect(approvalMode("approval_required") == null);
+    try std.testing.expect(approvalMode("accept_edits") == null);
     var selected = try parsePayload(TaskCreate,
         \\{"projectId":null,"workspace":{"kind":"automatic"},"modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-2"},"expectedSourceGeneration":"5","expectedCatalogGeneration":"6"},"expectedSkillCatalogRevision":null,"expectedSkillSelectionRevision":null,"approvalMode":"full_access"}
     );
@@ -1643,7 +1698,7 @@ test "Scheduled Task recurrence is exact and uses wire integers" {
 
 test "Scheduled Task payload rejects Workspace and Skill configuration" {
     var current = try parsePayload(ScheduledTaskMutation,
-        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"permissionProfile":"approval_required","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
+        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"approvalMode":"manual","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
     );
     defer current.deinit();
     try std.testing.expectEqualStrings(

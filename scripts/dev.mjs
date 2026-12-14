@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import {
   parseNativeProductIdentity,
+  readIdentityTable,
   readNativePackageManifest,
 } from "./package-metadata.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
@@ -22,6 +23,9 @@ export { parseNativeProductIdentity };
 
 const packageManifest = readNativePackageManifest(repositoryRoot);
 export const localProductIdentity = packageManifest.identity;
+/** The identity local development builds run and sign as. */
+export const localDevelopmentBundleId =
+  readIdentityTable(repositoryRoot).developmentBundleId;
 export const localSigningConfigPath = path.join(
   repositoryRoot,
   ".metawork-local-signing.json",
@@ -256,7 +260,7 @@ function signatureReport(targetPath) {
 
 export function verifyAppleSignature(
   targetPath,
-  expectedIdentifier = localProductIdentity.bundleId,
+  expectedIdentifier = localDevelopmentBundleId,
   options = {},
 ) {
   requireMacos();
@@ -295,7 +299,7 @@ export function verifyAppleSignature(
 
 export function verifyStableSignature(
   targetPath,
-  expectedIdentifier = localProductIdentity.bundleId,
+  expectedIdentifier = localDevelopmentBundleId,
   options = {},
 ) {
   const signature = verifyAppleSignature(
@@ -318,7 +322,7 @@ export function verifyStableSignature(
 export function signWithStableRequirement(targetPath, identity, options = {}) {
   requireMacos();
   requireTarget(targetPath);
-  const identifier = options.identifier ?? localProductIdentity.bundleId;
+  const identifier = options.identifier ?? localDevelopmentBundleId;
   const requirement = buildCanonicalDesignatedRequirement(
     identifier,
     identity.teamId,

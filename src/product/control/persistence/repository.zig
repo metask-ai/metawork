@@ -230,7 +230,7 @@ fn vacateOrder(a: std.mem.Allocator, rows: []const codec.Row) !sql.Mutation {
 }
 
 // Parent order is also the inverse physical-delete order.
-const tables = [_][]const u8{ "history_state", "workspaces", "tasks", "runs", "run_tools", "run_thinking", "run_file_changes", "task_compacts", "task_ui_history", "task_input_submissions", "run_additional_inputs", "retained_records" };
+const tables = [_][]const u8{ "history_state", "workspaces", "tasks", "runs", "run_tools", "run_thinking", "run_file_changes", "task_compacts", "task_ui_history", "task_permission_grants", "task_input_submissions", "run_additional_inputs", "retained_records" };
 
 pub const Prepared = struct {
     failure_cause: ?anyerror = null,
@@ -242,6 +242,8 @@ pub const Prepared = struct {
     chunks: []const []const sql.Mutation,
     changed_rows: usize,
     deleted_rows: usize,
+    /// Every row of the prepared history, changed or not.
+    total_rows: usize,
     pub fn deinit(self: *Prepared) void {
         const a = self.arena.child_allocator;
         if (self.next_index) |index| index.deinit();
@@ -300,6 +302,33 @@ pub const Repository = struct {
     }
 
     pub fn prepareHeaders(self: *Repository, state: wire.StateWire, preserved: wire.PreservedFrames, digest: [32]u8, scope: ?wire.HeaderScope) !Prepared {
+        return self.prepareWith(state, preserved, digest, scope, &.{});
+    }
+
+    /// Moves history's own paths from one data root to another and records
+    /// the move in `data_root_relocations`, in one transaction. History that
+    /// already moved changes no row and records nothing twice. The result
+    /// borrows `arena` and the input state; the caller keeps both alive.
+    pub fn relocate(
+        self: *Repository,
+        arena: std.mem.Allocator,
+        state: wire.StateWire,
+        preserved: wire.PreservedFrames,
+        relocation: wire.relocation.Relocation,
+        token: wire.CommitToken,
+    ) !wire.relocation.Relocated {
+        const relocated = try wire.relocation.relocate(arena, state, preserved, relocation);
+        const record: sql.Mutation = .{ .statement = .{
+            .sql = "INSERT INTO data_root_relocations(old_root,new_root) VALUES(?1,?2) ON CONFLICT(old_root,new_root) DO NOTHING",
+            .params = try arena.dupe(sql.Value, &.{ .{ .blob = relocation.old_root }, .{ .blob = relocation.new_root } }),
+        } };
+        var prepared = try self.prepareWith(relocated.value, relocated.preserved, token, null, &.{record});
+        defer prepared.deinit();
+        if (self.commit(&prepared) != .committed) return error.RelocationFailed;
+        return relocated;
+    }
+
+    fn prepareWith(self: *Repository, state: wire.StateWire, preserved: wire.PreservedFrames, digest: [32]u8, scope: ?wire.HeaderScope, extra: []const sql.Mutation) !Prepared {
         const arena = try self.allocator.create(std.heap.ArenaAllocator);
         arena.* = .init(self.allocator);
         errdefer {
@@ -361,6 +390,10 @@ pub const Repository = struct {
                 changed += group.items.len;
             }
         }
+        for (extra) |mutation| try mutations.append(a, .{ .statement = .{
+            .sql = mutation.statement.sql,
+            .params = try cloneValues(a, mutation.statement.params),
+        }, .expected_changes = mutation.expected_changes });
         const next = Witness{ .generation = std.math.add(u64, self.witness.generation, 1) catch return error.GenerationExhausted, .digest = digest };
         const generation = try a.create([8]u8);
         std.mem.writeInt(u64, generation, next.generation, .big);
@@ -389,7 +422,7 @@ pub const Repository = struct {
         }
         try chunks.append(a, mutations.items[first..]);
         if (chunks.items.len > sql.Limits.exec_chunks) return error.AtomicGroupCapacity;
-        return .{ .arena = arena, .next_index = next_index, .previous = self.witness, .next = next, .mutations = mutations.items, .chunks = try chunks.toOwnedSlice(a), .changed_rows = changed, .deleted_rows = deleted };
+        return .{ .arena = arena, .next_index = next_index, .previous = self.witness, .next = next, .mutations = mutations.items, .chunks = try chunks.toOwnedSlice(a), .changed_rows = changed, .deleted_rows = deleted, .total_rows = rows.len };
     }
 
     pub fn commit(self: *Repository, prepared: *Prepared) sql.MutationOutcome {

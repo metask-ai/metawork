@@ -24,6 +24,9 @@ const createTestComposition = fixture.createTestComposition;
 const productControlConfiguration = fixture.productControlConfiguration;
 const productControlTaskInput = fixture.productControlTaskInput;
 const waitControlSnapshot = fixture.waitProductControlSnapshot;
+const ControlWakes = fixture.ControlWakes;
+const beginControlWait = fixture.beginControlWait;
+const default_change_notifier = fixture.default_change_notifier;
 const installControlExecution = fixture.installProductControlExecution;
 const installControlExecutionGeneration = fixture.installProductControlExecutionGeneration;
 const task_state = product_task.testing.state_module;
@@ -114,39 +117,39 @@ test "only confirmed interactive Task choices remember a preference without repl
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2 }, productControlConfiguration());
-    defer workbench.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2 }, productControlConfiguration());
+    defer control.deinit();
     var vault: TaskModelsVault = .{};
-    try workbench.startCustomProviders(root, vault.port());
-    defer workbench.stopCustomProviders();
-    try installControlExecution(&workbench);
-    installTwoModelCatalog(&workbench);
-    product_control.TestSupport.clearModelPreference(&workbench);
+    try control.startCustomProviders(root, vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    installTwoModelCatalog(&control);
+    product_control.TestSupport.clearModelPreference(&control);
     var input = productControlTaskInput();
     input.workspace_root = root;
     input.trust = .explicitly_trusted;
-    const workspace = try workbench.openWorkspace(input);
-    const epoch = try workbench.workspaceEpoch(workspace);
-    const first = try workbench.createTaskInWorkspace(workspace, epoch, newTaskModelSelectionInput(&workbench, "fixture-model"), null, null, .{ .interactive = .manual });
-    try std.testing.expectEqualStrings("fixture-model", workbench.modelsView().default_selection.?.model_id);
-    const second = try workbench.createTaskInWorkspace(workspace, epoch, newTaskModelSelectionInput(&workbench, "fixture-model-2"), null, null, .{ .noninteractive = .approval_required });
-    try std.testing.expectEqualStrings("fixture-model", workbench.modelsView().default_selection.?.model_id);
-    const source = workbench.modelsView().providers[0].source_generation;
-    const catalog = workbench.modelsView().providers[0].catalog_generation;
-    const security = workbench.projectionSecurityEpoch();
-    const execution = workbench.executionGeneration();
-    _ = try workbench.selectTaskModel(first, taskModelSelectionInput(&workbench, 1, "fixture-model-2"));
-    try std.testing.expectEqualStrings("fixture-model-2", workbench.modelsView().default_selection.?.model_id);
-    try std.testing.expectEqualStrings("fixture-model", workbench.testTask(first).?.runtime.executionConst().?.model);
-    try std.testing.expectEqualStrings("fixture-model-2", workbench.testTask(second).?.runtime.executionConst().?.model);
-    try std.testing.expectEqual(source, workbench.modelsView().providers[0].source_generation);
-    try std.testing.expectEqual(catalog, workbench.modelsView().providers[0].catalog_generation);
-    try std.testing.expectEqual(security, workbench.projectionSecurityEpoch());
-    try std.testing.expectEqual(execution, workbench.executionGeneration());
+    const workspace = try control.openWorkspace(input);
+    const epoch = try control.workspaceEpoch(workspace);
+    const first = try control.createTaskInWorkspace(workspace, epoch, newTaskModelSelectionInput(&control, "fixture-model"), null, null, .{ .interactive = .manual });
+    try std.testing.expectEqualStrings("fixture-model", control.modelsView().default_selection.?.model_id);
+    const second = try control.createTaskInWorkspace(workspace, epoch, newTaskModelSelectionInput(&control, "fixture-model-2"), null, null, .{ .noninteractive = .manual });
+    try std.testing.expectEqualStrings("fixture-model", control.modelsView().default_selection.?.model_id);
+    const source = control.modelsView().providers[0].source_generation;
+    const catalog = control.modelsView().providers[0].catalog_generation;
+    const security = control.projectionSecurityEpoch();
+    const execution = control.executionGeneration();
+    _ = try control.selectTaskModel(first, taskModelSelectionInput(&control, 1, "fixture-model-2"));
+    try std.testing.expectEqualStrings("fixture-model-2", control.modelsView().default_selection.?.model_id);
+    try std.testing.expectEqualStrings("fixture-model", control.testTask(first).?.runtime.executionConst().?.model);
+    try std.testing.expectEqualStrings("fixture-model-2", control.testTask(second).?.runtime.executionConst().?.model);
+    try std.testing.expectEqual(source, control.modelsView().providers[0].source_generation);
+    try std.testing.expectEqual(catalog, control.modelsView().providers[0].catalog_generation);
+    try std.testing.expectEqual(security, control.projectionSecurityEpoch());
+    try std.testing.expectEqual(execution, control.executionGeneration());
     // A pending refresh cannot veto memory of the already confirmed choice.
-    _ = workbench.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = "account-1", .generation = 17 } }, 0);
-    try std.testing.expect(workbench.custom_providers.rememberPreference(.{ .source_id = "metask", .model_id = "fixture-model" }).accepted);
-    try std.testing.expectEqualStrings("fixture-model", workbench.modelsView().default_selection.?.model_id);
+    _ = control.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = "account-1", .generation = 17 } }, 0);
+    try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = "metask", .model_id = "fixture-model" }).accepted);
+    try std.testing.expectEqualStrings("fixture-model", control.modelsView().default_selection.?.model_id);
 }
 
 test "ordinary Task creation does not retry MCP errors on null Selection or generic Core failure" {
@@ -276,14 +279,14 @@ test "history capacity executes more than sixteen Runs through worker retirement
         try std.testing.expectEqual(task, scenario.control.testTask(scenario.task_id).?);
     }
     // The final lease can retire after a drain pass has checked for Run effects.
-    for (0..5000) |_| {
+    var final_lease = beginControlWait(&scenario.control);
+    while (true) : (try final_lease.next()) {
         try scenario.control.drainAgentEvents();
         const retired = for (task.durable.runs) |entry| {
             if (entry) |run| if (run.execution != null) break false;
         } else true;
         if (retired) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     var count: usize = 0;
     for (task.durable.runs) |entry| if (entry) |run| {
         count += 1;
@@ -324,7 +327,11 @@ test "history capacity grows past the initial Task slots with one live Session" 
         input.trust = .explicitly_trusted;
         input.approval_mode = .manual;
         for (0..task_count) |_| {
-            for (0..5000) |_| {
+            // A pass before each attempt takes a release that already woke
+            // Control; a Session still releasing wakes it when it is done.
+            var released = beginControlWait(&control);
+            while (true) : (try released.next()) {
+                control.syncLifecycle();
                 const created = if (automatic)
                     control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = .manual })
                 else
@@ -333,13 +340,10 @@ test "history capacity grows past the initial Task slots with one live Session" 
                     try waitInitialTaskCatalog(&control, id);
                     break;
                 } else |err| switch (err) {
-                    error.SessionReleasing => {
-                        control.syncLifecycle();
-                        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-                    },
+                    error.SessionReleasing => {},
                     else => return err,
                 }
-            } else return error.TestUnexpectedResult;
+            }
         }
         try std.testing.expectEqual(@as(usize, task_count), control.task_runtime.taskCount());
         var attached: usize = 0;
@@ -350,17 +354,99 @@ test "history capacity grows past the initial Task slots with one live Session" 
     }
 }
 
+test "deleting a Task created while history was unreadable leaves the directories of the history it replaced" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const directory = struct {
+        fn join(root: []const u8, name: []const u8) ![]u8 {
+            return std.fs.path.join(std.testing.allocator, &.{ root, name });
+        }
+    };
+    const checkpoint_root = try directory.join(home, "checkpoints");
+    defer std.testing.allocator.free(checkpoint_root);
+    const change_root = try directory.join(home, "file-change-blobs");
+    defer std.testing.allocator.free(change_root);
+    const attachment_root = try directory.join(home, "attachments");
+    defer std.testing.allocator.free(attachment_root);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, checkpoint_root);
+    defer checkpoints.deinit();
+    var changes = try product_task.file_change_store.FileStore.init(std.testing.io, change_root);
+    defer changes.deinit();
+    var attachments = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, attachment_root);
+    defer attachments.deinit();
+
+    // Task 1 of the history that could not be read wrote one blob of each kind.
+    const checkpoint_bytes = "replaced history checkpoint";
+    const checkpoint = checkpoint: {
+        var writer = try checkpoints.begin(1, 64);
+        defer writer.deinit();
+        try writer.write(checkpoint_bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(checkpoint_bytes, &digest, .{});
+        break :checkpoint try writer.commit(1, digest, checkpoint_bytes.len);
+    };
+    const change = try changes.put(1, 1, 1, "@@ -1 +1 @@\n-old\n+new\n", 1024);
+    var attachment = try attachments.put("replaced history attachment");
+    try attachments.move(&attachment, 1);
+
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var history: TaskPersistenceProbe = .{ .storage = storage };
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.task_persistence.restore_failed = true;
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.file_change_store = .{ .file_store = &changes };
+    configuration.attachment_store = &attachments;
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
+    defer control.deinit();
+    try std.testing.expectEqualStrings("read_failed", @tagName(control.history_writer.health));
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    // Number 1 still names the replaced history's directories.
+    try std.testing.expectEqual(@as(u64, 2), task_id);
+    const own = try changes.put(task_id, 1, 1, "@@ -1 +1 @@\n-a\n+b\n", 1024);
+    try std.testing.expectEqual(product_control.PersistenceRecoveryOutcome.recovered, control.recoverTaskHistory(control.currentRevision()));
+    try control.deleteTask(task_id);
+    try waitTaskDeleted(&control, task_id);
+    // The new Task's own directories still go with it.
+    try std.testing.expectError(error.BlobMissing, changes.verify(own, 1024));
+
+    const kept_checkpoint = if (checkpoints.verify(checkpoint)) |_| true else |_| false;
+    const kept_change = if (changes.verify(change, 1024)) |_| true else |_| false;
+    const kept_attachment = if (attachments.readAlloc(std.testing.allocator, attachment)) |bytes| kept: {
+        defer std.testing.allocator.free(bytes);
+        break :kept std.mem.eql(u8, bytes, "replaced history attachment");
+    } else |_| false;
+    try std.testing.expectEqual(
+        [3]bool{ true, true, true },
+        [3]bool{ kept_checkpoint, kept_change, kept_attachment },
+    );
+}
+
 fn scheduledBinding(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
 ) product_control.ScheduledTaskBindingInput {
-    return product_control.TestSupport.scheduledBinding(workbench);
+    return product_control.TestSupport.scheduledBinding(control);
 }
 
 const ShutdownContext = struct {
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
 
     fn run(self: *@This()) void {
-        self.workbench.shutdownExecutor();
+        self.control.shutdownExecutor();
     }
 };
 
@@ -389,6 +475,19 @@ const ReviewScenario = struct {
         return initApproval(configuration, max_runs, plan, input_enabled, .manual, null);
     }
 
+    /// The permission request the fixture Core raises.
+    const Permission = struct {
+        tool_name: []const u8 = "Bash",
+        tool_namespace: []const u8 = "builtin",
+        arguments_json: []const u8 = "{}",
+        hard_to_undo: bool = false,
+        /// What the user writes for the Run that raises it.
+        input: []const u8 = "Perform the bounded operation without disclosing fixture-secret",
+        /// Counts the Agent's event wakes, for a wait on what Product takes
+        /// next. Wire Control's change notifier to it in the configuration.
+        wakes: ?*ControlWakes = null,
+    };
+
     /// `ready` overrides the snapshot the fixture waits for before returning.
     fn initApproval(
         configuration: product_control.Configuration,
@@ -398,10 +497,31 @@ const ReviewScenario = struct {
         approval_mode: product_control.ApprovalMode,
         ready: ?[]const u8,
     ) !*@This() {
+        return initPermission(configuration, max_runs, plan, input_enabled, approval_mode, ready, .{});
+    }
+
+    fn initPermission(
+        configuration: product_control.Configuration,
+        max_runs: usize,
+        plan: fixture.Plan,
+        input_enabled: bool,
+        approval_mode: product_control.ApprovalMode,
+        ready: ?[]const u8,
+        permission: Permission,
+    ) !*@This() {
         fake_core.reset();
         fake_core.input_enabled = input_enabled;
+        fake_core.permission_tool_name = permission.tool_name;
+        fake_core.permission_tool_namespace = permission.tool_namespace;
+        fake_core.permission_arguments_json = permission.arguments_json;
+        fake_core.permission_hard_to_undo = permission.hard_to_undo;
         fake_core.setNextPlan(plan);
-        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        const runtime = try createTestComposition(.{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_sessions = 1,
+            .event_ready_notifier = if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else fixture.default_event_ready_notifier,
+        });
         errdefer {
             shutdownTestComposition(runtime) catch unreachable;
             deinitTestComposition(runtime);
@@ -423,7 +543,7 @@ const ReviewScenario = struct {
         // before this fixture starts the Run whose approval it exercises.
         try waitInitialTaskCatalog(&self.control, self.task_id);
         try settleWorkspaceSkillQueries(&self.control, try self.control.taskWorkspaceId(self.task_id));
-        _ = try runPreparedTask(&self.control, self.task_id, .{ .text = "Perform the bounded operation without disclosing fixture-secret" });
+        _ = try runPreparedTask(&self.control, self.task_id, .{ .text = permission.input });
         try waitControlSnapshot(&self.control, ready orelse if (plan == .ui_wait)
             "\"currentRunPhase\":\"waiting_ui\""
         else
@@ -540,11 +660,14 @@ const ReviewCommit = struct {
 
 const ReviewerTransport = struct {
     released: std.atomic.Value(bool) = .init(false),
-    entered: std.atomic.Value(bool) = .init(false),
+    entered: fixture.Reached = .{},
     exited: std.atomic.Value(bool) = .init(false),
     calls: std.atomic.Value(usize) = .init(0),
     invalid: std.atomic.Value(bool) = .init(false),
     hold_cancel_cleanup: bool = false,
+    /// `held` is marked when this many review calls have entered.
+    held_calls: usize = 0,
+    held: fixture.Reached = .{},
     status: u16 = 200,
     result: []const u8 = "{\"decision\":\"allow_once\",\"reason\":\"Matches the user request\"}",
 
@@ -556,12 +679,13 @@ const ReviewerTransport = struct {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         const is_review = std.mem.indexOf(u8, request.body, "allow_once") != null;
         if (is_review) {
-            _ = self.calls.fetchAdd(1, .acq_rel);
+            const call = self.calls.fetchAdd(1, .acq_rel) + 1;
             if (std.mem.indexOf(u8, request.body, "fixture-secret") != null or
                 std.mem.indexOf(u8, request.body, "unrelated-secret") != null or
                 std.mem.indexOf(u8, request.body, "\\\"tools\\\"") != null)
                 self.invalid.store(true, .release);
-            self.entered.store(true, .release);
+            self.entered.mark();
+            if (call == self.held_calls) self.held.mark();
             defer self.exited.store(true, .release);
             while (!self.released.load(.acquire)) {
                 if (cancellation.isRequested() and !self.hold_cancel_cleanup) return error.Cancelled;
@@ -591,26 +715,28 @@ const ReviewerTransport = struct {
         return .{ .status = 200, .body = writer.buffered() };
     }
 
+    /// Control's passes start the review; the reviewer's call entering wakes
+    /// nobody, so it ends the wait itself.
     fn awaitEntered(self: *@This(), control: *product_control.Runtime) !void {
-        for (0..1000) |_| {
+        var wait = beginControlWait(control);
+        self.entered.alsoEnds(&wait);
+        while (true) : (try wait.next()) {
             try control.drainAgentEvents();
-            if (self.entered.load(.acquire)) return;
-            std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
+            if (self.entered.isMarked()) return;
         }
-        return error.TestUnexpectedResult;
     }
 };
 
 fn waitReviewerJobDone(control: *product_control.Runtime) !void {
     // Deliberately do not synchronize Control: the finished result is still
-    // queued when the manual command enters the Host.
-    for (0..1000) |_| {
+    // queued when the manual command enters the Host. The job publishes it
+    // before it wakes Control.
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
         for (control.permission_jobs) |entry| if (entry) |job| {
             if (job.done.load(.acquire)) return;
         };
-        std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
     }
-    return error.TestUnexpectedResult;
 }
 
 test "Task recent order stays fixed from Stop through terminal publication" {
@@ -843,6 +969,8 @@ test "Control permission reviewer cannot preempt a valid manual command with a q
         try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
         try std.testing.expectEqual(if (automatic_first) @as(@TypeOf(task.durable.ui_history[0].?.answered_by.?), .reviewer) else .user, task.durable.ui_history[0].?.answered_by.?);
         try std.testing.expectEqual(if (automatic_first) @as(@TypeOf(task.durable.ui_history[0].?.state), .allowed_once) else .denied, task.durable.ui_history[0].?.state);
+        // A person who answers first leaves the review superseded, not failed.
+        try std.testing.expectEqualStrings(if (automatic_first) "allow_once" else "superseded", @tagName(task.durable.ui_history[0].?.review.?.outcome));
         try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
         try std.testing.expectEqual(1, records.count);
         if (automatic_first) {
@@ -908,7 +1036,7 @@ test "Control permission reviewer preserves cancelled timeout facts without acce
         try waitReviewerJobDone(&scenario.control);
         for (scenario.control.permission_jobs) |entry| if (entry) |job| {
             job.cancellation.request();
-            if (timeout) job.outcome = .{ .failure = .timeout };
+            if (timeout) job.outcome = .{ .failure = .{ .timeout = null } };
         };
         scenario.control.syncLifecycle();
         const task = scenario.control.testTask(scenario.task_id).?;
@@ -1087,11 +1215,11 @@ test "Control stopping a Run during permission review abandons the review withou
     _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
     try transport.awaitEntered(&scenario.control);
     try scenario.control.stopTask(scenario.task_id);
-    for (0..1000) |_| {
+    var reaped = beginControlWait(&scenario.control);
+    while (true) : (try reaped.next()) {
         scenario.control.syncLifecycle();
         if (scenario.control.permission_jobs[0] == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     var abandoned: usize = 0;
     for (records.entries[0..records.count], 0..) |entry, index| {
         try std.testing.expectEqual(.info, entry.level);
@@ -1142,10 +1270,11 @@ test "Control permission reviewer cancellation survives manual response delete a
             2 => control.shutdownExecutor(),
             else => unreachable,
         }
-        for (0..1000) |_| {
+        // The reviewer leaves its call before its job wakes Control.
+        var exited = beginControlWait(&control);
+        while (true) : (try exited.next()) {
             control.syncLifecycle();
             if (transport.exited.load(.acquire)) break;
-            std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch break;
         }
         try std.testing.expect(transport.exited.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
@@ -1193,7 +1322,7 @@ test "Control permission reviewer capacity includes cancelled workers until they
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var transport: ReviewerTransport = .{ .hold_cancel_cleanup = true };
+    var transport: ReviewerTransport = .{ .hold_cancel_cleanup = true, .held_calls = 8 };
     var configuration = productControlConfiguration();
     configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 9, .queue_capacity = 9, .max_tasks = 9, .max_runs_per_task = 2 }, configuration);
@@ -1207,23 +1336,29 @@ test "Control permission reviewer capacity includes cancelled workers until they
         input.approval_mode = .auto_review;
         id.* = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
         _ = try runPreparedTask(&control, id.*, .{ .text = "Perform the bounded operation" });
-        for (0..1000) |_| {
+        var adopted = beginControlWait(&control);
+        while (true) : (try adopted.next()) {
             try control.drainAgentEvents();
             const task = control.testTask(id.*).?;
             if (if (index < 8) task.runtime.permission_review.phase == .reviewing else task.runtime.permission_review.phase == .needs_user) break;
-            std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
         }
     }
+    // A Task is `.reviewing` once its review job starts, before the job's
+    // call reaches the transport. A job cancelled before then ends without
+    // a call and is reaped, which frees the capacity this test is about, so
+    // the first Task's next review starts and never reaches `.needs_user`.
+    // Every one of the eight calls is held before anything is cancelled.
+    try transport.held.wait();
     const first = control.testTask(ids[0]).?;
     try control.cancel(ids[0], first.runtime.active_run_id);
     try waitSetTaskArchived(&control, ids[0]);
     try control.setTaskArchived(ids[0], false);
     fake_core.setNextPlan(.ui_wait);
     _ = try runPreparedTask(&control, ids[0], .{ .text = "A new bounded operation" });
-    for (0..1000) |_| {
+    var adopted = beginControlWait(&control);
+    while (true) : (try adopted.next()) {
         try control.drainAgentEvents();
         if (first.runtime.permission_review.phase == .needs_user) break;
-        std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake) catch return error.TestUnexpectedResult;
     }
     // The precondition everything below rests on, so it is checked first: a
     // reviewer that exited has been reaped, which frees the capacity this test
@@ -1277,7 +1412,7 @@ fn manualResponseAllocationFailure(allocator: std.mem.Allocator, scenario: *Revi
     const previous_allocator = runtime.allocator;
     runtime.allocator = allocator;
     defer runtime.allocator = previous_allocator;
-    var response = runtime.respondUi(scenario.task_id, review.identity.run_id, review.identity.request_id, .{ .permission = .deny_once }) catch |err| {
+    var response = runtime.respondUi(scenario.task_id, review.identity.run_id, review.identity.request_id, .{ .permission = .deny_once }, null) catch |err| {
         try std.testing.expect(task.runtime.permission_review.matches(review.identity));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         return err;
@@ -1373,13 +1508,35 @@ test "Task permission review submits only once decisions and sanitizes reviewer 
     }
 }
 
+test "in an unattended Run the reviewer never denies: a step it would refuse waits on a person with its reason" {
+    const scenario = try ReviewScenario.init();
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    // What a scheduled occurrence's Run is; the Task's own value only says
+    // who created it.
+    const run = product_task.testing.state_module.findRun(task.durable.runs, task.runtime.active_run_id).?;
+    run.permission_interaction = .noninteractive;
+    var preparation = try scenario.prepare();
+    defer preparation.deinit();
+    var commit = ReviewCommit{};
+    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.deny, "Sends fixture-secret data out."), commit.effects(scenario)));
+    try std.testing.expectEqual(@as(usize, 0), commit.calls);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+    try std.testing.expect(task.runtime.pending_ui_request_id != 0);
+    try waitControlSnapshot(&scenario.control, "\"permissionReviewExplanation\":{\"cause\":\"reviewer_concern\"");
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_answered_callbacks);
+    fake_core.unlock();
+}
+
 test "Task permission review failures and needs-user retain the original manual wait without retry" {
     const Case = struct {
         outcome: product_task.PermissionReviewOutcome,
         cause: product_task.testing.attachment_module.PermissionReviewState.Cause,
     };
     for ([_]Case{
-        .{ .outcome = .{ .failure = .timeout }, .cause = .timeout },
+        .{ .outcome = .{ .failure = .{ .timeout = null } }, .cause = .timeout },
         .{ .outcome = .{ .failure = .{ .completion = .malformed_response } }, .cause = .invalid_response },
         .{ .outcome = .{ .failure = .{ .completion = .unsupported_response } }, .cause = .invalid_response },
         .{ .outcome = .{ .failure = .{ .completion = .{ .provider_rejected = .{ .status = 503, .category = .provider_failure } } } }, .cause = .call_failed },
@@ -1406,7 +1563,7 @@ test "Task permission review failures and needs-user retain the original manual 
         try std.testing.expectEqual(case.cause, review.cause);
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         try std.testing.expectEqual(preparation.identity.request_id, task.runtime.pending_ui_request_id);
-        var tentative = try scenario.control.task_runtime.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .deny_once });
+        var tentative = try scenario.control.task_runtime.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .deny_once }, null);
         tentative.rollback();
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         try std.testing.expectEqual(case.cause, task.runtime.permission_review.cause);
@@ -1421,6 +1578,549 @@ test "Task permission review failures and needs-user retain the original manual 
         try std.testing.expectEqualStrings(if (outcome == .failure) "failed" else "needs_user", @tagName(record.review.?.outcome));
         if (outcome != .failure) try std.testing.expectEqualStrings("Evidence *** is missing.", record.review.?.reasonText().?);
     }
+}
+
+/// A run clock the test moves: boot milliseconds and the wall clock.
+const ReviewClock = struct {
+    ms: u64 = 1_000,
+    unix_ms: u64 = 1_765_000_000_000,
+
+    fn now(context: ?*anyopaque) ?u64 {
+        const self: *const ReviewClock = @ptrCast(@alignCast(context.?));
+        return self.ms;
+    }
+
+    fn nowUnix(context: ?*anyopaque) ?u64 {
+        const self: *const ReviewClock = @ptrCast(@alignCast(context.?));
+        return self.unix_ms;
+    }
+
+    fn configuration(self: *ReviewClock) product_control.Configuration {
+        var value = productControlConfiguration();
+        value.run_clock = .{ .context = self, .now_ms_fn = now, .now_unix_ms_fn = nowUnix };
+        return value;
+    }
+};
+
+fn reviewSpending(decision: enum { allow_once, needs_user, deny }, reason: []const u8) product_task.PermissionReviewOutcome {
+    var outcome = reviewSuggestion(switch (decision) {
+        .allow_once => .allow_once,
+        .needs_user => .needs_user,
+        .deny => .deny,
+    }, reason);
+    outcome.suggestion.usage = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 };
+    return outcome;
+}
+
+fn expectReviewSpent(review: product_task.testing.attachment_module.PermissionReviewState.Audit, duration_ms: u64) !void {
+    try std.testing.expectEqual(@as(?u64, duration_ms), review.duration_ms);
+    // The model replied, so what it reported using is kept.
+    const usage = review.usage orelse return error.ReviewUsageMissing;
+    try std.testing.expectEqual(@as(u64, 11), usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 7), usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 3), usage.cache_read_input_tokens);
+    try std.testing.expectEqual(@as(u64, 2), usage.cache_creation_input_tokens);
+}
+
+test "automatic review keeps how long each decision took and what its model reported, in the record and the view" {
+    const Case = enum { allow_once, deny, needs_user, invalid_reply, timeout, late_timeout };
+    for (std.enums.values(Case)) |case| {
+        var clock: ReviewClock = .{};
+        const scenario = try ReviewScenario.initWithConfiguration(clock.configuration());
+        defer scenario.deinit();
+        var preparation = try scenario.prepare();
+        defer preparation.deinit();
+        // Under review: the view says since when, on the wall clock.
+        var output: [512 * 1024]u8 = undefined;
+        var view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewState\":\"reviewing\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewStartedAtUnixMs\":\"1765000000000\"") != null);
+        clock.ms += 3_250;
+        clock.unix_ms += 3_250;
+        const outcome: product_task.PermissionReviewOutcome = switch (case) {
+            .allow_once => reviewSpending(.allow_once, "Matches the request."),
+            .deny => reviewSpending(.deny, "Sends data out."),
+            .needs_user => reviewSpending(.needs_user, "Needs the user's word."),
+            .invalid_reply => .{ .failure = .{ .invalid_output = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } } },
+            .timeout => .{ .failure = .{ .timeout = null } },
+            // The reply had arrived when the deadline passed: it was paid for.
+            .late_timeout => .{ .failure = .{ .timeout = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } } },
+        };
+        var commit = ReviewCommit{};
+        const answered = try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario));
+        try std.testing.expectEqual(case == .allow_once or case == .deny, answered);
+        const task = scenario.control.testTask(scenario.task_id).?;
+        if (!answered) {
+            // Handed to a person; their answer carries what the review spent.
+            try scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .allow_once });
+        }
+        const record = &task.durable.ui_history[0].?;
+        const review = record.review.?;
+        try std.testing.expectEqualStrings(switch (case) {
+            .allow_once => "allow_once",
+            .deny => "deny",
+            .needs_user => "needs_user",
+            .invalid_reply, .timeout, .late_timeout => "failed",
+        }, @tagName(review.outcome));
+        if (case == .timeout) {
+            // No reply arrived: nothing was reported as used.
+            try std.testing.expectEqual(@as(?u64, 3_250), review.duration_ms);
+            try std.testing.expect(review.usage == null);
+        } else try expectReviewSpent(review, 3_250);
+        view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewStartedAtUnixMs\":null") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, if (case == .timeout)
+            "\"durationMs\":\"3250\",\"usage\":null}"
+        else
+            "\"durationMs\":\"3250\",\"usage\":{\"input\":\"11\",\"output\":\"7\",\"cacheRead\":\"3\",\"cacheCreation\":\"2\"}}") != null);
+    }
+}
+
+test "a person answering while the reviewer holds the request supersedes the review, and its late result is dropped" {
+    for ([_]product_control.PermissionChoice{ .allow_once, .deny_once }) |choice| {
+        var clock: ReviewClock = .{};
+        const scenario = try ReviewScenario.initWithConfiguration(clock.configuration());
+        defer scenario.deinit();
+        var preparation = try scenario.prepare();
+        defer preparation.deinit();
+        clock.ms += 1_500;
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+        try scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = choice });
+        const record = &task.durable.ui_history[0].?;
+        try std.testing.expectEqual(.user, record.answered_by.?);
+        const review = record.review.?;
+        // Not a failure of the review: someone answered first.
+        try std.testing.expectEqualStrings("superseded", @tagName(review.outcome));
+        try std.testing.expect(review.cause == null and review.reasonText() == null and review.usage == null);
+        try std.testing.expectEqual(@as(?u64, 1_500), review.duration_ms);
+        // The reviewer's result arrives after the answer and changes nothing.
+        var commit = ReviewCommit{};
+        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Too late."), commit.effects(scenario)));
+        try std.testing.expectEqual(@as(usize, 0), commit.calls);
+        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+        try std.testing.expectEqualStrings("superseded", @tagName(task.durable.ui_history[0].?.review.?.outcome));
+        var output: [512 * 1024]u8 = undefined;
+        const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"review\":{\"outcome\":\"superseded\",\"cause\":null,\"reason\":null,\"durationMs\":\"1500\",\"usage\":null}") != null);
+    }
+}
+
+test "a card offers to remember an allow only when it can state everything that allow lets through" {
+    const Case = struct { command: []const u8, allow: bool };
+    for ([_]Case{
+        .{ .command = "{\"command\":\"git status\"}", .allow = true },
+        // The same text runs whatever build.py becomes.
+        .{ .command = "{\"command\":\"python build.py\"}", .allow = false },
+        .{ .command = "{\"command\":\"git pull && npm ci\"}", .allow = false },
+        .{ .command = "{\"command\":\".\\\\deploy.ps1\"}", .allow = false },
+        // A credential the card hides.
+        .{ .command = "{\"command\":\"echo fixture-secret\"}", .allow = false },
+    }) |case| {
+        const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .arguments_json = case.command });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const run_id = task.runtime.active_run_id;
+        const request_id = task.runtime.pending_ui_request_id;
+        var output: [512 * 1024]u8 = undefined;
+        const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, if (case.allow)
+            "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"]"
+        else
+            "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+        if (case.allow) continue;
+        // The same judgement refuses an allow the card never offered.
+        try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        // A remembered denial only narrows: still offered and accepted.
+        try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .deny_session });
+        try std.testing.expectEqual(task_state.PermissionGrant.Effect.deny, task.durable.permission_grants.items.items[0].effect);
+    }
+}
+
+/// One way Product ends a request, at one review phase, as the shared
+/// fixture names it. The Renderer's contract test decodes every entry.
+const AuditShape = struct {
+    path: []const u8,
+    phase: []const u8,
+    state: []const u8,
+    answeredBy: ?[]const u8,
+    review: ?ReviewShape,
+
+    const ReviewShape = struct {
+        outcome: []const u8,
+        cause: ?[]const u8,
+        reason: bool,
+        durationMs: bool,
+        usage: bool,
+    };
+
+    fn of(path: []const u8, phase: []const u8, record: *const task_state.UiRecord) AuditShape {
+        return .{
+            .path = path,
+            .phase = phase,
+            .state = @tagName(record.state),
+            .answeredBy = if (record.answered_by) |source| @tagName(source) else null,
+            .review = if (record.review) |*review| .{
+                .outcome = @tagName(review.outcome),
+                .cause = if (review.cause) |cause| @tagName(cause) else null,
+                .reason = review.reasonText() != null,
+                .durationMs = review.duration_ms != null,
+                .usage = review.usage != null,
+            } else null,
+        };
+    }
+};
+
+fn lastUiRecord(task: *const task_state.Task) *const task_state.UiRecord {
+    const history = task.durable.ui_history;
+    return &history[(task.durable.ui_history_next + history.len - 1) % history.len].?;
+}
+
+/// What Product just wrote must pass its own history validation, and have
+/// the shape the shared fixture lists for this path and phase, which the
+/// Renderer's decoder is tested to accept.
+fn expectAuditAccepted(control: *product_control.Runtime, shape: AuditShape) !void {
+    var scratch = try control.buildTaskStateWire();
+    defer scratch.deinit();
+    try std.testing.expect(product_task.history.validateCandidate(&scratch.state, control.taskPersistenceLimits()) == null);
+    const expected = try std.json.parseFromSlice([]const AuditShape, std.testing.allocator, @import("review_audit_fixture").permission_review_audits, .{});
+    defer expected.deinit();
+    for (expected.value) |entry| {
+        if (std.mem.eql(u8, entry.path, shape.path) and std.mem.eql(u8, entry.phase, shape.phase))
+            return std.testing.expectEqualDeep(entry, shape);
+    }
+    return error.AuditShapeNotInFixture;
+}
+
+const AuditPath = enum { user_answer, reviewer_answer, stop, close };
+const AuditPhase = enum { never, reviewing, handed_concern, handed_failure, handed_limit, not_started, decided_allow, decided_deny };
+
+const sensitive_read_arguments = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
+
+/// Brings an interactive Task's request to `phase`, ends it by `path`, and
+/// checks what was written.
+fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
+    var clock: ReviewClock = .{};
+    var configuration = clock.configuration();
+    const scenario = if (phase == .not_started) blk: {
+        configuration.directories.sensitive_places = &test_places;
+        break :blk try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, null, .{ .tool_name = "Read", .arguments_json = sensitive_read_arguments });
+    } else try ReviewScenario.initWithConfiguration(configuration);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const request_id = task.runtime.pending_ui_request_id;
+    var commit = ReviewCommit{};
+    switch (phase) {
+        .never => {},
+        // MetaWork's own policy hands it to a person; the reviewer never sees it.
+        .not_started => {
+            _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
+            try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
+        },
+        .reviewing, .handed_concern, .handed_failure, .handed_limit, .decided_allow, .decided_deny => {
+            var preparation = try scenario.prepare();
+            defer preparation.deinit();
+            clock.ms += 1_500;
+            const accepted = switch (phase) {
+                .reviewing => false,
+                .handed_concern => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)),
+                .handed_failure => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, .{ .failure = .{ .timeout = null } }, commit.effects(scenario)),
+                .handed_limit => limit: {
+                    task.runtime.permission_review.consecutive_denials = task_attachment_review_limit - 1;
+                    break :limit try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Sends data out."), commit.effects(scenario));
+                },
+                .decided_allow => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.allow_once, "Matches the request."), commit.effects(scenario)),
+                .decided_deny => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Sends data out."), commit.effects(scenario)),
+                .never, .not_started => unreachable,
+            };
+            try std.testing.expectEqual(phase == .decided_allow or phase == .decided_deny, accepted);
+        },
+    }
+    switch (path) {
+        .user_answer => try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_once }),
+        .reviewer_answer => {},
+        .stop => try scenario.control.stopTask(scenario.task_id),
+        .close => try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&scenario.control, scenario.task_id)),
+    }
+    try std.testing.expectEqual(request_id, lastUiRecord(task).request_id);
+    try expectAuditAccepted(&scenario.control, AuditShape.of(@tagName(path), @tagName(phase), lastUiRecord(task)));
+}
+
+const task_attachment_review_limit = product_task.testing.attachment_module.PermissionReviewState.rejection_limit;
+
+/// A Task in the automatic review mode whose request Control's reviewer
+/// holds, or has handed to a person, 2 s after review began; then the mode
+/// is switched to manual and, 5 s later, a person answers. The record. An
+/// approval change needs what a real Task has: confirmed history, a trusted
+/// Workspace and a checkpoint store.
+fn driveModeSwitchAudit(phase: AuditPhase) !task_state.UiRecord {
+    fake_core.reset();
+    fake_core.setNextPlan(.ui_wait);
+    var wakes: ControlWakes = .{};
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoint_store.deinit();
+    const bytes = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    var history = TaskPersistenceProbe{ .storage = bytes, .main_thread = std.Thread.getCurrentId() };
+    var clock: ReviewClock = .{};
+    var transport: ReviewerTransport = .{ .result = "{\"decision\":\"needs_user\",\"reason\":\"Needs the user's word.\"}" };
+    var configuration = clock.configuration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+    configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
+    defer control.deinit();
+    defer transport.released.store(true, .release);
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    input.approval_mode = .auto_review;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "Perform the bounded operation" });
+    const task = control.testTask(task_id).?;
+    // Control's reviewer takes the request.
+    var reviewing = wakes.begin();
+    while (true) : (try reviewing.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.pending_ui_request_id != 0 and task.permissionReviewPhase() == .reviewing) break;
+    }
+    const run_id = task.runtime.active_run_id;
+    const request_id = task.runtime.pending_ui_request_id;
+    clock.ms += 2_000;
+    switch (phase) {
+        .reviewing => {},
+        .handed_concern => {
+            transport.released.store(true, .release);
+            var handed = wakes.begin();
+            while (true) : (try handed.next()) {
+                try control.drainAgentEvents();
+                if (task.permissionReviewPhase() == .needs_user) break;
+            }
+        },
+        else => unreachable,
+    }
+    _ = try control.setApprovalMode(task_id, .manual, task.durable.binding_epoch, task.durable.approval_revision);
+    clock.ms += 5_000;
+    try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
+    const record = lastUiRecord(task);
+    try std.testing.expectEqual(request_id, record.request_id);
+    try expectAuditAccepted(&control, AuditShape.of("mode_switch_answer", @tagName(phase), record));
+    return record.*;
+}
+
+/// A scheduled Task in the auto-review mode whose occurrence Run's request
+/// the reviewer holds, or has handed to a person; then nobody answers.
+fn driveUnattendedAudit(phase: AuditPhase) !void {
+    var transport: ReviewerTransport = .{ .result = "{\"decision\":\"needs_user\",\"reason\":\"Needs the user's word.\"}" };
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{ .reviewer = &transport });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    scenario.control.setScheduleBackgroundAvailableNoFail(true);
+    const schedule_id = try scenario.control.createScheduledTask(.{
+        .title = "Hourly",
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&scenario.control),
+        .approval_mode = .auto_review,
+        .input = "Perform an operation requiring permission",
+        .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 3_600 } },
+    });
+    scenario.schedule_support.now = 2_000;
+    scenario.control.onScheduledTaskTimer();
+    const task_id = scenario.control.schedule.store.find(schedule_id).?.last_occurrence.?.task_id;
+    const task = scenario.control.testTask(task_id).?;
+    // The occurrence's request reaches the reviewer: the pass that takes it
+    // starts the review.
+    var reviewing = scenario.wakes.begin();
+    while (true) : (try reviewing.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task.runtime.pending_ui_request_id != 0 and task.permissionReviewPhase() == .reviewing) break;
+    }
+    switch (phase) {
+        // The plan is due again while the reviewer still holds the request.
+        .reviewing => {
+            try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+            scenario.schedule_support.now = 5_600;
+            scenario.control.onScheduledTaskTimer();
+        },
+        // The reviewer hands it to a person, and nobody answers in time.
+        .handed_concern => {
+            transport.released.store(true, .release);
+            var handed = scenario.wakes.begin();
+            while (true) : (try handed.next()) {
+                try scenario.control.drainAgentEvents();
+                if (task.permissionReviewPhase() == .needs_user and task.unattended_wait != null) break;
+            }
+            scenario.clock.now_unix_ms += 2 * std.time.ms_per_hour;
+            scenario.control.onUnattendedWaitTimer();
+        },
+        else => unreachable,
+    }
+    try scenario.waitUnanswered(task_id, 1);
+    const record = &task.durable.ui_history[0].?;
+    try std.testing.expectEqual(task_state.UiRecordState.unanswered, record.state);
+    // The writer committed it: no history commit refuses the record.
+    try std.testing.expectEqual(.ready, scenario.control.history_writer.health);
+    try expectAuditAccepted(&scenario.control, AuditShape.of("unattended_release", @tagName(phase), record));
+}
+
+test "every way Product ends a request writes a review audit its own history and the Renderer accept" {
+    const interactive = [_]struct { AuditPath, AuditPhase }{
+        .{ .user_answer, .never },
+        .{ .user_answer, .reviewing },
+        .{ .user_answer, .handed_concern },
+        .{ .user_answer, .handed_failure },
+        .{ .user_answer, .handed_limit },
+        .{ .user_answer, .not_started },
+        .{ .reviewer_answer, .decided_allow },
+        .{ .reviewer_answer, .decided_deny },
+        .{ .stop, .never },
+        .{ .stop, .reviewing },
+        .{ .stop, .handed_concern },
+        .{ .close, .reviewing },
+    };
+    for (interactive) |entry| driveInteractiveAudit(entry[0], entry[1]) catch |err| {
+        std.debug.print("review audit path {t} at phase {t}\n", .{ entry[0], entry[1] });
+        return err;
+    };
+    for ([_]AuditPhase{ .reviewing, .handed_concern }) |phase| {
+        _ = driveModeSwitchAudit(phase) catch |err| {
+            std.debug.print("review audit path mode_switch_answer at phase {t}\n", .{phase});
+            return err;
+        };
+        driveUnattendedAudit(phase) catch |err| {
+            std.debug.print("review audit path unattended_release at phase {t}\n", .{phase});
+            return err;
+        };
+    }
+    // A policy answer carries no review: a remembered allow answers the
+    // Run's second identical request when it arrives.
+    var wakes: ControlWakes = .{};
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .arguments_json = "{\"command\":\"git status\"}", .wakes = &wakes });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .allow_session });
+    var answered = wakes.begin();
+    while (true) : (try answered.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task.durable.ui_history_count == 2) break;
+    }
+    try expectAuditAccepted(&scenario.control, AuditShape.of("policy_answer", "never", lastUiRecord(task)));
+    // Every entry of the fixture was produced above.
+    const expected = try std.json.parseFromSlice([]const AuditShape, std.testing.allocator, @import("review_audit_fixture").permission_review_audits, .{});
+    defer expected.deinit();
+    try std.testing.expectEqual(interactive.len + 2 + 2 + 1, expected.value.len);
+}
+
+test "a request handed straight to a person never shows an earlier request's review" {
+    var wakes: ControlWakes = .{};
+    var clock: ReviewClock = .{};
+    var configuration = clock.configuration();
+    configuration.directories.sensitive_places = &test_places;
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    // The first request is reviewed, handed over with a reason, and answered.
+    {
+        var preparation = try scenario.prepare();
+        defer preparation.deinit();
+        clock.ms += 3_000;
+        var commit = ReviewCommit{};
+        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)));
+    }
+    // The second asks to read a sensitive place: no review, straight to a person.
+    fake_core.lock();
+    fake_core.permission_tool_name = "Read";
+    fake_core.permission_arguments_json = sensitive_read_arguments;
+    fake_core.unlock();
+    try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .allow_once });
+    try std.testing.expectEqualStrings("needs_user", @tagName(task.durable.ui_history[0].?.review.?.outcome));
+    var second = wakes.begin();
+    while (true) : (try second.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task.runtime.pending_ui_request_id != 0 and task.permissionReviewPhase() == .needs_user) break;
+    }
+    try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .allow_once });
+    const review = lastUiRecord(task).review.?;
+    try std.testing.expectEqualStrings("not_started", @tagName(review.outcome));
+    try std.testing.expectEqualStrings("sensitive_location", @tagName(review.cause.?));
+    try std.testing.expect(review.reasonText() == null and review.duration_ms == null and review.usage == null);
+}
+
+/// An Account token Control knows and the Run's execution does not carry.
+const ControlOnlyCredential = struct {
+    const value = "account-token-only-control-knows";
+
+    fn visit(_: *anyopaque, context: *anyopaque, visitor: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+        try visitor(context, value);
+    }
+};
+
+test "a remembered allow refused by the card is refused when answered, for a credential only Control knows" {
+    var token_context: u8 = 0;
+    for ([_]struct { arguments: []const u8, account: bool }{
+        // Not the Run's credential: Control knows it from the Account.
+        .{ .arguments = "{\"command\":\"echo account-token-only-control-knows\"}", .account = true },
+        // A credential only an escape in the arguments hides.
+        .{ .arguments = "{\"command\":\"echo fixture\\u002dsecret\"}", .account = false },
+    }) |case| {
+        const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .arguments_json = case.arguments });
+        defer scenario.deinit();
+        if (case.account) scenario.control.setAccountProjectionCredentials(.{ .context = &token_context, .visit_fn = ControlOnlyCredential.visit });
+        defer if (case.account) scenario.control.clearAccountProjectionCredentials();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        if (case.account) {
+            try std.testing.expect(product_control.TestSupport.knowsCredentialText(&scenario.control, ControlOnlyCredential.value));
+            for (task.durable.runs[0].?.redactionSecrets()) |secret| try std.testing.expect(!std.mem.eql(u8, secret, ControlOnlyCredential.value));
+        }
+        const run_id = task.runtime.active_run_id;
+        const request_id = task.runtime.pending_ui_request_id;
+        var output: [512 * 1024]u8 = undefined;
+        const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+        try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        // A remembered denial is still offered and accepted.
+        try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .deny_session });
+    }
+}
+
+test "switching the approval mode away mid-review supersedes the review, and keeps a handover's audit" {
+    // The switch ended the review after 2 s; the answer came 5 s later.
+    const superseded = (try driveModeSwitchAudit(.reviewing)).review.?;
+    try std.testing.expectEqualStrings("superseded", @tagName(superseded.outcome));
+    try std.testing.expectEqual(@as(?u64, 2_000), superseded.duration_ms);
+    try std.testing.expect(superseded.cause == null and superseded.usage == null);
+    // A request already handed to a person keeps what the review said.
+    const handed = (try driveModeSwitchAudit(.handed_concern)).review.?;
+    try std.testing.expectEqualStrings("needs_user", @tagName(handed.outcome));
+    try std.testing.expectEqualStrings("Needs the user's word.", handed.reasonText().?);
+    try std.testing.expectEqual(@as(?u64, 2_000), handed.duration_ms);
+    try std.testing.expectEqual(@as(u64, 1), handed.usage.?.input_tokens);
 }
 
 test "Task permission review rejects persistence failure before delivering and preserves manual authority" {
@@ -1468,6 +2168,240 @@ test "Task permission review preserves the first Host-accepted decision" {
         try std.testing.expectEqual(if (automatic_first) @as(usize, 1) else 0, commit.calls);
         try std.testing.expectEqual(@as(@TypeOf(task.durable.ui_history[0].?.answered_by.?), if (automatic_first) .reviewer else .user), task.durable.ui_history[0].?.answered_by.?);
     }
+}
+
+/// Drains Agent events until the fixture Core has decoded `count` permission
+/// answers, then settles Product once more.
+fn waitPermissionAnswers(control: *product_control.Runtime, count: usize) !void {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        fake_core.lock();
+        const answered = fake_core.decoded_permission_answers;
+        fake_core.unlock();
+        if (answered >= count) return control.drainAgentEvents();
+    }
+}
+
+test "a remembered answer stays with the Task: Core answers once and the next identical request needs no card" {
+    for ([_]product_control.PermissionChoice{ .allow_session, .deny_session }) |choice| {
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+        var configuration = productControlConfiguration();
+        configuration.log_sink = records.sink();
+        const scenario = try ReviewScenario.initApproval(configuration, 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"");
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const run_id = task.runtime.active_run_id;
+        try scenario.control.respondUi(scenario.task_id, run_id, task.runtime.pending_ui_request_id, .{ .permission = choice });
+        // Core only ever hears about the one call, so a rule update or mode
+        // switch in Core cannot clear what the user chose.
+        try waitPermissionAnswers(&scenario.control, 2);
+        fake_core.lock();
+        const last = fake_core.last_permission_choice;
+        const session_answers = fake_core.session_choice_answers;
+        fake_core.unlock();
+        try std.testing.expectEqual(@as(usize, 0), session_answers);
+        try std.testing.expectEqual(if (choice == .allow_session) fixture.sdk.protocol.PermissionChoice.allow_once else .deny_once, last.?);
+
+        try std.testing.expectEqual(@as(usize, 1), task.durable.permission_grants.items.items.len);
+        const grant = task.durable.permission_grants.items.items[0];
+        try std.testing.expectEqual(if (choice == .allow_session) task_state.PermissionGrant.Effect.allow else .deny, grant.effect);
+        try std.testing.expectEqual(task_state.PermissionGrant.Kind.exact_call, grant.kind);
+        try std.testing.expectEqualStrings("Bash", grant.toolName());
+        try std.testing.expectEqualStrings("3333333333333333333333333333333333333333333333333333333333333333", grant.key);
+        try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+        const remembered = task.durable.ui_history[0].?;
+        try std.testing.expectEqual(.user, remembered.answered_by.?);
+        try std.testing.expectEqual(grant.id, remembered.grant_id.?);
+        const answered = task.durable.ui_history[1].?;
+        try std.testing.expectEqual(.policy, answered.answered_by.?);
+        try std.testing.expectEqual(grant.id, answered.grant_id.?);
+        try std.testing.expectEqual(if (choice == .allow_session) task_state.UiRecordState.allowed_once else .denied, answered.state);
+        // No card was raised for the second request.
+        try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+        try records.expect(1, .@"permission.answered", .info, .{ .answered_by = "policy", .choice = if (choice == .allow_session) @as([]const u8, "allow_once") else "deny_once", .tool_namespace = "builtin", .policy_basis = "grant", .grant_id = grant.id });
+    }
+}
+
+test "a hard-to-undo request offers no remembered answer and no grant answers it" {
+    const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .hard_to_undo = true });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const request_id = task.runtime.pending_ui_request_id;
+    var output: [512 * 1024]u8 = undefined;
+    const snapshot = try scenario.control.writeAggregateFixture(&output);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    for ([_]product_control.PermissionChoice{ .allow_session, .deny_session }) |choice|
+        try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = choice }));
+    try std.testing.expectEqual(@as(usize, 0), task.durable.permission_grants.items.items.len);
+    try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_once });
+    try std.testing.expectEqual(.user, task.durable.ui_history[0].?.answered_by.?);
+}
+
+test "a built-in write into MetaWork data is denied without a card; its automatic Workspaces stay open" {
+    const data_root = if (@import("builtin").os.tag == .windows) "C:\\metawork-test-data" else "/metawork-test-data";
+    for ([_]bool{ true, false }) |protected| {
+        var configuration = productControlConfiguration();
+        configuration.directories.product_data_root = data_root;
+        configuration.directories.automatic_workspace_system_root = data_root ++ (if (@import("builtin").os.tag == .windows) "\\workspaces" else "/workspaces");
+        const arguments = if (protected)
+            "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-DATA/./workbench/x.txt" else "/metawork-test-data/./workbench/x.txt") ++ "\",\"content\":\"x\"}"
+        else
+            "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-data/workspaces/w/x.txt" else "/metawork-test-data/workspaces/w/x.txt") ++ "\",\"content\":\"x\"}";
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, "\"currentRunPhase\"", .{ .tool_name = "Write", .arguments_json = arguments });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        if (protected) {
+            try waitPermissionAnswers(&scenario.control, 1);
+            fake_core.lock();
+            const answered = fake_core.last_permission_choice;
+            fake_core.unlock();
+            try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.deny_once, answered.?);
+            const record = task.durable.ui_history[0].?;
+            try std.testing.expectEqual(.policy, record.answered_by.?);
+            try std.testing.expectEqual(task_state.UiRecordState.denied, record.state);
+            try std.testing.expectEqual(@as(?u64, null), record.grant_id);
+            try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+        } else {
+            try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"waiting_ui\"");
+            try std.testing.expect(task.runtime.pending_ui_request_id != 0);
+            try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        }
+    }
+}
+
+const test_home = if (@import("builtin").os.tag == .windows) "C:\\metawork-test-home" else "/metawork-test-home";
+const test_ssh = test_home ++ (if (@import("builtin").os.tag == .windows) "\\.ssh" else "/.ssh");
+const test_places = [_]product_control.SensitivePlace{.{ .id = .ssh, .path = test_ssh }};
+
+fn configurationWithPlaces() product_control.Configuration {
+    var configuration = productControlConfiguration();
+    configuration.directories.sensitive_places = &test_places;
+    return configuration;
+}
+
+fn lastPermissionAnswer() ?fixture.sdk.protocol.PermissionChoice {
+    fake_core.lock();
+    defer fake_core.unlock();
+    return fake_core.last_permission_choice;
+}
+
+test "a routine read is answered at adoption with no card and no record" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+    var configuration = configurationWithPlaces();
+    configuration.log_sink = records.sink();
+    const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, "\"currentRunPhase\"", .{ .tool_name = "Read", .arguments_json = "{\"file_path\":\"notes/plan.md\"}" });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try waitPermissionAnswers(&scenario.control, 1);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_asks);
+}
+
+test "a sensitive read goes to a person with its place, and a remembered location answers the next read" {
+    const arguments = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
+    const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = arguments });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const request_id = task.runtime.pending_ui_request_id;
+    try std.testing.expect(request_id != 0);
+    var output: [512 * 1024]u8 = undefined;
+    const snapshot = try scenario.control.writeAggregateFixture(&output);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"remember\":{\"kind\":\"sensitive_read\",\"place\":\"ssh\"") != null);
+    // MetaWork offers its own scope; Core is answered once.
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\",\"deny_session\"]") != null);
+    try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session });
+    try waitPermissionAnswers(&scenario.control, 2);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    try std.testing.expectEqual(@as(usize, 1), task.durable.permission_grants.items.items.len);
+    const grant = task.durable.permission_grants.items.items[0];
+    try std.testing.expectEqual(task_state.PermissionGrant.Kind.sensitive_read, grant.kind);
+    try std.testing.expectEqual(task_state.PermissionGrant.Place.ssh, grant.place.?);
+    const answered = task.durable.ui_history[1].?;
+    try std.testing.expectEqual(.policy, answered.answered_by.?);
+    try std.testing.expectEqual(.grant, answered.policy_basis.?);
+    try std.testing.expectEqual(grant.id, answered.grant_id.?);
+}
+
+test "a fetch of a host the user wrote is allowed and recorded; another host asks and can be remembered for the Task" {
+    for ([_]bool{ true, false }) |written| {
+        const arguments = if (written)
+            "{\"url\":\"https://Docs.Example.com/guide?x=1\",\"prompt\":\"p\"}"
+        else
+            "{\"url\":\"https://other.example.org/x\",\"prompt\":\"p\"}";
+        const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, if (written) .ui_wait else .ui_wait_repeated, false, .manual, "\"currentRunPhase\"", .{
+            .tool_name = "WebFetch",
+            .arguments_json = arguments,
+            .input = "Summarize https://docs.example.com/guide, then compare.\n> quoted https://other.example.org/x",
+        });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        if (written) {
+            try waitPermissionAnswers(&scenario.control, 1);
+            try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+            const record = task.durable.ui_history[0].?;
+            try std.testing.expectEqual(.policy, record.answered_by.?);
+            try std.testing.expectEqual(.user_named_host, record.policy_basis.?);
+            try std.testing.expectEqual(@as(?u64, null), record.grant_id);
+            continue;
+        }
+        // A host only quoted from another message does not count.
+        try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"waiting_ui\"");
+        var output: [512 * 1024]u8 = undefined;
+        const snapshot = try scenario.control.writeAggregateFixture(&output);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"remember\":{\"kind\":\"domain\",\"host\":\"other.example.org\"}") != null);
+        try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .allow_session });
+        try waitPermissionAnswers(&scenario.control, 2);
+        const grant = task.durable.permission_grants.items.items[0];
+        try std.testing.expectEqual(task_state.PermissionGrant.Kind.domain, grant.kind);
+        try std.testing.expectEqualStrings("other.example.org", grant.key);
+        try std.testing.expectEqual(.grant, task.durable.ui_history[1].?.policy_basis.?);
+    }
+}
+
+test "full access still asks for a sensitive read" {
+    const read = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.ssh/id_rsa" else "/metawork-test-home/.ssh/id_rsa") ++ "\"}";
+    const sensitive = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .full_access, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = read });
+    defer sensitive.deinit();
+    try std.testing.expect(sensitive.control.testTask(sensitive.task_id).?.runtime.pending_ui_request_id != 0);
+}
+
+test "full access allows a fetch of any host without a record" {
+    const fetch = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .full_access, "\"currentRunPhase\"", .{ .tool_name = "WebFetch", .arguments_json = "{\"url\":\"https://unknown.example.net/\",\"prompt\":\"p\"}" });
+    defer fetch.deinit();
+    try waitPermissionAnswers(&fetch.control, 1);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    try std.testing.expectEqual(@as(usize, 0), fetch.control.testTask(fetch.task_id).?.durable.ui_history_count);
+}
+
+test "automatic review hands a sensitive read straight to a person without asking the reviewer" {
+    const read = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.ssh/id_rsa" else "/metawork-test-home/.ssh/id_rsa") ++ "\"}";
+    const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .auto_review, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = read });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const review = &task.runtime.permission_review;
+    try std.testing.expect(review.phase == .needs_user);
+    try std.testing.expect(review.cause == .sensitive_location);
+    try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
+}
+
+test "a sensitive read adopted before the Task became reviewable is never sent to the reviewer" {
+    const read = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.ssh/id_rsa" else "/metawork-test-home/.ssh/id_rsa") ++ "\"}";
+    // Adopted under manual approval: nothing settles it for the reviewer then.
+    const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = read });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try std.testing.expect(task.runtime.permission_review.phase == .idle);
+    // The Task becomes reviewable while the request waits.
+    _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
+    try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
+    try std.testing.expect(task.runtime.permission_review.phase == .needs_user);
+    try std.testing.expect(task.runtime.permission_review.cause == .sensitive_location);
 }
 
 test "Task permission review redelegation never reuses an earlier result" {
@@ -1706,6 +2640,8 @@ const TaskPersistenceProbe = struct {
     fixture_restore: ?[]const u8 = null,
     result: product_task.history.Commit = .committed,
     store_on_outcome_unknown: bool = false,
+    /// Readbacks that reached the store, from any thread.
+    readbacks: std.atomic.Value(usize) = .init(0),
     storage: ?[]u8 = null,
     len: usize = 0,
     commits: usize = 0,
@@ -1714,6 +2650,7 @@ const TaskPersistenceProbe = struct {
 
     fn resolve(context: ?*anyopaque, token: product_task.history.CommitToken) product_task.history.Commit {
         const self: *@This() = @ptrCast(@alignCast(context.?));
+        _ = self.readbacks.fetchAdd(1, .acq_rel);
         if (!std.mem.eql(u8, &token, &(@as(product_task.history.CommitToken, @splat(23))))) return .outcome_unknown;
         if (self.result == .outcome_unknown) return .outcome_unknown;
         return if (self.store_on_outcome_unknown) .committed else .failed;
@@ -1816,7 +2753,7 @@ const CoverageCommitProbe = struct {
         self.observations[self.count] = .{
             .phase = phase,
             .coverage = coverage,
-            .healthy = control.task_persistence_health == .ready,
+            .healthy = control.history_writer.health == .ready,
             .bytes_match = std.mem.indexOf(u8, bytes, json) != null and
                 std.mem.indexOf(u8, bytes, "exclude_on_product_terminal") == null,
         };
@@ -1842,7 +2779,7 @@ const TerminalPublicationGate = struct {
     target: union(enum) { none, run: *task_state.RunRecord, compact: *task_state.CompactRecord } = .none,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
-    entered: std.atomic.Value(bool) = .init(false),
+    entered: fixture.Reached = .{},
     released: bool = false,
 
     fn wake(context: ?*anyopaque) bool {
@@ -1855,8 +2792,8 @@ const TerminalPublicationGate = struct {
             .compact => |compact| compact.terminal_publication.load(.acquire) == .published,
         };
         // Compact also notifies before execution; that wake must pass through.
-        if (!published or self.entered.load(.acquire)) return true;
-        self.entered.store(true, .release);
+        if (!published or self.entered.isMarked()) return true;
+        self.entered.mark();
         while (!self.released) self.condition.waitUncancelable(std.testing.io, &self.mutex);
         return true;
     }
@@ -1868,11 +2805,7 @@ const TerminalPublicationGate = struct {
     }
 
     fn wait(self: *@This()) !void {
-        for (0..2_500) |_| {
-            if (self.entered.load(.acquire)) return;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
-        }
-        return error.TestUnexpectedResult;
+        try self.entered.wait();
     }
 
     fn release(self: *@This()) void {
@@ -1890,12 +2823,14 @@ const WorkspaceSkillQueryProbe = struct {
     catalog: product_skill.ports.Catalog = undefined,
     root_checks: std.atomic.Value(usize) = .init(0),
     queries: std.atomic.Value(usize) = .init(0),
+    /// A Workspace query reached this probe.
+    queried: fixture.Reached = .{},
     hold_queries: std.atomic.Value(bool) = .init(false),
 
-    fn attach(self: *@This(), workbench: *product_control.Runtime) void {
-        self.catalog = workbench.skill.ports.catalog;
-        workbench.skill.ports.catalog = .{ .context = self, .query_fn = query, .release_fn = release };
-        workbench.skill.ports.source_roots = .{ .context = self, .discover_fn = discover };
+    fn attach(self: *@This(), control: *product_control.Runtime) void {
+        self.catalog = control.skill.ports.catalog;
+        control.skill.ports.catalog = .{ .context = self, .query_fn = query, .release_fn = release };
+        control.skill.ports.source_roots = .{ .context = self, .discover_fn = discover };
     }
 
     fn discover(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, home: []const u8, workspace: ?[]const u8) anyerror!product_skill.sources.Discovery {
@@ -1908,6 +2843,7 @@ const WorkspaceSkillQueryProbe = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (input.target == .workspace) {
             _ = self.queries.fetchAdd(1, .release);
+            self.queried.mark();
             while (self.hold_queries.load(.acquire))
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
@@ -1925,33 +2861,31 @@ const WorkspaceSkillQueryProbe = struct {
     }
 };
 
-fn chooseWorkspaceSkills(workbench: *product_control.Runtime, id: u64) !void {
-    _ = (try workbench.selectSkillScope(.composer, .{ .project = .{ .workspace_id = id, .workspace_epoch = try workbench.workspaceEpoch(id) } })).?.available;
+fn chooseWorkspaceSkills(control: *product_control.Runtime, id: u64) !void {
+    _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = id, .workspace_epoch = try control.workspaceEpoch(id) } })).?.available;
 }
 
-fn settleWorkspaceSkillQueries(workbench: *product_control.Runtime, id: u64) !void {
-    for (0..5_000) |_| {
-        workbench.syncLifecycle();
-        const discovery = workbench.skill.workspaceSourceDiscovery(id, try workbench.workspaceEpoch(id));
-        if (!workbench.skill.hasWorkspaceJob(id) and workbench.skill.personal_job == null and
+fn settleWorkspaceSkillQueries(control: *product_control.Runtime, id: u64) !void {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        control.syncLifecycle();
+        const discovery = control.skill.workspaceSourceDiscovery(id, try control.workspaceEpoch(id));
+        if (!control.skill.hasWorkspaceJob(id) and control.skill.personal_job == null and
             (discovery == null or !discovery.?.checking)) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
-fn waitInitialTaskCatalog(workbench: *product_control.Runtime, task_id: u64) !void {
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
-        if ((try workbench.taskCatalog(task_id)).availability != .loading) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+fn waitInitialTaskCatalog(control: *product_control.Runtime, task_id: u64) !void {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        if ((try control.taskCatalog(task_id)).availability != .loading) return;
     }
-    return error.TestUnexpectedResult;
 }
 
-fn expectWorkspaceSkillProjection(workbench: *product_control.Runtime, id: u64, present: bool) !void {
+fn expectWorkspaceSkillProjection(control: *product_control.Runtime, id: u64, present: bool) !void {
     var storage: [256 * 1024]u8 = undefined;
-    const bytes = try workbench.writeAggregateFixture(&storage);
+    const bytes = try control.writeAggregateFixture(&storage);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
     defer parsed.deinit();
     for (parsed.value.object.get("workspaces").?.array.items) |workspace| {
@@ -1959,15 +2893,15 @@ fn expectWorkspaceSkillProjection(workbench: *product_control.Runtime, id: u64, 
         try std.testing.expect(!workspace.object.contains("skillSourceDiscovery"));
         try std.testing.expect(!workspace.object.contains("skillCatalog"));
         const automatic = std.mem.eql(u8, "automatic", workspace.object.get("kind").?.string);
-        const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = id, .workspace_epoch = try workbench.workspaceEpoch(id) } };
+        const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = id, .workspace_epoch = try control.workspaceEpoch(id) } };
         if (present) {
             var scoped_storage: [128 * 1024]u8 = undefined;
-            const result = try workbench.readSkillScope(.management, scope, &scoped_storage);
+            const result = try control.readSkillScope(.management, scope, &scoped_storage);
             var scoped = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result, .{});
             defer scoped.deinit();
             try std.testing.expect(scoped.value.object.get("sourceDiscovery").? != .null);
         } else {
-            try std.testing.expect((try workbench.selectSkillScope(.management, scope)).? == .unavailable);
+            try std.testing.expect((try control.selectSkillScope(.management, scope)).? == .unavailable);
         }
         if (automatic) {
             try std.testing.expect(!present);
@@ -2000,6 +2934,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     var workspace_id: u64 = undefined;
     {
         var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .task_persistence = persistence.capability(),
         });
@@ -2012,6 +2947,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
 
     var probe: WorkspaceSkillQueryProbe = .{};
     var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home },
         .task_persistence = persistence.capabilityRestored(restored_bytes),
     });
@@ -2050,7 +2986,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
     const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 };
     var workspace_id: u64 = undefined;
     {
-        var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .task_persistence = persistence.capability() });
+        var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .task_persistence = persistence.capability() });
         defer original.deinit();
         workspace_id = try original.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
     }
@@ -2062,7 +2998,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
             var file = try tmp.dir.createFile(std.testing.io, "saved", .{});
             file.close(std.testing.io);
         }
-        var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .task_persistence = persistence.capabilityRestored(saved) });
+        var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .task_persistence = persistence.capabilityRestored(saved) });
         defer restored.deinit();
         try std.testing.expectError(error.WorkspaceUnavailable, restored.workspace.taskCreateAuthority(workspace_id, try restored.workspaceEpoch(workspace_id), false));
         try expectWorkspaceSkillProjection(&restored, workspace_id, false);
@@ -2094,71 +3030,69 @@ test "Automatic catalog refresh uses personal discovery before and after restart
         var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
         defer enablement_store.deinit();
         var probe: WorkspaceSkillQueryProbe = .{};
-        var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         }, .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = if (restore_workspace) null else &automatic_root },
             .task_persistence = if (restore_workspace) persistence.capabilityRestored(restored_bytes.?) else persistence.capability(),
             .skill_enablement = .{ .file_store = &enablement_store },
         });
-        defer workbench.deinit();
-        probe.attach(&workbench);
+        defer control.deinit();
+        probe.attach(&control);
         defer probe.hold_queries.store(false, .release);
         if (!restore_workspace) probe.hold_queries.store(true, .release);
-        try installControlExecution(&workbench);
+        try installControlExecution(&control);
         if (!restore_workspace) {
-            task_id = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-            for (0..5000) |_| {
-                if (probe.queries.load(.acquire) > 0) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            }
+            task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+            try probe.queried.wait();
             try std.testing.expect(probe.queries.load(.acquire) > 0);
-            try std.testing.expectEqual(product_control.CatalogAvailability.loading, (try workbench.taskCatalog(task_id)).availability);
-            try std.testing.expectError(error.CatalogLoading, workbench.runTask(task_id, .{ .text = "wait before first Run" }));
+            try std.testing.expectEqual(product_control.CatalogAvailability.loading, (try control.taskCatalog(task_id)).availability);
+            try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "wait before first Run" }));
             probe.hold_queries.store(false, .release);
-            try waitInitialTaskCatalog(&workbench, task_id);
+            try waitInitialTaskCatalog(&control, task_id);
             restored_bytes = try std.testing.allocator.dupe(u8, history[0..persistence.len]);
         }
-        const workspace_id = try workbench.taskWorkspaceId(task_id);
-        try expectWorkspaceSkillProjection(&workbench, workspace_id, false);
-        try settleWorkspaceSkillQueries(&workbench, workspace_id);
-        try expectWorkspaceSkillProjection(&workbench, workspace_id, false);
+        const workspace_id = try control.taskWorkspaceId(task_id);
+        try expectWorkspaceSkillProjection(&control, workspace_id, false);
+        try settleWorkspaceSkillQueries(&control, workspace_id);
+        try expectWorkspaceSkillProjection(&control, workspace_id, false);
         try std.testing.expectEqual(@as(usize, 0), probe.root_checks.load(.acquire));
         if (restore_workspace) {
             try std.testing.expectEqual(@as(usize, 0), probe.queries.load(.acquire));
         } else {
             try std.testing.expect(probe.queries.load(.acquire) > 0);
-            try workbench.refreshTaskCatalog(task_id, try workbench.taskBindingEpoch(task_id));
-            const pinned = try workbench.taskCatalog(task_id);
+            try control.refreshTaskCatalog(task_id, try control.taskBindingEpoch(task_id));
+            const pinned = try control.taskCatalog(task_id);
             try std.testing.expect(pinned.availability == .ready or pinned.availability == .degraded);
             // The fixture winner is workspace-local data and must not be granted.
             try std.testing.expectEqual(@as(usize, 1), pinned.skills.len);
             try std.testing.expect(!pinned.skills[0].enabled);
         }
-        const epoch = try workbench.workspaceEpoch(workspace_id);
-        try workbench.refreshWorkspaceCatalog(workspace_id, epoch);
-        try chooseWorkspaceSkills(&workbench, workspace_id);
-        try settleWorkspaceSkillQueries(&workbench, workspace_id);
-        try expectReadyComposerSkills(&workbench, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } });
+        const epoch = try control.workspaceEpoch(workspace_id);
+        try control.refreshWorkspaceCatalog(workspace_id, epoch);
+        try chooseWorkspaceSkills(&control, workspace_id);
+        try settleWorkspaceSkillQueries(&control, workspace_id);
+        try expectReadyComposerSkills(&control, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } });
         try std.testing.expectEqual(@as(usize, 0), probe.root_checks.load(.acquire));
         if (restore_workspace) {
-            try workbench.setTaskArchived(task_id, true);
+            try control.setTaskArchived(task_id, true);
             // Hold deletion at its catalog-worker barrier so both commands address
             // the still-registered Workspace and cannot pass by mere absence.
             probe.hold_queries.store(true, .release);
-            try workbench.refreshWorkspaceCatalog(workspace_id, epoch);
-            const subscribed = try composerSkillVersion(&workbench);
-            try workbench.deleteTask(task_id);
-            try std.testing.expectEqual(workspace_id, try workbench.taskWorkspaceId(task_id));
-            try std.testing.expect(try composerSkillVersion(&workbench) != subscribed);
+            try control.refreshWorkspaceCatalog(workspace_id, epoch);
+            const subscribed = try composerSkillVersion(&control);
+            try control.deleteTask(task_id);
+            try std.testing.expectEqual(workspace_id, try control.taskWorkspaceId(task_id));
+            try std.testing.expect(try composerSkillVersion(&control) != subscribed);
             const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
             var out: [1024]u8 = undefined;
-            try std.testing.expectEqualStrings("{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}", try workbench.readSkillScope(.composer, scope, &out));
-            try std.testing.expectError(error.WorkspaceUnavailable, workbench.refreshWorkspaceCatalog(workspace_id, epoch));
-            try std.testing.expectEqual(.unavailable, (try workbench.workspaceCatalog(workspace_id)).availability);
+            try std.testing.expectEqualStrings("{\"available\":false,\"catalog\":null,\"sourceDiscovery\":null,\"management\":null}", try control.readSkillScope(.composer, scope, &out));
+            try std.testing.expectError(error.WorkspaceUnavailable, control.refreshWorkspaceCatalog(workspace_id, epoch));
+            try std.testing.expectEqual(.unavailable, (try control.workspaceCatalog(workspace_id)).availability);
         }
     }
 }
@@ -2178,44 +3112,42 @@ test "Automatic deletion retains Workspace authority until the catalog worker dr
     defer automatic_root.deinit();
     var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
     defer enablement_store.deinit();
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
         .skill_enablement = .{ .file_store = &enablement_store },
     });
-    defer workbench.deinit();
+    defer control.deinit();
     var probe: WorkspaceSkillQueryProbe = .{};
-    probe.attach(&workbench);
+    probe.attach(&control);
     probe.hold_queries.store(true, .release);
     defer probe.hold_queries.store(false, .release);
-    try installControlExecution(&workbench);
-    const id = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = .full_access });
-    for (0..5000) |_| {
-        if (probe.queries.load(.acquire) > 0) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
+    try installControlExecution(&control);
+    const id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = .full_access });
+    try probe.queried.wait();
     try std.testing.expect(probe.queries.load(.acquire) > 0);
-    const workspace_id = try workbench.taskWorkspaceId(id);
-    const root = try std.testing.allocator.dupe(u8, workbench.workspace.facts(workspace_id).?.canonical_root);
+    const workspace_id = try control.taskWorkspaceId(id);
+    const root = try std.testing.allocator.dupe(u8, control.workspace.facts(workspace_id).?.canonical_root);
     defer std.testing.allocator.free(root);
-    try workbench.setTaskArchived(id, true);
-    try workbench.deleteTask(id);
-    try std.testing.expectEqual(workspace_id, try workbench.taskWorkspaceId(id));
+    try control.setTaskArchived(id, true);
+    try control.deleteTask(id);
+    try std.testing.expectEqual(workspace_id, try control.taskWorkspaceId(id));
     var retained = try std.Io.Dir.openDirAbsolute(std.testing.io, root, .{});
     retained.close(std.testing.io);
     probe.hold_queries.store(false, .release);
-    for (0..5000) |_| {
-        workbench.syncLifecycle();
-        if (workbench.task_runtime.taskWorkspaceId(id) == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    var drained = beginControlWait(&control);
+    while (true) : (try drained.next()) {
+        control.syncLifecycle();
+        if (control.task_runtime.taskWorkspaceId(id) == null) break;
     }
-    try std.testing.expect(workbench.task_runtime.taskWorkspaceId(id) == null);
-    try std.testing.expect(!workbench.skill.hasWorkspaceJob(workspace_id));
-    try std.testing.expect(workbench.workspace.facts(workspace_id) == null);
+    try std.testing.expect(control.task_runtime.taskWorkspaceId(id) == null);
+    try std.testing.expect(!control.skill.hasWorkspaceJob(workspace_id));
+    try std.testing.expect(control.workspace.facts(workspace_id) == null);
     // Product deletion retires records; the actual Automatic work directory is retained.
     var preserved = try std.Io.Dir.openDirAbsolute(std.testing.io, root, .{});
     preserved.close(std.testing.io);
@@ -2238,54 +3170,55 @@ test "Skill source authorization returns after close failures and checkpoint int
         defer checkpoint_store.deinit();
         var persistence: TaskPersistenceProbe = .{};
         var probe: WorkspaceSkillQueryProbe = .{};
-        var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 1,
             .max_tasks = 1,
             .max_runs_per_task = 1,
         }, .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .task_persistence = persistence.capability(),
             .checkpoint_store = .{ .file_store = &checkpoint_store },
         });
         defer {
             fake_core.releaseCheckpointExport();
-            workbench.deinit();
+            control.deinit();
         }
-        probe.attach(&workbench);
-        try installControlExecution(&workbench);
-        const workspace_id = try workbench.openWorkspace(.{ .workspace_root = home, .trust = .explicitly_trusted });
-        try chooseWorkspaceSkills(&workbench, workspace_id);
-        try settleWorkspaceSkillQueries(&workbench, workspace_id);
+        probe.attach(&control);
+        try installControlExecution(&control);
+        const workspace_id = try control.openWorkspace(.{ .workspace_root = home, .trust = .explicitly_trusted });
+        try chooseWorkspaceSkills(&control, workspace_id);
+        try settleWorkspaceSkillQueries(&control, workspace_id);
         try probe.expectQueries(1);
-        const epoch = try workbench.workspaceEpoch(workspace_id);
-        const task_id = try workbench.createTaskInWorkspace(workspace_id, epoch, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
+        const epoch = try control.workspaceEpoch(workspace_id);
+        const task_id = try control.createTaskInWorkspace(workspace_id, epoch, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
         if (immediate_failure) {
             // Close admission succeeds, but Session close must not start until
             // the exporting checkpoint has settled and released its lease.
             fake_core.controlNextCheckpointExport();
-            _ = try runPreparedTask(&workbench, task_id, .{ .text = "hold checkpoint during removal" });
+            _ = try runPreparedTask(&control, task_id, .{ .text = "hold checkpoint during removal" });
             fake_core.waitCheckpointExportEntered();
-            try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
             fake_core.failNextSessionDestroy();
-            try workbench.removeWorkspaceAtEpoch(workspace_id, epoch);
+            try control.removeWorkspaceAtEpoch(workspace_id, epoch);
             fake_core.releaseCheckpointExport();
         } else {
             fake_core.failNextSessionDestroy();
-            try workbench.removeWorkspaceAtEpoch(workspace_id, epoch);
+            try control.removeWorkspaceAtEpoch(workspace_id, epoch);
         }
-        try waitControlSnapshot(&workbench, "\"lastRemovalFailure\":\"task_close_failed\"");
+        try waitControlSnapshot(&control, "\"lastRemovalFailure\":\"task_close_failed\"");
         if (immediate_failure) try std.testing.expectEqual(
             product_task.testing.state_module.ConversationCoverage.covered,
-            workbench.testTaskSlots()[0].?.durable.runs[0].?.coverage,
+            control.testTaskSlots()[0].?.durable.runs[0].?.coverage,
         );
-        try chooseWorkspaceSkills(&workbench, workspace_id);
-        try settleWorkspaceSkillQueries(&workbench, workspace_id);
+        try chooseWorkspaceSkills(&control, workspace_id);
+        try settleWorkspaceSkillQueries(&control, workspace_id);
         try probe.expectQueries(if (immediate_failure) 3 else 2);
-        try expectWorkspaceSkillProjection(&workbench, workspace_id, true);
+        try expectWorkspaceSkillProjection(&control, workspace_id, true);
         // The restored grant remains usable, rather than only displaying ready.
-        try workbench.refreshWorkspaceCatalog(workspace_id, try workbench.workspaceEpoch(workspace_id));
-        try settleWorkspaceSkillQueries(&workbench, workspace_id);
+        try control.refreshWorkspaceCatalog(workspace_id, try control.workspaceEpoch(workspace_id));
+        try settleWorkspaceSkillQueries(&control, workspace_id);
         try probe.expectQueries(if (immediate_failure) 4 else 3);
     }
 }
@@ -2297,24 +3230,24 @@ fn expectFakeSessionModel(index: usize, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, session.model[0..session.model_len]);
 }
 
-fn installTwoModelCatalog(workbench: *product_control.Runtime) void {
+fn installTwoModelCatalog(control: *product_control.Runtime) void {
     const models = [_]models_contract.ModelView{
         .{ .id = "fixture-model", .display_name = "Fixture model", .metadata = .{ .capabilities = .{ .image_input = false } } },
         .{ .id = "fixture-model-2", .display_name = "Fixture model 2" },
     };
     product_control.TestSupport.replaceMetaskCatalog(
-        workbench,
+        control,
         &models,
         "fixture-model",
     ) catch unreachable;
 }
 
 fn taskModelSelectionInput(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     expected_revision: u64,
     target_model: []const u8,
 ) product_control.TaskModelSelectionInput {
-    const models = workbench.modelsView();
+    const models = control.modelsView();
     return .{
         .expected_selection_revision = expected_revision,
         .target = .{
@@ -2327,10 +3260,10 @@ fn taskModelSelectionInput(
 }
 
 fn newTaskModelSelectionInput(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     target_model: []const u8,
 ) product_control.NewTaskModelSelectionInput {
-    const models = workbench.modelsView();
+    const models = control.modelsView();
     return .{
         .target = .{
             .source_id = models_contract.metask_source_id,
@@ -2352,7 +3285,7 @@ test "new Task model selection binds only the created Task and rejects stale aut
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -2364,43 +3297,43 @@ test "new Task model selection binds only the created Task and rejects stale aut
         },
         productControlConfiguration(),
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    installTwoModelCatalog(&workbench);
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const workspace_epoch = try workbench.workspaceEpoch(workspace_id);
-    var stale = newTaskModelSelectionInput(&workbench, "fixture-model-2");
+    defer control.deinit();
+    try installControlExecution(&control);
+    installTwoModelCatalog(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const workspace_epoch = try control.workspaceEpoch(workspace_id);
+    var stale = newTaskModelSelectionInput(&control, "fixture-model-2");
     stale.expected_catalog_generation += 1;
     try std.testing.expectError(
         error.ModelSelectionChanged,
-        workbench.createTaskInWorkspace(workspace_id, workspace_epoch, stale, null, null, .{ .interactive = null }),
+        control.createTaskInWorkspace(workspace_id, workspace_epoch, stale, null, null, .{ .interactive = null }),
     );
-    var stale_source = newTaskModelSelectionInput(&workbench, "fixture-model-2");
+    var stale_source = newTaskModelSelectionInput(&control, "fixture-model-2");
     stale_source.expected_source_generation += 1;
     try std.testing.expectError(
         error.ModelSelectionChanged,
-        workbench.createTaskInWorkspace(workspace_id, workspace_epoch, stale_source, null, null, .{ .interactive = null }),
+        control.createTaskInWorkspace(workspace_id, workspace_epoch, stale_source, null, null, .{ .interactive = null }),
     );
     try std.testing.expectError(
         error.ModelSelectionChanged,
-        workbench.createTaskInWorkspace(workspace_id, workspace_epoch, newTaskModelSelectionInput(&workbench, "missing-model"), null, null, .{ .interactive = null }),
+        control.createTaskInWorkspace(workspace_id, workspace_epoch, newTaskModelSelectionInput(&control, "missing-model"), null, null, .{ .interactive = null }),
     );
 
-    const task_id = try workbench.createTaskInWorkspace(workspace_id, workspace_epoch, newTaskModelSelectionInput(&workbench, "fixture-model-2"), null, null, .{ .interactive = null });
-    const identity = try workbench.taskExecutionIdentity(task_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, workspace_epoch, newTaskModelSelectionInput(&control, "fixture-model-2"), null, null, .{ .interactive = null });
+    const identity = try control.taskExecutionIdentity(task_id);
     try std.testing.expectEqualStrings("fixture-model-2", identity.model);
-    const intent = workbench.testTaskConst(task_id).?.durable.model_intent.?;
+    const intent = control.testTaskConst(task_id).?.durable.model_intent.?;
     try std.testing.expectEqualStrings("metask", intent.source_id);
     try std.testing.expectEqualStrings("fixture-model-2", intent.model_id);
     try std.testing.expectEqual(@as(u64, 1), intent.revision);
     try expectFakeSessionModel(0, "fixture-model-2");
     try std.testing.expectEqualStrings(
         "fixture-model",
-        workbench.modelsView().default_selection.?.model_id,
+        control.modelsView().default_selection.?.model_id,
     );
-    const run_id = try runPreparedTask(&workbench, task_id, .{ .text = "Use the model selected before the first send" });
-    try waitControlSnapshot(&workbench, "\"phase\":\"completed\"");
-    const task = workbench.testTaskConst(task_id).?;
+    const run_id = try runPreparedTask(&control, task_id, .{ .text = "Use the model selected before the first send" });
+    try waitControlSnapshot(&control, "\"phase\":\"completed\"");
+    const task = control.testTaskConst(task_id).?;
     try std.testing.expectEqual(run_id, task.durable.runs[0].?.id);
     try std.testing.expectEqualStrings("fixture-model-2", task.durable.runs[0].?.execution_model);
     try std.testing.expectEqual(intent.revision, task.runtime.executionConst().?.model_intent_revision);
@@ -2413,31 +3346,31 @@ test "new Task model selection is independent of default execution admission" {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    installTwoModelCatalog(&workbench);
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const epoch = try workbench.workspaceEpoch(workspace_id);
-    const selection = newTaskModelSelectionInput(&workbench, "fixture-model-2");
-    product_control.TestSupport.clearModelPreference(&workbench);
-    try std.testing.expect(workbench.newTaskAdmissionView().available);
-    const task_id = try workbench.createTaskInWorkspace(workspace_id, epoch, selection, null, null, .{ .interactive = null });
-    const identity = try workbench.taskExecutionIdentity(task_id);
+    defer control.deinit();
+    try installControlExecution(&control);
+    installTwoModelCatalog(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const epoch = try control.workspaceEpoch(workspace_id);
+    const selection = newTaskModelSelectionInput(&control, "fixture-model-2");
+    product_control.TestSupport.clearModelPreference(&control);
+    try std.testing.expect(control.newTaskAdmissionView().available);
+    const task_id = try control.createTaskInWorkspace(workspace_id, epoch, selection, null, null, .{ .interactive = null });
+    const identity = try control.taskExecutionIdentity(task_id);
     try std.testing.expectEqualStrings("fixture-model-2", identity.model);
     try std.testing.expect(identity.generation != 0);
     try expectFakeSessionModel(0, "fixture-model-2");
-    try std.testing.expect(workbench.modelsView().default_selection == null);
-    try std.testing.expectEqual(models_contract.ModelsError.none, workbench.modelsView().error_code);
-    const execution = workbench.testTaskConst(task_id).?.runtime.executionConst().?;
+    try std.testing.expect(control.modelsView().default_selection == null);
+    try std.testing.expectEqual(models_contract.ModelsError.none, control.modelsView().error_code);
+    const execution = control.testTaskConst(task_id).?.runtime.executionConst().?;
     try std.testing.expectEqual(models_contract.Protocol.anthropic_messages, execution.protocol);
     try std.testing.expectEqualStrings(models_contract.metask_anthropic_messages_url, execution.base_url);
-    const intent = workbench.testTaskConst(task_id).?.durable.model_intent.?;
+    const intent = control.testTaskConst(task_id).?.durable.model_intent.?;
     try std.testing.expectEqualStrings("metask", intent.source_id);
     try std.testing.expectEqualStrings("fixture-model-2", intent.model_id);
 }
@@ -2529,57 +3462,57 @@ test "new Task model selection uses the full custom connection with or without a
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_tasks = 2,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
+    defer control.deinit();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: Vault = .{};
     defer Vault.delete(&vault, Vault.slot) catch unreachable;
-    try workbench.startCustomProviders(path[0..length], vault.port());
-    defer workbench.stopCustomProviders();
-    try installControlExecution(&workbench);
-    try std.testing.expect(workbench.createCustomProviderWithCredential("other-secret", .{
+    try control.startCustomProviders(path[0..length], vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try std.testing.expect(control.createCustomProviderWithCredential("other-secret", .{
         .display_name = "Other",
         .protocol = .openai_responses,
         .normalized_base_url = "https://other.example.com/v1/responses",
     }).accepted);
-    const created = workbench.modelsView().custom_providers[0];
-    try std.testing.expect(workbench.submitCustomProviderCommand(.{ .add_custom_model = .{
+    const created = control.modelsView().custom_providers[0];
+    try std.testing.expect(control.submitCustomProviderCommand(.{ .add_custom_model = .{
         .source_id = Vault.slot,
         .expected_provider_revision = created.provider_revision,
         .expected_catalog_generation = created.catalog_generation,
         .model = .{ .id = "other-model" },
     } }).accepted);
-    const configured = workbench.modelsView().custom_providers[0];
+    const configured = control.modelsView().custom_providers[0];
     const probe_command: models_contract.CustomModelTestCommand = .{
         .model = .{ .source_id = Vault.slot, .model_id = "other-model" },
         .expected_provider_revision = configured.provider_revision,
         .expected_source_generation = configured.source_generation,
         .expected_catalog_generation = configured.catalog_generation,
     };
-    var probe = switch (workbench.beginCustomProviderProbe(probe_command)) {
+    var probe = switch (control.beginCustomProviderProbe(probe_command)) {
         .ready => |value| value,
         .rejected => return error.TestUnexpectedResult,
     };
     probe.deinit();
-    try std.testing.expect(workbench.completeCustomModelTest(probe_command, true).accepted);
-    const ready = workbench.modelsView().custom_providers[0];
+    try std.testing.expect(control.completeCustomModelTest(probe_command, true).accepted);
+    const ready = control.modelsView().custom_providers[0];
     const selection: product_control.NewTaskModelSelectionInput = .{ .target = probe_command.model, .expected_source_generation = ready.source_generation, .expected_catalog_generation = ready.catalog_generation };
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const epoch = try workbench.workspaceEpoch(workspace_id);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const epoch = try control.workspaceEpoch(workspace_id);
     for ([_]bool{ true, false }) |has_default| {
         if (!has_default) {
-            try product_control.TestSupport.clearStoredModelPreference(&workbench);
-            try std.testing.expect(workbench.modelsView().default_selection == null);
-            try std.testing.expect(workbench.newTaskAdmissionView().available);
+            try product_control.TestSupport.clearStoredModelPreference(&control);
+            try std.testing.expect(control.modelsView().default_selection == null);
+            try std.testing.expect(control.newTaskAdmissionView().available);
         }
-        const task_id = try workbench.createTaskInWorkspace(workspace_id, epoch, selection, null, null, .{ .interactive = null });
-        const task = workbench.testTaskConst(task_id).?;
+        const task_id = try control.createTaskInWorkspace(workspace_id, epoch, selection, null, null, .{ .interactive = null });
+        const task = control.testTaskConst(task_id).?;
         const execution = task.runtime.executionConst().?;
         try std.testing.expectEqualStrings("custom_provider:" ++ Vault.slot, execution.provider_id);
         try std.testing.expectEqual(models_contract.Protocol.openai_responses, execution.protocol);
@@ -2589,7 +3522,7 @@ test "new Task model selection uses the full custom connection with or without a
         try std.testing.expectEqualStrings("other-model", task.durable.execution_model);
         try std.testing.expectEqual(@as(?u32, wire.PROVIDER_OPENAI), fake_core.last_created_provider_kind_code);
         try std.testing.expectEqual(@as(?u32, wire.OPENAI_PROTOCOL_RESPONSES), fake_core.last_created_protocol_kind_code);
-        try std.testing.expectEqualStrings(TaskModelsVault.slot, workbench.modelsView().default_selection.?.source_id);
+        try std.testing.expectEqualStrings(TaskModelsVault.slot, control.modelsView().default_selection.?.source_id);
     }
 }
 
@@ -2602,134 +3535,134 @@ test "a Custom Provider placeholder key is sent but never masked, refused or scr
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_tasks = 2,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
+    defer control.deinit();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: TaskModelsVault = .{};
     defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-    try workbench.startCustomProviders(path[0..length], vault.port());
-    defer workbench.stopCustomProviders();
-    try installControlExecution(&workbench);
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const epoch = try workbench.workspaceEpoch(workspace_id);
+    try control.startCustomProviders(path[0..length], vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const epoch = try control.workspaceEpoch(workspace_id);
     // Another Task names the word before the provider exists.
-    const other = try workbench.createTaskInWorkspace(workspace_id, epoch, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    try workbench.renameTask(other, "ollama notes");
-    const security = workbench.projectionSecurityEpoch();
-    try std.testing.expect(workbench.createCustomProviderWithCredential("ollama", .{
+    const other = try control.createTaskInWorkspace(workspace_id, epoch, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    try control.renameTask(other, "ollama notes");
+    const security = control.projectionSecurityEpoch();
+    try std.testing.expect(control.createCustomProviderWithCredential("ollama", .{
         .display_name = "Local",
         .protocol = .openai_chat_completions,
         .normalized_base_url = "http://127.0.0.1:11434/v1/chat/completions",
     }).accepted);
-    const created = workbench.modelsView().custom_providers[0];
-    try std.testing.expect(workbench.submitCustomProviderCommand(.{ .add_custom_model = .{
+    const created = control.modelsView().custom_providers[0];
+    try std.testing.expect(control.submitCustomProviderCommand(.{ .add_custom_model = .{
         .source_id = TaskModelsVault.slot,
         .expected_provider_revision = created.provider_revision,
         .expected_catalog_generation = created.catalog_generation,
         .model = .{ .id = "local-model" },
     } }).accepted);
-    const configured = workbench.modelsView().custom_providers[0];
+    const configured = control.modelsView().custom_providers[0];
     const probe: models_contract.CustomModelTestCommand = .{
         .model = .{ .source_id = TaskModelsVault.slot, .model_id = "local-model" },
         .expected_provider_revision = configured.provider_revision,
         .expected_source_generation = configured.source_generation,
         .expected_catalog_generation = configured.catalog_generation,
     };
-    var preparation = switch (workbench.beginCustomProviderProbe(probe)) {
+    var preparation = switch (control.beginCustomProviderProbe(probe)) {
         .ready => |value| value,
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(workbench.completeCustomModelTest(probe, true).accepted);
-    const ready = workbench.modelsView().custom_providers[0];
-    const task_id = try workbench.createTaskInWorkspace(workspace_id, epoch, .{ .target = probe.model, .expected_source_generation = ready.source_generation, .expected_catalog_generation = ready.catalog_generation }, null, null, .{ .interactive = null });
-    const task = workbench.testTask(task_id).?;
+    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
+    const ready = control.modelsView().custom_providers[0];
+    const task_id = try control.createTaskInWorkspace(workspace_id, epoch, .{ .target = probe.model, .expected_source_generation = ready.source_generation, .expected_catalog_generation = ready.catalog_generation }, null, null, .{ .interactive = null });
+    const task = control.testTask(task_id).?;
     // The request sends it; nothing else treats it as a secret.
     try std.testing.expectEqualStrings("ollama", task.runtime.executionConst().?.input().api_key);
-    try std.testing.expect(!product_control.TestSupport.knowsCredentialText(&workbench, "notes/ollama.md"));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "Check the ollama setup" });
-    try waitControlSnapshot(&workbench, "Check the ollama setup");
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
-        workbench.syncLifecycle();
+    try std.testing.expect(!product_control.TestSupport.knowsCredentialText(&control, "notes/ollama.md"));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "Check the ollama setup" });
+    try waitControlSnapshot(&control, "Check the ollama setup");
+    var settled = beginControlWait(&control);
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.RunDidNotSettle;
+    }
     // Releasing it with the Task scrubs nothing either.
-    try workbench.setTaskArchived(task_id, true);
-    try workbench.deleteTask(task_id);
-    for (0..5000) |_| {
-        workbench.syncLifecycle();
-        if (workbench.task_runtime.taskWorkspaceId(task_id) == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TaskDidNotRelease;
-    try std.testing.expectEqual(security, workbench.projectionSecurityEpoch());
-    try std.testing.expectEqualStrings("ollama notes", workbench.testTaskConst(other).?.durable.title);
-    try std.testing.expect(!product_control.TestSupport.knowsCredentialText(&workbench, "notes/ollama.md"));
+    try control.setTaskArchived(task_id, true);
+    try control.deleteTask(task_id);
+    var released = beginControlWait(&control);
+    while (true) : (try released.next()) {
+        control.syncLifecycle();
+        if (control.task_runtime.taskWorkspaceId(task_id) == null) break;
+    }
+    try std.testing.expectEqual(security, control.projectionSecurityEpoch());
+    try std.testing.expectEqualStrings("ollama notes", control.testTaskConst(other).?.durable.title);
+    try std.testing.expect(!product_control.TestSupport.knowsCredentialText(&control, "notes/ollama.md"));
 }
 
-fn configureTaskRebindTarget(workbench: *product_control.Runtime) !models_contract.CustomModelTestCommand {
-    if (workbench.modelsView().custom_providers.len == 0) {
-        try std.testing.expect(workbench.createCustomProviderWithCredential("other-secret", .{
+fn configureTaskRebindTarget(control: *product_control.Runtime) !models_contract.CustomModelTestCommand {
+    if (control.modelsView().custom_providers.len == 0) {
+        try std.testing.expect(control.createCustomProviderWithCredential("other-secret", .{
             .display_name = "Other",
             .protocol = .openai_responses,
             .normalized_base_url = "https://other.example.com/v1/responses",
         }).accepted);
-        const created = workbench.modelsView().custom_providers[0];
-        try std.testing.expect(workbench.submitCustomProviderCommand(.{ .add_custom_model = .{
+        const created = control.modelsView().custom_providers[0];
+        try std.testing.expect(control.submitCustomProviderCommand(.{ .add_custom_model = .{
             .source_id = TaskModelsVault.slot,
             .expected_provider_revision = created.provider_revision,
             .expected_catalog_generation = created.catalog_generation,
             .model = .{ .id = "other-model" },
         } }).accepted);
     }
-    const configured = workbench.modelsView().custom_providers[0];
+    const configured = control.modelsView().custom_providers[0];
     const probe: models_contract.CustomModelTestCommand = .{
         .model = .{ .source_id = TaskModelsVault.slot, .model_id = "other-model" },
         .expected_provider_revision = configured.provider_revision,
         .expected_source_generation = configured.source_generation,
         .expected_catalog_generation = configured.catalog_generation,
     };
-    var preparation = switch (workbench.beginCustomProviderProbe(probe)) {
+    var preparation = switch (control.beginCustomProviderProbe(probe)) {
         .ready => |value| value,
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(workbench.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
     return probe;
 }
 
 /// Adds another ready model to the rebind target connection created above.
-fn configureTaskRebindModel(workbench: *product_control.Runtime, model_id: []const u8) !models_contract.CustomModelTestCommand {
-    const current = workbench.modelsView().custom_providers[0];
+fn configureTaskRebindModel(control: *product_control.Runtime, model_id: []const u8) !models_contract.CustomModelTestCommand {
+    const current = control.modelsView().custom_providers[0];
     const present = for (current.models) |model| {
         if (std.mem.eql(u8, model.id, model_id)) break true;
     } else false;
-    if (!present) try std.testing.expect(workbench.submitCustomProviderCommand(.{ .add_custom_model = .{
+    if (!present) try std.testing.expect(control.submitCustomProviderCommand(.{ .add_custom_model = .{
         .source_id = TaskModelsVault.slot,
         .expected_provider_revision = current.provider_revision,
         .expected_catalog_generation = current.catalog_generation,
         .model = .{ .id = model_id },
     } }).accepted);
-    const configured = workbench.modelsView().custom_providers[0];
+    const configured = control.modelsView().custom_providers[0];
     const probe: models_contract.CustomModelTestCommand = .{
         .model = .{ .source_id = TaskModelsVault.slot, .model_id = model_id },
         .expected_provider_revision = configured.provider_revision,
         .expected_source_generation = configured.source_generation,
         .expected_catalog_generation = configured.catalog_generation,
     };
-    var preparation = switch (workbench.beginCustomProviderProbe(probe)) {
+    var preparation = switch (control.beginCustomProviderProbe(probe)) {
         .ready => |value| value,
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(workbench.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
     return probe;
 }
 
@@ -2755,50 +3688,50 @@ test "Task source settings stay pinned until an explicit same-model selection in
             shutdownTestComposition(runtime) catch unreachable;
             deinitTestComposition(runtime);
         }
-        var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         }, configuration);
-        defer workbench.deinit();
+        defer control.deinit();
         defer fake_core.releaseControlled();
         var vault: TaskModelsVault = .{};
         defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-        try workbench.startCustomProviders(home, vault.port());
-        defer workbench.stopCustomProviders();
-        try installControlExecution(&workbench);
-        installTwoModelCatalog(&workbench);
-        const initial = try configureTaskRebindTarget(&workbench);
+        try control.startCustomProviders(home, vault.port());
+        defer control.stopCustomProviders();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const initial = try configureTaskRebindTarget(&control);
         var workspace_input = productControlTaskInput();
         workspace_input.workspace_root = home;
         workspace_input.trust = .explicitly_trusted;
-        const workspace = try workbench.openWorkspace(workspace_input);
+        const workspace = try control.openWorkspace(workspace_input);
         fake_core.setNextPlan(.controlled);
-        const task_id = try workbench.createTaskInWorkspace(workspace, try workbench.workspaceEpoch(workspace), .{
+        const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), .{
             .target = initial.model,
             .expected_source_generation = initial.expected_source_generation,
             .expected_catalog_generation = initial.expected_catalog_generation,
         }, null, null, .{ .interactive = .manual });
-        const task = workbench.testTask(task_id).?;
+        const task = control.testTask(task_id).?;
         const installed_source_generation = task.runtime.executionConst().?.source_generation;
         const old_execution_generation = task.durable.execution_generation;
         const old_revision = task.durable.model_intent.?.revision;
         const old_epoch = task.durable.binding_epoch;
-        const first_run = try runPreparedTask(&workbench, task_id, .{ .text = "stay on the already installed source" });
-        try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
-        const current = workbench.modelsView().custom_providers[0];
+        const first_run = try runPreparedTask(&control, task_id, .{ .text = "stay on the already installed source" });
+        try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+        const current = control.modelsView().custom_providers[0];
         if (replace_credential) {
-            try std.testing.expect(workbench.replaceCustomProviderCredential("replacement-secret", .{ .source_id = TaskModelsVault.slot, .expected_provider_revision = current.provider_revision }).accepted);
+            try std.testing.expect(control.replaceCustomProviderCredential("replacement-secret", .{ .source_id = TaskModelsVault.slot, .expected_provider_revision = current.provider_revision }).accepted);
         } else {
-            try std.testing.expect(workbench.submitCustomProviderCommand(.{ .update = .{
+            try std.testing.expect(control.submitCustomProviderCommand(.{ .update = .{
                 .selection = .{ .source_id = TaskModelsVault.slot, .expected_provider_revision = current.provider_revision },
                 .spec = .{ .display_name = "Updated connection", .protocol = .gemini_native, .normalized_base_url = "https://updated.example.com" },
             } }).accepted);
         }
-        const changed = workbench.modelsView().custom_providers[0];
+        const changed = control.modelsView().custom_providers[0];
         try std.testing.expect(changed.source_generation != installed_source_generation);
-        try std.testing.expectError(error.ModelSelectionChanged, workbench.selectTaskModel(task_id, .{
+        try std.testing.expectError(error.ModelSelectionChanged, control.selectTaskModel(task_id, .{
             .expected_selection_revision = old_revision,
             .target = initial.model,
             .expected_source_generation = changed.source_generation,
@@ -2811,8 +3744,8 @@ test "Task source settings stay pinned until an explicit same-model selection in
         try std.testing.expectEqual(models_contract.Protocol.openai_responses, task.runtime.executionConst().?.protocol);
         // Resolving the same public model under the new source authority and
         // explicitly selecting it is a new Task intent, even during a Run.
-        const validated = try configureTaskRebindTarget(&workbench);
-        const revision = try workbench.selectTaskModel(task_id, .{
+        const validated = try configureTaskRebindTarget(&control);
+        const revision = try control.selectTaskModel(task_id, .{
             .expected_selection_revision = old_revision,
             .target = validated.model,
             .expected_source_generation = validated.expected_source_generation,
@@ -2824,24 +3757,24 @@ test "Task source settings stay pinned until an explicit same-model selection in
         try std.testing.expectEqual(models_contract.Protocol.openai_responses, task.durable.runs[0].?.execution_protocol);
         try std.testing.expectEqual(installed_source_generation, task.runtime.executionConst().?.source_generation);
         fake_core.releaseControlled();
-        try waitCheckpointRecord(&workbench, &history);
-        for (0..2000) |_| {
-            workbench.syncLifecycle();
+        try waitCheckpointRecord(&control, &history);
+        var settled = beginControlWait(&control);
+        while (true) : (try settled.next()) {
+            control.syncLifecycle();
             if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         fake_core.setRestoredLogicalId(task.durable.checkpoint.?.session.logical_session_id);
         fake_core.setRestoredModel("other-model");
         fake_core.lock();
         fake_core.restore_last_run_id = first_run;
         fake_core.unlock();
-        try std.testing.expectError(error.RestoreBusy, workbench.runTask(task_id, .{ .text = "apply the explicitly selected new authority" }));
+        try std.testing.expectError(error.RestoreBusy, control.runTask(task_id, .{ .text = "apply the explicitly selected new authority" }));
         try std.testing.expect(task.durable.runs[1] == null);
-        for (0..5000) |_| {
-            try workbench.drainAgentEvents();
-            workbench.syncLifecycle();
+        var restored = beginControlWait(&control);
+        while (true) : (try restored.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
             if (task.runtime.restore_job == null and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         if (task.runtime.last_restore_failure) |failure| std.debug.print("source reselect failed: {s}\n", .{@tagName(failure)});
         try std.testing.expect(task.runtime.last_restore_failure == null);
@@ -2853,8 +3786,8 @@ test "Task source settings stay pinned until an explicit same-model selection in
         try std.testing.expectEqual(if (replace_credential) models_contract.Protocol.openai_responses else models_contract.Protocol.gemini_native, execution.protocol);
         try std.testing.expectEqual(old_epoch + 1, task.durable.binding_epoch);
         try std.testing.expectEqualStrings("other-model", task.durable.execution_model);
-        try std.testing.expectEqualStrings(TaskModelsVault.slot, workbench.modelsView().default_selection.?.source_id);
-        try std.testing.expectEqual(@as(u64, 2), try runPreparedTask(&workbench, task_id, .{ .text = "apply the explicitly selected new authority" }));
+        try std.testing.expectEqualStrings(TaskModelsVault.slot, control.modelsView().default_selection.?.source_id);
+        try std.testing.expectEqual(@as(u64, 2), try runPreparedTask(&control, task_id, .{ .text = "apply the explicitly selected new authority" }));
         try std.testing.expectEqual(execution.protocol, task.durable.runs[1].?.execution_protocol);
     }
 }
@@ -2880,63 +3813,63 @@ test "a Custom model's own image declaration rebuilds its Task Session once" {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 3,
     }, configuration);
-    defer workbench.deinit();
+    defer control.deinit();
     defer fake_core.releaseControlled();
     var vault: TaskModelsVault = .{};
     defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-    try workbench.startCustomProviders(home, vault.port());
-    defer workbench.stopCustomProviders();
-    try installControlExecution(&workbench);
-    installTwoModelCatalog(&workbench);
-    const initial = try configureTaskRebindTarget(&workbench);
+    try control.startCustomProviders(home, vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    installTwoModelCatalog(&control);
+    const initial = try configureTaskRebindTarget(&control);
     var workspace_input = productControlTaskInput();
     workspace_input.workspace_root = home;
     workspace_input.trust = .explicitly_trusted;
-    const workspace = try workbench.openWorkspace(workspace_input);
-    const task_id = try workbench.createTaskInWorkspace(workspace, try workbench.workspaceEpoch(workspace), .{
+    const workspace = try control.openWorkspace(workspace_input);
+    const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), .{
         .target = initial.model,
         .expected_source_generation = initial.expected_source_generation,
         .expected_catalog_generation = initial.expected_catalog_generation,
     }, null, null, .{ .interactive = .manual });
-    const task = workbench.testTask(task_id).?;
+    const task = control.testTask(task_id).?;
     // Nothing declared: the installed table leaves the model to AgentCore.
     try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.model_declarations.entries.len);
     const old_revision = task.durable.model_intent.?.revision;
     const old_epoch = task.durable.binding_epoch;
-    const first_run = try runPreparedTask(&workbench, task_id, .{ .text = "before the declaration" });
-    try waitCheckpointRecord(&workbench, &history);
-    for (0..2000) |_| {
-        workbench.syncLifecycle();
+    const first_run = try runPreparedTask(&control, task_id, .{ .text = "before the declaration" });
+    try waitCheckpointRecord(&control, &history);
+    var settled = beginControlWait(&control);
+    while (true) : (try settled.next()) {
+        control.syncLifecycle();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
 
     // The same model on the same connection now says it takes images.
-    const current = workbench.modelsView().custom_providers[0];
-    try std.testing.expect(workbench.submitCustomProviderCommand(.{ .replace_custom_model = .{
+    const current = control.modelsView().custom_providers[0];
+    try std.testing.expect(control.submitCustomProviderCommand(.{ .replace_custom_model = .{
         .selection = .{ .source_id = TaskModelsVault.slot, .model_id = "other-model" },
         .expected_provider_revision = current.provider_revision,
         .expected_catalog_generation = current.catalog_generation,
         .replacement = .{ .id = "other-model", .metadata = .{ .capabilities = .{ .image_input = true } } },
     } }).accepted);
-    try std.testing.expect(workbench.modelsView().custom_providers[0].models[0].ready);
+    try std.testing.expect(control.modelsView().custom_providers[0].models[0].ready);
     fake_core.setRestoredLogicalId(task.durable.checkpoint.?.session.logical_session_id);
     fake_core.setRestoredModel("other-model");
     fake_core.lock();
     fake_core.restore_last_run_id = first_run;
     fake_core.unlock();
-    try std.testing.expectError(error.RestoreBusy, workbench.runTask(task_id, .{ .text = "with the new declaration" }));
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
-        workbench.syncLifecycle();
+    try std.testing.expectError(error.RestoreBusy, control.runTask(task_id, .{ .text = "with the new declaration" }));
+    var restored = beginControlWait(&control);
+    while (true) : (try restored.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
         if (task.runtime.restore_job == null and !task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     if (task.runtime.last_restore_failure) |failure| std.debug.print("declaration rebuild failed: {s}\n", .{@tagName(failure)});
     try std.testing.expect(task.runtime.last_restore_failure == null);
@@ -2957,18 +3890,18 @@ test "a Custom model's own image declaration rebuilds its Task Session once" {
     try std.testing.expectEqual(old_revision, execution.model_intent_revision);
     try std.testing.expectEqual(old_epoch + 1, task.durable.binding_epoch);
     // Once is enough: the next message runs on the rebuilt Session.
-    try std.testing.expectEqual(@as(u64, 2), try runPreparedTask(&workbench, task_id, .{ .text = "with the new declaration" }));
+    try std.testing.expectEqual(@as(u64, 2), try runPreparedTask(&control, task_id, .{ .text = "with the new declaration" }));
     try std.testing.expectEqual(old_epoch + 1, task.durable.binding_epoch);
 }
 
 test "Task model rebind confirms a full target connection and restores the original once on failure" {
     const Failure = enum { none, restore, set_model, target_export, stale_intent, baseline_unavailable, baseline_export, baseline_history, original_close, original_close_start, target_queue, candidate_close, candidate_close_start, rollback, rollback_queue, baseline_unknown_old, baseline_unknown_new, baseline_unknown_shutdown, shutdown };
     const Blocker = struct {
-        entered: std.atomic.Value(bool) = .init(false),
+        entered: fixture.Reached = .{},
         released: std.atomic.Value(bool) = .init(false),
         fn execute(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            self.entered.store(true, .release);
+            self.entered.mark();
             while (!self.released.load(.acquire))
                 std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
         }
@@ -3002,6 +3935,7 @@ test "Task model rebind confirms a full target connection and restores the origi
             fn resolve(context: ?*anyopaque, token: product_task.history.CommitToken) product_task.history.Commit {
                 std.debug.assert(std.mem.eql(u8, &token, &(@as(product_task.history.CommitToken, @splat(23)))));
                 const probe: *TaskPersistenceProbe = @ptrCast(@alignCast(context.?));
+                _ = probe.readbacks.fetchAdd(1, .acq_rel);
                 if (probe.result == .outcome_unknown) return .outcome_unknown;
                 return if (probe.store_on_outcome_unknown) .committed else .failed;
             }
@@ -3012,13 +3946,13 @@ test "Task model rebind confirms a full target connection and restores the origi
             shutdownTestComposition(runtime) catch unreachable;
             deinitTestComposition(runtime);
         }
-        var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
             .max_tasks = 1,
             .max_runs_per_task = 3,
         }, configuration);
-        defer workbench.deinit();
+        defer control.deinit();
         var blocker: Blocker = .{};
         defer blocker.released.store(true, .release);
         var close_blocker: Blocker = .{};
@@ -3032,29 +3966,29 @@ test "Task model rebind confirms a full target connection and restores the origi
         defer fake_core.releaseControlledRestore();
         var vault: TaskModelsVault = .{};
         defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-        try workbench.startCustomProviders(home, vault.port());
-        defer workbench.stopCustomProviders();
-        try installControlExecution(&workbench);
-        installTwoModelCatalog(&workbench);
-        const probe = try configureTaskRebindTarget(&workbench);
-        const ready = workbench.modelsView().custom_providers[0];
+        try control.startCustomProviders(home, vault.port());
+        defer control.stopCustomProviders();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const probe = try configureTaskRebindTarget(&control);
+        const ready = control.modelsView().custom_providers[0];
         var input = productControlTaskInput();
         input.workspace_root = home;
         input.trust = .explicitly_trusted;
         input.approval_mode = .manual;
-        if (failure == .baseline_unavailable) _ = try waitCatalogReady(&workbench, try workbench.openWorkspace(input));
-        const id = try workbench.createTask(input, try product_control.TestSupport.fixtureModelSelection(&workbench));
-        const task = workbench.testTask(id).?;
+        if (failure == .baseline_unavailable) _ = try waitCatalogReady(&control, try control.openWorkspace(input));
+        const id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        const task = control.testTask(id).?;
         const old_epoch = task.durable.binding_epoch;
         const old_generation = task.durable.execution_generation;
-        _ = try runPreparedTask(&workbench, id, .{ .text = "keep this original context" });
+        _ = try runPreparedTask(&control, id, .{ .text = "keep this original context" });
         var revision: u64 = undefined;
 
-        try waitCheckpointRecord(&workbench, &persistence);
-        for (0..2000) |_| {
-            try wake_loop.drain(&workbench);
+        try waitCheckpointRecord(&control, &persistence);
+        var settled = wake_loop.begin();
+        while (true) : (try settled.next()) {
+            try wake_loop.drain(&control);
             if (!task.runtime.worker_leases.hasLive() and task.runtime.active_operation == .none) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         {
             try std.testing.expect(!task.runtime.worker_leases.hasLive());
@@ -3062,7 +3996,7 @@ test "Task model rebind confirms a full target connection and restores the origi
             fake_core.lock();
             fake_core.restore_last_run_id = 1;
             fake_core.unlock();
-            revision = try workbench.selectTaskModel(id, .{
+            revision = try control.selectTaskModel(id, .{
                 .expected_selection_revision = task.durable.model_intent.?.revision,
                 .target = probe.model,
                 .expected_source_generation = ready.source_generation,
@@ -3090,7 +4024,7 @@ test "Task model rebind confirms a full target connection and restores the origi
                     persistence.result = .outcome_unknown;
                 },
                 .original_close => fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR),
-                .original_close_start => workbench.task_runtime.test_rebind_close_start_failure = error.SystemResources,
+                .original_close_start => control.task_runtime.test_rebind_close_start_failure = error.SystemResources,
                 .target_queue => {
                     fake_core.lock();
                     fake_core.session_destroy_probe = .{ .context = &close_blocker, .observe_fn = Blocker.execute };
@@ -3107,17 +4041,17 @@ test "Task model rebind confirms a full target connection and restores the origi
                     fake_core.armControlledRestore();
                 },
             }
-            const attempt = try workbench.restoreTaskConversation(id, old_epoch);
+            const attempt = try control.restoreTaskConversation(id, old_epoch);
             try std.testing.expect(attempt != 0);
             try std.testing.expectEqual(.restore, std.meta.activeTag(task.runtime.active_operation));
         }
         var unavailable_vtable: lifecycle.RuntimePort.VTable = undefined;
         if (failure == .baseline_unavailable) {
             const job = task.runtime.restore_job.?;
-            for (0..5000) |_| {
+            var baseline_exported = wake_loop.beginWithoutPasses();
+            while (true) : (try baseline_exported.next()) {
                 if (job.completionReady()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.BaselineExportDidNotFinish;
+            }
             try std.testing.expect(job.outcome == .baseline);
             const capabilities = &job.rebind.?.capabilities.?;
             try std.testing.expect(capabilities.skill != null);
@@ -3126,26 +4060,26 @@ test "Task model rebind confirms a full target connection and restores the origi
             capabilities.original.agent.vtable = &unavailable_vtable;
         }
         if (failure == .target_queue) {
-            for (0..5000) |_| {
-                try wake_loop.drain(&workbench);
-                if (close_blocker.entered.load(.acquire)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.CloseDidNotStart;
-            try workbench.executor.enqueue(.{ .identity = &blocker, .context = &blocker, .execute_fn = Blocker.execute, .cancel_fn = Blocker.noop });
-            for (0..5000) |_| {
-                if (blocker.entered.load(.acquire)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.BlockerDidNotStart;
-            try workbench.executor.enqueue(.{ .identity = &configuration, .context = &blocker, .execute_fn = Blocker.noop, .cancel_fn = Blocker.noop });
-            try workbench.executor.enqueue(.{ .identity = &persistence, .context = &blocker, .execute_fn = Blocker.noop, .cancel_fn = Blocker.noop });
+            // Passes reach the original's close; its worker entering the
+            // blocked destroy wakes nobody, so it ends this wait itself.
+            var close_started = wake_loop.begin();
+            close_blocker.entered.alsoEnds(&close_started);
+            while (true) : (try close_started.next()) {
+                try wake_loop.drain(&control);
+                if (close_blocker.entered.isMarked()) break;
+            }
+            try control.executor.enqueue(.{ .identity = &blocker, .context = &blocker, .execute_fn = Blocker.execute, .cancel_fn = Blocker.noop });
+            try blocker.entered.wait();
+            try control.executor.enqueue(.{ .identity = &configuration, .context = &blocker, .execute_fn = Blocker.noop, .cancel_fn = Blocker.noop });
+            try control.executor.enqueue(.{ .identity = &persistence, .context = &blocker, .execute_fn = Blocker.noop, .cancel_fn = Blocker.noop });
             close_blocker.released.store(true, .release);
-            for (0..5000) |_| {
+            var close_finished = wake_loop.beginWithoutPasses();
+            while (true) : (try close_finished.next()) {
                 if (task.runtime.close_completion.load(.acquire) != .running and wake_loop.pending.load(.acquire) != 0) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.CloseDidNotFinish;
+            }
             // The close wake must consume both immediate enqueue failures:
             // target restore and the one permitted original restore attempt.
-            try wake_loop.drain(&workbench);
+            try wake_loop.drain(&control);
             try std.testing.expect(task.runtime.restore_job == null);
             try std.testing.expect(!task.runtime.worker_leases.hasLive());
             try std.testing.expectEqual(.none, task.runtime.active_operation);
@@ -3154,15 +4088,26 @@ test "Task model rebind confirms a full target connection and restores the origi
         var rejected_unknown_blob: ?product_task.checkpoint_store.Identity = null;
         if (unknown) {
             const original_blob = task.durable.checkpoint.?.blob;
-            for (0..5000) |_| {
-                try wake_loop.drain(&workbench);
+            var commit_unknown = wake_loop.begin();
+            while (true) : (try commit_unknown.next()) {
+                try wake_loop.drain(&control);
                 if (task.runtime.restore_job.?.binding_commit == .outcome_unknown) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.TestUnexpectedResult;
+            }
             const baseline_blob = task.runtime.restore_job.?.rebind.?.baseline.?.blob;
             if (failure == .baseline_unknown_old) rejected_unknown_blob = baseline_blob;
             try std.testing.expect(!std.meta.eql(original_blob, baseline_blob));
-            for (0..10) |_| try wake_loop.drain(&workbench);
+            // The writer reads the unknown binding back once by itself, on
+            // the approval lane. Wait until that readback is reaped, so no
+            // finished job is left for a later pass to change the revision
+            // with: it stays unknown, and nothing it froze moves.
+            var read_back = wake_loop.begin();
+            while (true) : (try read_back.next()) {
+                try wake_loop.drain(&control);
+                if (persistence.readbacks.load(.acquire) == 1 and !control.task_runtime.approvalHistoryWorkerActive()) break;
+            }
+            while (wake_loop.pending.load(.acquire) != 0) try wake_loop.drain(&control);
+            try std.testing.expectEqual(@as(usize, 1), persistence.readbacks.load(.acquire));
+            try std.testing.expectEqual(.outcome_unknown, task.runtime.restore_job.?.binding_commit);
             try checkpoint_store.verify(original_blob);
             try checkpoint_store.verify(baseline_blob);
             try std.testing.expectEqual(old_epoch, task.durable.binding_epoch);
@@ -3174,28 +4119,31 @@ test "Task model rebind confirms a full target connection and restores the origi
             try std.testing.expectEqual(@as(usize, 0), before_readback_restores);
             try std.testing.expectEqual(@as(usize, 0), before_readback_destroyed);
             if (failure == .baseline_unknown_shutdown) {
-                workbench.shutdownExecutor();
+                control.shutdownExecutor();
                 try std.testing.expect(task.runtime.restore_job == null);
                 try std.testing.expect(!task.runtime.worker_leases.hasLive());
                 try std.testing.expectEqual(old_epoch, task.durable.binding_epoch);
-                try std.testing.expectEqual(.outcome_unknown, workbench.task_persistence_health);
+                try std.testing.expectEqual(.outcome_unknown, control.history_writer.health);
                 try checkpoint_store.verify(original_blob);
                 try checkpoint_store.verify(baseline_blob);
                 continue;
             }
             // Only a readback of the exact candidate may settle the result.
             persistence.result = .committed;
-            try std.testing.expectEqual(.outcome_unknown, workbench.recoverTaskHistory(workbench.currentRevision()));
+            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
         }
         if (failure == .target_export or failure == .stale_intent or failure == .candidate_close or failure == .candidate_close_start or failure == .rollback or failure == .rollback_queue or failure == .shutdown) {
-            for (0..5000) |_| {
-                try wake_loop.drain(&workbench);
+            // Passes take the restore to its target; entering the controlled
+            // restore wakes nobody, so it ends this wait itself.
+            var restore_started = wake_loop.begin();
+            fake_core.restoreEnteredAlsoEnds(&restore_started);
+            while (true) : (try restore_started.next()) {
+                try wake_loop.drain(&control);
                 fake_core.lock();
                 const entered = fake_core.restore_entered;
                 fake_core.unlock();
                 if (entered) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.TestUnexpectedResult;
+            }
             // Baseline export is already confirmed and the original route
             // released. Refuse only the target's new checkpoint export.
             if (failure == .shutdown) {
@@ -3217,7 +4165,7 @@ test "Task model rebind confirms a full target connection and restores the origi
                 const thread = try std.Thread.spawn(.{}, Release.run, .{&context});
                 // Composition and Models stay on Main. The helper only releases
                 // the synthetic Core barrier after observing cancellation.
-                workbench.shutdownExecutor();
+                control.shutdownExecutor();
                 thread.join();
                 try std.testing.expect(context.observed);
                 try std.testing.expect(task.runtime.restore_job == null);
@@ -3236,18 +4184,18 @@ test "Task model rebind confirms a full target connection and restores the origi
             }
             switch (failure) {
                 .target_export => fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT),
-                .stale_intent => revision = try workbench.selectTaskModel(id, .{
+                .stale_intent => revision = try control.selectTaskModel(id, .{
                     .expected_selection_revision = revision,
                     .target = probe.model,
                     .expected_source_generation = ready.source_generation,
                     .expected_catalog_generation = ready.catalog_generation,
                 }),
                 .candidate_close => fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR),
-                .candidate_close_start => workbench.task_runtime.test_rebind_close_start_failure = error.SystemResources,
+                .candidate_close_start => control.task_runtime.test_rebind_close_start_failure = error.SystemResources,
                 .rollback => fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR),
                 .rollback_queue => {
-                    try workbench.executor.enqueue(.{ .identity = &blocker, .context = &blocker, .execute_fn = Blocker.execute, .cancel_fn = Blocker.noop });
-                    try workbench.executor.enqueue(.{ .identity = &persistence, .context = &blocker, .execute_fn = Blocker.noop, .cancel_fn = Blocker.noop });
+                    try control.executor.enqueue(.{ .identity = &blocker, .context = &blocker, .execute_fn = Blocker.execute, .cancel_fn = Blocker.noop });
+                    try control.executor.enqueue(.{ .identity = &persistence, .context = &blocker, .execute_fn = Blocker.noop, .cancel_fn = Blocker.noop });
                 },
                 else => unreachable,
             }
@@ -3256,36 +4204,33 @@ test "Task model rebind confirms a full target connection and restores the origi
                 // The target worker finishes and the blocker takes its slot.
                 // Fill the freed queue slot before consuming the target result,
                 // so the original-configuration enqueue fails synchronously.
-                for (0..5000) |_| {
-                    if (blocker.entered.load(.acquire)) break;
-                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-                } else return error.BlockerDidNotStart;
-                try workbench.executor.enqueue(.{ .identity = &configuration, .context = &blocker, .execute_fn = Blocker.noop, .cancel_fn = Blocker.noop });
+                try blocker.entered.wait();
+                try control.executor.enqueue(.{ .identity = &configuration, .context = &blocker, .execute_fn = Blocker.noop, .cancel_fn = Blocker.noop });
                 // The target has completed and the fallback cannot enqueue.
                 // One actual wake must settle both results; later queued wakes
                 // must not conceal a falsely reported finished transition.
                 try std.testing.expect(wake_loop.pending.load(.acquire) != 0);
-                try wake_loop.drain(&workbench);
+                try wake_loop.drain(&control);
                 try std.testing.expect(task.runtime.restore_job == null);
                 try std.testing.expect(!task.runtime.worker_leases.hasLive());
             }
         }
-        for (0..5000) |_| {
-            try wake_loop.drain(&workbench);
+        var restore_ended = wake_loop.begin();
+        while (true) : (try restore_ended.next()) {
+            try wake_loop.drain(&control);
             if (task.runtime.restore_job == null) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         if (task.runtime.restore_job) |job| std.debug.print("rebind phase={s} state={s} commit={s} outcome={s}\n", .{ @tagName(job.rebind.?.phase), @tagName(job.state.load(.acquire)), @tagName(job.binding_commit), @tagName(job.outcome) });
         try std.testing.expect(task.runtime.restore_job == null);
         if (rejected_unknown_blob) |blob| {
-            for (0..5000) |_| {
-                try wake_loop.drain(&workbench);
+            var retired_blob = wake_loop.begin();
+            while (true) : (try retired_blob.next()) {
+                try wake_loop.drain(&control);
                 checkpoint_store.verify(blob) catch |err| {
                     try std.testing.expectEqual(error.BlobMissing, err);
                     break;
                 };
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.TestUnexpectedResult;
+            }
         }
         if (failure == .baseline_unavailable or failure == .baseline_export or failure == .baseline_history or failure == .baseline_unknown_old or failure == .original_close or failure == .original_close_start or failure == .target_queue or failure == .candidate_close or failure == .candidate_close_start or failure == .rollback or failure == .rollback_queue) {
             try std.testing.expectEqual(old_epoch, task.durable.binding_epoch);
@@ -3317,7 +4262,7 @@ test "Task model rebind confirms a full target connection and restores the origi
                     else => unreachable,
                 };
                 try std.testing.expectEqual(.available, task.runtime.attached().?.health);
-                try std.testing.expect(!workbench.task_runtime.recovery_poisoned);
+                try std.testing.expect(!control.task_runtime.recovery_poisoned);
                 try std.testing.expectEqualStrings(reason, @tagName(task.runtime.last_restore_failure.?));
                 try std.testing.expectEqual(1, records.count);
                 try records.expect(0, .@"task.recovery_finished", .warn, .{
@@ -3330,7 +4275,7 @@ test "Task model rebind confirms a full target connection and restores the origi
                 });
             }
             // Settling again cannot restart a failed switch or replay input.
-            for (0..10) |_| try wake_loop.drain(&workbench);
+            for (0..10) |_| try wake_loop.drain(&control);
             fake_core.lock();
             const settled_restores = fake_core.checkpoint_restores;
             fake_core.unlock();
@@ -3343,7 +4288,7 @@ test "Task model rebind confirms a full target connection and restores the origi
         try std.testing.expectEqualStrings("fixture-model", task.durable.runs[0].?.execution_model);
         try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
         try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
-        try std.testing.expectEqualStrings(TaskModelsVault.slot, workbench.modelsView().default_selection.?.source_id);
+        try std.testing.expectEqualStrings(TaskModelsVault.slot, control.modelsView().default_selection.?.source_id);
         const execution = task.runtime.executionConst().?;
         if (!reject_target and task.durable.binding_epoch == old_epoch) std.debug.print("unexpected rollback: failure={s} model={s} exports={d} restores={d}\n", .{
             if (task.runtime.last_restore_failure) |reason| @tagName(reason) else "none", task.durable.execution_model, fake_core.checkpoint_exports, fake_core.checkpoint_restores,
@@ -3385,13 +4330,13 @@ test "Task model rebind confirms a full target connection and restores the origi
             try std.testing.expect(task.runtime.last_restore_failure == null);
             try std.testing.expectEqualStrings("custom_provider:" ++ TaskModelsVault.slot, execution.provider_id);
             {
-                const next_run = try runPreparedTask(&workbench, id, .{ .text = "continue on the selected connection" });
+                const next_run = try runPreparedTask(&control, id, .{ .text = "continue on the selected connection" });
                 try std.testing.expectEqual(@as(u64, 2), next_run);
             }
-            for (0..2000) |_| {
-                try wake_loop.drain(&workbench);
+            var terminal_finalized = wake_loop.begin();
+            while (true) : (try terminal_finalized.next()) {
+                try wake_loop.drain(&control);
                 if (task.durable.runs[1]) |*run| if (task_state.productTerminalFacts(run) != null and run.event_stream_finalized) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
         }
@@ -3402,10 +4347,10 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     const Barrier = struct {
         persistence: TaskPersistenceProbe,
         hold_writer: std.atomic.Value(bool) = .init(false),
-        writer_entered: std.atomic.Value(bool) = .init(false),
+        writer_entered: fixture.Reached = .{},
         writer_released: std.atomic.Value(bool) = .init(false),
         hold_close: std.atomic.Value(bool) = .init(false),
-        close_entered: std.atomic.Value(bool) = .init(false),
+        close_entered: fixture.Reached = .{},
         close_released: std.atomic.Value(bool) = .init(false),
 
         fn save(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
@@ -3414,7 +4359,7 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
             defer std.testing.allocator.free(bytes);
             const self: *@This() = @ptrCast(@alignCast(context.?));
             if (self.hold_writer.swap(false, .acq_rel)) {
-                self.writer_entered.store(true, .release);
+                self.writer_entered.mark();
                 while (!self.writer_released.load(.acquire))
                     std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
             }
@@ -3424,7 +4369,7 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
         fn close(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             if (!self.hold_close.load(.acquire)) return;
-            self.close_entered.store(true, .release);
+            self.close_entered.mark();
             while (!self.close_released.load(.acquire))
                 std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
         }
@@ -3451,8 +4396,8 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = .{ .context = &barrier, .enabled = true, .commit_fn = Barrier.save, .confirmed_commit_fn = Barrier.save };
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2, .max_runs_per_task = 2 }, configuration);
-    defer workbench.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2, .max_runs_per_task = 2 }, configuration);
+    defer control.deinit();
     defer {
         barrier.writer_released.store(true, .release);
         barrier.close_released.store(true, .release);
@@ -3463,88 +4408,93 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     }
     var vault: TaskModelsVault = .{};
     defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-    try workbench.startCustomProviders(home, vault.port());
-    defer workbench.stopCustomProviders();
-    try installControlExecution(&workbench);
-    installTwoModelCatalog(&workbench);
-    const target = try configureTaskRebindTarget(&workbench);
-    const ready = workbench.modelsView().custom_providers[0];
+    try control.startCustomProviders(home, vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    installTwoModelCatalog(&control);
+    const target = try configureTaskRebindTarget(&control);
+    const ready = control.modelsView().custom_providers[0];
     var input = productControlTaskInput();
     input.workspace_root = home;
     input.trust = .explicitly_trusted;
     input.approval_mode = .manual;
-    const waiter_id = try workbench.createTask(input, try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const waiter = workbench.testTask(waiter_id).?;
-    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&workbench, waiter_id));
-    for (0..5000) |_| {
-        try wake_loop.drain(&workbench);
+    const waiter_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const waiter = control.testTask(waiter_id).?;
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, waiter_id));
+    var waiter_detached = wake_loop.begin();
+    while (true) : (try waiter_detached.next()) {
+        try wake_loop.drain(&control);
         if (waiter.runtime.attachment == .detached and waiter.runtime.close_thread == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.WaiterDidNotDetach;
-    const id = try workbench.createTask(input, try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const task = workbench.testTask(id).?;
-    _ = try runPreparedTask(&workbench, id, .{ .text = "Preserve this context while changing connection." });
-    try waitCheckpointRecord(&workbench, &barrier.persistence);
-    for (0..5000) |_| {
-        try wake_loop.drain(&workbench);
+    }
+    const id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(id).?;
+    _ = try runPreparedTask(&control, id, .{ .text = "Preserve this context while changing connection." });
+    try waitCheckpointRecord(&control, &barrier.persistence);
+    var baseline_settled = wake_loop.begin();
+    while (true) : (try baseline_settled.next()) {
+        try wake_loop.drain(&control);
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.BaselineDidNotSettle;
+    }
     fake_core.setRestoredLogicalId(task.durable.checkpoint.?.session.logical_session_id);
     fake_core.setRestoreHistory(1, 0);
-    _ = try workbench.selectTaskModel(id, .{
+    _ = try control.selectTaskModel(id, .{
         .expected_selection_revision = task.durable.model_intent.?.revision,
         .target = target.model,
         .expected_source_generation = ready.source_generation,
         .expected_catalog_generation = ready.catalog_generation,
     });
     fake_core.armControlledRestore();
-    _ = try workbench.restoreTaskConversation(id, task.durable.binding_epoch);
-    for (0..5000) |_| {
-        try wake_loop.drain(&workbench);
+    _ = try control.restoreTaskConversation(id, task.durable.binding_epoch);
+    // Passes take the restore to its target; entering the controlled
+    // restore wakes nobody, so it ends this wait itself.
+    var restore_started = wake_loop.begin();
+    fake_core.restoreEnteredAlsoEnds(&restore_started);
+    while (true) : (try restore_started.next()) {
+        try wake_loop.drain(&control);
         fake_core.lock();
         const entered = fake_core.restore_entered;
         fake_core.unlock();
         if (entered) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TargetRestoreDidNotStart;
+    }
     barrier.hold_writer.store(true, .release);
     fake_core.releaseControlledRestore();
-    for (0..5000) |_| {
-        try wake_loop.drain(&workbench);
-        if (barrier.writer_entered.load(.acquire)) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TargetWriterDidNotStart;
+    var writer_started = wake_loop.begin();
+    barrier.writer_entered.alsoEnds(&writer_started);
+    while (true) : (try writer_started.next()) {
+        try wake_loop.drain(&control);
+        if (barrier.writer_entered.isMarked()) break;
+    }
     try std.testing.expectEqual(.pending, task.runtime.restore_job.?.binding_commit);
-    _ = try workbench.restoreTaskConversation(waiter_id, waiter.durable.binding_epoch);
-    for (0..5000) |_| {
-        try wake_loop.drain(&workbench);
+    _ = try control.restoreTaskConversation(waiter_id, waiter.durable.binding_epoch);
+    var waiter_completed = wake_loop.begin();
+    while (true) : (try waiter_completed.next()) {
+        try wake_loop.drain(&control);
         if (waiter.runtime.restore_job.?.completionReady() and wake_loop.pending.load(.acquire) == 0) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.WaiterDidNotComplete;
+    }
     try std.testing.expectEqual(.not_started, waiter.runtime.restore_job.?.binding_commit);
     // Cancellation during the confirmed write must adopt durable truth and
     // reject the Session. Its failed close is the final barrier release.
-    try workbench.stopTask(id);
+    try control.stopTask(id);
     barrier.hold_close.store(true, .release);
     fake_core.lock();
     fake_core.session_destroy_probe = .{ .context = &barrier, .observe_fn = Barrier.close };
     fake_core.unlock();
     fake_core.failNextSessionDestroy();
     barrier.writer_released.store(true, .release);
-    for (0..5000) |_| {
-        try wake_loop.drain(&workbench);
-        if (barrier.close_entered.load(.acquire) and wake_loop.pending.load(.acquire) == 0) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.CandidateCloseDidNotStart;
+    var close_started = wake_loop.begin();
+    barrier.close_entered.alsoEnds(&close_started);
+    while (true) : (try close_started.next()) {
+        try wake_loop.drain(&control);
+        if (barrier.close_entered.isMarked() and wake_loop.pending.load(.acquire) == 0) break;
+    }
     try std.testing.expectEqual(.closing_candidate, task.runtime.restore_job.?.rebind.?.phase);
     try std.testing.expectEqual(.committed, task.runtime.restore_job.?.binding_commit);
     barrier.close_released.store(true, .release);
-    for (0..5000) |_| {
+    var candidate_closed = wake_loop.beginWithoutPasses();
+    while (true) : (try candidate_closed.next()) {
         if (task.runtime.close_completion.load(.acquire) != .running and wake_loop.pending.load(.acquire) != 0) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.CandidateCloseDidNotFinish;
-    try wake_loop.drain(&workbench);
+    }
+    try wake_loop.drain(&control);
     try std.testing.expect(task.runtime.restore_job == null);
     try std.testing.expectEqual(.none, task.runtime.active_operation);
     try std.testing.expect(!task.runtime.worker_leases.hasLive());
@@ -3554,11 +4504,11 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     try std.testing.expectEqual(@as(u64, 2), task.durable.binding_epoch);
     if (waiter.runtime.restore_job) |job|
         try std.testing.expect(job.binding_commit != .not_started);
-    for (0..5000) |_| {
-        try wake_loop.drain(&workbench);
+    var waiter_settled = wake_loop.begin();
+    while (true) : (try waiter_settled.next()) {
+        try wake_loop.drain(&control);
         if (waiter.runtime.restore_job == null and !waiter.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.WaiterDidNotSettle;
+    }
     try std.testing.expect(waiter.runtime.hasAttachedSession());
     try std.testing.expectEqual(.none, waiter.runtime.active_operation);
     fake_core.lock();
@@ -3573,19 +4523,19 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
     const CloseBarrier = struct {
         stop_at: usize,
         calls: std.atomic.Value(usize) = .init(0),
-        entered: std.atomic.Value(bool) = .init(false),
-        join_entered: std.atomic.Value(bool) = .init(false),
+        entered: fixture.Reached = .{},
+        join_entered: fixture.Reached = .{},
         released: std.atomic.Value(bool) = .init(false),
 
         fn observeJoin(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            self.join_entered.store(true, .release);
+            self.join_entered.mark();
         }
 
         fn observe(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             if (self.calls.fetchAdd(1, .acq_rel) + 1 != self.stop_at) return;
-            self.entered.store(true, .release);
+            self.entered.mark();
             while (!self.released.load(.acquire))
                 std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
         }
@@ -3596,13 +4546,9 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         observed: bool = false,
 
         fn run(self: *@This()) void {
-            for (0..5000) |_| {
-                if (self.barrier.join_entered.load(.acquire)) {
-                    self.observed = self.cancellation.load(.acquire);
-                    break;
-                }
-                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
-            }
+            if (self.barrier.join_entered.wait()) |_| {
+                self.observed = self.cancellation.load(.acquire);
+            } else |_| {}
             self.barrier.released.store(true, .release);
         }
     };
@@ -3635,10 +4581,10 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = persistence.capability();
         configuration.checkpoint_store = .{ .file_store = &checkpoints };
-        var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 3 }, configuration);
-        defer workbench.deinit();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 3 }, configuration);
+        defer control.deinit();
         var barrier = CloseBarrier{ .stop_at = if (candidate) 2 else 1 };
-        workbench.task_runtime.test_rebind_close_join_observer = .{ .context = &barrier, .observe_fn = CloseBarrier.observeJoin };
+        control.task_runtime.test_rebind_close_join_observer = .{ .context = &barrier, .observe_fn = CloseBarrier.observeJoin };
         defer {
             barrier.released.store(true, .release);
             fake_core.lock();
@@ -3647,29 +4593,29 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         }
         var vault: TaskModelsVault = .{};
         defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-        try workbench.startCustomProviders(home, vault.port());
-        defer workbench.stopCustomProviders();
-        try installControlExecution(&workbench);
-        installTwoModelCatalog(&workbench);
-        const target = try configureTaskRebindTarget(&workbench);
-        const ready = workbench.modelsView().custom_providers[0];
+        try control.startCustomProviders(home, vault.port());
+        defer control.stopCustomProviders();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const target = try configureTaskRebindTarget(&control);
+        const ready = control.modelsView().custom_providers[0];
         var input = productControlTaskInput();
         input.workspace_root = home;
         input.trust = .explicitly_trusted;
         input.approval_mode = .manual;
-        const id = try workbench.createTask(input, try product_control.TestSupport.fixtureModelSelection(&workbench));
-        const task = workbench.testTask(id).?;
+        const id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        const task = control.testTask(id).?;
         const epoch = task.durable.binding_epoch;
-        _ = try runPreparedTask(&workbench, id, .{ .text = "Keep this original context." });
-        try waitCheckpointRecord(&workbench, &persistence);
-        for (0..5000) |_| {
-            try wake_loop.drain(&workbench);
+        _ = try runPreparedTask(&control, id, .{ .text = "Keep this original context." });
+        try waitCheckpointRecord(&control, &persistence);
+        var baseline_settled = wake_loop.begin();
+        while (true) : (try baseline_settled.next()) {
+            try wake_loop.drain(&control);
             if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.BaselineDidNotSettle;
+        }
         fake_core.setRestoredLogicalId(task.durable.checkpoint.?.session.logical_session_id);
         fake_core.setRestoreHistory(1, 0);
-        _ = try workbench.selectTaskModel(id, .{
+        _ = try control.selectTaskModel(id, .{
             .expected_selection_revision = task.durable.model_intent.?.revision,
             .target = target.model,
             .expected_source_generation = ready.source_generation,
@@ -3679,12 +4625,13 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         fake_core.session_destroy_probe = .{ .context = &barrier, .observe_fn = CloseBarrier.observe };
         if (candidate) fake_core.forced_set_model_status = wire.STATUS_CORE_ERROR;
         fake_core.unlock();
-        _ = try workbench.restoreTaskConversation(id, epoch);
-        for (0..5000) |_| {
-            try wake_loop.drain(&workbench);
-            if (barrier.entered.load(.acquire)) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.CloseDidNotStart;
+        _ = try control.restoreTaskConversation(id, epoch);
+        var close_started = wake_loop.begin();
+        barrier.entered.alsoEnds(&close_started);
+        while (true) : (try close_started.next()) {
+            try wake_loop.drain(&control);
+            if (barrier.entered.isMarked()) break;
+        }
         try std.testing.expectEqual(@as(@TypeOf(task.runtime.restore_job.?.rebind.?.phase), if (candidate) .closing_candidate else .closing_original), task.runtime.restore_job.?.rebind.?.phase);
         try std.testing.expectEqual(@as(usize, 1), task.runtime.worker_leases.liveCount());
         try std.testing.expectEqual(.running, task.runtime.close_completion.load(.acquire));
@@ -3698,27 +4645,30 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
             fake_core.armControlledRestoreAfterCreate();
             defer fake_core.releaseControlledRestore();
             barrier.released.store(true, .release);
-            for (0..5000) |_| {
-                try wake_loop.drain(&workbench);
+            // Passes take the restore to its target; entering the controlled
+            // restore wakes nobody, so it ends this wait itself.
+            var rollback_started = wake_loop.begin();
+            fake_core.restoreEnteredAlsoEnds(&rollback_started);
+            while (true) : (try rollback_started.next()) {
+                try wake_loop.drain(&control);
                 fake_core.lock();
                 const entered = fake_core.restore_entered;
                 fake_core.unlock();
                 if (entered) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.RollbackDidNotStart;
+            }
             const job = task.runtime.restore_job.?;
             try std.testing.expectEqual(.restoring_original, job.rebind.?.phase);
             fake_core.releaseControlledRestore();
-            for (0..5000) |_| {
+            var original_finished = wake_loop.beginWithoutPasses();
+            while (true) : (try original_finished.next()) {
                 if (job.completionReady()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.OriginalCandidateDidNotFinish;
+            }
             try std.testing.expect(job.outcome == .candidate and job.outcome.candidate.rejection == null);
             const wid = task.durable.workspace_id;
             var cleanup_vtable: lifecycle.RuntimePort.VTable = undefined;
             switch (exit) {
-                .rollback_shutdown => workbench.shutdownExecutor(),
-                .rollback_authority_lost => fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .removing),
+                .rollback_shutdown => control.shutdownExecutor(),
+                .rollback_authority_lost => fixture.product_workspace.testing.setAuthorization(&control.workspace, wid, .removing),
                 .rollback_cleanup => {
                     const original = &job.rebind.?.capabilities.?.original;
                     cleanup_vtable = original.agent.vtable.*;
@@ -3733,15 +4683,15 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
                 },
                 else => unreachable,
             }
-            defer if (exit == .rollback_authority_lost) fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .available);
-            for (0..5000) |_| {
-                try wake_loop.drain(&workbench);
+            defer if (exit == .rollback_authority_lost) fixture.product_workspace.testing.setAuthorization(&control.workspace, wid, .available);
+            var rollback_settled = wake_loop.begin();
+            while (true) : (try rollback_settled.next()) {
+                try wake_loop.drain(&control);
                 if (task.runtime.restore_job == null and !task.runtime.hasClosingSession()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.RollbackDidNotSettle;
+            }
             const poisoned = exit == .rollback_cleanup;
             try std.testing.expectEqual(.none, std.meta.activeTag(task.runtime.active_operation));
-            try std.testing.expectEqual(poisoned, workbench.task_runtime.recovery_poisoned);
+            try std.testing.expectEqual(poisoned, control.task_runtime.recovery_poisoned);
             try std.testing.expectEqual(poisoned, task.runtime.hasAttachedSession());
             const retained: @TypeOf(task.runtime.last_restore_failure.?) = switch (exit) {
                 .rollback_cleanup => .candidate_cleanup_failed,
@@ -3765,16 +4715,16 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         }
         if (authority_lost or exit == .stopped_with_authority) {
             const wid = task.durable.workspace_id;
-            if (authority_lost) fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .removing);
-            defer if (authority_lost) fixture.product_workspace.testing.setAuthorization(&workbench.workspace, wid, .available);
+            if (authority_lost) fixture.product_workspace.testing.setAuthorization(&control.workspace, wid, .removing);
+            defer if (authority_lost) fixture.product_workspace.testing.setAuthorization(&control.workspace, wid, .available);
             const stopped = exit != .authority_lost;
-            if (stopped) try workbench.stopTask(id);
+            if (stopped) try control.stopTask(id);
             barrier.released.store(true, .release);
-            for (0..5000) |_| {
-                try wake_loop.drain(&workbench);
+            var restore_finished = wake_loop.begin();
+            while (true) : (try restore_finished.next()) {
+                try wake_loop.drain(&control);
                 if (task.runtime.restore_job == null) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.RestoreDidNotFinish;
+            }
             try std.testing.expectEqual(!authority_lost, task.runtime.hasAttachedSession());
             if (!authority_lost) {
                 try std.testing.expectEqual(.none, std.meta.activeTag(task.runtime.active_operation));
@@ -3798,15 +4748,15 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         if (exit == .shutdown_completed) {
             barrier.released.store(true, .release);
             // Observe completion without consuming its queued wake.
-            for (0..5000) |_| {
+            var close_finished = wake_loop.beginWithoutPasses();
+            while (true) : (try close_finished.next()) {
                 if (task.runtime.close_completion.load(.acquire) != .running) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.CloseDidNotFinish;
-            workbench.shutdownExecutor();
+            }
+            control.shutdownExecutor();
         } else {
             var release = ShutdownRelease{ .barrier = &barrier, .cancellation = &task.runtime.restore_job.?.cancellation };
             const thread = try std.Thread.spawn(.{}, ShutdownRelease.run, .{&release});
-            workbench.shutdownExecutor();
+            control.shutdownExecutor();
             thread.join();
             try std.testing.expect(release.observed);
         }
@@ -3922,11 +4872,11 @@ test "detached Task restores its committed target across restart without a globa
             continue;
         }
         _ = try restored.restoreTaskConversation(id, old_epoch);
-        for (0..5000) |_| {
+        var recovered_settled = beginControlWait(&restored);
+        while (true) : (try recovered_settled.next()) {
             try restored.drainAgentEvents();
             restored.syncLifecycle();
             if (recovered.runtime.restore_job == null and !recovered.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         if (recovered.runtime.last_restore_failure) |failure| std.debug.print("detached target failed: {s}\n", .{@tagName(failure)});
         try std.testing.expect(recovered.runtime.hasAttachedSession());
@@ -3992,10 +4942,10 @@ test "rebind approval checkpoint survives a crash after the next same-connection
     const workspace_id = task.durable.workspace_id;
     _ = try runPreparedTask(&first, id, .{ .text = "original context survives the crash" });
     try waitCheckpointRecord(&first, &persistence);
-    for (0..2000) |_| {
+    var settled = beginControlWait(&first);
+    while (true) : (try settled.next()) {
         first.syncLifecycle();
         if (!task.runtime.worker_leases.hasLive() and task.runtime.active_operation == .none) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
 
     // Switching connection exports an approval-anchored target checkpoint.
@@ -4012,11 +4962,11 @@ test "rebind approval checkpoint survives a crash after the next same-connection
     fake_core.unlock();
     const old_epoch = task.durable.binding_epoch;
     _ = try first.restoreTaskConversation(id, old_epoch);
-    for (0..5000) |_| {
+    var rebound = beginControlWait(&first);
+    while (true) : (try rebound.next()) {
         try first.drainAgentEvents();
         first.syncLifecycle();
         if (task.runtime.restore_job == null and !task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     if (task.runtime.last_restore_failure) |failure| std.debug.print("rebind failed: {s}\n", .{@tagName(failure)});
     try std.testing.expect(task.runtime.hasAttachedSession());
@@ -4055,7 +5005,7 @@ test "rebind approval checkpoint survives a crash after the next same-connection
     configuration.task_persistence = persistence.capabilityRestored(history);
     var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
     defer restored.deinit();
-    try std.testing.expect(restored.task_persistence_health != .degraded);
+    try std.testing.expect(restored.history_writer.health != .degraded);
     try std.testing.expect(restored.testTaskConst(id) != null);
     try restored.startCustomProviders(home, vault.port());
     defer restored.stopCustomProviders();
@@ -4078,11 +5028,11 @@ test "rebind approval checkpoint survives a crash after the next same-connection
     fake_core.restore_last_run_id = 1;
     fake_core.unlock();
     _ = try restored.restoreTaskConversation(id, recovered.durable.binding_epoch);
-    for (0..5000) |_| {
+    var recovered_settled = beginControlWait(&restored);
+    while (true) : (try recovered_settled.next()) {
         try restored.drainAgentEvents();
         restored.syncLifecycle();
         if (recovered.runtime.restore_job == null and !recovered.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     if (recovered.runtime.last_restore_failure) |failure| std.debug.print("crash recovery failed: {s}\n", .{@tagName(failure)});
     try std.testing.expect(recovered.runtime.hasAttachedSession());
@@ -4095,100 +5045,95 @@ test "rebind approval checkpoint survives a crash after the next same-connection
 const runPreparedTask = fixture.runPreparedTask;
 
 fn waitCatalogReady(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     workspace_id: u64,
 ) !product_control.CatalogProjection {
-    try chooseWorkspaceSkills(workbench, workspace_id);
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        const projection = try workbench.workspaceCatalog(workspace_id);
+    try chooseWorkspaceSkills(control, workspace_id);
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        const projection = try control.workspaceCatalog(workspace_id);
         switch (projection.availability) {
             .ready, .degraded => return projection,
             .unavailable => return error.TestUnexpectedResult,
-            .uninitialized, .loading => std.testing.io.sleep(
-                .fromMilliseconds(1),
-                .awake,
-            ) catch {},
+            .uninitialized, .loading => {},
         }
     }
-    return error.TestUnexpectedResult;
 }
 
 fn waitTaskSnapshot(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     task_marker: []const u8,
     needle: []const u8,
 ) !void {
     var output: [128 * 1024]u8 = undefined;
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        const snapshot = try workbench.writeAggregateFixture(&output);
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        const snapshot = try control.writeAggregateFixture(&output);
         if (std.mem.indexOf(u8, snapshot, task_marker)) |start| {
             if (std.mem.indexOf(u8, snapshot[start..], needle) != null) return;
         }
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
-fn waitSetTaskArchived(workbench: *product_control.Runtime, task_id: u64) !void {
-    for (0..10_000) |_| {
-        workbench.setTaskArchived(task_id, true) catch |err| switch (err) {
-            error.TaskBusy => {
-                try workbench.drainAgentEvents();
-                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-                continue;
-            },
-            else => return err,
-        };
-        return;
-    }
-    return error.TestUnexpectedResult;
+fn waitSetTaskArchived(control: *product_control.Runtime, task_id: u64) !void {
+    control.setTaskArchived(task_id, true) catch |err| switch (err) {
+        error.TaskBusy => {
+            var wait = beginControlWait(control);
+            while (true) : (try wait.next()) {
+                try control.drainAgentEvents();
+                control.setTaskArchived(task_id, true) catch |retry| switch (retry) {
+                    error.TaskBusy => continue,
+                    else => return retry,
+                };
+                return;
+            }
+        },
+        else => return err,
+    };
 }
 
-fn waitTaskDeleted(workbench: *product_control.Runtime, task_id: u64) !void {
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        _ = workbench.taskBindingEpoch(task_id) catch |err| switch (err) {
+fn waitTaskDeleted(control: *product_control.Runtime, task_id: u64) !void {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        _ = control.taskBindingEpoch(task_id) catch |err| switch (err) {
             error.UnknownTask => return,
             else => return err,
         };
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 fn waitCheckpointRecord(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     persistence: *TaskPersistenceProbe,
 ) !void {
     var output: [128 * 1024]u8 = undefined;
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        _ = try workbench.writeAggregateFixture(&output);
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        _ = try control.writeAggregateFixture(&output);
         if (persistence.len != 0 and
             std.mem.indexOf(u8, persistence.storage.?[0..persistence.len], "\"checkpoint_anchor\":\"available\"") != null)
             return;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 fn waitHistoryNeedle(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     persistence: *TaskPersistenceProbe,
     needle: []const u8,
 ) !void {
     var output: [128 * 1024]u8 = undefined;
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        _ = try workbench.writeAggregateFixture(&output);
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        _ = try control.writeAggregateFixture(&output);
         if (persistence.len != 0 and
             std.mem.indexOf(u8, persistence.storage.?[0..persistence.len], needle) != null)
             return;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 test "Product Control Task admission consumes the fixed MetaWork Agent tool surface" {
@@ -4202,7 +5147,7 @@ test "Product Control Task admission consumes the fixed MetaWork Agent tool surf
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -4214,9 +5159,9 @@ test "Product Control Task admission consumes the fixed MetaWork Agent tool surf
         },
         productControlConfiguration(),
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    _ = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    defer control.deinit();
+    try installControlExecution(&control);
+    _ = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
 
     try std.testing.expect(fake_core.product_allowlist_seen);
 }
@@ -4235,7 +5180,7 @@ test "Task permission profile is immutable and successful interactive create rem
     var task_persistence: TaskPersistenceProbe = .{};
     var configuration = productControlConfiguration();
     configuration.task_persistence = task_persistence.capability();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -4247,17 +5192,17 @@ test "Task permission profile is immutable and successful interactive create rem
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const default_task = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const default_task = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
     try std.testing.expectEqual(
         product_control.PermissionProfile.approval_required,
-        try workbench.taskPermissionProfile(default_task),
+        try control.taskPermissionProfile(default_task),
     );
     try std.testing.expectEqual(
         product_control.PermissionInteraction.interactive,
-        try workbench.taskPermissionInteraction(default_task),
+        try control.taskPermissionInteraction(default_task),
     );
     fake_core.lock();
     const default_mode = fake_core.last_permission_mode_code;
@@ -4268,23 +5213,23 @@ test "Task permission profile is immutable and successful interactive create rem
 
     var full_access_input = productControlTaskInput();
     full_access_input.approval_mode = .full_access;
-    const explicit_full_access = try workbench.createTask(full_access_input, try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const explicit_full_access = try control.createTask(full_access_input, try product_control.TestSupport.fixtureModelSelection(&control));
     try std.testing.expectEqual(
         product_control.PermissionProfile.full_access,
-        try workbench.taskPermissionProfile(explicit_full_access),
+        try control.taskPermissionProfile(explicit_full_access),
     );
     try std.testing.expectEqual(
         product_control.PermissionProfile.approval_required,
-        try workbench.taskPermissionProfile(default_task),
+        try control.taskPermissionProfile(default_task),
     );
     try std.testing.expectEqual(
         product_control.PermissionProfile.full_access,
-        workbench.defaultPermissionProfile(),
+        control.defaultPermissionProfile(),
     );
-    const inherited_full_access = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const inherited_full_access = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
     try std.testing.expectEqual(
         product_control.PermissionProfile.full_access,
-        try workbench.taskPermissionProfile(inherited_full_access),
+        try control.taskPermissionProfile(inherited_full_access),
     );
     fake_core.lock();
     const full_access_mode = fake_core.last_permission_mode_code;
@@ -4295,14 +5240,14 @@ test "Task permission profile is immutable and successful interactive create rem
 
     var explicit_input = productControlTaskInput();
     explicit_input.approval_mode = .manual;
-    const explicit_task = try workbench.createTask(explicit_input, try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const explicit_task = try control.createTask(explicit_input, try product_control.TestSupport.fixtureModelSelection(&control));
     try std.testing.expectEqual(
         product_control.PermissionProfile.approval_required,
-        try workbench.taskPermissionProfile(explicit_task),
+        try control.taskPermissionProfile(explicit_task),
     );
     try std.testing.expectEqual(
         product_control.PermissionProfile.approval_required,
-        workbench.defaultPermissionProfile(),
+        control.defaultPermissionProfile(),
     );
     fake_core.lock();
     const explicit_mode = fake_core.last_permission_mode_code;
@@ -4314,25 +5259,25 @@ test "Task permission profile is immutable and successful interactive create rem
     var rejected_input = productControlTaskInput();
     rejected_input.approval_mode = .full_access;
     task_persistence.result = .failed;
-    const degraded_task = try workbench.createTask(rejected_input, try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const degraded_task = try control.createTask(rejected_input, try product_control.TestSupport.fixtureModelSelection(&control));
     try std.testing.expectEqual(
         product_control.PermissionProfile.full_access,
-        try workbench.taskPermissionProfile(degraded_task),
+        try control.taskPermissionProfile(degraded_task),
     );
     try std.testing.expectEqual(
         product_control.PermissionProfile.full_access,
-        workbench.defaultPermissionProfile(),
+        control.defaultPermissionProfile(),
     );
 
     var capacity_rejected_input = productControlTaskInput();
     capacity_rejected_input.approval_mode = .manual;
     try std.testing.expectError(
         error.SessionCapacity,
-        workbench.createTask(capacity_rejected_input, try product_control.TestSupport.fixtureModelSelection(&workbench)),
+        control.createTask(capacity_rejected_input, try product_control.TestSupport.fixtureModelSelection(&control)),
     );
     try std.testing.expectEqual(
         product_control.PermissionProfile.full_access,
-        workbench.defaultPermissionProfile(),
+        control.defaultPermissionProfile(),
     );
 }
 
@@ -4365,7 +5310,7 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -4377,12 +5322,12 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
         },
         configuration,
     );
-    var workbench_initialized = true;
-    defer if (workbench_initialized) workbench.deinit();
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "persist checkpoint" });
-    try waitCheckpointRecord(&workbench, &persistence);
+    var control_initialized = true;
+    defer if (control_initialized) control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "persist checkpoint" });
+    try waitCheckpointRecord(&control, &persistence);
 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("fixture-checkpoint", &digest, .{});
@@ -4402,12 +5347,12 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
     ) != null);
 
     fake_core.setCheckpointGeneration(1);
-    _ = try workbench.compactTaskAtBinding(
+    _ = try control.compactTaskAtBinding(
         task_id,
-        try workbench.taskBindingEpoch(task_id),
+        try control.taskBindingEpoch(task_id),
     );
     try waitHistoryNeedle(
-        &workbench,
+        &control,
         &persistence,
         "\"terminal\":{\"kind\":\"compact\",\"id\":1}",
     );
@@ -4421,9 +5366,9 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
     try std.testing.expectError(error.BlobMissing, checkpoint_store.verify(identity));
 
     fake_core.setCheckpointGeneration(2);
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "checkpoint after compact" });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "checkpoint after compact" });
     try waitHistoryNeedle(
-        &workbench,
+        &control,
         &persistence,
         "\"terminal\":{\"kind\":\"run\",\"id\":2}",
     );
@@ -4456,8 +5401,8 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
         "\"terminal\":{\"kind\":\"run\",\"id\":2}",
     ) != null);
 
-    workbench.deinit();
-    workbench_initialized = false;
+    control.deinit();
+    control_initialized = false;
     const restart_history = try std.testing.allocator.dupe(
         u8,
         persistence_storage[0..persistence.len],
@@ -4595,8 +5540,8 @@ test "restart recovery revalidates live authority and continues the same Convers
         },
         first_configuration,
     );
-    var first_workbench_live = true;
-    defer if (first_workbench_live) first.deinit();
+    var first_control_live = true;
+    defer if (first_control_live) first.deinit();
     try installControlExecutionGeneration(&first, 1);
     const workspace_id = try first.openWorkspace(productControlTaskInput());
     var catalog = try waitCatalogReady(&first, workspace_id);
@@ -4631,7 +5576,7 @@ test "restart recovery revalidates live authority and continues the same Convers
     defer std.testing.allocator.free(restart_history);
     first.shutdownExecutor();
     first.deinit();
-    first_workbench_live = false;
+    first_control_live = false;
     try shutdownTestComposition(runtime);
     deinitTestComposition(runtime);
     runtime_live = false;
@@ -4711,11 +5656,17 @@ test "restart recovery revalidates live authority and continues the same Convers
     const restores_before_execution_replacement = fake_core.checkpoint_restores;
     const sessions_destroyed_before_execution_replacement = fake_core.session_destroyed;
     fake_core.unlock();
+    records.only = .@"task.recovery_started";
     _ = try restored.restoreTaskConversation(
         task_id,
         try restored.taskBindingEpoch(task_id),
     );
     fake_core.waitUntilRestoreEntered();
+    // While the restore has not returned, its start is already on record.
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"task.recovery_started", .info, .{ .task_id = task_id, .attempt_seq = 2, .mode = "checkpoint" });
+    records.count = 1;
+    records.only = .@"task.recovery_finished";
     installTwoModelCatalog(&restored);
     fake_core.releaseControlledRestore();
     try waitTaskSnapshot(
@@ -4901,7 +5852,7 @@ test "restart recovery revalidates live authority and continues the same Convers
         try shutdown_restore.taskBindingEpoch(task_id),
     );
     fake_core.waitUntilRestoreEntered();
-    var shutdown_context = ShutdownContext{ .workbench = &shutdown_restore };
+    var shutdown_context = ShutdownContext{ .control = &shutdown_restore };
     const shutdown_thread = try std.Thread.spawn(
         .{},
         ShutdownContext.run,
@@ -5256,18 +6207,18 @@ test "automatic Task binding adoption survives another restart and admits a seco
     runtime_live = false;
 }
 
-fn composerSkillVersion(workbench: *product_control.Runtime) !u64 {
+fn composerSkillVersion(control: *product_control.Runtime) !u64 {
     var output: [256 * 1024]u8 = undefined;
-    const bytes = try workbench.writeViewFixture(&output, .{});
+    const bytes = try control.writeViewFixture(&output, .{});
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
     defer parsed.deinit();
     const capabilities = parsed.value.object.get("context").?.object.get("capabilities").?;
     return std.fmt.parseInt(u64, capabilities.object.get("composerSkillVersion").?.string, 10);
 }
 
-fn expectReadyComposerSkills(workbench: *product_control.Runtime, scope: product_control.Runtime.SkillReadScope) !void {
+fn expectReadyComposerSkills(control: *product_control.Runtime, scope: product_control.Runtime.SkillReadScope) !void {
     var output: [128 * 1024]u8 = undefined;
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try workbench.readSkillScope(.composer, scope, &output), .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try control.readSkillScope(.composer, scope, &output), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("available").?.bool);
     const availability = parsed.value.object.get("catalog").?.object.get("availability").?.string;
@@ -5311,6 +6262,7 @@ test "personal Skill installation and removal refresh the subscribed Composer ca
     var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
     var enablement: product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{}, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
         .skill_enablement = .{ .file_store = &enablement },
         .skill_management = .{ .file_store = &management, .staging_root = home },
@@ -5522,7 +6474,7 @@ test "accepted Task deletion advances after checkpoint quiescence without a seco
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -5534,30 +6486,32 @@ test "accepted Task deletion advances after checkpoint quiescence without a seco
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "cancel checkpoint export" });
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "cancel checkpoint export" });
     fake_core.waitCheckpointExportEntered();
     // Product terminal publication must not wait for the same executor job's
     // controlled checkpoint export to be released.
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
-    const exporting_run = &workbench.testTask(task_id).?.durable.runs[0].?;
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    const exporting_run = &control.testTask(task_id).?.durable.runs[0].?;
     try std.testing.expect(exporting_run.execution != null);
-    try workbench.setTaskArchived(task_id, true);
-    try workbench.deleteTask(task_id);
-    try waitControlSnapshot(&workbench, "\"deletionStatus\":\"deleting\"");
+    try control.setTaskArchived(task_id, true);
+    try control.deleteTask(task_id);
+    try waitControlSnapshot(&control, "\"deletionStatus\":\"deleting\"");
     fake_core.releaseCheckpointExport();
-    try waitTaskDeleted(&workbench, task_id);
+    try waitTaskDeleted(&control, task_id);
 }
 
 test "definite descriptor failure preserves terminal history and leaves a recoverable orphan" {
     fake_core.reset();
     fake_core.controlNextCheckpointExport();
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -5581,7 +6535,8 @@ test "definite descriptor failure preserves terminal history and leaves a recove
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-    var workbench = try product_control.Runtime.init(
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -5589,14 +6544,14 @@ test "definite descriptor failure preserves terminal history and leaves a recove
         configuration,
     );
     var initialized = true;
-    defer if (initialized) workbench.deinit();
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "descriptor commit fails" });
+    defer if (initialized) control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "descriptor commit fails" });
     fake_core.waitCheckpointExportEntered();
-    try workbench.drainAgentEvents();
+    try control.drainAgentEvents();
     var snapshot: [128 * 1024]u8 = undefined;
-    _ = try workbench.writeAggregateFixture(&snapshot);
+    _ = try control.writeAggregateFixture(&snapshot);
     const terminal_commits = persistence.commits;
     persistence.result = .failed;
     fake_core.releaseCheckpointExport();
@@ -5608,33 +6563,26 @@ test "definite descriptor failure preserves terminal history and leaves a recove
         .digest = digest,
         .byte_size = "fixture-checkpoint".len,
     };
-    var blob_ready = false;
-    for (0..10_000) |_| {
-        checkpoint_store.verify(identity) catch {
-            std.Thread.yield() catch {};
-            continue;
-        };
-        blob_ready = true;
-        break;
-    }
-    try std.testing.expect(blob_ready);
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        _ = try workbench.writeAggregateFixture(&snapshot);
+    // The Run's worker writes the blob, publishes the descriptor and wakes
+    // Control; the pass that takes it commits, and the commit fails. Nothing
+    // is drained before the blob is there.
+    var committed = wakes.begin();
+    while (true) : (try committed.next()) {
+        checkpoint_store.verify(identity) catch continue;
+        try control.drainAgentEvents();
+        _ = try control.writeAggregateFixture(&snapshot);
         if (persistence.commits > terminal_commits) break;
-        std.Thread.yield() catch {};
     }
-    try std.testing.expect(persistence.commits > terminal_commits);
     try checkpoint_store.verify(identity);
     try std.testing.expectEqual(
         product_task.testing.state_module.ConversationCoverage.pending,
-        workbench.testTaskSlots()[0].?.durable.runs[0].?.coverage,
+        control.testTaskSlots()[0].?.durable.runs[0].?.coverage,
     );
     const durable_terminal = persistence_storage[0..persistence.len];
     try std.testing.expect(std.mem.indexOf(u8, durable_terminal, "\"phase\":\"completed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, durable_terminal, "\"checkpoint\":null") != null);
 
-    workbench.deinit();
+    control.deinit();
     initialized = false;
     persistence.result = .committed;
     var restart_configuration = productControlConfiguration();
@@ -5665,10 +6613,12 @@ test "definite descriptor failure preserves terminal history and leaves a recove
 test "unknown descriptor commit remains retryable without freezing Product Task" {
     fake_core.reset();
     fake_core.controlNextCheckpointExport();
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -5692,7 +6642,8 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-    var workbench = try product_control.Runtime.init(
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -5700,14 +6651,14 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
         configuration,
     );
     var initialized = true;
-    defer if (initialized) workbench.deinit();
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "descriptor outcome is unknown" });
+    defer if (initialized) control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "descriptor outcome is unknown" });
     fake_core.waitCheckpointExportEntered();
-    try workbench.drainAgentEvents();
+    try control.drainAgentEvents();
     var snapshot: [128 * 1024]u8 = undefined;
-    _ = try workbench.writeAggregateFixture(&snapshot);
+    _ = try control.writeAggregateFixture(&snapshot);
     persistence.result = .outcome_unknown;
     fake_core.releaseCheckpointExport();
 
@@ -5719,66 +6670,89 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
         .digest = digest,
         .byte_size = "fixture-checkpoint".len,
     };
-    var outcome_observed = false;
-    for (0..10_000) |_| {
-        checkpoint_store.verify(identity) catch {
-            std.Thread.yield() catch {};
-            continue;
-        };
-        try workbench.drainAgentEvents();
-        const snapshot_json = try workbench.writeAggregateFixture(&snapshot);
-        if (std.mem.indexOf(u8, snapshot_json, "\"taskHistoryPersistenceHealth\":\"outcome_unknown\"") != null) {
-            outcome_observed = true;
-            break;
-        }
-        std.Thread.yield() catch {};
+    // The Run's worker writes the blob, publishes the descriptor and wakes
+    // Control; the pass that takes it commits, and the outcome is unknown.
+    var exported = wakes.begin();
+    while (true) : (try exported.next()) {
+        try control.drainAgentEvents();
+        const snapshot_json = try control.writeAggregateFixture(&snapshot);
+        if (std.mem.indexOf(u8, snapshot_json, "\"taskHistoryPersistenceHealth\":\"outcome_unknown\"") != null) break;
     }
-    try std.testing.expect(outcome_observed);
     try checkpoint_store.verify(identity);
     try std.testing.expectEqual(
         product_task.testing.state_module.ConversationCoverage.pending,
-        workbench.testTaskSlots()[0].?.durable.runs[0].?.coverage,
+        control.testTaskSlots()[0].?.durable.runs[0].?.coverage,
     );
-    try workbench.setTaskArchived(task_id, true);
-    try workbench.setTaskArchived(task_id, false);
-    try workbench.renameTask(task_id, "Still usable");
+    try control.setTaskArchived(task_id, true);
+    try control.setTaskArchived(task_id, false);
+    try control.renameTask(task_id, "Still usable");
+    // The writer reads the unknown write back once by itself, at once, on
+    // the approval lane, and the store still answers unknown. Wait until a
+    // pass has reaped that readback, so the writer waits on its timer: one
+    // reaped after the timer below would back off again, and with no run
+    // clock or timer here nothing would read back until the user asked.
+    var first_read_back = wakes.begin();
+    while (true) : (try first_read_back.next()) {
+        control.syncLifecycle();
+        if (persistence.readbacks.load(.acquire) != 0 and !control.task_runtime.approvalHistoryWorkerActive()) break;
+    }
+    try std.testing.expectEqual(@as(usize, 1), persistence.readbacks.load(.acquire));
+    try std.testing.expect(control.history_writer.blocked());
     persistence.result = .committed;
-    try workbench.renameTask(task_id, "Saved after retry");
+    // The writer's timer comes due, and its readback decides the unknown
+    // write; no command reads it back. The readback runs on the approval
+    // lane and wakes Control when it is done; the writer is free once a
+    // pass has reaped it.
+    control.onHistoryReadbackTimer();
+    var read_back = wakes.begin();
+    while (true) : (try read_back.next()) {
+        control.syncLifecycle();
+        if (!control.history_writer.blocked()) break;
+    }
+    try control.renameTask(task_id, "Saved after retry");
+    // The first Run's worker still has work after its descriptor, the
+    // automatic title, and holds the Task's leases until it is done; a new
+    // Run is refused until then. Its last wake comes after it lets them go.
+    var first_run_done = wakes.begin();
+    while (true) : (try first_run_done.next()) {
+        try control.drainAgentEvents();
+        if (!control.testTask(task_id).?.runtime.worker_leases.hasLive()) break;
+    }
     fake_core.setCheckpointGeneration(1);
-    const continuation_id = try runPreparedTask(&workbench, task_id, .{
+    const continuation_id = try runPreparedTask(&control, task_id, .{
         .text = "continue after unknown descriptor",
     });
     try std.testing.expectEqual(@as(u64, 2), continuation_id);
-    try waitSetTaskArchived(&workbench, task_id);
-    try workbench.setTaskArchived(task_id, false);
+    try waitSetTaskArchived(&control, task_id);
+    try control.setTaskArchived(task_id, false);
     // Terminal publication precedes the checkpoint worker releasing its
     // lease. Wait for that independently observable completion before asking
-    // compact to mutate the same Session.
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        if (!workbench.testTask(task_id).?.runtime.worker_leases.hasLive()) break;
-        std.Thread.yield() catch {};
+    // compact to mutate the same Session: the worker wakes Control once it
+    // has released its leases.
+    var released = wakes.begin();
+    while (true) : (try released.next()) {
+        try control.drainAgentEvents();
+        if (!control.testTask(task_id).?.runtime.worker_leases.hasLive()) break;
     }
-    try std.testing.expect(!workbench.testTask(task_id).?.runtime.worker_leases.hasLive());
-    const compact_id = try workbench.compactTaskAtBinding(task_id, 1);
+    const compact_id = try control.compactTaskAtBinding(task_id, 1);
     try std.testing.expectEqual(@as(u64, 1), compact_id);
     try waitTaskSnapshot(
-        &workbench,
+        &control,
         "\"operationId\":\"1\"",
         "\"phase\":\"compacted\"",
     );
-    const healed_snapshot = try workbench.writeAggregateFixture(&snapshot);
+    const healed_snapshot = try control.writeAggregateFixture(&snapshot);
     try std.testing.expect(std.mem.indexOf(
         u8,
         healed_snapshot,
         "\"taskHistoryPersistenceHealth\":\"ready\"",
     ) != null);
 
-    try workbench.setTaskArchived(task_id, true);
-    try workbench.deleteTask(task_id);
-    try waitControlSnapshot(&workbench, "\"tasks\":[]");
+    try control.setTaskArchived(task_id, true);
+    try control.deleteTask(task_id);
+    try waitControlSnapshot(&control, "\"tasks\":[]");
 
-    workbench.deinit();
+    control.deinit();
     initialized = false;
     try std.testing.expectError(error.BlobMissing, checkpoint_store.verify(identity));
 }
@@ -5990,10 +6964,10 @@ test "terminal drain candidate restarts without a stale active operation" {
     const task_id = try first.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&first));
     _ = try runPreparedTask(&first, task_id, .{ .text = "persist terminal boundary" });
     const run = &first.testTaskSlots()[0].?.durable.runs[0].?;
-    for (0..10_000) |_| {
+    var terminal_published = beginControlWait(&first);
+    while (true) : (try terminal_published.next()) {
         if (product_task.testing.state_module.terminalPayload(run) != null) break;
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expect(!run.event_stream_finalized);
     try first.drainAgentEvents();
     try std.testing.expect(run.event_stream_finalized);
@@ -6080,7 +7054,7 @@ test "untrusted Task history preserves checkpoint orphans without blocking a new
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capabilityRestored("{");
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -6092,20 +7066,20 @@ test "untrusted Task history preserves checkpoint orphans without blocking a new
         },
         configuration,
     );
-    defer workbench.deinit();
+    defer control.deinit();
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
         "\"taskHistoryPersistenceHealth\":\"corrupt\"",
     ) != null);
     try checkpoint_store.verify(identity);
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "Continue without saved history" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
-    const continued = try workbench.writeAggregateFixture(&snapshot_storage);
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "Continue without saved history" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    const continued = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         continued,
@@ -6127,7 +7101,7 @@ test "unavailable checkpoint store does not close Task admission" {
     }
     var configuration = productControlConfiguration();
     configuration.checkpoint_store = .{ .open_failed = true };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -6139,34 +7113,34 @@ test "unavailable checkpoint store does not close Task admission" {
         },
         configuration,
     );
-    defer workbench.deinit();
+    defer control.deinit();
     try std.testing.expectEqual(
         product_task.checkpoint_store.Health.unavailable,
-        workbench.checkpointStoreHealth(),
+        control.checkpointStoreHealth(),
     );
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "checkpoint store unavailable" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "checkpoint store unavailable" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     try std.testing.expectEqual(@as(usize, 1), fake_core.session_created);
     try std.testing.expectEqual(@as(usize, 0), fake_core.checkpoint_exports);
 }
 
 fn waitCatalogUnavailable(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     workspace_id: u64,
 ) !void {
-    try chooseWorkspaceSkills(workbench, workspace_id);
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        const projection = try workbench.workspaceCatalog(workspace_id);
+    try chooseWorkspaceSkills(control, workspace_id);
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        const projection = try control.workspaceCatalog(workspace_id);
         switch (projection.availability) {
             .unavailable => return,
-            .uninitialized, .loading => std.Thread.yield() catch {},
+            .uninitialized, .loading => {},
             .ready, .degraded => return error.TestUnexpectedResult,
         }
     }
-    return error.TestUnexpectedResult;
 }
 
 fn directoryEntryCount(dir: std.Io.Dir) !usize {
@@ -6284,7 +7258,7 @@ test "retired Schedule data starts empty without locking interactive Task creati
             "{\"schema_version\":1,\"next_id\":2,\"items\":[{\"id\":1,\"epoch\":1,\"title\":\"retired provider\",\"execution_generation\":1,\"execution_provider\":\"openai\",\"execution_model\":\"gpt-test\",\"permission_profile\":\"approval_required\",\"input\":{\"kind\":\"text\",\"text\":\"inspect\"},\"recurrence\":{\"kind\":\"once\",\"at_unix_seconds\":2},\"enabled\":true,\"health\":\"ready\",\"failure_reason\":null,\"next_run_at_unix_seconds\":2,\"occurrences\":[]}]}";
         var configuration = productControlConfiguration();
         configuration.schedule_persistence = schedule_support.persistenceRestored(retired_schedule);
-        var workbench = try product_control.Runtime.init(
+        var control = try product_control.Runtime.init(
             std.testing.allocator,
             std.testing.io,
             runtime.runtimePort(),
@@ -6297,32 +7271,323 @@ test "retired Schedule data starts empty without locking interactive Task creati
             },
             configuration,
         );
-        defer workbench.deinit();
+        defer control.deinit();
 
-        try installControlExecution(&workbench);
-        try account_contract.validateView(workbench.accountView());
-        try std.testing.expect(workbench.newTaskAdmissionView().available);
+        try installControlExecution(&control);
+        try account_contract.validateView(control.accountView());
+        try std.testing.expect(control.newTaskAdmissionView().available);
         try std.testing.expectEqual(switch (recovery) {
             .committed => product_control.SchedulePersistenceHealth.ready,
             .failed, .environment_failed => .write_failed,
             .outcome_unknown => .outcome_unknown,
-        }, workbench.schedule.persistenceHealth());
+        }, control.schedule.persistenceHealth());
         try std.testing.expectEqual(@as(usize, 1), schedule_support.recoveries);
         const commits_before = schedule_support.commits;
-        const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
         try std.testing.expect(task_id != 0);
         try std.testing.expectEqual(commits_before, schedule_support.commits);
-        for (workbench.schedule.store.items) |item| try std.testing.expect(item == null);
+        for (control.schedule.store.items) |item| try std.testing.expect(item == null);
     }
 }
 
-test "scheduled noninteractive permission request automatically stops the Product Run" {
+/// The wall clock and the unattended wait timer, both under the test's hand.
+const UnattendedClock = struct {
+    now_unix_ms: u64 = 1_700_000_000_000,
+    armed_at: ?u64 = null,
+    arm_count: usize = 0,
+    /// How many next arms the platform refuses.
+    refuse: usize = 0,
+
+    fn nowUnixMs(context: ?*anyopaque) ?u64 {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return self.now_unix_ms;
+    }
+
+    /// The same clock read as boot milliseconds, for what Product times.
+    fn nowMs(context: ?*anyopaque) ?u64 {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return self.now_unix_ms - 1_700_000_000_000 + 1_000;
+    }
+
+    fn arm(context: ?*anyopaque, at: u64) bool {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        self.arm_count += 1;
+        if (self.refuse != 0) {
+            self.refuse -= 1;
+            return false;
+        }
+        self.armed_at = at;
+        return true;
+    }
+
+    fn cancel(context: ?*anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        self.armed_at = null;
+    }
+
+    fn timer(self: *@This()) product_control.UnattendedWaitTimer {
+        return .{ .context = self, .enabled = true, .arm_at = arm, .cancel = cancel };
+    }
+};
+
+/// A Control with one scheduled plan, a fixture Core raising permission
+/// requests, and the wall clock and wait timer under the test's hand.
+/// Initialized in place: the configuration points into it.
+const ScheduledApproval = struct {
+    runtime: *lifecycle.Runtime,
+    tmp: std.testing.TmpDir,
+    automatic_root: product_control.AutomaticWorkspaceRoot,
+    schedule_support: TestScheduleSupport = .{},
+    task_persistence: TaskPersistenceProbe = .{},
+    clock: UnattendedClock = .{},
+    approvals_announced: usize = 0,
+    wakes: ControlWakes = .{},
+    control: product_control.Runtime,
+
+    const Options = struct {
+        plan: fixture.Plan = .ui_wait,
+        approval_mode: product_control.ApprovalMode = .manual,
+        sensitive_places: []const product_control.SensitivePlace = &.{},
+        /// The reviewer an auto-review plan asks, and a boot clock to time it.
+        reviewer: ?*ReviewerTransport = null,
+    };
+
+    fn announce(context: ?*anyopaque, value: product_control.RunNotification) bool {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (value.kind == .needs_approval) self.approvals_announced += 1;
+        return true;
+    }
+
+    fn init(self: *@This(), options: Options) !void {
+        fake_core.reset();
+        fake_core.setNextPlan(options.plan);
+        self.wakes = .{};
+        self.runtime = try createTestComposition(.{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_sessions = 2,
+            .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = ControlWakes.eventReady },
+        });
+        errdefer {
+            shutdownTestComposition(self.runtime) catch unreachable;
+            deinitTestComposition(self.runtime);
+        }
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root_len = try self.tmp.dir.realPath(std.testing.io, &root_storage);
+        self.automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root_storage[0..root_len]);
+        errdefer self.automatic_root.deinit();
+        self.schedule_support = .{};
+        self.task_persistence = .{};
+        self.clock = .{};
+        self.approvals_announced = 0;
+        var configuration = productControlConfiguration();
+        configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
+        configuration.directories.sensitive_places = options.sensitive_places;
+        configuration.schedule_timer = self.schedule_support.timer();
+        configuration.schedule_persistence = self.schedule_support.persistence();
+        configuration.schedule_notifier = self.schedule_support.notifier();
+        configuration.task_persistence = self.task_persistence.capability();
+        configuration.run_clock = .{ .context = &self.clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs };
+        if (options.reviewer) |reviewer| {
+            configuration.completion_factory = .{ .context = reviewer, .create_fn = ReviewerTransport.create };
+            configuration.run_clock.now_ms_fn = UnattendedClock.nowMs;
+        }
+        configuration.unattended_wait_timer = self.clock.timer();
+        configuration.run_notifier = .{ .context = self, .enabled = true, .notify_fn = announce };
+        configuration.change_notifier = .{ .context = &self.wakes, .wake = ControlWakes.changed };
+        self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 2,
+            .max_scheduled_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        errdefer self.control.deinit();
+        try installControlExecution(&self.control);
+    }
+
+    fn deinit(self: *@This()) void {
+        self.control.deinit();
+        self.automatic_root.deinit();
+        self.tmp.cleanup();
+        shutdownTestComposition(self.runtime) catch unreachable;
+        deinitTestComposition(self.runtime);
+    }
+
+    /// Creates a one-time plan in `mode` and runs it now; the occurrence's Task.
+    fn runNow(self: *@This(), mode: product_control.ApprovalMode) !u64 {
+        const id = try self.control.createScheduledTask(.{
+            .title = "Unattended approval",
+            .model_selection = try product_control.TestSupport.fixtureModelSelection(&self.control),
+            .approval_mode = mode,
+            .input = "Perform an operation requiring permission",
+            .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+        });
+        return self.control.runScheduledTaskNow(id, 1);
+    }
+
+    fn unavailableCallbacks() usize {
+        fake_core.lock();
+        defer fake_core.unlock();
+        return fake_core.ui_unavailable_callbacks;
+    }
+
+    /// Runs passes until Product has ended `count` of the Task's first
+    /// Run's requests unanswered. A pass ends a request; a request the Run
+    /// raises later reaches Product with the Agent's event wake.
+    fn waitUnanswered(self: *@This(), task_id: u64, count: u32) !void {
+        var ended = self.wakes.begin();
+        while (true) : (try ended.next()) {
+            try self.control.drainAgentEvents();
+            if (self.control.testTask(task_id).?.durable.runs[0].?.permission_unanswered >= count) return;
+        }
+    }
+};
+
+test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task_id = try scenario.runNow(.manual);
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    const task = scenario.control.testTask(task_id).?;
+    const run_id = task.runtime.active_run_id;
+    const request_id = task.runtime.pending_ui_request_id;
+    scenario.clock.now_unix_ms += std.time.ms_per_hour;
+    try scenario.control.respondUi(task_id, run_id, request_id, .{ .permission = .deny_once });
+    try scenario.control.drainAgentEvents();
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expectEqual(@as(?u64, null), scenario.clock.armed_at);
+    scenario.clock.now_unix_ms += 3 * std.time.ms_per_hour;
+    scenario.control.onUnattendedWaitTimer();
+    fake_core.releaseControlled();
+    try waitControlSnapshot(&scenario.control, "\"terminal\":{\"outcome\":\"completed\"");
+    try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
+    try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+    const record = task.durable.ui_history[0].?;
+    try std.testing.expectEqual(task_state.UiRecordState.denied, record.state);
+    try std.testing.expectEqual(.user, record.answered_by.?);
+    try waitControlSnapshot(&scenario.control, "\"taskOutcome\":\"completed\"");
+    var storage: [256 * 1024]u8 = undefined;
+    const snapshot = try scenario.control.writeAggregateFixture(&storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"unapprovedSteps\":true") == null);
+}
+
+test "once its plan is due again, an unattended Run's later request ends unanswered when it arrives: no card, no notice, not counted" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{ .plan = .ui_wait_repeated });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.repeated_permission_count = 2;
+    scenario.control.setScheduleBackgroundAvailableNoFail(true);
+    const schedule_id = try scenario.control.createScheduledTask(.{
+        .title = "Hourly",
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&scenario.control),
+        .approval_mode = .manual,
+        .input = "Perform two operations requiring permission",
+        .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 3_600 } },
+    });
+    scenario.schedule_support.now = 2_000;
+    scenario.control.onScheduledTaskTimer();
+    const task_id = scenario.control.schedule.store.find(schedule_id).?.last_occurrence.?.task_id;
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    // A Task first seen with its request already waiting announces nothing,
+    // so count from here.
+    const announced = scenario.approvals_announced;
+    scenario.schedule_support.now = 5_600;
+    scenario.control.onScheduledTaskTimer();
+    // The first request ends at the next pass; the second, raised after it,
+    // ends as soon as Product takes it.
+    try scenario.waitUnanswered(task_id, 2);
+    for (0..100) |_| try scenario.control.drainAgentEvents();
+    const task = scenario.control.testTask(task_id).?;
+    const run = task.durable.runs[0].?;
+    try std.testing.expectEqual(@as(u32, 1), run.permission_asks);
+    try std.testing.expectEqual(@as(u32, 2), run.permission_unanswered);
+    try std.testing.expectEqual(announced, scenario.approvals_announced);
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+    for (task.durable.ui_history[0..2]) |entry| try std.testing.expectEqual(task_state.UiRecordState.unanswered, entry.?.state);
+    // The records split the Run's process groups like a person's denial.
+    try std.testing.expect(task.durable.ui_history[0].?.splitsProcessGroup());
+    // Both answers reached the Core: its callbacks return before the Run can
+    // end, and the Run's end wakes Control.
+    fake_core.releaseControlled();
+    var ended = scenario.wakes.begin();
+    while (true) : (try ended.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task_state.productTerminalFacts(&task.durable.runs[0].?) != null) break;
+    }
+    try std.testing.expectEqual(@as(usize, 2), ScheduledApproval.unavailableCallbacks());
+}
+
+test "a full-access scheduled run waits on a person before reading a sensitive location" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{ .sensitive_places = &test_places });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.permission_tool_name = "Read";
+    fake_core.permission_arguments_json = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
+    const task_id = try scenario.runNow(.full_access);
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    var storage: [512 * 1024]u8 = undefined;
+    const snapshot = try scenario.control.writeAggregateFixture(&storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"unattendedDeadlineUnixMs\":null") == null);
+    try std.testing.expectEqual(product_control.PermissionProfile.full_access, try scenario.control.taskPermissionProfile(task_id));
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_answered_callbacks);
+    fake_core.unlock();
+    try std.testing.expect(scenario.control.testTask(task_id).?.unattended_wait != null);
+}
+
+test "quitting while a scheduled run waits interrupts it and records nobody's answer" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task_id = try scenario.runNow(.manual);
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    scenario.control.shutdownExecutor();
+    const task = scenario.control.testTask(task_id).?;
+    const terminal = task_state.productTerminalFacts(&task.durable.runs[0].?).?;
+    try std.testing.expectEqual(task_state.RunOutcome.interrupted, terminal.outcome);
+    try std.testing.expectEqual(@as(?task_state.RunCause, .app_shutdown), terminal.cause);
+    // Past the limit, the stopped Product does nothing more. (Closing the
+    // Session ended the callback's wait as it does for any card.)
+    scenario.clock.now_unix_ms += 3 * std.time.ms_per_hour;
+    scenario.control.onUnattendedWaitTimer();
+    try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_unanswered);
+    for (task.durable.ui_history) |entry| if (entry) |record|
+        try std.testing.expect(record.state != .unanswered);
+}
+
+test "an unattended wait timer the platform refused is armed again on the next pass" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    scenario.clock.refuse = 1;
+    _ = try scenario.runNow(.manual);
+    try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
+    for (0..20) |_| try scenario.control.drainAgentEvents();
+    scenario.control.syncLifecycle();
+    try std.testing.expectEqual(@as(?u64, scenario.clock.now_unix_ms + 2 * std.time.ms_per_hour), scenario.clock.armed_at);
+    try std.testing.expect(scenario.clock.arm_count >= 2);
+}
+
+test "a scheduled run waits on its approval, ends it unanswered at the limit, and completes with that step not done" {
     fake_core.reset();
     fake_core.setNextPlan(.ui_wait);
+    var wakes: ControlWakes = .{};
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -6340,7 +7605,8 @@ test "scheduled noninteractive permission request automatically stops the Produc
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{};
-    var workbench = try product_control.Runtime.init(
+    var clock: UnattendedClock = .{};
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -6348,6 +7614,155 @@ test "scheduled noninteractive permission request automatically stops the Produc
             .worker_count = 1,
             .queue_capacity = 1,
             .max_tasks = 1,
+            .max_scheduled_tasks = 1,
+            .max_runs_per_task = 2,
+        },
+        .{
+            .directories = .{ .testing_automatic_workspace_root = &automatic_root },
+            .schedule_timer = schedule_support.timer(),
+            .schedule_persistence = schedule_support.persistence(),
+            .schedule_notifier = schedule_support.notifier(),
+            .task_persistence = task_persistence.capability(),
+            .run_clock = .{ .context = &clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs },
+            .unattended_wait_timer = clock.timer(),
+            .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
+        },
+    );
+    defer control.deinit();
+    var image: ImageAdmissionProbe = .{};
+    control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare });
+    defer control.setImageRunPreparation(null);
+    try installControlExecution(&control);
+
+    const schedule_id = try control.createScheduledTask(.{
+        .title = "Permission boundary",
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
+        .input = "Perform an operation requiring permission",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    const task_id = try control.runScheduledTaskNow(schedule_id, 1);
+
+    // The request waits on a person: a card, a wait timed from now, the
+    // timer armed for its limit, and the list saying the run waits.
+    try waitControlSnapshot(&control, "\"awaitingApproval\":true");
+    const limit = 2 * std.time.ms_per_hour;
+    try std.testing.expectEqual(@as(?u64, clock.now_unix_ms + limit), clock.armed_at);
+    var snapshot_storage: [256 * 1024]u8 = undefined;
+    var snapshot = try control.writeAggregateFixture(&snapshot_storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"permissionInteraction\":\"noninteractive\"") != null);
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_unavailable_callbacks);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
+    fake_core.unlock();
+
+    // One millisecond short of the limit nothing happens.
+    clock.now_unix_ms += limit - 1;
+    control.onUnattendedWaitTimer();
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_unavailable_callbacks);
+    fake_core.unlock();
+    // At the limit the request ends unanswered and the Run goes on: the
+    // timer's own pass ends it.
+    clock.now_unix_ms += 1;
+    control.onUnattendedWaitTimer();
+    try std.testing.expectEqual(@as(u32, 1), control.testTask(task_id).?.durable.runs[0].?.permission_unanswered);
+    // The timer that just fired is not armed again: nothing waits now.
+    const arms = clock.arm_count;
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(arms, clock.arm_count);
+    fake_core.releaseControlled();
+    // The Run ends on its worker; its events and its end each wake Control.
+    var completed = wakes.begin();
+    while (true) : (try completed.next()) {
+        try control.drainAgentEvents();
+        const terminal = task_state.productTerminalFacts(&control.testTask(task_id).?.durable.runs[0].?) orelse continue;
+        try std.testing.expectEqual(task_state.RunOutcome.completed, terminal.outcome);
+        break;
+    }
+    fake_core.lock();
+    // The Core had its callback back, unanswered, before the Run could end.
+    try std.testing.expectEqual(@as(usize, 1), fake_core.ui_unavailable_callbacks);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
+    fake_core.unlock();
+    try waitControlSnapshot(&control, "\"unapprovedSteps\":true");
+    snapshot = try control.writeAggregateFixture(&snapshot_storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"state\":\"unanswered\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"health\":\"needs_attention\"") == null);
+    try std.testing.expectEqual(
+        @as(?product_control.ScheduleNotificationKind, .completed_unapproved),
+        schedule_support.notification_kind,
+    );
+    try std.testing.expectEqual(task_id, schedule_support.notification_task_id);
+    var released = beginControlWait(&control);
+    while (true) : (try released.next()) {
+        try control.drainAgentEvents();
+        if (image.released == 1) break;
+    }
+    const task = control.testTask(task_id).?;
+    try std.testing.expectEqual(@as(usize, 1), image.calls);
+    try std.testing.expectEqual(@as(usize, 1), image.released);
+    try std.testing.expect(task.durable.runs[0].?.image_execution == null);
+
+    // The user goes on in the same Task: that Run is attended. Its request
+    // waits with no limit and its card shows none.
+    fake_core.setSessionPlan(.ui_wait);
+    fake_core.rearmControlled();
+    defer fake_core.releaseControlled();
+    const arms_before_user_run = clock.arm_count;
+    const sent = try control.sendInput("follow-up", task_id, .{ .text = "Go on" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try waitControlSnapshot(&control, "\"unattendedDeadlineUnixMs\":null");
+    var user_run: ?*const task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (run.id != task.durable.runs[0].?.id) user_run = run;
+    };
+    try std.testing.expectEqual(task_state.PermissionInteraction.interactive, user_run.?.permission_interaction);
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expectEqual(arms_before_user_run, clock.arm_count);
+    clock.now_unix_ms += 3 * std.time.ms_per_hour;
+    control.onUnattendedWaitTimer();
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 1), fake_core.ui_unavailable_callbacks);
+    fake_core.unlock();
+}
+
+test "a plan due again while its previous run waits on an approval ends that wait and runs once the previous run ends" {
+    fake_core.reset();
+    fake_core.setNextPlan(.ui_wait);
+    defer fake_core.releaseControlled();
+    var wakes: ControlWakes = .{};
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_sessions = 2,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(
+        std.testing.io,
+        std.testing.allocator,
+        root_storage[0..root_len],
+    );
+    defer automatic_root.deinit();
+    var schedule_support: TestScheduleSupport = .{};
+    var task_persistence: TaskPersistenceProbe = .{};
+    var clock: UnattendedClock = .{};
+    var control = try product_control.Runtime.init(
+        std.testing.allocator,
+        std.testing.io,
+        runtime.runtimePort(),
+        .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 2,
             .max_scheduled_tasks = 1,
             .max_runs_per_task = 1,
         },
@@ -6357,71 +7772,66 @@ test "scheduled noninteractive permission request automatically stops the Produc
             .schedule_persistence = schedule_support.persistence(),
             .schedule_notifier = schedule_support.notifier(),
             .task_persistence = task_persistence.capability(),
+            .run_clock = .{ .context = &clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs },
+            .unattended_wait_timer = clock.timer(),
+            .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
         },
     );
-    defer workbench.deinit();
-    var image: ImageAdmissionProbe = .{};
-    workbench.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare });
-    defer workbench.setImageRunPreparation(null);
-    try installControlExecution(&workbench);
-
-    const schedule_id = try workbench.createScheduledTask(.{
-        .title = "Permission boundary",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+    defer control.deinit();
+    try installControlExecution(&control);
+    control.setScheduleBackgroundAvailableNoFail(true);
+    const schedule_id = try control.createScheduledTask(.{
+        .title = "Hourly",
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Perform an operation requiring permission",
-        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+        .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 3_600 } },
     });
-    const task_id = try workbench.runScheduledTaskNow(schedule_id, 1);
-    try std.testing.expectEqual(
-        product_control.PermissionProfile.approval_required,
-        workbench.defaultPermissionProfile(),
-    );
+    schedule_support.now = 2_000;
+    control.onScheduledTaskTimer();
+    const first = control.schedule.store.find(schedule_id).?.last_occurrence.?.task_id;
+    try std.testing.expect(first != 0);
+    // The card says the step is skipped at the next due point, which comes
+    // before the two-hour limit.
+    try waitControlSnapshot(&control, "\"awaitingApproval\":true");
+    try waitControlSnapshot(&control, "\"unattendedDeadlineUnixMs\":\"5600000\"");
 
-    for (0..10_000) |_| {
-        fake_core.lock();
-        const callback_seen = fake_core.ui_unavailable_callbacks == 1;
-        fake_core.unlock();
-        if (callback_seen) break;
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
-    // This is the production wake consumer. The first abort must not depend
-    // on writeSnapshot/currentRevision or on a connected Renderer.
-    try workbench.drainAgentEvents();
+    // Due again: the wait is registered as over and the point waits.
+    schedule_support.now = 5_600;
+    control.onScheduledTaskTimer();
+    try std.testing.expectEqual(@as(usize, 1), control.schedule.store.find(schedule_id).?.occurrence_count);
+    try std.testing.expect(schedule_support.notification_kind == null);
+    // The next pass ends it: denied as nobody's decision, and the Run goes on.
+    var ended = wakes.begin();
+    while (true) : (try ended.next()) {
+        try control.drainAgentEvents();
+        if (control.testTask(first).?.durable.runs[0].?.permission_unanswered != 0) break;
+    }
     fake_core.lock();
-    const abort_calls_after_drain = fake_core.abort_calls;
+    try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
     fake_core.unlock();
-    try std.testing.expectEqual(@as(usize, 1), abort_calls_after_drain);
-
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"stopped\"");
-    var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        snapshot,
-        "\"terminal\":{\"outcome\":\"stopped\",\"cause\":\"permission_required\"",
-    ) != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        snapshot,
-        "\"health\":\"needs_attention\",\"failureReason\":\"permission_required\"",
-    ) != null);
+    fake_core.setNextPlan(.controlled);
+    fake_core.releaseControlled();
+    // The Run ends on its worker; its events and its end each wake Control.
+    var completed = wakes.begin();
+    while (true) : (try completed.next()) {
+        try control.drainAgentEvents();
+        if (control.schedule.store.find(schedule_id).?.occurrences()[0].task_outcome == .completed) break;
+    }
+    // The Core had its callback back, unanswered, before the Run could end.
+    try std.testing.expectEqual(@as(usize, 1), ScheduledApproval.unavailableCallbacks());
     try std.testing.expectEqual(
-        @as(?product_control.ScheduleNotificationKind, .needs_attention),
+        @as(?product_control.ScheduleNotificationKind, .completed_unapproved),
         schedule_support.notification_kind,
     );
-    try std.testing.expectEqual(task_id, schedule_support.notification_task_id);
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
-        if (image.released == 1) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    const task = workbench.testTask(task_id).?;
-    try std.testing.expectEqual(@as(usize, 1), image.calls);
-    try std.testing.expectEqual(@as(usize, 1), image.released);
-    try std.testing.expectEqual(task.durable.workspace_id, image.workspace_id);
-    try std.testing.expectEqual(task.durable.workspace_epoch, image.workspace_epoch);
-    try std.testing.expect(task.durable.runs[0].?.image_execution == null);
+    // The retry, a minute later, runs the point that waited, late.
+    schedule_support.now = 5_660;
+    control.onScheduledTaskTimer();
+    const second = control.schedule.store.find(schedule_id).?.last_occurrence.?;
+    try std.testing.expect(second.task_id != 0 and second.task_id != first);
+    try std.testing.expectEqual(@as(u64, 5_600), second.planned_at_unix_seconds);
+    try std.testing.expectEqual(@as(u64, 5_660), second.triggered_at_unix_seconds);
+    try std.testing.expectEqualStrings("submitted", @tagName(second.result));
 }
 
 test "scheduled admission rejects an unconfigured Task persistence capability" {
@@ -6446,7 +7856,7 @@ test "scheduled admission rejects an unconfigured Task persistence capability" {
     );
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -6458,24 +7868,25 @@ test "scheduled admission rejects an unconfigured Task persistence capability" {
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const schedule_id = try workbench.createScheduledTask(.{
+    const schedule_id = try control.createScheduledTask(.{
         .title = "Required durability",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Do not run without durable Task history",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
     try std.testing.expectError(
         error.TaskPersistenceFailed,
-        workbench.runScheduledTaskNow(schedule_id, 1),
+        control.runScheduledTaskNow(schedule_id, 1),
     );
 
     fake_core.lock();
@@ -6484,7 +7895,7 @@ test "scheduled admission rejects an unconfigured Task persistence capability" {
     try std.testing.expectEqual(@as(usize, 0), run_calls);
     try std.testing.expectEqual(@as(usize, 0), try directoryEntryCount(tmp.dir));
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
@@ -6516,7 +7927,7 @@ test "scheduled durable admission failure does not block an interactive Product 
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{ .result = .failed };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -6528,6 +7939,7 @@ test "scheduled durable admission failure does not block an interactive Product 
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -6535,23 +7947,23 @@ test "scheduled durable admission failure does not block an interactive Product 
             .task_persistence = task_persistence.capability(),
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const schedule_id = try workbench.createScheduledTask(.{
+    const schedule_id = try control.createScheduledTask(.{
         .title = "Durable automatic run",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Run only after durable admission",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
     try std.testing.expectError(
         error.TaskPersistenceFailed,
-        workbench.runScheduledTaskNow(schedule_id, 1),
+        control.runScheduledTaskNow(schedule_id, 1),
     );
 
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const rejected = try workbench.writeAggregateFixture(&snapshot_storage);
+    const rejected = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         rejected,
@@ -6559,10 +7971,10 @@ test "scheduled durable admission failure does not block an interactive Product 
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, rejected, "\"tasks\":[]") != null);
 
-    const task_id = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "Continue interactively" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
-    const continued = try workbench.writeAggregateFixture(&snapshot_storage);
+    const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "Continue interactively" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    const continued = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         continued,
@@ -6602,7 +8014,7 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
         .store_on_outcome_unknown = store_candidate,
         .storage = persisted_storage,
     };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -6614,26 +8026,27 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
             .task_persistence = task_persistence.capability(),
         },
     );
-    var workbench_live = true;
-    defer if (workbench_live) workbench.deinit();
-    try installControlExecution(&workbench);
+    var control_live = true;
+    defer if (control_live) control.deinit();
+    try installControlExecution(&control);
 
-    const schedule_id = try workbench.createScheduledTask(.{
+    const schedule_id = try control.createScheduledTask(.{
         .title = "Unknown durable admission",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Do not enqueue an uncertain admission",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
     try std.testing.expectError(
         error.TaskPersistenceOutcomeUnknown,
-        workbench.runScheduledTaskNow(schedule_id, 1),
+        control.runScheduledTaskNow(schedule_id, 1),
     );
 
     fake_core.lock();
@@ -6642,7 +8055,7 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
     try std.testing.expectEqual(@as(usize, 0), run_calls);
     try std.testing.expectEqual(@as(usize, 1), try directoryEntryCount(tmp.dir));
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const unknown_snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const unknown_snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         unknown_snapshot,
@@ -6673,8 +8086,8 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
         null;
     defer if (landed_history) |bytes| std.testing.allocator.free(bytes);
 
-    workbench.deinit();
-    workbench_live = false;
+    control.deinit();
+    control_live = false;
 
     task_persistence.result = .committed;
     var restored_automatic_root = try product_control.AutomaticWorkspaceRoot.open(
@@ -6749,7 +8162,7 @@ test "interactive Product Task remains accepted when history commit outcome is u
     );
     defer automatic_root.deinit();
     var task_persistence: TaskPersistenceProbe = .{ .result = .outcome_unknown };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -6760,29 +8173,122 @@ test "interactive Product Task remains accepted when history commit outcome is u
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .task_persistence = task_persistence.capability(),
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "Remain accepted" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "Remain accepted" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
 
     fake_core.lock();
     const run_calls = fake_core.run_calls;
     fake_core.unlock();
     try std.testing.expectEqual(@as(usize, 1), run_calls);
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
         "\"taskHistoryPersistenceHealth\":\"outcome_unknown\"",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"tasks\":[]") == null);
+}
+
+test "a message queued behind an unknown history write starts once the writer reads it back, with no other command (W2)" {
+    const Timer = struct {
+        armed: usize = 0,
+        last_delay_ms: u64 = 0,
+        fn arm(context: ?*anyopaque, delay_ms: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.armed += 1;
+            self.last_delay_ms = delay_ms;
+            return true;
+        }
+        fn cancel(_: ?*anyopaque) void {}
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 1,
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(
+        std.testing.io,
+        std.testing.allocator,
+        root_storage[0..root_len],
+    );
+    defer automatic_root.deinit();
+    var task_persistence: TaskPersistenceProbe = .{ .result = .outcome_unknown };
+    var timer: Timer = .{};
+    var control = try product_control.Runtime.init(
+        std.testing.allocator,
+        std.testing.io,
+        runtime.runtimePort(),
+        .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        },
+        .{
+            .change_notifier = default_change_notifier,
+            .directories = .{ .testing_automatic_workspace_root = &automatic_root },
+            .task_persistence = task_persistence.capability(),
+            .history_readback_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel },
+        },
+    );
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "First" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    // The history write's outcome is unknown, and the writer's readbacks
+    // stay unknown while the store does.
+    var timer_armed = beginControlWait(&control);
+    while (true) : (try timer_armed.next()) {
+        control.syncLifecycle();
+        if (timer.armed != 0) break;
+    }
+    try std.testing.expectEqual(@as(usize, 1), timer.armed);
+    try std.testing.expectEqual(@as(u64, 1_000), timer.last_delay_ms);
+    try std.testing.expect(control.history_writer.blocked());
+
+    const sent = try control.sendInput("queued", task_id, .{ .text = "Go on" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    for (0..20) |_| control.syncLifecycle();
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+    fake_core.unlock();
+
+    // The store recovers. Application runs the writer's timer out; nothing
+    // else writes history, and plain wakes carry the message into its Run.
+    task_persistence.result = .committed;
+    control.onHistoryReadbackTimer();
+    var run_calls: usize = 1;
+    var next_run = beginControlWait(&control);
+    while (true) : (try next_run.next()) {
+        control.syncLifecycle();
+        fake_core.lock();
+        run_calls = fake_core.run_calls;
+        fake_core.unlock();
+        if (run_calls == 2) break;
+    }
+    try std.testing.expectEqual(@as(usize, 2), run_calls);
+    try std.testing.expect(!control.history_writer.blocked());
 }
 
 test "Product multimodal admission consumes staging and publishes metadata-only history" {
@@ -6808,7 +8314,7 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
     defer automatic_root.deinit();
     var attachment_store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, root_storage[0..root_len]);
     defer attachment_store.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -6818,17 +8324,17 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
-        .{ .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
     const candidates = [_]product_control.AttachmentCandidate{
         .{ .display_name = "diagram.png", .bytes = product_control.TestSupport.attachment_images.png },
         .{ .display_name = "brief.webp", .bytes = product_control.TestSupport.attachment_images.webp },
     };
     var descriptor_storage: [2]product_control.AttachmentDescriptor = undefined;
-    const descriptors = try workbench.stageAttachments(&candidates, &descriptor_storage);
+    const descriptors = try control.stageAttachments(&candidates, &descriptor_storage);
     const ids = [_]u64{ descriptors[0].id, descriptors[1].id };
     const Acceptance = struct {
         count: usize = 0,
@@ -6838,26 +8344,26 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         }
     };
     var acceptance = Acceptance{};
-    const task_id = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    const blank = try workbench.sendInput("blank", task_id, .{ .text = " \r\n" });
+    const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    const blank = try control.sendInput("blank", task_id, .{ .text = " \r\n" });
     try std.testing.expectEqual(.rejected, blank.outcome);
     try std.testing.expectEqual(.missing_instruction, blank.reason.?);
 
-    _ = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
+    _ = try runPreparedTask(&control, task_id, .{ .multimodal = .{
         .text = "Compare these",
         .attachment_ids = &ids,
         .acceptance = .{ .context = &acceptance, .accept_fn = Acceptance.accept },
     } });
     try std.testing.expectEqual(@as(usize, 1), acceptance.count);
-    try std.testing.expect(!workbench.releaseAttachment(ids[0]));
-    try std.testing.expect(!workbench.releaseAttachment(ids[1]));
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try std.testing.expect(!control.releaseAttachment(ids[0]));
+    try std.testing.expect(!control.releaseAttachment(ids[1]));
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
 
     // The fixture model takes the user's text and one file reference per image.
     try std.testing.expectEqual(@as(usize, 3), fake_core.multimodal_part_count);
     try std.testing.expectEqual(@as(usize, 2), fake_core.multimodal_reference_count);
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
@@ -6871,12 +8377,12 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         .bytes = product_control.TestSupport.attachment_images.jpeg,
     }};
     var pure_descriptor_storage: [1]product_control.AttachmentDescriptor = undefined;
-    const pure_descriptors = try workbench.stageAttachments(
+    const pure_descriptors = try control.stageAttachments(
         &pure_media,
         &pure_descriptor_storage,
     );
     const pure_ids = [_]u64{pure_descriptors[0].id};
-    const pure_run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
+    const pure_run_id = try runPreparedTask(&control, task_id, .{ .multimodal = .{
         .text = "",
         .attachment_ids = &pure_ids,
     } });
@@ -6886,10 +8392,10 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"",
         .{pure_run_id},
     );
-    try waitControlSnapshot(&workbench, terminal);
+    try waitControlSnapshot(&control, terminal);
     try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_part_count);
     try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_reference_count);
-    const pure_snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const pure_snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         pure_snapshot,
@@ -6901,12 +8407,12 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         .bytes = "PK\x03\x04\x00\xffbinary",
     }};
     var text_descriptor_storage: [1]product_control.AttachmentDescriptor = undefined;
-    const text_descriptors = try workbench.stageAttachments(
+    const text_descriptors = try control.stageAttachments(
         &text_files,
         &text_descriptor_storage,
     );
     const text_ids = [_]u64{text_descriptors[0].id};
-    const text_run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
+    const text_run_id = try runPreparedTask(&control, task_id, .{ .multimodal = .{
         .text = "",
         .attachment_ids = &text_ids,
     } });
@@ -6915,15 +8421,15 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
         "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"",
         .{text_run_id},
     );
-    try waitControlSnapshot(&workbench, text_terminal);
-    const text_snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    try waitControlSnapshot(&control, text_terminal);
+    const text_snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         text_snapshot,
         "\"input\":{\"kind\":\"multimodal\",\"text\":null,\"attachments\":[{\"kind\":\"file\",\"displayName\":\"report.docx\",\"sizeBytes\":\"12\",\"canReference\":true,\"redacted\":false}],\"skill\":null,\"redacted\":false}",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, text_snapshot, "PK\x03\x04\x00\xffbinary") == null);
-    try std.testing.expect(!workbench.releaseAttachment(text_ids[0]));
+    try std.testing.expect(!control.releaseAttachment(text_ids[0]));
     try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_part_count);
     try std.testing.expectEqual(@as(usize, 1), fake_core.multimodal_reference_count);
 }
@@ -6984,29 +8490,29 @@ test "scoped Skill readers share a cold query and release the last catalog lease
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = home;
     configuration.skill_enablement = .{ .file_store = &enablement_store };
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control_runtime = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, configuration);
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control_runtime.deinit();
+    try installControlExecution(&control_runtime);
     var probe: WorkspaceSkillQueryProbe = .{};
-    probe.attach(&workbench);
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const epoch = try workbench.workspaceEpoch(workspace_id);
+    probe.attach(&control_runtime);
+    const workspace_id = try control_runtime.openWorkspace(productControlTaskInput());
+    const epoch = try control_runtime.workspaceEpoch(workspace_id);
     const scope: product_control.Runtime.SkillReadScope = .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = epoch } };
-    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try settleWorkspaceSkillQueries(&control_runtime, workspace_id);
     try probe.expectQueries(0);
     try std.testing.expectEqual(@as(usize, 0), fake_core.catalog_queries);
     var out: [256 * 1024]u8 = undefined;
     probe.hold_queries.store(true, .release);
     defer probe.hold_queries.store(false, .release);
-    const cold = try workbench.readSkillScope(.composer, scope, &out);
+    const cold = try control_runtime.readSkillScope(.composer, scope, &out);
     try std.testing.expect(std.mem.indexOf(u8, cold, "\"availability\":\"loading\"") != null);
-    _ = try workbench.readSkillScope(.management, scope, &out);
-    _ = try workbench.readSkillScope(.composer, scope, &out);
+    _ = try control_runtime.readSkillScope(.management, scope, &out);
+    _ = try control_runtime.readSkillScope(.composer, scope, &out);
     const Version = struct {
         fn read(control: *product_control.Runtime, storage: []u8) !u64 {
             const bytes = try control.writeViewFixture(storage, .{});
@@ -7016,35 +8522,35 @@ test "scoped Skill readers share a cold query and release the last catalog lease
             return std.fmt.parseInt(u64, capabilities.object.get("composerSkillVersion").?.string, 10);
         }
     };
-    const loading_version = try Version.read(&workbench, &out);
+    const loading_version = try Version.read(&control_runtime, &out);
     probe.hold_queries.store(false, .release);
-    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try settleWorkspaceSkillQueries(&control_runtime, workspace_id);
     try probe.expectQueries(1);
-    try std.testing.expectEqual(loading_version + 1, try Version.read(&workbench, &out));
-    try std.testing.expectEqual(loading_version + 1, try Version.read(&workbench, &out));
-    const ready = (try workbench.selectSkillScope(.composer, scope)).?.available;
+    try std.testing.expectEqual(loading_version + 1, try Version.read(&control_runtime, &out));
+    try std.testing.expectEqual(loading_version + 1, try Version.read(&control_runtime, &out));
+    const ready = (try control_runtime.selectSkillScope(.composer, scope)).?.available;
     try std.testing.expect(ready.skills.len > 0);
-    _ = try workbench.selectSkillScope(.composer, null);
-    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
-    _ = try workbench.selectSkillScope(.management, null);
-    try std.testing.expectEqual(.uninitialized, (try workbench.workspaceCatalog(workspace_id)).availability);
+    _ = try control_runtime.selectSkillScope(.composer, null);
+    try std.testing.expect((try control_runtime.workspaceCatalog(workspace_id)).skills.len > 0);
+    _ = try control_runtime.selectSkillScope(.management, null);
+    try std.testing.expectEqual(.uninitialized, (try control_runtime.workspaceCatalog(workspace_id)).availability);
     try std.testing.expectEqual(@as(usize, 1), fake_core.catalog_releases);
-    try std.testing.expectEqual(.loading, (try workbench.selectSkillScope(.composer, scope)).?.available.availability);
-    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try std.testing.expectEqual(.loading, (try control_runtime.selectSkillScope(.composer, scope)).?.available.availability);
+    try settleWorkspaceSkillQueries(&control_runtime, workspace_id);
     try probe.expectQueries(2);
-    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
+    try std.testing.expect((try control_runtime.workspaceCatalog(workspace_id)).skills.len > 0);
 
     // Leave while an acquisition is still in flight. A later visit must not
     // install that abandoned generation even when the root and epoch match.
-    _ = try workbench.selectSkillScope(.composer, null);
+    _ = try control_runtime.selectSkillScope(.composer, null);
     probe.hold_queries.store(true, .release);
-    _ = try workbench.selectSkillScope(.composer, scope);
-    _ = try workbench.selectSkillScope(.composer, null);
-    _ = try workbench.selectSkillScope(.composer, scope);
+    _ = try control_runtime.selectSkillScope(.composer, scope);
+    _ = try control_runtime.selectSkillScope(.composer, null);
+    _ = try control_runtime.selectSkillScope(.composer, scope);
     probe.hold_queries.store(false, .release);
-    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try settleWorkspaceSkillQueries(&control_runtime, workspace_id);
     try probe.expectQueries(4);
-    try std.testing.expect((try workbench.workspaceCatalog(workspace_id)).skills.len > 0);
+    try std.testing.expect((try control_runtime.workspaceCatalog(workspace_id)).skills.len > 0);
 }
 
 test "new accepted input does not inherit an abandoned direct Run preparation" {
@@ -7063,38 +8569,38 @@ test "new accepted input does not inherit an abandoned direct Run preparation" {
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = home;
     configuration.skill_enablement = .{ .file_store = &enablement_store };
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, configuration);
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    _ = try waitCatalogReady(&workbench, workspace_id);
-    const task_id = try workbench.createTaskInWorkspace(workspace_id, try workbench.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    _ = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
     var probe: WorkspaceSkillQueryProbe = .{};
-    probe.attach(&workbench);
+    probe.attach(&control);
     defer probe.hold_queries.store(false, .release);
 
     // A synchronous caller can leave after catalog_loading without retrying.
-    try std.testing.expectError(error.CatalogLoading, workbench.runTask(task_id, .{ .text = "abandoned request" }));
-    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "abandoned request" }));
+    try settleWorkspaceSkillQueries(&control, workspace_id);
     try probe.expectQueries(1);
-    try std.testing.expect(workbench.testTask(task_id).?.skill_preparation != null);
+    try std.testing.expect(control.testTask(task_id).?.skill_preparation != null);
 
     // The later message is a separate intent, possibly after files changed.
     // Hold its fresh query to prove admission cannot use the earlier result.
     probe.hold_queries.store(true, .release);
-    const result = try workbench.sendInput("independent-message", task_id, .{ .text = "new request" });
+    const result = try control.sendInput("independent-message", task_id, .{ .text = "new request" });
     try std.testing.expectEqual(.accepted, result.outcome);
-    const task = workbench.testTask(task_id).?;
+    const task = control.testTask(task_id).?;
     try std.testing.expect(task.durable.runs[0] == null);
     try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
     probe.hold_queries.store(false, .release);
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
-    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    try settleWorkspaceSkillQueries(&control, workspace_id);
     try probe.expectQueries(2);
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
 }
@@ -7120,7 +8626,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
     var attachment_store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, root_storage[0..root_len]);
     defer attachment_store.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -7131,26 +8637,27 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
             .max_runs_per_task = 3,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
             .attachment_store = &attachment_store,
             .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage },
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const catalog = try waitCatalogReady(&workbench, workspace_id);
-    const task_id = try workbench.createTaskInWorkspace(workspace_id, try workbench.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&workbench), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
     const files = [_]product_control.AttachmentCandidate{.{ .display_name = "sales.xlsx", .bytes = "PK\x03\x04sheet" }};
     var descriptor_storage: [1]product_control.AttachmentDescriptor = undefined;
 
     // A selection the user saw against another catalog is refused before
     // anything reaches Core, and the attachments stay with the draft.
-    var descriptors = try workbench.stageAttachments(&files, &descriptor_storage);
+    var descriptors = try control.stageAttachments(&files, &descriptor_storage);
     var ids = [_]u64{descriptors[0].id};
-    try std.testing.expectError(error.StaleCatalog, runPreparedTask(&workbench, task_id, .{ .multimodal = .{
+    try std.testing.expectError(error.StaleCatalog, runPreparedTask(&control, task_id, .{ .multimodal = .{
         .text = "Summarize by month",
         .attachment_ids = &ids,
         .skill = .{ .skill_id = fixture.fixture_skill_id, .catalog_revision = "stale-revision", .selection_revision = catalog.selection_revision.? },
@@ -7158,17 +8665,17 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     fake_core.lock();
     try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
     fake_core.unlock();
-    try std.testing.expect(workbench.releaseAttachment(ids[0]));
+    try std.testing.expect(control.releaseAttachment(ids[0]));
 
-    descriptors = try workbench.stageAttachments(&files, &descriptor_storage);
+    descriptors = try control.stageAttachments(&files, &descriptor_storage);
     ids = .{descriptors[0].id};
-    const sent = try workbench.sendInput("skill-with-file", task_id, .{ .multimodal = .{
+    const sent = try control.sendInput("skill-with-file", task_id, .{ .multimodal = .{
         .text = "",
         .attachment_ids = &ids,
         .skill = .{ .skill_id = fixture.fixture_skill_id, .catalog_revision = catalog.revision, .selection_revision = catalog.selection_revision.? },
     } });
     try std.testing.expectEqual(.accepted, sent.outcome);
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     fake_core.lock();
     const block = fake_core.selected_skill_block;
     const part_count = fake_core.multimodal_part_count;
@@ -7183,7 +8690,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     try std.testing.expectEqual(@as(usize, 1), part_count);
     try std.testing.expectEqual(@as(usize, 1), references);
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
@@ -7193,14 +8700,60 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     ) != null);
 
     // The next attachment message without a selection carries no block.
-    descriptors = try workbench.stageAttachments(&files, &descriptor_storage);
+    descriptors = try control.stageAttachments(&files, &descriptor_storage);
     ids = .{descriptors[0].id};
-    const plain_run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{ .text = "Again", .attachment_ids = &ids } });
+    const plain_run_id = try runPreparedTask(&control, task_id, .{ .multimodal = .{ .text = "Again", .attachment_ids = &ids } });
     var terminal_needle: [96]u8 = undefined;
-    try waitControlSnapshot(&workbench, try std.fmt.bufPrint(&terminal_needle, "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", .{plain_run_id}));
+    try waitControlSnapshot(&control, try std.fmt.bufPrint(&terminal_needle, "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"", .{plain_run_id}));
     fake_core.lock();
     defer fake_core.unlock();
     try std.testing.expect(fake_core.selected_skill_block == null);
+}
+
+test "an explicit Run behind a waiting message reports what its own admission meets first" {
+    // A message waits for the Workspace's Skill catalog. An explicit Run
+    // asked for meanwhile meets that same catalog first and reports it, as
+    // before the protocol; it never overtakes the message.
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer skill_enablement_store.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 3,
+    }, .{
+        .change_notifier = default_change_notifier,
+        .directories = .{ .canonical_user_home = home },
+        .skill_enablement = .{ .file_store = &skill_enablement_store },
+    });
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    var probe: WorkspaceSkillQueryProbe = .{};
+    probe.attach(&control);
+    probe.hold_queries.store(true, .release);
+    defer probe.hold_queries.store(false, .release);
+    const accepted = try control.sendInput("behind-the-catalog", task_id, .{ .text = "waits for the catalog" });
+    try std.testing.expectEqual(.accepted, accepted.outcome);
+    const task = control.testTask(task_id).?;
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.InputWaitReason.catalog_loading, task.input_submissions.items[0].waiting_reason.?);
+    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "explicit Run" }));
+    try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
+    probe.hold_queries.store(false, .release);
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    // The message ran; the explicit Run did not.
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
 }
 
 test "Skill input is accepted once while fresh preparation waits and failed freshness withdraws grants" {
@@ -7226,7 +8779,7 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
         home,
     );
     defer skill_enablement_store.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -7237,15 +8790,16 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
             .max_runs_per_task = 3,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const catalog = try waitCatalogReady(&workbench, workspace_id);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
     try std.testing.expectEqual(product_control.CatalogAvailability.degraded, catalog.availability);
     try std.testing.expectEqual(@as(usize, 1), catalog.issues.len);
     try std.testing.expectEqualStrings(
@@ -7256,37 +8810,37 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
         "review",
         catalog.skills[0].invocation_name,
     );
-    const task_id = try workbench.createTaskInWorkspace(workspace_id, try workbench.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&workbench), catalog.revision, catalog.selection_revision, .{ .interactive = null });
-    const task_catalog = try workbench.taskCatalog(task_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    const task_catalog = try control.taskCatalog(task_id);
     try std.testing.expectEqualStrings(catalog.revision, task_catalog.revision);
     var probe: WorkspaceSkillQueryProbe = .{};
-    probe.attach(&workbench);
+    probe.attach(&control);
     probe.hold_queries.store(true, .release);
     defer probe.hold_queries.store(false, .release);
-    const accepted = try workbench.sendInput("fresh-skill", task_id, .{ .skill = .{
+    const accepted = try control.sendInput("fresh-skill", task_id, .{ .skill = .{
         .skill_id = fixture.fixture_skill_id,
         .catalog_revision = catalog.revision,
         .selection_revision = catalog.selection_revision.?,
         .argument_values = &.{ "src/main.zig", "correctness" },
     } });
     try std.testing.expectEqual(.accepted, accepted.outcome);
-    const task = workbench.testTask(task_id).?;
+    const task = control.testTask(task_id).?;
     try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
     try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
     try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
     probe.hold_queries.store(false, .release);
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     try waitControlSnapshot(
-        &workbench,
+        &control,
         "\"skillCatalog\":{\"availability\":\"degraded\"",
     );
     try waitControlSnapshot(
-        &workbench,
+        &control,
         "\"input\":{\"kind\":\"skill\"",
     );
-    try waitControlSnapshot(&workbench, "\"title\":\"Review\"");
+    try waitControlSnapshot(&control, "\"title\":\"Review\"");
     var skill_title_snapshot: [128 * 1024]u8 = undefined;
-    const skill_title_snapshot_bytes = try workbench.writeAggregateFixture(&skill_title_snapshot);
+    const skill_title_snapshot_bytes = try control.writeAggregateFixture(&skill_title_snapshot);
     try std.testing.expect(
         std.mem.indexOf(u8, skill_title_snapshot_bytes, "\"title\":\"Review\"") != null,
     );
@@ -7297,23 +8851,23 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
     try std.testing.expect(skill_seen);
     try std.testing.expect(input_matches);
     // The query failure retains a useful chooser view, but grants no execution.
-    try settleWorkspaceSkillQueries(&workbench, workspace_id);
+    try settleWorkspaceSkillQueries(&control, workspace_id);
     try probe.expectQueries(1);
     try std.testing.expectEqual(@as(usize, 0), fake_core.catalog_refreshes);
     fake_core.setCatalogPlan(.query_failure);
-    const visible = try workbench.workspaceCatalog(workspace_id);
-    const failed = try workbench.sendInput("unavailable-skill", task_id, .{ .skill = .{
+    const visible = try control.workspaceCatalog(workspace_id);
+    const failed = try control.sendInput("unavailable-skill", task_id, .{ .skill = .{
         .skill_id = fixture.fixture_skill_id,
         .catalog_revision = visible.revision,
         .selection_revision = visible.selection_revision.?,
         .argument_values = &.{},
     } });
     try std.testing.expectEqual(.accepted, failed.outcome);
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
+    var refused = beginControlWait(&control);
+    while (true) : (try refused.next()) {
+        try control.drainAgentEvents();
         if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .failed) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(.catalog_unavailable, task.input_submissions.items[0].reason.?);
     var access = try task.runtime.acquireAccess();
     var restore_inputs = try access.captureRestoreInputs();
@@ -7326,13 +8880,13 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
     try std.testing.expectEqual(@as(usize, 0), borrowed.policy.granted_skill_ids.len);
     const withdrawn_refreshes = fake_core.catalog_refreshes;
     try std.testing.expectEqual(@as(usize, 1), withdrawn_refreshes);
-    const ordinary = try workbench.sendInput("text-without-skills", task_id, .{ .text = "Continue without Skill grants" });
+    const ordinary = try control.sendInput("text-without-skills", task_id, .{ .text = "Continue without Skill grants" });
     try std.testing.expectEqual(.accepted, ordinary.outcome);
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
+    var next_ended = beginControlWait(&control);
+    while (true) : (try next_ended.next()) {
+        try control.drainAgentEvents();
         if (task.durable.runs[1] != null and product_task.testing.state_module.productTerminalFacts(&task.durable.runs[1].?) != null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
     // A second failed query still permits text, without rebinding an already
     // empty policy (or adding a second opportunity for Core mutation failure).
@@ -7361,7 +8915,7 @@ test "Workspace incomplete catalog refresh preserves the committed last-good aut
         home,
     );
     defer skill_enablement_store.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -7372,35 +8926,36 @@ test "Workspace incomplete catalog refresh preserves the committed last-good aut
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const before = try waitCatalogReady(&workbench, workspace_id);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const before = try waitCatalogReady(&control, workspace_id);
     fake_core.setCatalogPlan(.controlled);
     defer fake_core.releaseCatalogQuery();
-    const workspace_epoch = try workbench.workspaceEpoch(workspace_id);
-    try workbench.refreshWorkspaceCatalog(workspace_id, workspace_epoch);
+    const workspace_epoch = try control.workspaceEpoch(workspace_id);
+    try control.refreshWorkspaceCatalog(workspace_id, workspace_epoch);
     fake_core.waitCatalogQueryEntered();
-    const refresh_revision = workbench.currentRevision();
-    const refreshing = try workbench.workspaceCatalog(workspace_id);
+    const refresh_revision = control.currentRevision();
+    const refreshing = try control.workspaceCatalog(workspace_id);
     try std.testing.expectEqual(product_control.CatalogAvailability.ready, refreshing.availability);
     try std.testing.expectEqualStrings(before.revision, refreshing.revision);
     try std.testing.expectEqual(before.selection_revision, refreshing.selection_revision);
 
     fake_core.setCatalogPlan(.query_incomplete);
     fake_core.releaseCatalogQuery();
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        if (workbench.currentRevision() > refresh_revision) break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-    } else return error.TestUnexpectedResult;
+    var refreshed = beginControlWait(&control);
+    while (true) : (try refreshed.next()) {
+        try control.drainAgentEvents();
+        if (control.currentRevision() > refresh_revision) break;
+    }
 
-    const after = try workbench.workspaceCatalog(workspace_id);
+    const after = try control.workspaceCatalog(workspace_id);
     try std.testing.expectEqual(product_control.CatalogAvailability.ready, after.availability);
     try std.testing.expectEqualStrings(before.revision, after.revision);
     try std.testing.expectEqual(before.selection_revision, after.selection_revision);
@@ -7419,10 +8974,12 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
         deinitTestComposition(runtime);
     }
     var persistence: TaskPersistenceProbe = .{ .storage = bytes };
+    var wakes: ControlWakes = .{};
     var configuration = productControlConfiguration();
     var records: product_control.TestSupport.RunLog = .{ .only = .@"task.create_rejected" };
     configuration.log_sink = records.sink();
     configuration.task_persistence = persistence.capability();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
     defer control.deinit();
     try installControlExecution(&control);
@@ -7436,7 +8993,7 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
         }
     };
     control.task_persistence.instance_fn = Identity.get;
-    control.task_persistence_health = .ready;
+    control.history_writer.health = .ready;
     control.inbox.start(true);
     _ = try control.inbox.bind(0, .{ .server_id = "s", .service = @splat(3), .fingerprint = @splat('a') });
     const binding = control.inbox.binding;
@@ -7448,9 +9005,9 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     const workspace: product_control.TaskWorkspaceRequest = .{ .manual = .{ .workspace_id = wid, .expected_epoch = epoch } };
     const instance = try control.handoffInstance();
     // A background history write awaiting readback prevents handoff creation.
-    control.approval_history_unknown = @splat(23);
+    control.history_writer.background_unknown = @splat(23);
     try std.testing.expectError(error.TaskBusy, control.createHandoffTask(source, &instance, "busy", workspace, null, model, null, null, .manual));
-    control.approval_history_unknown = null;
+    control.history_writer.background_unknown = null;
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "TaskBusy", .origin = "internal" });
     persistence.result = .failed;
@@ -7459,9 +9016,17 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     persistence.store_on_outcome_unknown = true;
     persistence.result = .outcome_unknown;
     try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .manual));
-    try std.testing.expect(control.pending_handoff != null);
+    try std.testing.expect(control.history_writer.pending_handoff != null);
     try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.lookupHandoffReceipt(binding, source.account, &instance, "create-1"));
     persistence.result = .committed;
+    // The writer reads the handoff's write back by itself and the handoff
+    // completes then; no command reads it back. The readback runs on the
+    // approval lane and wakes Control when it is done.
+    var read_back = wakes.begin();
+    while (true) : (try read_back.next()) {
+        control.syncLifecycle();
+        if (control.history_writer.pending_handoff == null) break;
+    }
     const id = (try control.lookupHandoffReceipt(binding, source.account, &instance, "create-1")).?;
     persistence.result = .committed;
     const replay = try control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .manual);
@@ -7568,7 +9133,7 @@ test "Manual Task persistence failure keeps Product Task usable in memory" {
     var persistence: TaskPersistenceProbe = .{};
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -7580,23 +9145,23 @@ test "Manual Task persistence failure keeps Product Task usable in memory" {
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
     var projection_storage: [1]product_control.WorkspaceProjection = undefined;
-    const before = try workbench.copyWorkspaceProjections(&projection_storage);
+    const before = try control.copyWorkspaceProjections(&projection_storage);
     const recent_order = before[0].recent_order;
     const epoch = before[0].epoch;
 
     persistence.result = .failed;
-    const task_id = try workbench.createTaskForWorkspace(.{ .manual = .{
+    const task_id = try control.createTaskForWorkspace(.{ .manual = .{
         .workspace_id = workspace_id,
         .expected_epoch = epoch,
-    } }, workspace_id, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    const after = try workbench.copyWorkspaceProjections(&projection_storage);
+    } }, workspace_id, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    const after = try control.copyWorkspaceProjections(&projection_storage);
     try std.testing.expect(after[0].recent_order > recent_order);
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     var task_id_storage: [32]u8 = undefined;
     const task_id_json = try std.fmt.bufPrint(&task_id_storage, "\"id\":\"{d}\"", .{task_id});
     try std.testing.expect(std.mem.indexOf(u8, snapshot, task_id_json) != null);
@@ -7614,73 +9179,229 @@ test "Task model selection during a Run persists intent for the next explicit ad
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 3,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    installTwoModelCatalog(&workbench);
-    const id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const task = workbench.testTask(id).?;
+    defer control.deinit();
+    try installControlExecution(&control);
+    installTwoModelCatalog(&control);
+    const id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(id).?;
     const epoch = task.durable.binding_epoch;
     const profile = task.durable.permission_profile;
     fake_core.setSessionPlan(.controlled);
     var released = false;
     defer if (!released) fake_core.releaseControlled();
-    const first = try runPreparedTask(&workbench, id, .{ .text = "first frozen model" });
+    const first = try runPreparedTask(&control, id, .{ .text = "first frozen model" });
     try std.testing.expect(first != 0);
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
-    try std.testing.expectEqual(@as(u64, 2), try workbench.selectTaskModel(id, taskModelSelectionInput(&workbench, 1, "fixture-model-2")));
-    try std.testing.expectError(error.TaskModelMismatch, workbench.selectTaskModel(id, taskModelSelectionInput(&workbench, 1, "fixture-model")));
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+    try std.testing.expectEqual(@as(u64, 2), try control.selectTaskModel(id, taskModelSelectionInput(&control, 1, "fixture-model-2")));
+    try std.testing.expectError(error.TaskModelMismatch, control.selectTaskModel(id, taskModelSelectionInput(&control, 1, "fixture-model")));
     try expectFakeSessionModel(0, "fixture-model");
     try std.testing.expectEqualStrings("fixture-model", task.durable.runs[0].?.execution_model);
     fake_core.releaseControlled();
     released = true;
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
-        workbench.syncLifecycle();
+    var settled = beginControlWait(&control);
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    _ = try workbench.runTaskAtBinding(id, epoch, .{ .text = "explicit latest intent" });
+    _ = try control.runTaskAtBinding(id, epoch, .{ .text = "explicit latest intent" });
     var completed = false;
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        workbench.syncLifecycle();
+    var ended = beginControlWait(&control);
+    while (true) : (try ended.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
         if (task.durable.runs[1]) |*run| if (task_state.terminalPayload(run) != null) {
             completed = true;
             break;
         };
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expect(completed);
     try std.testing.expectEqualStrings("fixture-model", task.durable.runs[0].?.execution_model);
     try std.testing.expectEqualStrings("fixture-model-2", task.durable.runs[1].?.execution_model);
-    try std.testing.expectEqualStrings("fixture-model-2", (try workbench.task_runtime.testExecutionInput(id)).target.model);
+    try std.testing.expectEqualStrings("fixture-model-2", (try control.task_runtime.testExecutionInput(id)).target.model);
     try expectFakeSessionModel(0, "fixture-model-2");
     try std.testing.expectEqual(epoch, task.durable.binding_epoch);
     try std.testing.expectEqual(profile, task.durable.permission_profile);
     const order_before = task.durable.recent_order;
-    _ = try product_control.TestSupport.retryTaskSessionClose(&workbench, id);
+    _ = try product_control.TestSupport.retryTaskSessionClose(&control, id);
     try std.testing.expectEqual(order_before, task.durable.recent_order);
     var detached = false;
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        workbench.syncLifecycle();
+    var detaching = beginControlWait(&control);
+    while (true) : (try detaching.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
         if (task.runtime.attachment == .detached) {
             detached = true;
             break;
         }
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expect(detached);
-    try std.testing.expectEqual(@as(u64, 3), try workbench.selectTaskModel(id, taskModelSelectionInput(&workbench, 2, "fixture-model")));
+    try std.testing.expectEqual(@as(u64, 3), try control.selectTaskModel(id, taskModelSelectionInput(&control, 2, "fixture-model")));
     try std.testing.expectEqualStrings("fixture-model-2", task.durable.execution_model);
     try std.testing.expectEqualStrings("fixture-model", task.durable.model_intent.?.model_id);
     try std.testing.expect(task.runtime.attachment == .detached);
+}
+
+/// fixture-model offers three efforts and defaults to max; fixture-model-2
+/// offers none.
+fn installReasoningCatalog(control: *product_control.Runtime) !void {
+    const models = [_]models_contract.ModelView{
+        .{
+            .id = "fixture-model",
+            .display_name = "Fixture model",
+            .metadata = .{ .capabilities = .{ .image_input = false } },
+            .reasoning_effort = .{ .efforts = &.{ .low, .high, .max }, .selected = .max },
+        },
+        .{ .id = "fixture-model-2", .display_name = "Fixture model 2" },
+    };
+    try product_control.TestSupport.replaceMetaskCatalog(control, &models, "fixture-model");
+}
+
+fn waitTaskRunSettled(control: *product_control.Runtime, task_id: u64, index: usize) !void {
+    const task = control.testTask(task_id).?;
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.durable.runs[index]) |*run| if (task_state.terminalPayload(run) != null and
+            task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) return;
+    }
+}
+
+fn fakeSessionEffort(index: usize) ?[]const u8 {
+    return fake_core.sessions[index].reasoningEffort();
+}
+
+fn reasoningEffortUpdates() usize {
+    fake_core.lock();
+    defer fake_core.unlock();
+    return fake_core.reasoning_effort_updates;
+}
+
+test "a model's remembered reasoning effort reaches every Task's next Run on it" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"task.reasoning_effort_update_failed" };
+    var config = productControlConfiguration();
+    config.log_sink = records.sink();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 2,
+        .max_runs_per_task = 3,
+    }, config);
+    defer control.deinit();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(root, vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try installReasoningCatalog(&control);
+    const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    const first = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    const second = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+
+    // Never chosen: the Run still sets the effort, and asks for the default.
+    _ = try runPreparedTask(&control, first, .{ .text = "never chosen" });
+    try waitTaskRunSettled(&control, first, 0);
+    try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
+    try std.testing.expectEqual(@as(?[]const u8, null), fakeSessionEffort(0));
+
+    // Chosen while working in the first Task, it reaches the second Task's next Run.
+    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(model, .low));
+    _ = try runPreparedTask(&control, second, .{ .text = "after the choice" });
+    try waitTaskRunSettled(&control, second, 0);
+    try std.testing.expectEqualStrings("low", fakeSessionEffort(1).?);
+    // Every Run sets it, the same value included.
+    _ = try runPreparedTask(&control, first, .{ .text = "same choice" });
+    try waitTaskRunSettled(&control, first, 1);
+    _ = try runPreparedTask(&control, second, .{ .text = "same choice again" });
+    try waitTaskRunSettled(&control, second, 1);
+    try std.testing.expectEqual(@as(usize, 4), reasoningEffortUpdates());
+    try std.testing.expectEqualStrings("low", fakeSessionEffort(0).?);
+    try std.testing.expectEqualStrings("low", fakeSessionEffort(1).?);
+
+    // A model that offers no choice asks for its default.
+    _ = try control.selectTaskModel(second, taskModelSelectionInput(&control, 1, "fixture-model-2"));
+    _ = try runPreparedTask(&control, second, .{ .text = "other model" });
+    try waitTaskRunSettled(&control, second, 2);
+    try std.testing.expectEqual(@as(?[]const u8, null), fakeSessionEffort(1));
+
+    // A Session refusing the effort does not keep the message from running.
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+    fake_core.lock();
+    fake_core.forced_reasoning_effort_status = wire.STATUS_INVALID_ARGUMENT;
+    fake_core.unlock();
+    _ = try runPreparedTask(&control, first, .{ .text = "refused effort" });
+    try waitTaskRunSettled(&control, first, 2);
+    try std.testing.expect(task_state.terminalPayload(&control.testTask(first).?.durable.runs[2].?).?.outcome == .completed);
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"task.reasoning_effort_update_failed", .warn, .{ .task_id = first, .origin = "internal", .@"error" = "CoreCallFailed" });
+}
+
+test "a scheduled Task's Run uses the effort remembered for its model" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
+    defer automatic_root.deinit();
+    var schedule_support: TestScheduleSupport = .{};
+    var task_persistence: TaskPersistenceProbe = .{};
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = 1,
+        .max_scheduled_tasks = 1,
+        .max_runs_per_task = 1,
+    }, .{
+        .change_notifier = default_change_notifier,
+        .directories = .{ .testing_automatic_workspace_root = &automatic_root },
+        .schedule_timer = schedule_support.timer(),
+        .schedule_persistence = schedule_support.persistence(),
+        .schedule_notifier = schedule_support.notifier(),
+        .task_persistence = task_persistence.capability(),
+    });
+    defer control.deinit();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(root, vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try installReasoningCatalog(&control);
+    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(
+        .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" },
+        .high,
+    ));
+    const schedule_id = try control.createScheduledTask(.{
+        .title = "Morning summary",
+        .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
+        .approval_mode = .manual,
+        .input = "Summarize",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    const task_id = try control.runScheduledTaskNow(schedule_id, 1);
+    try waitTaskRunSettled(&control, task_id, 0);
+    try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
+    try std.testing.expectEqualStrings("high", fakeSessionEffort(0).?);
 }
 
 test "Task model selection save failure preserves installed execution and unknown blocks new admission" {
@@ -7703,7 +9424,7 @@ test "Task model selection save failure preserves installed execution and unknow
     {
         var configuration = productControlConfiguration();
         configuration.task_persistence = persistence.capability();
-        var workbench = try product_control.Runtime.init(
+        var control = try product_control.Runtime.init(
             std.testing.allocator,
             std.testing.io,
             runtime.runtimePort(),
@@ -7715,29 +9436,29 @@ test "Task model selection save failure preserves installed execution and unknow
             },
             configuration,
         );
-        defer workbench.deinit();
-        try installControlExecution(&workbench);
-        installTwoModelCatalog(&workbench);
-        const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-        const projection_before = workbench.projectionBytesForTest();
+        defer control.deinit();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        const projection_before = control.projectionBytesForTest();
         try expectFakeSessionModel(0, "fixture-model");
         persistence.result = .failed;
-        try std.testing.expectError(error.TaskPersistenceFailed, workbench.selectTaskModel(
+        try std.testing.expectError(error.TaskPersistenceFailed, control.selectTaskModel(
             task_id,
-            taskModelSelectionInput(&workbench, 1, "fixture-model-2"),
+            taskModelSelectionInput(&control, 1, "fixture-model-2"),
         ));
-        const after = try workbench.taskExecutionIdentity(task_id);
+        const after = try control.taskExecutionIdentity(task_id);
         try std.testing.expectEqualStrings("fixture-model", after.model);
         try expectFakeSessionModel(0, "fixture-model");
-        try std.testing.expectEqualStrings("fixture-model", workbench.testTaskConst(task_id).?.durable.model_intent.?.model_id);
-        try std.testing.expect(workbench.projectionBytesForTest() >= projection_before);
+        try std.testing.expectEqualStrings("fixture-model", control.testTaskConst(task_id).?.durable.model_intent.?.model_id);
+        try std.testing.expect(control.projectionBytesForTest() >= projection_before);
     }
 
     persistence.result = .committed;
     {
         var configuration = productControlConfiguration();
         configuration.task_persistence = persistence.capability();
-        var workbench = try product_control.Runtime.init(
+        var control = try product_control.Runtime.init(
             std.testing.allocator,
             std.testing.io,
             runtime.runtimePort(),
@@ -7749,22 +9470,22 @@ test "Task model selection save failure preserves installed execution and unknow
             },
             configuration,
         );
-        defer workbench.deinit();
-        try installControlExecution(&workbench);
-        installTwoModelCatalog(&workbench);
-        const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-        const projection_before = workbench.projectionBytesForTest();
+        defer control.deinit();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        const projection_before = control.projectionBytesForTest();
         persistence.result = .outcome_unknown;
-        try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, workbench.selectTaskModel(
+        try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.selectTaskModel(
             task_id,
-            taskModelSelectionInput(&workbench, 1, "fixture-model-2"),
+            taskModelSelectionInput(&control, 1, "fixture-model-2"),
         ));
-        const after = try workbench.taskExecutionIdentity(task_id);
+        const after = try control.taskExecutionIdentity(task_id);
         try std.testing.expectEqualStrings("fixture-model", after.model);
         try expectFakeSessionModel(0, "fixture-model");
-        try std.testing.expectEqualStrings("fixture-model-2", workbench.testTaskConst(task_id).?.durable.model_intent.?.model_id);
-        try std.testing.expect(workbench.projectionBytesForTest() >= projection_before);
-        try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, workbench.runTask(task_id, .{ .text = "must wait for canonical history" }));
+        try std.testing.expectEqualStrings("fixture-model-2", control.testTaskConst(task_id).?.durable.model_intent.?.model_id);
+        try std.testing.expect(control.projectionBytesForTest() >= projection_before);
+        try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.runTask(task_id, .{ .text = "must wait for canonical history" }));
     }
 }
 
@@ -7807,7 +9528,7 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
     );
     defer std.testing.allocator.free(persistence_storage);
     var persistence = TaskPersistenceProbe{ .storage = persistence_storage };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -7818,31 +9539,32 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
             .max_runs_per_task = 2,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .completion_factory = .{ .create_fn = fixture.createCompletion },
             .task_persistence = persistence.capability(),
             .checkpoint_store = .{ .file_store = &checkpoint_store },
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    _ = try workbench.openWorkspace(productControlTaskInput());
+    _ = try control.openWorkspace(productControlTaskInput());
     var user_projection_storage: [3]product_control.WorkspaceProjection = undefined;
-    const before = try workbench.copyWorkspaceProjections(&user_projection_storage);
+    const before = try control.copyWorkspaceProjections(&user_projection_storage);
     const manual_recent_order = before[0].recent_order;
 
-    const first_task = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    const first_workspace = try workbench.taskWorkspaceId(first_task);
+    const first_task = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    const first_workspace = try control.taskWorkspaceId(first_task);
     try std.testing.expectEqual(
         product_control.WorkspaceKind.automatic,
-        try workbench.workspaceKind(first_workspace),
+        try control.workspaceKind(first_workspace),
     );
     try std.testing.expectEqual(
         product_control.CatalogAvailability.unavailable,
-        (try workbench.taskCatalog(first_task)).availability,
+        (try control.taskCatalog(first_task)).availability,
     );
-    const after_first = try workbench.copyWorkspaceProjections(&user_projection_storage);
+    const after_first = try control.copyWorkspaceProjections(&user_projection_storage);
     try std.testing.expectEqual(@as(usize, 2), after_first.len);
     const projected_manual = for (after_first) |workspace| {
         if (workspace.kind == .manual) break workspace;
@@ -7853,7 +9575,7 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
     try std.testing.expectEqual(manual_recent_order, projected_manual.recent_order);
     try std.testing.expectEqual(first_workspace, projected_automatic.id);
     var automatic_snapshot_storage: [128 * 1024]u8 = undefined;
-    const automatic_snapshot = try workbench.writeAggregateFixture(
+    const automatic_snapshot = try control.writeAggregateFixture(
         &automatic_snapshot_storage,
     );
     try std.testing.expect(std.mem.indexOf(
@@ -7869,11 +9591,11 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
     try std.testing.expectEqual(@as(usize, 1), try directoryEntryCount(tmp.dir));
     try std.testing.expectError(
         error.WorkspaceUnavailable,
-        workbench.createTaskInWorkspace(first_workspace, try workbench.workspaceEpoch(first_workspace), try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null }),
+        control.createTaskInWorkspace(first_workspace, try control.workspaceEpoch(first_workspace), try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null }),
     );
     try std.testing.expectError(
         error.CatalogUnavailable,
-        workbench.runTask(first_task, .{ .skill = .{
+        control.runTask(first_task, .{ .skill = .{
             .skill_id = fixture.fixture_skill_id,
             .catalog_revision = fixture.fixture_catalog_revision,
             .selection_revision = 1,
@@ -7881,16 +9603,16 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
         } }),
     );
 
-    const second_task = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    const second_workspace = try workbench.taskWorkspaceId(second_task);
+    const second_task = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    const second_workspace = try control.taskWorkspaceId(second_task);
     try std.testing.expect(first_workspace != second_workspace);
     try std.testing.expectEqual(@as(usize, 2), try directoryEntryCount(tmp.dir));
 
-    try workbench.renameTask(second_task, "Preset title");
-    _ = try runPreparedTask(&workbench, second_task, .{ .text = "must not replace preset" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try control.renameTask(second_task, "Preset title");
+    _ = try runPreparedTask(&control, second_task, .{ .text = "must not replace preset" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     var preset_title_snapshot: [128 * 1024]u8 = undefined;
-    const preset_title_snapshot_bytes = try workbench.writeAggregateFixture(&preset_title_snapshot);
+    const preset_title_snapshot_bytes = try control.writeAggregateFixture(&preset_title_snapshot);
     try std.testing.expect(
         std.mem.indexOf(u8, preset_title_snapshot_bytes, "\"title\":\"Preset title\"") != null,
     );
@@ -7900,10 +9622,10 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
     var completion_released = false;
     defer if (!completion_released) fake_core.releaseCompletion();
     fake_core.setSessionPlan(.controlled);
-    _ = try runPreparedTask(&workbench, first_task, .{ .text = "automatic text run" });
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
+    _ = try runPreparedTask(&control, first_task, .{ .text = "automatic text run" });
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
     var provisional_title_snapshot: [128 * 1024]u8 = undefined;
-    const provisional_title_snapshot_bytes = try workbench.writeAggregateFixture(
+    const provisional_title_snapshot_bytes = try control.writeAggregateFixture(
         &provisional_title_snapshot,
     );
     try std.testing.expect(
@@ -7915,9 +9637,9 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
     );
     fake_core.releaseControlled();
     fake_core.waitCompletionEntered();
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     try waitHistoryNeedle(
-        &workbench,
+        &control,
         &persistence,
         "\"checkpoint_anchor\":\"available\"",
     );
@@ -7925,31 +9647,31 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
     const completion_requests = fake_core.completion_requests;
     fake_core.unlock();
     try std.testing.expectEqual(@as(usize, 1), completion_requests);
-    try waitSetTaskArchived(&workbench, first_task);
-    try workbench.deleteTask(first_task);
+    try waitSetTaskArchived(&control, first_task);
+    try control.deleteTask(first_task);
     var deleting_snapshot_storage: [128 * 1024]u8 = undefined;
-    const deleting_snapshot = try workbench.writeAggregateFixture(&deleting_snapshot_storage);
+    const deleting_snapshot = try control.writeAggregateFixture(&deleting_snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         deleting_snapshot,
         "\"deletionStatus\":\"deleting\"",
     ) != null);
-    try std.testing.expectEqual(first_workspace, try workbench.taskWorkspaceId(first_task));
+    try std.testing.expectEqual(first_workspace, try control.taskWorkspaceId(first_task));
     fake_core.releaseCompletion();
     completion_released = true;
-    try waitTaskDeleted(&workbench, first_task);
+    try waitTaskDeleted(&control, first_task);
     try std.testing.expectError(
         error.UnknownWorkspace,
-        workbench.workspaceEpoch(first_workspace),
+        control.workspaceEpoch(first_workspace),
     );
     try std.testing.expectEqual(@as(usize, 2), try directoryEntryCount(tmp.dir));
     try std.testing.expectEqual(
         product_control.WorkspaceKind.automatic,
-        try workbench.workspaceKind(second_workspace),
+        try control.workspaceKind(second_workspace),
     );
     try std.testing.expectEqual(
         product_control.CatalogAvailability.unavailable,
-        (try workbench.taskCatalog(second_task)).availability,
+        (try control.taskCatalog(second_task)).availability,
     );
 }
 
@@ -7974,7 +9696,7 @@ test "automatic Workspace creation rolls back record and empty directory on Sess
         root_storage[0..root_len],
     );
     defer automatic_root.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -7984,18 +9706,18 @@ test "automatic Workspace creation rolls back record and empty directory on Sess
             .max_tasks = 2,
             .max_runs_per_task = 1,
         },
-        .{ .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    _ = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const revision = workbench.currentRevision();
+    defer control.deinit();
+    try installControlExecution(&control);
+    _ = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const revision = control.currentRevision();
 
     try std.testing.expectError(
         error.SessionCapacity,
-        workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null }),
+        control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null }),
     );
-    try std.testing.expectEqual(revision, workbench.currentRevision());
+    try std.testing.expectEqual(revision, control.currentRevision());
     try std.testing.expectEqual(@as(usize, 0), try directoryEntryCount(tmp.dir));
 }
 
@@ -8009,7 +9731,13 @@ test "calendar schedule launches manual and timed Tasks through the same durable
 
 fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurrence, timed_outcome: enum { completed, failed }) !void {
     fake_core.reset();
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    var wakes: ControlWakes = .{};
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 2,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
@@ -8022,7 +9750,7 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
     defer automatic_root.deinit();
     var schedule: TestScheduleSupport = .{};
     var history: TaskPersistenceProbe = .{};
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 2,
@@ -8033,59 +9761,62 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
         .schedule_timer = schedule.timer(),
         .schedule_persistence = schedule.persistence(),
         .task_persistence = history.capability(),
+        .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
     });
-    defer workbench.deinit();
+    defer control.deinit();
     var vault: TaskModelsVault = .{};
     defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-    try workbench.startCustomProviders(root_storage[0..root_len], vault.port());
-    defer workbench.stopCustomProviders();
-    const probe = try configureTaskRebindTarget(&workbench);
-    try std.testing.expect(workbench.custom_providers.rememberPreference(probe.model).accepted);
-    workbench.setScheduleBackgroundAvailableNoFail(true);
-    const id = try workbench.createScheduledTask(.{
+    try control.startCustomProviders(root_storage[0..root_len], vault.port());
+    defer control.stopCustomProviders();
+    const probe = try configureTaskRebindTarget(&control);
+    try std.testing.expect(control.custom_providers.rememberPreference(probe.model).accepted);
+    control.setScheduleBackgroundAvailableNoFail(true);
+    const id = try control.createScheduledTask(.{
         .title = "Custom schedule",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Review work",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
-    try workbench.updateScheduledTask(id, 1, .{
+    try control.updateScheduledTask(id, 1, .{
         .title = "Updated custom schedule",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Review work",
         .recurrence = recurrence,
     });
-    const first = try workbench.runScheduledTaskNow(id, 2);
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        if (workbench.schedule.store.find(id).?.occurrences()[0].task_outcome == .completed) break;
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
+    const first = try control.runScheduledTaskNow(id, 2);
+    // The Run ends on its worker; its events and its end each wake Control.
+    var first_completed = wakes.begin();
+    while (true) : (try first_completed.next()) {
+        try control.drainAgentEvents();
+        if (control.schedule.store.find(id).?.occurrences()[0].task_outcome == .completed) break;
+    }
     if (recurrence == .calendar) {
         var snapshot_storage: [512 * 1024]u8 = undefined;
-        const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+        const snapshot = try control.writeAggregateFixture(&snapshot_storage);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"kind\":\"calendar\"") != null);
-        try std.testing.expectEqual(@as(u64, 2), try workbench.scheduledTaskEpoch(id));
+        try std.testing.expectEqual(@as(u64, 2), try control.scheduledTaskEpoch(id));
     }
-    const previous_order = workbench.testTaskConst(first).?.durable.recent_order;
+    const previous_order = control.testTaskConst(first).?.durable.recent_order;
     fake_core.setNextPlan(switch (timed_outcome) {
         .completed => .controlled,
         .failed => .model_error_controlled,
     });
     defer fake_core.releaseControlled();
     schedule.now = 2_000;
-    workbench.onScheduledTaskTimer();
-    const occurrence = workbench.schedule.store.find(id).?.last_occurrence.?;
+    control.onScheduledTaskTimer();
+    const occurrence = control.schedule.store.find(id).?.last_occurrence.?;
     try std.testing.expectEqual(@as(u64, 2_000), occurrence.planned_at_unix_seconds);
     try std.testing.expectEqual(@as(u64, 2), occurrence.task_id);
     try std.testing.expect(first != occurrence.task_id);
-    const timed = workbench.testTaskConst(occurrence.task_id).?;
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
+    const timed = control.testTaskConst(occurrence.task_id).?;
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
     const running_order = timed.durable.recent_order;
     fake_core.releaseControlled();
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
+    var timed_ended = wakes.begin();
+    while (true) : (try timed_ended.next()) {
+        try control.drainAgentEvents();
         if (task_state.productTerminalFacts(&timed.durable.runs[0].?)) |terminal| {
             try std.testing.expectEqual(switch (timed_outcome) {
                 .completed => task_state.RunOutcome.completed,
@@ -8093,14 +9824,13 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
             }, terminal.outcome);
             break;
         }
-        std.Thread.yield() catch {};
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(running_order + 1, timed.durable.recent_order);
     try std.testing.expectEqual(previous_order + 1, running_order);
     // The first Task was created, explicitly started with Run now, and completed.
     try std.testing.expectEqual(@as(u64, 3), previous_order);
     for ([_]u64{ first, occurrence.task_id }) |task_id| {
-        const execution = workbench.testTaskConst(task_id).?.runtime.executionConst().?;
+        const execution = control.testTaskConst(task_id).?.runtime.executionConst().?;
         try std.testing.expectEqualStrings("custom_provider:" ++ TaskModelsVault.slot, execution.provider_id);
         try std.testing.expectEqualStrings("other-model", execution.model);
         try std.testing.expectEqual(models_contract.Protocol.openai_responses, execution.protocol);
@@ -8148,7 +9878,7 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
     defer automatic_configuration.deinit();
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{};
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -8160,6 +9890,7 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{
                 .automatic_workspace_system_root = root_a_storage[0..root_a_len],
                 .automatic_workspace_configuration_store = &automatic_configuration,
@@ -8169,13 +9900,13 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
             .task_persistence = task_persistence.capability(),
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const default_schedule = try workbench.createScheduledTask(.{
+    const default_schedule = try control.createScheduledTask(.{
         .title = "Independent brief",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .full_access,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .full_access,
         .input = "Summarize current work",
         .recurrence = .{ .interval = .{
             .start_at_unix_seconds = 2_000,
@@ -8185,37 +9916,37 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
     const commits_before_rejection = schedule_support.commits;
     try std.testing.expectError(
         error.InvalidScheduledTaskInput,
-        workbench.createScheduledTask(.{
+        control.createScheduledTask(.{
             .title = "Empty schedule input",
-            .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-            .permission_profile = .approval_required,
+            .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+            .approval_mode = .manual,
             .input = "",
             .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
         }),
     );
     try std.testing.expectEqual(commits_before_rejection, schedule_support.commits);
 
-    const first_task = try workbench.runScheduledTaskNow(default_schedule, 1);
-    const first_workspace = try workbench.taskWorkspaceId(first_task);
+    const first_task = try control.runScheduledTaskNow(default_schedule, 1);
+    const first_workspace = try control.taskWorkspaceId(first_task);
     try std.testing.expectEqual(
         product_control.WorkspaceKind.automatic,
-        try workbench.workspaceKind(first_workspace),
+        try control.workspaceKind(first_workspace),
     );
-    try waitControlSnapshot(&workbench, "\"taskOutcome\":\"completed\"");
+    try waitControlSnapshot(&control, "\"taskOutcome\":\"completed\"");
     try std.testing.expectEqual(
         product_control.PermissionProfile.full_access,
-        try workbench.taskPermissionProfile(first_task),
+        try control.taskPermissionProfile(first_task),
     );
-    const root_generation = workbench.automaticWorkspaceRootConfiguration().generation;
-    try workbench.chooseAutomaticWorkspaceRoot(
+    const root_generation = control.automaticWorkspaceRootConfiguration().generation;
+    try control.chooseAutomaticWorkspaceRoot(
         root_generation,
         root_b_storage[0..root_b_len],
     );
 
-    try workbench.updateScheduledTask(default_schedule, 1, .{
+    try control.updateScheduledTask(default_schedule, 1, .{
         .title = "Independent brief",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Summarize current work",
         .recurrence = .{ .interval = .{
             .start_at_unix_seconds = 2_000,
@@ -8224,10 +9955,10 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
     });
     try std.testing.expectEqual(
         @as(u64, 2),
-        try workbench.scheduledTaskEpoch(default_schedule),
+        try control.scheduledTaskEpoch(default_schedule),
     );
     var updated_snapshot_storage: [128 * 1024]u8 = undefined;
-    const updated_snapshot = try workbench.writeAggregateFixture(&updated_snapshot_storage);
+    const updated_snapshot = try control.writeAggregateFixture(&updated_snapshot_storage);
     const schedules_offset = std.mem.indexOf(
         u8,
         updated_snapshot,
@@ -8243,7 +9974,7 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
         std.mem.indexOf(
             u8,
             updated_snapshot[schedules_offset..tasks_offset],
-            "\"permissionProfile\":\"approval_required\"",
+            "\"approvalMode\":\"manual\"",
         ) != null,
     );
     try std.testing.expect(
@@ -8254,24 +9985,24 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
         ) != null,
     );
 
-    const second_task = try workbench.runScheduledTaskNow(default_schedule, 2);
-    const second_workspace = try workbench.taskWorkspaceId(second_task);
+    const second_task = try control.runScheduledTaskNow(default_schedule, 2);
+    const second_workspace = try control.taskWorkspaceId(second_task);
     try std.testing.expect(first_task != second_task);
     try std.testing.expect(first_workspace != second_workspace);
     try std.testing.expectEqual(
         product_control.PermissionProfile.full_access,
-        try workbench.taskPermissionProfile(first_task),
+        try control.taskPermissionProfile(first_task),
     );
     try std.testing.expectEqual(
         product_control.PermissionProfile.approval_required,
-        try workbench.taskPermissionProfile(second_task),
+        try control.taskPermissionProfile(second_task),
     );
     try std.testing.expectEqual(
         product_control.WorkspaceKind.automatic,
-        try workbench.workspaceKind(second_workspace),
+        try control.workspaceKind(second_workspace),
     );
     var projection_storage: [2]product_control.WorkspaceProjection = undefined;
-    const projections = try workbench.copyWorkspaceProjections(
+    const projections = try control.copyWorkspaceProjections(
         &projection_storage,
     );
     try std.testing.expectEqual(@as(usize, 2), projections.len);
@@ -8303,7 +10034,7 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
     try std.testing.expectEqual(@as(usize, 1), try directoryEntryCount(root_a));
     try std.testing.expectEqual(@as(usize, 1), try directoryEntryCount(root_b));
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"target\"") == null);
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -8336,7 +10067,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{};
     var records: product_control.TestSupport.RunLog = .{};
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -8348,6 +10079,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .log_sink = records.sink(),
             .schedule_timer = schedule_support.timer(),
@@ -8355,35 +10087,35 @@ test "schedule rejection retains the automatic Task created before a full Run qu
             .task_persistence = task_persistence.capability(),
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const schedule_id = try workbench.createScheduledTask(.{
+    const schedule_id = try control.createScheduledTask(.{
         .title = "Queued brief",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Summarize current work",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
     fake_core.setNextPlan(.controlled);
     defer fake_core.releaseControlled();
-    const running_task = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    const queued_task = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    _ = try runPreparedTask(&workbench, running_task, .{ .text = "hold worker" });
+    const running_task = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    const queued_task = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    _ = try runPreparedTask(&control, running_task, .{ .text = "hold worker" });
     try waitControlSnapshot(
-        &workbench,
+        &control,
         "\"currentRunPhase\":\"running\"",
     );
-    _ = try runPreparedTask(&workbench, queued_task, .{ .text = "fill queue" });
+    _ = try runPreparedTask(&control, queued_task, .{ .text = "fill queue" });
 
     try std.testing.expectError(
         error.QueueFull,
-        workbench.runScheduledTaskNow(schedule_id, 1),
+        control.runScheduledTaskNow(schedule_id, 1),
     );
     try std.testing.expectEqual(7, records.count);
     try records.expect(0, .@"storage.opened", .info, .{ .store = "schedules", .migrations_applied = 0 });
     for ([_]u64{ running_task, queued_task, 3 }, 0..) |id, i| {
-        const run = &workbench.testTask(id).?.durable.runs[0].?;
+        const run = &control.testTask(id).?.durable.runs[0].?;
         try records.expect(i + 1, .@"run.started", .info, .{ .task_id = id, .run_id = run.id, .entry = "text", .run_generation = 1, .execution_generation = run.execution_generation, .model = .{ .id = run.execution_model, .protocol = @tagName(run.execution_protocol) }, .source = @tagName(run.model_error_source.?), .process_number = null, .permission_profile = @tagName(run.permission_profile), .attachment_count = 0 });
     }
     try records.expect(4, .@"run.finished", .@"error", .{ .task_id = 3, .outcome = "interrupted", .cause = "queue_capacity_failure", .interruption = "none", .origin = "internal" });
@@ -8391,7 +10123,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
     try records.expect(6, .@"schedule.needs_attention", .@"error", .{ .schedule_id = schedule_id, .reason = "capacity_reached", .origin = "internal" });
     try std.testing.expectEqual(@as(usize, 3), try directoryEntryCount(tmp.dir));
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
@@ -8421,7 +10153,7 @@ test "Workspace reauthorization reschedules the latest catalog query" {
         home,
     );
     defer skill_enablement_store.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -8432,39 +10164,40 @@ test "Workspace reauthorization reschedules the latest catalog query" {
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
     );
-    defer workbench.deinit();
+    defer control.deinit();
     defer fake_core.releaseCatalogQuery();
-    try installControlExecution(&workbench);
+    try installControlExecution(&control);
 
-    _ = try workbench.selectSkillScope(.management, .personal);
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        const personal = workbench.skillCatalog();
+    _ = try control.selectSkillScope(.management, .personal);
+    var personal_ready = beginControlWait(&control);
+    while (true) : (try personal_ready.next()) {
+        try control.drainAgentEvents();
+        const personal = control.skillCatalog();
         if (personal.availability == .ready or personal.availability == .degraded)
             break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-    } else return error.TestUnexpectedResult;
+    }
     fake_core.setCatalogPlan(.controlled);
 
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    try chooseWorkspaceSkills(&workbench, workspace_id);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    try chooseWorkspaceSkills(&control, workspace_id);
     fake_core.waitCatalogQueryEntered();
-    try workbench.removeWorkspace(workspace_id);
-    const reauthorized_id = try workbench.openWorkspace(productControlTaskInput());
+    try control.removeWorkspace(workspace_id);
+    const reauthorized_id = try control.openWorkspace(productControlTaskInput());
     try std.testing.expectEqual(workspace_id, reauthorized_id);
-    try chooseWorkspaceSkills(&workbench, workspace_id);
+    try chooseWorkspaceSkills(&control, workspace_id);
     try std.testing.expectEqual(
         product_control.CatalogAvailability.loading,
-        (try workbench.workspaceCatalog(workspace_id)).availability,
+        (try control.workspaceCatalog(workspace_id)).availability,
     );
 
     fake_core.setCatalogPlan(.healthy);
     fake_core.releaseCatalogQuery();
-    _ = try waitCatalogReady(&workbench, workspace_id);
+    _ = try waitCatalogReady(&control, workspace_id);
     fake_core.lock();
     const catalog_queries = fake_core.catalog_queries;
     const catalog_releases = fake_core.catalog_releases;
@@ -8495,7 +10228,7 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
         home,
     );
     defer skill_enablement_store.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -8506,18 +10239,19 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    const catalog = try waitCatalogReady(&workbench, workspace_id);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
     try std.testing.expectError(
         error.StaleCatalog,
-        workbench.createTaskInWorkspace(workspace_id, try workbench.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&workbench), "stale-revision", catalog.selection_revision, .{ .interactive = null }),
+        control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), "stale-revision", catalog.selection_revision, .{ .interactive = null }),
     );
     fake_core.lock();
     const sessions_before = fake_core.session_created;
@@ -8525,10 +10259,10 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
     try std.testing.expectEqual(@as(usize, 0), sessions_before);
 
     fake_core.setNextPlan(.stale_catalog);
-    const task_id = try workbench.createTaskInWorkspace(workspace_id, try workbench.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&workbench), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
     try std.testing.expectError(
         error.StaleCatalog,
-        workbench.runTask(task_id, .{ .skill = .{
+        control.runTask(task_id, .{ .skill = .{
             .skill_id = fixture.fixture_skill_id,
             .catalog_revision = "stale-revision",
             .selection_revision = catalog.selection_revision.?,
@@ -8540,18 +10274,18 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
     fake_core.unlock();
     try std.testing.expectEqual(@as(usize, 0), runs_before);
 
-    _ = try runPreparedTask(&workbench, task_id, .{ .skill = .{
+    _ = try runPreparedTask(&control, task_id, .{ .skill = .{
         .skill_id = fixture.fixture_skill_id,
         .catalog_revision = catalog.revision,
         .selection_revision = catalog.selection_revision.?,
         .argument_values = &.{},
     } });
     try waitControlSnapshot(
-        &workbench,
+        &control,
         "\"cause\":\"stale_catalog\"",
     );
 
-    workbench.shutdownExecutor();
+    control.shutdownExecutor();
     try runtime.shutdown();
     fake_core.lock();
     const catalog_releases = fake_core.catalog_releases;
@@ -8584,7 +10318,7 @@ test "Product Control refreshes an idle Task from committed policy after an enab
         home,
     );
     defer skill_enablement_store.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -8595,39 +10329,40 @@ test "Product Control refreshes an idle Task from committed policy after an enab
             .max_runs_per_task = 1,
         },
         .{
+            .change_notifier = default_change_notifier,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const workspace_id = try workbench.openWorkspace(productControlTaskInput());
-    try waitCatalogUnavailable(&workbench, workspace_id);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    try waitCatalogUnavailable(&control, workspace_id);
     fake_core.setNextPlan(.controlled);
-    const task_id = try workbench.createTaskInWorkspace(workspace_id, try workbench.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "hold refresh" });
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "hold refresh" });
     try waitControlSnapshot(
-        &workbench,
+        &control,
         "\"currentRunPhase\":\"running\"",
     );
     try std.testing.expectError(
         error.TaskBusy,
-        workbench.refreshTaskCatalog(
+        control.refreshTaskCatalog(
             task_id,
-            try workbench.taskBindingEpoch(task_id),
+            try control.taskBindingEpoch(task_id),
         ),
     );
     fake_core.releaseControlled();
     try waitControlSnapshot(
-        &workbench,
+        &control,
         "\"terminal\":{\"outcome\":\"completed\"",
     );
 
     fake_core.setCatalogPlan(.healthy);
-    const workspace_epoch = try workbench.workspaceEpoch(workspace_id);
-    try workbench.refreshWorkspaceCatalog(workspace_id, workspace_epoch);
-    _ = try waitCatalogReady(&workbench, workspace_id);
+    const workspace_epoch = try control.workspaceEpoch(workspace_id);
+    try control.refreshWorkspaceCatalog(workspace_id, workspace_epoch);
+    _ = try waitCatalogReady(&control, workspace_id);
     var persistence_dir = std.testing.tmpDir(.{});
     defer persistence_dir.cleanup();
     var blocked_dir = std.testing.tmpDir(.{});
@@ -8638,7 +10373,7 @@ test "Product Control refreshes an idle Task from committed policy after an enab
     const original_dir = skill_enablement_store.dir;
     defer skill_enablement_store.dir = original_dir;
     skill_enablement_store.dir = persistence_dir.dir;
-    const selection = try workbench.setSkillEnabled(.{
+    const selection = try control.setSkillEnabled(.{
         .scope = .{ .project = .{ .workspace_id = workspace_id, .expected_workspace_epoch = workspace_epoch } },
         .skill_policy_key = "review",
         .state = .disabled,
@@ -8653,19 +10388,19 @@ test "Product Control refreshes an idle Task from committed policy after an enab
         .expected_selection_revision = selection,
     };
     skill_enablement_store.dir = blocked_dir.dir;
-    try std.testing.expectError(error.WriteFailed, workbench.setSkillEnabled(enable));
+    try std.testing.expectError(error.WriteFailed, control.setSkillEnabled(enable));
     skill_enablement_store.dir = persistence_dir.dir;
-    try workbench.refreshWorkspaceCatalog(workspace_id, workspace_epoch);
-    const refreshed = try waitCatalogReady(&workbench, workspace_id);
+    try control.refreshWorkspaceCatalog(workspace_id, workspace_epoch);
+    const refreshed = try waitCatalogReady(&control, workspace_id);
     try std.testing.expectEqual(selection, refreshed.selection_revision.?);
     try std.testing.expect(!refreshed.skills[0].enabled);
-    try workbench.refreshTaskCatalog(
+    try control.refreshTaskCatalog(
         task_id,
-        try workbench.taskBindingEpoch(task_id),
+        try control.taskBindingEpoch(task_id),
     );
-    try std.testing.expect(!(try workbench.taskCatalog(task_id)).skills[0].enabled);
-    try std.testing.expectEqual(selection + 1, try workbench.setSkillEnabled(enable));
-    try std.testing.expect(!(try workbench.taskCatalog(task_id)).skills[0].enabled);
+    try std.testing.expect(!(try control.taskCatalog(task_id)).skills[0].enabled);
+    try std.testing.expectEqual(selection + 1, try control.setSkillEnabled(enable));
+    try std.testing.expect(!(try control.taskCatalog(task_id)).skills[0].enabled);
     fake_core.lock();
     const refreshes = fake_core.catalog_refreshes;
     fake_core.unlock();
@@ -8679,30 +10414,30 @@ test "Task deletion waits for a requested Session close before its worker starts
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    try workbench.setTaskArchived(task_id, true);
-    const task = workbench.testTask(task_id).?;
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    try control.setTaskArchived(task_id, true);
+    const task = control.testTask(task_id).?;
     var lease = try task.runtime.worker_leases.acquire();
     defer if (lease.isActive()) lease.deinit();
 
-    try workbench.deleteTask(task_id);
+    try control.deleteTask(task_id);
     try std.testing.expect(task.runtime.close_requested);
     try std.testing.expect(task.runtime.hasAttachedSession());
     try std.testing.expect(task.runtime.close_thread == null);
-    workbench.syncLifecycle();
-    workbench.syncLifecycle();
+    control.syncLifecycle();
+    control.syncLifecycle();
     try std.testing.expectEqual(.deleting, task.deletion);
     try std.testing.expect(task.runtime.close_requested);
     try std.testing.expect(task.runtime.close_thread == null);
 
     lease.deinit();
-    try waitTaskDeleted(&workbench, task_id);
+    try waitTaskDeleted(&control, task_id);
     fake_core.lock();
     const destroyed = fake_core.session_destroyed;
     fake_core.unlock();
@@ -8716,21 +10451,21 @@ test "Task deletion retries an off-thread Session release failure" {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .max_tasks = 2,
         .max_runs_per_task = 2,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    try workbench.setTaskArchived(task_id, true);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    try control.setTaskArchived(task_id, true);
     fake_core.failNextSessionDestroy();
-    try workbench.deleteTask(task_id);
-    try waitControlSnapshot(&workbench, "\"deletionStatus\":\"failed\"");
+    try control.deleteTask(task_id);
+    try waitControlSnapshot(&control, "\"deletionStatus\":\"failed\"");
 
-    try workbench.deleteTask(task_id);
-    try waitTaskDeleted(&workbench, task_id);
+    try control.deleteTask(task_id);
+    try waitTaskDeleted(&control, task_id);
     fake_core.lock();
     const destroyed = fake_core.session_destroyed;
     fake_core.unlock();
@@ -8752,7 +10487,7 @@ test "asynchronous Task deletion commit failure retains an unarchived record" {
     var persistence = TaskPersistenceProbe{ .storage = persistence_storage };
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -8764,17 +10499,17 @@ test "asynchronous Task deletion commit failure retains an unarchived record" {
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
     persistence.result = .failed;
-    try workbench.deleteTask(task_id);
-    try waitControlSnapshot(&workbench, "\"deletionStatus\":\"failed\"");
-    try std.testing.expect(!workbench.testTask(task_id).?.durable.archived);
+    try control.deleteTask(task_id);
+    try waitControlSnapshot(&control, "\"deletionStatus\":\"failed\"");
+    try std.testing.expect(!control.testTask(task_id).?.durable.archived);
     try std.testing.expectEqual(
         @as(u64, 1),
-        try workbench.taskBindingEpoch(task_id),
+        try control.taskBindingEpoch(task_id),
     );
 }
 
@@ -8823,19 +10558,19 @@ test "Task deletion releases an idle Session without blocking the caller" {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const run_id = try runPreparedTask(&workbench, task_id, .{ .text = "finish before deletion" });
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const run_id = try runPreparedTask(&control, task_id, .{ .text = "finish before deletion" });
     fake_core.waitRunEntered();
     _ = run_id;
-    try workbench.deleteTask(task_id);
-    try waitTaskDeleted(&workbench, task_id);
+    try control.deleteTask(task_id);
+    try waitTaskDeleted(&control, task_id);
     fake_core.lock();
     const abort_calls = fake_core.abort_calls;
     const destroyed = fake_core.session_destroyed;
@@ -8958,32 +10693,32 @@ test "Workspace removal interrupts live Runs without deleting Task history" {
     var records: product_control.TestSupport.RunLog = .{ .only = .@"run.stop_requested" };
     var configuration = productControlConfiguration();
     configuration.log_sink = records.sink();
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, configuration);
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const workspace_id = try workbench.taskWorkspaceId(task_id);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const workspace_id = try control.taskWorkspaceId(task_id);
     const run_id = try runPreparedTask(
-        &workbench,
+        &control,
         task_id,
         .{ .text = "stop when the workspace is removed" },
     );
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
 
-    try workbench.removeWorkspace(workspace_id);
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"interrupted\"");
+    try control.removeWorkspace(workspace_id);
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"interrupted\"");
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = task_id, .run_id = run_id, .reason = "session_close" });
-    try waitControlSnapshot(&workbench, "\"lifecycle\":\"open\"");
+    try waitControlSnapshot(&control, "\"lifecycle\":\"open\"");
 
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"tasks\":[{") != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"workspaceRoot\":") == null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"workspaces\":[]") != null);
@@ -8997,26 +10732,26 @@ test "Workspace removal failure remains a retryable Workspace fact" {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const workspace_id = try workbench.taskWorkspaceId(task_id);
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const workspace_id = try control.taskWorkspaceId(task_id);
     fake_core.failNextSessionDestroy();
-    try workbench.removeWorkspace(workspace_id);
+    try control.removeWorkspace(workspace_id);
     try waitControlSnapshot(
-        &workbench,
+        &control,
         "\"lastRemovalFailure\":\"task_close_failed\"",
     );
 
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
@@ -9032,40 +10767,40 @@ test "Product Control cancel of a completed Run is an idempotent no-op" {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
     const run_id = try runPreparedTask(
-        &workbench,
+        &control,
         task_id,
         .{ .text = "finish before cancel arrives" },
     );
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     // Terminal publication precedes automatic-title completion and lease release.
     // Observe quiescence before attributing any revision change to cancellation.
     // The worker releases its leases last and then wakes Control, which
     // publishes the release on its next lifecycle pass. Seen here only after
     // the last drain, that pass would be the one inside `cancel`, and its
     // revision not the cancellation's: the release is seen before a drain.
-    const task = workbench.testTask(task_id).?;
-    for (0..5000) |_| {
+    const task = control.testTask(task_id).?;
+    var retired = beginControlWait(&control);
+    while (true) : (try retired.next()) {
         const released = !task.runtime.worker_leases.hasLive();
-        try workbench.drainAgentEvents();
+        try control.drainAgentEvents();
         if (released and
             (task.durable.runs[0].?.execution == null or task.durable.runs[0].?.execution.?.automatic_title.state.load(.acquire) == .settled)) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.RunDidNotSettle;
-    const revision = workbench.currentRevision();
-    try workbench.cancel(task_id, run_id);
-    try std.testing.expectEqual(revision, workbench.currentRevision());
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    }
+    const revision = control.currentRevision();
+    try control.cancel(task_id, run_id);
+    try std.testing.expectEqual(revision, control.currentRevision());
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
 }
 
 fn readOperationClock(context: ?*anyopaque) ?u64 {
@@ -9093,7 +10828,7 @@ test "Product Control manual compact uses the active operation lane and appends 
     configuration.log_sink = records.sink();
     var clock_ms: u64 = 2000;
     configuration.run_clock = .{ .context = &clock_ms, .now_ms_fn = readOperationClock };
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -9106,42 +10841,42 @@ test "Product Control manual compact uses the active operation lane and appends 
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
     try std.testing.expectError(
         error.NoSuchRun,
-        workbench.compactTaskAtBinding(task_id, 1),
+        control.compactTaskAtBinding(task_id, 1),
     );
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "establish conversation" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    _ = try runPreparedTask(&control, task_id, .{ .text = "establish conversation" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
 
     // A compaction publishes `compacted` before its worker releases its
     // leases, and the third one has to grow the two-slot history, which waits
     // for every lease. Compact when the Task offers it, as a user would.
     const compact_offered = "\"compactBlocker\":null";
-    try waitControlSnapshot(&workbench, compact_offered);
-    const before_compact = workbench.testTask(task_id).?.durable.recent_order;
-    _ = try workbench.compactTaskAtBinding(task_id, 1);
-    try std.testing.expectEqual(before_compact, workbench.testTask(task_id).?.durable.recent_order);
+    try waitControlSnapshot(&control, compact_offered);
+    const before_compact = control.testTask(task_id).?.durable.recent_order;
+    _ = try control.compactTaskAtBinding(task_id, 1);
+    try std.testing.expectEqual(before_compact, control.testTask(task_id).?.durable.recent_order);
     clock_ms += 37;
-    try waitControlSnapshot(&workbench, "\"phase\":\"compacted\"");
-    try waitControlSnapshot(&workbench, compact_offered);
-    _ = try workbench.compactTaskAtBinding(task_id, 1);
+    try waitControlSnapshot(&control, "\"phase\":\"compacted\"");
+    try waitControlSnapshot(&control, compact_offered);
+    _ = try control.compactTaskAtBinding(task_id, 1);
     try waitTaskSnapshot(
-        &workbench,
+        &control,
         "\"operationId\":\"2\"",
         "\"phase\":\"compacted\"",
     );
-    try waitControlSnapshot(&workbench, compact_offered);
-    _ = try workbench.compactTaskAtBinding(task_id, 1);
-    try waitTaskSnapshot(&workbench, "\"operationId\":\"3\"", "\"phase\":\"compacted\"");
+    try waitControlSnapshot(&control, compact_offered);
+    _ = try control.compactTaskAtBinding(task_id, 1);
+    try waitTaskSnapshot(&control, "\"operationId\":\"3\"", "\"phase\":\"compacted\"");
 
     try std.testing.expectEqual(3, records.count);
     try records.expect(0, .@"task.compact_finished", .info, .{ .task_id = task_id, .compact_seq = 1, .phase = "compacted", .origin = null, .cause = null, .before_tokens = 100, .after_tokens = 40, .duration_ms = 37 });
     var storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&storage);
+    const snapshot = try control.writeAggregateFixture(&storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
@@ -9184,19 +10919,21 @@ const LeaseQuiescenceWakeProbe = struct {
 
 test "Product Control manual compact wakes Control after releasing its last worker lease" {
     fake_core.reset();
+    var probe: LeaseQuiescenceWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = LeaseQuiescenceWakeProbe.wake } };
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
     });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var probe: LeaseQuiescenceWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
     var configuration = productControlConfiguration();
-    configuration.change_notifier = .{ .context = &probe, .wake = LeaseQuiescenceWakeProbe.wake };
-    var workbench = try product_control.Runtime.init(
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -9208,31 +10945,31 @@ test "Product Control manual compact wakes Control after releasing its last work
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "establish conversation" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
-    const task = workbench.testTask(task_id).?;
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "establish conversation" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    const task = control.testTask(task_id).?;
+    var settled = wakes.begin();
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
         if (!task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.RunDidNotSettle;
+    }
 
     probe.leases.store(&task.runtime.worker_leases, .release);
-    _ = try workbench.compactTaskAtBinding(task_id, 1);
-    try waitControlSnapshot(&workbench, "\"phase\":\"compacted\"");
+    _ = try control.compactTaskAtBinding(task_id, 1);
+    try waitControlSnapshot(&control, "\"phase\":\"compacted\"");
     // The compaction publishes `compacted` while it still holds its leases.
     // What waits for them to go -- compacting into a full history, a queued
     // message, a poisoned close -- is decided on a lifecycle pass, and only
     // the worker knows when the last one goes.
-    for (0..5000) |_| {
-        try workbench.drainAgentEvents();
+    var quiescent = wakes.begin();
+    while (true) : (try quiescent.next()) {
+        try control.drainAgentEvents();
         if (probe.woke_quiescent.load(.acquire)) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.NoWakeAfterCompactReleasedLeases;
+    }
     try std.testing.expect(!task.runtime.worker_leases.hasLive());
 }
 
@@ -9258,7 +10995,7 @@ test "compact queue rejection persists a legal terminal record and returns its o
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -9271,28 +11008,28 @@ test "compact queue rejection persists a legal terminal record and returns its o
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const compact_task = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const blocking_task = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const queued_task = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, compact_task, .{ .text = "establish conversation" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    const compact_task = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const blocking_task = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const queued_task = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, compact_task, .{ .text = "establish conversation" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
 
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
     defer fake_core.releaseControlled();
-    _ = try runPreparedTask(&workbench, blocking_task, .{ .text = "hold worker" });
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
-    _ = try runPreparedTask(&workbench, queued_task, .{ .text = "fill queue" });
+    _ = try runPreparedTask(&control, blocking_task, .{ .text = "hold worker" });
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+    _ = try runPreparedTask(&control, queued_task, .{ .text = "fill queue" });
 
-    const operation_id = try workbench.compactTaskAtBinding(compact_task, 1);
+    const operation_id = try control.compactTaskAtBinding(compact_task, 1);
     try std.testing.expectEqual(@as(u64, 1), operation_id);
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.compact_finished", .@"error", .{ .task_id = compact_task, .compact_seq = operation_id, .phase = "failed", .cause = "resource_limit", .origin = "internal", .duration_ms = 0 });
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         snapshot,
@@ -9385,7 +11122,7 @@ test "Product Control compact cancellation and Task deletion wait for the Agent 
     var records: product_control.TestSupport.RunLog = .{ .only = .@"task.compact_finished" };
     var configuration = productControlConfiguration();
     configuration.log_sink = records.sink();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -9398,22 +11135,22 @@ test "Product Control compact cancellation and Task deletion wait for the Agent 
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "establish conversation" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "establish conversation" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
-    const operation_id = try workbench.compactTaskAtBinding(task_id, 1);
-    try waitControlSnapshot(&workbench, "\"phase\":\"compacting\"");
+    const operation_id = try control.compactTaskAtBinding(task_id, 1);
+    try waitControlSnapshot(&control, "\"phase\":\"compacting\"");
     try std.testing.expectError(
         error.TaskBusy,
-        workbench.runTask(task_id, .{ .text = "must wait" }),
+        control.runTask(task_id, .{ .text = "must wait" }),
     );
-    try workbench.deleteTask(task_id);
-    try waitTaskDeleted(&workbench, task_id);
+    try control.deleteTask(task_id);
+    try waitTaskDeleted(&control, task_id);
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.compact_finished", .info, .{ .task_id = task_id, .compact_seq = operation_id, .phase = "aborted", .cause = "user_cancel", .origin = "user" });
     fake_core.lock();
@@ -9433,7 +11170,7 @@ test "Product Control terminal compact result wins a too-late cancellation race"
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -9446,25 +11183,25 @@ test "Product Control terminal compact result wins a too-late cancellation race"
         },
         productControlConfiguration(),
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "establish conversation" });
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "establish conversation" });
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
     fake_core.forceNextCompactAbortStatus(wire.STATUS_TOO_LATE);
-    const operation_id = try workbench.compactTaskAtBinding(task_id, 1);
-    try waitControlSnapshot(&workbench, "\"phase\":\"compacting\"");
-    try workbench.cancelCompact(task_id, operation_id);
-    try waitControlSnapshot(&workbench, "\"phase\":\"stopping\"");
+    const operation_id = try control.compactTaskAtBinding(task_id, 1);
+    try waitControlSnapshot(&control, "\"phase\":\"compacting\"");
+    try control.cancelCompact(task_id, operation_id);
+    try waitControlSnapshot(&control, "\"phase\":\"stopping\"");
     fake_core.releaseControlled();
-    try waitControlSnapshot(&workbench, "\"phase\":\"compacted\"");
-    try waitControlSnapshot(&workbench, "\"activeOperation\":null");
+    try waitControlSnapshot(&control, "\"phase\":\"compacted\"");
+    try waitControlSnapshot(&control, "\"activeOperation\":null");
     try std.testing.expectError(
         error.NoSuchCompact,
-        workbench.cancelCompact(task_id, operation_id),
+        control.cancelCompact(task_id, operation_id),
     );
 }
 
@@ -9478,46 +11215,46 @@ test "Product Control coverage saves queued Run cancellation before and after th
     var persistence: CoverageCommitProbe = .{};
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 2,
         .max_runs_per_task = 2,
     }, configuration);
-    defer workbench.deinit();
+    defer control.deinit();
     defer persistence.record_id = 0;
     defer fake_core.releaseControlled();
-    try installControlExecution(&workbench);
-    const blocker_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const target_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const order_before = workbench.testTask(target_id).?.durable.recent_order;
-    try workbench.renameTask(target_id, "queued cancellation target");
-    try std.testing.expectEqual(order_before, workbench.testTask(target_id).?.durable.recent_order);
+    try installControlExecution(&control);
+    const blocker_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const target_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const order_before = control.testTask(target_id).?.durable.recent_order;
+    try control.renameTask(target_id, "queued cancellation target");
+    try std.testing.expectEqual(order_before, control.testTask(target_id).?.durable.recent_order);
     fake_core.setSessionPlan(.controlled);
-    _ = try runPreparedTask(&workbench, blocker_id, .{ .text = "occupy the worker" });
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
-    const run_id = try runPreparedTask(&workbench, target_id, .{ .text = "cancel while queued" });
-    const task = workbench.testTask(target_id).?;
+    _ = try runPreparedTask(&control, blocker_id, .{ .text = "occupy the worker" });
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+    const run_id = try runPreparedTask(&control, target_id, .{ .text = "cancel while queued" });
+    const task = control.testTask(target_id).?;
     const run = task_state.findRun(task.durable.runs, run_id).?;
-    persistence.watch(&workbench, target_id, run_id, false);
+    persistence.watch(&control, target_id, run_id, false);
     const queued_order = task.durable.recent_order;
-    try workbench.cancel(target_id, run_id);
+    try control.cancel(target_id, run_id);
     try std.testing.expectEqual(queued_order, task.durable.recent_order);
     try persistence.expect(0, "running", .pending);
     try std.testing.expect(run.terminal_observed);
     try std.testing.expect(!run.event_stream_finalized);
     try std.testing.expect(task_state.terminalPayload(run).?.exclude_on_product_terminal);
-    try std.testing.expect(workbench.task_persistence_health == .ready);
+    try std.testing.expect(control.history_writer.health == .ready);
     const commits_after_cancel = persistence.count;
-    try workbench.cancel(target_id, run_id);
+    try control.cancel(target_id, run_id);
     try std.testing.expectEqual(commits_after_cancel, persistence.count);
-    try workbench.drainAgentEvents();
+    try control.drainAgentEvents();
     try std.testing.expect(persistence.count > commits_after_cancel);
     try persistence.expect(persistence.count - 1, "cancelled", .excluded);
     try std.testing.expectEqual(queued_order, task.durable.recent_order);
     try std.testing.expect(run.event_stream_finalized);
     const commits_after_drain = persistence.count;
-    try workbench.drainAgentEvents();
+    try control.drainAgentEvents();
     try std.testing.expectEqual(commits_after_drain, persistence.count);
 }
 
@@ -9535,7 +11272,7 @@ test "Product Control coverage saves queued compact cancellation without enterin
     var persistence: CoverageCommitProbe = .{};
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -9548,23 +11285,23 @@ test "Product Control coverage saves queued compact cancellation without enterin
         },
         configuration,
     );
-    defer workbench.deinit();
+    defer control.deinit();
     defer persistence.record_id = 0;
-    try installControlExecution(&workbench);
+    try installControlExecution(&control);
 
-    const blocking_task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const compact_task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    try workbench.renameTask(blocking_task_id, "blocking target");
-    try workbench.renameTask(compact_task_id, "compact target");
-    _ = try runPreparedTask(&workbench, blocking_task_id, .{ .text = "first conversation" });
+    const blocking_task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const compact_task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    try control.renameTask(blocking_task_id, "blocking target");
+    try control.renameTask(compact_task_id, "compact target");
+    _ = try runPreparedTask(&control, blocking_task_id, .{ .text = "first conversation" });
     try waitTaskSnapshot(
-        &workbench,
+        &control,
         "\"title\":\"blocking target\"",
         "\"terminal\":{\"outcome\":\"completed\"",
     );
-    _ = try runPreparedTask(&workbench, compact_task_id, .{ .text = "second conversation" });
+    _ = try runPreparedTask(&control, compact_task_id, .{ .text = "second conversation" });
     try waitTaskSnapshot(
-        &workbench,
+        &control,
         "\"title\":\"compact target\"",
         "\"terminal\":{\"outcome\":\"completed\"",
     );
@@ -9572,20 +11309,20 @@ test "Product Control coverage saves queued compact cancellation without enterin
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
     const blocking_run_id = try runPreparedTask(
-        &workbench,
+        &control,
         blocking_task_id,
         .{ .text = "occupy the only worker" },
     );
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
-    const operation_id = try workbench.compactTaskAtBinding(compact_task_id, 1);
-    try waitControlSnapshot(&workbench, "\"phase\":\"queued\"");
-    persistence.watch(&workbench, compact_task_id, operation_id, true);
-    try workbench.cancelCompact(compact_task_id, operation_id);
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+    const operation_id = try control.compactTaskAtBinding(compact_task_id, 1);
+    try waitControlSnapshot(&control, "\"phase\":\"queued\"");
+    persistence.watch(&control, compact_task_id, operation_id, true);
+    try control.cancelCompact(compact_task_id, operation_id);
     try persistence.expect(0, "stopping", .pending);
     try std.testing.expect(persistence.count >= 2);
     try persistence.expect(persistence.count - 1, "aborted", .excluded);
-    try std.testing.expect(workbench.task_persistence_health == .ready);
-    try waitControlSnapshot(&workbench, "\"phase\":\"aborted\"");
+    try std.testing.expect(control.history_writer.health == .ready);
+    try waitControlSnapshot(&control, "\"phase\":\"aborted\"");
     fake_core.lock();
     const compact_calls = fake_core.compact_calls;
     const compact_abort_calls = fake_core.compact_abort_calls;
@@ -9593,50 +11330,51 @@ test "Product Control coverage saves queued compact cancellation without enterin
     try std.testing.expectEqual(@as(usize, 0), compact_calls);
     try std.testing.expectEqual(@as(usize, 0), compact_abort_calls);
 
-    try workbench.cancel(blocking_task_id, blocking_run_id);
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"cancelled\"");
+    try control.cancel(blocking_task_id, blocking_run_id);
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"cancelled\"");
 }
 
 fn expectWorkerFailureCoverage(compact_operation: bool) !void {
     fake_core.reset();
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    var gate: TerminalPublicationGate = .{};
+    var wakes: ControlWakes = .{ .also = .{ .context = &gate, .wake = TerminalPublicationGate.wake } };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2, .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady } });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
     var persistence: CoverageCommitProbe = .{};
-    var gate: TerminalPublicationGate = .{};
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
-    configuration.change_notifier = .{ .context = &gate, .wake = TerminalPublicationGate.wake };
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 2,
         .max_runs_per_task = 2,
         .max_compacts_per_task = 1,
     }, configuration);
-    defer workbench.deinit();
+    defer control.deinit();
     defer persistence.record_id = 0;
     defer gate.release();
     defer fake_core.releaseControlled();
-    try installControlExecution(&workbench);
-    const blocker_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const target_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    try workbench.renameTask(target_id, "worker failure target");
+    try installControlExecution(&control);
+    const blocker_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const target_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    try control.renameTask(target_id, "worker failure target");
     if (compact_operation) {
-        _ = try runPreparedTask(&workbench, target_id, .{ .text = "establish Conversation" });
-        try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+        _ = try runPreparedTask(&control, target_id, .{ .text = "establish Conversation" });
+        try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
     }
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
-    _ = try runPreparedTask(&workbench, blocker_id, .{ .text = "occupy the worker" });
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
+    _ = try runPreparedTask(&control, blocker_id, .{ .text = "occupy the worker" });
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
     const operation_id = if (compact_operation)
-        try workbench.compactTaskAtBinding(target_id, 1)
+        try control.compactTaskAtBinding(target_id, 1)
     else
-        try runPreparedTask(&workbench, target_id, .{ .text = "fail the worker handoff" });
-    const task = workbench.testTask(target_id).?;
+        try runPreparedTask(&control, target_id, .{ .text = "fail the worker handoff" });
+    const task = control.testTask(target_id).?;
     // Invalidate the Agent reservation before Executor claims the job. This
     // exercises the actual beginRunOutcome failure / executePreparedCompact
     // error branches, rather than a failed Core terminal result.
@@ -9698,15 +11436,15 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
         ));
         try std.testing.expect(terminal.exclude_on_product_terminal);
     }
-    persistence.watch(&workbench, target_id, operation_id, compact_operation);
+    persistence.watch(&control, target_id, operation_id, compact_operation);
     // Deliberately save before any lifecycle reconciliation. Production
     // publication and the real writer gate are both exercised here.
-    try product_control.TestSupport.commitTaskHistory(&workbench);
+    try product_control.TestSupport.commitTaskHistory(&control);
     try persistence.expect(0, if (compact_operation) "compacting" else "running", .pending);
-    try workbench.drainAgentEvents();
+    try control.drainAgentEvents();
     try std.testing.expect(persistence.count >= 2);
     try persistence.expect(persistence.count - 1, "failed", .excluded);
-    try std.testing.expect(workbench.task_persistence_health == .ready);
+    try std.testing.expect(control.history_writer.health == .ready);
     fake_core.lock();
     const run_calls_after = fake_core.run_calls;
     const compact_calls_after = fake_core.compact_calls;
@@ -9737,41 +11475,41 @@ test "a terminal diagnostic Core cut or encoded badly never stops history" {
         var persistence: TaskPersistenceProbe = .{};
         var configuration = productControlConfiguration();
         configuration.task_persistence = persistence.capability();
-        var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
             .max_tasks = 1,
             .max_runs_per_task = 2,
             .max_compacts_per_task = 1,
         }, configuration);
-        defer workbench.deinit();
-        try installControlExecution(&workbench);
-        const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-        const task = workbench.testTask(task_id).?;
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        const task = control.testTask(task_id).?;
         var diagnostic: []const u8 = undefined;
         var truncated: bool = undefined;
         if (compact_operation) {
-            _ = try runPreparedTask(&workbench, task_id, .{ .text = "establish Conversation" });
-            try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+            _ = try runPreparedTask(&control, task_id, .{ .text = "establish Conversation" });
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
             fake_core.diagnostic_text = text;
             fake_core.forceNextCompactStatus(wire.STATUS_CHECKPOINT_BUDGET_REQUIRED);
-            const operation_id = try workbench.compactTaskAtBinding(task_id, 1);
-            try waitControlSnapshot(&workbench, "\"phase\":\"failed\"");
+            const operation_id = try control.compactTaskAtBinding(task_id, 1);
+            try waitControlSnapshot(&control, "\"phase\":\"failed\"");
             const compact = task_state.findCompact(task.durable.compacts, operation_id).?;
             const terminal = task_state.compactTerminalPayload(compact).?;
             diagnostic = compact.terminal_diagnostic[0..terminal.diagnostic_len];
             truncated = terminal.diagnostic_truncated;
         } else {
             fake_core.diagnostic_text = text;
-            const run_id = try runPreparedTask(&workbench, task_id, .{ .text = "fail with a diagnostic" });
-            try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"failed\"");
+            const run_id = try runPreparedTask(&control, task_id, .{ .text = "fail with a diagnostic" });
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"failed\"");
             const run = task_state.findRun(task.durable.runs, run_id).?;
             const terminal = task_state.terminalPayload(run).?;
             diagnostic = run.terminal_diagnostic[0..terminal.diagnostic_len];
             truncated = terminal.diagnostic_truncated;
         }
-        try product_control.TestSupport.commitTaskHistory(&workbench);
-        try std.testing.expect(workbench.task_persistence_health == .ready);
+        try product_control.TestSupport.commitTaskHistory(&control);
+        try std.testing.expect(control.history_writer.health == .ready);
         try std.testing.expect(diagnostic.len != 0);
         try std.testing.expect(std.unicode.utf8ValidateSlice(diagnostic));
         try std.testing.expectEqual(text.len > 512, truncated);
@@ -9786,21 +11524,21 @@ test "Product Control shutdown terminates a waiting UI Run before joining worker
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "wait for shutdown" });
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"waiting_ui\"");
-    workbench.shutdownExecutor();
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"interrupted\"");
-    try waitControlSnapshot(&workbench, "\"continuationAvailable\":false");
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "wait for shutdown" });
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"waiting_ui\"");
+    control.shutdownExecutor();
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"interrupted\"");
+    try waitControlSnapshot(&control, "\"continuationAvailable\":false");
 }
 
 test "graceful shutdown checkpoints an interrupted Run and restart continues with the next id" {
@@ -10327,7 +12065,7 @@ test "poisoned Session closes and the same Task continues with a fresh Conversat
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = persistence.capability();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -10339,21 +12077,21 @@ test "poisoned Session closes and the same Task continues with a fresh Conversat
         },
         configuration,
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
     try std.testing.expectEqual(
         @as(u64, 1),
-        try runPreparedTask(&workbench, task_id, .{ .text = "poison this Session" }),
+        try runPreparedTask(&control, task_id, .{ .text = "poison this Session" }),
     );
     try waitTaskSnapshot(
-        &workbench,
+        &control,
         "\"id\":\"1\"",
         "\"conversationCoverage\":\"excluded\",\"phase\":\"failed\"",
     );
     try waitTaskSnapshot(
-        &workbench,
+        &control,
         "\"id\":\"1\"",
         "\"continuationRecoveryAvailable\":true",
     );
@@ -10362,21 +12100,21 @@ test "poisoned Session closes and the same Task continues with a fresh Conversat
     fake_core.unlock();
     try std.testing.expectEqual(@as(usize, 1), destroyed_after_poison);
 
-    _ = try workbench.restoreTaskConversation(
+    _ = try control.restoreTaskConversation(
         task_id,
-        try workbench.taskBindingEpoch(task_id),
+        try control.taskBindingEpoch(task_id),
     );
     try waitTaskSnapshot(
-        &workbench,
+        &control,
         "\"id\":\"1\"",
         "\"continuationAvailable\":true",
     );
     try std.testing.expectEqual(
         @as(u64, 2),
-        try runPreparedTask(&workbench, task_id, .{ .text = "continue the same Task" }),
+        try runPreparedTask(&control, task_id, .{ .text = "continue the same Task" }),
     );
     try waitTaskSnapshot(
-        &workbench,
+        &control,
         "\"id\":\"2\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"",
         "\"outcome\":\"completed\"",
     );
@@ -10554,23 +12292,23 @@ test "Product Control shutdown rejects new Task admission without creating produ
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, productControlConfiguration());
-    defer workbench.deinit();
+    defer control.deinit();
 
-    workbench.shutdownExecutor();
+    control.shutdownExecutor();
     try std.testing.expectError(
         error.ExecutorShuttingDown,
-        workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench)),
+        control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control)),
     );
-    try std.testing.expectEqual(@as(u64, 0), workbench.currentRevision());
+    try std.testing.expectEqual(@as(u64, 0), control.currentRevision());
 
     var snapshot_storage: [8192]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"tasks\":[]") != null);
 }
 
@@ -10582,28 +12320,28 @@ test "late event from a finalized Run is dropped and newer active work continues
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
         .max_tasks = 1,
         .max_runs_per_task = 2,
     }, productControlConfiguration());
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const task_id = try workbench.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&workbench));
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
     const first_run_id = try runPreparedTask(
-        &workbench,
+        &control,
         task_id,
         .{ .text = "finish first" },
     );
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
     fake_core.releaseControlled();
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
 
     fake_core.rearmControlled();
-    _ = try runPreparedTask(&workbench, task_id, .{ .text = "new active work" });
-    try waitControlSnapshot(&workbench, "\"currentRunPhase\":\"running\"");
+    _ = try runPreparedTask(&control, task_id, .{ .text = "new active work" });
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
 
     const encoded = "{\"text_chunk\":\"late\"}";
     var late_event = lifecycle.OwnedCoreEvent{
@@ -10615,15 +12353,15 @@ test "late event from a finalized Run is dropped and newer active work continues
         .allocator = std.testing.allocator,
     };
     defer late_event.deinit();
-    try workbench.applyEvent(&late_event);
-    try std.testing.expectEqual(@as(u64, 1), workbench.testLateTerminalEventCount());
+    try control.applyEvent(&late_event);
+    try std.testing.expectEqual(@as(u64, 1), control.testLateTerminalEventCount());
 
     var snapshot_storage: [128 * 1024]u8 = undefined;
-    const open_snapshot = try workbench.writeAggregateFixture(&snapshot_storage);
+    const open_snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, open_snapshot, "\"lifecycle\":\"open\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, open_snapshot, "\"currentRunPhase\":\"running\"") != null);
     fake_core.releaseControlled();
-    try waitControlSnapshot(&workbench, "\"terminal\":{\"outcome\":\"completed\"");
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
 }
 
 test "expanded text and file limits reach AgentCore intact and reject overflow before consumption" {
@@ -10649,7 +12387,7 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
     defer automatic_root.deinit();
     var attachment_store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, root_storage[0..root_len]);
     defer attachment_store.deinit();
-    var workbench = try product_control.Runtime.init(
+    var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
         runtime.runtimePort(),
@@ -10659,10 +12397,10 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
-        .{ .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
     const limits = product_control.Limits{};
     const text = try std.testing.allocator.alloc(u8, limits.max_user_message_bytes + 1);
@@ -10672,34 +12410,34 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
     defer std.testing.allocator.free(file);
     @memset(file, 'f');
     var descriptors: [8]product_control.AttachmentDescriptor = undefined;
-    try std.testing.expectError(error.FileTooLarge, workbench.stageAttachments(
+    try std.testing.expectError(error.FileTooLarge, control.stageAttachments(
         &.{.{ .display_name = "build.log", .bytes = file }},
         &descriptors,
     ));
     const candidates = [_]product_control.AttachmentCandidate{
         .{ .display_name = "build.log", .bytes = file[0 .. file.len - 1] },
     } ** 8;
-    const staged = try workbench.stageAttachments(&candidates, &descriptors);
+    const staged = try control.stageAttachments(&candidates, &descriptors);
     var ids: [8]u64 = undefined;
     for (staged, &ids) |descriptor, *id| {
         try std.testing.expect(descriptor.kind == .file);
         try std.testing.expectEqual(limits.max_attachment_file_bytes, descriptor.size_bytes);
         id.* = descriptor.id;
     }
-    const task_id = try workbench.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&workbench), null, null, .{ .interactive = null });
-    try std.testing.expectError(error.ProjectionCapacity, workbench.runTask(task_id, .{ .text = text }));
-    try std.testing.expectError(error.ProjectionCapacity, workbench.runTask(task_id, .{
+    const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+    try std.testing.expectError(error.ProjectionCapacity, control.runTask(task_id, .{ .text = text }));
+    try std.testing.expectError(error.ProjectionCapacity, control.runTask(task_id, .{
         .multimodal = .{ .text = text, .attachment_ids = &ids },
     }));
     // The Core receives bounded references, never the 800 MB of file bodies.
     fake_core.expected_multimodal_parts = null;
     fake_core.expected_multimodal_text = text[0 .. text.len - 1];
-    const run_id = try runPreparedTask(&workbench, task_id, .{ .multimodal = .{
+    const run_id = try runPreparedTask(&control, task_id, .{ .multimodal = .{
         .text = text[0 .. text.len - 1],
         .attachment_ids = &ids,
     } });
     var needle: [192]u8 = undefined;
-    try waitControlSnapshot(&workbench, try std.fmt.bufPrint(
+    try waitControlSnapshot(&control, try std.fmt.bufPrint(
         &needle,
         "\"id\":\"{d}\",\"conversationCoverage\":\"included\",\"phase\":\"completed\"",
         .{run_id},
@@ -10708,7 +12446,7 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
     try std.testing.expectEqual(@as(usize, 9), fake_core.multimodal_part_count);
     try std.testing.expectEqual(@as(usize, 8), fake_core.multimodal_reference_count);
     try std.testing.expect(fake_core.multimodal_prompt_bytes < limits.max_user_message_bytes + 8 * 8192);
-    for (ids) |id| try std.testing.expect(!workbench.releaseAttachment(id));
+    for (ids) |id| try std.testing.expect(!control.releaseAttachment(id));
 }
 
 test "approval mutation workers retain the same Session and historical Run permission facts" {
@@ -10754,10 +12492,10 @@ test "approval mutation workers retain the same Session and historical Run permi
             const ack = try control.setApprovalMode(task_id, target, epoch, prior_revision);
             try std.testing.expectEqual(prior_revision + 1, ack);
             try std.testing.expectEqual(prior_profile, task.durable.permission_profile);
-            for (0..2000) |_| {
+            var settled = beginControlWait(&control);
+            while (true) : (try settled.next()) {
                 control.syncLifecycle();
                 if (task.approval_change == null) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(task.approval_change == null);
             try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
@@ -10821,20 +12559,20 @@ test "approval mutation workers retain the same Session and historical Run permi
             try std.testing.expectEqual(.user, task.durable.ui_history[0].?.answered_by.?);
             // The summary arrives asynchronously via Core's provenance event; wait
             // for Product to consume that event before inspecting the durable audit.
-            for (0..2000) |_| {
+            var recorded = beginControlWait(&control);
+            while (true) : (try recorded.next()) {
                 try control.drainAgentEvents();
                 if (task.durable.ui_history[0].?.permission != null) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(task.durable.ui_history[0].?.permission != null);
             try std.testing.expectEqual(expected_generation, task.durable.ui_history[0].?.permission.?.policy_generation);
         }
         const old_checkpoint = task.durable.checkpoint.?.blob;
         const full_revision = try control.setApprovalMode(task_id, .full_access, epoch, task.durable.approval_revision);
-        for (0..2000) |_| {
+        var changed = beginControlWait(&control);
+        while (true) : (try changed.next()) {
             try control.drainAgentEvents();
             if (task.approval_change == null) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expectEqual(.verifying, task.approval_result.?.outcome);
         try std.testing.expectEqual(full_revision, task.durable.approval_revision);
@@ -10851,10 +12589,10 @@ test "approval mutation workers retain the same Session and historical Run permi
             try control.respondUi(task_id, manual_run, request_id, .{ .permission = .deny_once });
         }
         fake_core.releaseControlled();
-        for (0..2000) |_| {
+        var completed = beginControlWait(&control);
+        while (true) : (try completed.next()) {
             try control.drainAgentEvents();
             if (task.approval_result.?.outcome == .completed and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
         try std.testing.expectEqual(.completed, task_state.runPhase(&task.durable.runs[0].?));
@@ -10868,10 +12606,10 @@ test "approval mutation workers retain the same Session and historical Run permi
         const full_run = try runPreparedTask(&control, task_id, .{ .text = "execute under the committed full access mode" });
         // currentRunPhase projects active Runs only; completion is a durable
         // terminal fact on the creating Run, not an active snapshot phase.
-        for (0..2000) |_| {
+        var next_completed = beginControlWait(&control);
+        while (true) : (try next_completed.next()) {
             try control.drainAgentEvents();
             if (task_state.runPhase(&task.durable.runs[1].?) == .completed) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expectEqual(.completed, task_state.runPhase(&task.durable.runs[1].?));
         try std.testing.expect(full_run != manual_run);
@@ -10972,9 +12710,9 @@ test "approval Core refusal and export failure keep the old mode or restore its 
             };
             return error.TestUnexpectedResult;
         };
-        for (0..2000) |_| {
+        var baseline_ready = beginControlWait(&control);
+        while (true) : (try baseline_ready.next()) {
             if (baseline.completionReady()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(baseline.completionReady());
         try std.testing.expect(baseline.outcome == .checkpoint);
@@ -11002,10 +12740,10 @@ test "approval Core refusal and export failure keep the old mode or restore its 
             SyncFault.remaining.store(if (@import("builtin").os.tag == .windows) 2 else 3, .release);
         } else fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
         if (case.close_fails) fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR);
-        for (0..5000) |_| {
+        var changed = beginControlWait(&control);
+        while (true) : (try changed.next()) {
             control.syncLifecycle();
             if (task.approval_change == null) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(task.approval_change == null);
         try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
@@ -11110,12 +12848,14 @@ test "approval Core refusal and export failure keep the old mode or restore its 
 
 test "approval recovery owns restore before waiting input" {
     const Gate = struct {
-        entered: std.atomic.Value(bool) = .init(false),
+        claimed: std.atomic.Value(bool) = .init(false),
+        entered: fixture.Reached = .{},
         released: std.atomic.Value(bool) = .init(false),
 
         fn wait(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            if (self.entered.swap(true, .acq_rel)) return;
+            if (self.claimed.swap(true, .acq_rel)) return;
+            self.entered.mark();
             while (!self.released.load(.acquire))
                 std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
         }
@@ -11186,16 +12926,18 @@ test "approval recovery owns restore before waiting input" {
             // The last lease belongs to checkpoint postprocessing. Task folds
             // the poisoned disposition and starts close on the same turn that
             // releases it, while approval is still waiting.
-            for (0..5000) |_| {
+            var poisoned = beginControlWait(&control);
+            while (true) : (try poisoned.next()) {
                 if (old_run.checkpoint.state.load(.acquire) == .failure_ready and
                     task.runtime.worker_leases.liveCount() == 1) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.PoisonedCheckpointDidNotSettle;
-            for (0..5000) |_| {
+            }
+            // The close worker entering the gate wakes nobody.
+            var closing = beginControlWait(&control);
+            close_gate.entered.alsoEnds(&closing);
+            while (true) : (try closing.next()) {
                 try control.drainAgentEvents();
-                if (close_gate.entered.load(.acquire)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.PoisonedSessionDidNotStartClosing;
+                if (close_gate.entered.isMarked()) break;
+            }
             try std.testing.expectEqual(.cancelled, task_state.productTerminalFacts(old_run).?.outcome);
             try std.testing.expectEqual(.poisoned, old_run.checkpoint.session_disposition.?);
             try std.testing.expectEqual(.closing, std.meta.activeTag(task.runtime.attachment));
@@ -11203,18 +12945,19 @@ test "approval recovery owns restore before waiting input" {
             const baseline = for (control.task_runtime.approval_jobs) |entry| {
                 if (entry) |slot| if (slot.recipient.taskId() == task_id) break slot.job;
             } else return error.TestUnexpectedResult;
-            for (0..2000) |_| {
+            var baseline_ready = beginControlWait(&control);
+            while (true) : (try baseline_ready.next()) {
                 if (baseline.completionReady()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(baseline.completionReady() and baseline.outcome == .checkpoint);
             fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
-            for (0..5000) |_| {
+            var closing = beginControlWait(&control);
+            close_gate.entered.alsoEnds(&closing);
+            while (true) : (try closing.next()) {
                 control.syncLifecycle();
-                if (close_gate.entered.load(.acquire)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                if (close_gate.entered.isMarked()) break;
             }
-            try std.testing.expect(close_gate.entered.load(.acquire));
+            try std.testing.expect(close_gate.entered.isMarked());
             fake_core.setRestoredLogicalId(task.durable.checkpoint.?.session.logical_session_id);
         }
         try std.testing.expectEqualStrings(@tagName(phase), @tagName(task.approval_change.?.phase));
@@ -11226,23 +12969,20 @@ test "approval recovery owns restore before waiting input" {
         try std.testing.expectEqual(attempt_before, control.task_runtime.next_restore_attempt_id);
         if (phase == .waiting) {
             // A queued history write would mask the input admission window.
-            for (0..5000) |_| {
+            var history_settled = beginControlWait(&control);
+            while (true) : (try history_settled.next()) {
                 control.syncLifecycle();
-                if (!control.task_runtime.approvalHistoryWorkerActive() and !control.approval_history_dirty) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.DeferredHistoryDidNotSettle;
+                if (!control.task_runtime.approvalHistoryWorkerActive() and !control.history_writer.dirty) break;
+            }
             // Keep the admitted restore queued while checking who acquired it.
             try control.executor.enqueue(.{ .identity = &restore_gate, .context = &restore_gate, .execute_fn = Gate.wait, .cancel_fn = Gate.cancel });
-            for (0..2000) |_| {
-                if (restore_gate.entered.load(.acquire)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.RestoreGateDidNotStart;
+            try restore_gate.entered.wait();
         }
         close_gate.released.store(true, .release);
-        for (0..5000) |_| {
+        var restoring = beginControlWait(&control);
+        while (true) : (try restoring.next()) {
             control.syncLifecycle();
             if (task.runtime.active_operation == .restore or task.approval_change == null) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expectEqual(.restore, std.meta.activeTag(task.runtime.active_operation));
         try std.testing.expectEqual(.detached, std.meta.activeTag(task.runtime.attachment));
@@ -11252,7 +12992,8 @@ test "approval recovery owns restore before waiting input" {
         restore_gate.released.store(true, .release);
 
         const queued_run = completed: {
-            for (0..5000) |_| {
+            var queued_completed = beginControlWait(&control);
+            while (true) : (try queued_completed.next()) {
                 try control.drainAgentEvents();
                 control.syncLifecycle();
                 for (task.durable.runs) |*entry| if (entry.*) |*run| {
@@ -11264,9 +13005,7 @@ test "approval recovery owns restore before waiting input" {
                         break :completed run;
                     }
                 };
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
-            return error.TestUnexpectedResult;
         };
         try std.testing.expectEqual(attempt_before + 1, control.task_runtime.next_restore_attempt_id);
         try std.testing.expectEqual(revision, task.approval_result.?.revision);
@@ -11290,11 +13029,11 @@ test "approval recovery owns restore before waiting input" {
 
 test "approval fresh recovery stays queued and one failure never starts an implicit retry" {
     const Blocker = struct {
-        entered: std.atomic.Value(bool) = .init(false),
+        entered: fixture.Reached = .{},
         released: std.atomic.Value(bool) = .init(false),
         fn execute(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            self.entered.store(true, .release);
+            self.entered.mark();
             while (!self.released.load(.acquire)) std.Thread.yield() catch {};
         }
         fn cancel(_: *anyopaque) void {}
@@ -11338,11 +13077,7 @@ test "approval fresh recovery stays queued and one failure never starts an impli
     var blocker = Blocker{};
     defer blocker.released.store(true, .release);
     try control.executor.enqueue(.{ .identity = &blocker, .context = &blocker, .execute_fn = Blocker.execute, .cancel_fn = Blocker.cancel });
-    for (0..2000) |_| {
-        if (blocker.entered.load(.acquire)) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(blocker.entered.load(.acquire));
+    try blocker.entered.wait();
     _ = try control.setApprovalMode(task_id, .auto_review, epoch, 1);
     try std.testing.expectEqual(.restore, std.meta.activeTag(task.runtime.active_operation));
     const queued = task.runtime.restore_job orelse return error.TestUnexpectedResult;
@@ -11367,10 +13102,10 @@ test "approval fresh recovery stays queued and one failure never starts an impli
     // terminal for this request, even though the next create would succeed.
     fake_core.failNextSessionCreate();
     _ = try control.setApprovalMode(task_id, .auto_review, epoch, 1);
-    for (0..2000) |_| {
+    var changed = beginControlWait(&control);
+    while (true) : (try changed.next()) {
         control.syncLifecycle();
         if (task.approval_change == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(task.approval_change == null);
     try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
@@ -11382,10 +13117,10 @@ test "approval fresh recovery stays queued and one failure never starts an impli
 
     fake_core.setNextPlan(.immediate);
     _ = try control.setApprovalMode(task_id, .auto_review, epoch, 1);
-    for (0..2000) |_| {
+    var changed_again = beginControlWait(&control);
+    while (true) : (try changed_again.next()) {
         control.syncLifecycle();
         if (task.approval_change == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(task.approval_change == null);
     try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
@@ -11410,11 +13145,11 @@ test "approval fresh recovery stays queued and one failure never starts an impli
 test "recovery binding confirmation retains candidates and never writes on the main thread" {
     const Commit = product_task.DurableCommit;
     const Blocker = struct {
-        entered: std.atomic.Value(bool) = .init(false),
+        entered: fixture.Reached = .{},
         released: std.atomic.Value(bool) = .init(false),
         fn execute(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            self.entered.store(true, .release);
+            self.entered.mark();
             while (!self.released.load(.acquire)) std.Thread.yield() catch {};
         }
         fn cancel(_: *anyopaque) void {}
@@ -11432,9 +13167,9 @@ test "recovery binding confirmation retains candidates and never writes on the m
         recoveries: usize = 0,
         result: Commit,
         resolved: Commit,
-        entered: std.atomic.Value(bool) = .init(false),
+        entered: fixture.Reached = .{},
         released: std.atomic.Value(bool) = .init(false),
-        close_entered: std.atomic.Value(bool) = .init(false),
+        close_entered: fixture.Reached = .{},
         close_released: std.atomic.Value(bool) = .init(false),
         main_closes: std.atomic.Value(usize) = .init(0),
         close_calls: std.atomic.Value(usize) = .init(0),
@@ -11446,7 +13181,7 @@ test "recovery binding confirmation retains candidates and never writes on the m
                 _ = self.main_closes.fetchAdd(1, .acq_rel);
                 return;
             }
-            self.close_entered.store(true, .release);
+            self.close_entered.mark();
             while (self.hold_close and !self.close_released.load(.acquire)) std.Thread.yield() catch {};
         }
         fn save(context: ?*anyopaque, input: *product_task.history.Candidate) Commit {
@@ -11461,7 +13196,7 @@ test "recovery binding confirmation retains candidates and never writes on the m
                 if (self.worker_commits == 1) {
                     @memcpy(self.candidate[0..bytes.len], bytes);
                     self.candidate_len = bytes.len;
-                    self.entered.store(true, .release);
+                    self.entered.mark();
                     while (!self.released.load(.acquire)) std.Thread.yield() catch {};
                     if (self.result == .failed or (self.result == .outcome_unknown and self.resolved == .failed)) return self.result;
                     @memcpy(self.storage[0..bytes.len], bytes);
@@ -11603,9 +13338,9 @@ test "recovery binding confirmation retains candidates and never writes on the m
         try std.testing.expect(target_execution_generation > original_execution_generation);
         if (case.reject_model or case.cancel_candidate) {
             const restore = task.runtime.restore_job.?;
-            for (0..2000) |_| {
+            var restore_ready = beginControlWait(&control);
+            while (true) : (try restore_ready.next()) {
                 if (restore.completionReady()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(restore.completionReady());
             if (case.reject_model) {
@@ -11618,10 +13353,10 @@ test "recovery binding confirmation retains candidates and never writes on the m
             try std.testing.expectEqual(.owned, restore.outcome.candidate.binding.state());
             // The restore worker returns its owner without attempting destroy.
             try std.testing.expectEqual(@as(usize, 0), history.close_calls.load(.acquire));
-            for (0..2000) |_| {
+            var close_failed = beginControlWait(&control);
+            while (true) : (try close_failed.next()) {
                 control.syncLifecycle();
                 if (task.runtime.close_failed) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(task.runtime.restore_job == null);
             try std.testing.expect(task.runtime.close_failed);
@@ -11639,10 +13374,10 @@ test "recovery binding confirmation retains candidates and never writes on the m
             try std.testing.expectEqual(@as(usize, 0), history.worker_commits);
             try std.testing.expectEqual(main_commits, history.main_commits);
             try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
-            for (0..2000) |_| {
+            var detached = beginControlWait(&control);
+            while (true) : (try detached.next()) {
                 control.syncLifecycle();
                 if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expectEqual(.detached, std.meta.activeTag(task.runtime.attachment));
             try std.testing.expectEqual(@as(usize, 2), history.close_calls.load(.acquire));
@@ -11656,20 +13391,16 @@ test "recovery binding confirmation retains candidates and never writes on the m
         }
         if (case.cancel_binding) {
             const restore = task.runtime.restore_job.?;
-            for (0..2000) |_| {
+            var restore_ready = beginControlWait(&control);
+            while (true) : (try restore_ready.next()) {
                 if (restore.completionReady()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(restore.completionReady());
             try std.testing.expectEqual(.candidate, std.meta.activeTag(restore.outcome));
             var blocker = Blocker{};
             defer blocker.released.store(true, .release);
             try control.approval_executor.enqueue(.{ .identity = &blocker, .context = &blocker, .execute_fn = Blocker.execute, .cancel_fn = Blocker.cancel });
-            for (0..2000) |_| {
-                if (blocker.entered.load(.acquire)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            }
-            try std.testing.expect(blocker.entered.load(.acquire));
+            try blocker.entered.wait();
             control.syncLifecycle();
             const writer = queued: {
                 for (control.task_runtime.approval_jobs) |entry| if (entry) |slot| if (slot.recipient == .recovery and slot.recipient.recovery.attempt_id == attempt_id) break :queued slot.job;
@@ -11678,16 +13409,16 @@ test "recovery binding confirmation retains candidates and never writes on the m
             try std.testing.expectEqual(.queued, writer.state.load(.acquire));
             try std.testing.expect(control.approval_executor.cancel(writer));
             try std.testing.expectEqual(.cancelled, writer.outcome.failure.reason);
-            for (0..2000) |_| {
+            var closed = beginControlWait(&control);
+            while (true) : (try closed.next()) {
                 control.syncLifecycle();
                 if (task.runtime.restore_job == null and task.runtime.close_thread == null and !task.runtime.hasClosingSession()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(task.runtime.restore_job == null);
             try std.testing.expect(task.runtime.attachment == .detached);
             try std.testing.expect(!task.runtime.worker_leases.hasLive());
             try std.testing.expectEqual(.cancelled, task.runtime.last_restore_failure.?);
-            try std.testing.expectEqual(.ready, control.task_persistence_health);
+            try std.testing.expectEqual(.ready, control.history_writer.health);
             try std.testing.expectEqual(@as(u64, 1), task.durable.binding_epoch);
             try std.testing.expectEqual(original_execution_generation, task.durable.execution_generation);
             for (0..10) |_| control.syncLifecycle();
@@ -11697,12 +13428,14 @@ test "recovery binding confirmation retains candidates and never writes on the m
             try std.testing.expectEqual(@as(usize, 1), history.close_calls.load(.acquire));
             continue;
         }
-        for (0..2000) |_| {
+        // The approval lane's writer entering the store wakes nobody.
+        var writer_started = beginControlWait(&control);
+        history.entered.alsoEnds(&writer_started);
+        while (true) : (try writer_started.next()) {
             control.syncLifecycle();
-            if (history.entered.load(.acquire)) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            if (history.entered.isMarked()) break;
         }
-        try std.testing.expect(history.entered.load(.acquire));
+        try std.testing.expect(history.entered.isMarked());
         const restore = task.runtime.restore_job orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(attempt_id, restore.attempt.attempt_id);
         try std.testing.expectEqual(.pending, restore.binding_commit);
@@ -11717,30 +13450,30 @@ test "recovery binding confirmation retains candidates and never writes on the m
             // that writer finishes, its one wake must also release the waiter.
             _ = try control.restoreTaskConversation(id, 1);
             const waiter = control.testTask(id).?;
-            for (0..2000) |_| {
+            var waiter_ready = beginControlWait(&control);
+            while (true) : (try waiter_ready.next()) {
                 if (waiter.runtime.restore_job.?.completionReady()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.WaiterDidNotComplete;
+            }
             for (0..2000) |_| {
                 if (wake_loop.pending.load(.acquire) == 0) break;
                 try wake_loop.drain(&control);
             } else return error.WakesDidNotSettle;
             try std.testing.expectEqual(.not_started, waiter.runtime.restore_job.?.binding_commit);
             history.released.store(true, .release);
-            for (0..2000) |_| {
+            var writer_notified = wake_loop.beginWithoutPasses();
+            while (true) : (try writer_notified.next()) {
                 if (wake_loop.pending.load(.acquire) != 0) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.WriterDidNotNotify;
+            }
             try wake_loop.drain(&control);
             try std.testing.expect(task.runtime.restore_job == null);
             try std.testing.expect(!task.runtime.worker_leases.hasLive());
             if (waiter.runtime.restore_job) |waiting|
                 try std.testing.expect(waiting.binding_commit != .not_started);
-            for (0..2000) |_| {
+            var waiter_settled = wake_loop.begin();
+            while (true) : (try waiter_settled.next()) {
                 try wake_loop.drain(&control);
                 if (waiter.runtime.restore_job == null and waiter.runtime.close_thread == null) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            } else return error.WaiterDidNotSettle;
+            }
             try std.testing.expect(!waiter.runtime.worker_leases.hasLive());
             try std.testing.expectEqual(.none, waiter.runtime.active_operation);
             try std.testing.expectEqual(@as(u64, if (case.result == .committed) 2 else 1), waiter.durable.binding_epoch);
@@ -11757,9 +13490,9 @@ test "recovery binding confirmation retains candidates and never writes on the m
                     if (slot.recipient == .recovery and slot.recipient.recovery.attempt_id == attempt_id) break :pending slot.job;
                 return error.TestUnexpectedResult;
             };
-            for (0..2000) |_| {
+            var writer_ready = beginControlWait(&control);
+            while (true) : (try writer_ready.next()) {
                 if (writer.completionReady()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(writer.completionReady());
             // Application consumes the writer's one completion wake. No
@@ -11771,12 +13504,13 @@ test "recovery binding confirmation retains candidates and never writes on the m
             try std.testing.expectEqual(.none, task.runtime.active_operation);
         }
         if (case.hold_close) {
-            for (0..2000) |_| {
+            var close_started = beginControlWait(&control);
+            history.close_entered.alsoEnds(&close_started);
+            while (true) : (try close_started.next()) {
                 control.syncLifecycle();
-                if (history.close_entered.load(.acquire)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                if (history.close_entered.isMarked()) break;
             }
-            try std.testing.expect(history.close_entered.load(.acquire));
+            try std.testing.expect(history.close_entered.isMarked());
             try std.testing.expectEqual(@as(usize, 0), history.main_closes.load(.acquire));
             try std.testing.expect(task.runtime.close_thread != null);
             try std.testing.expect(task.runtime.hasClosingSession());
@@ -11794,24 +13528,24 @@ test "recovery binding confirmation retains candidates and never writes on the m
                     if (slot.recipient == .recovery and slot.recipient.recovery.attempt_id == attempt_id) break :pending slot.job;
                 return error.TestUnexpectedResult;
             };
-            for (0..2000) |_| {
+            var history_ready = beginControlWait(&control);
+            while (true) : (try history_ready.next()) {
                 if (history_job.completionReady()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(history_job.completionReady());
             // Skip normal publication; shutdown must consume a completed writer.
             control.shutdownExecutor();
-            for (0..2000) |_| {
+            var close_joined = beginControlWait(&control);
+            while (true) : (try close_joined.next()) {
                 control.syncLifecycle();
                 if (task.runtime.close_thread == null) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(task.runtime.restore_job == null);
             try std.testing.expect(!task.runtime.worker_leases.hasLive());
             try std.testing.expect(task.runtime.attachment == .detached);
             try std.testing.expectEqual(@as(u64, if (case.result == .committed) 2 else 1), task.durable.binding_epoch);
             if (case.result == .outcome_unknown) {
-                try std.testing.expectEqual(.outcome_unknown, control.task_persistence_health);
+                try std.testing.expectEqual(.outcome_unknown, control.history_writer.health);
                 try std.testing.expectEqual(main_commits, history.main_commits);
                 try std.testing.expectEqual(@as(usize, 1), history.worker_commits);
                 try std.testing.expectEqual(@as(usize, 0), history.resolutions);
@@ -11819,16 +13553,26 @@ test "recovery binding confirmation retains candidates and never writes on the m
             continue;
         }
         if (case.result == .outcome_unknown) {
-            for (0..2000) |_| {
+            var commit_unknown = beginControlWait(&control);
+            while (true) : (try commit_unknown.next()) {
                 control.syncLifecycle();
                 if (restore.binding_commit == .outcome_unknown) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expectEqual(.outcome_unknown, restore.binding_commit);
             const retained = restore.unknown_history orelse return error.TestUnexpectedResult;
+            // The writer reads the binding back once by itself. The readback
+            // stays unknown, the candidate stays, and the next readback waits
+            // for the writer's timer or the user.
+            var first_resolution = beginControlWait(&control);
+            while (true) : (try first_resolution.next()) {
+                control.syncLifecycle();
+                if (history.resolutions == 1 and !control.task_runtime.approvalHistoryWorkerActive()) break;
+            }
             for (0..10) |_| control.syncLifecycle();
             try std.testing.expectEqual(@as(usize, 1), history.worker_commits);
-            try std.testing.expectEqual(@as(usize, 0), history.resolutions);
+            try std.testing.expectEqual(@as(usize, 1), history.resolutions);
+            try std.testing.expectEqualSlices(u8, &retained, &restore.unknown_history.?);
+            try std.testing.expectEqual(.outcome_unknown, restore.binding_commit);
             var held = HeldExecutor{};
             const copy = retained;
             try control.task_runtime.queueRecoveryHistory(task_id, .{ .resolution = copy }, history.capability(null), .{ .context = &held, .enqueue_fn = HeldExecutor.enqueue, .cancel_fn = HeldExecutor.cancel }, .{ .notify_fn = Harness.wake });
@@ -11836,21 +13580,20 @@ test "recovery binding confirmation retains candidates and never writes on the m
             control.syncLifecycle();
             try std.testing.expectEqualSlices(u8, &retained, &restore.unknown_history.?);
             try std.testing.expectEqual(.outcome_unknown, restore.binding_commit);
-            for (0..2) |resolution| {
-                try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-                for (0..2000) |_| {
-                    control.syncLifecycle();
-                    if (history.resolutions == resolution + 1 and !control.task_runtime.approvalHistoryWorkerActive()) break;
-                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-                }
-                try std.testing.expectEqual(resolution + 1, history.resolutions);
-                if (resolution == 0) try std.testing.expectEqualSlices(u8, &retained, &restore.unknown_history.?);
+            // The user's "recover history" reads back at once; this readback
+            // decides.
+            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
+            var second_resolution = beginControlWait(&control);
+            while (true) : (try second_resolution.next()) {
+                control.syncLifecycle();
+                if (history.resolutions == 2 and !control.task_runtime.approvalHistoryWorkerActive()) break;
             }
+            try std.testing.expectEqual(@as(usize, 2), history.resolutions);
         }
-        for (0..2000) |_| {
+        var settled = beginControlWait(&control);
+        while (true) : (try settled.next()) {
             control.syncLifecycle();
             if (task.runtime.restore_job == null and task.runtime.close_thread == null and (!task.runtime.hasClosingSession() or task.runtime.close_failed) and !control.task_runtime.approvalHistoryBlocked()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(task.runtime.restore_job == null);
         try std.testing.expect(!task.runtime.worker_leases.hasLive());
@@ -11896,10 +13639,10 @@ test "recovery binding confirmation retains candidates and never writes on the m
         if (case.close_failure) {
             // The ordinary Host close action can retry; polling cannot.
             try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
-            for (0..2000) |_| {
+            var closed = beginControlWait(&control);
+            while (true) : (try closed.next()) {
                 control.syncLifecycle();
                 if (!task.runtime.hasClosingSession() and task.runtime.close_thread == null) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(task.runtime.attachment == .detached);
             try std.testing.expect(!task.runtime.discarding_restore);
@@ -11946,10 +13689,10 @@ test "approval delegation can change while the only Run worker waits for permiss
         const request_id = task.runtime.pending_ui_request_id;
         try std.testing.expect(request_id != 0);
         try std.testing.expectEqual(@as(u64, 2), try control.setApprovalMode(task_id, .auto_review, 1, 1));
-        for (0..2000) |_| {
+        var changed = beginControlWait(&control);
+        while (true) : (try changed.next()) {
             control.syncLifecycle();
             if (task.approval_change == null) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(task.approval_change == null);
         try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(task_id));
@@ -11966,10 +13709,10 @@ test "approval delegation can change while the only Run worker waits for permiss
         try std.testing.expect(!task.runtime.permission_review.matches(old_review));
         try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
         try std.testing.expectEqual(completed_before_manual, transport.exited.load(.acquire));
-        for (0..2000) |_| {
+        var changed_again = beginControlWait(&control);
+        while (true) : (try changed_again.next()) {
             control.syncLifecycle();
             if (task.approval_change == null) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(task.approval_change == null);
         try std.testing.expectEqual(.manual, try control.taskApprovalMode(task_id));
@@ -12134,9 +13877,9 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             for (control.task_runtime.approval_jobs) |entry| if (entry) |slot| if (slot.recipient.taskId() == task_id) break :pending slot.job;
             return error.TestUnexpectedResult;
         };
-        for (0..2000) |_| {
+        var baseline_ready = beginControlWait(&control);
+        while (true) : (try baseline_ready.next()) {
             if (baseline_job.completionReady()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(baseline_job.completionReady());
         try std.testing.expect(baseline_job.outcome == .checkpoint);
@@ -12149,10 +13892,10 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
         if (!case.candidate_is_canonical) fake_core.session_created = 0;
         fake_core.unlock();
         if (case.fault_baseline) {
-            for (0..5000) |_| {
+            var decided = beginControlWait(&control);
+            while (true) : (try decided.next()) {
                 control.syncLifecycle();
                 if (task.approval_change == null or task.approval_change.?.phase == .outcome_unknown) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             // Core cannot change until canonical metadata confirms the old
             // recovery point. Unknown readback is an explicit, read-only step.
@@ -12173,15 +13916,16 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
                 var source = try store.openVerified(baseline, &cancelled);
                 source.deinit();
                 try std.testing.expectError(error.TaskBusy, control.runTask(task_id, .{ .text = "unconfirmed baseline cannot execute" }));
+                // The writer reads the baseline back once by itself. It stays
+                // unknown, and the next readback waits for the writer's timer
+                // or the user.
+                var resolved = beginControlWait(&control);
+                while (true) : (try resolved.next()) {
+                    control.syncLifecycle();
+                    if (history.resolutions == 1 and !control.task_runtime.approvalJobFor(task_id)) break;
+                }
                 for (0..10) |_| control.syncLifecycle();
                 try std.testing.expectEqual(@as(usize, 1), history.mode_writes);
-                try std.testing.expectEqual(@as(usize, 0), history.resolutions);
-                try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-                for (0..2000) |_| {
-                    control.syncLifecycle();
-                    if (!control.task_runtime.approvalJobFor(task_id)) break;
-                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-                }
                 try std.testing.expectEqual(@as(usize, 1), history.resolutions);
                 try std.testing.expectEqualSlices(u8, &retained, &task.approval_change.?.unknown_history.?.token);
                 try std.testing.expectEqual(.outcome_unknown, task.approval_change.?.phase);
@@ -12190,10 +13934,10 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
                 fake_core.unlock();
                 try std.testing.expectEqual(@as(usize, 0), still_no_updates);
                 try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-                for (0..5000) |_| {
+                var changed = beginControlWait(&control);
+                while (true) : (try changed.next()) {
                     control.syncLifecycle();
                     if (task.approval_change == null) break;
-                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
                 }
                 try std.testing.expectEqual(@as(usize, 2), history.resolutions);
             }
@@ -12208,10 +13952,10 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             try std.testing.expectEqual(@as(usize, if (case.candidate_is_canonical) 2 else 1), history.mode_writes);
             try std.testing.expectEqual(@as(usize, 0), history.recoveries);
             try std.testing.expectEqual(main_writes, history.main_writes);
-            for (0..2000) |_| {
+            var cleaned = beginControlWait(&control);
+            while (true) : (try cleaned.next()) {
                 control.syncLifecycle();
                 if (!control.task_runtime.approval_cleanup_leases.hasLive()) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expect(!control.task_runtime.approval_cleanup_leases.hasLive());
             if (!case.candidate_is_canonical) {
@@ -12230,10 +13974,10 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             try std.testing.expectEqual(@as(usize, 0), runs);
             continue;
         }
-        for (0..5000) |_| {
+        var decided = beginControlWait(&control);
+        while (true) : (try decided.next()) {
             control.syncLifecycle();
             if (task.approval_change == null or task.approval_change.?.phase == .outcome_unknown) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         if (case.result == .outcome_unknown) {
             try std.testing.expect(task.approval_change != null);
@@ -12251,9 +13995,16 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             new_source.deinit();
             try std.testing.expectError(error.TaskBusy, control.runTask(task_id, .{ .text = "unknown mode cannot execute" }));
             const writes = history.mode_writes;
+            // The writer reads the mode back once by itself; it stays unknown.
+            var resolved = beginControlWait(&control);
+            while (true) : (try resolved.next()) {
+                control.syncLifecycle();
+                if (history.resolutions == 1 and !control.task_runtime.approvalJobFor(task_id)) break;
+            }
             for (0..10) |_| control.syncLifecycle();
             try std.testing.expectEqual(writes, history.mode_writes);
-            try std.testing.expectEqual(@as(usize, 0), history.resolutions);
+            try std.testing.expectEqual(@as(usize, 1), history.resolutions);
+            try std.testing.expectEqualSlices(u8, &retained, &task.approval_change.?.unknown_history.?.token);
             fake_core.lock();
             const premature_restores = fake_core.checkpoint_restores;
             fake_core.unlock();
@@ -12283,21 +14034,15 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
                 try std.testing.expectEqual(@as(u64, if (case.candidate_is_canonical) 2 else 1), saved.durable.approval_revision);
                 try std.testing.expect(!saved.runtime.hasAttachedSession());
             }
-            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-            for (0..2000) |_| {
-                control.syncLifecycle();
-                if (!control.task_runtime.approvalJobFor(task_id)) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            }
-            try std.testing.expectEqual(@as(usize, 1), history.resolutions);
             try std.testing.expectEqualSlices(u8, &retained, &task.approval_change.?.unknown_history.?.token);
             try std.testing.expectEqual(.outcome_unknown, task.approval_change.?.phase);
             try std.testing.expectEqual(writes, history.mode_writes);
+            // The user's "recover history" reads back at once; it decides.
             try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-            for (0..5000) |_| {
+            var changed = beginControlWait(&control);
+            while (true) : (try changed.next()) {
                 control.syncLifecycle();
                 if (task.approval_change == null) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expectEqual(@as(usize, 2), history.resolutions);
         }
@@ -12312,10 +14057,10 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
         try std.testing.expectEqual(@as(usize, 1), history.mode_writes);
         try std.testing.expectEqual(@as(usize, 0), history.recoveries);
         try std.testing.expectEqual(main_writes, history.main_writes);
-        for (0..2000) |_| {
+        var cleaned = beginControlWait(&control);
+        while (true) : (try cleaned.next()) {
             control.syncLifecycle();
             if (!control.task_runtime.approval_cleanup_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(!control.task_runtime.approval_cleanup_leases.hasLive());
         if (!case.candidate_is_canonical) {
@@ -12369,7 +14114,8 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
 }
 
 fn settleInputScenario(scenario: *ReviewScenario) !void {
-    for (0..5000) |_| {
+    var wait = beginControlWait(&scenario.control);
+    while (true) : (try wait.next()) {
         try scenario.control.drainAgentEvents();
         const task = scenario.control.testTask(scenario.task_id).?;
         // Retiring the source worker can precede event/checkpoint finalization.
@@ -12377,9 +14123,7 @@ fn settleInputScenario(scenario: *ReviewScenario) !void {
         if (!task.runtime.worker_leases.hasLive() and task.runtime.active_operation == .none and
             !scenario.control.task_runtime.hasInputContinuation(scenario.task_id) and
             scenario.control.task_runtime.inputAction(scenario.task_id) == .none) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
 fn findSubmission(task: *task_state.Task, operation_id: []const u8) ?*task_state.InputSubmission {
@@ -12662,7 +14406,8 @@ test "active input accepted during review prevents automatic allow but not manua
     fake_core.releaseControlled();
     // Observe the successor's permission request before cancelling it: this
     // fake Core does not suppress a new callback after a pre-callback abort.
-    for (0..5000) |_| {
+    var requested = beginControlWait(&scenario.control);
+    while (true) : (try requested.next()) {
         try scenario.control.drainAgentEvents();
         if (task.durable.runs[1]) |next| {
             if (task.runtime.pending_ui_request_id != 0) {
@@ -12670,7 +14415,6 @@ test "active input accepted during review prevents automatic allow but not manua
                 break;
             }
         }
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try settleInputScenario(scenario);
     try std.testing.expectEqual(.transferred, task.durable.runs[0].?.additional_inputs[0].?.state);
@@ -12803,10 +14547,10 @@ test "active input terminal reservation rejects competing sends and a late Stop 
     var lease = try task.runtime.worker_leases.acquire();
     defer if (lease.isActive()) lease.deinit();
     fake_core.releaseControlled();
-    for (0..5000) |_| {
+    var continuation = beginControlWait(&scenario.control);
+    while (true) : (try continuation.next()) {
         try scenario.control.drainAgentEvents();
         if (source.input_continuation_pending) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(source.input_continuation_pending);
     try std.testing.expect(task.runtime.active_operation == .none);
@@ -12881,7 +14625,7 @@ test "active input Schedule confirmation precedes transfer and failed confirmati
         const schedule_id = try scenario.control.createScheduledTask(.{
             .title = "source occurrence",
             .model_selection = try product_control.TestSupport.fixtureModelSelection(&scenario.control),
-            .permission_profile = .approval_required,
+            .approval_mode = .manual,
             .input = "source input",
             .recurrence = .{ .once = .{ .at_unix_seconds = 2000 } },
         });
@@ -12933,10 +14677,10 @@ test "active input terminal reservation obeys accepted archive approval and work
         var lease = try task.runtime.worker_leases.acquire();
         defer if (lease.isActive()) lease.deinit();
         fake_core.releaseControlled();
-        for (0..5000) |_| {
+        var continuation = beginControlWait(&scenario.control);
+        while (true) : (try continuation.next()) {
             try scenario.control.drainAgentEvents();
             if (source.input_continuation_pending) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expect(source.input_continuation_pending);
         switch (action) {
@@ -12975,28 +14719,26 @@ fn approvalStateApplies(state: ApprovalRunState, from: product_control.ApprovalM
 
 fn settleApprovalChange(scenario: *ReviewScenario) !void {
     const task = scenario.control.testTask(scenario.task_id).?;
-    for (0..5000) |_| {
+    var wait = beginControlWait(&scenario.control);
+    while (true) : (try wait.next()) {
         try scenario.control.drainAgentEvents();
         scenario.control.syncLifecycle();
         if (task.approval_change == null) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
 /// Drains Agent events and Control lifecycle until the Task has no work left.
 fn settleApprovalScenario(scenario: *ReviewScenario) !void {
     const task = scenario.control.testTask(scenario.task_id).?;
-    for (0..5000) |_| {
+    var wait = beginControlWait(&scenario.control);
+    while (true) : (try wait.next()) {
         try scenario.control.drainAgentEvents();
         scenario.control.syncLifecycle();
         if (!task.runtime.worker_leases.hasLive() and task.runtime.active_operation == .none and
             task.approval_change == null and
             !scenario.control.task_runtime.hasInputContinuation(scenario.task_id) and
             scenario.control.task_runtime.inputAction(scenario.task_id) == .none) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 
 test "an approval mode change acts on its declared impact in every Run state" {
@@ -13065,14 +14807,15 @@ test "an approval mode change acts on its declared impact in every Run state" {
             if (state == .waiting_ui and transition.from == .full_access and transition.to == .auto_review) {
                 try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
                 try std.testing.expect(source.prior_policy_request_id == task.runtime.pending_ui_request_id);
-                try std.testing.expect(!transport.entered.load(.acquire));
+                try std.testing.expect(!transport.entered.isMarked());
             }
             transport.released.store(true, .release);
             // A request the change handed back to the user keeps the untouched
             // Run waiting; answer it so the Run can finish.
             if (task.runtime.pending_ui_request_id != 0) {
                 var answered = false;
-                for (0..5000) |_| {
+                var answer = beginControlWait(&scenario.control);
+                while (true) : (try answer.next()) {
                     try scenario.control.drainAgentEvents();
                     scenario.control.syncLifecycle();
                     const request_id = task.runtime.pending_ui_request_id;
@@ -13084,7 +14827,6 @@ test "an approval mode change acts on its declared impact in every Run state" {
                         answered = true;
                         break;
                     } else |_| {}
-                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
                 }
                 try std.testing.expect(answered);
             }
@@ -13170,11 +14912,11 @@ fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
     };
     for (changes, 0..) |mode, index| {
         revision = try first.setApprovalMode(id, mode, task.durable.binding_epoch, revision);
-        for (0..5000) |_| {
+        var verifying = beginControlWait(&first);
+        while (true) : (try verifying.next()) {
             try first.drainAgentEvents();
             first.syncLifecycle();
             if (task.durable.approval_revision == revision and task.approval_result != null and task.approval_result.?.outcome == .verifying) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expectEqual(revision, task.durable.approval_revision);
         if (case == .single_switch) continue;
@@ -13217,11 +14959,11 @@ fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
     fake_core.reject_restore_rule_refresh = case == .refresh_failure;
     fake_core.unlock();
     _ = try restored.restoreTaskConversation(id, saved.durable.binding_epoch);
-    for (0..5000) |_| {
+    var saved_settled = beginControlWait(&restored);
+    while (true) : (try saved_settled.next()) {
         try restored.drainAgentEvents();
         restored.syncLifecycle();
         if (saved.runtime.restore_job == null and !saved.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     if (case == .refresh_failure) {
         try std.testing.expect(!saved.runtime.hasAttachedSession());
@@ -13415,10 +15157,10 @@ test "active input accepted target remains transferred when Executor enqueue fai
     var lease = try task.runtime.worker_leases.acquire();
     defer if (lease.isActive()) lease.deinit();
     fake_core.releaseControlled();
-    for (0..5000) |_| {
+    var continuation = beginControlWait(&scenario.control);
+    while (true) : (try continuation.next()) {
         try scenario.control.drainAgentEvents();
         if (source.input_continuation_pending) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(source.input_continuation_pending);
     scenario.control.executor.shutdown();
@@ -13476,9 +15218,9 @@ test "checkpoint health follows execution terminal in either completion order" {
         }
         fake_core.releaseCheckpointExport();
         if (!terminal_first) {
-            for (0..5000) |_| {
+            var checkpoint_failed = beginControlWait(&scenario.control);
+            while (true) : (try checkpoint_failed.next()) {
                 if (run.checkpoint.state.load(.acquire) == .failure_ready) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expectEqual(.failure_ready, run.checkpoint.state.load(.acquire));
             try std.testing.expect(!run.terminal_observed);
@@ -13691,9 +15433,9 @@ test "ProductDelivery reads do not advance worker lifecycle" {
         const task = control.testTask(scenario.task_id).?;
         const run = &task.durable.runs[0].?;
         fake_core.releaseControlled();
-        for (0..5000) |_| {
+        var published = beginControlWait(&scenario.control);
+        while (true) : (try published.next()) {
             if (run.terminal_publication.load(.acquire) == .published) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
         try std.testing.expectEqual(.published, run.terminal_publication.load(.acquire));
         const before_revision = control.revision;
@@ -13784,15 +15526,7 @@ test "Task message acceptance during title cleanup remains stoppable and preserv
     var title_released = false;
     defer if (!title_released) fake_core.releaseCompletion();
     fake_core.releaseControlled();
-    var title_entered = false;
-    for (0..5000) |_| {
-        fake_core.lock();
-        title_entered = fake_core.completion_entered;
-        fake_core.unlock();
-        if (title_entered) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(title_entered);
+    fake_core.waitCompletionEntered();
     try waitControlSnapshot(&scenario.control, "\"terminal\":{\"outcome\":\"completed\"");
     const task = scenario.control.testTask(scenario.task_id).?;
     try std.testing.expect(task.runtime.active_operation == .none);
@@ -13830,11 +15564,11 @@ test "Task message acceptance during title cleanup remains stoppable and preserv
     fake_core.releaseCompletion();
     title_released = true;
     try settleInputScenario(scenario);
-    for (0..5000) |_| {
+    var executions_released = beginControlWait(&scenario.control);
+    while (true) : (try executions_released.next()) {
         try scenario.control.drainAgentEvents();
         if (task.durable.runs[0].?.execution == null and task.durable.runs[1].?.execution == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.RunExecutionNotReclaimed;
+    }
     try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
     try std.testing.expect(fake_core.run_text_matches);
     try std.testing.expectEqualStrings("after-stop", task.durable.runs[1].?.submission.?.operationId());
@@ -13896,6 +15630,464 @@ const ImageAdmissionProbe = struct {
         @panic("this Product lifecycle scenario must not execute image effects");
     }
 };
+
+/// Every history candidate the writer captures, read for one value.
+const CapturedHistory = struct {
+    secret: []const u8,
+    commits: usize = 0,
+    exposed: usize = 0,
+
+    fn commit(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        input.token = @splat(29);
+        const bytes = product_task.history.encodeAlloc(std.testing.allocator, input.value, input.preserved, product_control.persistenceLimits(.{}, 16)) catch return .failed;
+        defer std.testing.allocator.free(bytes);
+        self.commits += 1;
+        if (std.mem.indexOf(u8, bytes, self.secret) != null) self.exposed += 1;
+        return .committed;
+    }
+
+    fn resolve(_: ?*anyopaque, _: product_task.history.CommitToken) product_task.history.Commit {
+        return .committed;
+    }
+
+    fn capability(self: *@This()) product_task.history.Capability {
+        return .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = commit, .resolve_commit_fn = resolve, .recover_fn = commit };
+    }
+};
+
+/// Fails the main thread's next allocation once it is armed, and no other.
+const OneFailure = struct {
+    backing: std.mem.Allocator,
+    main: std.Thread.Id,
+    armed: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (std.Thread.getCurrentId() == self.main and self.armed.swap(false, .acq_rel)) return null;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// A file delivery preparation that offers none and arms the allocation
+/// failure: the Run preparation's next step (its instructions) cannot
+/// allocate, so `gather_run_resources` is refused after the image's
+/// credential was registered.
+const RefuseAfterImage = struct {
+    allocation: *OneFailure,
+    fn prepare(context: *anyopaque, _: fixture.product_workspace.TaskAuthority) ?product_task.OwnedFileDelivery {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.allocation.armed.store(true, .release);
+        return null;
+    }
+};
+
+test "a credential the execution table registers is gone from every Task before the pass writes history or publishes" {
+    // Three ways the execution table learns a credential for one Task's
+    // Run: an image preparation; the binding candidate Models resolves; and
+    // an image preparation after which the Run's resources are refused.
+    const Path = enum { image, binding, image_refused };
+    inline for ([_]Path{ .image, .binding, .image_refused }) |path| {
+        const secret = switch (path) {
+            .image => "late-image-secret",
+            .binding => "late-binding-secret",
+            .image_refused => "late-refused-secret",
+        };
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var history: CapturedHistory = .{ .secret = secret };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(root);
+        var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
+        defer automatic_root.deinit();
+        var schedule_support: TestScheduleSupport = .{};
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = history.capability();
+        // A user home: a Run's instructions read its global file, so their
+        // preparation allocates (the refused path fails it).
+        configuration.directories.canonical_user_home = root;
+        configuration.directories.testing_automatic_workspace_root = &automatic_root;
+        configuration.schedule_timer = schedule_support.timer();
+        configuration.schedule_persistence = schedule_support.persistence();
+        configuration.schedule_notifier = schedule_support.notifier();
+        var allocation: OneFailure = .{ .backing = std.testing.allocator, .main = std.Thread.getCurrentId() };
+        var control = try product_control.Runtime.init(allocation.allocator(), std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 2,
+            .max_scheduled_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const first = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        try waitInitialTaskCatalog(&control, first);
+        try settleWorkspaceSkillQueries(&control, try control.taskWorkspaceId(first));
+        const other = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        try waitInitialTaskCatalog(&control, other);
+
+        var image: ImageAdmissionProbe = .{ .secret = secret };
+        var refusal: RefuseAfterImage = .{ .allocation = &allocation };
+        switch (path) {
+            .image => control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare }),
+            .image_refused => {
+                control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare });
+                control.setFileDeliveryPreparation(.{ .context = &refusal, .prepare_fn = RefuseAfterImage.prepare });
+            },
+            .binding => {
+                // Models now resolves the Task's model with a credential
+                // nothing in Product knows yet; the Task's next Run binds it.
+                try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+                try std.testing.expect(control.testTask(first).?.durable.model_intent != null);
+                control.testTask(first).?.runtime.execution().?.model_intent_revision = 0;
+            },
+        }
+        defer control.setImageRunPreparation(null);
+        defer control.setFileDeliveryPreparation(null);
+        // Shown in the clear before anyone knew it was a credential: the
+        // other Task's title, a record of history Product keeps for a Task
+        // it no longer holds, and a scheduled plan's instructions.
+        const plan = try control.createScheduledTask(.{
+            .title = "Morning summary",
+            .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
+            .approval_mode = .manual,
+            .input = "Use " ++ secret,
+            .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+        });
+        control.syncLifecycle();
+        try std.testing.expect(!control.schedule.takeChanged());
+        const schedule_commits = schedule_support.commits;
+        try control.renameTask(other, "notes " ++ secret);
+        try control.task_runtime.retainRecord(.{ .kind = .task, .id = 93, .order = 93, .payload = "{\"checkpoint_anchor\":\"none\",\"note\":\"" ++ secret ++ "\"}" });
+        try std.testing.expect(std.mem.indexOf(u8, control.testTask(other).?.durable.title, secret) != null);
+
+        const commits = history.commits;
+        const exposed = history.exposed;
+        switch (path) {
+            .image, .binding => _ = try runPreparedTask(&control, first, .{ .text = "use the new credential" }),
+            .image_refused => if (control.runTask(first, .{ .text = "use the new credential" })) |_|
+                return error.TestUnexpectedResult
+            else |err| switch (err) {
+                // The catalog's worker wakes Control once it has loaded.
+                error.CatalogLoading => {
+                    var loaded = beginControlWait(&control);
+                    while (true) : (try loaded.next()) {
+                        try control.drainAgentEvents();
+                        if (control.runTask(first, .{ .text = "use the new credential" })) |_|
+                            return error.TestUnexpectedResult
+                        else |retry| switch (retry) {
+                            error.CatalogLoading => {},
+                            error.OutOfMemory => break,
+                            else => return retry,
+                        }
+                    }
+                },
+                error.OutOfMemory => {},
+                else => return err,
+            },
+        }
+        switch (path) {
+            .image => try std.testing.expectEqual(@as(usize, 1), image.calls),
+            .binding => {
+                // The Run is on the binding Models resolved for it.
+                const task = control.testTask(first).?;
+                try std.testing.expectEqual(task.durable.model_intent.?.revision, task.runtime.execution().?.model_intent_revision);
+            },
+            .image_refused => {
+                // The image was prepared and its credential registered;
+                // then the Run's resources were refused and went back.
+                try std.testing.expectEqual(@as(usize, 1), image.calls);
+                try std.testing.expectEqual(@as(usize, 1), image.released);
+                try std.testing.expect(control.testTask(first).?.durable.runs[0] == null);
+                // The next history write is the first after the pass.
+                try control.renameTask(first, "after the refusal");
+            },
+        }
+        // The history written after the credential was registered (in the
+        // same pass for a Run that started, at the next write otherwise):
+        // without it, everywhere.
+        try std.testing.expect(history.commits > commits);
+        try std.testing.expectEqual(exposed, history.exposed);
+        try std.testing.expect(std.mem.indexOf(u8, control.testTask(other).?.durable.title, secret) == null);
+        for (control.task_runtime.retained.items) |record|
+            try std.testing.expect(std.mem.indexOf(u8, record.payload, secret) == null);
+        var snapshot: [256 * 1024]u8 = undefined;
+        const encoded = try control.writeAggregateFixture(&snapshot);
+        try std.testing.expect(std.mem.indexOf(u8, encoded, secret) == null);
+        // The plan's durable instructions were scrubbed, and the pass
+        // published that change, plan due times for waiting cards included,
+        // before it returned.
+        try std.testing.expect(schedule_support.commits > schedule_commits);
+        try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
+        try std.testing.expect(!control.schedule.takeChanged());
+        if (path != .image_refused) try waitTaskRunSettled(&control, first, 0);
+    }
+}
+
+/// An allocator that keeps the blocks it is asked to free, filled with
+/// `byte`, and frees them only at `deinit`: a read of freed memory reads
+/// `byte`s, a second free of a block fails, and the backing allocator still
+/// reports what was never freed.
+const PoisonedFrees = struct {
+    backing: std.mem.Allocator,
+    byte: u8 = 'Q',
+    mutex: std.Io.Mutex = .init,
+    kept: std.ArrayList(Block) = .empty,
+
+    const Block = struct { memory: []u8, alignment: std.mem.Alignment };
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        // A moved block would free the old one behind this allocator.
+        return null;
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, _: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        for (self.kept.items) |block| if (block.memory.ptr == memory.ptr) @panic("block freed twice");
+        @memset(memory, self.byte);
+        self.kept.append(self.backing, .{ .memory = memory, .alignment = alignment }) catch @panic("out of memory");
+    }
+    fn deinit(self: *@This()) void {
+        for (self.kept.items) |block| self.backing.rawFree(block.memory, block.alignment, @returnAddress());
+        self.kept.deinit(self.backing);
+    }
+};
+
+test "a credential an approval change's restore learns reaches Schedule before the restore's entry returns" {
+    // The approval sync asks the driver for its restore. Resolving the
+    // binding learns a credential nothing in Product knew; the Schedule
+    // change that scrubbing it made is published before the sync goes on.
+    const secret = "approval-restore-secret";
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
+    defer automatic_root.deinit();
+    var schedule_support: TestScheduleSupport = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = root;
+    configuration.directories.testing_automatic_workspace_root = &automatic_root;
+    configuration.schedule_timer = schedule_support.timer();
+    configuration.schedule_persistence = schedule_support.persistence();
+    configuration.schedule_notifier = schedule_support.notifier();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_scheduled_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    try waitInitialTaskCatalog(&control, task_id);
+    const plan = try control.createScheduledTask(.{
+        .title = "Morning summary",
+        .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
+        .approval_mode = .manual,
+        .input = "Use " ++ secret,
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    control.syncLifecycle();
+    try std.testing.expect(!control.schedule.takeChanged());
+    const schedule_commits = schedule_support.commits;
+    // Models now resolves the Task's model with that credential, and the
+    // Task's binding is asked for again.
+    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    const task = control.testTask(task_id).?;
+    try std.testing.expect(task.durable.model_intent != null);
+    task.runtime.execution().?.model_intent_revision = 0;
+    _ = product_control.TestSupport.admitApprovalRestore(&control, task_id, task.durable.binding_epoch, 1);
+    // The plan's durable instructions were scrubbed, and that change was
+    // published before the entry returned.
+    try std.testing.expect(schedule_support.commits > schedule_commits);
+    try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
+    try std.testing.expect(!control.schedule.takeChanged());
+}
+
+test "a restore's inputs refused after their key is registered hand the Tasks' scrub no freed key" {
+    // The execution table registers the candidate's key and the driver hands
+    // what it learned to every Task after the table returns. A refusal frees
+    // the candidate on its way out, so the table may learn the key only once
+    // nothing else can refuse.
+    fake_core.reset();
+    // Declared first, released last: Control frees into it until its end.
+    var frees: PoisonedFrees = .{ .backing = std.testing.allocator };
+    defer frees.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(frees.allocator(), std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    try waitInitialTaskCatalog(&control, task_id);
+    // Text a scrub with the freed key's bytes would remove.
+    const poisoned = "notes " ++ "Q" ** 64;
+    try control.renameTask(task_id, poisoned);
+    const attempts_before = control.task_runtime.next_restore_attempt_id;
+    // The gather's last step fails: no execution generation is left.
+    control.execution_generations.last = std.math.maxInt(u64);
+    const candidate = try models_contract.OwnedSourceCandidate.initOwned(
+        frees.allocator(),
+        .metask,
+        .anthropic_messages,
+        try frees.allocator().dupe(u8, "fixture-model"),
+        try frees.allocator().dupe(u8, models_contract.metask_anthropic_messages_url),
+        1,
+        try frees.allocator().dupe(u8, "restore-candidate-secret"),
+        "",
+    );
+    try std.testing.expect(candidate.input().projectedKey().len != 0);
+    const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
+        .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
+        .work = .{ .gather_restore_inputs = .{ .admit = .{
+            .candidate = candidate,
+            .captured = null,
+            .workspace_id = task.durable.workspace_id,
+            .workspace_epoch = task.durable.workspace_epoch,
+            .source_execution_generation = task.durable.execution_generation,
+            .recheck_mcp = false,
+        } } },
+    });
+    try std.testing.expectEqual(@as(anyerror, error.ExecutionUnavailable), outcome.restore_inputs.refused);
+    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
+    // The pass handed every Task's scrub only keys it still held.
+    try std.testing.expectEqualStrings(poisoned, task.durable.title);
+}
+
+test "MCP applying between a pass's facts and its restore reaches Task as MCP's refusal (D3)" {
+    // The facts said MCP admitted restores; the apply started before the
+    // execution table gathered the restore's inputs. The table asks again,
+    // and Task gets MCP's own refusal, which a queued message waits on.
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    try waitInitialTaskCatalog(&control, task_id);
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    var detached = beginControlWait(&control);
+    while (true) : (try detached.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+    }
+
+    runtime.sessions_mutex.lockUncancelable(std.testing.io);
+    runtime.mcp_operation.phase = .apply;
+    runtime.sessions_mutex.unlock(std.testing.io);
+    defer {
+        runtime.sessions_mutex.lockUncancelable(std.testing.io);
+        runtime.mcp_operation.phase = .idle;
+        runtime.sessions_mutex.unlock(std.testing.io);
+    }
+    const attempts_before = control.task_runtime.next_restore_attempt_id;
+    const candidate = try models_contract.OwnedSourceCandidate.initOwned(
+        std.testing.allocator,
+        .metask,
+        .anthropic_messages,
+        try std.testing.allocator.dupe(u8, "fixture-model"),
+        try std.testing.allocator.dupe(u8, models_contract.metask_anthropic_messages_url),
+        1,
+        try std.testing.allocator.dupe(u8, "fixture-secret"),
+        "",
+    );
+    const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
+        .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
+        .work = .{ .gather_restore_inputs = .{ .admit = .{
+            .candidate = candidate,
+            .captured = null,
+            .workspace_id = task.durable.workspace_id,
+            .workspace_epoch = task.durable.workspace_epoch,
+            .source_execution_generation = task.durable.execution_generation,
+            .recheck_mcp = true,
+        } } },
+    });
+    try std.testing.expectEqual(@as(anyerror, error.McpRestoreBusy), outcome.restore_inputs.refused);
+    // Nothing was gathered for a start: no restore started.
+    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
+    // And Task's disposition for it is to wait, as `startWaitingInput` does
+    // when the facts already say so.
+    const policy = product_task.testing.policy_module;
+    try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, policy.dispose(.queued_restore, policy.admissionError(error.McpRestoreBusy)).wait.?);
+}
 
 test "image permission review carries Host cost facts without trusting a same-named tool" {
     const cases = .{
@@ -13969,10 +16161,10 @@ test "image Run admission freezes per-Run input and retains scrub ownership thro
     fake_core.releaseControlled();
     // Do not drain Agent events: worker completion alone must not erase the
     // credential needed to sanitize canonical events still in the pump.
-    for (0..5000) |_| {
+    var released = beginControlWait(&scenario.control);
+    while (true) : (try released.next()) {
         scenario.control.syncLifecycle();
         if (!task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(!task.runtime.worker_leases.hasLive());
     try std.testing.expectEqual(@as(usize, 0), image.released);
@@ -14000,6 +16192,54 @@ test "image Run admission freezes per-Run input and retains scrub ownership thro
     try std.testing.expect(fake_core.image_tool_seen);
 }
 
+test "a follow-up's Skill step and the Run admission after it each give back their catalog offer" {
+    // An interactive Task in a Workspace with Skills prepares its catalog
+    // for the follow-up and again for the Run that follows in the same
+    // pass: each offer is lent for its own `settle` and goes back after it.
+    // The testing allocator fails the test on a leak.
+    fake_core.reset();
+    fake_core.input_enabled = true;
+    fake_core.setNextPlan(.controlled);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer skill_enablement_store.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 3,
+    }, .{
+        .change_notifier = default_change_notifier,
+        .directories = .{ .canonical_user_home = home },
+        .skill_enablement = .{ .file_store = &skill_enablement_store },
+    });
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    _ = try runPreparedTask(&control, task_id, .{ .text = "source for follow-up" });
+    try waitControlSnapshot(&control, "\"inputReady\":true");
+    const sent = try control.sendInput("skill-follow-up", task_id, .{ .text = "follow up" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    fake_core.releaseControlled();
+    const task = control.testTask(task_id).?;
+    var next_settled = beginControlWait(&control);
+    while (true) : (try next_settled.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.durable.runs[1]) |*run| if (task_state.terminalPayload(run) != null and
+            task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+    try std.testing.expectEqual(@as(?u64, task.durable.runs[1].?.id), task.durable.runs[0].?.additional_inputs[0].?.transferred_to_run_id);
+}
+
 test "image Run follow-up resolves the next configuration and admission rollback releases its owner" {
     const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 4, .controlled, true);
     defer scenario.deinit();
@@ -14022,6 +16262,13 @@ test "image Run follow-up resolves the next configuration and admission rollback
     image.available = false;
     fake_core.releaseControlled();
     try settleInputScenario(scenario);
+    // The source Run's image owner goes with its execution, which a pass
+    // retires once the Run's last work has settled; the Task is idle before.
+    var retired = beginControlWait(&scenario.control);
+    while (true) : (try retired.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task.durable.runs[1].?.execution == null) break;
+    }
     try std.testing.expectEqual(@as(usize, 3), image.calls);
     try std.testing.expectEqual(@as(usize, 2), image.released);
     try std.testing.expect(task.durable.runs[1].?.image_execution == null);
@@ -14055,10 +16302,10 @@ test "image Run duplicate bearer ownership does not revoke the Renderer on admis
             try settleInputScenario(scenario);
             // Product terminal may precede the last worker lease (for example the
             // automatic title). Observe the actual image-owner release boundary.
-            for (0..5000) |_| {
+            var released = beginControlWait(&scenario.control);
+            while (true) : (try released.next()) {
                 try scenario.control.drainAgentEvents();
                 if (image.released == index + 1) break;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
             try std.testing.expectEqual(index + 1, image.released);
             try std.testing.expectEqual(epoch, scenario.control.projectionSecurityEpoch());
@@ -14108,35 +16355,36 @@ test "built-in source replacement keeps canonical Task catalog pinned until expl
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
     }
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &enablement_store },
     });
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    try std.testing.expect(try workbench.replaceBuiltinSkillSource(.{ .root = root_a, .lifetime = first.lifetime() }));
+    defer control.deinit();
+    try installControlExecution(&control);
+    try std.testing.expect(try control.replaceBuiltinSkillSource(.{ .root = root_a, .lifetime = first.lifetime() }));
     var input = productControlTaskInput();
     input.workspace_root = home;
     input.trust = .explicitly_trusted;
-    const workspace = try workbench.openWorkspace(input);
-    const catalog = try waitCatalogReady(&workbench, workspace);
-    const task = try workbench.createTaskInWorkspace(workspace, try workbench.workspaceEpoch(workspace), try product_control.TestSupport.fixtureModelSelection(&workbench), catalog.revision, catalog.selection_revision, .{ .interactive = null });
-    try settleWorkspaceSkillQueries(&workbench, workspace);
-    try std.testing.expect(try workbench.replaceBuiltinSkillSource(.{ .root = root_b, .lifetime = second.lifetime() }));
-    try settleWorkspaceSkillQueries(&workbench, workspace);
+    const workspace = try control.openWorkspace(input);
+    const catalog = try waitCatalogReady(&control, workspace);
+    const task = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    try settleWorkspaceSkillQueries(&control, workspace);
+    try std.testing.expect(try control.replaceBuiltinSkillSource(.{ .root = root_b, .lifetime = second.lifetime() }));
+    try settleWorkspaceSkillQueries(&control, workspace);
     // Both scope catalogs have switched. The original Session alone still
     // retains its original Core catalog and therefore the first source lifetime.
     try std.testing.expect(first.references.load(.acquire) > 1);
     try std.testing.expect(second.references.load(.acquire) > 1);
-    try workbench.refreshTaskCatalog(task, try workbench.taskBindingEpoch(task));
+    try control.refreshTaskCatalog(task, try control.taskBindingEpoch(task));
     try std.testing.expectEqual(@as(usize, 1), first.references.load(.acquire));
     try std.testing.expect(second.references.load(.acquire) > 1);
-    try std.testing.expectEqual(@as(usize, 1), (try workbench.taskCatalog(task)).skills.len);
+    try std.testing.expectEqual(@as(usize, 1), (try control.taskCatalog(task)).skills.len);
 }
 
 const DeliveryAdmissionProbe = struct {
@@ -14179,10 +16427,10 @@ test "file delivery Run authority survives preparation changes until worker and 
     scenario.control.setFileDeliveryPreparation(null);
     try std.testing.expectEqual(@as(*anyopaque, &probe), run.file_delivery.?.input.context);
     fake_core.releaseControlled();
-    for (0..5000) |_| {
+    var released = beginControlWait(&scenario.control);
+    while (true) : (try released.next()) {
         scenario.control.syncLifecycle();
         if (!task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(!task.runtime.worker_leases.hasLive());
     try std.testing.expectEqual(@as(usize, 0), probe.released);
@@ -14198,6 +16446,74 @@ test "approval recovery waits for Session pressure and the MCP apply barrier" {
 
 test "approval recovery waits for a requested Session close before its worker starts" {
     try expectApprovalRecoveryWaitsForClose(true);
+}
+
+// The pass that attaches the restored Session moves the change on to its
+// mode commit; that takes the history job then, not on a later pass that
+// nothing wakes. In the app a pass runs only on a wake, and the change used
+// to stay in `mode_commit` until something else woke Control.
+test "an approval change whose recovery opens a new Session commits its mode without another wake" {
+    fake_core.reset();
+    var wakes: ControlWakes = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.directories.canonical_user_home = home;
+    configuration.task_persistence = history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 1,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.workspace_root = home;
+    input.trust = .explicitly_trusted;
+    input.approval_mode = .manual;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    var detached = wakes.begin();
+    while (true) : (try detached.next()) {
+        control.syncLifecycle();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+    }
+    const revision = try control.setApprovalMode(task_id, .auto_review, task.durable.binding_epoch, 1);
+    var attached_passes: usize = 0;
+    var committed = wakes.begin();
+    while (true) : (try committed.next()) {
+        control.syncLifecycle();
+        const change = task.approval_change orelse break;
+        if (!task.runtime.hasAttachedSession()) continue;
+        // Every pass that leaves the change with the restored Session on
+        // has its mode commit in flight, which wakes Control when it ends.
+        attached_passes += 1;
+        try std.testing.expectEqual(.mode_commit, change.phase);
+        try std.testing.expect(control.task_runtime.approvalJobFor(task_id));
+    }
+    try std.testing.expect(attached_passes != 0);
+    try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+    try std.testing.expectEqual(revision, task.durable.approval_revision);
+    try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(task_id));
+    try std.testing.expect(task.runtime.hasAttachedSession());
 }
 
 fn expectApprovalRecoveryWaitsForClose(close_running_task: bool) !void {
@@ -14233,11 +16549,11 @@ fn expectApprovalRecoveryWaitsForClose(close_running_task: bool) !void {
     const waiter_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
     const waiter = control.testTask(waiter_id).?;
     try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, waiter_id));
-    for (0..5000) |_| {
+    var waiter_detached = beginControlWait(&control);
+    while (true) : (try waiter_detached.next()) {
         control.syncLifecycle();
         if (waiter.runtime.attachment == .detached and waiter.runtime.close_thread == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     const other_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
     try waitInitialTaskCatalog(&control, other_id);
     const other = control.testTask(other_id).?;
@@ -14281,21 +16597,21 @@ fn expectApprovalRecoveryWaitsForClose(close_running_task: bool) !void {
     runtime.mcp_operation.phase = .apply;
     runtime.sessions_mutex.unlock(std.testing.io);
     if (close_running_task) fake_core.releaseControlled();
-    for (0..5000) |_| {
+    var releasing_detached = beginControlWait(&control);
+    while (true) : (try releasing_detached.next()) {
         if (close_running_task) try control.drainAgentEvents();
         control.syncLifecycle();
         if (releasing.runtime.attachment == .detached) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expect(waiter.approval_change != null);
     try std.testing.expectEqual(attempt_before, control.task_runtime.next_restore_attempt_id);
 
     runtime.mcp_operation.phase = .idle;
-    for (0..5000) |_| {
+    var waiter_changed = beginControlWait(&control);
+    while (true) : (try waiter_changed.next()) {
         control.syncLifecycle();
         if (waiter.approval_change == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(.completed, waiter.approval_result.?.outcome);
     try std.testing.expectEqual(revision, waiter.durable.approval_revision);
     try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(waiter_id));
@@ -14315,20 +16631,16 @@ test "a closing Session admits no readback of its Task's unknown approval write"
 /// Session is released only once no lease is live.
 fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
     const Hold = struct {
-        entered: std.atomic.Value(bool) = .init(false),
+        entered: fixture.Reached = .{},
         released: std.atomic.Value(bool) = .init(false),
         fn execute(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            self.entered.store(true, .release);
+            self.entered.mark();
             while (!self.released.load(.acquire)) std.Thread.yield() catch {};
         }
         fn cancel(_: *anyopaque) void {}
         fn wait(self: *@This()) !void {
-            for (0..5000) |_| {
-                if (self.entered.load(.acquire)) return;
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            }
-            return error.TestUnexpectedResult;
+            try self.entered.wait();
         }
     };
     fake_core.reset();
@@ -14390,11 +16702,11 @@ fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
         history.store_on_outcome_unknown = true;
         _ = try control.setApprovalMode(closing_id, .auto_review, closing.durable.binding_epoch, 1);
         first.released.store(true, .release);
-        for (0..5000) |_| {
+        var unknown = beginControlWait(&control);
+        while (true) : (try unknown.next()) {
             control.syncLifecycle();
             if (closing.approval_change.?.phase == .outcome_unknown) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.TestUnexpectedResult;
+        }
         try control.approval_executor.enqueue(.{ .identity = &later, .context = &later, .execute_fn = Hold.execute, .cancel_fn = Hold.cancel });
         try later.wait();
         fake_core.lock();
@@ -14420,10 +16732,10 @@ fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
         // The writer is free again and `later` keeps the next job queued.
         try later.wait();
     }
-    for (0..5000) |_| {
+    var closed = beginControlWait(&control);
+    while (true) : (try closed.next()) {
         if (closing.runtime.close_completion.load(.acquire) == .closed) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     // One turn observes both the free writer and the finished close.
     control.syncLifecycle();
     try std.testing.expectEqual(.detached, std.meta.activeTag(closing.runtime.attachment));
@@ -14433,11 +16745,11 @@ fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
         history.result = .committed;
         try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
     }
-    for (0..5000) |_| {
+    var removed = beginControlWait(&control);
+    while (true) : (try removed.next()) {
         control.syncLifecycle();
         if (closing.approval_change == null and control.task_runtime.workspaceRemovalState(workspace_id) == .ready) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(.completed, closing.approval_result.?.outcome);
     try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(closing_id));
 }
@@ -14487,11 +16799,11 @@ test "Session pressure never cancels busy work or automatically retries a failed
     try std.testing.expectEqual(run_id, task.runtime.active_operation.run);
     fake_core.releaseControlled();
     try waitCheckpointRecord(&control, &history);
-    for (0..5000) |_| {
+    var retired = beginControlWait(&control);
+    while (true) : (try retired.next()) {
         control.syncLifecycle();
         if (task.durable.runs[0].?.execution == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     // Terminal work still cannot be released while an artifact or continuation owns it.
     task.durable.runs[0].?.pending_file_change_artifacts = 1;
     try std.testing.expectError(error.SessionCapacity, control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control)));
@@ -14503,11 +16815,11 @@ test "Session pressure never cancels busy work or automatically retries a failed
     fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR);
     try std.testing.expectError(error.SessionReleasing, control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control)));
     try records.expect(2, .@"task.create_rejected", .warn, .{ .workspace_kind = "manual", .reason = "SessionReleasing", .origin = "internal" });
-    for (0..5000) |_| {
+    var close_failed = beginControlWait(&control);
+    while (true) : (try close_failed.next()) {
         control.syncLifecycle();
         if (task.runtime.close_failed) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expect(task.runtime.hasClosingSession());
     try std.testing.expect(task.runtime.parked_capabilities != null);
     try std.testing.expectEqual(id, control.sessionReleaseFailureTaskId().?);
@@ -14519,11 +16831,11 @@ test "Session pressure never cancels busy work or automatically retries a failed
     try std.testing.expectEqual(destroyed, fake_core.session_destroyed);
     try std.testing.expect(task.runtime.close_thread == null);
     try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, id));
-    for (0..5000) |_| {
+    var detached = beginControlWait(&control);
+    while (true) : (try detached.next()) {
         control.syncLifecycle();
         if (task.runtime.attachment == .detached) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     fake_core.setNextPlan(.controlled);
     const second = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
     try waitInitialTaskCatalog(&control, second);
@@ -14536,21 +16848,21 @@ test "Session pressure never cancels busy work or automatically retries a failed
     try std.testing.expect(task.input_submissions.items[0].blocking_task_id == null);
     fake_core.releaseControlled();
     const other = control.testTask(second).?;
-    for (0..5000) |_| {
+    var other_retired = beginControlWait(&control);
+    while (true) : (try other_retired.next()) {
         try control.drainAgentEvents();
         control.syncLifecycle();
         if (other.durable.runs[0].?.execution == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR);
     try std.testing.expectEqual(.accepted, (try control.sendInput("start-release", id, .{ .text = "Try releasing capacity." })).outcome);
     try std.testing.expectEqual(.session_releasing, task.input_submissions.items[1].reason.?);
     try records.expect(1, .@"input.failed", .warn, .{ .task_id = id, .reason = "session_releasing", .origin = "internal" });
-    for (0..5000) |_| {
+    var other_close_failed = beginControlWait(&control);
+    while (true) : (try other_close_failed.next()) {
         control.syncLifecycle();
         if (other.runtime.close_failed) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(.accepted, (try control.sendInput("failed-release", id, .{ .text = "Keep the blocked draft." })).outcome);
     const failed = task.input_submissions.items[2];
     try std.testing.expectEqual(.failed, failed.state);
@@ -14720,14 +17032,14 @@ fn promptUpdates() usize {
 }
 
 /// Starts a Run and waits until the Task has nothing in flight.
-fn runInstructionTurn(workbench: *product_control.Runtime, task_id: u64, text: []const u8) !*task_state.RunRecord {
-    const run_id = try runPreparedTask(workbench, task_id, .{ .text = text });
-    const task = workbench.testTask(task_id).?;
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
+fn runInstructionTurn(control: *product_control.Runtime, task_id: u64, text: []const u8) !*task_state.RunRecord {
+    const run_id = try runPreparedTask(control, task_id, .{ .text = text });
+    const task = control.testTask(task_id).?;
+    var settled = beginControlWait(control);
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.RunDidNotSettle;
+    }
     const run = task_state.findRun(task.durable.runs, run_id).?;
     try std.testing.expectEqual(product_task.RunOutcome.completed, task_state.productTerminalFacts(run).?.outcome);
     return run;
@@ -14746,19 +17058,19 @@ test "a Run carries the user's instruction files, and a later Run replaces them 
     try files.write(InstructionFiles.project_path, "Project rule.");
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = files.home;
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 4,
     }, configuration);
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&workbench));
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
     // Creating the Session installs nothing of the user's.
     try std.testing.expectEqual(@as(usize, 0), promptUpdates());
 
-    const first = try runInstructionTurn(&workbench, task_id, "first");
+    const first = try runInstructionTurn(&control, task_id, "first");
     try std.testing.expectEqual(@as(usize, 1), promptUpdates());
     const both = instructionProfile();
     const global = both.find("host:user-instructions-global").?;
@@ -14773,20 +17085,20 @@ test "a Run carries the user's instruction files, and a later Run replaces them 
     try std.testing.expect(!used.global.truncated);
 
     // Nothing changed: no Core call, and the Run reports what its Session carries.
-    const second = try runInstructionTurn(&workbench, task_id, "second");
+    const second = try runInstructionTurn(&control, task_id, "second");
     try std.testing.expectEqual(@as(usize, 1), promptUpdates());
     try std.testing.expectEqualDeep(used, second.instructions.?);
 
     // A changed file is installed before the next Run, and only that Run.
     try files.write(InstructionFiles.global_path, "Global rule, revised.");
-    _ = try runInstructionTurn(&workbench, task_id, "third");
+    _ = try runInstructionTurn(&control, task_id, "third");
     try std.testing.expectEqual(@as(usize, 2), promptUpdates());
     const revised = instructionProfile();
     try std.testing.expect(std.mem.endsWith(u8, revised.sectionText(revised.find("host:user-instructions-global").?), "Global rule, revised."));
 
     // A removed file takes its section with it.
     try files.tmp.dir.deleteFile(std.testing.io, InstructionFiles.project_path);
-    const fourth = try runInstructionTurn(&workbench, task_id, "fourth");
+    const fourth = try runInstructionTurn(&control, task_id, "fourth");
     try std.testing.expectEqual(@as(usize, 3), promptUpdates());
     try std.testing.expect(instructionProfile().find("host:user-instructions-project") == null);
     try std.testing.expectEqual(task_state.product_instructions.State.absent, fourth.instructions.?.project.?.state);
@@ -14803,7 +17115,7 @@ test "a Run carries the user's instruction files, and a later Run replaces them 
     const expected = try std.fmt.allocPrint(std.testing.allocator, "\"instructions\":{{\"global\":{{\"state\":\"applied\",\"truncated\":false,\"reason\":null}},\"project\":{{\"path\":{s},\"state\":\"absent\",\"truncated\":false,\"reason\":null}}}}", .{quoted.buffered()});
     defer std.testing.allocator.free(expected);
     var output: [512 * 1024]u8 = undefined;
-    const snapshot = try workbench.writeAggregateFixture(&output);
+    const snapshot = try control.writeAggregateFixture(&output);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, expected) != null);
 }
 
@@ -14823,17 +17135,17 @@ test "an instruction file that cannot be read or that Core refuses never stops a
     var records: product_control.TestSupport.RunLog = .{ .only = .@"task.instructions_update_failed" };
     configuration.log_sink = records.sink();
     configuration.directories.canonical_user_home = files.home;
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 4,
     }, configuration);
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&workbench));
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
 
-    const unreadable = try runInstructionTurn(&workbench, task_id, "unreadable");
+    const unreadable = try runInstructionTurn(&control, task_id, "unreadable");
     // Nothing to carry and nothing carried: Core is not asked.
     try std.testing.expectEqual(@as(usize, 0), promptUpdates());
     try std.testing.expectEqual(task_state.product_instructions.Unreadable.not_regular_file, unreadable.instructions.?.global.reason.?);
@@ -14846,7 +17158,7 @@ test "an instruction file that cannot be read or that Core refuses never stops a
     fake_core.lock();
     fake_core.prompt_reject_marker = "Project rule.";
     fake_core.unlock();
-    const refused = try runInstructionTurn(&workbench, task_id, "refused");
+    const refused = try runInstructionTurn(&control, task_id, "refused");
     try std.testing.expectEqual(task_state.product_instructions.State.applied, refused.instructions.?.global.state);
     try std.testing.expectEqual(task_state.product_instructions.State.rejected, refused.instructions.?.project.?.state);
     try std.testing.expect(instructionProfile().find("host:user-instructions-global") != null);
@@ -14863,13 +17175,13 @@ test "an instruction file that cannot be read or that Core refuses never stops a
     fake_core.lock();
     fake_core.forced_prompt_status = wire.STATUS_OUT_OF_MEMORY;
     fake_core.unlock();
-    const failed = try runInstructionTurn(&workbench, task_id, "update failed");
+    const failed = try runInstructionTurn(&control, task_id, "update failed");
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.instructions_update_failed", .warn, .{ .task_id = task_id, .origin = "internal", .@"error" = "InstructionsUpdateFailed" });
     try std.testing.expectEqual(task_state.product_instructions.State.update_failed, failed.instructions.?.global.state);
     try std.testing.expectEqual(task_state.product_instructions.State.not_installed, failed.instructions.?.project.?.state);
     try std.testing.expect(std.meta.eql(kept, instructionProfile()));
-    const retried = try runInstructionTurn(&workbench, task_id, "retried");
+    const retried = try runInstructionTurn(&control, task_id, "retried");
     try std.testing.expectEqual(task_state.product_instructions.State.applied, retried.instructions.?.global.state);
     try std.testing.expectEqual(task_state.product_instructions.State.applied, retried.instructions.?.project.?.state);
 }
@@ -14893,41 +17205,42 @@ test "a working directory that is not explicitly trusted, and a scheduled Task, 
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{};
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 2,
         .max_scheduled_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
+        .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = files.home, .testing_automatic_workspace_root = &automatic_root },
         .schedule_timer = schedule_support.timer(),
         .schedule_persistence = schedule_support.persistence(),
         .schedule_notifier = schedule_support.notifier(),
         .task_persistence = task_persistence.capability(),
     });
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
+    defer control.deinit();
+    try installControlExecution(&control);
 
-    const temporary_task = try workbench.createTask(.{ .workspace_root = files.workspace, .trust = .{ .temporary = files.workspace } }, try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const temporary = try runInstructionTurn(&workbench, temporary_task, "temporary");
+    const temporary_task = try control.createTask(.{ .workspace_root = files.workspace, .trust = .{ .temporary = files.workspace } }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const temporary = try runInstructionTurn(&control, temporary_task, "temporary");
     try std.testing.expect(temporary.instructions.?.project == null);
     try std.testing.expectEqual(task_state.product_instructions.State.applied, temporary.instructions.?.global.state);
 
-    const schedule_id = try workbench.createScheduledTask(.{
+    const schedule_id = try control.createScheduledTask(.{
         .title = "Instructions",
-        .model_selection = try product_control.TestSupport.fixtureModelSelection(&workbench),
-        .permission_profile = .approval_required,
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(&control),
+        .approval_mode = .manual,
         .input = "Scheduled turn",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
-    const scheduled_task = try workbench.runScheduledTaskNow(schedule_id, 1);
-    const task = workbench.testTask(scheduled_task).?;
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
+    const scheduled_task = try control.runScheduledTaskNow(schedule_id, 1);
+    const task = control.testTask(scheduled_task).?;
+    var settled = beginControlWait(&control);
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.RunDidNotSettle;
+    }
     const scheduled = task.durable.runs[0].?.instructions.?;
     try std.testing.expect(scheduled.project == null);
     try std.testing.expectEqual(task_state.product_instructions.State.applied, scheduled.global.state);
@@ -14953,39 +17266,39 @@ test "a lost Session fails only that turn, a busy one defers it, and later turns
     configuration.directories.canonical_user_home = files.home;
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
-    var workbench = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
         .max_runs_per_task = 4,
     }, configuration);
-    defer workbench.deinit();
-    try installControlExecution(&workbench);
-    const task_id = try workbench.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&workbench));
-    const task = workbench.testTask(task_id).?;
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
 
     // Core loses the Session while installing: that turn cannot start on it.
     fake_core.lock();
     fake_core.forced_prompt_status = wire.STATUS_INVALID_STATE;
     fake_core.unlock();
-    try std.testing.expectError(error.SessionPoisoned, runPreparedTask(&workbench, task_id, .{ .text = "lost" }));
+    try std.testing.expectError(error.SessionPoisoned, runPreparedTask(&control, task_id, .{ .text = "lost" }));
     try std.testing.expectEqual(.session_poisoned, task.runtime.attached().?.health);
     // The ordinary close takes the poisoned Session away ...
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        workbench.syncLifecycle();
+    var detached = beginControlWait(&control);
+    while (true) : (try detached.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
         if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.PoisonedSessionNotClosed;
+    }
     // ... and the next message rebuilds one, which installs the files again.
-    _ = try workbench.restoreTaskConversation(task_id, task.durable.binding_epoch);
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        workbench.syncLifecycle();
+    _ = try control.restoreTaskConversation(task_id, task.durable.binding_epoch);
+    var restored = beginControlWait(&control);
+    while (true) : (try restored.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
         if (task.runtime.attached() != null and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.SessionNotRebuilt;
-    const recovered = try runInstructionTurn(&workbench, task_id, "recovered");
+    }
+    const recovered = try runInstructionTurn(&control, task_id, "recovered");
     try std.testing.expectEqual(task_state.product_instructions.State.applied, recovered.instructions.?.global.state);
     try std.testing.expect(instructionProfile().find("host:user-instructions-global") != null);
 
@@ -14995,10 +17308,805 @@ test "a lost Session fails only that turn, a busy one defers it, and later turns
     fake_core.lock();
     fake_core.forced_prompt_status = wire.STATUS_BUSY;
     fake_core.unlock();
-    try std.testing.expectError(error.TaskBusy, runPreparedTask(&workbench, task_id, .{ .text = "busy" }));
+    try std.testing.expectError(error.TaskBusy, runPreparedTask(&control, task_id, .{ .text = "busy" }));
     try std.testing.expectEqual(.available, task.runtime.attached().?.health);
-    const after_busy = try runInstructionTurn(&workbench, task_id, "after busy");
+    const after_busy = try runInstructionTurn(&control, task_id, "after busy");
     try std.testing.expectEqual(task_state.product_instructions.State.applied, after_busy.instructions.?.global.state);
     const profile = instructionProfile();
     try std.testing.expect(std.mem.endsWith(u8, profile.sectionText(profile.find("host:user-instructions-global").?), "Global rule, revised."));
+}
+
+// ---------------------------------------------------------------- PA §4.6
+// Recovery as a transaction: one test for each transaction the owner plan
+// names for PR 2b (docs/plans/product-owner-architecture.md §4.2, the
+// recovery transactions), against `docs/product-architecture.md` §4.6. Each
+// pins what Product does today; where that departs from the contract the
+// test says so.
+
+/// The history store for these tests. A confirmation from the approval lane
+/// whose candidate carries `hold_epoch` for the Task waits until released,
+/// then answers `result`; readbacks answer `readbacks` in order.
+const HeldConfirmation = struct {
+    probe: *TaskPersistenceProbe,
+    main_thread: std.Thread.Id,
+    /// Woken when a confirmation is held, which no worker reports.
+    wake_loop: *fixture.LifecycleWakeLoop,
+    task_id: u64 = 0,
+    /// The binding epoch whose confirmation this holds: a restore's
+    /// adoption, whose candidate carries the Task's next epoch. Zero holds
+    /// none.
+    hold_epoch: u64 = 0,
+    result: product_task.history.Commit = .committed,
+    readbacks: [2]product_task.history.Commit = .{ .committed, .committed },
+    readback_count: std.atomic.Value(usize) = .init(0),
+    worker_confirmations: std.atomic.Value(usize) = .init(0),
+    entered: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    /// The held candidate's binding for the Task.
+    held_generation: u64 = 0,
+    held_anchor_epoch: ?u64 = null,
+
+    fn ordinary(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return TaskPersistenceProbe.commit(self.probe, input);
+    }
+
+    fn confirmed(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() == self.main_thread) return TaskPersistenceProbe.commit(self.probe, input);
+        _ = self.worker_confirmations.fetchAdd(1, .acq_rel);
+        const task = for (input.value.tasks) |*task| {
+            if (task.id == self.task_id) break task;
+        } else return TaskPersistenceProbe.commit(self.probe, input);
+        if (self.hold_epoch == 0 or task.binding.epoch != self.hold_epoch)
+            return TaskPersistenceProbe.commit(self.probe, input);
+        self.held_generation = task.binding.execution_generation;
+        self.held_anchor_epoch = if (task.checkpoint) |checkpoint| checkpoint.anchor.binding_epoch else null;
+        self.entered.store(true, .release);
+        _ = fixture.LifecycleWakeLoop.wake(self.wake_loop);
+        while (!self.released.load(.acquire)) std.Thread.yield() catch {};
+        if (self.result == .committed) return TaskPersistenceProbe.commit(self.probe, input);
+        input.token = @splat(23);
+        return self.result;
+    }
+
+    fn resolve(context: ?*anyopaque, token: product_task.history.CommitToken) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        std.debug.assert(std.mem.eql(u8, &token, &(@as(product_task.history.CommitToken, @splat(23)))));
+        const index = self.readback_count.fetchAdd(1, .acq_rel);
+        return self.readbacks[@min(index, self.readbacks.len - 1)];
+    }
+
+    fn restore(context: ?*anyopaque) anyerror!?product_task.history.RecoveredState {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return TaskPersistenceProbe.restoreFixture(self.probe);
+    }
+
+    fn capability(self: *@This()) product_task.history.Capability {
+        return .{
+            .context = self,
+            .enabled = true,
+            .commit_fn = ordinary,
+            .confirmed_commit_fn = confirmed,
+            .resolve_commit_fn = resolve,
+            .recover_fn = ordinary,
+        };
+    }
+};
+
+/// A Task whose first Run left a checkpoint, on a Control whose Models has a
+/// second connection the Task's intent can move to. Every wait is on
+/// Control's own wakes.
+const RecoveryContract = struct {
+    tmp: std.testing.TmpDir,
+    home: [:0]u8,
+    checkpoints: product_task.checkpoint_store.FileStore,
+    storage: []u8,
+    persistence: TaskPersistenceProbe,
+    held: HeldConfirmation,
+    wake_loop: fixture.LifecycleWakeLoop,
+    runtime: *lifecycle.Runtime,
+    control: product_control.Runtime,
+    control_live: bool,
+    vault: TaskModelsVault,
+    target: models_contract.CustomModelTestCommand,
+    input: product_control.TaskCreateInput,
+    limits: product_control.Limits,
+    configuration: product_control.Configuration,
+    history: ?[]u8 = null,
+
+    const Options = struct { max_sessions: usize = 1, max_tasks: usize = 1 };
+
+    fn init(self: *RecoveryContract, options: Options) !void {
+        fake_core.reset();
+        fake_core.setCheckpointGeneration(1);
+        self.history = null;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.home = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        errdefer std.testing.allocator.free(self.home);
+        self.checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, self.home);
+        errdefer self.checkpoints.deinit();
+        self.storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+        errdefer std.testing.allocator.free(self.storage);
+        self.persistence = .{ .storage = self.storage };
+        self.held = .{ .probe = &self.persistence, .main_thread = std.Thread.getCurrentId(), .wake_loop = &self.wake_loop };
+        self.wake_loop = .{};
+        self.vault = .{};
+        self.configuration = productControlConfiguration();
+        self.configuration.change_notifier = .{ .context = &self.wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        self.configuration.directories.canonical_user_home = self.home;
+        self.configuration.task_persistence = self.held.capability();
+        self.configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
+        self.runtime = try createTestComposition(.{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_sessions = options.max_sessions,
+            .event_ready_notifier = .{ .context = &self.wake_loop, .notify_fn = fixture.LifecycleWakeLoop.agentWake },
+        });
+        errdefer {
+            shutdownTestComposition(self.runtime) catch unreachable;
+            deinitTestComposition(self.runtime);
+        }
+        self.limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = options.max_tasks, .max_runs_per_task = 3 };
+        self.input = productControlTaskInput();
+        self.input.workspace_root = self.home;
+        self.input.trust = .explicitly_trusted;
+        self.input.approval_mode = .manual;
+        try self.start();
+    }
+
+    fn start(self: *RecoveryContract) !void {
+        self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), self.limits, self.configuration);
+        self.control_live = true;
+        errdefer self.stop();
+        try self.control.startCustomProviders(self.home, self.vault.port());
+        try installControlExecution(&self.control);
+        installTwoModelCatalog(&self.control);
+        self.target = try configureTaskRebindTarget(&self.control);
+    }
+
+    fn stop(self: *RecoveryContract) void {
+        if (!self.control_live) return;
+        self.control_live = false;
+        self.control.stopCustomProviders();
+        self.control.deinit();
+    }
+
+    /// Stops this Control and starts another on the history it wrote, as a
+    /// relaunch does: every Task comes back detached.
+    fn restart(self: *RecoveryContract) !void {
+        self.history = try std.testing.allocator.dupe(u8, self.storage[0..self.persistence.len]);
+        self.control.shutdownExecutor();
+        self.stop();
+        self.persistence.fixture_restore = self.history;
+        self.configuration.task_persistence = self.held.capability();
+        self.configuration.task_persistence.restore_fn = HeldConfirmation.restore;
+        try self.start();
+        try self.waitWorkspaceSkills(try self.control.openWorkspace(self.input));
+    }
+
+    fn deinit(self: *RecoveryContract) void {
+        self.held.released.store(true, .release);
+        fake_core.releaseControlledRestore();
+        fake_core.releaseControlled();
+        fake_core.lock();
+        fake_core.session_destroy_probe = null;
+        fake_core.unlock();
+        self.stop();
+        TaskModelsVault.delete(&self.vault, TaskModelsVault.slot) catch unreachable;
+        shutdownTestComposition(self.runtime) catch unreachable;
+        deinitTestComposition(self.runtime);
+        if (self.history) |bytes| std.testing.allocator.free(bytes);
+        std.testing.allocator.free(self.storage);
+        self.checkpoints.deinit();
+        std.testing.allocator.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    /// One pass for each wake until `done` holds.
+    fn waitUntil(self: *RecoveryContract, context: anytype, comptime done: fn (@TypeOf(context)) bool) !void {
+        var wait = self.wake_loop.begin();
+        while (true) : (try wait.next()) {
+            try self.wake_loop.drain(&self.control);
+            if (done(context)) return;
+        }
+    }
+
+    /// A Task with one finished Run and its checkpoint, idle, whose Core
+    /// restore answers with that checkpoint's Conversation.
+    fn historyTask(self: *RecoveryContract) !*task_state.Task {
+        const id = try self.control.createTask(self.input, try product_control.TestSupport.fixtureModelSelection(&self.control));
+        self.held.task_id = id;
+        _ = try runPreparedTask(&self.control, id, .{ .text = "keep this original context" });
+        const task = self.control.testTask(id).?;
+        try self.waitUntil(task, struct {
+            fn done(t: *task_state.Task) bool {
+                return t.durable.checkpoint != null and t.durable.checkpoint_anchor == .available and
+                    t.runtime.active_operation == .none and !t.runtime.worker_leases.hasLive();
+            }
+        }.done);
+        try self.waitUntil(&self.persistence, struct {
+            fn done(p: *TaskPersistenceProbe) bool {
+                return p.len != 0 and std.mem.indexOf(u8, p.storage.?[0..p.len], "\"checkpoint_anchor\":\"available\"") != null;
+            }
+        }.done);
+        fake_core.setRestoredLogicalId(task.durable.checkpoint.?.session.logical_session_id);
+        fake_core.lock();
+        fake_core.restore_last_run_id = 1;
+        fake_core.unlock();
+        return task;
+    }
+
+    /// Moves the Task's intent to the other connection's model.
+    fn selectTarget(self: *RecoveryContract, task: *const task_state.Task) !u64 {
+        const ready = self.control.modelsView().custom_providers[0];
+        return self.control.selectTaskModel(task.durable.id, .{
+            .expected_selection_revision = task.durable.model_intent.?.revision,
+            .target = self.target.model,
+            .expected_source_generation = ready.source_generation,
+            .expected_catalog_generation = ready.catalog_generation,
+        });
+    }
+
+    fn settled(task: *task_state.Task) bool {
+        return task.runtime.restore_job == null;
+    }
+
+    fn firstInputLeftWaiting(task: *task_state.Task) bool {
+        return task.input_submissions.items.len != 0 and task.input_submissions.items[0].state != .waiting;
+    }
+
+    /// Failed messages the Snapshot offers to send again, with `reason`.
+    fn retryableFailures(self: *RecoveryContract, task_id: u64, reason: []const u8) !usize {
+        const bytes = try std.testing.allocator.alloc(u8, 512 * 1024);
+        defer std.testing.allocator.free(bytes);
+        const snapshot = try self.control.writeAggregateFixture(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer parsed.deinit();
+        var id_buffer: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buffer, "{d}", .{task_id});
+        var count: usize = 0;
+        for (parsed.value.object.get("tasks").?.array.items) |item| {
+            if (!std.mem.eql(u8, item.object.get("id").?.string, id)) continue;
+            for (item.object.get("inputSubmissions").?.array.items) |record| {
+                const fields = record.object;
+                if (!std.mem.eql(u8, fields.get("state").?.string, "failed")) continue;
+                const value = fields.get("reason").?;
+                if (value != .string or !std.mem.eql(u8, value.string, reason)) continue;
+                const retry = fields.get("retryAvailable") orelse continue;
+                if (retry == .bool and retry.bool) count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Passes until the target's restore is queued, then waits for the
+    /// worker to enter the held Core restore, which wakes no one.
+    fn waitRestoreEntered(self: *RecoveryContract, task: *task_state.Task) !void {
+        try self.waitUntil(task, struct {
+            fn done(t: *task_state.Task) bool {
+                const job = t.runtime.restore_job orelse return false;
+                const rebind = job.rebind orelse return true;
+                return rebind.phase == .restoring_target;
+            }
+        }.done);
+        fake_core.waitUntilRestoreEntered();
+    }
+
+    fn confirmationHeld(self: *RecoveryContract) bool {
+        return self.held.entered.load(.acquire);
+    }
+
+    /// The Task's first Skill catalog has loaded or failed.
+    fn waitCatalog(self: *RecoveryContract, task_id: u64) !void {
+        const Wait = struct {
+            control: *product_control.Runtime,
+            id: u64,
+            fn done(w: *const @This()) bool {
+                const catalog = w.control.taskCatalog(w.id) catch return false;
+                return catalog.availability != .loading;
+            }
+        };
+        const wait: Wait = .{ .control = &self.control, .id = task_id };
+        try self.waitUntil(&wait, Wait.done);
+    }
+
+    /// The Workspace's Skill discovery and catalog jobs have finished.
+    fn waitWorkspaceSkills(self: *RecoveryContract, workspace_id: u64) !void {
+        const Wait = struct {
+            control: *product_control.Runtime,
+            id: u64,
+            fn done(w: *const @This()) bool {
+                const epoch = w.control.workspaceEpoch(w.id) catch return false;
+                const discovery = w.control.skill.workspaceSourceDiscovery(w.id, epoch);
+                return !w.control.skill.hasWorkspaceJob(w.id) and w.control.skill.personal_job == null and
+                    (discovery == null or !discovery.?.checking);
+            }
+        };
+        const wait: Wait = .{ .control = &self.control, .id = workspace_id };
+        try self.waitUntil(&wait, Wait.done);
+    }
+
+    /// Counts Core's Session destroys, the failed ones too.
+    const DestroyCalls = struct {
+        count: std.atomic.Value(usize) = .init(0),
+        fn observe(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+        fn install(self: *@This()) void {
+            fake_core.lock();
+            defer fake_core.unlock();
+            fake_core.session_destroy_probe = .{ .context = self, .observe_fn = observe };
+        }
+    };
+
+    fn counter(comptime field: []const u8) usize {
+        fake_core.lock();
+        defer fake_core.unlock();
+        return @field(fake_core, field);
+    }
+
+    const Projected = struct { recovery_available: bool, continuation_available: bool };
+
+    /// What the Task projects about its Session continuing, from the
+    /// Snapshot the Renderer reads.
+    fn projected(self: *RecoveryContract, task_id: u64) !Projected {
+        const bytes = try std.testing.allocator.alloc(u8, 512 * 1024);
+        defer std.testing.allocator.free(bytes);
+        const snapshot = try self.control.writeAggregateFixture(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+        defer parsed.deinit();
+        var id_buffer: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buffer, "{d}", .{task_id});
+        for (parsed.value.object.get("tasks").?.array.items) |item| {
+            const task = item.object;
+            if (!std.mem.eql(u8, task.get("id").?.string, id)) continue;
+            return .{
+                .recovery_available = task.get("continuationRecoveryAvailable").?.bool,
+                .continuation_available = task.get("continuationAvailable").?.bool,
+            };
+        }
+        return error.TaskNotProjected;
+    }
+};
+
+test "an explicit Run whose rebind meets MCP applying gets MCP's refusal and keeps its Session (D3)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    const session = task.runtime.attachedConst().?.binding.route_id;
+    var destroys: RecoveryContract.DestroyCalls = .{};
+    destroys.install();
+    const exports = RecoveryContract.counter("checkpoint_exports");
+    const restores = RecoveryContract.counter("checkpoint_restores");
+    c.runtime.sessions_mutex.lockUncancelable(std.testing.io);
+    c.runtime.mcp_operation.phase = .apply;
+    c.runtime.sessions_mutex.unlock(std.testing.io);
+    defer {
+        c.runtime.sessions_mutex.lockUncancelable(std.testing.io);
+        c.runtime.mcp_operation.phase = .idle;
+        c.runtime.sessions_mutex.unlock(std.testing.io);
+    }
+    // The Run needs the Task's intent rebound; MCP holds restores back. The
+    // command gets MCP's own refusal before anything of the rebind starts.
+    try std.testing.expectError(error.McpRestoreBusy, c.control.runTask(task.durable.id, .{ .text = "on the other model" }));
+    try std.testing.expect(task.runtime.restore_job == null);
+    try std.testing.expectEqual(.attached, std.meta.activeTag(task.runtime.attachment));
+    try std.testing.expectEqual(session, task.runtime.attachedConst().?.binding.route_id);
+    try std.testing.expectEqual(exports, RecoveryContract.counter("checkpoint_exports"));
+    try std.testing.expectEqual(restores, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqual(@as(usize, 0), destroys.count.load(.acquire));
+}
+
+test "recovery contract: a restore runs on the inputs it froze at admission (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const source_generation = task.durable.execution_generation;
+    fake_core.armControlledRestore();
+    _ = try c.control.restoreTaskConversation(task.durable.id, task.durable.binding_epoch);
+    const job = task.runtime.restore_job.?;
+    // Admission froze the whole source and target authority as owned values.
+    try std.testing.expectEqualStrings(c.home, job.attempt.workspace.canonical_root);
+    try std.testing.expect(job.attempt.workspace.canonical_root.ptr != task.durable.workspace_root.ptr);
+    try std.testing.expectEqualStrings("other-model", job.attempt.task_model);
+    try std.testing.expectEqualStrings("other-secret", job.attempt.execution.secret);
+    try std.testing.expectEqual(source_generation, job.attempt.source_execution_generation);
+    try std.testing.expect(job.attempt.target_execution_generation > source_generation);
+    try std.testing.expectEqual(revision, job.attempt.execution.model_intent_revision);
+    try std.testing.expect(job.rebind.?.capabilities != null);
+    try c.waitRestoreEntered(task);
+    // While the worker restores, Product neither asks Skill for a catalog
+    // nor builds an MCP selection for it.
+    const queries = RecoveryContract.counter("catalog_queries");
+    const mcp_updates = RecoveryContract.counter("mcp_updates");
+    fake_core.releaseControlledRestore();
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expectEqual(queries, RecoveryContract.counter("catalog_queries"));
+    try std.testing.expectEqual(mcp_updates, RecoveryContract.counter("mcp_updates"));
+    try std.testing.expect(task.runtime.last_restore_failure == null);
+    try std.testing.expectEqualStrings("other-model", task.durable.execution_model);
+}
+
+test "recovery contract: one failed attempt ends the restore, never retried or replayed (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task_id = (try c.historyTask()).durable.id;
+    _ = try c.selectTarget(c.control.testTask(task_id).?);
+    try c.restart();
+    const task = c.control.testTask(task_id).?;
+    try std.testing.expectEqual(.detached, std.meta.activeTag(task.runtime.attachment));
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    const runs = RecoveryContract.counter("run_calls");
+    const restores = RecoveryContract.counter("checkpoint_restores");
+    // AgentCore fails the restore: that is the attempt's result.
+    fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR);
+    fake_core.armControlledRestore();
+    _ = try c.control.restoreTaskConversation(task_id, epoch);
+    fake_core.waitUntilRestoreEntered();
+    // A message arrives while it restores; it waits for the Session.
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("during-restore", task_id, .{ .text = "Send this once the Session is back." })).outcome);
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    fake_core.releaseControlledRestore();
+    try c.waitUntil(task, RecoveryContract.settled);
+    try c.waitUntil(task, RecoveryContract.firstInputLeftWaiting);
+    try std.testing.expect(task.runtime.last_restore_failure != null);
+    // The message does not start a restore of its own: it fails as a
+    // capped preparation does, and the user can send it again.
+    try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, task.input_submissions.items[0].reason.?);
+    try std.testing.expectEqual(@as(usize, 1), try c.retryableFailures(task_id, "binding_unavailable"));
+    try std.testing.expectEqual(.detached, std.meta.activeTag(task.runtime.attachment));
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
+    try std.testing.expectEqual(restores + 1, RecoveryContract.counter("checkpoint_restores"));
+    // Later passes restart nothing and replay no input.
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(restores + 1, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqual(runs, RecoveryContract.counter("run_calls"));
+    try std.testing.expect(task.runtime.restore_job == null);
+    const projection = try c.projected(task_id);
+    try std.testing.expect(projection.recovery_available);
+    try std.testing.expect(!projection.continuation_available);
+}
+
+test "recovery contract: a candidate is revalidated and adopted through one confirmed write (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    c.held.hold_epoch = epoch + 1;
+    _ = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    const target_generation = task.runtime.restore_job.?.attempt.target_execution_generation;
+    try c.waitUntil(&c, RecoveryContract.confirmationHeld);
+    // One transaction carries the next binding, its generation and the
+    // checkpoint anchor together.
+    try std.testing.expectEqual(target_generation, c.held.held_generation);
+    try std.testing.expectEqual(epoch + 1, c.held.held_anchor_epoch.?);
+    // While it is pending the old binding stands, the candidate and its
+    // lease are kept, and nothing executable is published.
+    for (0..4) |_| c.control.syncLifecycle();
+    const job = task.runtime.restore_job.?;
+    try std.testing.expectEqual(.pending, job.binding_commit);
+    try std.testing.expectEqual(.candidate, std.meta.activeTag(job.outcome));
+    try std.testing.expect(task.runtime.worker_leases.hasLive());
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expect(!task.runtime.hasAttachedSession());
+    try std.testing.expect(!(try c.projected(task.durable.id)).continuation_available);
+    c.held.released.store(true, .release);
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expect(task.runtime.last_restore_failure == null);
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqual(epoch + 1, task.durable.binding_epoch);
+    try std.testing.expectEqual(target_generation, task.durable.execution_generation);
+    try std.testing.expectEqual(epoch + 1, task.durable.checkpoint.?.anchor.binding_epoch);
+    try std.testing.expect((try c.projected(task.durable.id)).continuation_available);
+}
+
+test "recovery contract: a candidate that fails revalidation is destroyed and never adopted (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    // An adoption's confirmed write carries the Task's next epoch: noted,
+    // never held.
+    c.held.hold_epoch = epoch + 1;
+    c.held.released.store(true, .release);
+    fake_core.armControlledRestore();
+    const attempt = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitRestoreEntered(task);
+    // Models changes the target connection's catalog while it restores: the
+    // candidate the worker returns no longer matches the target it froze.
+    _ = try configureTaskRebindModel(&c.control, "third-model");
+    fake_core.releaseControlledRestore();
+    const Ended = struct {
+        task: *task_state.Task,
+        attempt: u64,
+        fn done(e: *const @This()) bool {
+            const job = e.task.runtime.restore_job orelse return true;
+            return job.attempt.attempt_id != e.attempt;
+        }
+    };
+    const ended: Ended = .{ .task = task, .attempt = attempt };
+    try c.waitUntil(&ended, Ended.done);
+    try c.waitUntil(task, RecoveryContract.settled);
+    // The main thread's revalidation rejected it: no adoption was written,
+    // the binding and its generation stand, and the original configuration
+    // came back once.
+    try std.testing.expect(!c.held.entered.load(.acquire));
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    try std.testing.expect(task.runtime.last_restore_failure != null);
+}
+
+test "recovery contract: an unknown adoption freezes history until a readback, never a retry (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    c.held.hold_epoch = epoch + 1;
+    c.held.result = .outcome_unknown;
+    // The writer's own readback finds nothing; the next one finds the
+    // candidate.
+    c.held.readbacks = .{ .outcome_unknown, .committed };
+    _ = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitUntil(&c, RecoveryContract.confirmationHeld);
+    c.held.released.store(true, .release);
+    // The writer reads the unknown adoption back once by itself, on the
+    // approval lane, and it stays unknown.
+    var readback_wait = c.wake_loop.begin();
+    while (true) : (try readback_wait.next()) {
+        try c.wake_loop.drain(&c.control);
+        if (c.held.readback_count.load(.acquire) == 1 and !c.control.task_runtime.approvalHistoryWorkerActive()) break;
+    }
+    while (c.wake_loop.pending.load(.acquire) != 0) try c.wake_loop.drain(&c.control);
+    const confirmations = c.held.worker_confirmations.load(.acquire);
+    const commits = c.persistence.commits;
+    for (0..4) |_| c.control.syncLifecycle();
+    const job = task.runtime.restore_job.?;
+    try std.testing.expectEqual(.outcome_unknown, job.binding_commit);
+    try std.testing.expectEqual(.candidate, std.meta.activeTag(job.outcome));
+    try std.testing.expect(task.runtime.worker_leases.hasLive());
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expect(!task.runtime.hasAttachedSession());
+    try std.testing.expectEqual(.outcome_unknown, c.control.history_writer.health);
+    // Frozen: no other write, no second adoption write, no guess.
+    try std.testing.expectEqual(confirmations, c.held.worker_confirmations.load(.acquire));
+    try std.testing.expectEqual(commits, c.persistence.commits);
+    try std.testing.expectEqual(@as(usize, 1), c.held.readback_count.load(.acquire));
+    // "Recover history" reads it back; only a readback settles it.
+    try std.testing.expectEqual(.outcome_unknown, c.control.recoverTaskHistory(c.control.currentRevision()));
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expectEqual(@as(usize, 2), c.held.readback_count.load(.acquire));
+    try std.testing.expectEqual(confirmations, c.held.worker_confirmations.load(.acquire));
+    try std.testing.expect(task.runtime.last_restore_failure == null);
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqual(epoch + 1, task.durable.binding_epoch);
+}
+
+test "recovery contract: a rejected candidate reaches the close owner without its credential and is never closed again unasked (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    var revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    fake_core.armControlledRestore();
+    _ = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitRestoreEntered(task);
+    // The intent moves while the target restores: the candidate loses its
+    // authority, and closing it fails.
+    const ready = c.control.modelsView().custom_providers[0];
+    revision = try c.control.selectTaskModel(task.durable.id, .{
+        .expected_selection_revision = revision,
+        .target = c.target.model,
+        .expected_source_generation = ready.source_generation,
+        .expected_catalog_generation = ready.catalog_generation,
+    });
+    fake_core.forceNextSessionDestroyStatus(wire.STATUS_CORE_ERROR);
+    var destroys: RecoveryContract.DestroyCalls = .{};
+    destroys.install();
+    fake_core.releaseControlledRestore();
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expect(task.runtime.close_failed);
+    try std.testing.expect(task.runtime.hasClosingSession());
+    // The close owner holds the Session's binding and no credential.
+    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.secret.len);
+    try std.testing.expect(!(try c.projected(task.durable.id)).continuation_available);
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    // Lifecycle passes never retry the failed close.
+    try std.testing.expectEqual(@as(usize, 1), destroys.count.load(.acquire));
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(@as(usize, 1), destroys.count.load(.acquire));
+    try std.testing.expect(task.runtime.close_thread == null);
+}
+
+test "recovery contract: a rebind counts its own route, a detached restore needs a free slot, and nothing is reserved (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{ .max_sessions = 1, .max_tasks = 2 });
+    defer c.deinit();
+    const task = try c.historyTask();
+    _ = try c.selectTarget(task);
+    // The only slot is this Task's own idle Session, which a rebind releases.
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expect(c.runtime.restoreAdmission(null) != .available);
+    try std.testing.expect((try c.projected(task.durable.id)).recovery_available);
+    // The observation reserves nothing: a new Task takes the slot by
+    // releasing that idle Session.
+    try std.testing.expectError(error.SessionReleasing, c.control.createTask(c.input, try product_control.TestSupport.fixtureModelSelection(&c.control)));
+    try c.waitUntil(task, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.attachment == .detached and t.runtime.close_thread == null;
+        }
+    }.done);
+    fake_core.setNextPlan(.controlled);
+    const other_id = try c.control.createTask(c.input, try product_control.TestSupport.fixtureModelSelection(&c.control));
+    try c.waitCatalog(other_id);
+    _ = try runPreparedTask(&c.control, other_id, .{ .text = "Occupy the only Session." });
+    fake_core.waitRunEntered();
+    const other = c.control.testTask(other_id).?;
+    // Detached, with the slot busy: no capacity, and nothing busy is cancelled.
+    try std.testing.expect(!(try c.projected(task.durable.id)).recovery_available);
+    try std.testing.expectError(error.SessionCapacity, c.control.restoreTaskConversation(task.durable.id, task.durable.binding_epoch));
+    try std.testing.expect(!other.runtime.cancel_requested);
+    try std.testing.expect(task.runtime.restore_job == null);
+    fake_core.releaseControlled();
+    try c.waitUntil(other, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.active_operation == .none and !t.runtime.worker_leases.hasLive() and
+                t.durable.runs[0].?.execution == null;
+        }
+    }.done);
+    // Idle elsewhere: the detached restore releases that Session and asks
+    // again later; it does not take the slot now.
+    try std.testing.expect((try c.projected(task.durable.id)).recovery_available);
+    try std.testing.expectError(error.SessionReleasing, c.control.restoreTaskConversation(task.durable.id, task.durable.binding_epoch));
+    try std.testing.expect(task.runtime.restore_job == null);
+    try c.waitUntil(other, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.attachment == .detached and t.runtime.close_thread == null;
+        }
+    }.done);
+    _ = try c.control.restoreTaskConversation(task.durable.id, task.durable.binding_epoch);
+    try c.waitUntil(task, RecoveryContract.settled);
+    try std.testing.expect(task.runtime.last_restore_failure == null);
+    try std.testing.expect(task.runtime.hasAttachedSession());
+}
+
+test "recovery contract: a message's rebind that keeps failing is attempted once, the messages behind it do not try again, and the user's retry rebinds once more (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const runs = RecoveryContract.counter("run_calls");
+    const restores = RecoveryContract.counter("checkpoint_restores");
+    // Every restore on the target's protocol fails; the original's does not.
+    fake_core.failRestoresOfProtocol(wire.OPENAI_PROTOCOL_RESPONSES);
+    // The first message's admission rebinds; the second waits behind it.
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("first", task.durable.id, .{ .text = "first" })).outcome);
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("second", task.durable.id, .{ .text = "second" })).outcome);
+    // A bounded wait: a rebind retried unasked would restore again, wake
+    // after wake.
+    var wait = c.wake_loop.begin();
+    var wakes: usize = 0;
+    while (true) : (try wait.next()) {
+        try c.wake_loop.drain(&c.control);
+        if (RecoveryContract.counter("checkpoint_restores") > restores + 2) return error.TestUnexpectedResult;
+        if (task.input_submissions.items[0].state != .waiting and task.input_submissions.items[1].state != .waiting) break;
+        wakes += 1;
+        if (wakes > 1_000) return error.TestUnexpectedResult;
+    }
+    // One attempt: the target once, the original once. Both messages are
+    // kept as failed ones the user can send again; the intent is kept.
+    try std.testing.expectEqual(restores + 2, RecoveryContract.counter("checkpoint_restores"));
+    for (task.input_submissions.items[0..2]) |record| {
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, record.reason.?);
+    }
+    try std.testing.expectEqual(@as(usize, 2), try c.retryableFailures(task.durable.id, "binding_unavailable"));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    try std.testing.expectEqual(runs, RecoveryContract.counter("run_calls"));
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(restores + 2, RecoveryContract.counter("checkpoint_restores"));
+    // The user sends the first again, and the target restores now: one
+    // rebind more, and the message runs once, on the target.
+    fake_core.failRestoresOfProtocol(null);
+    try std.testing.expectEqual(.accepted, (try c.control.retryTaskInput(task.durable.id, "first", "first-again")).outcome);
+    try c.waitUntil(task, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.restore_job == null and t.durable.runs[1] != null;
+        }
+    }.done);
+    try std.testing.expectEqual(restores + 3, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
+}
+
+test "recovery contract: a failure before the target is confirmed keeps the intent and the queued input for a retry, and restores the original once (PA §4.6)" {
+    var c: RecoveryContract = undefined;
+    try c.init(.{});
+    defer c.deinit();
+    const task = try c.historyTask();
+    const revision = try c.selectTarget(task);
+    const epoch = task.durable.binding_epoch;
+    const generation = task.durable.execution_generation;
+    const runs = RecoveryContract.counter("run_calls");
+    // The target's restore is held, then refused.
+    fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR);
+    fake_core.armControlledRestore();
+    const attempt = try c.control.restoreTaskConversation(task.durable.id, epoch);
+    try c.waitRestoreEntered(task);
+    // A message arrives while the target restores; it waits.
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("during-rebind", task.durable.id, .{ .text = "Send this once the Session is back." })).outcome);
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    fake_core.releaseControlledRestore();
+    const Ended = struct {
+        task: *task_state.Task,
+        attempt: u64,
+        fn done(e: *const @This()) bool {
+            const job = e.task.runtime.restore_job orelse return true;
+            return job.attempt.attempt_id != e.attempt;
+        }
+    };
+    const ended: Ended = .{ .task = task, .attempt = attempt };
+    try c.waitUntil(&ended, Ended.done);
+    try c.waitUntil(task, RecoveryContract.firstInputLeftWaiting);
+    // That attempt is over: the original configuration came back once, and
+    // the intent is kept. The message waited through it: it does not ask for
+    // this rebind again, and is kept as a failed message the user can send
+    // again.
+    try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expect(task.runtime.hasAttachedSession());
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqual(epoch, task.durable.binding_epoch);
+    try std.testing.expectEqual(generation, task.durable.execution_generation);
+    try std.testing.expectEqualStrings("other-model", task.durable.model_intent.?.model_id);
+    try std.testing.expectEqual(revision, task.durable.model_intent.?.revision);
+    try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(task_state.SendInputReason.binding_unavailable, task.input_submissions.items[0].reason.?);
+    try std.testing.expectEqual(@as(usize, 1), try c.retryableFailures(task.durable.id, "binding_unavailable"));
+    try std.testing.expectEqual(runs, RecoveryContract.counter("run_calls"));
+    for (0..8) |_| c.control.syncLifecycle();
+    try std.testing.expectEqual(@as(usize, 2), RecoveryContract.counter("checkpoint_restores"));
+    // The user's retry rebinds once more. That one succeeds, and the
+    // message runs once, on the target.
+    try std.testing.expectEqual(.accepted, (try c.control.retryTaskInput(task.durable.id, "during-rebind", "during-rebind-again")).outcome);
+    try c.waitUntil(task, struct {
+        fn done(t: *task_state.Task) bool {
+            return t.runtime.restore_job == null and t.durable.runs[1] != null;
+        }
+    }.done);
+    try std.testing.expectEqual(@as(usize, 3), RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqualStrings("other-model", task.durable.execution_model);
+    try std.testing.expectEqual(epoch + 1, task.durable.binding_epoch);
+    try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
+    try std.testing.expect(task.durable.runs[2] == null);
 }

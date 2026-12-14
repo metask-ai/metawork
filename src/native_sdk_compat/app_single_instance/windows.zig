@@ -387,10 +387,12 @@ extern "advapi32" fn RegGetValueW(isize, [*:0]const u16, [*:0]const u16, DWORD, 
 extern "kernel32" fn OpenProcess(DWORD, BOOL, DWORD) callconv(.winapi) HANDLE;
 extern "kernel32" fn WaitForSingleObject(HANDLE, DWORD) callconv(.winapi) DWORD;
 
-pub fn installRoot(buffer: []u8) ![]const u8 {
+/// The installed Host's directory, from the uninstall key the installer
+/// writes under its `app_id`.
+pub fn installRoot(comptime app_id: []const u8, buffer: []u8) ![]const u8 {
     var value: [4096]u16 = undefined;
     var bytes: DWORD = @sizeOf(@TypeOf(value));
-    const key = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.metask.metawork.dev");
+    const key = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" ++ app_id);
     const name = std.unicode.utf8ToUtf16LeStringLiteral("InstallLocation");
     // HKEY_CURRENT_USER, 64-bit registry view, REG_SZ only.
     if (RegGetValueW(-2147483647, key, name, 0x10002, null, &value, &bytes) != 0 or bytes <= 2 or bytes > @sizeOf(@TypeOf(value))) return error.InstallationUnavailable;

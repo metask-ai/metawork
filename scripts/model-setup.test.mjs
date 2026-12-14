@@ -9,11 +9,11 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
   customModelsUnavailableNotice,
   modelSetupNotice,
-} from "../frontend/src/workbench/model-setup.ts";
+} from "../frontend/src/stores/model-setup.ts";
 
 const fixture = JSON.parse(
   readFileSync(
-    "frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
     "utf8",
   ),
 );
@@ -81,12 +81,35 @@ const vite = await createServer({
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
-  "/src/bridge/client.ts",
+  "/src/services/client.ts",
 );
+const { ScheduledTaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/scheduled-tasks.ts",
+);
+const { AccountRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/account.ts",
+);
+const { ModelRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/models.ts",
+);
+const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
+// The settings the Host keeps; the Renderer stores none of them.
+let hostSettings;
+let settingsUpdates;
+let settingsAccepted;
+
 test.beforeEach(() => {
+  hostSettings = {
+    displayLanguage: null,
+    automaticErrorReports: true,
+    modelSetupIntroduced: false,
+    available: true,
+  };
+  settingsUpdates = [];
+  settingsAccepted = true;
   window.localStorage.clear();
   window.sessionStorage.clear();
 });
@@ -194,7 +217,32 @@ async function renderApp(
     input: 0,
     select: 0,
   };
+  // The Host keeps drafts across remounts, as Product Control does on disk.
+  const drafts = new Map();
+  const draftKey = (slot) =>
+    `${slot.kind}:${slot.taskId ?? slot.project ?? slot.operationId}`;
   for (const [name, fn] of Object.entries({
+    describeDrafts: async () => ({
+      available: true,
+      store: "c".repeat(32),
+      tasks: [...drafts.keys()]
+        .filter((key) => key.startsWith("task:"))
+        .map((key) => key.slice(5)),
+      projects: [...drafts.keys()]
+        .filter((key) => key.startsWith("new:"))
+        .map((key) => key.slice(4)),
+      handoffs: [],
+    }),
+    readDraft: async (slot) =>
+      drafts.has(draftKey(slot))
+        ? { state: "ready", value: structuredClone(drafts.get(draftKey(slot))) }
+        : { state: "missing", value: null },
+    writeDraft: async (slot, value) => {
+      if (value === null) drafts.delete(draftKey(slot));
+      else drafts.set(draftKey(slot), structuredClone(value));
+      return value === null ? "removed" : "saved";
+    },
+    importLegacyDrafts: async () => new Map(),
     available: () => true,
     onShortcut: () => () => {},
     onHostSignal: () => () => {},
@@ -202,7 +250,7 @@ async function renderApp(
       notification = consume;
       return () => {};
     },
-    onWorkbenchRevision: (callback) => {
+    onAppRevision: (callback) => {
       revision = callback;
       return () => {};
     },
@@ -210,21 +258,31 @@ async function renderApp(
     disconnect: async () => {},
     ping: async () => {},
     fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
-    beginLogin: async () => {
+    describeSettings: async () => ({ ...hostSettings }),
+    updateSettings: async (change) => {
+      settingsUpdates.push(change);
+      if (settingsAccepted) Object.assign(hostSettings, change);
+      return { accepted: settingsAccepted, settings: { ...hostSettings } };
+    },
+    importLegacySettings: async () => ({
+      accepted: true,
+      settings: { ...hostSettings },
+    }),
+    "account.beginLogin": async () => {
       calls.login++;
       snapshot.account.state = "authorizing";
       snapshot.account.actions.cancel = true;
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       return { accepted: true, errorCode: "none", attemptId: "login-1" };
     },
-    cancelAccountOperation: async () => {
+    "account.cancelOperation": async () => {
       calls.cancel++;
       snapshot.account.state = "signed_out";
       snapshot.account.actions.cancel = false;
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       return { accepted: true, errorCode: "none", attemptId: null };
     },
-    refreshModelsCatalog: async () => {
+    "models.refreshCatalog": async () => {
       calls.refresh++;
       return { accepted: true, errorCode: "none", attemptId: null };
     },
@@ -241,7 +299,19 @@ async function renderApp(
       throw new Error("Unexpected selection");
     },
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("account."))
+      ctx.mock.method(
+        AccountRequests.prototype,
+        name.slice("account.".length),
+        fn,
+      );
+    else if (name.startsWith("models."))
+      ctx.mock.method(
+        ModelRequests.prototype,
+        name.slice("models.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   const element = createElement(
     I18nContext.Provider,
     {
@@ -259,7 +329,7 @@ async function renderApp(
   await waitFor(() =>
     assert.ok(
       document.querySelector(".composer-model-notice") ||
-        window.localStorage.getItem("metawork.model-setup-handled"),
+        hostSettings.modelSetupIntroduced,
     ),
   );
   return {
@@ -288,7 +358,7 @@ test("schedule timeout refreshes canonical state once without replaying the muta
   await renderApp(ctx, snapshot);
   let mutations = 0;
   let reads = 0;
-  ctx.mock.method(BridgeClient.prototype, "createScheduledTask", async () => {
+  ctx.mock.method(ScheduledTaskRequests.prototype, "create", async () => {
     mutations++;
     throw new BridgeCommandTimeoutError("metawork.scheduledTasks.create", 10);
   });
@@ -312,6 +382,164 @@ test("schedule timeout refreshes canonical state once without replaying the muta
   assert.ok(reads > before);
   assert.equal(mutations, 1);
   assert.ok(screen.getByRole("dialog", { name: "New schedule" }));
+});
+
+// Run now opens the Task it started (plan §10.8, after migration 1).
+
+/** A schedule state with the fixture's project and Task, and one schedule. */
+function runNowState() {
+  const snapshot = customModels();
+  snapshot.workspaces = structuredClone(fixture.workspaces);
+  snapshot.tasks = structuredClone(fixture.tasks);
+  Object.assign(snapshot.capabilities, {
+    scheduledTasks: true,
+    scheduledTaskPersistence: true,
+    scheduledTaskPersistenceHealth: "ready",
+  });
+  const model = snapshot.models.customProviders[0].models[0];
+  snapshot.scheduledTasks = [
+    {
+      id: "8",
+      epoch: "1",
+      title: "Review",
+      titleRedacted: false,
+      approvalMode: "manual",
+      enabled: true,
+      health: "ready",
+      failureReason: null,
+      admission: "runnable",
+      binding: {
+        status: "bound",
+        modelRef: { sourceId: "custom-1", modelId: model.id },
+        sourceGeneration: "1",
+        protocol: "openai_chat_completions",
+      },
+      input: { kind: "text", text: "Review every line", redacted: false },
+      recurrence: {
+        kind: "interval",
+        startAtUnixSeconds: "1800000000",
+        everySeconds: "3600",
+      },
+      nextRunAtUnixSeconds: "1800000000",
+      occurrences: [],
+    },
+  ];
+  return snapshot;
+}
+
+/**
+ * Run now as the Host answers it: Task 9 starts and the reply names it.
+ * The reply waits for `answer()`.
+ */
+function runNowHost(ctx, snapshot) {
+  let answer;
+  const replied = new Promise((resolve) => {
+    answer = resolve;
+  });
+  ctx.mock.method(ScheduledTaskRequests.prototype, "runNow", async (id) => {
+    await replied;
+    snapshot.tasks.push({
+      ...structuredClone(fixture.tasks[0]),
+      id: "9",
+      title: "Scheduled run",
+    });
+    snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+    return { scheduledTaskId: id, taskId: "9", accepted: true };
+  });
+  return {
+    /**
+     * The reply, then the view committed after it, which lists Task 9, and
+     * one more turn for what the page does with it.
+     */
+    async confirm() {
+      await act(async () => answer());
+      await waitFor(() =>
+        assert.equal(
+          snapshotStore.get()?.taskIndex.some((task) => task.id === "9"),
+          true,
+          "the committed view lists Task 9",
+        ),
+      );
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    },
+  };
+}
+
+const openedTask = (id) =>
+  document.querySelector(
+    `.task-list [data-task-id="${id}"][aria-current="page"]`,
+  ) !== null;
+
+test("Run now opens the Task it started once the Host has confirmed it", async (ctx) => {
+  const snapshot = runNowState();
+  await renderApp(ctx, snapshot);
+  const host = runNowHost(ctx, snapshot);
+  fireEvent.click(screen.getByRole("button", { name: "Scheduled tasks" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Run now" }));
+  assert.equal(openedTask("9"), false);
+  assert.ok(screen.getByRole("button", { name: "New" }), "still on the page");
+  await host.confirm();
+  assert.equal(openedTask("9"), true, "Task 9 opened");
+  assert.equal(
+    screen.queryByRole("button", { name: "New" }) === null,
+    true,
+    "the scheduled tasks page is still shown",
+  );
+});
+
+test("Run now confirmed after the person went to another page leaves them there", async (ctx) => {
+  const snapshot = runNowState();
+  await renderApp(ctx, snapshot);
+  const host = runNowHost(ctx, snapshot);
+  fireEvent.click(screen.getByRole("button", { name: "Scheduled tasks" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Run now" }));
+  fireEvent.click(screen.getByRole("button", { name: "Plugins" }));
+  await waitFor(() =>
+    assert.equal(
+      screen.queryByRole("button", { name: "Run now" }) === null,
+      true,
+      "the scheduled tasks page is still shown",
+    ),
+  );
+  await host.confirm();
+  assert.equal(openedTask("9"), false, "Task 9 opened");
+  assert.equal(
+    screen.queryByRole("button", { name: "Run now" }) === null,
+    true,
+    "back on the scheduled tasks page",
+  );
+});
+
+test("Run now confirmed while Settings is open leaves the person on the page", async (ctx) => {
+  const snapshot = runNowState();
+  await renderApp(ctx, snapshot);
+  const host = runNowHost(ctx, snapshot);
+  const user = userEvent.setup({ document });
+  fireEvent.click(screen.getByRole("button", { name: "Scheduled tasks" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Run now" }));
+  await user.click(
+    screen.getByRole("button", {
+      name: "Sign in · Account and application menu",
+    }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Settings", exact: true }),
+  );
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  await host.confirm();
+  fireEvent.keyDown(settings, { key: "Escape" });
+  await waitFor(() =>
+    assert.equal(
+      screen.queryByRole("dialog", { name: "Settings" }) === null,
+      true,
+      "Settings closed",
+    ),
+  );
+  assert.equal(openedTask("9"), false, "Task 9 opened");
+  assert.ok(
+    screen.getByRole("button", { name: "Run now" }),
+    "the scheduled tasks page",
+  );
 });
 
 test("notification selects a real Task after canonical refresh and ignores old generations", async (ctx) => {
@@ -547,6 +775,7 @@ test("first-use setup is dismissible, repeatable manually and remembered across 
     ),
   );
   assert.equal(textarea.value, "Keep this task draft");
+  assert.equal(hostSettings.modelSetupIntroduced, true);
   app.view.unmount();
   app.mount();
   await waitFor(() =>
@@ -834,7 +1063,8 @@ test("an existing Task stays selected when model authorization becomes unavailab
   assert.equal(app.calls.create, 0);
 });
 
-test("optional preference storage failure still suppresses repeat setup in this session", async (ctx) => {
+test("a setting the Host cannot record still suppresses repeat setup in this session", async (ctx) => {
+  settingsAccepted = false;
   ctx.mock.method(window.Storage.prototype, "getItem", () => {
     throw new Error("Storage unavailable");
   });
@@ -849,6 +1079,8 @@ test("optional preference storage failure still suppresses repeat setup in this 
     }),
   );
   await waitFor(() => assert.ok(!screen.queryByRole("dialog")));
+  assert.deepEqual(settingsUpdates, [{ modelSetupIntroduced: true }]);
+  assert.equal(hostSettings.modelSetupIntroduced, false);
   await app.publish();
   assert.ok(!screen.queryByRole("dialog"));
   assert.ok(screen.getByRole("button", { name: "Get started" }));
@@ -870,7 +1102,7 @@ test("Chinese setup and the persistent hint remain actionable", async (ctx) => {
 });
 
 test("a retained Metask choice can reopen alternative setup without changing its source", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = signedOut();
   state.models.defaultSelection = structuredClone(
     fixture.models.defaultSelection,
@@ -937,7 +1169,7 @@ test("a saved service with no tested model goes directly to Models", () => {
 });
 
 test("an unconfirmed login offers one retry that waits out the attempt underway", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = signedOut();
   Object.assign(state.account, {
     state: "checking",
@@ -948,7 +1180,7 @@ test("an unconfirmed login offers one retry that waits out the attempt underway"
     fixture.models.defaultSelection,
   );
   let retries = 0;
-  ctx.mock.method(BridgeClient.prototype, "retryAccountRefresh", async () => {
+  ctx.mock.method(AccountRequests.prototype, "retryRefresh", async () => {
     retries++;
     state.account.actions.retry = false;
     state.revision = String(BigInt(state.revision) + 1n);
@@ -1021,11 +1253,11 @@ test("schedule persistence recovery opens its existing page without starting mod
 });
 
 test("an accepted model reset remains accepted when its own refresh advances security", async (ctx) => {
-  window.localStorage.setItem("metawork.model-setup-handled", "true");
+  hostSettings.modelSetupIntroduced = true;
   const state = customModels();
   state.models.persistenceHealth = "recovery_required";
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "resetModelsStore", async () => {
+  ctx.mock.method(ModelRequests.prototype, "resetStore", async () => {
     calls++;
     state.securityEpoch = "2";
     state.revision = String(BigInt(state.revision) + 1n);

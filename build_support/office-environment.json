@@ -2,8 +2,7 @@
   "schemaVersion": 2,
   "namespace": "MetaWork/OfficeDependencies",
   "generator": {
-    "node": "24.21.0",
-    "zlib": "1.3.2.1-motley-8002e91"
+    "nodeMajor": 24
   },
   "targets": {
     "windows-x86_64": {

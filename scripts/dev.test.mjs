@@ -24,6 +24,7 @@ import {
   buildAppleDevelopmentRequirement,
   buildCanonicalDesignatedRequirement,
   isAppleDevelopmentIdentityName,
+  localDevelopmentBundleId,
   localProductIdentity,
   parseCodeDirectoryIdentifier,
   parseCodeSigningIdentities,
@@ -355,6 +356,28 @@ test("development signing reads the existing Native product identity", () => {
       parseNativeProductIdentity(`.{ .id = "invalid", .name = "bad name" }`),
     /invalid native product identity/u,
   );
+});
+
+test("development signs as the development identity the identity table derives", async () => {
+  const { parseIdentityTable } = await import("./package-metadata.mjs");
+  assert.equal(localDevelopmentBundleId, "com.metask.metawork.dev");
+  // Until the release identity switch, app.zon names the same identity.
+  assert.equal(localDevelopmentBundleId, localProductIdentity.bundleId);
+  assert.deepEqual(
+    parseIdentityTable(
+      'pub const release_bundle_id = "example.product";\npub const development_bundle_id = release_bundle_id ++ ".dev";\n',
+    ),
+    {
+      releaseBundleId: "example.product",
+      developmentBundleId: "example.product.dev",
+    },
+  );
+  for (const source of [
+    'pub const release_bundle_id = "example.product";\n',
+    'pub const release_bundle_id = "example.product";\npub const development_bundle_id = "example.product.dev";\n',
+    'pub const release_bundle_id = "invalid";\npub const development_bundle_id = release_bundle_id ++ ".dev";\n',
+  ])
+    assert.throws(() => parseIdentityTable(source), /invalid identity table/u);
 });
 
 test("development has one cross-platform public entry", () => {

@@ -17,6 +17,7 @@ export function environment(root) {
   if (
     source.schemaVersion !== 2 ||
     source.namespace !== "MetaWork/OfficeDependencies" ||
+    !Number.isInteger(source.generator?.nodeMajor) ||
     JSON.stringify(Object.keys(source.targets ?? {}).sort()) !==
       JSON.stringify([...targetKeys].sort())
   )

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { editCustomModel } from "../frontend/src/app/edit-custom-model.ts";
-import { inspectModelEndpoint } from "../frontend/src/features/settings/model-connection.ts";
+import { editCustomModel } from "../frontend/src/features/models/edit-custom-model.ts";
+import { inspectModelEndpoint } from "../frontend/src/features/models/model-connection.ts";
 import {
   declareImageInput,
   emptyModelMetadata,
-} from "../frontend/src/features/settings/model-declaration.ts";
+} from "../frontend/src/features/models/model-declaration.ts";
 // Declarations the edit form never shows, which a replace must still carry.
 function declaredMetadata() {
   const metadata = emptyModelMetadata();

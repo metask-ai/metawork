@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   isAppleDevelopmentIdentityName,
-  localProductIdentity,
+  localDevelopmentBundleId,
   localSigningConfigPath,
   localSigningKeychainPath,
   parseCodeSigningIdentities,
@@ -24,7 +24,7 @@ import {
   verifyAppleSignature,
 } from "./dev.mjs";
 
-const setupProbeIdentifier = `${localProductIdentity.bundleId}.setup`;
+const setupProbeIdentifier = `${localDevelopmentBundleId}.setup`;
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",

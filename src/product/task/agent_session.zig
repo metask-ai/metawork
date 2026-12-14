@@ -218,6 +218,10 @@ pub const Access = struct {
         return self.get().setModel(model);
     }
 
+    pub fn setReasoningEffort(self: *Access, effort: ?agent.ReasoningEffort) !void {
+        return self.get().setReasoningEffort(effort);
+    }
+
     pub fn clearSkillPolicy(self: *Access) !void {
         return self.get().clearSkillPolicy();
     }
@@ -319,6 +323,10 @@ pub const Access = struct {
         return self.get().respondPermission(run_id, request_id, choice);
     }
 
+    pub fn releaseUiUnanswered(self: *Access, run_id: u64, request_id: u64) !void {
+        return self.get().releaseUiUnanswered(run_id, request_id);
+    }
+
     pub fn failUiRequestIdentityContract(self: *Access, run_id: u64) !void {
         return self.get().failUiRequestIdentityContract(run_id);
     }
@@ -327,10 +335,6 @@ pub const Access = struct {
         self: *Access,
     ) ?agent.SessionPort.PendingUiObservation {
         return self.get().pendingUiObservation();
-    }
-
-    pub fn permissionStopRequest(self: *Access) ?u64 {
-        return self.get().permissionStopRequest();
     }
 
     pub fn copyPendingUiRequest(

@@ -371,7 +371,7 @@ fn writeExternalAsset(
         skill.argument_names,
         skill.max_values,
         false,
-        false,
+        scope == .personal and policy.canUninstallPersonalContribution(skill),
         false,
         owner,
         skill.invocation_name,
@@ -385,7 +385,7 @@ fn writeAssetTail(
     argument_names: []const []const u8,
     max_values: u32,
     manageable: bool,
-    pending: bool,
+    can_uninstall_without_manageable_asset: bool,
     can_retry: bool,
     owner: management.Owner,
     invocation_name: []const u8,
@@ -415,7 +415,7 @@ fn writeAssetTail(
         max_values,
         manageable and input.state.management_health == .ready,
         manageable and input.state.management_health == .ready,
-        (manageable or pending) and input.state.management_health == .ready,
+        (manageable or can_uninstall_without_manageable_asset) and input.state.management_health == .ready,
         can_retry,
     }) catch return error.SnapshotTooLarge;
     if (runtime_skill) |skill| {
@@ -791,6 +791,21 @@ test "same-name external winner is not suppressed or attached to a managed asset
     var linked = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
     defer linked.deinit();
     try std.testing.expectEqual(@as(usize, 1), linked.value.object.get("assets").?.array.items.len);
+    skills[0].invocation_name = "unmanaged-review";
+    product_state.management_health = .ready;
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeManagementProjection(&writer, input);
+    var unmanaged = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
+    defer unmanaged.deinit();
+    const personal = unmanaged.value.object.get("assets").?.array.items[1].object;
+    try std.testing.expect(personal.get("installId").? == .null);
+    try std.testing.expect(personal.get("canUninstall").?.bool);
+    try std.testing.expect(!personal.get("canReimport").?.bool and !personal.get("canExport").?.bool);
+    const fixture = @embedFile("external_personal.fixture");
+    const projected = try std.json.Stringify.valueAlloc(std.testing.allocator, std.json.Value{ .object = personal }, .{});
+    defer std.testing.allocator.free(projected);
+    try std.testing.expectEqualStrings(std.mem.trim(u8, fixture, "\r\n"), projected);
+    skills[0].invocation_name = "review";
     try product_state.inventory.?.beginTransaction(@splat(7), .{ .operation = .install, .phase = .candidate_published, .candidate_hash = @splat('a'), .candidate_entry = ".candidate" });
     try product_state.inventory.?.markPendingVerification(@splat(7));
     try product_state.inventory.?.advanceTransaction(@splat(7), .reconciled);

@@ -9,13 +9,14 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const common = "src/product/skill/office_environment";
 const sources = environment(root);
 const check = process.argv.includes("--check");
+// Only the tar content is canonical; --check compares it uncompressed, so
+// gzip bytes may differ between machines.
 if (
   !check &&
-  (process.versions.node !== sources.generator.node ||
-    process.versions.zlib !== sources.generator.zlib)
+  Number(process.versions.node.split(".")[0]) !== sources.generator.nodeMajor
 )
   throw Error(
-    "Use the canonical Office resource generator Node/zlib from the manifest",
+    `Generate Office resources with Node ${sources.generator.nodeMajor}`,
   );
 const read = (name) => readFileSync(path.join(root, name));
 const downloadSummary = [

@@ -1,4 +1,4 @@
-import type { UpdateView } from "../../bridge/contracts.ts";
+import type { UpdateView } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import type { useUpdateActions } from "./update-actions.ts";

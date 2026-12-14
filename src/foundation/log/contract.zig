@@ -3,7 +3,7 @@ const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
 pub const Origin = enum { internal, external_service, environment, user, unknown };
-pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox };
+pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox, settings, drafts };
 pub const Process = enum { ui, execution, renderer, launch };
 pub const Session = [16]u8;
 pub const max_line = 4096;
@@ -32,6 +32,11 @@ pub const Event = enum {
     @"app.previous_exit_unclean",
     @"app.fault_capture_unavailable",
     @"app.office_skill_unavailable",
+    @"app.identity_migration",
+    @"component.state_changed",
+    @"component.retired",
+    @"component.requested",
+    @"component.unavailable",
     @"feedback.upload_finished",
     @"feedback.archive_finished",
     @"account.state_changed",
@@ -48,6 +53,7 @@ pub const Event = enum {
     @"storage.opened",
     @"storage.quarantined",
     @"task.history_invariant_rejected",
+    @"task.history_commit_slow",
     @"attachment.cleanup_incomplete",
     @"storage.open_failed",
     @"storage.health_changed",
@@ -74,6 +80,7 @@ pub const Event = enum {
     @"task.runs_interrupted_on_load",
     @"task.rewind_position_rejected",
     @"task.instructions_update_failed",
+    @"task.reasoning_effort_update_failed",
     @"task.event_rejection",
     @"control.late_terminal_event",
     @"run.finished",
@@ -84,9 +91,12 @@ pub const Event = enum {
     @"permission.answered",
     @"task.create_rejected",
     @"input.rejected",
+    @"input.waiting",
     @"input.failed",
     @"task.compact_finished",
+    @"task.recovery_started",
     @"task.recovery_finished",
+    @"task.approval_steps_exhausted",
     @"app.exited",
     @"app.shutdown_received",
     @"app.instance_handoff",
@@ -603,6 +613,38 @@ pub fn storageOpenFailed(sink: ?Sink, store: Store, err: anyerror) void {
         .store = store,
         .@"error" = err,
         .origin = storageFailureOrigin(err),
+    });
+}
+
+pub const IdentityMigrationStep = enum { data_root, record, paths, account, models, mcp };
+pub const IdentityMigrationOutcome = enum {
+    moved,
+    moved_by_another,
+    beside_legacy,
+    done,
+    /// Failed; the next launch tries again.
+    retry,
+    /// Values only the user can release stay where they are.
+    user_action,
+    set_aside,
+    /// The directories could not be examined; startup resolved the data
+    /// root as it always does.
+    skipped,
+};
+
+/// One step of the release identity migration. Counts only, never names.
+pub fn identityMigration(sink: ?Sink, step: IdentityMigrationStep, outcome: IdentityMigrationOutcome, moved: usize, conflicts: usize, err: ?anyerror) void {
+    const level: Level = switch (outcome) {
+        .retry, .set_aside, .skipped => .warn,
+        else => .info,
+    };
+    if (sink) |observer| observer.record(level, .@"app.identity_migration", .{
+        .step = step,
+        .outcome = outcome,
+        .moved = moved,
+        .conflicts = conflicts,
+        .@"error" = err,
+        .origin = if (err) |failure| storageFailureOrigin(failure) else Origin.internal,
     });
 }
 

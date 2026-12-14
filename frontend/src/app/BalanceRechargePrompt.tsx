@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { RunView } from "../bridge/contracts.ts";
+import type { RunView } from "../contracts/contracts.ts";
 import { Button } from "../components/ui/button.tsx";
 import { Dialog } from "../components/ui/dialog.tsx";
 import { Icon } from "../components/ui/Icon.tsx";

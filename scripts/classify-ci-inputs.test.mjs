@@ -47,7 +47,7 @@ test("Native test and distribution changes select their respective jobs", () => 
   const packaging = [
     "packaging/windows/migration.nsh",
     "assets/icons/MetaWork.icon/icon.json",
-    "scripts/native-sdk-compat/macos-icon-composer.mjs",
+    "scripts/macos-icon-preflight.mjs",
     "scripts/main-package-contents.mjs",
   ];
   assert.deepEqual(classifyChangedPaths([...native, ...packaging]), {
@@ -59,7 +59,9 @@ test("Native test and distribution changes select their respective jobs", () => 
 test("Windows migration follows installer inputs and the single-instance layout", () => {
   for (const input of [
     "packaging/windows/migration.nsh",
+    "packaging/windows/identity-retire.nsh",
     "scripts/ci/windows-migration.ps1",
+    "scripts/ci/windows-identity-retire.ps1",
     "src/app/single_instance_coordinator.zig",
     "app.zon",
   ]) {

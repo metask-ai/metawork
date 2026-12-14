@@ -89,6 +89,27 @@ export const enUS = {
     "Select the corresponding amount on the website. Eligibility, offers and final credits are confirmed at checkout.",
   "membership.open_checkout": "Open website checkout",
   "membership.login": "Sign in to top up",
+  "model_picker.close": "Close model menu",
+  "model_picker.back": "Back to models",
+  "model_picker.unknown": "Not provided",
+  "model_picker.details": "Model details",
+  "model_picker.inputs": "Capabilities",
+  "model_picker.text": "Text",
+  "model_picker.image": "Images",
+  "model_picker.audio": "Audio",
+  "model_picker.video": "Video",
+  "model_picker.pdf": "PDF",
+  "model_picker.reasoning_effort": "Reasoning effort",
+  "model_picker.effort.minimal": "Minimal",
+  "model_picker.effort.low": "Low",
+  "model_picker.effort.medium": "Medium",
+  "model_picker.effort.high": "High",
+  "model_picker.effort.xhigh": "Extra high",
+  "model_picker.effort.max": "Max",
+  "model_picker.effort_unavailable":
+    "This reasoning effort can't be set right now.",
+  "model_picker.effort_not_saved":
+    "The reasoning effort wasn't saved; the previous one still applies.",
   "task.project_change_body":
     "Changing the project keeps this chat’s working directory.",
   "task.project_change_not_confirmed":
@@ -254,10 +275,6 @@ export const enUS = {
   "run.model_error.empty": "(empty)",
   "archive.success": "Task archived. Find it in Settings → Archived tasks.",
   "archive.undo": "Undo",
-  "archive.view": "View",
-  "archive.reading": "This task is archived. Restore it to continue.",
-  "archive.back": "Back to archived tasks",
-  "archive.restore": "Restore task",
 
   "settings.archived_tasks": "Archived tasks",
   "archive.search": "Search archived tasks",
@@ -510,17 +527,17 @@ export const enUS = {
   "about.current_version": "Current version",
   "about.visit_website": "Visit website",
   "about.contact_us": "Contact us",
+  "about.about_us": "About us",
   "report.entry": "Send feedback",
   "report.report_problem": "Report a problem",
   "report.report_error": "Report this error",
   "report.title.suggestion": "Send feedback",
   "report.title.error": "Report an error",
   "report.title.bug": "Report a problem",
-  "report.title.crash": "MetaWork quit unexpectedly",
-  "report.crash_description":
-    "MetaWork did not close normally last time. Send the crash record to Metask? It holds the call stack and the Task and Run numbers that were running, not your conversation.",
   "report.privacy_note":
-    "The report includes the MetaWork version, system and AgentCore version. Your conversation is only sent if you attach it below.",
+    "The report includes the MetaWork version, system details and MetaWork's logs. The logs contain no conversation, file paths or keys. Your conversation is only sent if you attach it below.",
+  "report.detail_logs_note":
+    "The logs include detailed diagnostics, which may contain file paths and text returned by outside services.",
   "report.description_label": "Description",
   "report.description_placeholder":
     "What happened, or what would you like to see?",
@@ -555,24 +572,24 @@ export const enUS = {
   "report.result.saved": "The report was saved.",
   "report.result.cancelled": "Saving was cancelled.",
   "report.result.failed": "The report could not be prepared.",
-  "report.automatic_errors": "Report run errors automatically",
-  "report.automatic_errors_help":
-    "Sends the error type, code, HTTP status and request ID of a failed run, with the version and system. Never the error message or the conversation.",
-  "report.attach_crash_session":
-    "Attach the conversation of “{title}”, which was running at the crash",
+  "report.automatic_errors": "Send diagnostic reports automatically",
+  "report.automatic_errors_summary":
+    "When enabled, MetaWork sends a diagnostic report if a model error ends a run or if it detects an unexpected exit at the next startup.",
+  "report.automatic_errors_details": "See what is sent",
+  "report.automatic_errors_model": "Model errors",
+  "report.automatic_errors_model_fields":
+    "Error type, error code, HTTP status, request ID, number of attempts, and the model used.",
+  "report.automatic_errors_exit": "Unexpected exits",
+  "report.automatic_errors_exit_fields":
+    "The previous launch's version, process ID, and start time. When a crash was recorded, the report also includes the fault type, code addresses, and IDs of the interrupted task and run.",
+  "report.automatic_errors_shared": "Every report includes",
+  "report.automatic_errors_shared_fields":
+    "MetaWork and AgentCore versions, build type, operating system, and processor architecture.",
+  "report.automatic_errors_excluded":
+    "Diagnostic reports do not include the original error message, conversation content, logs, or account details.",
   "report.attach_recent_session": "Attach a Task's conversation",
   "report.no_session": "Don't attach",
   "report.session_task": "Task {id}",
-  "report.session_prompt.title":
-    "Send us this Task's conversation too, to help improve MetaWork?",
-  "report.session_prompt.message":
-    "You can preview it and confirm before anything is uploaded.",
-  "report.session_prompt.attach": "Attach and send",
-  "report.session_prompt.dismiss": "Not now",
-  "report.session_prompt.never": "Don't ask again",
-  "report.ask_sessions": "Ask to attach the conversation after an error",
-  "report.ask_sessions_help":
-    "When a Run ends with a model error, asks whether to send that Task's conversation too. At most once per Task.",
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",
@@ -1133,11 +1150,9 @@ export const enUS = {
   "skills.working": "Working…",
   "skills.no_description": "No description provided.",
   "skills.section.skills": "Skills",
-  "skills.enablement.inherit": "Use personal setting",
-  "skills.scope_label": "Skill scope",
   "skills.source_directory_error":
     "Could not check the Skill directory: {reason}.",
-  "skills.scope.personal": "Personal",
+  "skills.import_target.personal": "Install to Personal Skills",
   "skills.status.pending": "Pending verification",
   "skills.status.recovery_required": "Recovery required",
   "skills.restart_recovery_body":
@@ -1157,7 +1172,7 @@ export const enUS = {
     "Choose a folder with SKILL.md at its root or in one wrapper folder.",
   "skills.choose_again": "Choose again",
   "skills.import_error.invalid_scope":
-    "Choose an available personal or working directory scope.",
+    "Importing to Personal Skills is unavailable. Refresh and try again.",
   "skills.import_error.invalid_preview":
     "This confirmation has expired or is no longer valid. Choose the source again.",
   "skills.import_error.source_unavailable":
@@ -1193,9 +1208,9 @@ export const enUS = {
   "skills.import_error.catalog_loading":
     "Skills are still being checked or verified. Wait, then confirm again.",
   "skills.import_error.workspace_changed":
-    "Working directory authorization has changed. Choose the directory and confirm again.",
+    "Access to the installation folder has changed. Choose the import source again.",
   "skills.import_error.workspace_unavailable":
-    "The working directory is unavailable. Restore folder authorization and try again.",
+    "The installation folder is unavailable. Check folder access and try again.",
   "skills.import_error.capacity_reached":
     "There is not enough processing capacity right now. Try again later.",
   "skills.import_error.shutting_down":
@@ -1240,7 +1255,7 @@ export const enUS = {
   "skills.detail.unavailable": "The Skill file is temporarily unavailable.",
   "skills.uninstall_confirm_title": "Uninstall “{skill}”?",
   "skills.uninstall_confirm":
-    "Its managed files will be removed from your personal Skill directory. This cannot be undone from MetaWork.",
+    "Uninstalling removes this Skill from the shared .agents/skills directory. Other clients that use this directory will no longer be able to load it from there.",
   "skills.exported": "Exported {file}",
   "skills.error.preview": "This source could not be validated as a Skill.",
   "skills.error.mutation": "The Skill change could not be completed.",
@@ -1564,7 +1579,6 @@ export const enUS = {
   "run.terminal.partial_failed": "Work failed before the response was complete",
   "run.conversation_history_excluded":
     "This message remains in the task history, but is not included in the restored model context. You can still continue with a new message.",
-  "process.complete": "Completed",
   "process.kinds": "{n} kinds of actions",
   "process.failed": "{n} failed",
   "process.unfinished": "{n} unfinished",
@@ -1663,7 +1677,6 @@ export const enUS = {
   "process.other.count": "{n} tool calls",
   "process.other.one": "{n} tool call",
   "run.process.title": "Execution details",
-  "run.process.elapsed": "Turn time {duration}",
   "run.process.toggle_tool": "Show or hide details for {name}",
   "run.process.tool_detail": "Details for {name}",
   "run.process.tools_loading": "Loading tool calls…",
@@ -1974,17 +1987,21 @@ export const enUS = {
   "approval.tool_not_run": "{tool} did not run because you denied permission.",
   "approval.operation_not_run":
     "The operation did not run because you denied permission.",
+  "approval.tool_unanswered": "Nobody answered, so {tool} was skipped.",
+  "approval.operation_unanswered": "Nobody answered, so this step was skipped.",
+  "approval.unattended_deadline":
+    "This scheduled run is unattended: if nobody answers by {time}, this step is skipped and the run continues.",
   "approval.reviewer_note": "Reviewer’s note:",
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
   "approval.partial_preview":
-    "Only part of this operation is shown. Open operation details to see it in full.",
+    "Only part of this operation is shown. Open Request information to see it in full.",
   "approval.command_effects":
     "The system has not verified the command’s full effects.",
   "approval.command_unavailable":
-    "The command is unavailable. View operation details.",
-  "approval.full_request": "View operation details",
-  "approval.hide_request": "Hide operation details",
+    "The command is unavailable. Open Request information to review its arguments.",
+  "approval.full_request": "Request information",
+  "approval.hide_request": "Hide request information",
   "approval.handoff.rejection_limit":
     "Repeated review denials require your decision for this operation. Automatic review resumes afterward.",
   "approval.handoff.unavailable":
@@ -2003,7 +2020,7 @@ export const enUS = {
     "Automatic review has not considered your new instructions. Please confirm.",
   "approval.handoff.state_changed":
     "Permission settings changed. Please confirm again.",
-  "approval.allow_tool": "Allow {tool}?",
+  "approval.allow_tool": "Allow using {tool}?",
   "approval.arguments": "Arguments",
   "approval.deny": "Deny",
   "approval.allow_once": "Allow once",
@@ -2017,8 +2034,49 @@ export const enUS = {
   "approval.scope_once": "Only this operation",
   "approval.scope_session_available":
     "The full operation details must match this request exactly.",
-  "approval.session_expiry":
-    "Expires when this session ends. Does not apply to new conversations.",
+  "approval.session_expiry": "Applies only to this task, never to other tasks.",
+  "approval.handoff.sensitive_location":
+    "This involves a sensitive location. Please confirm.",
+  "approval.handoff.unverifiable_target":
+    "MetaWork can't verify this operation's target. Please confirm.",
+  "approval.note.sensitive_location": "This is a sensitive location: {place}.",
+  "approval.note.sensitive_search":
+    "The search covers a sensitive location: {place}.",
+  "approval.note.sensitive_command":
+    "The command names a sensitive location: {place}.",
+  "approval.note.unverifiable_path":
+    "MetaWork can't verify whether this path leads to a sensitive location.",
+  "approval.note.unverifiable_url":
+    "MetaWork can't verify which site this address actually reaches.",
+  "approval.allow_session_place": "Allow future reads of this location",
+  "approval.deny_session_place": "Deny future reads of this location",
+  "approval.allow_session_host": "Allow future visits to {host}",
+  "approval.deny_session_host": "Deny future visits to {host}",
+  "approval.scope_place_read":
+    "Only reading this file is covered, not other files in the same sensitive location.",
+  "approval.scope_place_list":
+    "Only listing file names in this location is covered, not reading their contents.",
+  "approval.scope_place_search":
+    "Only searching file contents in this location is covered. Results show the matching content.",
+  "approval.scope_host_session":
+    "Only visits to {host} are covered. Allowing a site also allows the sites it redirects to.",
+  "approval.place.ssh": "SSH keys (~/.ssh)",
+  "approval.place.gnupg": "GPG keys (~/.gnupg)",
+  "approval.place.aws": "AWS credentials (~/.aws)",
+  "approval.place.azure": "Azure credentials (~/.azure)",
+  "approval.place.gcloud": "Google Cloud credentials",
+  "approval.place.kube": "Kubernetes configuration (~/.kube)",
+  "approval.place.docker": "Docker sign-in (~/.docker)",
+  "approval.place.gh": "GitHub CLI token",
+  "approval.place.git_credentials": "Git credentials (~/.git-credentials)",
+  "approval.place.netrc": "Sign-in file (.netrc)",
+  "approval.place.package_tokens": "Package registry tokens (.npmrc, .pypirc)",
+  "approval.place.ai_tools": "Other AI tools' credentials and conversations",
+  "approval.place.browser_profiles":
+    "Browser profiles (cookies, passwords, history)",
+  "approval.place.os_credentials": "System credential store",
+  "approval.place.metawork_data":
+    "MetaWork data (other tasks' records, settings and logs)",
   "approval.why_again": "Why MetaWork is asking again",
   "approval.reason_allowed_once":
     "The previous approval applied only to that request.",
@@ -2074,6 +2132,19 @@ export const enUS = {
   "account.api_fallback": "Metask API",
   "account.model_fallback": "Available model",
   "account.unknown_provider": "Unknown provider",
+  "legacy_import.notice_title": "Import keys saved by the previous version",
+  "legacy_import.notice_body":
+    "The previous version of MetaWork saved model API keys and connector secrets ({count} in all) that macOS lets this version read only after you confirm each one. Choose Import, then quit and reopen MetaWork: a keychain dialog opens for each one. Enter your Mac login password, then choose Allow. An item you deny isn't imported; you can import it again later in Settings, or enter it again.",
+  "legacy_import.sign_in":
+    "Sign in again. Connectors that use sign-in need to be authorized again too.",
+  "legacy_import.import": "Import",
+  "legacy_import.later": "Later",
+  "legacy_import.failed": "The import couldn't be arranged. Try again.",
+  "legacy_import.settings_title": "Import from the previous version",
+  "legacy_import.settings_help":
+    "Model API keys and connector secrets from the previous version not yet imported: {count}. While importing, a keychain dialog opens for each one: enter your Mac login password, then choose Allow.",
+  "legacy_import.requested":
+    "Quit and reopen MetaWork to import them. A keychain dialog opens for each one: enter your Mac login password, then choose Allow. Items you deny aren't imported.",
   "settings.title": "Settings",
   "settings.back": "Back to main view",
   "settings.sections": "Settings sections",
@@ -2115,6 +2186,7 @@ export const enUS = {
   "settings.instructions.contains_credential":
     "The file contains a credential MetaWork stores, so it is not shown here. Open the path above in another editor to change it.",
   "settings.general_basics": "Basics",
+  "settings.privacy_diagnostics": "Privacy and diagnostics",
   "settings.automatic_workspace.title": "Automatic Workspace location",
   "settings.automatic_workspace.help":
     "New automatic workspaces use a new random folder inside this location. Existing tasks and conversations do not move.",
@@ -2179,14 +2251,13 @@ export const enUS = {
   "settings.models_reset_action": "Recover model configuration",
   "settings.models_reset_dialog_title": "Recover model configuration?",
   "settings.models_reset_dialog_body":
-    "MetaWork first validates and restores the existing configuration. A configuration this version cannot read is saved aside, then the custom models are cleared and the custom model keys it can identify are removed from the system credential store; your account, Tasks, Workspaces, and conversations stay intact.",
+    "MetaWork first validates and restores the existing configuration. A configuration this version cannot read is saved aside, then the custom models are cleared; the custom model keys it names stay in the system credential store, and your account, Tasks, Workspaces, and conversations stay intact.",
   "settings.models_credentials_retained":
-    "Some credentials may not have been cleaned up: the original configuration named custom model keys this version could not identify, and they may still be in the system credential store. The original file was saved aside.",
+    "The original configuration was saved aside. The custom model keys it names are still in the system credential store.",
   "settings.models_reset_confirm": "Recover and continue",
   "settings.models_reset_pending": "Recovering…",
   "settings.models_reset_failed":
     "Model configuration recovery result not yet confirmed",
-  "permission.profile.approval_required": "Request approval",
   "permission.mode.manual": "Manual approval",
   "permission.mode.manual.help":
     "Routine edits run automatically and other actions may need approval",
@@ -2198,11 +2269,6 @@ export const enUS = {
     "Routine actions skip approval while system protections still apply",
   "permission.auto_review.boundary":
     "Automatic review uses the task model and incurs additional usage charges. It is not a safety guarantee and decides only this operation. Built-in, Host and connector tools are reviewed against your task. Decisions requiring your input or review failures return to manual approval.",
-  "permission.profile.approval_required.help":
-    "Routine workspace edits run automatically. Other operations outside this policy require approval.",
-  "permission.profile.full_access": "Full access",
-  "permission.profile.full_access.help":
-    "MetaWork skips approval for routine tool operations. AgentCore protections and system or service permissions can still block them.",
   "permission.new_task.label": "Approval mode",
   "permission.new_task.help":
     "Remembered across restarts for new Tasks. Existing conversations can change their own mode.",
@@ -2336,7 +2402,7 @@ export const enUS = {
   "settings.custom_model_image_input.unsupported": "Not supported",
   "settings.custom_model_image_input.unknown": "Not sure",
   "settings.custom_model_image_input_help":
-    "With “Not sure”, MetaWork decides from the model name and treats unknown models as text-only.",
+    "With “Not sure”, MetaWork decides from the model name. When it cannot tell, a message with images reports that the model cannot accept them; choose “Supported” and try again.",
   "settings.custom_model_remove_confirm": "Remove model?",
   "settings.custom_model_remove_description":
     "After removing “{model}”, it will no longer be selectable for new tasks. Existing tasks and their history will be kept.",
@@ -2502,10 +2568,12 @@ export const enUS = {
   "scheduled.instruction_placeholder": "Describe what MetaWork should do…",
   "scheduled.instruction": "Instruction",
   "scheduled.permission": "Permissions",
-  "scheduled.permission.approval_required.help":
-    "Stops and needs attention when approval is required.",
+  "scheduled.permission.manual.help":
+    "When approval is needed, MetaWork notifies you and waits up to 2 hours or until the next run. If nobody answers, that step is skipped and the run continues.",
+  "scheduled.permission.auto_review.help":
+    "The model reviews first. If it declines or is unsure, MetaWork notifies you and waits up to 2 hours or until the next run, then skips that step if nobody answers.",
   "scheduled.permission.full_access.help":
-    "Skips routine approval; system protections still apply.",
+    "Skips routine approval; system protections still apply. Reading a sensitive location, such as SSH keys, or a command that names one still asks you: MetaWork waits up to 2 hours or until the next run, then skips that step if nobody answers.",
   "scheduled.when": "When",
   "scheduled.weekday.1": "Mon",
   "scheduled.weekday.2": "Tue",
@@ -2568,6 +2636,9 @@ export const enUS = {
   "scheduled.open_task": "View result",
   "scheduled.open_run": "View run",
   "scheduled.occurrence.completed": "Completed",
+  "scheduled.occurrence.completed_unapproved":
+    "Completed · some steps were not approved",
+  "scheduled.occurrence.awaiting_approval": "Waiting for your approval",
   "scheduled.occurrence.failed": "Run failed",
   "scheduled.occurrence.failed_with_cause": "Run failed · {cause}",
   "scheduled.occurrence.running": "Running",
@@ -2758,6 +2829,8 @@ export const enUS = {
   "scheduled.notification_unavailable":
     "The task from this notification is unavailable. Refresh and check your tasks.",
   "notification.schedule.completed": "Scheduled task completed",
+  "notification.schedule.completed_unapproved":
+    "Scheduled task finished; some steps were not approved",
   "notification.schedule.failed": "Scheduled task failed",
   "notification.schedule.skipped":
     "A run was skipped because the previous run is still active",

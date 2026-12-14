@@ -1,6 +1,6 @@
 //! Product MCP catalog-refresh worker payload and callback lifecycle.
 //! The worker owns its immutable inputs and outcome; it never retains a
-//! Workbench, Product MCP Runtime, or mutable aggregate pointer.
+//! Product Control, Product MCP Runtime, or mutable aggregate pointer.
 
 const std = @import("std");
 const agent = @import("metawork_agent_contract");

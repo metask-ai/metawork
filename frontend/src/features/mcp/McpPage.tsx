@@ -29,7 +29,7 @@ import type {
   McpRefreshResult,
   McpSecretSlot,
   McpStdioConnectionInput,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Alert } from "../../components/ui/alert.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
@@ -41,6 +41,7 @@ import { Input } from "../../components/ui/input.tsx";
 import { SelectField } from "../../components/ui/select.tsx";
 import { Switch } from "../../components/ui/switch.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import { McpAuthorizationFailureDetail } from "./McpAuthorizationFailure.tsx";
 import {
   commandLineToken,
@@ -1083,7 +1084,9 @@ export function McpPage({
             ? "existing"
             : null,
       );
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       if (saveOperation.current !== operation) return;
       setNotice({ tone: "attention", text: t("mcp.add.probe.unavailable") });
     } finally {
@@ -1196,7 +1199,9 @@ export function McpPage({
       } else if (result.outcome === "saved_recovery_required") {
         closePane();
       }
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       if (saveOperation.current !== operation) return;
       setNotice({
         tone: "attention",
@@ -1222,7 +1227,10 @@ export function McpPage({
       const result = await mutation(generation);
       mutationNotice(result, successNotice);
       return result;
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown, and the
+      // caller goes on as for a mutation that did not start.
+      if (isStaleHostCommand(caught)) return undefined;
       setNotice({ tone: "attention", text: t("mcp.mutation.failed") });
       return null;
     } finally {
@@ -1257,7 +1265,9 @@ export function McpPage({
         tone: result.outcome === "started" ? "quiet" : "attention",
         text: t(`mcp.authorization.${result.outcome}`),
       });
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setNotice({ tone: "attention", text: t("mcp.mutation.failed") });
     } finally {
       setServerActionPending(false);
@@ -1278,7 +1288,13 @@ export function McpPage({
           ? null
           : { ...request, outcome: result.outcome },
       );
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown, and the
+      // request is no longer in flight.
+      if (isStaleHostCommand(caught)) {
+        setConnectionTestRequest(null);
+        return;
+      }
       setConnectionTestRequest({ ...request, outcome: "unavailable" });
     } finally {
       setServerActionPending(false);
@@ -1295,7 +1311,9 @@ export function McpPage({
         tone: result.outcome === "cancelled" ? "quiet" : "attention",
         text: t(`mcp.cancel.${result.outcome}`),
       });
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setNotice({ tone: "attention", text: t("mcp.mutation.failed") });
     } finally {
       setCancelPending(false);
@@ -1312,7 +1330,9 @@ export function McpPage({
         tone: result.outcome === "started" ? "quiet" : "attention",
         text: t(`mcp.refresh.${result.outcome}`),
       });
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setNotice({ tone: "attention", text: t("mcp.refresh.failed") });
     } finally {
       setRefreshPending(false);
@@ -1335,7 +1355,9 @@ export function McpPage({
           tone: result.outcome === "started" ? "quiet" : "attention",
           text: t(`mcp.apply.${result.outcome}`),
         });
-    } catch {
+    } catch (caught) {
+      // A result of an older generation: nothing of it is shown.
+      if (isStaleHostCommand(caught)) return;
       setNotice({ tone: "attention", text: t("mcp.apply.unavailable") });
     } finally {
       setApplyPending(false);

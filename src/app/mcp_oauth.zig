@@ -1,7 +1,7 @@
 //! Application-owned MCP OAuth policy and effects. This module owns bounded
 //! HTTP discovery and dynamic-registration codecs, MCP's acceptance rules and
 //! token endpoint client authentication, and drives the Foundation OAuth codec
-//! for the authorization request and token endpoint; Workbench remains the
+//! for the authorization request and token endpoint; Product Control remains the
 //! owner of durable product state and operation markers.
 
 const std = @import("std");
@@ -842,7 +842,7 @@ pub const AuthorizationAttempt = struct {
         try self.bind(state.authorizationPort(), server_id, resource, server);
     }
 
-    /// Binds an already-open loopback attempt to Workbench-owned consent and
+    /// Binds an already-open loopback attempt to Product Control-owned consent and
     /// client identity. Keeping listener creation separate lets Application
     /// display the exact redirect URI before any durable DCR or browser effect.
     pub fn bind(
@@ -1512,7 +1512,7 @@ pub const AuthorizationPort = struct {
     }
 };
 
-/// Narrow Workbench seam used by Application OAuth flows. `begin_*` must
+/// Narrow Product Control seam used by Application OAuth flows. `begin_*` must
 /// durably commit the operation marker (and any reduced Admission candidate)
 /// before returning. `complete_*` must consume the remote result into fresh
 /// credential locators. `uncertain` must converge the bound server to
@@ -1979,7 +1979,7 @@ pub const DurableRefreshRequest = struct {
 };
 
 /// Executes only the remote refresh effect for a binding returned after the
-/// Workbench marker/reduced-authority commit. It never retries. A cancellation
+/// Product Control marker/reduced-authority commit. It never retries. A cancellation
 /// or transport failure after the POST is admitted is outcome-unknown.
 pub fn refreshAccessTokenEffect(
     allocator: std.mem.Allocator,

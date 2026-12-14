@@ -6,7 +6,8 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, createRef, useLayoutEffect, useState } from "react";
 import { createServer } from "vite";
-import { emptyModelMetadata } from "../frontend/src/features/settings/model-declaration.ts";
+import { emptyModelMetadata } from "../frontend/src/features/models/model-declaration.ts";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -109,6 +110,15 @@ const { SelectionMenu } = await vite.ssrLoadModule(
 const { useNewTaskDrafts, useTaskDrafts } = await vite.ssrLoadModule(
   "/src/features/composer/useTaskDrafts.ts",
 );
+const { HostDraftStore } = await vite.ssrLoadModule(
+  "/src/features/composer/host-drafts.ts",
+);
+/** Drafts kept in memory only, as without a Host that keeps them. */
+function memoryDrafts() {
+  const store = new HostDraftStore({});
+  store.state = "memory";
+  return store;
+}
 const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
@@ -119,11 +129,9 @@ const { AppShell } = await vite.ssrLoadModule("/src/app/AppShell.tsx");
 const { ModelSetupNotice } = await vite.ssrLoadModule(
   "/src/features/models/ModelSetup.tsx",
 );
-const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/features/settings/SettingsPage.tsx",
-);
+const SettingsPage = await loadSettingsPage(vite);
 const { suggestChatCompletionsEndpoint } = await vite.ssrLoadModule(
-  "/src/features/settings/model-connection.ts",
+  "/src/features/models/model-connection.ts",
 );
 
 const { GlobalSearch } = await vite.ssrLoadModule(
@@ -133,7 +141,7 @@ const { BalanceRechargePrompt } = await vite.ssrLoadModule(
   "/src/app/BalanceRechargePrompt.tsx",
 );
 const { RechargeMembership } = await vite.ssrLoadModule(
-  "/src/features/settings/RechargeMembership.tsx",
+  "/src/features/account/RechargeMembership.tsx",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -224,11 +232,8 @@ test("SelectionMenu portals above Settings and supports keyboard selection", asy
   assert.equal(positioner.classList.contains("z-[120]"), true);
   assert.equal(positioner.classList.contains("z-50"), false);
 
-  await waitFor(() =>
-    assert.ok(
-      document.activeElement === screen.getByRole("option", { name: /Alpha/ }),
-    ),
-  );
+  const alpha = screen.getByRole("option", { name: /Alpha/ });
+  await waitFor(() => assert.ok(document.activeElement === alpha));
   await user.keyboard("{ArrowDown}{ArrowDown}");
   await waitFor(() =>
     assert.ok(
@@ -370,6 +375,12 @@ test("SelectionMenu labels the custom group without adding a selectable item or 
   const customGroup = screen.getByRole("group", { name: "Custom models" });
   assert.equal(customGroup.querySelectorAll('[role="option"]').length, 2);
   assert.equal(screen.getAllByRole("option").length, 3);
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: "Official model" }),
+    ),
+  );
   await user.keyboard("{ArrowDown}{Enter}");
   assert.deepEqual(selected, ["custom-one"]);
 });
@@ -534,6 +545,12 @@ function settingsElement(account, overrides = {}) {
     },
     createElement(SettingsPage, {
       modelContext: "fixture:1",
+      webLink: {
+        failedLabel: "Could not open",
+        onOpen() {
+          return Promise.resolve(false);
+        },
+      },
       account,
       models: readySettingsModels,
       automaticWorkspaceRoot: readyAutomaticWorkspaceRoot,
@@ -846,7 +863,7 @@ const completeModelCapabilities = {
 const presetModels = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/bridge/__fixtures__/workbench-snapshot.fixture",
+      "../frontend/src/contracts/__fixtures__/app-snapshot.fixture",
       import.meta.url,
     ),
     "utf8",
@@ -899,7 +916,15 @@ test("Models exposes a model list and Add model action instead of a Provider dir
 test("Add model uses the Host recipe and saves the first model with its official connection", async () => {
   const user = userEvent.setup({ document });
   const submitted = [];
+  const opened = [];
   renderModelSettings({
+    webLink: {
+      failedLabel: "Could not open",
+      async onOpen(href) {
+        opened.push(href);
+        return true;
+      },
+    },
     onCreateBuiltinProvider: async (input) => {
       submitted.push(input);
       return false;
@@ -954,6 +979,25 @@ test("Add model uses the Host recipe and saves the first model with its official
   assert.equal(
     within(dialog).getByRole("link", { name: "Get an API key" }).href,
     "https://console.cloud.tencent.com/tokenhub/apikey",
+  );
+  // The provider pages open in the system browser, never in the WebView.
+  const providerLinks = [
+    within(dialog).getByRole("link", { name: "Get an API key" }),
+    within(dialog).getByRole("link", { name: "Open official documentation" }),
+  ];
+  for (const link of providerLinks) {
+    assert.equal(link.getAttribute("target"), null);
+    assert.equal(
+      fireEvent.click(link, { button: 0 }),
+      false,
+      "the DOM event must be cancelled synchronously",
+    );
+  }
+  await waitFor(() =>
+    assert.deepEqual(
+      opened,
+      providerLinks.map((link) => link.getAttribute("href")),
+    ),
   );
 
   await user.type(within(dialog).getByLabelText("API key"), "official-secret");
@@ -1931,7 +1975,7 @@ test("model dialog feedback is visible: defined error color, invalid borders and
     readFileSync(new URL(`../frontend/src/${file}`, import.meta.url), "utf8");
   const stylesheet = read("index.css");
   const definitions = `${read("styles/metask-tokens.css")}\n${stylesheet}`;
-  const form = read("features/settings/CustomModelsSettings.tsx");
+  const form = read("features/models/CustomModelsSettings.tsx");
   const tokens = new Set(form.match(/--ui-[a-z0-9-]+/gu));
   assert.ok(tokens.has("--ui-content-error"));
   for (const token of tokens)
@@ -2419,10 +2463,11 @@ function renderComposer(overrides = {}, afterDraftCommit) {
   let setSlashCommandsFromTest;
   let setStopStateFromTest;
   let setSecurityEpochFromTest;
+  const draftStore = overrides.taskDraftId ? memoryDrafts() : null;
   function ComposerHarness() {
     const [localDraft, setDraft] = useState(initialDraft);
-    const owner = overrides.taskDraftId
-      ? useTaskDrafts(overrides.taskDraftId)
+    const owner = draftStore
+      ? useTaskDrafts(draftStore, overrides.taskDraftId)
       : null;
     const draft = owner?.draft ?? localDraft;
     useLayoutEffect(() => {
@@ -3052,6 +3097,115 @@ test("Task model trigger keeps the model name when the selection leaves the cata
     );
     cleanup();
   }
+});
+
+test("the narrow model menu offers the selected model's efforts inside details", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const chosen = [];
+  const menu = {
+    modelEditable: true,
+    modelLabel: "kimi-k3.1-pro",
+    selectedModelId: "kimi",
+    modelOptions: [{ selectionId: "kimi", displayName: "kimi-k3.1-pro" }],
+    reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    onSelectReasoningEffort: (effort) => chosen.push(effort),
+  };
+  const openDetails = async () => {
+    act(() => screen.getByRole("combobox", { name: "Model" }).focus());
+    await user.keyboard("{ArrowDown}");
+    const detailsToggle = await screen.findByRole("button", {
+      name: "Model details",
+    });
+    assert.equal(screen.queryByRole("radiogroup"), null);
+    await user.click(detailsToggle);
+    return screen.findByRole("complementary", { name: "Model details" });
+  };
+  renderComposer(menu);
+  const details = await openDetails();
+  const group = within(details).getByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  assert.deepEqual(
+    within(details)
+      .getAllByRole("heading", { level: 4 })
+      .map((h) => h.textContent),
+    ["Capabilities", "Reasoning effort"],
+  );
+  const radios = within(group).getAllByRole("radio");
+  // Only the declared efforts, in order: no Default and no reasoning off.
+  assert.deepEqual(
+    radios.map((radio) => radio.textContent),
+    ["Low", "High", "Max"],
+  );
+  assert.deepEqual(
+    radios.map((radio) => radio.getAttribute("aria-checked")),
+    ["false", "false", "true"],
+  );
+  await user.click(within(group).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(chosen, ["low"]);
+  cleanup();
+
+  // Nothing preselected without a remembered effort or a default.
+  renderComposer({
+    ...menu,
+    reasoningEffort: { efforts: ["low", "high"], selected: null },
+  });
+  for (const radio of within(await openDetails()).getAllByRole("radio"))
+    assert.equal(radio.getAttribute("aria-checked"), "false");
+  cleanup();
+
+  // Busy while the choice is being saved.
+  renderComposer({ ...menu, reasoningEffortPending: true });
+  for (const radio of within(await openDetails()).getAllByRole("radio"))
+    assert.equal(radio.disabled, true);
+  cleanup();
+
+  // A model with no choice offers none.
+  renderComposer({ ...menu, reasoningEffort: null });
+  assert.equal(within(await openDetails()).queryByRole("radiogroup"), null);
+});
+
+test("the wide model menu shows effort only in the selected model's details", async (ctx) => {
+  const originalMatchMedia = dom.window.matchMedia;
+  ctx.mock.method(dom.window, "matchMedia", (query) => ({
+    ...originalMatchMedia(query),
+    matches: query === "(min-width: 1101px)",
+  }));
+  const chosen = [];
+  const user = userEvent.setup({ document });
+  const metadata = emptyModelMetadata();
+  metadata.capabilities.pdfInput = true;
+  renderComposer({
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [
+      { selectionId: "alpha", displayName: "Alpha" },
+      { selectionId: "beta", displayName: "Beta", metadata },
+    ],
+    reasoningEffort: { efforts: ["low", "high"], selected: "high" },
+    onSelectReasoningEffort: (effort) => chosen.push(effort),
+  });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  const details = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
+  assert.ok(
+    within(details).getByRole("radiogroup", { name: "Reasoning effort" }),
+  );
+
+  const beta = screen.getByRole("option", { name: "Beta" });
+  await user.hover(beta);
+  assert.ok(within(details).getByRole("heading", { name: "Beta" }));
+  assert.ok(within(details).getByText("PDF"));
+  assert.equal(screen.queryByRole("radiogroup"), null);
+  assert.equal(beta.getAttribute("aria-selected"), "false");
+
+  await user.unhover(beta);
+  assert.ok(within(details).getByRole("heading", { name: "Alpha" }));
+  await user.click(within(details).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(chosen, ["low"]);
 });
 
 test("detached Conversation uses the ordinary send action", async () => {
@@ -4692,8 +4846,9 @@ test("cancelling keeps one disabled action and the existing text editable", () =
 });
 test("attachment draft handoff is synchronous and rejects changed or missing targets", () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness({ id }) {
-    drafts = useNewTaskDrafts(id);
+    drafts = useNewTaskDrafts(store, id);
     return null;
   }
   const view = render(createElement(Harness, { id: "attachment-handoff-one" }));
@@ -5286,8 +5441,9 @@ test("Composer draft kind changes do not reclaim focus from another control", as
 
 test("send acknowledgement preserves newer text and unsubmitted attachments", () => {
   let drafts;
+  const store = memoryDrafts();
   function Harness() {
-    drafts = useNewTaskDrafts("send-acknowledgement");
+    drafts = useNewTaskDrafts(store, "send-acknowledgement");
     return null;
   }
   render(createElement(Harness));
@@ -5760,4 +5916,61 @@ test("Balance recharge prompt requires a live first-party insufficient balance t
     }),
   );
   assert.equal(screen.queryByRole("dialog"), null);
+});
+
+test("Model picker details show only the name and Host-declared inputs without selecting", async () => {
+  const choices = [];
+  const metadata = emptyModelMetadata();
+  metadata.capabilities.imageInput = true;
+  metadata.capabilities.textInput = true;
+  metadata.maxInputTokens = "128000";
+  renderComposer({
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [
+      { selectionId: "alpha", displayName: "Alpha" },
+      { selectionId: "beta", displayName: "Beta", group: "custom", metadata },
+    ],
+    onSelectModel: (id) => choices.push(id),
+  });
+  const user = userEvent.setup({ document });
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  await user.click(trigger);
+  await screen.findByRole("listbox");
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("option", { name: "Alpha", exact: true }),
+    ),
+  );
+  assert.equal(
+    screen.queryByRole("complementary", { name: "Model details" }),
+    null,
+  );
+  await user.keyboard("{ArrowDown}");
+  assert.equal(
+    screen.queryByRole("complementary", { name: "Model details" }),
+    null,
+  );
+  await user.click(screen.getByRole("button", { name: "Model details" }));
+  const detail = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  await within(detail).findByRole("heading", { name: "Beta" });
+  assert.deepEqual(
+    [...detail.querySelectorAll(".model-picker-capabilities span")].map(
+      (chip) => chip.textContent,
+    ),
+    ["Text", "Images"],
+  );
+  assert.equal(within(detail).queryByText("128,000 tokens"), null);
+  // Nothing beyond the Host name and declared inputs: no tags, blurbs or metrics.
+  assert.equal(detail.textContent, "Back to modelsBetaCapabilitiesTextImages");
+  assert.deepEqual(choices, []);
+  await user.click(screen.getByRole("button", { name: "Back to models" }));
+  await user.click(screen.getByRole("option", { name: "Beta", exact: true }));
+  await waitFor(() => assert.deepEqual(choices, ["beta"]));
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(document.activeElement, trigger);
 });

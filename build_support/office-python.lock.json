@@ -1,0 +1,168 @@
+{
+  "inputs": {
+    "cpython-3.14.11+20261211-aarch64-apple-darwin-install_only_stripped.tar.gz": {
+      "bytes": 24114347,
+      "sha256": "fc033ff8bcac2d58601590d86883d681631f3482132c143672e7fc3179954c47",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-aarch64-apple-darwin-install_only_stripped.tar.gz"
+    },
+    "cpython-3.14.11+20261211-aarch64-pc-windows-msvc-install_only_stripped.tar.gz": {
+      "bytes": 22748913,
+      "sha256": "cc92fe2fe5f04d044f9e7e6eb0f0bf816fc43944e5d8afd09bf8e68219df8029",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-aarch64-pc-windows-msvc-install_only_stripped.tar.gz"
+    },
+    "cpython-3.14.11+20261211-x86_64-apple-darwin-install_only_stripped.tar.gz": {
+      "bytes": 23987997,
+      "sha256": "5b311f2a30a753001da0a43c004c54e11045fc94784a92cc2eb71c4b432d4ee7",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-x86_64-apple-darwin-install_only_stripped.tar.gz"
+    },
+    "cpython-3.14.11+20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz": {
+      "bytes": 23769276,
+      "sha256": "5247f95c0eb3fa100b7b74257a224e4a82678c3454f006128c52ddff3ac22b50",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+    },
+    "defusedxml-0.7.1-py2.py3-none-any.whl": {
+      "bytes": 25604,
+      "sha256": "a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61",
+      "url": "https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl"
+    },
+    "et_xmlfile-2.0.0-py3-none-any.whl": {
+      "bytes": 18059,
+      "sha256": "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa",
+      "url": "https://files.pythonhosted.org/packages/c1/8b/5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/et_xmlfile-2.0.0-py3-none-any.whl"
+    },
+    "lxml-6.2.1-cp314-cp314-macosx_10_15_universal2.whl": {
+      "bytes": 8837809,
+      "sha256": "5358dd5661a33aaf60022f2a2367d9296a788f3f2e2560dbcdbefb6d88fefbd3",
+      "url": "https://files.pythonhosted.org/packages/c3/11/41063470d6151c5dd2c9d716f8b21f1502f4a73fc01f52dbbec46474fdeb/lxml-6.2.1-cp314-cp314-macosx_10_15_universal2.whl"
+    },
+    "lxml-6.2.1-cp314-cp314-macosx_10_15_x86_64.whl": {
+      "bytes": 4751240,
+      "sha256": "3de54f9eaf79dc7d774ea0398c2c49eb5ee77931ad4436e12c64243a002348a6",
+      "url": "https://files.pythonhosted.org/packages/cb/52/9d3becc527a0062a7b92813f50b57763a9b33af6ff72d16c952736f357ae/lxml-6.2.1-cp314-cp314-macosx_10_15_x86_64.whl"
+    },
+    "lxml-6.2.1-cp314-cp314-win_amd64.whl": {
+      "bytes": 4143787,
+      "sha256": "4507e3c6e0586c7d26aae76afe0c397a438f428ec8b9924ed60b2a482b6c24c7",
+      "url": "https://files.pythonhosted.org/packages/48/35/d901dff630dee146b0c3efeb4d1038c46bb30654bcb021d6f0f797bb4acc/lxml-6.2.1-cp314-cp314-win_amd64.whl"
+    },
+    "lxml-6.2.1-cp314-cp314-win_arm64.whl": {
+      "bytes": 3893676,
+      "sha256": "a7c3045e758e57f9a454bfeb3ac74245749f5c95c108442c0825321fdaae56d9",
+      "url": "https://files.pythonhosted.org/packages/6d/91/f4659a1a046912970278fb6d3ca4406c0679c7e5b2a8f2e0f508e42dce6c/lxml-6.2.1-cp314-cp314-win_arm64.whl"
+    },
+    "openpyxl-3.1.5-py2.py3-none-any.whl": {
+      "bytes": 250910,
+      "sha256": "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2",
+      "url": "https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl"
+    },
+    "pillow-13.0.0-cp314-cp314-macosx_10_15_x86_64.whl": {
+      "bytes": 5572253,
+      "sha256": "49c12af515073e9bf511e4ef736743bf70d531a643668722279314b937742ba4",
+      "url": "https://files.pythonhosted.org/packages/84/a1/be060135d85187b25fa8b2573786c0e45c62ae27527fff5257675eb97f4a/pillow-13.0.0-cp314-cp314-macosx_10_15_x86_64.whl"
+    },
+    "pillow-13.0.0-cp314-cp314-macosx_11_0_arm64.whl": {
+      "bytes": 4852269,
+      "sha256": "d9b0a2bee3f3e03e9f29057aedb807dbf1e1d96ee1b9d0f422d9db6c8583271d",
+      "url": "https://files.pythonhosted.org/packages/b5/f4/0bf6f1ac9ba7ee2ffe9914aeb410a1035a0c1a3c42f122388d7fc950bc4b/pillow-13.0.0-cp314-cp314-macosx_11_0_arm64.whl"
+    },
+    "pillow-13.0.0-cp314-cp314-win_amd64.whl": {
+      "bytes": 7281830,
+      "sha256": "f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a",
+      "url": "https://files.pythonhosted.org/packages/50/e2/7ad17747517e4c813dca78257d6bb593466f8231baf1384bc98d92745edb/pillow-13.0.0-cp314-cp314-win_amd64.whl"
+    },
+    "pillow-13.0.0-cp314-cp314-win_arm64.whl": {
+      "bytes": 2695468,
+      "sha256": "a6aaa7871aebca081eb5c45f83e845bbd9712ae99fa9286dbfdcee835e63f4b4",
+      "url": "https://files.pythonhosted.org/packages/41/9f/e5b51f2ce8ef4563215334035403ce61a244f93a2e65c24a940131618f87/pillow-13.0.0-cp314-cp314-win_arm64.whl"
+    },
+    "python_docx-1.2.0-py3-none-any.whl": {
+      "bytes": 252987,
+      "sha256": "3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7",
+      "url": "https://files.pythonhosted.org/packages/d0/00/1e03a4989fa5795da308cd774f05b704ace555a70f9bf9d3be057b680bcf/python_docx-1.2.0-py3-none-any.whl"
+    },
+    "python_pptx-1.0.2-py3-none-any.whl": {
+      "bytes": 472788,
+      "sha256": "160838e0b8565a8b1f67947675886e9fea18aa5e795db7ae531606d68e785cba",
+      "url": "https://files.pythonhosted.org/packages/d9/4f/00be2196329ebbff56ce564aa94efb0fbc828d00de250b1980de1a34ab49/python_pptx-1.0.2-py3-none-any.whl"
+    },
+    "typing_extensions-4.16.0-py3-none-any.whl": {
+      "bytes": 45571,
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl"
+    },
+    "xlsxwriter-3.3.5-py3-none-any.whl": {
+      "bytes": 192819,
+      "sha256": "655bd84020f3edbff5b5b6bd188d0b9865064c999aafccdae63e44d3f9dadf7e",
+      "url": "https://files.pythonhosted.org/packages/a8/30/c896baec721610b0c594ff3660387c21227c8fa0ed05610cae036c90447e/xlsxwriter-3.3.5-py3-none-any.whl"
+    }
+  },
+  "python": "3.14.11",
+  "schema": 3,
+  "targets": {
+    "macos-aarch64": {
+      "indexSha256": "85a202ab63361298152f15451b4ea1dbb7c59e641b9ab3e80d22298085740852",
+      "installedBytes": 102769278,
+      "runtime": "cpython-3.14.11+20261211-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "wheels": [
+        "python_docx-1.2.0-py3-none-any.whl",
+        "python_pptx-1.0.2-py3-none-any.whl",
+        "openpyxl-3.1.5-py2.py3-none-any.whl",
+        "lxml-6.2.1-cp314-cp314-macosx_10_15_universal2.whl",
+        "pillow-13.0.0-cp314-cp314-macosx_11_0_arm64.whl",
+        "defusedxml-0.7.1-py2.py3-none-any.whl",
+        "et_xmlfile-2.0.0-py3-none-any.whl",
+        "typing_extensions-4.16.0-py3-none-any.whl",
+        "xlsxwriter-3.3.5-py3-none-any.whl"
+      ]
+    },
+    "macos-x86_64": {
+      "indexSha256": "c4fb0ac8822b6acb476ddddb207cf1eee9b52d7a82776eb16f12483f0850a726",
+      "installedBytes": 94420248,
+      "runtime": "cpython-3.14.11+20261211-x86_64-apple-darwin-install_only_stripped.tar.gz",
+      "wheels": [
+        "python_docx-1.2.0-py3-none-any.whl",
+        "python_pptx-1.0.2-py3-none-any.whl",
+        "openpyxl-3.1.5-py2.py3-none-any.whl",
+        "lxml-6.2.1-cp314-cp314-macosx_10_15_x86_64.whl",
+        "pillow-13.0.0-cp314-cp314-macosx_10_15_x86_64.whl",
+        "defusedxml-0.7.1-py2.py3-none-any.whl",
+        "et_xmlfile-2.0.0-py3-none-any.whl",
+        "typing_extensions-4.16.0-py3-none-any.whl",
+        "xlsxwriter-3.3.5-py3-none-any.whl"
+      ]
+    },
+    "windows-aarch64": {
+      "indexSha256": "2fa0e2bcdc90dcdda4bddd3b05c62a01b80216482a741dacf1b4650d1643f22f",
+      "installedBytes": 73717928,
+      "runtime": "cpython-3.14.11+20261211-aarch64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "wheels": [
+        "python_docx-1.2.0-py3-none-any.whl",
+        "python_pptx-1.0.2-py3-none-any.whl",
+        "openpyxl-3.1.5-py2.py3-none-any.whl",
+        "lxml-6.2.1-cp314-cp314-win_arm64.whl",
+        "pillow-13.0.0-cp314-cp314-win_arm64.whl",
+        "defusedxml-0.7.1-py2.py3-none-any.whl",
+        "et_xmlfile-2.0.0-py3-none-any.whl",
+        "typing_extensions-4.16.0-py3-none-any.whl",
+        "xlsxwriter-3.3.5-py3-none-any.whl"
+      ]
+    },
+    "windows-x86_64": {
+      "indexSha256": "36c65299dc6ae56b8258cdc6ed55d2234916d1931f099563377d20435b874bb5",
+      "installedBytes": 81389779,
+      "runtime": "cpython-3.14.11+20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "wheels": [
+        "python_docx-1.2.0-py3-none-any.whl",
+        "python_pptx-1.0.2-py3-none-any.whl",
+        "openpyxl-3.1.5-py2.py3-none-any.whl",
+        "lxml-6.2.1-cp314-cp314-win_amd64.whl",
+        "pillow-13.0.0-cp314-cp314-win_amd64.whl",
+        "defusedxml-0.7.1-py2.py3-none-any.whl",
+        "et_xmlfile-2.0.0-py3-none-any.whl",
+        "typing_extensions-4.16.0-py3-none-any.whl",
+        "xlsxwriter-3.3.5-py3-none-any.whl"
+      ]
+    }
+  },
+  "version": "2026.12.12"
+}

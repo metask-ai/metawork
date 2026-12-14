@@ -12,6 +12,7 @@ const sdk = @import("metask_agentcore");
 const wire = sdk.types;
 const control = @import("control.zig");
 const multimodal = @import("multimodal.zig");
+pub const permission_facts = @import("permission_facts.zig");
 const image_generation = @import("../image_generation.zig");
 const image_http = @import("agent_http_transport");
 const catalog = @import("agent_catalog");
@@ -120,11 +121,6 @@ pub const RewindOutcome = union(enum) {
     },
 };
 
-pub const PermissionInteraction = enum {
-    interactive,
-    noninteractive,
-};
-
 /// The most text one user instruction document contributes, in UTF-8 bytes.
 /// The caller reads and truncates at a code point boundary; the Agent only
 /// checks the result.
@@ -142,11 +138,19 @@ pub const InstructionDocument = struct {
     truncated: bool,
 };
 
+/// The reasoning effort a Session's later provider requests carry. Null
+/// leaves the provider's default. AgentCore's `none` is never asked for.
+pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
+
 /// The documents a Session's next Run is to carry. A missing one carries no
 /// section, so an empty value restores the base profile.
 pub const Instructions = struct {
     global: ?InstructionDocument = null,
     project: ?InstructionDocument = null,
+    /// The next Run may meet approval requests nobody answers: it is a
+    /// scheduled occurrence's Run. The profile then says so (Host text, not
+    /// a document), so the model reports what it could not do.
+    unattended: bool = false,
 };
 
 /// Which supplied documents Core accepted. Core refuses a profile as a whole;
@@ -292,7 +296,6 @@ pub const SessionOpenOptions = struct {
     model_binding: ModelBinding,
     permission_mode: PermissionMode,
     shell_policy: ShellPolicy,
-    permission_interaction: PermissionInteraction = .interactive,
     workspace: WorkspaceInput,
     canonical_user_home: []const u8 = "",
     workspace_epoch: []const u8 = "",
@@ -325,16 +328,21 @@ pub const SessionSnapshot = struct {
     input: InputObservation = .{},
 };
 
+pub const PermissionFacts = permission_facts.Facts;
+
 pub const PendingUiRequest = struct {
     session_id: u64,
     run_id: u64,
     request_id: u64,
     input_adopted_count: u32 = 0,
     json: []u8,
+    /// What the Agent established about the request's target while it waits.
+    facts: PermissionFacts = .{},
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *PendingUiRequest) void {
         self.allocator.free(self.json);
+        self.facts.deinit(self.allocator);
         self.* = undefined;
     }
 };

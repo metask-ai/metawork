@@ -62,6 +62,7 @@ pub const Failure = enum {
     incompatible,
     primary_unresponsive,
     rejected,
+    data_move_failed,
 };
 
 pub const failure_messages = struct {
@@ -86,6 +87,7 @@ pub fn failureMessage(failure: Failure, chinese: bool) [:0]const u8 {
         .primary_unresponsive => "正在运行的 MetaWork 没有响应。请返回该窗口，或退出后重试。",
         .rejected => "正在运行的 MetaWork 拒绝了此次启动。请先退出该版本，再重试。",
         .incompatible => "正在运行的 MetaWork 协议不兼容。请先退出该版本。",
+        .data_move_failed => "MetaWork 没能把旧版本的数据移到新位置，数据仍在原处。请确认 ~/Library/Application Support 下的 MetaWork 文件夹可以访问，然后重新打开 MetaWork。",
     };
     return switch (failure) {
         .invalid_target => "Only an installed MetaWork can be a switch target. Quit the running app before opening this build.",
@@ -97,6 +99,7 @@ pub fn failureMessage(failure: Failure, chinese: bool) [:0]const u8 {
         .incompatible => failure_messages.incompatible,
         .primary_unresponsive => failure_messages.primary_unresponsive,
         .rejected => failure_messages.rejected,
+        .data_move_failed => "MetaWork could not move the earlier version's data to its new location; the data is where it was. Check that the MetaWork folder in ~/Library/Application Support can be opened, then open MetaWork again.",
     };
 }
 

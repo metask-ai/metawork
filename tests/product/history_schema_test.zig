@@ -59,6 +59,7 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "owned_task_floor", .version = 23 },
     .{ .column = "environment_fault_json", .version = 22 },
     .{ .column = "pinned", .version = 21 },
     .{ .column = "project_pinned", .version = 21 },
@@ -275,6 +276,40 @@ test "a store written before the attachment media identity keeps its plain chips
     // still have none, which is what keeps their history chips plain.
     try expectSame(a, database.capability(), state);
     try std.testing.expectEqual(@as(u32, schema.migrations.len), database.schemaVersion());
+}
+
+test "a store written before the owned Task floor owns every Task number and keeps a later floor" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    {
+        // Written at the version before the floor existed.
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..22]);
+        defer database.destroy() catch unreachable;
+        try insertAtVersion(a, database.capability(), state, 22);
+    }
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer database.destroy() catch unreachable;
+    try std.testing.expectEqual(@as(u32, schema.migrations.len), database.schemaVersion());
+    try expectSame(a, database.capability(), state);
+    try std.testing.expectEqual(@as(u64, 1), (try history.load(a, database.capability())).owned_task_floor);
+
+    // A floor written later reads back as written. Zero, a short value or an
+    // integer is no floor; the column refuses each.
+    const later = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+    defer later.destroy() catch unreachable;
+    state.owned_task_floor = state.next_task_id;
+    _ = try save(a, later.capability(), state);
+    try std.testing.expectEqual(state.next_task_id, (try history.load(a, later.capability())).owned_task_floor);
+    for ([_][]const u8{
+        "UPDATE history_state SET owned_task_floor=X'0000000000000000'",
+        "UPDATE history_state SET owned_task_floor=X'01'",
+        "UPDATE history_state SET owned_task_floor=1",
+    }) |invalid| try std.testing.expectEqual(sql.MutationOutcome.constraint, later.capability().mutate(&.{.{ .statement = .{ .sql = invalid } }}));
 }
 
 test "a store written before the selected Skill keeps its multimodal messages plain" {
@@ -582,6 +617,152 @@ test "history schema preserves permission review delegation and reviewer audit" 
     defer database.destroy() catch unreachable;
     _ = try save(allocator, database.capability(), state);
     try expectSame(allocator, database.capability(), state);
+}
+
+test "history schema keeps a scheduled Task's delegation, its unattended Run and the request nobody answered" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var state = try history.fixture(allocator);
+    const task = &state.tasks[0];
+    task.permission_profile = "approval_required";
+    task.permission_interaction = "noninteractive";
+    task.permission_review_delegated = true;
+    for (task.runs) |*run| {
+        run.permission_profile = "approval_required";
+        run.permission_interaction = "noninteractive";
+    }
+    task.ui_history[0].state = "unanswered";
+    task.ui_history[0].answered_by = null;
+    task.ui_history[0].review_reason = null;
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+    defer database.destroy() catch unreachable;
+    _ = try save(allocator, database.capability(), state);
+    try expectSame(allocator, database.capability(), state);
+    // Delegation still needs a mode that asks.
+    try std.testing.expectEqual(sql.MutationOutcome.constraint, database.capability().mutate(&.{.{ .statement = .{ .sql = "UPDATE tasks SET permission_profile='full_access'" } }}));
+    try expectSame(allocator, database.capability(), state);
+}
+
+test "history schema keeps Task grants and policy answers with their Task and deletes them with it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var state = try history.fixture(allocator);
+    const task = &state.tasks[0];
+    const record = &task.ui_history[0];
+    const grants = try allocator.alloc(history.wire.PermissionGrantWire, 4);
+    grants[0] = .{ .schema = 1, .id = 5, .effect = "allow", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "a" ** 64, .run_id = record.run_id, .request_id = record.request_id };
+    grants[1] = .{ .schema = 1, .id = 6, .effect = "deny", .kind = "file_target", .tool_namespace = "builtin", .tool_name = "Write", .tool_binding = "", .key = "c:/w/a.txt", .run_id = record.run_id, .request_id = record.request_id };
+    grants[2] = .{ .schema = 1, .id = 7, .effect = "allow", .kind = "sensitive_read", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "c:/users/me/.ssh/config", .place = "ssh", .access = "list", .run_id = record.run_id, .request_id = record.request_id };
+    grants[3] = .{ .schema = 1, .id = 8, .effect = "deny", .kind = "domain", .tool_namespace = "builtin", .tool_name = "WebFetch", .tool_binding = "fetch-route", .key = "example.com", .run_id = record.run_id, .request_id = record.request_id };
+    task.permission_grants = grants;
+    record.state = "allowed_once";
+    record.answered_by = "policy";
+    record.policy_basis = "grant";
+    record.grant_id = 5;
+    record.review = null;
+    record.review_reason = null;
+    record.review_authority = null;
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+    defer database.destroy() catch unreachable;
+    var repository = schema.repository.Repository.init(std.testing.allocator, database.capability(), history.limits, digest_key);
+    defer repository.deinit();
+    var first = try repository.prepare(state, .{}, @splat(1));
+    defer first.deinit();
+    try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&first));
+    try expectSame(allocator, database.capability(), state);
+    var count: Count = .{};
+    try std.testing.expectEqual(sql.QueryOutcome.ok, database.capability().query("SELECT COUNT(*) FROM task_permission_grants", &.{}, count.receiver()));
+    try std.testing.expectEqual(@as(?i64, 4), count.value);
+    // Deleting the Task deletes its grants in the same transaction.
+    state.tasks = state.tasks[1..];
+    var deletion = try repository.prepare(state, .{}, @splat(2));
+    defer deletion.deinit();
+    try std.testing.expectEqual(sql.MutationOutcome.committed, repository.commit(&deletion));
+    try std.testing.expectEqual(sql.QueryOutcome.ok, database.capability().query("SELECT COUNT(*) FROM task_permission_grants", &.{}, count.receiver()));
+    try std.testing.expectEqual(@as(?i64, 0), count.value);
+}
+
+test "policy answers written by version 24 gain their basis and still load" {
+    for ([_]bool{ true, false }) |granted| {
+        var temp = std.testing.tmpDir(.{});
+        defer temp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temp.dir);
+        var state = try history.fixture(a);
+        const task = &state.tasks[0];
+        const record = &task.ui_history[0];
+        record.answered_by = "policy";
+        record.review = null;
+        record.review_reason = null;
+        record.review_authority = null;
+        if (granted) {
+            const grants = try a.alloc(history.wire.PermissionGrantWire, 1);
+            grants[0] = .{ .schema = 1, .id = 5, .effect = "allow", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "a" ** 64, .run_id = record.run_id, .request_id = record.request_id };
+            task.permission_grants = grants;
+            record.state = "allowed_once";
+            record.grant_id = 5;
+            record.policy_basis = "grant";
+        } else {
+            record.state = "denied";
+            record.grant_id = null;
+            record.policy_basis = "hard_limit";
+        }
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..24]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, 24);
+            // What version 24 wrote: no basis at all.
+            const strip = [_]sql.Mutation{.{ .statement = .{ .sql = "UPDATE task_ui_history SET payload = json_remove(payload, '$.policy_basis')", .params = &.{} } }};
+            try std.testing.expectEqual(sql.MutationOutcome.committed, old.capability().mutate(&strip));
+        }
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        // Strict decoding loads every Task, with the basis its record implies.
+        try expectSame(a, db.capability(), state);
+    }
+}
+
+test "review audits written by version 27 load unchanged, and version 28 keeps their time, usage and superseded outcome" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temp.dir);
+    var state = try history.fixture(a);
+    const record = &state.tasks[0].ui_history[0];
+    record.state = "allowed_once";
+    record.answered_by = "user";
+    record.review_reason = null;
+    record.review_authority = null;
+    record.review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm the destination." };
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..27]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 27);
+    }
+    {
+        // Upgraded through the marker: the record loads as it was written.
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, 28), db.schemaVersion());
+        try expectSame(a, db.capability(), state);
+    }
+    for ([_]history.wire.ReviewWire{
+        .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Confirm the destination.", .duration_ms = 3_250, .usage = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } },
+        .{ .outcome = "failed", .cause = "timeout", .reason = null, .duration_ms = 60_000 },
+        .{ .outcome = "superseded", .cause = null, .reason = null, .duration_ms = 1_500 },
+    }) |review| {
+        record.review = review;
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+        defer database.destroy() catch unreachable;
+        _ = try save(a, database.capability(), state);
+        try expectSame(a, database.capability(), state);
+    }
 }
 
 test "history schema rejects structural counterexamples and rolls back the preceding write" {
@@ -1494,6 +1675,11 @@ test "history typed JSON accepts owner enums without losing their Product semant
                 task.ui_history[0].state = value;
                 task.ui_history[0].answered_by = null;
                 task.ui_history[0].review_reason = null;
+                // Only a scheduled occurrence's Run ends a wait unanswered.
+                if (tag == .unanswered) {
+                    task.permission_interaction = "noninteractive";
+                    run.permission_interaction = "noninteractive";
+                }
             } else if (comptime std.mem.eql(u8, binding[0], "submission_state")) {
                 task.input_submissions[0].state = value;
             } else if (comptime std.mem.eql(u8, binding[0], "permission_decision")) {

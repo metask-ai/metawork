@@ -19,7 +19,7 @@ pub const Job = struct {
     notify_fn: *const fn (?*anyopaque) bool,
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = .init(false),
-    outcome: reviewer.Outcome = .{ .failure = .cancelled },
+    outcome: reviewer.Outcome = .{ .failure = .{ .cancelled = null } },
 
     pub fn start(self: *Job) !void {
         self.thread = try std.Thread.spawn(.{}, execute, .{self});

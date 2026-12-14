@@ -2652,7 +2652,6 @@ test "captured Skill restore inputs retain the exact lease policy and Runtime sh
     var captured = try session.captureRestoreInputs();
     try std.testing.expectEqual(lifecycle.PermissionMode.default, captured.permission_mode);
     try std.testing.expectEqual(lifecycle.ShellPolicy.unrestricted, captured.shell_policy);
-    try std.testing.expectEqual(lifecycle.PermissionInteraction.interactive, captured.permission_interaction);
     try runtime.releaseSkillCatalog(acquisition.lease);
     acquisition.projection.deinit();
     try std.testing.expectEqual(@as(usize, 0), fake_core.catalog_releases);
@@ -4643,131 +4642,102 @@ test "Session UI requests allocate above the Product history floor" {
     try closeSession(session, .session_close);
 }
 
-fn openNoninteractivePermissionSession(
-    runtime: *lifecycle.Runtime,
-) !*lifecycle.Session {
+test "an unanswered release ends the wait as unavailable, encodes nothing and lets the Run finish" {
+    fake_core.reset();
+    fake_core.setNextPlan(.ui_wait);
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_sessions = 1,
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const session = try openSession(runtime);
+    const run_id = try submitSession(session, "nobody answers this request");
+    try session.waitForState(.waiting_ui);
+    const request_id = session.pendingUiRequest() orelse return error.TestExpectedPendingUi;
+
+    // Only the pending request of the active Run can be released.
+    try std.testing.expectError(error.StaleUiResponse, session.releaseUiUnanswered(run_id + 1, request_id));
+    try std.testing.expectError(error.StaleUiResponse, session.releaseUiUnanswered(run_id, request_id + 1));
+    try std.testing.expectEqual(@as(?u64, request_id), session.pendingUiRequest());
+
+    try session.releaseUiUnanswered(run_id, request_id);
+    // Released once: the same request is now stale, for an answer too.
+    try std.testing.expectError(error.StaleUiResponse, session.releaseUiUnanswered(run_id, request_id));
+    try std.testing.expectError(error.StaleUiResponse, session.respondPermission(run_id, request_id, .allow_once));
+    fake_core.releaseControlled();
+    try session.waitRun(run_id);
+    var terminal = takeTestTerminal(session, run_id);
+    defer terminal.deinit();
+    // The Run is not stopped: nothing requested a termination.
+    try std.testing.expect(terminal.termination_signal == null);
+    try std.testing.expect(terminal.failure == null);
+    try std.testing.expectEqual(@as(?sdk.StopReason, .end_turn), terminal.stop_reason);
+    try std.testing.expect(session.pendingUiRequest() == null);
+
+    fake_core.lock();
+    const answered_callbacks = fake_core.ui_answered_callbacks;
+    const unavailable_callbacks = fake_core.ui_unavailable_callbacks;
+    const decoded_answers = fake_core.decoded_permission_answers;
+    fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), answered_callbacks);
+    try std.testing.expectEqual(@as(usize, 1), unavailable_callbacks);
+    try std.testing.expectEqual(@as(usize, 0), decoded_answers);
+    try closeSession(session, .session_close);
+}
+
+test "a scheduled Task's Session publishes its permission request and waits like any other" {
+    fake_core.reset();
+    fake_core.setNextPlan(.ui_wait);
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_sessions = 1,
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
     const workspace_root = if (std.fs.path.sep == '\\')
         "C:\\tmp\\metawork-gate2"
     else
         "/tmp/metawork-gate2";
     const temporary_root = if (std.fs.path.sep == '\\') "C:\\tmp" else "/tmp";
-    return runtime.createSession(.{
+    // What Product opens for a schedule: the same options as any Task.
+    const session = try runtime.createSession(.{
         .task_id = test_task_id,
         .binding_epoch = test_binding_epoch,
         .model_binding = fixtureModelBinding(.anthropic_messages),
         .permission_mode = .accept_edits,
         .shell_policy = .unrestricted,
-        .permission_interaction = .noninteractive,
         .workspace = .{
             .canonical_root = workspace_root,
             .trust = .{ .temporary = temporary_root },
         },
     });
-}
-
-test "noninteractive permission request becomes a typed stop without pending UI" {
-    fake_core.reset();
-    fake_core.setNextPlan(.ui_wait);
-    const runtime = try createTestComposition(.{
-        .worker_count = 1,
-        .queue_capacity = 1,
-        .max_sessions = 1,
-    });
-    defer {
-        shutdownTestComposition(runtime) catch unreachable;
-        deinitTestComposition(runtime);
-    }
-    const session = try openNoninteractivePermissionSession(runtime);
-
-    const run_id = try submitSession(session, "permission cannot suspend a schedule");
-    var observed_stop = false;
-    for (0..1000) |_| {
-        if (session.permissionStopRequest()) |stopped_run_id| {
-            try std.testing.expectEqual(run_id, stopped_run_id);
-            observed_stop = true;
-            break;
-        }
-        std.Io.Timeout.sleep(.{ .duration = .{
-            .raw = std.Io.Duration.fromMilliseconds(1),
-            .clock = .awake,
-        } }, std.testing.io) catch {};
-    }
-    try std.testing.expect(observed_stop);
-    try std.testing.expect(session.pendingUiRequest() == null);
-
-    // This Agent-level test uses user cancellation only to finish the fake
-    // Core Run after observing the stop fact. Product Control's automatic
-    // consumption and abort are covered by its own lifecycle test.
-    try cancelSession(session, run_id, .user_cancel);
-    try session.waitRun(run_id);
-    var terminal = takeTestTerminal(session, run_id);
-    defer terminal.deinit();
-    try std.testing.expectEqual(
-        lifecycle.TerminationSignal.permission_required,
-        terminal.termination_signal.?,
-    );
-    try std.testing.expect(session.pendingUiRequest() == null);
-    try closeSession(session, .session_close);
-}
-
-test "noninteractive permission notification failure terminates without Product abort" {
-    fake_core.reset();
-    fake_core.setNextPlan(.ui_wait);
-    const runtime = try createTestComposition(.{
-        .worker_count = 1,
-        .queue_capacity = 1,
-        .max_sessions = 1,
-        .event_ready_notifier = .{
-            .context = null,
-            .notify_fn = unavailableEventConsumer,
-        },
-    });
-    defer {
-        shutdownTestComposition(runtime) catch unreachable;
-        deinitTestComposition(runtime);
-    }
-    const session = try openNoninteractivePermissionSession(runtime);
-    const run_id = try submitSession(
-        session,
-        "permission stop wake cannot reach Product Control",
-    );
-    var fatal_observed = false;
-    for (0..1000) |_| {
-        fake_core.lock();
-        fatal_observed = fake_core.ui_fatal_callbacks == 1;
-        fake_core.unlock();
-        if (fatal_observed) break;
-        std.Io.Timeout.sleep(.{ .duration = .{
-            .raw = std.Io.Duration.fromMilliseconds(1),
-            .clock = .awake,
-        } }, std.testing.io) catch {};
-    }
-    if (!fatal_observed) {
-        try cancelSession(session, run_id, .user_cancel);
-        try session.waitRun(run_id);
-        return error.TestUnexpectedResult;
-    }
-
-    try session.waitRun(run_id);
-    var terminal = takeTestTerminal(session, run_id);
-    defer terminal.deinit();
-    try std.testing.expectEqual(
-        @as(?u32, wire.STATUS_CALLBACK_FAILED),
-        terminal.raw_status_code,
-    );
-    try std.testing.expectEqual(
-        lifecycle.TerminationSignal.permission_required,
-        terminal.termination_signal.?,
-    );
-    try std.testing.expectEqual(
-        lifecycle.SessionDisposition.poisoned,
-        terminal.session_disposition_at_completion,
-    );
-    try std.testing.expect(session.pendingUiRequest() == null);
+    const run_id = try submitSession(session, "a scheduled run asks");
+    try session.waitForState(.waiting_ui);
+    const request_id = session.pendingUiRequest() orelse return error.TestExpectedPendingUi;
+    // The request waits; nothing ends the Run on its own.
+    std.Io.Timeout.sleep(.{ .duration = .{
+        .raw = std.Io.Duration.fromMilliseconds(50),
+        .clock = .awake,
+    } }, std.testing.io) catch {};
+    try std.testing.expectEqual(@as(?u64, request_id), session.pendingUiRequest());
     fake_core.lock();
-    const abort_calls = fake_core.abort_calls;
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_unavailable_callbacks);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
     fake_core.unlock();
-    try std.testing.expectEqual(@as(usize, 0), abort_calls);
+    try session.respondPermission(run_id, request_id, .allow_once);
+    fake_core.releaseControlled();
+    try session.waitRun(run_id);
+    var terminal = takeTestTerminal(session, run_id);
+    defer terminal.deinit();
+    try std.testing.expect(terminal.termination_signal == null);
+    try std.testing.expectEqual(@as(?sdk.StopReason, .end_turn), terminal.stop_reason);
     try closeSession(session, .session_close);
 }
 

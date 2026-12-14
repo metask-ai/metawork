@@ -6,7 +6,7 @@ import type {
   TaskView,
   TaskCreateReason,
   SendInputReason,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 
 export const maxLocalTaskSubmissions = 64;
 

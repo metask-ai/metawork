@@ -1,0 +1,877 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+
+import { JSDOM } from "jsdom";
+import { createElement } from "react";
+import { createServer } from "vite";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
+
+// The model configuration commands and the reasoning effort as the app runs
+// them (features/models/hooks.ts), under a HostProvider whose connection
+// never talks to a Host. The views they serve are covered by
+// composer-controls, model-setup and the whole-App suites.
+
+const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+  pretendToBeVisual: true,
+  url: "http://localhost/",
+});
+if (!dom.window.PointerEvent) dom.window.PointerEvent = dom.window.MouseEvent;
+Object.assign(globalThis, {
+  window: dom.window,
+  document: dom.window.document,
+  Node: dom.window.Node,
+  DocumentFragment: dom.window.DocumentFragment,
+  Element: dom.window.Element,
+  Event: dom.window.Event,
+  HTMLElement: dom.window.HTMLElement,
+  HTMLInputElement: dom.window.HTMLInputElement,
+  MutationObserver: dom.window.MutationObserver,
+  requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+  cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+  PointerEvent: dom.window.PointerEvent,
+  getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+});
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: dom.window.navigator,
+});
+
+const { act, cleanup, fireEvent, render, renderHook, screen, within } =
+  await import("./renderer-testing-library.mjs");
+const { default: userEvent } = await import("@testing-library/user-event");
+
+const vite = await createServer({
+  root: join(process.cwd(), "frontend"),
+  appType: "custom",
+  logLevel: "silent",
+  server: { middlewareMode: true },
+});
+const { useModelConfiguration, useReasoningEffort } = await vite.ssrLoadModule(
+  "/src/features/models/hooks.ts",
+);
+const { HostProvider } = await vite.ssrLoadModule(
+  "/src/services/react/host.tsx",
+);
+const { useHostCommandPending } = await vite.ssrLoadModule(
+  "/src/services/react/host-command.ts",
+);
+const { AppConnection } = await vite.ssrLoadModule(
+  "/src/services/connection.ts",
+);
+const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
+const { feedbackWriter } = await vite.ssrLoadModule(
+  "/src/stores/feedback-writer.ts",
+);
+const { snapshotWriter } = await vite.ssrLoadModule(
+  "/src/stores/snapshot-writer.ts",
+);
+const { isStaleHostCommand } = await vite.ssrLoadModule(
+  "/src/services/react/settled-value.ts",
+);
+const SettingsPage = await loadSettingsPage(vite);
+const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+
+const fixture = JSON.parse(
+  readFileSync(
+    new URL(
+      "../frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+
+test.beforeEach(() => {
+  snapshotWriter.clear();
+  feedbackWriter.clear();
+});
+test.afterEach(() => {
+  cleanup();
+  snapshotWriter.clear();
+  feedbackWriter.clear();
+});
+test.after(async () => {
+  await vite.close();
+  dom.window.close();
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+/** The command bar, wired to the feedback store as app/provider.tsx does. */
+const commandBar = {
+  begin(source, audience) {
+    const token = feedbackWriter.begin(source, audience);
+    return (status, securityEpoch) =>
+      feedbackWriter.settle(token, status, securityEpoch);
+  },
+};
+
+const requestNames = [
+  "refreshCatalog",
+  "resetStore",
+  "createCustomProvider",
+  "createBuiltinProvider",
+  "removeCustomModel",
+  "testCustomModel",
+  "updateCustomProvider",
+  "replaceCustomProviderCredential",
+  "replaceCustomModel",
+  "setReasoningEffort",
+];
+
+/**
+ * A HostProvider whose AppConnection never talks to a Host: the test raises
+ * its callbacks and answers each request and each wait for a committed
+ * view. `start` renders under it with `render` (or `renderHook`); the
+ * session then begins ready in generation "1", security epoch "1".
+ */
+function hostHarness(ctx) {
+  const connections = [];
+  ctx.mock.method(AppConnection.prototype, "start", function () {
+    connections.push(this);
+    return Promise.resolve();
+  });
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const refreshes = [];
+  ctx.mock.method(AppConnection.prototype, "refresh", () => {
+    const gate = deferred();
+    refreshes.push(gate);
+    return gate.promise;
+  });
+  const sent = [];
+  const client = {
+    models: Object.fromEntries(
+      requestNames.map((name) => [
+        name,
+        (...values) => {
+          const reply = deferred();
+          sent.push({ name, values, reply });
+          return reply.promise;
+        },
+      ]),
+    ),
+  };
+  const wrapper = ({ children }) =>
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(HostProvider, { client, feedback: commandBar }, children),
+    );
+  const raise = (name, ...values) =>
+    act(() => connections.at(-1).callbacks[name](...values));
+  return {
+    raise,
+    refreshes,
+    sent,
+    async start(renderUnder) {
+      const view = renderUnder(wrapper);
+      await raise("onGeneration", "1");
+      await raise("onSecurityInvalidated", "1", "1");
+      await raise("onReady", true);
+      return view;
+    },
+  };
+}
+
+/** The models feature's hooks, and the shared keys as others observe them. */
+async function renderModels(ctx) {
+  const host = hostHarness(ctx);
+  const view = await host.start((wrapper) =>
+    renderHook(
+      () => ({
+        configuration: useModelConfiguration(feedbackWriter),
+        effort: useReasoningEffort(),
+        configuring: useHostCommandPending("models.configuration"),
+        account: useHostCommandPending("account"),
+      }),
+      { wrapper },
+    ),
+  );
+  return {
+    ...host,
+    view,
+    /** Chooses an effort for `option`, as the composer asks for it. */
+    selectEffort: (option, effort) =>
+      view.result.current.effort.select(option, effort),
+  };
+}
+
+/**
+ * A command's answer, taken as it comes: a rejection is held as `{ error }`,
+ * never left unhandled.
+ */
+function answer(promise) {
+  return promise.then(
+    (value) => ({ value }),
+    (error) => ({ error }),
+  );
+}
+
+/**
+ * Whether a view takes the answer as accepted: a rejection or `false` is
+ * a failure to it, shown the same.
+ */
+async function accepted(answered) {
+  return (await answered).value === true;
+}
+
+/** Whether the answer is the rejection a view shows nothing for. */
+async function stale(answered) {
+  return isStaleHostCommand((await answered).error);
+}
+
+/** Whether `promise` has settled yet. */
+async function settledYet(promise) {
+  let settled = false;
+  promise.then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  await act(async () => {});
+  return settled;
+}
+
+const feedbackEntry = (key) => feedbackStore.get().entries[key] ?? null;
+
+const kimi = {
+  selectionId: "metask:kimi",
+  modelRef: { sourceId: "metask", modelId: "kimi" },
+  reasoningEffort: { efforts: ["low", "high"], selected: "high" },
+};
+
+test("a configuration command holds models.configuration, not account, and one runs at a time", async (ctx) => {
+  const app = await renderModels(ctx);
+  let created;
+  await act(async () => {
+    created = answer(
+      app.view.result.current.configuration.createCustomProvider({
+        displayName: "example.test",
+        protocol: "openai_chat_completions",
+        normalizedBaseUrl: "https://example.test/v1/chat/completions",
+        apiKey: "fixture-key",
+      }),
+    );
+  });
+  assert.deepEqual(
+    app.sent.map((each) => each.name),
+    ["createCustomProvider"],
+  );
+  assert.equal(app.view.result.current.configuring, true);
+  assert.equal(app.view.result.current.account, false);
+
+  // Another configuration command is not sent while it runs.
+  let tested;
+  await act(async () => {
+    tested = answer(
+      app.view.result.current.configuration.testCustomModel(
+        "source-1",
+        "3",
+        "model-a",
+        "5",
+        "7",
+      ),
+    );
+  });
+  assert.equal(await accepted(tested), false);
+  // Nor is a catalog refresh, which shows that it failed.
+  await act(async () => app.view.result.current.configuration.refreshCatalog());
+  assert.equal(app.sent.length, 1);
+  assert.equal(
+    feedbackEntry("models:catalog")?.id,
+    "model_setup.catalog_failed",
+  );
+
+  await act(async () =>
+    app.sent[0].reply.resolve({ accepted: true, errorCode: "none" }),
+  );
+  // Accepted, it waits for the committed view before it answers.
+  assert.equal(app.refreshes.length, 1);
+  assert.equal(await settledYet(created), false);
+  assert.equal(app.view.result.current.configuring, true);
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(await accepted(created), true);
+  assert.equal(app.view.result.current.configuring, false);
+});
+
+test("a configuration command that the Host refused or that failed reads the committed view before it answers", async (ctx) => {
+  const app = await renderModels(ctx);
+  let reset;
+  await act(async () => {
+    reset = answer(app.view.result.current.configuration.resetStore("41"));
+  });
+  assert.deepEqual(app.sent[0].values, ["41"]);
+  await act(async () =>
+    app.sent[0].reply.resolve({ accepted: false, errorCode: "unavailable" }),
+  );
+  assert.equal(app.refreshes.length, 1);
+  assert.equal(await settledYet(reset), false);
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(await accepted(reset), false);
+
+  let removed;
+  await act(async () => {
+    removed = answer(
+      app.view.result.current.configuration.removeCustomModel(
+        "source-1",
+        "3",
+        "7",
+        "model-a",
+      ),
+    );
+  });
+  assert.deepEqual(app.sent[1].values, [
+    {
+      selection: { sourceId: "source-1", modelId: "model-a" },
+      expectedProviderRevision: "3",
+      expectedCatalogGeneration: "7",
+    },
+  ]);
+  await act(async () => app.sent[1].reply.reject(new Error("lost reply")));
+  assert.equal(app.refreshes.length, 2);
+  assert.equal(await settledYet(removed), false);
+  // A failed refresh is the connection's to report: the answer stands.
+  await act(async () => app.refreshes[1].reject(new Error("no view")));
+  assert.equal(await accepted(removed), false);
+  assert.equal(app.view.result.current.configuring, false);
+});
+
+test("the catalog refresh shows it is under way, then nothing once accepted, or that it failed", async (ctx) => {
+  const app = await renderModels(ctx);
+  await act(async () => app.view.result.current.configuration.refreshCatalog());
+  assert.equal(app.sent[0].name, "refreshCatalog");
+  assert.equal(feedbackEntry("models:catalog")?.id, "feedback.pending");
+  await act(async () =>
+    app.sent[0].reply.resolve({ accepted: true, errorCode: "none" }),
+  );
+  // The committed view comes first.
+  assert.equal(feedbackEntry("models:catalog")?.id, "feedback.pending");
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(feedbackEntry("models:catalog"), null);
+
+  await act(async () => app.view.result.current.configuration.refreshCatalog());
+  await act(async () =>
+    app.sent[1].reply.resolve({ accepted: false, errorCode: "unavailable" }),
+  );
+  await act(async () => app.refreshes[1].resolve());
+  assert.equal(
+    feedbackEntry("models:catalog")?.id,
+    "model_setup.catalog_failed",
+  );
+});
+
+test("an edit of a user-added model runs under models.configuration and answers with what came of it", async (ctx) => {
+  const app = await renderModels(ctx);
+  let saved;
+  // The model is not in the view shown: the edit asks for a review and
+  // sends nothing.
+  await act(async () => {
+    saved = answer(
+      app.view.result.current.configuration.saveCustomModel(
+        { customProviders: [] },
+        {
+          providerId: "source-1",
+          expectedProviderRevision: "3",
+          expectedCatalogGeneration: "7",
+          modelId: "model-a",
+          nextModelId: "model-a",
+          imageInput: null,
+          protocol: "openai_chat_completions",
+          endpoint: "https://example.test/v1/chat/completions",
+          apiKey: "",
+        },
+      ),
+    );
+  });
+  assert.equal(app.sent.length, 0);
+  assert.equal(app.view.result.current.configuring, true);
+  assert.equal(app.refreshes.length, 1);
+  await act(async () => app.refreshes[0].resolve());
+  assert.deepEqual((await saved).value, {
+    accepted: false,
+    applied: [],
+    source: null,
+    modelId: "model-a",
+    reviewRequired: true,
+  });
+  assert.equal(app.view.result.current.configuring, false);
+});
+
+test("a reasoning effort is chosen one at a time and shows its result once the committed view is read", async (ctx) => {
+  const app = await renderModels(ctx);
+  // A model without effort choices sends nothing.
+  await act(async () =>
+    app.selectEffort({ ...kimi, reasoningEffort: null }, "low"),
+  );
+  assert.equal(app.sent.length, 0);
+
+  let chosen;
+  await act(async () => {
+    chosen = app.selectEffort(kimi, "low");
+  });
+  assert.deepEqual(app.sent[0].values, [kimi.modelRef, "low"]);
+  assert.equal(app.view.result.current.effort.pending, true);
+  assert.equal(
+    feedbackEntry("model-effort:metask:kimi")?.id,
+    "feedback.pending",
+  );
+  await act(async () => app.selectEffort(kimi, "high"));
+  assert.equal(app.sent.length, 1);
+  // It is no configuration command.
+  assert.equal(app.view.result.current.configuring, false);
+
+  await act(async () =>
+    app.sent[0].reply.resolve({ accepted: false, errorCode: "unavailable" }),
+  );
+  assert.equal(app.refreshes.length, 1);
+  assert.equal(
+    feedbackEntry("model-effort:metask:kimi")?.id,
+    "feedback.pending",
+  );
+  await act(async () => app.refreshes[0].resolve());
+  await act(async () => chosen);
+  assert.equal(
+    feedbackEntry("model-effort:metask:kimi")?.id,
+    "model_picker.effort_unavailable",
+  );
+  assert.equal(app.view.result.current.effort.pending, false);
+
+  await act(async () => {
+    chosen = app.selectEffort(kimi, "low");
+  });
+  await act(async () =>
+    app.sent[1].reply.resolve({
+      accepted: false,
+      errorCode: "persistence_failed",
+    }),
+  );
+  await act(async () => app.refreshes[1].resolve());
+  await act(async () => chosen);
+  assert.equal(
+    feedbackEntry("model-effort:metask:kimi")?.id,
+    "model_picker.effort_not_saved",
+  );
+
+  await act(async () => {
+    chosen = app.selectEffort(kimi, "low");
+  });
+  await act(async () =>
+    app.sent[2].reply.resolve({ accepted: true, errorCode: "none" }),
+  );
+  await act(async () => app.refreshes[2].resolve());
+  await act(async () => chosen);
+  assert.equal(feedbackEntry("model-effort:metask:kimi"), null);
+});
+
+test("a reasoning effort that failed reads the committed view, then shows it was not saved and why", async (ctx) => {
+  const app = await renderModels(ctx);
+  await act(async () => snapshotWriter.accept({ securityEpoch: "1" }));
+  let chosen;
+  await act(async () => {
+    chosen = app.selectEffort(kimi, "low");
+  });
+  await act(async () => app.sent[0].reply.reject(new Error("lost reply")));
+  assert.equal(app.refreshes.length, 1);
+  assert.equal(
+    feedbackEntry("model-effort:metask:kimi")?.id,
+    "feedback.pending",
+  );
+  await act(async () => app.refreshes[0].reject(new Error("no view")));
+  await act(async () => chosen);
+  const entry = feedbackEntry("model-effort:metask:kimi");
+  assert.equal(entry?.id, "model_picker.effort_not_saved");
+  assert.equal(entry?.diagnostic, "lost reply");
+  assert.equal(app.view.result.current.effort.pending, false);
+});
+
+test("a configuration answer that arrives in a newer generation is not the view's: no committed view, rejected as stale", async (ctx) => {
+  const app = await renderModels(ctx);
+  let created;
+  await act(async () => {
+    created = answer(
+      app.view.result.current.configuration.createBuiltinProvider({
+        providerId: "deepseek",
+        baseUrl: "https://api.deepseek.com",
+        apiKey: "fixture-key",
+      }),
+    );
+  });
+  let tested;
+  await act(async () => {
+    tested = answer(
+      app.view.result.current.configuration.testCustomModel(
+        "source-1",
+        "3",
+        "model-a",
+        "5",
+        "7",
+      ),
+    );
+  });
+  // Held back: the first one runs.
+  assert.equal(app.sent.length, 1);
+  assert.equal(await accepted(tested), false);
+  assert.equal(await stale(tested), false);
+  await app.raise("onGeneration", "2");
+  // In the new generation nothing is in flight.
+  assert.equal(app.view.result.current.configuring, false);
+  await act(async () =>
+    app.sent[0].reply.resolve({ accepted: true, errorCode: "none" }),
+  );
+  assert.equal(await stale(created), true);
+  assert.equal(app.refreshes.length, 0);
+
+  let removed;
+  await act(async () => {
+    removed = answer(
+      app.view.result.current.configuration.removeCustomModel(
+        "source-1",
+        "3",
+        "7",
+        "model-a",
+      ),
+    );
+  });
+  assert.equal(app.view.result.current.configuring, true);
+  await app.raise("onGeneration", "3");
+  await act(async () => app.sent[1].reply.reject(new Error("rejected late")));
+  assert.equal(await stale(removed), true);
+  assert.equal(app.refreshes.length, 0);
+});
+
+test("an edit of a user-added model that ends in a newer generation is rejected as stale", async (ctx) => {
+  const app = await renderModels(ctx);
+  let saved;
+  await act(async () => {
+    saved = answer(
+      app.view.result.current.configuration.saveCustomModel(
+        { customProviders: [] },
+        {
+          providerId: "source-1",
+          expectedProviderRevision: "3",
+          expectedCatalogGeneration: "7",
+          modelId: "model-a",
+          nextModelId: "model-a",
+          imageInput: null,
+          protocol: "openai_chat_completions",
+          endpoint: "https://example.test/v1/chat/completions",
+          apiKey: "",
+        },
+      ),
+    );
+  });
+  assert.equal(app.refreshes.length, 1);
+  await app.raise("onGeneration", "2");
+  await act(async () => app.refreshes[0].resolve());
+  assert.equal(await stale(saved), true);
+  assert.equal(app.view.result.current.configuring, false);
+});
+
+test("a catalog refresh that ends in a newer generation reads no committed view and settles nothing", async (ctx) => {
+  const app = await renderModels(ctx);
+  await act(async () => app.view.result.current.configuration.refreshCatalog());
+  await app.raise("onGeneration", "2");
+  await act(async () =>
+    app.sent[0].reply.resolve({ accepted: false, errorCode: "unavailable" }),
+  );
+  assert.equal(app.refreshes.length, 0);
+  // The App resets the feedback at a new generation; this one is left as
+  // it began, never settled as a failure.
+  assert.equal(feedbackEntry("models:catalog")?.id, "feedback.pending");
+});
+
+test("a reasoning effort that ends in a newer generation is dropped, and a choice can be made at once in the new one", async (ctx) => {
+  const app = await renderModels(ctx);
+  let chosen;
+  await act(async () => {
+    chosen = app.selectEffort(kimi, "low");
+  });
+  assert.equal(app.view.result.current.effort.pending, true);
+  await app.raise("onGeneration", "2");
+  // The new generation has no choice in flight: a new one is sent.
+  assert.equal(app.view.result.current.effort.pending, false);
+  let second;
+  await act(async () => {
+    second = app.selectEffort(kimi, "high");
+  });
+  assert.equal(app.sent.length, 2);
+  assert.equal(app.view.result.current.effort.pending, true);
+  // The old answer reads no committed view and shows nothing.
+  await act(async () =>
+    app.sent[0].reply.resolve({
+      accepted: false,
+      errorCode: "persistence_failed",
+    }),
+  );
+  await act(async () => chosen);
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(
+    feedbackEntry("model-effort:metask:kimi")?.id,
+    "feedback.pending",
+  );
+  assert.equal(app.view.result.current.effort.pending, true);
+  await act(async () =>
+    app.sent[1].reply.resolve({ accepted: true, errorCode: "none" }),
+  );
+  await act(async () => app.refreshes[0].resolve());
+  await act(async () => second);
+  assert.equal(feedbackEntry("model-effort:metask:kimi"), null);
+  assert.equal(app.view.result.current.effort.pending, false);
+});
+
+const team = {
+  id: "source-team",
+  builtinProviderId: null,
+  displayName: "Team",
+  protocol: "openai_responses",
+  normalizedBaseUrl: "https://example.test/v1/responses",
+  state: "ready",
+  credentialStatus: "ready",
+  enabled: true,
+  providerRevision: "7",
+  sourceGeneration: "11",
+  catalogGeneration: "13",
+  models: [
+    {
+      id: "model-a",
+      displayName: "Model A",
+      metadata: structuredClone(fixture.models.providers[0].models[0].metadata),
+      metadataProvenance: "unknown",
+      testStatus: "connected",
+      ready: true,
+    },
+  ],
+};
+
+/**
+ * The Models settings as the App composes them, with this feature's
+ * commands, and one form across generations: without the generation key
+ * the App gives the user-added models, so what a stale answer leaves is
+ * what the view itself does with it.
+ */
+function UnkeyedModelSettings({ models }) {
+  const configuration = useModelConfiguration(feedbackWriter);
+  const busy = useHostCommandPending("models.configuration");
+  return createElement(SettingsPage, {
+    modelContext: "one form",
+    webLink: { failedLabel: "Could not open", onOpen: async () => false },
+    aboutContent: null,
+    account: fixture.account,
+    metaskStopTargets: 0,
+    models,
+    automaticWorkspaceRoot: fixture.automaticWorkspaceRoot,
+    customProviderCapabilities: {
+      management: true,
+      secretCapture: true,
+      modelTest: true,
+    },
+    focusTarget: "title",
+    initialSection: "models",
+    disabled: false,
+    accountDisabled: false,
+    executionDisabled: busy,
+    cancelDisabled: false,
+    onBack() {},
+    onCancel() {},
+    onResetModels: () => configuration.resetStore("41"),
+    onChooseAutomaticWorkspaceRoot: async () => false,
+    onResetAutomaticWorkspaceRoot: async () => false,
+    onRetryAutomaticWorkspaceRoot: async () => false,
+    onCreateCustomProvider: configuration.createCustomProvider,
+    onCreateBuiltinProvider: configuration.createBuiltinProvider,
+    onSaveCustomModel: (input) => configuration.saveCustomModel(models, input),
+    onRemoveCustomModel: configuration.removeCustomModel,
+    onTestCustomModel: configuration.testCustomModel,
+    onBeginLogin() {},
+    onRetryRefresh() {},
+    onRefreshAccountSummary() {},
+    onOpenRecharge() {},
+    onLogout() {},
+  });
+}
+
+/** UnkeyedModelSettings on `models`, under a Host session of its own. */
+async function renderModelSettings(ctx, models) {
+  const host = hostHarness(ctx);
+  await host.start((wrapper) =>
+    render(createElement(UnkeyedModelSettings, { models }), { wrapper }),
+  );
+  return host;
+}
+
+const text = (id, values) => translate("en-US", id, values);
+
+/**
+ * Asserts that nothing is shown, comparing presence and never the element:
+ * a failed assert.equal on a jsdom element builds its message by inspecting
+ * the element through its getters, which runs to gigabytes in a second.
+ */
+function assertNotShown(element, what) {
+  assert.ok(element === null, `${what} is still shown`);
+}
+const shown = (words) => document.body.textContent.includes(words);
+
+test("without the generation key, a reset answered in a newer generation ends its confirmation's busy and shows no failure", async (ctx) => {
+  const app = await renderModelSettings(ctx, {
+    ...fixture.models,
+    persistenceHealth: "recovery_required",
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: text("settings.models_reset_action") }),
+  );
+  const confirm = () =>
+    screen.getByRole("button", { name: text("settings.models_reset_confirm") });
+  fireEvent.click(confirm());
+  await act(async () => {});
+  assert.deepEqual(app.sent.at(-1).values, ["41"]);
+  assert.equal(shown(text("settings.models_reset_pending")), true);
+  await app.raise("onGeneration", "2");
+  await act(async () =>
+    app.sent.at(-1).reply.resolve({ accepted: true, errorCode: "none" }),
+  );
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(shown(text("settings.models_reset_pending")), false);
+  assert.equal(shown(text("settings.models_reset_failed")), false);
+  assert.equal(confirm().disabled, false);
+});
+
+test("without the generation key, a removal answered in a newer generation ends what is in flight and shows no failure", async (ctx) => {
+  const app = await renderModelSettings(ctx, {
+    ...fixture.models,
+    customProviders: [team],
+  });
+  fireEvent.click(screen.getByRole("button", { name: text("common.remove") }));
+  const dialog = within(
+    screen.getByRole("alertdialog", {
+      name: text("settings.custom_model_remove_confirm"),
+    }),
+  );
+  // Cancel is held while the removal is in flight.
+  const cancel = () =>
+    dialog.getByRole("button", { name: text("common.cancel") });
+  fireEvent.click(dialog.getByRole("button", { name: text("common.remove") }));
+  await act(async () => {});
+  assert.equal(app.sent.at(-1).name, "removeCustomModel");
+  assert.equal(cancel().disabled, true);
+  await app.raise("onGeneration", "2");
+  await act(async () =>
+    app.sent
+      .at(-1)
+      .reply.resolve({ accepted: false, errorCode: "unavailable" }),
+  );
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(cancel().disabled, false);
+  assert.equal(shown(text("settings.custom_model_remove_failed")), false);
+});
+
+test("without the generation key, a model test answered in a newer generation shows no failure", async (ctx) => {
+  const app = await renderModelSettings(ctx, {
+    ...fixture.models,
+    customProviders: [team],
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: text("settings.custom_model_test") }),
+  );
+  await act(async () => {});
+  assert.equal(app.sent.at(-1).name, "testCustomModel");
+  await app.raise("onGeneration", "2");
+  await act(async () => app.sent.at(-1).reply.reject(new Error("lost reply")));
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(
+    shown(
+      text("settings.custom_model_test_start_failed", { model: "Model A" }),
+    ),
+    false,
+  );
+});
+
+test("without the generation key, a model added in an older generation ends what is in flight and shows no failure", async (ctx) => {
+  const app = await renderModelSettings(ctx, fixture.models);
+  const user = userEvent.setup({ document });
+  await user.click(
+    screen.getByRole("button", { name: text("settings.custom_model_add") }),
+  );
+  const dialog = within(
+    screen.getByRole("dialog", { name: text("settings.custom_model_add") }),
+  );
+  await user.click(dialog.getByRole("combobox", { name: "Model vendor" }));
+  await user.click(
+    await screen.findByRole("option", { name: "DeepSeek", exact: true }),
+  );
+  await user.type(dialog.getByLabelText("API key"), "fixture-key");
+  await user.type(
+    dialog.getByRole("combobox", { name: "Model ID" }),
+    "deepseek-flash",
+  );
+  // The form's submit button: "Save", and "Saving…" while in flight.
+  const save = () =>
+    dialog.getByRole("button", {
+      name: new RegExp(`^(${text("common.save")}|${text("common.saving")})$`),
+    });
+  await user.click(save());
+  assert.equal(app.sent.at(-1).name, "createBuiltinProvider");
+  assert.equal(save().disabled, true);
+  await app.raise("onGeneration", "2");
+  await act(async () =>
+    app.sent
+      .at(-1)
+      .reply.resolve({ accepted: false, errorCode: "invalid_provider" }),
+  );
+  assert.equal(app.refreshes.length, 0);
+  assert.equal(save().disabled, false);
+  assertNotShown(dialog.queryByRole("alert"), "a failure");
+});
+
+test("without the generation key, an edit that ends in an older generation leaves the form as it was and shows no review", async (ctx) => {
+  const app = await renderModelSettings(ctx, {
+    ...fixture.models,
+    customProviders: [team],
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: "Edit", exact: true }));
+  const dialog = within(screen.getByRole("dialog", { name: "Edit model" }));
+  await user.type(dialog.getByLabelText("API key"), "fixture-key");
+  // The form's submit button: "Save", and "Saving…" while in flight.
+  const save = () =>
+    dialog.getByRole("button", {
+      name: new RegExp(`^(${text("common.save")}|${text("common.saving")})$`),
+    });
+  await user.click(save());
+  assert.equal(app.sent.at(-1).name, "replaceCustomProviderCredential");
+  assert.equal(save().disabled, true);
+  await app.raise("onGeneration", "2");
+  await act(async () =>
+    app.sent.at(-1).reply.resolve({ accepted: true, errorCode: "none" }),
+  );
+  // The edit reads the committed view after its step; the new generation
+  // has none, so it ends as uncertain, in a generation that is not its own.
+  // At most twice: once, and once more when there was no view to read.
+  for (let round = 0; round < 2; round++)
+    await act(async () => {
+      for (const gate of app.refreshes)
+        if (!gate.done) {
+          gate.done = true;
+          gate.resolve();
+        }
+    });
+  assert.equal(app.refreshes.length, 2);
+  assert.equal(save().disabled, false);
+  assert.ok(screen.queryByRole("dialog", { name: "Edit model" }) !== null);
+  assert.equal(shown(text("settings.model_edit_review")), false);
+});

@@ -4993,7 +4993,7 @@ test "unread from the user's own id belongs to Me" {
     try testing.expectEqualStrings(self_peer_id, target.?.slice());
 }
 
-test "workbench account proof survives device rotation and is cleared on a binding or owner change" {
+test "handoff source account proof survives device rotation and is cleared on a binding or owner change" {
     const service = serviceIdentity("https://EXAMPLE.org:443/team").?;
     try testing.expectEqual(service, serviceIdentity("HTTPS://example.org/team").?);
     try testing.expect(!std.mem.eql(u8, &service, &serviceIdentity("https://example.org/Team").?));
@@ -5020,7 +5020,7 @@ test "workbench account proof survives device rotation and is cleared on a bindi
     try testing.expect(!std.mem.eql(u8, &scope, &d.runtime.account_scope.?) and d.runtime.verified_task == null);
 }
 
-test "workbench task identity requires a returned id and positive task evidence" {
+test "handoff source task identity requires a returned id and positive task evidence" {
     const cases = [_]struct { []const u8, bool }{
         .{ "{\"name\":\"T\",\"id\":5,\"type\":\"task\"}", true },
         .{ "{\"name\":\"T\",\"id\":5,\"progress\":\"doing\"}", true },

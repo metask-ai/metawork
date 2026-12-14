@@ -3,6 +3,12 @@
 //! process lifecycle facts. Cross-owner admission and shared history commit
 //! effects are supplied by composition; they are never retained here.
 
+const task_events = @import("events.zig");
+const input_queue = @import("input_queue.zig");
+pub const recovery_runtime = @import("recovery_runtime.zig");
+const run_admission = @import("run_admission.zig");
+pub const protocol = @import("protocol.zig");
+pub const CommandResult = run_admission.CommandResult;
 const std = @import("std");
 const credential_match = @import("product_credential_match");
 const search_casefold = @import("search_casefold.zig");
@@ -31,6 +37,9 @@ const recovery_job = @import("product_task_recovery_job");
 pub const approval_job = @import("product_task_approval_job");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const permission_review = @import("product_permission_review");
+const permission_decision = @import("product_permission_decision");
+/// The sensitive places table, for Composition to resolve.
+pub const sensitive_places = permission_decision.sensitive;
 pub const product_instructions = @import("metawork_product_instructions").source;
 
 pub const DurableCommit = task_persistence.Commit;
@@ -39,9 +48,17 @@ pub const RunOutcome = task_state.RunOutcome;
 pub const TerminalSummary = struct {
     outcome: RunOutcome,
     cause: ?task_state.RunCause,
-    permission_required: bool,
-    permission_profile: task_state.PermissionProfile,
+    /// An approval request of this Run ended unanswered: a step was denied
+    /// because nobody approved it in time, and the Run went on.
+    unapproved_steps: bool,
 };
+
+pub const PlanDue = struct { task_id: u64, due_unix_ms: u64 };
+
+/// How long an unattended Run's approval request waits on a person before
+/// it ends unanswered, by the wall clock. The plan being due again ends it
+/// sooner.
+pub const unattended_wait_limit_ms: u64 = 2 * std.time.ms_per_hour;
 pub const ContinuationCapability = task_state.ContinuationCapability;
 pub const ExecutionIdentity = struct {
     generation: u64,
@@ -107,7 +124,7 @@ pub const FileChangeDiffEffects = struct {
         []const u8,
     ) FileChangeDiffAdmission,
 
-    fn enqueue(
+    pub fn enqueue(
         self: FileChangeDiffEffects,
         task_id: u64,
         run_generation: u64,
@@ -193,7 +210,7 @@ pub const TextProjection = struct {
     reserve_bytes_fn: *const fn (*anyopaque, usize) error{ProjectionCapacity}!void,
     release_bytes_fn: *const fn (*anyopaque, usize) void,
 
-    fn project(
+    pub fn project(
         self: TextProjection,
         value: []const u8,
         max: usize,
@@ -203,34 +220,34 @@ pub const TextProjection = struct {
         return self.project_fn(self.context, value, max, sensitive, reclaimable);
     }
 
-    fn projectReceipt(self: TextProjection, value: []const u8, max: usize, sensitive: []const []const u8) (std.mem.Allocator.Error || error{ProjectionCapacity})!ProjectedText {
+    pub fn projectReceipt(self: TextProjection, value: []const u8, max: usize, sensitive: []const []const u8) (std.mem.Allocator.Error || error{ProjectionCapacity})!ProjectedText {
         return self.project_receipt_fn(self.context, value, max, sensitive);
     }
 
-    fn discardCandidate(self: TextProjection, value: []u8) void {
+    pub fn discardCandidate(self: TextProjection, value: []u8) void {
         self.discard_candidate_fn(self.context, value);
     }
 
-    fn discardPrevious(self: TextProjection, value: []u8) void {
+    pub fn discardPrevious(self: TextProjection, value: []u8) void {
         self.discard_previous_fn(self.context, value);
     }
 
-    fn restorePrevious(self: TextProjection, bytes: usize) void {
+    pub fn restorePrevious(self: TextProjection, bytes: usize) void {
         self.restore_previous_fn(self.context, bytes);
     }
 
-    fn allocateCapacity(
+    pub fn allocateCapacity(
         self: TextProjection,
         capacity: usize,
     ) (std.mem.Allocator.Error || error{ProjectionCapacity})![]u8 {
         return self.allocate_capacity_fn(self.context, capacity);
     }
 
-    fn reserveBytes(self: TextProjection, bytes: usize) error{ProjectionCapacity}!void {
+    pub fn reserveBytes(self: TextProjection, bytes: usize) error{ProjectionCapacity}!void {
         return self.reserve_bytes_fn(self.context, bytes);
     }
 
-    fn releaseBytes(self: TextProjection, bytes: usize) void {
+    pub fn releaseBytes(self: TextProjection, bytes: usize) void {
         self.release_bytes_fn(self.context, bytes);
     }
 };
@@ -247,14 +264,16 @@ pub const SkillReference = task_state.SkillReference;
 pub const HandoffLink = task_state.HandoffLink;
 pub const Submission = task_state.Submission;
 pub const InputSubmission = task_state.InputSubmission;
+pub const InputWaitReason = task_state.InputWaitReason;
 
 /// Shared bound on text kept for explicit resends, across failed
 /// submissions and batches a mutation retired.
-const retry_input_budget_bytes: usize = 4 * 1024 * 1024;
+pub const retry_input_budget_bytes: usize = 4 * 1024 * 1024;
 
 pub const InputAction = union(enum) {
     none,
-    wait,
+    /// Names the waiting message; a continuation that waits names none.
+    wait: ?struct { index: usize, reason: InputWaitReason },
     continuation: u64,
     submit: struct { index: usize, run_id: u64 },
     start: usize,
@@ -314,7 +333,7 @@ const ReviewLogResult = struct {
             .call_failed => if (self.http_status != null) .external_service else .environment,
             .timeout => .environment,
             .input_changed => .user,
-            .state_changed => null,
+            .state_changed, .sensitive_location, .unverifiable_target => null,
             .unavailable => .unknown,
         };
     }
@@ -336,6 +355,16 @@ pub const PreparedPermissionReview = struct {
         self.* = undefined;
     }
 };
+
+/// The reviewer's usage, in the shape a review audit keeps.
+fn reviewUsage(value: @FieldType(permission_review.Suggestion, "usage")) ReviewState.Usage {
+    return .{
+        .input_tokens = value.input_tokens,
+        .output_tokens = value.output_tokens,
+        .cache_read_input_tokens = value.cache_read_input_tokens,
+        .cache_creation_input_tokens = value.cache_creation_input_tokens,
+    };
+}
 
 pub const PermissionReviewEffects = struct {
     context: *anyopaque,
@@ -373,7 +402,7 @@ pub const ExecutorPort = struct {
     ) error{ ExecutorShuttingDown, QueueFull }!void,
     cancel_fn: *const fn (*anyopaque, *anyopaque) bool,
 
-    fn enqueue(
+    pub fn enqueue(
         self: ExecutorPort,
         identity: *anyopaque,
         context: *anyopaque,
@@ -389,7 +418,7 @@ pub const ExecutorPort = struct {
         );
     }
 
-    fn cancel(self: ExecutorPort, identity: *anyopaque) bool {
+    pub fn cancel(self: ExecutorPort, identity: *anyopaque) bool {
         return self.cancel_fn(self.context, identity);
     }
 };
@@ -411,7 +440,7 @@ pub const WorkspaceOrderEffect = struct {
     apply_fn: *const fn (*anyopaque, u64) void,
     rollback_fn: *const fn (*anyopaque, u64) void,
 
-    fn apply(self: WorkspaceOrderEffect) void {
+    pub fn apply(self: WorkspaceOrderEffect) void {
         if (self.manual) self.apply_fn(self.context, self.recent_order);
     }
 
@@ -465,7 +494,7 @@ pub const RunClock = struct {
         return if (self.now_ms_fn) |now_fn| now_fn(self.context) else null;
     }
 
-    fn elapsed(self: RunClock, started_ms: ?u64) ?u64 {
+    pub fn elapsed(self: RunClock, started_ms: ?u64) ?u64 {
         const start = started_ms orelse return null;
         return (self.now() orelse return null) -| start;
     }
@@ -521,6 +550,10 @@ pub const OperationEffects = struct {
     mcp_installation: ?agent.McpInstallationInput = null,
     /// Borrowed only during prepareRun; never retained by PreparedRun or a worker.
     model_target: ?models_contract.SourceCandidateInput = null,
+    /// The effort Models remembers for the model this Run uses, while the
+    /// catalog offers it; null asks for the model's default. Every Run sets
+    /// it on the Session, since a restored Session carries none.
+    reasoning_effort: ?models_contract.ReasoningEffort = null,
     /// The user instruction files as this turn's start found them. Borrowed
     /// only during prepareRun; null when the caller prepared none.
     instructions: ?*const product_instructions.Preparation = null,
@@ -531,6 +564,35 @@ pub const OperationEffects = struct {
     limits: OperationLimits,
     run_acceptance: RunAcceptanceEffect = .{},
     run_clock: RunClock = .{},
+};
+
+/// The leaf capabilities Task is lent for one `step` or `settle`. Task
+/// keeps none of them after the call returns, except what a prepared Run
+/// holds until it is submitted or rolled back in the same pass.
+pub const Leaves = struct {
+    operation: OperationEffects,
+    redaction: RedactionEffects,
+    workspace_order: WorkspaceOrderEffect,
+    /// What a restore's start is lent beyond the operation's leaves.
+    recovery: ?RecoveryLeaves = null,
+    /// What settling a restore attempt takes: lent only in Control's
+    /// lifecycle pass, where Task settles its attempts and nothing else.
+    settle_restores: ?RestoreSettleLeaves = null,
+};
+
+/// The approval lane a restore's confirmed write and its checkpoint
+/// retirements run on, and the history store the write goes to.
+pub const RestoreSettleLeaves = struct {
+    approval_executor: ExecutorPort,
+    approval_notifier: task_execution.Notifier,
+    persistence: task_persistence.Capability,
+};
+
+/// The Agent a restore's bounded job runs against, and the durable budget
+/// its Session opens with.
+pub const RecoveryLeaves = struct {
+    agent_runtime: agent.RuntimePort,
+    durable_budget: ?agent.SessionOpenOptions.DurableBudget,
 };
 
 pub const RunError = agent.Error || std.mem.Allocator.Error || error{
@@ -639,69 +701,20 @@ pub fn writeSearchCursor(writer: *std.Io.Writer, cursor: ?SearchCursor) task_vie
     writer.print("{{\"revision\":\"{d}\",\"securityEpoch\":\"{d}\",\"task\":\"{d}\",\"run\":\"{d}\",\"part\":\"{d}\",\"offset\":\"{d}\"}}", .{ value.revision, value.security_epoch, value.task, value.run, value.part, value.offset }) catch return error.SnapshotTooLarge;
 }
 
-pub const RecoveryMode = enum { checkpoint, fresh };
+pub const RecoveryMode = recovery_runtime.RecoveryMode;
 
-pub const RecoveryStartFacts = struct {
-    mode: RecoveryMode,
-    workspace_id: u64,
-    workspace_epoch: u64,
-    execution_model: []const u8,
-};
+pub const RecoveryStartFacts = recovery_runtime.RecoveryStartFacts;
 
-pub const RecoveryWorkspaceTrust = enum { explicitly_trusted, temporary };
+pub const RecoveryWorkspaceTrust = recovery_runtime.RecoveryWorkspaceTrust;
 
-pub const RestoreCapabilities = recovery_job.RestoreCapabilities;
-pub const ModelIntentAuthority = recovery_job.ModelIntentAuthority;
+pub const RestoreCapabilities = recovery_runtime.RestoreCapabilities;
+pub const ModelIntentAuthority = recovery_runtime.ModelIntentAuthority;
 
-pub const ModelRebindStart = struct {
-    source_id: []const u8,
-    selection_revision: u64,
-    catalog_generation: u64,
-    /// Cleared when the bounded attempt takes ownership, including a later
-    /// executor admission failure. Before that point errors consume nothing.
-    capabilities: ?*?RestoreCapabilities = null,
-    text: TextProjection,
-};
+pub const ModelRebindStart = recovery_runtime.ModelRebindStart;
 
-pub const RecoveryStartInput = struct {
-    durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
-    expected_binding_epoch: u64,
-    workspace_id: u64,
-    workspace_epoch: u64,
-    workspace_root: []const u8,
-    canonical_user_home: []const u8,
-    workspace_trust: RecoveryWorkspaceTrust,
-    workspace_kind: recovery_job.WorkspaceKind,
-    execution: models_contract.ConfigInput,
-    source_generation: u64 = 0,
-    /// The Account generation this attempt's Metask credential was leased at.
-    credential_generation: u64 = 0,
-    continuation_source_id: ?u64 = null,
-    /// Pending approval transaction identity for synchronous recovery admission.
-    approval_revision: ?u64 = null,
-    agent_runtime: agent.RuntimePort,
-    checkpoint_store: ?*checkpoint_store.FileStore,
-    checkpoint_limits: agent.CheckpointLimits,
-    notifier: task_execution.Notifier,
-    executor: ExecutorPort,
-    rebind: ?ModelRebindStart = null,
-    checkpoint_store_health: ?*std.atomic.Value(checkpoint_store.Health) = null,
-};
+pub const RecoveryStartInput = recovery_runtime.RecoveryStartInput;
 
-pub const RecoveryStartError = agent.Error || std.mem.Allocator.Error || error{
-    UnknownTask,
-    BindingEpochMismatch,
-    RecoveryUnavailable,
-    RestoreAttemptExhausted,
-    ExecutorShuttingDown,
-    QueueFull,
-    BindingEpochExhausted,
-    TaskPersistenceFailed,
-    TaskPersistenceOutcomeUnknown,
-    ProjectionCapacity,
-    ExecutionUnavailable,
-    ExecutionGenerationMismatch,
-};
+pub const RecoveryStartError = recovery_runtime.RecoveryStartError;
 
 pub const MutationError = std.mem.Allocator.Error || error{
     ProjectionCapacity,
@@ -810,7 +823,7 @@ pub const ReleaseEffects = struct {
     release_projection_bytes_fn: *const fn (*anyopaque, usize) void,
     discard_retry_attachment_fn: ?*const fn (*anyopaque, u64, u64) void = null,
 
-    fn redactAll(self: ReleaseEffects, credential: []const u8) void {
+    pub fn redactAll(self: ReleaseEffects, credential: []const u8) void {
         self.redact_all_fn(self.context, credential);
     }
 
@@ -818,7 +831,7 @@ pub const ReleaseEffects = struct {
         return self.prepare_credential_release_fn(self.context, credential);
     }
 
-    fn releaseProjectionBytes(self: ReleaseEffects, bytes: usize) void {
+    pub fn releaseProjectionBytes(self: ReleaseEffects, bytes: usize) void {
         self.release_projection_bytes_fn(self.context, bytes);
     }
 };
@@ -1079,10 +1092,19 @@ pub const PreparedUiResponse = struct {
     previous_pending_order: u64,
     previous_activity_order: u64,
     history_inserted: bool,
+    /// The remembered answer this response added as the Task's last grant.
+    grant_installed: bool = false,
     active: bool = true,
 
     pub fn rollback(self: *PreparedUiResponse) void {
         std.debug.assert(self.active);
+        if (self.grant_installed) {
+            const grants = &self.task.durable.permission_grants;
+            const grant = grants.items.pop().?;
+            self.runtime.allocator.free(grant.key);
+            grants.next_id = grant.id;
+            self.grant_installed = false;
+        }
         if (self.history_inserted) {
             rollbackUiRecord(
                 self.task,
@@ -1116,7 +1138,7 @@ pub const PreparedUiResponse = struct {
         self.access.respondPermission(
             self.run_id,
             self.request_id,
-            permissionChoice(self.response.permission),
+            coreAnswer(self.response.permission),
         ) catch |err| {
             self.rollback();
             return err;
@@ -1225,124 +1247,37 @@ pub const DeletionEffects = struct {
     }
 };
 
-pub const RecoveryAuthorityQuery = struct {
-    task_id: u64,
-    workspace_id: u64,
-    workspace_epoch: u64,
-    target_execution_generation: u64,
-    task_model: []const u8,
-    protocol: models_contract.Protocol,
-    model_intent: ?recovery_job.ModelIntentAuthority = null,
-    original_restore: bool = false,
-};
+pub const RecoveryExternalAuthority = recovery_runtime.RecoveryExternalAuthority;
 
-pub const RecoveryExternalAuthority = struct {
-    pub const Execution = enum { exact, changed, unavailable };
-
-    workspace_root: []const u8,
-    workspace_kind: recovery_job.WorkspaceKind,
-    target_execution_generation: u64,
-    shutting_down: bool,
-    workspace_authority_exact: bool,
-    automatic_owner_exact: bool,
-    target_execution: Execution,
-
-    fn authorityChanged(self: RecoveryExternalAuthority) bool {
-        return !self.workspace_authority_exact or !self.automatic_owner_exact or self.target_execution == .changed;
-    }
-};
-
-pub const RecoveryEffects = struct {
-    context: *anyopaque,
-    authority_fn: *const fn (
-        *anyopaque,
-        RecoveryAuthorityQuery,
-    ) RecoveryExternalAuthority,
-    queue_binding_fn: *const fn (*anyopaque, u64) anyerror!?DurableCommit,
-    executor: ?ExecutorPort = null,
-    refresh_capabilities_fn: ?*const fn (*anyopaque, u64) bool = null,
-    retire_checkpoint_fn: ?*const fn (*anyopaque, checkpoint_store.Identity) void = null,
-    shutting_down: bool = false,
-
-    fn authority(
-        self: RecoveryEffects,
-        query: RecoveryAuthorityQuery,
-    ) RecoveryExternalAuthority {
-        return self.authority_fn(self.context, query);
-    }
-
-    fn queueBinding(self: RecoveryEffects, task_id: u64) !?DurableCommit {
-        return self.queue_binding_fn(self.context, task_id);
-    }
-};
-
-pub const RecoverySync = struct {
-    changed: bool = false,
-    durable_changed: bool = false,
-    mcp_refresh_needed: bool = false,
-
-    fn include(self: *RecoverySync, next: RecoverySync) void {
-        self.changed = next.changed or self.changed;
-        self.durable_changed = next.durable_changed or self.durable_changed;
-        self.mcp_refresh_needed = next.mcp_refresh_needed or self.mcp_refresh_needed;
-    }
-};
+pub const RecoverySync = recovery_runtime.RecoverySync;
 
 pub const LifecycleEffects = struct {
     now_ms: ?u64 = null,
+    /// The wall clock that times unattended approval waits. Null leaves a
+    /// new wait untimed until a pass that has it.
+    now_unix_ms: ?u64 = null,
+    /// Tasks whose plan came due again while their unattended Run waited
+    /// on an approval, as Schedule registered them since the last pass.
+    successor_due: []const u64 = &.{},
+    /// When the plan that created each running scheduled Task is due again.
+    plan_dues: []const PlanDue = &.{},
     events: EventDrainStatus,
     /// Only after admission is closed and both executors have joined. The
     /// existing close owner joins and consumes each rebind close exactly once.
     join_rebind_closes: bool = false,
     max_title_bytes: usize,
     text: TextProjection,
-    recovery: RecoveryEffects,
     release: ReleaseEffects,
     checkpoint: CheckpointEffects,
     notifier: task_execution.Notifier,
 };
 
-pub const ProjectionAuthorityQuery = struct {
-    task_id: u64,
-    workspace_id: u64,
-    workspace_epoch: u64,
-    workspace_root: []const u8,
-    execution_generation: u64,
-    execution_protocol: task_state.Protocol,
-    execution_model: []const u8,
-    runtime_attached: bool,
-};
+pub const ProjectionAuthorityQuery = protocol.ProjectionAuthorityQuery;
+pub const ProjectionAuthority = protocol.ProjectionAuthority;
 
-pub const ProjectionAuthority = struct {
-    shutting_down: bool,
-    task_persistence_ready: bool,
-    checkpoint_store_ready: bool,
-    execution_admission: task_recovery.ExecutionAdmission,
-    workspace_identity_exact: bool,
-    automatic_owner_exact: bool,
-    runtime_admission: task_recovery.RuntimeAdmission,
-    authority_stable: bool,
-    model_selection_availability: task_view.ModelSelectionAvailability,
-    model_rebind_required: bool = false,
-    model_input_blocker: ?SendInputReason = null,
-    /// Account's renewal epoch when the blocker is a Metask renewal.
-    metask_recovery_epoch: ?u64 = null,
-};
-
-/// Command admission uses its own typed observation port. It deliberately
-/// cannot see projection writers, budgets, visibility or optional capability
-/// readiness.
-pub const RecoveryAdmissionEffects = struct {
-    context: *anyopaque,
-    authority_fn: *const fn (*anyopaque, ProjectionAuthorityQuery) ProjectionAuthority,
-
-    fn authority(
-        self: RecoveryAdmissionEffects,
-        query: ProjectionAuthorityQuery,
-    ) ProjectionAuthority {
-        return self.authority_fn(self.context, query);
-    }
-};
+pub const RestoreOrigin = recovery_runtime.RestoreOrigin;
+pub const RestoreEnd = recovery_runtime.RestoreEnd;
+pub const runtimeAdmission = recovery_runtime.runtimeAdmission;
 
 pub const ProjectionEffects = struct {
     now_ms: ?u64 = null,
@@ -1356,7 +1291,7 @@ pub const ProjectionEffects = struct {
     catalog: task_view.CatalogProjection,
     max_pending_ui_json_bytes: usize,
 
-    fn authority(
+    pub fn authority(
         self: ProjectionEffects,
         query: ProjectionAuthorityQuery,
     ) ProjectionAuthority {
@@ -1417,6 +1352,7 @@ pub const HistoryFrames = struct {
     retained: []const task_persistence.RetainedRecord,
     next_task_id: u64,
     next_recent_order: u64,
+    owned_task_floor: u64,
 
     pub fn deinit(self: *HistoryFrames) void {
         task_persistence.deinitTaskWires(self.allocator, self.tasks);
@@ -1431,7 +1367,7 @@ const PendingUiContext = struct {
     max_json_bytes: usize,
 };
 
-const EventContext = struct {
+pub const EventContext = struct {
     credential_views: []const []const u8 = &.{},
     runtime: *Runtime,
     effects: EventEffects,
@@ -1457,7 +1393,7 @@ const EventContext = struct {
         };
     }
 
-    fn secrets(self: *const EventContext, _: []const u8) []const []const u8 {
+    pub fn secrets(self: *const EventContext, _: []const u8) []const []const u8 {
         return self.credential_views;
     }
 };
@@ -1477,6 +1413,16 @@ pub const MetaskUnauthorizedSink = struct {
     report_fn: *const fn (*anyopaque, u64, ?[]const u8) void,
 };
 
+/// For the Task modules split out of this file: they find a Task record
+/// without Runtime handing one to anyone else.
+pub fn findTask(self: *Runtime, task_id: u64) ?*task_state.Task {
+    return self.find(task_id);
+}
+
+pub fn findTaskConst(self: *const Runtime, task_id: u64) ?*const task_state.Task {
+    return self.findConst(task_id);
+}
+
 pub const Runtime = struct {
     log_sink: ?log.Sink = null,
     log_clock: RunClock = .{},
@@ -1489,6 +1435,9 @@ pub const Runtime = struct {
     retained: std.ArrayList(task_persistence.RetainedRecord) = .empty,
     next_task_id: u64 = 1,
     next_recent_order: u64 = 1,
+    /// Blob directories numbered below this belong to an earlier history;
+    /// no deletion here touches them.
+    owned_task_floor: u64 = 1,
     next_restore_attempt_id: u64 = 1,
     /// Search positions follow retained title/input/completion content, not Product UI state.
     search_revision: u64 = 1,
@@ -1496,7 +1445,21 @@ pub const Runtime = struct {
     pending_input_bytes: usize = 0,
     retry_input_bytes: usize = 0,
     input_failure_changed: bool = false,
-    advancing_inputs: bool = false,
+    /// The admissions a driver pass has under way, at most one a Task. None
+    /// outlives the pass that began it.
+    admissions: std.ArrayList(run_admission.Admission) = .empty,
+    protocol_serial: u64 = 0,
+    /// The user's restore, a compaction's rebind or an approval change's
+    /// restore while the driver admits it. How it ended is the command's
+    /// result.
+    restore_command: ?recovery_runtime.CommandRestore = null,
+    /// The need a restore attempt awaits, and the confirmed write whose
+    /// capture the Task's record carries meanwhile (one step and one settle).
+    attempt_awaiting: ?protocol.Ticket = null,
+    restore_write: ?recovery_runtime.RestoreWrite = null,
+    /// What the explicit command's admission came to, for the command.
+    command_result: ?run_admission.CommandResult = null,
+    settled_effects: [8]protocol.LeafEffect = undefined,
     late_terminal_event_count: u64 = 0,
     recovery_poisoned: bool = false,
     /// Deterministic caller-path coverage without exhausting OS thread limits.
@@ -1512,6 +1475,20 @@ pub const Runtime = struct {
     /// may judge.
     metask_unauthorized: ?MetaskUnauthorizedSink = null,
     held_create: ?struct { slot: usize, task: *task_state.Task } = null,
+    /// Key of MetaWork's own data directory. A built-in Write or Edit into
+    /// it is denied however the Task answers (permission hard limit). Null
+    /// when Composition named none or the path cannot be keyed.
+    protected_write_root_key: ?[]u8 = null,
+    /// Key of the automatic Workspace root inside that directory, which stays
+    /// writable.
+    writable_root_key: ?[]u8 = null,
+    /// The sensitive places, resolved by Composition: reading them is a
+    /// person's call. Keys owned; empty until Composition names them.
+    sensitive_places: []permission_decision.sensitive.Root = &.{},
+    /// Key of the attachments directory. Each Task reads its own
+    /// `<attachments>/<task id>` by design, though MetaWork's data is a
+    /// sensitive place.
+    attachments_root_key: ?[]u8 = null,
 
     pub const testing = if (@import("builtin").is_test) struct {
         pub fn findTask(self: *Runtime, task_id: u64) ?*task_state.Task {
@@ -1583,7 +1560,7 @@ pub const Runtime = struct {
             !authority.workspace_identity_exact or !authority.automatic_owner_exact or !authority.authority_stable)
             return error.ApprovalUnavailable;
         if (!task.runtime.hasAttachedSession() and
-            (authority.execution_admission != .available or authority.runtime_admission != .available))
+            (authority.execution_admission != .available or runtimeAdmission(authority) != .available))
             return error.ApprovalUnavailable;
         if ((current.profile() != target.profile() or !task.runtime.hasAttachedSession()) and !authority.checkpoint_store_ready)
             return error.ApprovalUnavailable;
@@ -1610,22 +1587,33 @@ pub const Runtime = struct {
         expected_binding_epoch: u64,
         expected_revision: u64,
         target: task_state.ApprovalMode,
-        effects: RecoveryAdmissionEffects,
+        authority: ProjectionAuthority,
     ) ApprovalError!u64 {
         const task = self.find(task_id) orelse return error.UnknownTask;
         if (task.read_only_history != null) return error.TaskClosing;
-        const revision = try self.approvalChangeRevision(task, expected_binding_epoch, expected_revision, target, effects.authority(projectionAuthorityQuery(task)));
+        const revision = try self.approvalChangeRevision(task, expected_binding_epoch, expected_revision, target, authority);
         if (revision == task.durable.approval_revision) return revision;
         const previous_approval_order = task.pendingApprovalOrder(task.runtime.active_run_id);
         defer notePendingApprovalGroupChange(task, previous_approval_order);
         self.applyMutationImpact(task_id, .{ .approval_mode = .{
             .profile_changes = task.durable.permission_profile != target.profile(),
         } });
-        task.runtime.permission_review.consecutive_denials = 0;
-        task.runtime.permission_review.invalidate();
-        if (target != .auto_review and task.runtime.pending_ui_request_id != 0) {
-            task.runtime.permission_review.phase = .needs_user;
-            task.runtime.permission_review.settled_request_id = task.runtime.pending_ui_request_id;
+        const review = &task.runtime.permission_review;
+        review.consecutive_denials = 0;
+        // What the review of the waiting request had come to. One under way
+        // is superseded by the switch, with the time it ran; one already
+        // handed to a person keeps its audit; none stays none.
+        const pending = task.runtime.pending_ui_request_id;
+        const kept: ?ReviewState.Audit = switch (review.phaseForRequest(task.runtime.active_run_id, pending)) {
+            .reviewing => .{ .outcome = .superseded, .duration_ms = self.log_clock.elapsed(review.observation.started_ms) },
+            .needs_user => review.audit,
+            .idle => null,
+        };
+        review.invalidate();
+        if (target != .auto_review and pending != 0) {
+            review.phase = .needs_user;
+            review.settled_request_id = pending;
+            review.audit = kept;
         }
         task.approval_result = null;
         task.approval_change = .{ .revision = revision, .target = target };
@@ -1705,8 +1693,8 @@ pub const Runtime = struct {
                 .approval_revision = if (mutate) change.revision else task.durable.approval_revision,
                 .last_run_id = task_policy.lastConversationRunId(task) orelse 0,
                 .last_compact_id = task_policy.lastConversationCompactId(task),
-                .expected_mode = agentSessionPermission(task.durable.permission_profile, task.durable.permission_interaction).mode,
-                .target_mode = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode,
+                .expected_mode = agentSessionPermission(task.durable.permission_profile).mode,
+                .target_mode = agentSessionPermission(change.target.profile()).mode,
                 .mutate = mutate,
             } },
         };
@@ -1743,24 +1731,16 @@ pub const Runtime = struct {
         return self.queueApprovalHistoryWork(.history_projection, input, capability, executor, notifier);
     }
 
-    /// Recovery binding confirmation shares the same single history writer.
-    /// Only immutable bytes and capabilities cross into that worker.
     pub fn queueRecoveryHistory(self: *Runtime, task_id: u64, input: approval_job.HistoryInput, capability: task_persistence.Capability, executor: ExecutorPort, notifier: task_execution.Notifier) !void {
-        const resolve_only = input == .resolution;
-        if (self.approvalHistoryWorkerActive() or (!resolve_only and self.approvalHistoryBlocked())) return error.TaskBusy;
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        const restore = task.runtime.restore_job orelse return error.TaskBusy;
-        if (resolve_only and (restore.binding_commit != .outcome_unknown or restore.unknown_history == null)) return error.TaskBusy;
-        try self.queueApprovalHistoryWork(.{ .recovery = .{ .task_id = task_id, .attempt_id = restore.attempt.attempt_id } }, input, capability, executor, notifier);
-        if (!resolve_only) restore.binding_commit = .pending;
+        return recovery_runtime.queueRecoveryHistory(self, task_id, input, capability, executor, notifier);
     }
 
-    fn queueApprovalHistoryWork(self: *Runtime, recipient: ApprovalJobRecipient, input: approval_job.HistoryInput, capability: task_persistence.Capability, executor: ExecutorPort, notifier: task_execution.Notifier) !void {
+    pub fn queueApprovalHistoryWork(self: *Runtime, recipient: ApprovalJobRecipient, input: approval_job.HistoryInput, capability: task_persistence.Capability, executor: ExecutorPort, notifier: task_execution.Notifier) !void {
         const leases = if (recipient.taskId()) |task_id| leases: {
             const task = self.find(task_id) orelse return error.UnknownTask;
             // Work that reaches the Session is refused once its close starts.
             // This job only writes history, so the same rule is stated here.
-            if (recipient == .approval and sessionCloseRunning(task)) return error.TaskBusy;
+            if (recipient == .approval and closeStarted(task)) return error.TaskBusy;
             break :leases &task.runtime.worker_leases;
         } else &self.approval_cleanup_leases;
         const slot = try self.approvalJobSlot();
@@ -1783,36 +1763,8 @@ pub const Runtime = struct {
         self.approval_jobs[slot] = .{ .recipient = recipient, .job = job };
     }
 
-    pub fn finishRecoveryHistory(self: *Runtime, task_id: u64, attempt_id: u64, job: *const approval_job.Job) enum { unchanged, ready, write_failed, outcome_unknown } {
-        const task = self.find(task_id) orelse unreachable;
-        const restore = task.runtime.restore_job orelse unreachable;
-        std.debug.assert(restore.attempt.attempt_id == attempt_id);
-        const readback = job.work.history.input == .resolution;
-        switch (job.outcome) {
-            .history => |outcome| switch (outcome) {
-                .committed, .failed => {
-                    restore.binding_commit = if (outcome == .committed) .committed else .failed;
-                    restore.unknown_history = null;
-                    task.runtime.last_restore_failure = if (outcome == .failed) .binding_persistence_failed else null;
-                    return if (outcome == .committed or readback) .ready else .write_failed;
-                },
-                .outcome_unknown => {
-                    restore.binding_commit = .outcome_unknown;
-                    if (!readback) restore.unknown_history = job.historyToken();
-                    task.runtime.last_restore_failure = .binding_persistence_unknown;
-                    return .outcome_unknown;
-                },
-            },
-            .none, .failure, .checkpoint, .retired => {
-                if (readback) return .unchanged;
-                restore.binding_commit = .failed;
-                if (job.outcome == .failure and job.outcome.failure.reason == .cancelled) {
-                    task.runtime.last_restore_failure = .cancelled;
-                    return .unchanged;
-                }
-                return .write_failed;
-            },
-        }
+    pub fn finishRecoveryHistory(self: *Runtime, task_id: u64, attempt_id: u64, job: *const approval_job.Job) @typeInfo(@TypeOf(recovery_runtime.finishRecoveryHistory)).@"fn".return_type.? {
+        return recovery_runtime.finishRecoveryHistory(self, task_id, attempt_id, job);
     }
 
     pub fn queueApprovalRetirement(self: *Runtime, store: *checkpoint_store.FileStore, identity: checkpoint_store.Identity, executor: ExecutorPort, notifier: task_execution.Notifier) !void {
@@ -1863,7 +1815,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn checkpointRetirementWaiting(task: *const task_state.Task) bool {
+    pub fn checkpointRetirementWaiting(task: *const task_state.Task) bool {
         for (task.pending_checkpoint_retirements) |entry| if (entry != null) return true;
         return false;
     }
@@ -1983,7 +1935,7 @@ pub const Runtime = struct {
             if (run.agent_handoff.load(.acquire) != .running or task.runtime.cancel_requested) return .wait;
             var lease = run.execution.?.run_control.tryAcquireLease() orelse return .wait;
             defer lease.deinit();
-            const target = agentSessionPermission(change.target.profile(), task.durable.permission_interaction).mode;
+            const target = agentSessionPermission(change.target.profile()).mode;
             switch (lease.updatePermissionMode(target)) {
                 .accepted => |pending_id| {
                     if (pending_id) |id| run.prior_policy_request_id = id;
@@ -2042,12 +1994,13 @@ pub const Runtime = struct {
                 return true;
             }
             switch (wait.reason) {
-                .session_close => |blocking_id| if (self.findConst(blocking_id)) |blocking| {
-                    if (sessionClosePending(blocking)) return false;
-                    if (blocking.runtime.close_failed and blocking.runtime.liveConst() != null) {
+                .session_close => |blocking_id| if (self.findConst(blocking_id)) |blocking| switch (sessionState(blocking)) {
+                    .closing => return false,
+                    .close_failed => {
                         self.failApprovalChange(task_id, .recovery_failed, false);
                         return true;
-                    }
+                    },
+                    .none, .live => {},
                 },
                 .mcp_apply => if (effects.mcp_apply_pending_fn(effects.context)) return false,
             }
@@ -2061,23 +2014,25 @@ pub const Runtime = struct {
         return true;
     }
 
-    fn sessionClosePending(task: *const task_state.Task) bool {
-        return task.runtime.close_thread != null or task.runtime.close_requested;
-    }
-
-    /// From the start of a Session close until its result is consumed. A close
-    /// starts only without a live lease and releases the Session only without
-    /// one, so the Task must gain none in between.
-    fn sessionCloseRunning(task: *const task_state.Task) bool {
-        return task.runtime.close_completion.load(.acquire) != .none;
-    }
-
-    pub fn pendingSessionCloseTask(self: *const Runtime) ?u64 {
+    /// The Task collection's answer: the first Session whose close is
+    /// asked for or under way, and the first whose close failed. Session
+    /// pressure waits on the one and fails on the other; an approval
+    /// change's restore waits on the one.
+    pub fn sessionCloseBlockers(self: *const Runtime) SessionCloseBlockers {
+        var result: SessionCloseBlockers = .{};
         for (self.tasks) |entry| {
             const task = entry orelse continue;
-            if (sessionClosePending(task)) return task.durable.id;
+            switch (sessionState(task)) {
+                .closing => if (result.closing == null) {
+                    result.closing = task.durable.id;
+                },
+                .close_failed => if (result.close_failed == null) {
+                    result.close_failed = task.durable.id;
+                },
+                .none, .live => {},
+            }
         }
-        return null;
+        return result;
     }
 
     pub fn markApprovalUnknown(self: *Runtime, task_id: u64, token: ?task_persistence.CommitToken) void {
@@ -2334,68 +2289,134 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// The most steps one call takes for one Task's change. A step that goes
+    /// on moves the change to a later phase and `recovering` never goes on
+    /// (see `advanceApprovalChange`), so the longest chain, `waiting` to
+    /// `mode_commit` to `recovering`, is three steps; one step per phase
+    /// leaves room without letting a broken step spin the main thread.
+    pub const approval_steps_limit = @typeInfo(@FieldType(task_state.ApprovalChange, "phase")).@"enum".fields.len;
+
     pub fn advanceApprovalChanges(self: *Runtime, effects: ApprovalEffects) bool {
         var changed = false;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
             changed = finishPermissionVerification(task) or changed;
-            const change = task.approval_change orelse continue;
-            // A lost execution RPC has no history token to read. The link
-            // owner settles that Run before recovering the committed profile.
-            if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and self.approvalCoreIdle(task.durable.id)) {
-                self.failApprovalChange(task.durable.id, .outcome_unknown, true);
-                changed = true;
-                continue;
-            }
-            if (self.approvalJobFor(task.durable.id) or checkpointRetirementWaiting(task)) continue;
-            if (effects.shutting_down) continue;
-            switch (change.phase) {
-                .waiting, .recovering => switch (self.advanceApprovalAttachment(task.durable.id)) {
-                    .wait => {},
-                    .changed => changed = true,
-                    .detached => changed = self.advanceDetachedApprovalRecovery(task.durable.id, effects.recovery) or changed,
-                    .detach => {
-                        _ = self.beginDetach(task.durable.id, effects.operation_fn(effects.context)) catch |err| switch (err) {
-                            error.CloseInProgress => {},
-                            else => self.failApprovalRecovery(task.durable.id),
-                        };
+            // A step that leaves the change in a phase this call can act on
+            // takes the next step now. Nothing in flight would wake Control
+            // for it, so a later pass might not come.
+            var steps: usize = 0;
+            while (true) : (steps += 1) {
+                if (steps == approval_steps_limit) {
+                    // Only a step that goes back can get here. Leave the
+                    // change to a later pass, as before steps went on, and
+                    // say so: the app no longer moves it on its own.
+                    self.recordApprovalStepsExhausted(task, steps);
+                    break;
+                }
+                switch (self.advanceApprovalChange(task, effects)) {
+                    .unchanged => break,
+                    .waits => {
                         changed = true;
+                        break;
                     },
-                    .checkpoint => |baseline_confirmed| {
-                        const resources = effects.operation_fn(effects.context).worker.checkpoint;
-                        self.queueApprovalCheckpoint(task.durable.id, baseline_confirmed, resources, effects.executor, effects.notifier) catch |err| {
-                            if (err == error.QueueFull) continue;
-                            self.rejectApprovalChange(effects, task.durable.id, .checkpoint_failed, false);
-                        };
-                        changed = true;
-                    },
-                },
-                .baseline_commit, .mode_commit => {
-                    if (effects.history_blocked_fn(effects.context) or !self.approvalJobCapacityAvailable() or
-                        sessionCloseRunning(task)) continue;
-                    var candidate = self.captureApprovalCandidate(effects, task.durable.id) catch {
-                        self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
-                        changed = true;
-                        continue;
-                    };
-                    self.queueApprovalHistory(task.durable.id, candidate, effects.persistence, effects.executor, effects.notifier) catch |err| {
-                        candidate.deinit();
-                        if (err == error.QueueFull) continue;
-                        self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
-                    };
-                    changed = true;
-                },
-                .baseline_export, .mutation_export, .outcome_unknown => {},
+                    .continues => changed = true,
+                }
             }
         }
         return changed;
+    }
+
+    fn recordApprovalStepsExhausted(self: *Runtime, task: *const task_state.Task, steps: usize) void {
+        const sink = self.log_sink orelse return;
+        const change = task.approval_change orelse return;
+        sink.record(.@"error", .@"task.approval_steps_exhausted", .{
+            .task_id = task.durable.id,
+            .phase = change.phase,
+            .steps = steps,
+            .origin = log.Origin.internal,
+        });
+    }
+
+    const ApprovalStep = enum {
+        /// Nothing to do now: the change waits on a job, a close, a restore,
+        /// the Core, the history writer, a person, or there is none.
+        unchanged,
+        /// Changed, and now waits on work that wakes Control when it is
+        /// done, or ended.
+        waits,
+        /// Changed into a phase the next step can act on at once.
+        continues,
+    };
+
+    /// One step of a Task's approval change. It goes on (`.continues`)
+    /// only forward: `outcome_unknown` to `recovering` once the Core is
+    /// idle; `waiting` to `mode_commit` or `outcome_unknown` through the
+    /// attachment; `waiting` (its checkpoint) or a commit phase to
+    /// `recovering` when queueing or capture failed and a restore is
+    /// required. From `recovering` it detaches, restores, waits or ends.
+    fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, effects: ApprovalEffects) ApprovalStep {
+        const change = task.approval_change orelse return .unchanged;
+        // A lost execution RPC has no history token to read. The link
+        // owner settles that Run before recovering the committed profile.
+        if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and self.approvalCoreIdle(task.durable.id)) {
+            self.failApprovalChange(task.durable.id, .outcome_unknown, true);
+            return approvalStepAfterChange(task);
+        }
+        if (self.approvalJobFor(task.durable.id) or checkpointRetirementWaiting(task)) return .unchanged;
+        if (effects.shutting_down) return .unchanged;
+        switch (change.phase) {
+            .waiting, .recovering => switch (self.advanceApprovalAttachment(task.durable.id)) {
+                .wait => return .unchanged,
+                // A mode to commit or a recovery to take is the next step's.
+                .changed => return approvalStepAfterChange(task),
+                .detached => return if (self.advanceDetachedApprovalRecovery(task.durable.id, effects.recovery)) .waits else .unchanged,
+                .detach => {
+                    _ = self.beginDetach(task.durable.id, effects.operation_fn(effects.context)) catch |err| switch (err) {
+                        error.CloseInProgress => {},
+                        else => self.failApprovalRecovery(task.durable.id),
+                    };
+                    return .waits;
+                },
+                .checkpoint => |baseline_confirmed| {
+                    const resources = effects.operation_fn(effects.context).worker.checkpoint;
+                    self.queueApprovalCheckpoint(task.durable.id, baseline_confirmed, resources, effects.executor, effects.notifier) catch |err| {
+                        if (err == error.QueueFull) return .unchanged;
+                        self.rejectApprovalChange(effects, task.durable.id, .checkpoint_failed, false);
+                        return approvalStepAfterChange(task);
+                    };
+                    return .waits;
+                },
+            },
+            .baseline_commit, .mode_commit => {
+                if (effects.history_blocked_fn(effects.context) or !self.approvalJobCapacityAvailable() or
+                    closeStarted(task)) return .unchanged;
+                var candidate = self.captureApprovalCandidate(effects, task.durable.id) catch {
+                    self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
+                    return approvalStepAfterChange(task);
+                };
+                self.queueApprovalHistory(task.durable.id, candidate, effects.persistence, effects.executor, effects.notifier) catch |err| {
+                    candidate.deinit();
+                    if (err == error.QueueFull) return .unchanged;
+                    self.rejectApprovalChange(effects, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
+                    return approvalStepAfterChange(task);
+                };
+                return .waits;
+            },
+            .baseline_export, .mutation_export, .outcome_unknown => return .unchanged,
+        }
+    }
+
+    /// An ended change waits on nothing; one that goes on may be in a phase
+    /// the next step can act on, such as a mode to commit or a recovery.
+    fn approvalStepAfterChange(task: *const task_state.Task) ApprovalStep {
+        return if (task.approval_change == null) .waits else .continues;
     }
 
     pub fn searchRevision(self: *const Runtime) u64 {
         return self.search_revision;
     }
 
-    fn noteSearchChange(self: *Runtime) void {
+    pub fn noteSearchChange(self: *Runtime) void {
         if (self.search_revision != 0)
             self.search_revision = std.math.add(u64, self.search_revision, 1) catch 0;
     }
@@ -2406,8 +2427,11 @@ pub const Runtime = struct {
     ) std.mem.Allocator.Error!Runtime {
         std.debug.assert(capacity != 0);
         const tasks = try allocator.alloc(?*task_state.Task, capacity);
+        errdefer allocator.free(tasks);
         @memset(tasks, null);
-        return .{ .allocator = allocator, .tasks = tasks };
+        // One admission a Task, held by its own pass.
+        const admissions = try std.ArrayList(run_admission.Admission).initCapacity(allocator, capacity + 1);
+        return .{ .allocator = allocator, .tasks = tasks, .admissions = admissions };
     }
 
     /// Composition must first drain/deinitialize every Task record because
@@ -2417,12 +2441,74 @@ pub const Runtime = struct {
         std.debug.assert(!self.approval_cleanup_leases.hasLive());
         for (self.tasks) |entry| std.debug.assert(entry == null);
         std.debug.assert(self.pending_input_bytes == 0);
+        std.debug.assert(self.admissions.items.len == 0);
+        self.admissions.deinit(self.allocator);
         self.allocator.free(self.tasks);
         for (self.failures.items) |failure| self.allocator.free(failure.reason);
         self.failures.deinit(self.allocator);
         self.clearRetained();
         self.retained.deinit(self.allocator);
+        if (self.protected_write_root_key) |key| self.allocator.free(key);
+        if (self.writable_root_key) |key| self.allocator.free(key);
+        self.freeSensitivePlaces();
         self.* = undefined;
+    }
+
+    fn freeSensitivePlaces(self: *Runtime) void {
+        for (self.sensitive_places) |place| self.allocator.free(place.key);
+        self.allocator.free(self.sensitive_places);
+        self.sensitive_places = &.{};
+        if (self.attachments_root_key) |key| self.allocator.free(key);
+        self.attachments_root_key = null;
+    }
+
+    pub const SensitivePlace = struct {
+        id: permission_decision.sensitive.Id,
+        /// An absolute path: a place as spelled under its base, or the OS's
+        /// final name for it. A path that cannot be keyed is left out.
+        path: []const u8,
+    };
+
+    /// Composition names the sensitive places, resolved against this user's
+    /// directories, and the attachments directory, once before any Task.
+    pub fn setSensitivePlaces(self: *Runtime, places: []const SensitivePlace, attachments_root: ?[]const u8) std.mem.Allocator.Error!void {
+        var roots: std.ArrayList(permission_decision.sensitive.Root) = .empty;
+        errdefer {
+            for (roots.items) |root| self.allocator.free(root.key);
+            roots.deinit(self.allocator);
+        }
+        try roots.ensureTotalCapacity(self.allocator, places.len);
+        for (places) |place| {
+            var buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+            const key = permission_decision.pathKey(&buffer, place.path, null, .{}) orelse continue;
+            roots.appendAssumeCapacity(.{ .id = place.id, .key = try self.allocator.dupe(u8, key) });
+        }
+        var attachments_buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+        const attachments_key = if (attachments_root) |root| permission_decision.pathKey(&attachments_buffer, root, null, .{}) else null;
+        const attachments_owned = if (attachments_key) |key| try self.allocator.dupe(u8, key) else null;
+        errdefer if (attachments_owned) |key| self.allocator.free(key);
+        const owned = try roots.toOwnedSlice(self.allocator);
+        self.freeSensitivePlaces();
+        self.sensitive_places = owned;
+        self.attachments_root_key = attachments_owned;
+    }
+
+    /// Composition names MetaWork's data directory, and the automatic
+    /// Workspace root kept inside it, once before any Task.
+    pub fn setProtectedWriteRoot(self: *Runtime, data_root: []const u8, writable_root: ?[]const u8) std.mem.Allocator.Error!void {
+        var buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+        // An absolute data root always keys; one that does not is left unguarded
+        // here and still covered by the Agent's deny rules.
+        const key = permission_decision.pathKey(&buffer, data_root, null, .{}) orelse return;
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        var writable_buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+        const writable_key = if (writable_root) |root| permission_decision.pathKey(&writable_buffer, root, null, .{}) else null;
+        const writable_owned = if (writable_key) |value| try self.allocator.dupe(u8, value) else null;
+        if (self.protected_write_root_key) |previous| self.allocator.free(previous);
+        if (self.writable_root_key) |previous| self.allocator.free(previous);
+        self.protected_write_root_key = owned;
+        self.writable_root_key = writable_owned;
     }
 
     fn find(self: *Runtime, task_id: u64) ?*task_state.Task {
@@ -2552,10 +2638,7 @@ pub const Runtime = struct {
             "{d}",
             .{input.workspace_epoch},
         ) catch unreachable;
-        const permission = agentSessionPermission(
-            input.permission_profile,
-            input.permission_interaction,
-        );
+        const permission = agentSessionPermission(input.permission_profile);
         // Read, not taken. A Session now carries the Task it belongs to, so
         // the identity has to exist before the Session does -- but *taking*
         // it here would burn an id whenever opening the Session fails, and
@@ -2586,7 +2669,6 @@ pub const Runtime = struct {
             },
             .permission_mode = permission.mode,
             .shell_policy = permission.shell,
-            .permission_interaction = permission.interaction,
             .workspace = .{
                 .canonical_root = input.workspace_root,
                 .trust = switch (input.workspace_trust) {
@@ -2726,1496 +2808,446 @@ pub const Runtime = struct {
         };
     }
 
-    /// Message acceptance is Task-local and independent of execution readiness.
     pub fn receiveInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: RunInput, effects: OperationEffects) RunError!Submission {
-        return self.receiveInputReplacingRetry(task_id, operation_id, input, effects, null);
+        return input_queue.receiveInput(self, task_id, operation_id, input, effects);
     }
 
     pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []const u8, input: RunInput, effects: OperationEffects, original: ?[]const u8) RunError!Submission {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (!acceptsOrdinaryInput(task)) return error.TaskClosing;
-        if (operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
-        for (operation_id) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidInput;
-        for (task.input_submissions.items) |record| if (std.mem.eql(u8, operation_id, record.submission.operationId())) return error.InvalidInput;
-        for (task.durable.runs) |entry| if (entry) |run| {
-            if (run.submission) |submission| if (std.mem.eql(u8, operation_id, submission.operationId())) return error.InvalidInput;
-            for (run.additional_inputs) |additional| if (additional) |record| {
-                if (std.mem.eql(u8, operation_id, record.operationId())) return error.InvalidInput;
-            };
-        };
-        var retired: ?usize = null;
-        if (task.input_submissions.items.len >= effects.limits.max_pending_inputs_per_task) {
-            for (task.input_submissions.items, 0..) |record, index| if (record.state != .waiting) {
-                if (original) |id| if (std.mem.eql(u8, id, record.submission.operationId())) continue;
-                retired = index;
-                break;
-            };
-            if (retired == null) return error.ProjectionCapacity;
-        } else try task.input_submissions.ensureUnusedCapacity(self.allocator, 1);
-        const text = switch (input) {
-            .text => |value| value,
-            .multimodal => |value| value.text,
-            .skill => null,
-        };
-        if (text) |value| {
-            if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidInput;
-            if (input == .text and std.mem.trim(u8, value, " \t\r\n").len == 0) return error.MissingInstruction;
-        }
-        var parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
-        var input_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer input_arena.deinit();
-        const measured = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, if (effects.reference_images) input_arena.allocator() else null);
-        _ = try checkInputBudget(self.log_sink, task_id, null, measured, effects.limits);
-        if (text) |value| if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
-        const selection = if (input.skillReference() != null) try selectSkillInput(input, effects.input_catalog orelse (if (task.runtime.pinnedCatalogConst()) |pinned| pinned.view() else return error.CatalogUnavailable)) else null;
-        const replaced_bytes = if (original) |id| blk: {
-            const run = self.refusedRoot(task_id, id) orelse break :blk 0;
-            break :blk if (run.unsent_input) |owned| owned.bytes.len else 0;
-        } else 0;
-        var payload = try task_state.OwnedRunInput.cloneSelected(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes + replaced_bytes, selection);
-        errdefer payload.deinit(self.allocator);
-        const credential = if (task.runtime.executionConst()) |execution| execution.projectedSecret() else &.{};
-        var credentials: []const []const u8 = &.{credential};
-        if (task.runtime.active_operation == .run) {
-            if (task_state.findRun(task.durable.runs, task.runtime.active_operation.run)) |run|
-                credentials = run.redactionSecrets();
-        }
-        var safe = try copyRunInput(self, task, input, credentials, effects);
-        errdefer deinitRunInput(self, effects.release, &safe);
-        try effects.text.reserveBytes(task_state.additional_input_projection_bytes);
-        errdefer effects.text.releaseBytes(task_state.additional_input_projection_bytes);
-        var submission: Submission = .{ .operation_id_len = @intCast(operation_id.len), .received_at_unix_ms = effects.run_clock.nowUnixMs(), .presentation_order = null };
-        @memcpy(submission.operation_id[0..operation_id.len], operation_id);
-        for (task.durable.runs) |entry| if (entry) |run| {
-            if (run.id > (submission.anchor_run_id orelse 0)) {
-                submission.anchor_run_id = run.id;
-                submission.after_output_count = run.outputPartCount();
-            }
-        };
-        submission.presentation_order = if (submission.anchor_run_id) |id|
-            try takeRunPresentationOrder(task, task_state.findRun(task.durable.runs, id).?)
-        else
-            try task.durable.takePresentationOrder();
-        if (retired) |index| {
-            var previous = task.input_submissions.orderedRemove(index);
-            invalidateSubmissionBoundary(task, previous.submission);
-            self.releaseSubmissionPayload(&previous);
-            self.releaseRetryInput(task_id, &previous, effects.release);
-            deinitRunInput(self, effects.release, &previous.input);
-            effects.release.releaseProjectionBytes(task_state.additional_input_projection_bytes);
-        }
-        // A newly accepted message owns a new preparation boundary. A direct
-        // tasks.run caller may have abandoned a catalog_loading retry, leaving
-        // a completed ticket behind. Keep tickets owned by existing queued or
-        // continuation work so additional messages cannot restart its query.
-        if (!hasWaitingInputs(task) and self.inputContinuation(task_id) == null)
-            task.skill_preparation = null;
-        task.input_submissions.appendAssumeCapacity(.{ .submission = submission, .input = safe, .payload = payload, .force_new_run = original != null });
-        if (task.initial_personal_catalog) |catalog| self.allocator.free(catalog.revision);
-        task.initial_personal_catalog = null;
-        self.pending_input_bytes += payload.bytes.len;
-        if (task.deletion == .failed) task.deletion = .idle;
-        task.durable.recent_order = self.takeRecentOrder();
-        return submission;
+        return input_queue.receiveInputReplacingRetry(self, task_id, operation_id, input, effects, original);
     }
 
-    /// The Conversation position an edit-and-rerun would name, or why there
-    /// is none. The position itself was recorded when that Run's input was
-    /// submitted; nothing here recomputes it.
     pub fn editablePosition(self: *const Runtime, task_id: u64, run_id: u64) EditError!u64 {
-        const task = self.findConst(task_id) orelse return error.UnknownTask;
-        if (!acceptsOrdinaryInput(task)) return error.TaskClosing;
-        if (task.runtime.active_operation != .none or task.approval_change != null) return error.TaskBusy;
-        const run = task_state.findRunConst(task.durable.runs, run_id) orelse return error.NoSuchRun;
-        return switch (task_policy.editablePosition(task, run)) {
-            .position => |position| position,
-            .unavailable => |reason| switch (reason) {
-                // A turn a previous rewind already took out of the
-                // Conversation is not there to be replaced a second time.
-                .superseded => error.RunChanged,
-                .no_position => error.RewindUnavailable,
-                .compacted => error.RewindCompacted,
-            },
-        };
+        return input_queue.editablePosition(self, task_id, run_id);
     }
 
-    /// Accepts an edited earlier message while the Task has no active
-    /// operation. The queue still waits for Core quiescence before rewinding.
-    ///
-    /// This is deliberately not the resend of #115/#149. That one is a new
-    /// submission appended to the Conversation; this one replaces a turn
-    /// inside it.
-    pub fn receiveEditedInput(
-        self: *Runtime,
-        task_id: u64,
-        operation_id: []const u8,
-        run_id: u64,
-        input: RunInput,
-        effects: OperationEffects,
-    ) RunError!Submission {
-        const position = self.editablePosition(task_id, run_id) catch |err| return switch (err) {
-            error.RewindCompacted => error.RewindCompacted,
-            error.RewindUnavailable => error.RewindPositionRejected,
-            else => |other| other,
-        };
-        const submission = try self.receiveInput(task_id, operation_id, input, effects);
-        const task = self.find(task_id) orelse unreachable;
-        const index = task.input_submissions.items.len - 1;
-        const record = &task.input_submissions.items[index];
-        std.debug.assert(std.mem.eql(u8, record.submission.operationId(), submission.operationId()));
-        record.rewind_to_position = position;
-        // Never joins a Run already in flight: adoption would put the edited
-        // text into the very turn the rewind is about to drop.
-        record.force_new_run = true;
-        // The declared impact of this mutation, applied to the half of the
-        // queue Core already adopted: those messages went into the turn this
-        // rewind removes, and their text comes back for an explicit resend
-        // while the turn is still shown, which it is until the rewind lands.
-        self.applyMutationImpact(task_id, .rewind);
-        // The other half never reached Core and never will. It leaves the
-        // record with the turns it was written to follow.
-        self.dropWaitingInputsExcept(task_id, index, effects.release);
-        return submission;
+    pub fn receiveEditedInput(self: *Runtime, task_id: u64, operation_id: []const u8, run_id: u64, input: RunInput, effects: OperationEffects) RunError!Submission {
+        return input_queue.receiveEditedInput(self, task_id, operation_id, run_id, input, effects);
     }
 
     pub fn inputAction(self: *Runtime, task_id: u64) InputAction {
-        const task = self.find(task_id) orelse return .none;
-        if (task.durable.archived or task.deletion != .idle) return .none;
-        if (self.inputContinuation(task_id)) |source| {
-            // A continuation opens a new Run after the durable policy is settled.
-            if (task.approval_change != null or task.verifying_run_id != null) return .wait;
-            return .{ .continuation = source.id };
+        return input_queue.inputAction(self, task_id);
+    }
+
+    // ------------------------------------------------------------ protocol
+    // docs/plans/product-owner-architecture.md §1.2. Control's driver is the
+    // only caller of `step` and `settle`.
+
+    /// Every Task with input work that has not ended, waiting work
+    /// included: its facts may have changed.
+    pub fn unitsWithWork(self: *const Runtime) TaskIdIterator {
+        return .{ .runtime = self };
+    }
+
+    pub const TaskIdIterator = struct {
+        runtime: *const Runtime,
+        slot: usize = 0,
+        /// The Tasks with a restore under way instead, for the lifecycle
+        /// pass that settles their attempts.
+        restores: bool = false,
+
+        pub fn restoring(self: TaskIdIterator) TaskIdIterator {
+            return .{ .runtime = self.runtime, .restores = true };
         }
-        var next: ?usize = null;
-        for (task.input_submissions.items, 0..) |record, index| if (record.state == .waiting and record.payload != null) {
-            next = index;
-            break;
+
+        pub fn next(self: *TaskIdIterator) ?u64 {
+            while (self.slot < self.runtime.tasks.len) {
+                const entry = self.runtime.tasks[self.slot];
+                self.slot += 1;
+                const task = entry orelse continue;
+                if (self.restores) {
+                    if (task.runtime.restore_job != null) return task.durable.id;
+                } else if (input_queue.hasInputWork(self.runtime, task)) return task.durable.id;
+            }
+            return null;
+        }
+    };
+
+    /// The Task still has input work, waiting work included.
+    pub fn hasInputWork(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return input_queue.hasInputWork(self, task);
+    }
+
+    /// An admission is under way: the driver steps it to its end before it
+    /// counts another transition against the Task's budget.
+    pub fn admissionInFlight(self: *const Runtime, task_id: u64) bool {
+        return run_admission.admissionInFlight(self, task_id);
+    }
+
+    /// The one way Task's input units advance.
+    pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
+        // A restore attempt's result settles only in the lifecycle pass.
+        if (leaves.settle_restores != null) return recovery_runtime.attemptStep(self, task_id, facts);
+        if (self.restore_command) |*command| if (command.admission.task_id == task_id)
+            return recovery_runtime.commandStep(self, command, facts, leaves);
+        var out: run_admission.Out = .{};
+        const result = input_queue.queueStep(self, task_id, facts, leaves, &out);
+        std.debug.assert(out.effect_count == 0);
+        const durable = out.changes.durable or input_queue.takeInputFailureChanges(self);
+        if (result) |value| return switch (value) {
+            .progressed => |progress| .{ .progressed = .{ .changes = .{ .durable = durable or progress.changes.durable }, .pass_done = progress.pass_done } },
+            .idle => if (durable) .{ .progressed = .{ .changes = .{ .durable = true } } } else .idle,
+            .need => value,
         };
-        const index = next orelse return .none;
-        if (task.runtime.close_failed) return .{ .fail = .{ .index = index, .reason = .session_close_failed, .blocking_task_id = task_id } };
-        if (task.runtime.cancel_requested or task.runtime.close_requested) return .wait;
-        if (task.approval_change) |change| {
-            if (task.runtime.active_operation != .run or change.phase == .outcome_unknown or change.phase == .recovering) return .wait;
+        if (!out.published and !durable and out.pass_done) return .idle;
+        return .{ .progressed = .{ .changes = .{ .durable = durable }, .pass_done = out.pass_done } };
+    }
+
+    /// The one way what Control did for a need comes back. A ticket that no
+    /// longer names the unit's need only releases what the outcome carries.
+    pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome, leaves: Leaves) protocol.Settled {
+        if (ticket.unit == .recovery) {
+            if (recovery_runtime.commandSettle(self, ticket, outcome, leaves)) |settled| return settled;
+            if (recovery_runtime.attemptSettle(self, ticket, outcome, leaves)) |settled| return settled;
         }
-        switch (task.runtime.active_operation) {
-            .compact, .restore => return .wait,
-            .none => {
-                if (task.runtime.worker_leases.hasLive() or task.verifying_run_id != null) return .wait;
-                // An edited message has to rewind the Conversation, and that
-                // is idle-only at the Core boundary -- which is stricter than
-                // having no active operation. Its declared impact says
-                // `core_quiescence = .required`, and an unfinalized terminal
-                // event means Core has not quiesced yet, so wait exactly as a
-                // manual compaction waits.
-                if (task.input_submissions.items[index].rewind_to_position != null and
-                    task_state.hasUnfinalizedTerminalEvents(task)) return .wait;
-                return .{ .start = index };
-            },
-            .run => |id| {
-                if (task.input_submissions.items[index].force_new_run) return .wait;
-                if (task.input_submissions.items[index].payload.?.input != .text) return .wait;
-                const run = task_state.findRun(task.durable.runs, id) orelse return .wait;
-                if (run.input == .skill or task_state.terminalPayload(run) != null or
-                    run.agent_handoff.load(.acquire) != .running or
-                    run.pending_termination.load(.acquire) != .none) return .wait;
-                var has_slot = false;
-                for (run.additional_inputs) |entry| if (entry == null) {
-                    has_slot = true;
-                    break;
-                };
-                if (!has_slot) return .wait;
-                var lease = run.execution.?.run_control.tryAcquireLease() orelse return .wait;
-                defer lease.deinit();
-                // No answer is not readiness, which is the same choice the
-                // lease acquisition one line up already makes.
-                const observation = lease.inputObservation() orelse return .wait;
-                if (!observation.ready) return .wait;
-                return .{ .submit = .{ .index = index, .run_id = id } };
-            },
+        var out: run_admission.Out = .{};
+        const admission = run_admission.admissionFor(self, ticket.task_id);
+        if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
+            run_admission.releaseOutcome(outcome, if (leaves.recovery) |recovery| recovery.agent_runtime else null, &out);
+        } else run_admission.admissionSettle(self, admission.?, outcome, leaves, &out);
+        @memcpy(self.settled_effects[0..out.effect_count], out.effects[0..out.effect_count]);
+        return .{
+            .changes = .{ .durable = out.changes.durable or input_queue.takeInputFailureChanges(self) },
+            .published = out.published,
+            .pass_done = out.pass_done,
+            .effects = self.settled_effects[0..out.effect_count],
+        };
+    }
+
+    /// What an explicit command asks Task to admit at once.
+    pub const Command = union(enum) {
+        /// A Run, with the Skill the command names.
+        run: ?task_state.SkillReference,
+        /// A restore: the user's, a compaction's rebind or an approval
+        /// change's.
+        restore: RestoreOrigin,
+    };
+
+    /// An explicit command asks for a Run or a restore; the driver's pass
+    /// for this Task admits it and `takeCommandResult` reports how.
+    pub fn requestCommand(self: *Runtime, task_id: u64, expected_binding_epoch: u64, command: Command) void {
+        switch (command) {
+            .run => |skill| input_queue.requestRun(self, task_id, expected_binding_epoch, skill),
+            .restore => |origin| recovery_runtime.requestRestore(self, task_id, expected_binding_epoch, origin),
         }
+    }
+
+    /// What refuses the user's restore before any lifecycle pass.
+    pub fn userRestoreBlocker(self: *const Runtime, task_id: u64, shutting_down: bool) ?recovery_runtime.UserRestoreBlock {
+        return recovery_runtime.userRestoreBlocker(self, task_id, shutting_down);
+    }
+
+    /// What an approval change's restore came to, for the change.
+    pub fn approvalRecoveryOutcome(self: *const Runtime, end: CommandResult) ApprovalRecoveryOutcome {
+        return recovery_runtime.approvalRecoveryOutcome(self, end);
+    }
+
+    /// Test seam: only the MCP step of a Run's admission, which ends there.
+    pub fn requestMcpStep(self: *Runtime, task_id: u64, expected_binding_epoch: u64) void {
+        self.command_result = null;
+        _ = run_admission.beginAdmission(self, task_id, .mcp_step, expected_binding_epoch, .mcp);
+    }
+
+    /// Test seam for an immediate input target: the Task must be idle after
+    /// the Run the caller last saw.
+    pub fn checkIdleRunTarget(self: *const Runtime, task_id: u64, binding_epoch: u64, expected_last_run: ?u64) RunError!void {
+        const task = self.findConst(task_id) orelse return error.UnknownTask;
+        if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
+        if (task_policy.runHistoryHighWater(task) != (expected_last_run orelse 0)) return error.RunChanged;
+        if (task.runtime.active_operation != .none) return error.TaskBusy;
+    }
+
+    /// Test seam for an immediate input target at the Run in progress.
+    pub fn checkInputTarget(self: *const Runtime, task_id: u64, binding_epoch: u64) RunError!void {
+        const task = self.findConst(task_id) orelse return error.UnknownTask;
+        if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
+    }
+
+    pub const SendInputOutcome = union(enum) {
+        /// An idle target started this Run.
+        started: u64,
+        /// The Run in progress answered for the input.
+        targeted,
+        rejected: anyerror,
+    };
+
+    /// Test seam: what an immediate input operation came to.
+    pub fn finishSendInputOperation(self: *Runtime, task_id: u64, outcome: SendInputOutcome) SendInputResult {
+        const task = self.find(task_id).?;
+        const result = &task.send_input_result.?;
+        switch (outcome) {
+            .started => |run_id| {
+                result.outcome = .started;
+                result.run_id = run_id;
+            },
+            .targeted => {},
+            .rejected => |err| result.reason = task_policy.refusalReason(task_policy.admissionError(err)),
+        }
+        return result.*;
+    }
+
+    /// Why a Task's next message would wait or fail for Metask now.
+    pub fn modelInputBlocker(self: *const Runtime, task_id: u64, authority: ProjectionAuthority) ?SendInputReason {
+        const task = self.findConst(task_id) orelse return null;
+        return metaskInput(task, authority).blocker;
+    }
+
+    /// The query Control answers a Task's facts for.
+    pub fn authorityQuery(self: *const Runtime, task_id: u64) ?ProjectionAuthorityQuery {
+        const task = self.findConst(task_id) orelse return null;
+        return projectionAuthorityQuery(task);
+    }
+
+    pub const InputCommand = input_queue.InputCommand;
+    pub const RetryPlan = input_queue.RetryPlan;
+
+    pub fn rejectInput(self: *Runtime, task_id: u64, action: InputCommand, result: *task_state.InputAcceptance, cause: anyerror) void {
+        input_queue.rejectInput(self, task_id, action, result, cause);
+    }
+
+    pub fn noteInputRejected(self: *Runtime, task_id: u64, action: InputCommand, cause: anyerror) void {
+        input_queue.noteInputRejected(self, task_id, action, cause);
+    }
+
+    pub fn planRetry(self: *Runtime, task_id: u64, original: []const u8, facts: *const protocol.TaskFacts, result: *task_state.InputAcceptance) RetryPlan {
+        return input_queue.planRetry(self, task_id, original, facts, result);
+    }
+
+    pub const InputResourceSettlement = input_queue.InputResourceSettlement;
+    pub const RetryCursor = input_queue.RetryCursor;
+    pub const RetryAttachment = input_queue.RetryAttachment;
+    pub const ContinuationIterator = input_queue.ContinuationIterator;
+
+    pub fn takeInputResourceSettlement(self: *Runtime) ?InputResourceSettlement {
+        return input_queue.takeInputResourceSettlement(self);
+    }
+
+    pub fn nextRetryAttachment(self: *const Runtime, cursor: *RetryCursor) ?RetryAttachment {
+        return input_queue.nextRetryAttachment(self, cursor);
+    }
+
+    pub fn dropRetryInput(self: *Runtime, task_id: u64, resource_id: u64, effects: ReleaseEffects) bool {
+        return input_queue.dropRetryInput(self, task_id, resource_id, effects);
+    }
+
+    /// Tasks with a continuation pending; with `gated`, only the ones a
+    /// scheduled occurrence holds back.
+    pub fn continuations(self: *Runtime, gated: bool) ContinuationIterator {
+        return .{ .runtime = self, .gated = gated };
+    }
+
+    pub fn gateScheduledContinuation(self: *Runtime, task_id: u64) void {
+        input_queue.gateScheduledContinuation(self, task_id);
+    }
+
+    pub fn settleScheduledContinuation(self: *Runtime, task_id: u64, confirmation: ScheduleConfirmation) bool {
+        return input_queue.settleScheduledContinuation(self, task_id, confirmation);
+    }
+
+    pub fn takeCommandResult(self: *Runtime) ?run_admission.CommandResult {
+        const result = self.command_result;
+        self.command_result = null;
+        return result;
     }
 
     fn pendingInput(self: *Runtime, task_id: u64, index: usize) ?*InputSubmission {
-        const task = self.find(task_id) orelse return null;
-        if (index >= task.input_submissions.items.len) return null;
-        return &task.input_submissions.items[index];
+        return input_queue.pendingInput(self, task_id, index);
     }
 
-    pub const WaitingInput = struct {
-        input: RunInput,
-        skill_selection: ?task_state.SkillSelection,
-    };
+    pub const WaitingInput = input_queue.WaitingInput;
 
-    /// Borrows only the payload needed by synchronous Run preparation.
-    pub fn borrowWaitingInput(self: *Runtime, task_id: u64, index: usize) ?WaitingInput {
-        const record = self.pendingInput(task_id, index) orelse return null;
-        if (record.state != .waiting) return null;
-        const payload = record.payload orelse return null;
-        return .{ .input = payload.input, .skill_selection = payload.skill_selection };
+    pub const InputResourceDisposition = input_queue.InputResourceDisposition;
+
+    pub fn takeInputResourceAction(self: *Runtime, task_id: u64) @typeInfo(@TypeOf(input_queue.takeInputResourceAction)).@"fn".return_type.? {
+        return input_queue.takeInputResourceAction(self, task_id);
     }
 
-    pub fn beginInputPreparation(self: *Runtime, task_id: u64, index: usize) bool {
-        const record = self.pendingInput(task_id, index) orelse return false;
-        if (record.state != .waiting or record.preparation_attempted) return false;
-        record.preparation_attempted = true;
-        return true;
+    pub fn releaseSubmissionPayload(self: *Runtime, record: *InputSubmission) void {
+        return input_queue.releaseSubmissionPayload(self, record);
     }
 
-    pub const WaitingInputEffects = struct {
-        pub const Failure = struct {
-            reason: SendInputReason,
-            blocking_task_id: ?u64 = null,
-            // Preserve allocation failures behind the product's capacity_reached result.
-            cause: ?anyerror = null,
-        };
-        pub const RunAdmission = union(enum) { admitted: u64, retry, rejected: Failure };
-
-        context: *anyopaque,
-        restore_fn: *const fn (*anyopaque, u64, u64) ?Failure,
-        run_fn: *const fn (*anyopaque, u64, u64, usize) RunAdmission,
-        history_blocked_fn: *const fn (*anyopaque) bool,
-        release: ReleaseEffects,
-    };
-
-    pub const InputQueueEffects = struct {
-        waiting: WaitingInputEffects,
-        projection: ProjectionEffects,
-        operation: OperationEffects,
-        check_workspace_fn: *const fn (*anyopaque, u64, u64) ?SendInputReason,
-        continue_fn: *const fn (*anyopaque, u64) bool,
-        rejection_reason_fn: *const fn (anyerror) SendInputReason,
-        changed_fn: *const fn (*anyopaque) void,
-    };
-
-    pub fn advanceInputQueue(self: *Runtime, shutting_down: bool, effects: InputQueueEffects) void {
-        if (self.advancing_inputs) @panic("Task input advancement reentered");
-        self.advancing_inputs = true;
-        defer self.advancing_inputs = false;
-        const context = effects.waiting.context;
-        for (self.tasks) |entry| {
-            const task = entry orelse continue;
-            const id = task.durable.id;
-            if (shutting_down) {
-                _ = self.cancelWaitingInputs(id, .shutting_down, .all);
-                _ = self.cancelInputContinuation(id, null, .shutting_down);
-                continue;
-            }
-            for (0..effects.operation.limits.max_pending_inputs_per_task + 1) |_| {
-                switch (self.inputAction(id)) {
-                    .none, .wait => break,
-                    .fail => |action| {
-                        self.failWaitingInput(id, action.index, .{ .reason = action.reason, .blocking_task_id = action.blocking_task_id });
-                        effects.changed_fn(context);
-                    },
-                    .continuation => if (!effects.continue_fn(context, id)) break,
-                    .submit => |action| {
-                        if (effects.check_workspace_fn(context, task.durable.workspace_id, task.durable.workspace_epoch)) |reason| {
-                            self.failWaitingInput(id, action.index, .{ .reason = reason });
-                            effects.changed_fn(context);
-                            continue;
-                        }
-                        const receipt = self.submitWaitingInput(id, action.index, action.run_id, effects.operation) catch |err| {
-                            switch (err) {
-                                error.TaskBusy, error.RunChanged, error.RunStopping, error.RunNotReady => break,
-                                else => self.failWaitingInput(id, action.index, .{ .reason = effects.rejection_reason_fn(err), .cause = err }),
-                            }
-                            effects.changed_fn(context);
-                            continue;
-                        };
-                        effects.changed_fn(context);
-                        if (receipt.outcome == .rejected) break;
-                    },
-                    .start => |index| {
-                        if (!self.advanceWaitingInput(id, index, effects.projection, effects.waiting)) break;
-                        effects.changed_fn(context);
-                    },
-                }
-            }
-        }
+    pub fn retainRetryInput(self: *Runtime, record: *InputSubmission) void {
+        return input_queue.retainRetryInput(self, record);
     }
 
-    fn advanceWaitingInput(
-        self: *Runtime,
-        task_id: u64,
-        index: usize,
-        projection: ProjectionEffects,
-        effects: WaitingInputEffects,
-    ) bool {
-        const task = self.find(task_id) orelse return false;
-        if (task.model_intent_prepared or task.approval_change != null or effects.history_blocked_fn(effects.context)) return false;
-        const authority = projection.authority(projectionAuthorityQuery(task));
-        const continuation = self.recoveryProjectionWithAuthority(task, authority).continuation;
-        if (!authority.shutting_down and task_policy.taskLifecycle(task) == .open and
-            (continuation == .available or continuation.unavailable == .execution_rebind_required))
-        {
-            const record = &task.input_submissions.items[index];
-            const recovering = if (authority.model_input_blocker) |reason|
-                reason == .metask_authorization_recovering
-            else
-                false;
-            if (!recovering) record.metask_recovery_epoch = null;
-            if (authority.model_input_blocker) |reason| {
-                if (reason == .models_catalog_loading) return false;
-                if (recovering) {
-                    // Wait for the one renewal attempt underway when this
-                    // message reached the queue head, not every retry after.
-                    const epoch = authority.metask_recovery_epoch orelse 0;
-                    const waited = record.metask_recovery_epoch orelse {
-                        record.metask_recovery_epoch = epoch;
-                        return false;
-                    };
-                    if (waited == epoch) return false;
-                    self.failWaitingInput(task_id, index, .{ .reason = .metask_connection_unavailable });
-                    return true;
-                }
-                self.failWaitingInput(task_id, index, .{ .reason = reason });
-                return true;
-            }
-        }
-        if (authority.shutting_down or task_policy.taskLifecycle(task) != .open or
-            !task_policy.continuationAvailable(continuation))
-        {
-            if (continuation == .unavailable) switch (continuation.unavailable) {
-                .session_recovery_required, .session_recovery_failed, .runtime_unavailable => {
-                    if (self.beginInputPreparation(task_id, index)) {
-                        const failure = effects.restore_fn(effects.context, task_id, task.durable.binding_epoch) orelse return false;
-                        self.failWaitingInput(task_id, index, failure);
-                        return true;
-                    }
-                },
-                else => {},
-            };
-            const reason: SendInputReason = if (continuation == .unavailable) switch (continuation.unavailable) {
-                .session_poisoned => .session_poisoned,
-                .checkpoint_unavailable => .checkpoint_unavailable,
-                .execution_rebind_required => .execution_rebind_required,
-                .workspace_unavailable => .workspace_unavailable,
-                else => .binding_unavailable,
-            } else .binding_unavailable;
-            self.failWaitingInput(task_id, index, .{ .reason = reason });
-            return true;
-        }
-
-        const previous_run = task_policy.runHistoryHighWater(task);
-        const outcome = effects.run_fn(effects.context, task_id, task.durable.binding_epoch, index);
-        // A failed effect may already have published a real Run with a terminal outcome.
-        if (outcome != .admitted) {
-            const latest_run = task_policy.runHistoryHighWater(task);
-            if (latest_run > previous_run) {
-                self.finishWaitingInput(task_id, index, latest_run, null, effects.release);
-                return true;
-            }
-        }
-        switch (outcome) {
-            .admitted => |id| self.finishWaitingInput(task_id, index, id, null, effects.release),
-            .retry => return false,
-            .rejected => |failure| self.failWaitingInput(task_id, index, failure),
-        }
-        return true;
+    pub fn releaseRetryInput(self: *Runtime, task_id: u64, record: *InputSubmission, discard: ?ReleaseEffects) void {
+        return input_queue.releaseRetryInput(self, task_id, record, discard);
     }
 
-    pub fn cancelInputPreparation(self: *Runtime, task_id: u64, effects: OperationEffects) void {
-        const task = self.find(task_id) orelse return;
-        if (task.runtime.restore_job) |job| {
-            job.requestCancellation();
-            _ = effects.executor.cancel(job);
-        }
-    }
-
-    /// Task decides when an original is cancelled or handed to a real Run;
-    /// composition executes that resource action in the attachment owner.
-    pub const InputResourceDisposition = union(enum) { discard, keep_original, retain_for_retry: u64 };
-
-    pub fn settleInputResources(self: *Runtime, context: *anyopaque, settle: *const fn (*anyopaque, u64, u64, InputResourceDisposition) void) void {
-        for (self.tasks) |entry| if (entry) |task| {
-            const id = task.durable.id;
-            while (self.takeInputResourceAction(id)) |action|
-                settle(context, id, action.resource_id, action.disposition);
-        };
-    }
-
-    fn takeInputResourceAction(self: *Runtime, task_id: u64) ?struct { resource_id: u64, disposition: InputResourceDisposition } {
-        const task = self.find(task_id) orelse return null;
-        for (task.input_submissions.items) |*record| {
-            if (record.state == .waiting or record.input != .multimodal) continue;
-            for (record.input.multimodal.attachments) |*item| if (item.resource_id != 0) {
-                const id = item.resource_id;
-                item.resource_id = 0;
-                return .{ .resource_id = id, .disposition = if (record.retry_payload) |retry| .{ .retain_for_retry = retry.attachments[0].resource_id } else .discard };
-            };
-        }
-        for (task.durable.runs) |*entry| if (entry.*) |*run| {
-            if (run.input != .multimodal) continue;
-            for (run.input.multimodal.attachments) |*item| if (item.resource_id != 0) {
-                const id = item.resource_id;
-                item.resource_id = 0;
-                return .{ .resource_id = id, .disposition = .keep_original };
-            };
-        };
-        return null;
-    }
-
-    fn releaseSubmissionPayload(self: *Runtime, record: *InputSubmission) void {
-        if (record.payload) |*payload| {
-            std.debug.assert(payload.bytes.len <= self.pending_input_bytes);
-            self.pending_input_bytes -= payload.bytes.len;
-            payload.deinit(self.allocator);
-            record.payload = null;
-        }
-    }
-
-    fn retainRetryInput(self: *Runtime, record: *InputSubmission) void {
-        const original = record.payload orelse return;
-        var input = original.input;
-        var attachments: [agent.multimodal_input_limits.max_parts]task_state.MultimodalAttachment = undefined;
-        if (input == .multimodal) {
-            for (input.multimodal.attachments, attachments[0..input.multimodal.attachments.len]) |part, *target| {
-                target.* = part;
-                if (part.resource_id != 0) {
-                    target.bytes = &.{};
-                    target.reference = &.{};
-                }
-            }
-            input.multimodal.attachments = attachments[0..input.multimodal.attachments.len];
-        }
-        const retry = task_state.OwnedRunInput.cloneSelected(self.allocator, input, retry_input_budget_bytes - self.retry_input_bytes, original.skill_selection) catch return;
-        self.retry_input_bytes += retry.bytes.len;
-        record.retry_payload = retry;
-    }
-
-    fn releaseRetryInput(self: *Runtime, task_id: u64, record: *InputSubmission, discard: ?ReleaseEffects) void {
-        if (record.retry_payload) |*retry| {
-            if (discard) |effects| if (effects.discard_retry_attachment_fn) |release| {
-                for (retry.attachments) |part| if (part.resource_id != 0) release(effects.context, task_id, part.resource_id);
-            };
-            self.retry_input_bytes -= retry.bytes.len;
-            retry.deinit(self.allocator);
-            record.retry_payload = null;
-        }
-    }
-
-    fn releaseUnsentInput(self: *Runtime, run: *task_state.RunRecord) void {
-        if (run.unsent_input) |*payload| {
-            self.pending_input_bytes -= payload.bytes.len;
-            payload.deinit(self.allocator);
-            run.unsent_input = null;
-            run.noteProjectionChange();
-        }
+    pub fn releaseUnsentInput(self: *Runtime, run: *task_state.RunRecord) void {
+        return input_queue.releaseUnsentInput(self, run);
     }
 
     pub fn refusedRoot(self: *Runtime, task_id: u64, operation_id: []const u8) ?*task_state.RunRecord {
-        const task = self.find(task_id) orelse return null;
-        for (task.durable.runs) |*entry| if (entry.*) |*run| {
-            const root = run.submission orelse continue;
-            if (run.retryableBudgetRefusal() and std.mem.eql(u8, root.operationId(), operation_id)) return run;
-        };
-        return null;
+        return input_queue.refusedRoot(self, task_id, operation_id);
     }
 
     pub fn retrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8) ?*InputSubmission {
-        const task = self.find(task_id) orelse return null;
-        for (task.input_submissions.items) |*record| {
-            if (record.state == .failed and std.mem.eql(u8, record.submission.operationId(), operation_id)) return record;
-        }
-        return null;
+        return input_queue.retrySubmission(self, task_id, operation_id);
     }
 
     pub fn inputRetryBlockedByClose(self: *const Runtime, task_id: u64) bool {
-        const task = self.findConst(task_id) orelse return true;
-        return task.runtime.close_failed or task.runtime.close_requested or task.runtime.hasClosingSession();
+        return input_queue.inputRetryBlockedByClose(self, task_id);
     }
 
     pub fn finishRetrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8, submission: Submission) void {
-        if (self.retrySubmission(task_id, operation_id)) |record| {
-            record.retried_as = submission;
-            self.releaseRetryInput(task_id, record, null);
-            return;
-        }
-        if (self.refusedRoot(task_id, operation_id)) |run| {
-            run.resent_as = submission;
-            self.releaseUnsentInput(run);
-            return;
-        }
-        const record = self.retainedInputRecord(task_id, operation_id).?;
-        record.retried_as = submission;
-        self.releaseAdditionalRetryText(record);
+        return input_queue.finishRetrySubmission(self, task_id, operation_id, submission);
     }
 
     pub fn discardRetrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) bool {
-        if (self.retrySubmission(task_id, operation_id)) |record| {
-            if (record.retry_payload == null) return false;
-            self.releaseRetryInput(task_id, record, effects);
-            return true;
-        }
-        if (self.refusedRoot(task_id, operation_id)) |run| {
-            if (run.unsent_input == null) return false;
-            self.releaseUnsentInput(run);
-            return true;
-        }
-        const record = self.retainedInputRecord(task_id, operation_id) orelse return false;
-        if (record.retry_text == null) return false;
-        self.releaseAdditionalRetryText(record);
-        return true;
-    }
-
-    pub fn pruneRetryInputs(self: *Runtime, effects: ReleaseEffects, available: *const fn (*anyopaque, u64, u64) bool) bool {
-        var changed = false;
-        for (self.tasks) |entry| if (entry) |task| {
-            for (task.input_submissions.items) |*record| {
-                const retry = record.retry_payload orelse continue;
-                for (retry.attachments) |part| {
-                    if (part.resource_id == 0 or available(effects.context, task.durable.id, part.resource_id)) continue;
-                    self.releaseRetryInput(task.durable.id, record, effects);
-                    changed = true;
-                    break;
-                }
-            }
-        };
-        return changed;
+        return input_queue.discardRetrySubmission(self, task_id, operation_id, effects);
     }
 
     pub fn cancelWaitingInputsForShutdown(self: *Runtime) void {
-        for (self.tasks) |entry| if (entry) |task| {
-            _ = self.cancelWaitingInputs(task.durable.id, .shutting_down, .all);
-        };
+        return input_queue.cancelWaitingInputsForShutdown(self);
     }
 
-    /// Which of the waiting batch a retirement leaves alone.
-    pub const WaitingInputScope = union(enum) {
-        all,
-        /// Edited messages waiting for their own rewind. One of them is the
-        /// reason the Run that just ended was stopped, so it waits for its
-        /// turn instead of failing with it.
-        except_rewinds: *const task_state.RunRecord,
-    };
+    pub const WaitingInputScope = input_queue.WaitingInputScope;
 
-    /// Freeze the current batch by changing its records, never a sticky Task flag.
     pub fn cancelWaitingInputs(self: *Runtime, task_id: u64, reason: SendInputReason, scope: WaitingInputScope) bool {
-        const task = self.find(task_id) orelse return false;
-        task.skill_preparation = null;
-        var changed = false;
-        for (task.input_submissions.items) |*record| {
-            switch (scope) {
-                .all => {},
-                .except_rewinds => if (record.rewind_to_position != null) continue,
-            }
-            if (record.state != .waiting) continue;
-            record.state = if (reason == .continuation_cancelled) .cancelled else .failed;
-            record.reason = reason;
-            if (record.state == .failed) self.recordInputFailed(task_id, .{ .reason = reason }, switch (scope) {
-                .all => null,
-                .except_rewinds => |run| run,
-            });
-            self.releaseSubmissionPayload(record);
-            changed = true;
-        }
-        return changed;
+        return input_queue.cancelWaitingInputs(self, task_id, reason, scope);
     }
 
-    fn invalidateSubmissionBoundary(task: *task_state.Task, submission: Submission) void {
-        if (submission.anchor_run_id) |id| if (task_state.findRun(task.durable.runs, id)) |run| {
-            run.process_state_revision +%= 1;
-            run.noteProjectionChange();
-        };
+    pub fn invalidateSubmissionBoundary(task: *task_state.Task, submission: Submission) void {
+        return input_queue.invalidateSubmissionBoundary(task, submission);
     }
 
-    /// An edited message takes the place of every turn after it, so the
-    /// messages the user had queued behind those turns were written for a
-    /// Conversation that is about to go away. They leave the record outright
-    /// instead of being retired in place: a retired message would keep
-    /// standing in a conversation nothing shows any more, and it would hold
-    /// the Task's pending-input budget for a batch that can never run. The
-    /// Renderer hands their text back to the composer as a draft before it
-    /// sends the edit, so nothing the user wrote disappears silently. `keep`
-    /// is the edited message itself, which is driving this.
-    fn dropWaitingInputsExcept(self: *Runtime, task_id: u64, keep: usize, effects: ReleaseEffects) void {
-        const task = self.find(task_id) orelse return;
-        task.skill_preparation = null;
-        var index = task.input_submissions.items.len;
-        while (index > 0) {
-            index -= 1;
-            if (index == keep) continue;
-            if (task.input_submissions.items[index].state != .waiting) continue;
-            var record = task.input_submissions.orderedRemove(index);
-            invalidateSubmissionBoundary(task, record.submission);
-            self.releaseSubmissionPayload(&record);
-            self.releaseRetryInput(task_id, &record, effects);
-            deinitRunInput(self, effects, &record.input);
-            effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
-        }
+    pub fn dropWaitingInputsExcept(self: *Runtime, task_id: u64, keep: usize, effects: ReleaseEffects) void {
+        return input_queue.dropWaitingInputsExcept(self, task_id, keep, effects);
     }
 
     pub fn stopInputs(self: *Runtime, task_id: u64) bool {
-        const task = self.find(task_id) orelse return false;
-        const changed = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
-        const continuation_changed = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
-        if (task.runtime.active_operation == .run) {
-            if (task_state.findRun(task.durable.runs, task.runtime.active_operation.run)) |run|
-                run.input_stop_requested = true;
-        }
-        return changed or continuation_changed;
+        return input_queue.stopInputs(self, task_id);
     }
 
     pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
-        if (cause) |err| if (err == error.OutOfMemory) return .@"error";
-        return switch (reason) {
-            .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
-            .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
-            .session_capacity, .binding_changed, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit => .info,
-            .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .info,
-        };
+        return input_queue.inputFailureLevel(reason, cause);
     }
 
-    pub fn inputFailureOrigin(reason: SendInputReason) log.Origin {
-        return switch (reason) {
-            .session_releasing, .session_capacity, .session_close_failed, .session_poisoned, .binding_changed, .binding_unavailable, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .admission_failed, .rewind_position_rejected, .rewind_failed, .schedule_failed => .internal,
-            .models_catalog_failed => .external_service,
-            .workspace_unavailable, .metask_connection_unavailable => .environment,
-            .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
-            .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .user,
-        };
+    pub fn inputFailureOrigin(reason: SendInputReason, cause: ?anyerror) log.Origin {
+        return input_queue.inputFailureOrigin(reason, cause);
     }
 
-    fn recordInputFailed(self: *Runtime, task_id: u64, failure: WaitingInputEffects.Failure, terminal_run: ?*const task_state.RunRecord) void {
-        const sink = self.log_sink orelse return;
-        const terminal = if (terminal_run) |run| run_logging.classify(run, task_state.productTerminalFacts(run).?, .live) else null;
-        sink.record(if (terminal) |value| value.level else inputFailureLevel(failure.reason, failure.cause), .@"input.failed", .{
-            .task_id = task_id,
-            .run_id = if (terminal_run) |run| @as(?u64, run.id) else null,
-            .reason = failure.reason,
-            .blocking_task_id = failure.blocking_task_id,
-            .origin = if (terminal) |value| value.origin else inputFailureOrigin(failure.reason),
-        });
+    pub fn recordInputWaiting(self: *Runtime, task_id: u64, index: usize, reason: InputWaitReason) void {
+        return input_queue.recordInputWaiting(self, task_id, index, reason);
     }
 
-    pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: WaitingInputEffects.Failure) void {
-        const reason = failure.reason;
-        const blocking_task_id = failure.blocking_task_id;
-        std.debug.assert((reason == .session_close_failed) == (blocking_task_id != null));
-        std.debug.assert(blocking_task_id == null or blocking_task_id.? != 0);
-        const record = self.pendingInput(task_id, index) orelse return;
-        if (record.state != .waiting) return;
-        self.find(task_id).?.skill_preparation = null;
-        record.state = .failed;
-        self.input_failure_changed = true;
-        record.reason = reason;
-        record.blocking_task_id = blocking_task_id;
-        self.recordInputFailed(task_id, failure, null);
-        if (reason != .shutting_down and reason != .continuation_cancelled) self.retainRetryInput(record);
-        self.releaseSubmissionPayload(record);
+    pub fn recordInputFailed(self: *Runtime, task_id: u64, failure: input_queue.InputFailure, terminal_run: ?*const task_state.RunRecord) void {
+        return input_queue.recordInputFailed(self, task_id, failure, terminal_run);
     }
 
-    pub fn takeInputFailureChanges(self: *Runtime) bool {
-        const changed = self.input_failure_changed;
-        self.input_failure_changed = false;
-        return changed;
+    pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: input_queue.InputFailure) void {
+        return input_queue.failWaitingInput(self, task_id, index, failure);
     }
 
-    /// Admission has already installed the real Run; only move correlation here.
     pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u64, input_id: ?u64, effects: ReleaseEffects) void {
-        const task = self.find(task_id) orelse return;
-        if (index >= task.input_submissions.items.len) return;
-        const run = task_state.findRun(task.durable.runs, run_id) orelse return;
-        const record = &task.input_submissions.items[index];
-        if (input_id) |id| {
-            for (run.additional_inputs) |*entry| if (entry.*) |*additional| {
-                if (additional.id == id) additional.submission = record.submission;
-            };
-        } else {
-            invalidateSubmissionBoundary(task, record.submission);
-            run.submission = record.submission;
-            // Messages accepted before the first Run existed keep their
-            // relative position after this root and before its first output.
-            // Earlier failed/cancelled records stay before this root.
-            for (task.input_submissions.items[index + 1 ..]) |*later| {
-                if (later.submission.anchor_run_id == null) {
-                    later.submission.anchor_run_id = run_id;
-                    later.submission.after_output_count = 0;
-                    invalidateSubmissionBoundary(task, later.submission);
-                }
-            }
-        }
-        if (input_id == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal())) {
-            run.unsent_input = record.payload;
-            record.payload = null;
-            // Task history now owns these files. A resend uses the very same
-            // reference and snapshot without transferring the files again.
-            if (run.unsent_input) |*owned| for (owned.attachments) |*part| {
-                part.resource_id = 0;
-            };
-        }
-        self.releaseSubmissionPayload(record);
-        deinitRunInput(self, effects, &record.input);
-        if (input_id == null) effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
-        _ = task.input_submissions.orderedRemove(index);
+        return input_queue.finishWaitingInput(self, task_id, index, run_id, input_id, effects);
     }
 
-    /// Eligibility never depends on checkpoint storage health.
-    pub fn beginSendInputOperation(self: *Runtime, task_id: u64, operation_id: []const u8) RunError!*task_state.SendInputResult {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
-        task.send_input_result = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len) };
-        const result = &task.send_input_result.?;
-        @memcpy(result.operation_id[0..operation_id.len], operation_id);
-        return result;
+    pub fn beginSendInputOperation(self: *Runtime, task_id: u64, operation_id: []const u8) RunError!void {
+        _ = try input_queue.beginSendInputOperation(self, task_id, operation_id);
     }
 
-    /// Immediately targets this Run. Safe history is reserved before the SDK
-    /// effect; neither a rejection nor an uncertain result can schedule work.
     pub fn submitInput(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, text: []const u8, effects: OperationEffects) RunError!void {
-        return self.submitInputImpl(task_id, binding_epoch, run_id, text, effects, null);
+        return input_queue.submitInput(self, task_id, binding_epoch, run_id, text, effects);
     }
 
-    fn submitWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u64, effects: OperationEffects) RunError!SendInputResult {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        const record = self.pendingInput(task_id, index) orelse return error.InvalidInput;
-        const input = (record.payload orelse return error.InvalidInput).input;
-        if (input != .text or record.state != .waiting) return error.UnsupportedInput;
-        _ = try self.beginSendInputOperation(task_id, record.submission.operationId());
-        self.submitInputImpl(task_id, task.durable.binding_epoch, run_id, input.text, effects, index) catch |err| return err;
-        const result = task.send_input_result.?;
-        switch (result.outcome) {
-            .submitted, .unknown => self.finishWaitingInput(task_id, index, run_id, result.input_id, effects.release),
-            .rejected => switch (result.reason orelse .invalid_input) {
-                .run_changed, .run_not_ready, .run_stopping, .too_late, .task_busy => {},
-                else => self.failWaitingInput(task_id, index, .{ .reason = result.reason orelse .invalid_input }),
-            },
-            .started => unreachable,
-        }
-        return result;
+    pub fn submitWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u64, effects: OperationEffects) RunError!SendInputResult {
+        return input_queue.submitWaitingInput(self, task_id, index, run_id, effects);
     }
 
-    fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, text: []const u8, effects: OperationEffects, queued_index: ?usize) RunError!void {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
-        if (self.inputContinuation(task_id) != null) return error.TaskBusy;
-        if (task.read_only_history != null or task.durable.archived or task.runtime.close_requested or task.deletion != .idle) return error.TaskClosing;
-        if (task.approval_change) |change| {
-            if (change.phase == .recovering or change.phase == .outcome_unknown) return error.TaskBusy;
-        }
-        switch (task.runtime.active_operation) {
-            .run => |id| if (id != run_id) return error.RunChanged,
-            else => return error.RunChanged,
-        }
-        const run = task_state.findRun(task.durable.runs, run_id) orelse return error.RunChanged;
-        if (run.input == .skill) return error.UnsupportedInput;
-        if (task.runtime.cancel_requested or run.pending_termination.load(.acquire) != .none) return error.RunStopping;
-        if (task_state.terminalPayload(run) != null) return error.RunChanged;
-        if (run.agent_handoff.load(.acquire) != .running) return error.RunNotReady;
-        var lease = run.execution.?.run_control.tryAcquireLease() orelse return error.RunNotReady;
-        defer lease.deinit();
-        // As above: a Run whose readiness cannot be observed is not ready.
-        const observation = lease.inputObservation() orelse return error.RunNotReady;
-        if (!observation.ready) return error.RunNotReady;
-        if (!std.unicode.utf8ValidateSlice(text) or std.mem.trim(u8, text, " \t\r\n").len == 0) return error.MissingInstruction;
-        const submitted = (run.host_input_bytes orelse 0) +| run.accepted_additional_bytes +| text.len;
-        if (run.durable_budget) |budget| if (submitted > budget.input_cap_bytes) {
-            task.send_input_result.?.reason = .combined_input_too_large;
-            if (queued_index) |index| task.input_submissions.items[index].size_limit = .{ .measured = submitted, .limit = budget.input_cap_bytes };
-            if (self.log_sink) |logger| logger.record(.info, .@"run.budget_limit", .{ .task_id = task_id, .run_id = run_id, .stage = .additional_input, .host_input_bytes = submitted, .input_cap_bytes = budget.input_cap_bytes, .cause = .combined_input_too_large });
-            return;
-        };
-        if (text.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
-        if (run.next_input_id == std.math.maxInt(u64)) return error.ProjectionCapacity;
-        var slot: ?usize = null;
-        for (run.additional_inputs, 0..) |entry, i| if (entry == null) {
-            slot = i;
-            break;
-        };
-        const index = slot orelse return error.ProjectionCapacity;
-        if (queued_index == null and text.len > agent.max_submitted_input_bytes - self.pending_input_bytes)
-            return error.ProjectionCapacity;
-        const raw = if (queued_index) |queued| task.input_submissions.items[queued].payload.?.bytes else try self.allocator.dupe(u8, text);
-        if (queued_index == null) self.pending_input_bytes += raw.len;
-        var raw_owned = queued_index == null;
-        defer if (raw_owned) self.releaseInputPayload(raw);
-        if (queued_index == null) try effects.text.reserveBytes(task_state.additional_input_projection_bytes);
-        errdefer if (queued_index == null) effects.text.releaseBytes(task_state.additional_input_projection_bytes);
-        const projected: ProjectedText = if (queued_index) |queued| .{
-            .value = task.input_submissions.items[queued].input.text.value,
-            .redacted = task.input_submissions.items[queued].input.text.redacted,
-            .truncated = false,
-        } else try effects.text.project(text, effects.limits.max_user_message_bytes, run.redactionSecrets(), 0);
-        const result = &task.send_input_result.?;
-        const id = run.next_input_id;
-        run.next_input_id += 1;
-        var record: task_state.AdditionalInput = .{
-            .id = id,
-            .after_output_count = run.outputPartCount(),
-            .operation_id_len = result.operation_id_len,
-            .text = projected.value,
-            .redacted = projected.redacted,
-            .raw_text = raw,
-        };
-        @memcpy(record.operation_id[0..record.operation_id_len], result.operationId());
-        run.additional_inputs[index] = record;
-        run.input_continuation_binding_epoch = binding_epoch;
-        result.run_id = run_id;
-        switch (lease.submitInput(id, text)) {
-            .accepted => |sequence| {
-                self.noteSearchChange();
-                run.noteProjectionChange();
-                raw_owned = false;
-                if (queued_index) |queued| self.transferQueuedText(task, queued);
-                run.accepted_additional_bytes += text.len;
-                run.additional_inputs[index].?.sequence = sequence;
-                run.input_continuation_cancelled = false;
-                run.input_continuation_failure = null;
-                result.outcome = .submitted;
-                result.input_id = id;
-                result.sequence = sequence;
-            },
-            .unknown => {
-                self.noteSearchChange();
-                run.noteProjectionChange();
-                raw_owned = false;
-                if (queued_index) |queued| self.transferQueuedText(task, queued);
-                run.additional_inputs[index].?.state = .unknown;
-                result.outcome = .unknown;
-                result.input_id = id;
-            },
-            .rejected => |reason| {
-                if (queued_index == null) {
-                    effects.text.discardCandidate(projected.value);
-                    effects.text.releaseBytes(task_state.additional_input_projection_bytes);
-                }
-                run.additional_inputs[index] = null;
-                if (reason == .checkpoint_budget_required) if (self.log_sink) |logger| logger.record(.info, .@"run.budget_limit", .{ .task_id = task_id, .run_id = run_id, .stage = .additional_input, .host_input_bytes = submitted, .status = reason });
-                result.reason = switch (reason) {
-                    .stale_run => .run_changed,
-                    .not_ready => .run_not_ready,
-                    .stopping => .run_stopping,
-                    .unsupported_input => .unsupported_input,
-                    .invalid_input => .invalid_input,
-                    .resource_limit => .resource_limit,
-                    .checkpoint_budget_required => .checkpoint_budget_required,
-                    .too_late => .too_late,
-                    .unavailable => .binding_unavailable,
-                };
-                result.run_id = null;
-            },
-        }
+    pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, text: []const u8, effects: OperationEffects, queued_index: ?usize) RunError!void {
+        return input_queue.submitInputImpl(self, task_id, binding_epoch, run_id, text, effects, queued_index);
     }
 
-    fn transferQueuedText(self: *Runtime, task: *task_state.Task, index: usize) void {
-        const record = &task.input_submissions.items[index];
-        const payload = record.payload.?;
-        std.debug.assert(payload.input == .text and payload.input.text.ptr == payload.bytes.ptr);
-        self.allocator.free(payload.arguments);
-        self.allocator.free(payload.attachments);
-        record.payload = null;
-        // The Run now owns the exact raw buffer, safe projection and charge.
-        record.input = .{ .text = .{ .value = &.{} } };
+    pub fn transferQueuedText(self: *Runtime, task: *task_state.Task, index: usize) void {
+        return input_queue.transferQueuedText(self, task, index);
     }
 
-    fn releaseInputPayload(self: *Runtime, raw: []u8) void {
-        std.debug.assert(self.pending_input_bytes >= raw.len);
-        self.pending_input_bytes -= raw.len;
-        std.crypto.secureZero(u8, raw);
-        self.allocator.free(raw);
+    pub fn releaseInputPayload(self: *Runtime, raw: []u8) void {
+        return input_queue.releaseInputPayload(self, raw);
     }
 
     pub fn discardInputPayloads(self: *Runtime, run: *task_state.RunRecord) void {
-        for (run.additional_inputs) |*entry| if (entry.*) |*record| {
-            if (record.raw_text) |raw| self.releaseInputPayload(raw);
-            record.raw_text = null;
-        };
+        return input_queue.discardInputPayloads(self, run);
     }
 
     pub fn hasInputContinuation(self: *Runtime, task_id: u64) bool {
-        return self.inputContinuation(task_id) != null;
+        return input_queue.hasInputContinuation(self, task_id);
     }
 
     fn inputContinuation(self: *Runtime, task_id: u64) ?*task_state.RunRecord {
-        const task = self.find(task_id) orelse return null;
-        const slot = inputContinuationSlot(task) orelse return null;
-        return &task.durable.runs[slot].?;
+        return input_queue.inputContinuation(self, task_id);
     }
 
-    pub const ScheduleConfirmation = enum { confirmed, pending, failed };
+    pub const ScheduleConfirmation = input_queue.ScheduleConfirmation;
 
-    pub fn gateScheduledContinuations(
-        self: *Runtime,
-        context: *const anyopaque,
-        has_pending: *const fn (*const anyopaque, u64) bool,
-    ) void {
-        for (self.tasks) |entry| {
-            const task = entry orelse continue;
-            const source = self.inputContinuation(task.durable.id) orelse continue;
-            if (has_pending(context, task.durable.id)) source.input_continuation_schedule_gate = true;
-        }
+    pub fn applyMutationImpact(self: *Runtime, task_id: u64, mutation: task_policy.TaskMutation) void {
+        return input_queue.applyMutationImpact(self, task_id, mutation);
     }
 
-    pub fn settleScheduledContinuations(
-        self: *Runtime,
-        context: *const anyopaque,
-        observe: *const fn (*const anyopaque, u64) ScheduleConfirmation,
-    ) bool {
-        var changed = false;
-        for (self.tasks) |entry| {
-            const task = entry orelse continue;
-            const source = self.inputContinuation(task.durable.id) orelse continue;
-            if (!source.input_continuation_schedule_gate) continue;
-            switch (observe(context, task.durable.id)) {
-                .confirmed => source.input_continuation_schedule_gate = false,
-                .pending => {},
-                .failed => changed = self.cancelInputContinuation(task.durable.id, source.id, .schedule_failed) or changed,
-            }
-        }
-        return changed;
+    pub fn retainInputContinuationForResend(self: *Runtime, task_id: u64, reason: SendInputReason) bool {
+        return input_queue.retainInputContinuationForResend(self, task_id, reason);
     }
 
-    /// The single executor for a declared impact. Operations that disturb work
-    /// in progress call this instead of deciding inline what they may destroy.
-    fn applyMutationImpact(self: *Runtime, task_id: u64, mutation: task_policy.TaskMutation) void {
-        switch (task_policy.mutationImpact(mutation).queued_input) {
-            .held, .unaffected => {},
-            .resendable => |reason| _ = self.retainInputContinuationForResend(task_id, reason),
-        }
+    pub fn moveIntoRetryBudget(self: *Runtime, raw: []u8) bool {
+        return input_queue.moveIntoRetryBudget(self, raw);
     }
 
-    /// Retire the queued batch but hand its text to one explicit resend instead
-    /// of destroying it. Bytes move into the shared resend budget; the text is
-    /// never copied, and a batch that does not fit is released as before.
-    fn retainInputContinuationForResend(self: *Runtime, task_id: u64, reason: SendInputReason) bool {
-        const task = self.find(task_id) orelse return false;
-        var changed = false;
-        for (task.durable.runs) |*entry| if (entry.*) |*run| {
-            var has_payload = false;
-            for (run.additional_inputs) |input| if (input) |record| {
-                has_payload = has_payload or record.raw_text != null;
-            };
-            if (!run.input_continuation_pending and !has_payload) continue;
-            run.noteProjectionChange();
-            run.input_continuation_cancelled = true;
-            run.input_continuation_pending = false;
-            run.input_continuation_failure = reason;
-            for (run.additional_inputs) |*input| if (input.*) |*record| {
-                const raw = record.raw_text orelse continue;
-                record.continuation_cancel_reason = reason;
-                record.raw_text = null;
-                if (self.moveIntoRetryBudget(raw)) record.retry_text = raw else self.releaseInputPayload(raw);
-            };
-            changed = true;
-        };
-        if (changed) task.skill_preparation = null;
-        return changed;
+    pub fn releaseAdditionalRetryText(self: *Runtime, record: *task_state.AdditionalInput) void {
+        return input_queue.releaseAdditionalRetryText(self, record);
     }
 
-    fn moveIntoRetryBudget(self: *Runtime, raw: []u8) bool {
-        if (raw.len > retry_input_budget_bytes - self.retry_input_bytes) return false;
-        std.debug.assert(self.pending_input_bytes >= raw.len);
-        self.pending_input_bytes -= raw.len;
-        self.retry_input_bytes += raw.len;
-        return true;
-    }
-
-    fn releaseAdditionalRetryText(self: *Runtime, record: *task_state.AdditionalInput) void {
-        const raw = record.retry_text orelse return;
-        std.debug.assert(self.retry_input_bytes >= raw.len);
-        self.retry_input_bytes -= raw.len;
-        std.crypto.secureZero(u8, raw);
-        self.allocator.free(raw);
-        record.retry_text = null;
-    }
-
-    /// Text a mutation retired and kept for one explicit resend. `text` is
-    /// empty once the resend has been accepted; `retried_as` then identifies it.
-    pub const RetainedInput = struct { text: ?[]const u8, retried_as: ?Submission };
+    pub const RetainedInput = input_queue.RetainedInput;
 
     pub fn retainedInputForRetry(self: *Runtime, task_id: u64, operation_id: []const u8) ?RetainedInput {
-        const record = self.retainedInputRecord(task_id, operation_id) orelse return null;
-        return .{ .text = record.retry_text, .retried_as = record.retried_as };
+        return input_queue.retainedInputForRetry(self, task_id, operation_id);
     }
 
-    /// An accepted resend keeps the record reachable, so a repeated command
-    /// answers with the submission it already produced.
-    fn retainedInputRecord(self: *Runtime, task_id: u64, operation_id: []const u8) ?*task_state.AdditionalInput {
-        const task = self.find(task_id) orelse return null;
-        for (task.durable.runs) |*entry| if (entry.*) |*run| {
-            for (run.additional_inputs) |*input| if (input.*) |*record| {
-                if (record.retry_text == null and record.retried_as == null) continue;
-                if (std.mem.eql(u8, record.operationId(), operation_id)) return record;
-            };
-        };
-        return null;
+    pub fn retainedInputRecord(self: *Runtime, task_id: u64, operation_id: []const u8) ?*task_state.AdditionalInput {
+        return input_queue.retainedInputRecord(self, task_id, operation_id);
     }
 
     pub fn cancelInputContinuation(self: *Runtime, task_id: u64, source_id: ?u64, reason: SendInputReason) bool {
-        const task = self.find(task_id) orelse return false;
-        var changed = false;
-        for (task.durable.runs) |*entry| if (entry.*) |*run| {
-            if (source_id) |id| if (run.id != id) continue;
-            var has_payload = false;
-            for (run.additional_inputs) |input| if (input) |record| {
-                has_payload = has_payload or record.raw_text != null;
-            };
-            if (!run.input_continuation_pending and !has_payload) continue;
-            run.noteProjectionChange();
-            run.input_continuation_cancelled = true;
-            run.input_continuation_pending = false;
-            run.input_continuation_failure = reason;
-            for (run.additional_inputs) |*input| if (input.*) |*record| {
-                if (record.raw_text != null) record.continuation_cancel_reason = reason;
-            };
-            self.discardInputPayloads(run);
-            changed = true;
-        };
-        if (changed) task.skill_preparation = null;
-        return changed;
+        return input_queue.cancelInputContinuation(self, task_id, source_id, reason);
     }
 
     pub fn mergeInputContinuation(self: *Runtime, run: *task_state.RunRecord, max: usize) (std.mem.Allocator.Error || error{ InputContinuationTooLarge, MissingInputPayload })![]u8 {
-        var size: usize = 0;
-        var count: usize = 0;
-        for (run.additional_inputs) |entry| if (entry) |record| {
-            if (record.state != .unadopted or record.continuation_cancel_reason != null) continue;
-            const raw = record.raw_text orelse return error.MissingInputPayload;
-            const separator: usize = if (count == 0) 0 else 2;
-            if (size > max or separator > max - size or raw.len > max - size - separator)
-                return error.InputContinuationTooLarge;
-            size += separator + raw.len;
-            count += 1;
-        };
-        if (count == 0) return error.MissingInputPayload;
-        const merged = try self.allocator.alloc(u8, size);
-        var offset: usize = 0;
-        for (run.additional_inputs) |entry| if (entry) |record| {
-            if (record.state != .unadopted or record.continuation_cancel_reason != null) continue;
-            if (offset != 0) {
-                @memcpy(merged[offset..][0..2], "\n\n");
-                offset += 2;
-            }
-            const raw = record.raw_text.?;
-            @memcpy(merged[offset..][0..raw.len], raw);
-            offset += raw.len;
-        };
-        return merged;
+        return input_queue.mergeInputContinuation(self, run, max);
     }
 
-    pub fn inspectInputContinuation(self: *Runtime, task_id: u64) union(enum) {
-        wait,
-        ended,
-        ready: struct { source_id: u64, binding_epoch: u64 },
-    } {
-        const task = self.find(task_id) orelse return .wait;
-        const source = self.inputContinuation(task_id) orelse return .wait;
-        if (task.runtime.worker_leases.hasLive() or !source.event_stream_finalized or source.input_continuation_schedule_gate) return .wait;
-        switch (source.checkpoint.state.load(.acquire)) {
-            .exporting, .candidate_ready, .failure_ready => return .wait,
-            .settled => if (source.coverage != .covered) {
-                _ = self.cancelInputContinuation(task_id, source.id, .checkpoint_failed);
-                return .ended;
-            },
-            .none => {},
-        }
-        if (source.input_continuation_binding_epoch != task.durable.binding_epoch) {
-            _ = self.cancelInputContinuation(task_id, source.id, .binding_changed);
-            return .ended;
-        }
-        return .{ .ready = .{ .source_id = source.id, .binding_epoch = source.input_continuation_binding_epoch } };
-    }
-
-    pub fn prepareInputContinuation(self: *Runtime, task_id: u64, max_bytes: usize) union(enum) {
-        wait,
-        ended,
-        ready: struct { source_id: u64, binding_epoch: u64, text: []u8 },
-    } {
-        const ready = switch (self.inspectInputContinuation(task_id)) {
-            .wait => return .wait,
-            .ended => return .ended,
-            .ready => |value| value,
-        };
-        const task = self.find(task_id).?;
-        const source = task_state.findRun(task.durable.runs, ready.source_id).?;
-        source.noteProjectionChange();
-        source.input_continuation_pending = false;
-        source.input_continuation_attempted = true;
-        const text = self.mergeInputContinuation(source, max_bytes) catch |err| {
-            task.skill_preparation = null;
-            source.input_continuation_failure = if (err == error.InputContinuationTooLarge) .combined_input_too_large else .resource_limit;
-            self.discardInputPayloads(source);
-            return .ended;
-        };
-        return .{ .ready = .{ .source_id = source.id, .binding_epoch = source.input_continuation_binding_epoch, .text = text } };
-    }
-
-    pub fn finishInputContinuation(self: *Runtime, task_id: u64, source_id: u64, reason: ?SendInputReason) void {
-        const task = self.find(task_id) orelse return;
-        const source = task_state.findRun(task.durable.runs, source_id) orelse return;
-        source.noteProjectionChange();
-        if (reason) |failure| source.input_continuation_failure = failure;
-        self.discardInputPayloads(source);
-    }
-
-    pub fn markInputTransferred(self: *Runtime, task_id: u64, source_id: u64, target_id: ?u64) void {
-        const task = self.find(task_id) orelse unreachable;
-        const run = task_state.findRun(task.durable.runs, source_id) orelse unreachable;
-        run.noteProjectionChange();
-        for (run.additional_inputs) |*entry| if (entry.*) |*record| {
-            if (record.state != .unadopted and record.state != .transferred) continue;
-            if (record.continuation_cancel_reason != null) continue;
-            record.state = if (target_id != null) .transferred else .unadopted;
-            record.transferred_to_run_id = target_id;
-        };
-    }
-
-    pub fn startRun(
+    /// A scheduled occurrence's Task takes its title and starts its Run in
+    /// one Task command. Registered exception (§4.2, PR 2a): Schedule's
+    /// launch still reaches it synchronously until PR 5 makes it two steps.
+    pub fn startOccurrence(
         self: *Runtime,
         task_id: u64,
         expected_binding_epoch: u64,
+        title: []const u8,
+        max_title_bytes: usize,
         input: RunInput,
         trigger: RunTrigger,
         workspace: WorkspaceOrderEffect,
         effects: OperationEffects,
-    ) RunError!PreparedRun {
-        return self.prepareRun(task_id, expected_binding_epoch, input, workspace, effects, .{ .direct = trigger });
+    ) (MutationError || RunError)!PreparedRun {
+        try self.renameTask(task_id, title, max_title_bytes, effects.text);
+        return run_admission.startOccurrenceRun(self, task_id, expected_binding_epoch, input, trigger, workspace, effects);
     }
 
-    pub fn startWaitingRun(self: *Runtime, task_id: u64, index: usize, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        const record = self.pendingInput(task_id, index) orelse return error.InvalidInput;
-        if (record.state != .waiting or record.payload == null) return error.InvalidInput;
-        return self.prepareRun(task_id, task.durable.binding_epoch, effects.prepared_input orelse record.payload.?.input, workspace, effects, .{ .queued = index });
+    const RunTrigger = run_admission.RunTrigger;
+
+    const RunInputOrigin = run_admission.RunInputOrigin;
+
+    pub fn prepareRun(self: *Runtime, task_id: u64, expected_binding_epoch: u64, input: RunInput, workspace: WorkspaceOrderEffect, effects: OperationEffects, origin: RunInputOrigin) RunError!PreparedRun {
+        return run_admission.prepareRun(self, task_id, expected_binding_epoch, input, workspace, effects, origin);
     }
 
-    pub fn startInputContinuation(self: *Runtime, task_id: u64, binding_epoch: u64, source_id: u64, input: RunInput, workspace: WorkspaceOrderEffect, effects: OperationEffects) RunError!PreparedRun {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        const source = task_state.findRun(task.durable.runs, source_id) orelse return error.RunChanged;
-        if (!source.input_continuation_attempted or source.input_continuation_pending or source.input_continuation_cancelled) return error.RunChanged;
-        return self.prepareRun(task_id, binding_epoch, input, workspace, effects, .continuation);
+    pub fn recordCompactFinished(self: *Runtime, task_id: u64, compact: *const task_state.CompactRecord, terminal: *const task_state.CompactTerminalPayload) void {
+        return run_admission.recordCompactFinished(self, task_id, compact, terminal);
     }
 
-    const RunTrigger = enum { user, timer };
-    const RunInputOrigin = union(enum) { direct: RunTrigger, queued: usize, continuation };
-
-    fn prepareRun(
-        self: *Runtime,
-        task_id: u64,
-        expected_binding_epoch: u64,
-        input: RunInput,
-        workspace: WorkspaceOrderEffect,
-        effects: OperationEffects,
-        origin: RunInputOrigin,
-    ) RunError!PreparedRun {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (expected_binding_epoch == 0 or
-            expected_binding_epoch != task.durable.binding_epoch)
-            return error.BindingEpochMismatch;
-        _ = try taskExecutionInput(task);
-        if (origin == .direct and hasWaitingInputs(task)) return error.TaskBusy;
-        if (self.inputContinuation(task_id) != null) return error.TaskBusy;
-        if (task_policy.hasActiveOperation(task) or
-            checkpointMutationPending(task, effects.worker.checkpoint.store_health))
-            return error.TaskBusy;
-        var access = task.runtime.acquireAccess() catch return error.TaskClosing;
-        var access_live = true;
-        errdefer if (access_live) access.deinit();
-        try applyModelIntent(self, task, &access, effects);
-        // The Session is idle and stays so until the Run is prepared: the one
-        // place a changed instruction file reaches this Run and not a later one.
-        const instructions_used = try applyInstructions(self.log_sink, task, &access, effects);
-        const execution = try taskExecutionInput(task);
-        var input_parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
-        var input_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer input_arena.deinit();
-        const image_input = models_contract.declaredFacts(execution.target.model_declarations, execution.target.model).image_input;
-        const agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
-        const input_bytes = try checkInputBudget(self.log_sink, task_id, null, agent_input, effects.limits);
-        const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
-        const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
-        const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
-        var mcp_installation = effects.mcp_installation;
-        if (mcp_installation) |*value| value.task_id = task.durable.id;
-        // The Session is idle here and stays so until the Run is prepared, so
-        // this is the one place where the Conversation this input is about to
-        // enter can be named. Both numbers come from one read.
-        const bounds: ?agent.ConversationBounds = access.conversationBounds() catch null;
-        if (bounds) |observed| if (observed.compact_boundary > task.durable.compact_boundary) {
-            task.durable.compact_boundary = observed.compact_boundary;
-        };
-        const rewind = if (origin == .queued)
-            task.input_submissions.items[origin.queued].rewind_to_position
-        else
-            null;
-        var rewound = false;
-        if (rewind) |position| {
-            const outcome = access.rewindToUserMessage(position) catch |err| switch (err) {
-                // Core quiescence is the one condition Product cannot observe
-                // perfectly from its own facts. Being told to wait is not a
-                // reason to destroy the user's edited message: the queue
-                // treats this as busy and comes back.
-                error.SessionNotIdle => return error.TaskBusy,
-                else => |other| return other,
-            };
-            switch (outcome) {
-                // `unchanged` is the Conversation already ending where the
-                // rerun needs it to: the edited Run's input never reached
-                // Core. Its turns still leave Product history below.
-                .rewound, .unchanged => rewound = true,
-                .refused => |refusal| return switch (refusal.refusal) {
-                    .compacted => error.RewindCompacted,
-                    .invalid_position, .out_of_range, .not_user_message => {
-                        // Product recorded this position itself, from a
-                        // describe taken when the input was submitted. Being
-                        // refused means that record and Core's history
-                        // disagree, so say so with the numbers rather than
-                        // telling the user the edit is unsupported.
-                        if (self.log_sink) |sink| sink.record(.@"error", .@"task.rewind_position_rejected", .{
-                            .task_id = task.durable.id,
-                            .position = position,
-                            .refusal = refusal.refusal,
-                            .source = refusal.source,
-                            .message_count = if (bounds) |observed| observed.message_count else null,
-                            .compact_boundary = if (bounds) |observed| observed.compact_boundary else null,
-                            .origin = log.Origin.internal,
-                        });
-                        return error.RewindPositionRejected;
-                    },
-                },
-            }
-        }
-        // A rewind is only as durable as the Run that performs it, and from
-        // here on any failure leaves no such Run. Poisoning the attachment
-        // closes this Session so the next operation restores the committed
-        // checkpoint, which predates the rewind and puts the dropped turns
-        // back. Product history recorded nothing, so the two agree again.
-        errdefer if (rewound) if (task.runtime.attached()) |attached| {
-            attached.health = .session_poisoned;
-        };
-        var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input) else null;
-        defer if (readers) |*value| value.deinit();
-        const run_id = try access.prepareRunWithReaders(agent_input, image, delivery, mcp_installation, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null);
-        var prepared = true;
-        errdefer if (prepared)
-            task_execution.cancelPreparedRunOrPanic(&access, run_id);
-        if (run_id <= task_policy.runHistoryHighWater(task))
-            return error.CoreCallFailed;
-        const slot = try reserveRun(self, task, input, effects);
-        var record_owned = true;
-        errdefer if (record_owned) discardRun(self, task, slot, effects.release);
-        const run_record = &task.durable.runs[slot].?;
-        run_record.file_readers = readers;
-        readers = null;
-        run_record.id = run_id;
-        run_record.host_input_bytes = input_bytes;
-        run_record.durable_budget = effects.limits.durable_budget;
-        run_record.instructions = instructions_used;
-        run_record.instructions_project_path = try projectInstructionsPath(effects, instructions_used);
-        // A rewind leaves the Conversation ending just below the position it
-        // named, so the input takes that position exactly. Everything from
-        // there on is out of the Conversation, and attributing it to this Run
-        // is what makes the two durable together.
-        run_record.conversation_position = if (rewind) |position| position else if (bounds) |observed|
-            observed.message_count + 1
-        else
-            null;
-        if (rewound) supersedeFrom(self, task, rewind.?, run_id);
-        if (origin == .queued) run_record.submission = task.input_submissions.items[origin.queued].submission;
-        if (effects.image_execution) |owned| {
-            run_record.image_execution = owned.*;
-            owned.* = null;
-        }
-        if (effects.video_execution) |owned| {
-            run_record.video_execution = owned.*;
-            owned.* = null;
-        }
-        if (effects.file_delivery) |owned| {
-            run_record.file_delivery = owned.*;
-            owned.* = null;
-            if (run_record.file_delivery != null) {
-                run_record.execution.?.tracked_outputs = captureTrackedOutputs(self.allocator, task) catch &.{};
-            }
-        }
-
-        var run_lease = task.runtime.worker_leases.acquire() catch return error.TaskBusy;
-        var run_lease_owned = true;
-        errdefer if (run_lease_owned) run_lease.deinit();
-        var checkpoint_lease = task.runtime.worker_leases.acquire() catch return error.TaskBusy;
-        var checkpoint_lease_owned = true;
-        errdefer if (checkpoint_lease_owned) checkpoint_lease.deinit();
-        const job = try std.heap.c_allocator.create(task_execution.RunJob);
-        var job_owned = true;
-        errdefer if (job_owned) job.destroy();
-        job.* = .{
-            .run = run_record,
-            .task_id = task.durable.id,
-            .run_trace = effects.worker.run_trace,
-            .lease = run_lease.take(),
-            .checkpoint_lease = checkpoint_lease.take(),
-            .notifier = effects.worker.notifier,
-            .projector = effects.worker.projector,
-            .completion_factory = effects.worker.completion_factory,
-            .checkpoint = effects.worker.checkpoint,
-        };
-        run_lease_owned = false;
-        checkpoint_lease_owned = false;
-        if (run_record.execution.?.automatic_title.state.load(.acquire) == .pending) {
-            job.title_execution = owned_task_execution.OwnedTaskExecution.cloneTarget(self.allocator, .{
-                .provider_id = execution.target.provider_id,
-                .protocol = execution.target.protocol,
-                .base_url = execution.target.base_url,
-                .model = execution.target.model,
-            }, execution.execution_generation) catch null;
-            if (job.title_execution != null)
-                job.title_credential = task.runtime.execution().?.reader(effects.worker.checkpoint.io) catch null;
-            if (job.title_execution == null or job.title_credential == null)
-                run_record.execution.?.automatic_title.state.store(.ready, .release);
-        }
-        run_record.execution.?.checkpoint_export_context = .{
-            .task_id = task.durable.id,
-            .binding_epoch = task.durable.binding_epoch,
-            .terminal_kind = .run,
-            .terminal_id = run_id,
-            .last_run_id = run_id,
-            .last_compact_id = task_policy.lastConversationCompactId(task),
-            .model = run_record.execution_model,
-        };
-
-        const previous_title = task.durable.title;
-        const previous_title_redacted = task.durable.title_redacted;
-        const provisional_title_applied = applyProvisionalTitle(
-            task,
-            run_record,
-            effects.limits.max_task_title_bytes,
-            effects.text,
-            execution.projectedKey(),
-        );
-        run_record.execution.?.automatic_title.provisional_applied = provisional_title_applied;
-        const previous_active_run_id = task.runtime.active_run_id;
-        const previous_active_operation = task.runtime.active_operation;
-        const previous_recent_order = task.durable.recent_order;
-        const previous_next_recent_order = self.next_recent_order;
-        task.runtime.active_run_id = run_id;
-        task.runtime.active_operation = .{ .run = run_id };
-        task.runtime.cancel_requested = false;
-        // Queued input moved at submission. A timer launch moved at Task creation.
-        if (origin == .direct and origin.direct == .user) task.durable.recent_order = self.takeRecentOrder();
-        workspace.apply();
-        job.access = access.take();
-        access_live = false;
-        prepared = false;
-        job_owned = false;
-        record_owned = false;
-        return .{
-            .runtime = self,
-            .task = task,
-            .slot = slot,
-            .run_id = run_id,
-            .job = job,
-            .workspace = workspace,
-            .effects = cleanRunEffects(effects),
-            .previous_active_run_id = previous_active_run_id,
-            .previous_active_operation = previous_active_operation,
-            .previous_recent_order = previous_recent_order,
-            .previous_next_recent_order = previous_next_recent_order,
-            .previous_title = previous_title,
-            .previous_title_redacted = previous_title_redacted,
-            .provisional_title_applied = provisional_title_applied,
-        };
-    }
-
-    fn recordCompactFinished(self: *Runtime, task_id: u64, compact: *const task_state.CompactRecord, terminal: *const task_state.CompactTerminalPayload) void {
-        const sink = self.log_sink orelse return;
-        const severity: struct { level: log.Level, origin: ?log.Origin } = if (terminal.cause) |cause| switch (cause) {
-            .user_cancel, .account_logout, .session_close, .app_shutdown => .{ .level = .info, .origin = .user },
-            .resource_limit, .agent_failure, .dependency_contract_failure => .{ .level = .@"error", .origin = .internal },
-        } else switch (terminal.phase) {
-            .failed => .{ .level = .@"error", .origin = .unknown },
-            .degraded => .{ .level = .warn, .origin = .unknown },
-            else => .{ .level = .info, .origin = null },
-        };
-        sink.record(severity.level, .@"task.compact_finished", .{
-            .task_id = task_id,
-            .compact_seq = compact.id,
-            .phase = terminal.phase,
-            .cause = terminal.cause,
-            .origin = severity.origin,
-            .before_tokens = terminal.before_context_tokens,
-            .after_tokens = terminal.after_context_tokens,
-            .duration_ms = self.log_clock.elapsed(compact.log_started_ms),
-        });
-    }
-
-    pub fn startCompact(
-        self: *Runtime,
-        task_id: u64,
-        expected_binding_epoch: u64,
-        effects: OperationEffects,
-    ) CompactError!PreparedCompact {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        const after_run_id = try compactAdmission(task, expected_binding_epoch, effects.worker.checkpoint.store_health.load(.acquire));
-        const slot = findEmptyCompact(task.durable.compacts) orelse
-            try growHistory(self.allocator, task_state.CompactRecord, &task.durable.compacts);
-        var access = task.runtime.acquireAccess() catch return error.TaskClosing;
-        var access_live = true;
-        errdefer if (access_live) access.deinit();
-        const operation_id = try access.prepareCompact();
-        var prepared = true;
-        errdefer if (prepared)
-            task_execution.cancelPreparedCompactOrPanic(&access, operation_id);
-        if (operation_id <= task_policy.compactHistoryHighWater(task))
-            return error.CoreCallFailed;
-        const diagnostic = try effects.text.allocateCapacity(
-            effects.limits.max_terminal_diagnostic_bytes,
-        );
-        errdefer effects.text.discardCandidate(diagnostic);
-        const execution = try taskExecutionInput(task);
-        task.durable.compacts[slot] = .{
-            .id = operation_id,
-            .after_run_id = after_run_id,
-            .log_started_ms = if (self.log_sink != null) self.log_clock.now() else null,
-            .terminal_diagnostic = diagnostic,
-            .redaction_secret = execution.projectedKey(),
-        };
-        var record_owned = true;
-        errdefer if (record_owned)
-            discardCompact(self, task, slot, effects.release);
-        const compact = &task.durable.compacts[slot].?;
-        var compact_lease = task.runtime.worker_leases.acquire() catch return error.TaskBusy;
-        var compact_lease_owned = true;
-        errdefer if (compact_lease_owned) compact_lease.deinit();
-        var checkpoint_lease = task.runtime.worker_leases.acquire() catch return error.TaskBusy;
-        var checkpoint_lease_owned = true;
-        errdefer if (checkpoint_lease_owned) checkpoint_lease.deinit();
-        const job = try std.heap.c_allocator.create(task_execution.CompactJob);
-        var job_owned = true;
-        errdefer if (job_owned) job.destroy();
-        job.* = .{
-            .compact = compact,
-            .lease = compact_lease.take(),
-            .checkpoint_lease = checkpoint_lease.take(),
-            .notifier = effects.worker.notifier,
-            .projector = effects.worker.projector,
-            .checkpoint = effects.worker.checkpoint,
-        };
-        compact_lease_owned = false;
-        checkpoint_lease_owned = false;
-        compact.checkpoint_export_context = .{
-            .task_id = task.durable.id,
-            .binding_epoch = task.durable.binding_epoch,
-            .terminal_kind = .compact,
-            .terminal_id = operation_id,
-            .last_run_id = after_run_id,
-            .last_compact_id = operation_id,
-            .model = task.durable.execution_model,
-        };
-        const previous_active_operation = task.runtime.active_operation;
-        task.runtime.active_operation = .{ .compact = operation_id };
-        job.access = access.take();
-        access_live = false;
-        prepared = false;
-        job_owned = false;
-        record_owned = false;
-        return .{
-            .runtime = self,
-            .task = task,
-            .slot = slot,
-            .operation_id = operation_id,
-            .job = job,
-            .effects = effects,
-            .previous_active_operation = previous_active_operation,
-        };
+    pub fn startCompact(self: *Runtime, task_id: u64, expected_binding_epoch: u64, effects: OperationEffects) CompactError!PreparedCompact {
+        return run_admission.startCompact(self, task_id, expected_binding_epoch, effects);
     }
 
     /// Walks every Task with an operation underway, once each; stopping the
@@ -4254,7 +3286,7 @@ pub const Runtime = struct {
         switch (task.runtime.active_operation) {
             .run => |id| _ = try self.cancelRun(task_id, id, .user_cancel, effects),
             .compact => |id| _ = try self.cancelCompact(task_id, id, .user_cancel, effects),
-            .restore => self.cancelInputPreparation(task_id, effects),
+            .restore => input_queue.cancelInputPreparation(self, task_id, effects),
             .none => {},
         }
     }
@@ -4287,7 +3319,7 @@ pub const Runtime = struct {
 
     fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) void {
         const sink = self.log_sink orelse return;
-        const Choice = enum { allow_once, allow_session, deny_once, deny_session, cancelled };
+        const Choice = enum { allow_once, allow_session, deny_once, deny_session, cancelled, unanswered };
         sink.record(.info, .@"permission.answered", .{
             .task_id = task_id,
             .run_id = record.run_id,
@@ -4298,8 +3330,130 @@ pub const Runtime = struct {
                 .denied => .deny_once,
                 .denied_session => .deny_session,
                 .cancelled => .cancelled,
+                .unanswered => .unanswered,
             }),
             .tool_namespace = record.log_namespace,
+            .grant_id = record.grant_id,
+        });
+    }
+
+    const PolicyAnswer = enum {
+        /// A person or the reviewer decides.
+        unanswered,
+        /// Answered without a history record: a routine read, or a fetch in
+        /// full access, which AgentCore alone would have allowed.
+        answered,
+        /// Answered, and the history records why.
+        recorded,
+    };
+
+    /// Answers the request Product is adopting when MetaWork's own decision
+    /// settles it without a person: a routine read, a hard limit, a host the
+    /// user wrote, or an answer this Task remembered. Core receives
+    /// allow_once or deny_once and the history records every source but a
+    /// routine one. Every other outcome, and every failure here, leaves the
+    /// request to the reviewer or the card; one MetaWork keeps from the
+    /// reviewer is settled to a person at once.
+    fn answerFromPolicy(
+        self: *Runtime,
+        task: *task_state.Task,
+        access: *task_agent_session.Access,
+        observation: agent.SessionPort.PendingUiObservation,
+    ) PolicyAnswer {
+        // A Task changing approval mode, stopping or closing decides by hand;
+        // a request raised under the previous policy also stays a person's.
+        if (task.approval_change != null or task.runtime.cancel_requested or
+            task.runtime.close_requested or task.deletion != .idle or
+            task.runtime.active_run_id != observation.run_id)
+            return .unanswered;
+        const run = task_state.findRun(task.durable.runs, observation.run_id) orelse return .unanswered;
+        if (run.prior_policy_request_id == observation.request_id or
+            task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none)
+            return .unanswered;
+        var pending = access.copyPendingUiRequest(self.allocator) catch return .unanswered;
+        defer {
+            std.crypto.secureZero(u8, pending.json);
+            pending.deinit();
+        }
+        if (pending.run_id != observation.run_id or pending.request_id != observation.request_id) return .unanswered;
+        var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch return .unanswered;
+        defer {
+            std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
+            parsed.deinit();
+        }
+        const request = parsed.value();
+        if (request.run_id != observation.run_id) return .unanswered;
+        const input = self.allocator.create(PolicyInput) catch return .unanswered;
+        defer self.allocator.destroy(input);
+        input.* = .{};
+        const outcome = input.decide(self, task, request, pending.facts) catch return .unanswered;
+        const Answer = struct { choice: agent.PermissionChoice, state: task_state.UiRecordState, source: permission_decision.Source };
+        const answer: Answer = switch (outcome) {
+            .ask => |ask| {
+                // Settled at once so the card shows its reason; review
+                // preparation decides again whatever happens here.
+                if (!ask.reviewable and reviewTaskEligible(task)) {
+                    const previous_approval_order = task.pendingApprovalOrder(run.id);
+                    task.runtime.permission_review.settle(observation.request_id, .{ .cause = policyHandoffCause(ask) });
+                    notePendingApprovalGroupChange(task, previous_approval_order);
+                }
+                return .unanswered;
+            },
+            .allow => |source| .{ .choice = .allow_once, .state = .allowed_once, .source = source },
+            .deny => |source| .{ .choice = .deny_once, .state = .denied, .source = source },
+        };
+        if (std.mem.indexOfScalar(agent.PermissionChoice, request.responses, answer.choice) == null) return .unanswered;
+        const basis = policyBasis(answer.source) orelse {
+            access.respondPermission(observation.run_id, observation.request_id, answer.choice) catch return .unanswered;
+            self.recordPolicyAnswer(task.durable.id, observation, request.tool.namespace, answer.choice, null, null);
+            return .answered;
+        };
+        ensureUiHistory(self.allocator, task) catch return .unanswered;
+        var record = task_state.UiRecord{
+            .request_id = observation.request_id,
+            .run_id = observation.run_id,
+            .kind = .permission,
+            .state = answer.state,
+            .answered_by = .policy,
+            .grant_id = sourceGrant(answer.source),
+            .policy_basis = basis,
+        };
+        fillUiRecord(&record, request, run.redactionSecrets());
+        access.respondPermission(observation.run_id, observation.request_id, answer.choice) catch return .unanswered;
+        // Classified as new by the caller in this same pass.
+        const inserted = pushUiRecord(task, record);
+        std.debug.assert(inserted == .inserted);
+        self.recordPolicyAnswer(task.durable.id, observation, request.tool.namespace, answer.choice, basis, record.grant_id);
+        return .recorded;
+    }
+
+    /// One policy answer, with how long the request waited from the moment
+    /// the Agent raised it: the callback, the link and Product's main thread.
+    fn recordPolicyAnswer(
+        self: *Runtime,
+        task_id: u64,
+        observation: agent.SessionPort.PendingUiObservation,
+        namespace: agent.PermissionToolNamespace,
+        choice: agent.PermissionChoice,
+        basis: ?task_state.UiRecord.PolicyBasis,
+        grant_id: ?u64,
+    ) void {
+        const sink = self.log_sink orelse return;
+        const latency_ms: ?u64 = if (observation.raised_boot_ms == 0) null else if (self.log_clock.now()) |now| now -| observation.raised_boot_ms else null;
+        const Basis = enum { routine, grant, hard_limit, user_named_host };
+        sink.record(if (basis == null) .debug else .info, .@"permission.answered", .{
+            .task_id = task_id,
+            .run_id = observation.run_id,
+            .answered_by = .policy,
+            .choice = choice,
+            .tool_namespace = namespace,
+            .policy_basis = if (basis) |value| switch (value) {
+                .grant => Basis.grant,
+                .hard_limit => Basis.hard_limit,
+                .user_named_host => Basis.user_named_host,
+            } else Basis.routine,
+            .grant_id = grant_id,
+            .latency_ms = latency_ms,
         });
     }
 
@@ -4341,7 +3495,7 @@ pub const Runtime = struct {
             task.runtime.cancel_requested = identity_collision;
             return true;
         }
-        const stopping = dispatchStops(dispatch, .pending_stops);
+        const stopping = dispatchStops(dispatch);
         if (!stopping) return continuation_cancelled;
         task.runtime.permission_review.invalidate();
         if (record) |value| switch (pushUiRecord(task, value)) {
@@ -4354,12 +3508,16 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// `remember_text` is the projection a card is drawn with; a remembered
+    /// allow is checked against it. Null for an answer that remembers
+    /// nothing, and then a remembered allow is refused.
     pub fn respondUi(
         self: *Runtime,
         task_id: u64,
         run_id: u64,
         request_id: u64,
         response: UiResponse,
+        remember_text: ?task_view.TextProjection,
     ) ControlError!PreparedUiResponse {
         const task = self.find(task_id) orelse return error.UnknownTask;
         const run_record = task_state.findRun(task.durable.runs, run_id) orelse
@@ -4370,6 +3528,7 @@ pub const Runtime = struct {
             return error.NoPendingUiRequest;
         if (pending.run_id != run_id or pending.request_id != request_id)
             return error.StaleUiResponse;
+        var grant: ?task_state.PermissionGrant = null;
         const record = try prepareUiRecord(
             self,
             task,
@@ -4378,8 +3537,12 @@ pub const Runtime = struct {
             request_id,
             response,
             run_record.redactionSecrets(),
+            &grant,
+            remember_text,
         );
+        defer if (grant) |value| self.allocator.free(value.key);
         try ensureUiHistory(self.allocator, task);
+        if (grant != null) try task.durable.permission_grants.items.ensureUnusedCapacity(self.allocator, 1);
         const history_slot = task.durable.ui_history_next;
         const previous_history_record = task.durable.ui_history[history_slot];
         const previous_history_next = task.durable.ui_history_next;
@@ -4396,6 +3559,18 @@ pub const Runtime = struct {
                 failUiRequestIdentityCollision(task, &access, run_id);
                 return error.UiRequestIdentityCollision;
             },
+        }
+        // Installed with the history record it belongs to, so the next
+        // request of this Run already sees it; rollback removes both.
+        const grant_installed = insertion == .inserted and grant != null;
+        if (grant_installed) {
+            const grants = &task.durable.permission_grants;
+            var value = grant.?;
+            grant = null;
+            value.id = grants.next_id;
+            grants.next_id += 1;
+            grants.items.appendAssumeCapacity(value);
+            task.durable.ui_history[history_slot].?.grant_id = value.id;
         }
         return .{
             .runtime = self,
@@ -4414,6 +3589,7 @@ pub const Runtime = struct {
             .previous_pending_order = previous_pending_order,
             .previous_activity_order = previous_activity_order,
             .history_inserted = insertion == .inserted,
+            .grant_installed = grant_installed,
         };
     }
 
@@ -4447,7 +3623,9 @@ pub const Runtime = struct {
         }
         task.runtime.permission_review.invalidate();
         const review = &task.runtime.permission_review;
-        review.observation = .{ .started_ms = if (self.log_sink != null) self.log_clock.now() else null };
+        // Timed whether or not anything is logged: the record keeps how long
+        // the review took, and the card shows it while it runs.
+        review.observation = .{ .started_ms = self.log_clock.now(), .started_unix_ms = self.log_clock.nowUnixMs() };
         errdefer |err| {
             const cause: ReviewState.Cause = switch (@as(anyerror, err)) {
                 error.ReviewInputLimit, error.ReviewIntentUnavailable, error.WriteFailed => .context_incomplete,
@@ -4455,7 +3633,7 @@ pub const Runtime = struct {
                 else => .unavailable,
             };
             self.recordReview(task_id, run.id, review.observation, .{ .outcome = if (review.phase == .reviewing) .failed else .not_started, .cause = cause });
-            review.settle(observation.request_id, .{ .cause = cause });
+            review.settle(observation.request_id, .{ .cause = cause, .duration_ms = self.log_clock.elapsed(review.observation.started_ms) });
         }
         var pending = try access.copyPendingUiRequest(self.allocator);
         defer {
@@ -4471,6 +3649,22 @@ pub const Runtime = struct {
         const request = parsed.value();
         if (request.run_id != run.id or classifyUiRecordIdentity(task.durable.ui_history, run.id, pending.request_id) != .inserted)
             return null;
+        // MetaWork's own decision keeps a sensitive or unverifiable request
+        // from the reviewer, whether or not adoption could settle it (an
+        // approval change, a Task not yet reviewable, a failure there).
+        // Deciding fails closed: the error above settles it to a person.
+        {
+            const input = try self.allocator.create(PolicyInput);
+            defer self.allocator.destroy(input);
+            input.* = .{};
+            switch (try input.decide(self, task, request, pending.facts)) {
+                .ask => |ask| if (!ask.reviewable) {
+                    review.settle(observation.request_id, .{ .cause = policyHandoffCause(ask) });
+                    return null;
+                },
+                .allow, .deny => {},
+            }
+        }
         const identity = reviewIdentity(task, run, pending.request_id, request.policy_generation);
         task.runtime.permission_review.identity = identity;
         task.runtime.permission_review.phase = .reviewing;
@@ -4572,7 +3766,9 @@ pub const Runtime = struct {
         if (!task.runtime.permission_review.matches(identity)) return false;
         const observation = task.runtime.permission_review.observation;
         const previous_approval_order = task.pendingApprovalOrder(identity.run_id);
-        task.runtime.permission_review.settle(identity.request_id, explanation);
+        var measured = explanation;
+        if (measured.duration_ms == null) measured.duration_ms = self.log_clock.elapsed(observation.started_ms);
+        task.runtime.permission_review.settle(identity.request_id, measured);
         notePendingApprovalGroupChange(task, previous_approval_order);
         self.recordReview(identity.task_id, identity.run_id, observation, .{
             .outcome = switch (explanation.cause) {
@@ -4601,7 +3797,9 @@ pub const Runtime = struct {
         if (!reviewTaskEligible(task) or !task.runtime.permission_review.matches(identity)) return false;
         const observation = task.runtime.permission_review.observation;
         var sub_reason: ReviewSubReason = .stale_request;
-        defer _ = self.settleReview(identity, .{}, sub_reason, null);
+        // Once the model replied its usage is known, whatever happens next.
+        var spent: ?ReviewState.Usage = null;
+        defer _ = self.settleReview(identity, .{ .usage = spent }, sub_reason, null);
         if (task.runtime.active_run_id != identity.run_id) return false;
         const run = task_state.findRun(task.durable.runs, identity.run_id) orelse return false;
         if (!std.meta.eql(identity, reviewIdentity(task, run, identity.request_id, identity.policy_generation)) or
@@ -4623,16 +3821,17 @@ pub const Runtime = struct {
                     .invalid_input, .input_limit => .context_incomplete,
                     .out_of_memory => .capacity,
                     else => .unavailable,
-                } }, null, status);
+                }, .usage = if (failure.usage()) |used| reviewUsage(used) else null }, null, status);
                 return false;
             },
             .suggestion => |value| value,
         };
+        spent = reviewUsage(suggestion.usage);
         const choice: ?PermissionChoice = switch (suggestion.decision) {
             .needs_user => null,
             .allow_once => blk: {
                 if (hasWaitingInputs(task) or inputBlocksAutomaticAllow(run)) {
-                    _ = self.finishPermissionReview(identity, .{ .cause = .input_changed });
+                    _ = self.finishPermissionReview(identity, .{ .cause = .input_changed, .usage = spent });
                     return false;
                 }
                 break :blk .allow_once;
@@ -4689,17 +3888,26 @@ pub const Runtime = struct {
             sub_reason = .invalid_reason;
             return false;
         }
-        const rejection_limit = suggestion.decision == .deny and
+        // In an unattended Run the reviewer never denies on its own: a step
+        // it would refuse goes to a person, with its reason, who may still
+        // be there. Nobody answering ends it as unanswered, not as denied.
+        const unattended = run.permission_interaction == .noninteractive;
+        const rejection_limit = !unattended and suggestion.decision == .deny and
             task.runtime.permission_review.consecutive_denials >= task_attachment.PermissionReviewState.rejection_limit - 1;
-        if (choice == null or rejection_limit) {
-            _ = self.finishPermissionReview(identity, .{ .cause = if (rejection_limit) .rejection_limit else .reviewer_concern, .reason = projected.value });
+        if (choice == null or rejection_limit or (unattended and suggestion.decision == .deny)) {
+            _ = self.finishPermissionReview(identity, .{ .cause = if (rejection_limit) .rejection_limit else .reviewer_concern, .reason = projected.value, .usage = spent });
             return false;
         }
-        var audit = task_attachment.PermissionReviewState.Audit{ .outcome = if (suggestion.decision == .deny) .deny else .allow_once };
+        var audit = task_attachment.PermissionReviewState.Audit{
+            .outcome = if (suggestion.decision == .deny) .deny else .allow_once,
+            .duration_ms = self.log_clock.elapsed(observation.started_ms),
+            .usage = spent,
+        };
         @memcpy(audit.reason[0..projected.value.len], projected.value);
         audit.reason_len = projected.value.len;
         task.runtime.permission_review.audit = audit;
-        var prepared = self.respondUi(identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? }) catch |err| {
+        // The reviewer answers once only: nothing is remembered.
+        var prepared = self.respondUi(identity.task_id, identity.run_id, identity.request_id, .{ .permission = choice.? }, null) catch |err| {
             sub_reason = switch (err) {
                 error.StaleUiResponse, error.NoPendingUiRequest => .stale_request,
                 else => .response_failed,
@@ -4826,7 +4034,7 @@ pub const Runtime = struct {
     /// Pressure release uses the ordinary close owner, but never cancels work.
     /// The caller retries admission after completion; no operation is replayed.
     pub fn releaseIdleSession(self: *Runtime, except_task_id: ?u64, notifier: task_execution.Notifier) (agent.Error || std.mem.Allocator.Error || std.Thread.SpawnError)!bool {
-        if (self.pendingSessionCloseTask() != null) return false;
+        if (self.sessionCloseBlockers().closing != null) return false;
         var candidate: ?*task_state.Task = null;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
@@ -4950,6 +4158,11 @@ pub const Runtime = struct {
         return self.findConst(task_id) != null;
     }
 
+    /// Every Task's id, in no particular order.
+    pub fn appendTaskIds(self: *const Runtime, allocator: std.mem.Allocator, out: *std.ArrayList(u64)) std.mem.Allocator.Error!void {
+        for (self.tasks) |entry| if (entry) |task| try out.append(allocator, task.durable.id);
+    }
+
     pub fn workspaceFileTaskMatches(self: *const Runtime, task_id: u64, workspace_id: u64) bool {
         const task = self.findConst(task_id) orelse return false;
         return task.deletion == .idle and !task.runtime.close_requested and task.durable.workspace_id == workspace_id;
@@ -4961,8 +4174,11 @@ pub const Runtime = struct {
         validate_binding: bool,
     } {
         const task = self.findConst(task_id) orelse return error.UnknownTask;
-        if (task.durable.archived or task.read_only_history != null or task.deletion != .idle or
-            task.runtime.close_failed or task.runtime.close_requested or task.runtime.hasClosingSession()) return error.TaskClosing;
+        if (task.durable.archived or task.read_only_history != null or task.deletion != .idle) return error.TaskClosing;
+        switch (sessionState(task)) {
+            .closing, .close_failed => return error.TaskClosing,
+            .none, .live => {},
+        }
         const attached = task.runtime.attachedConst();
         if (attached) |value| if (value.health != .available) return error.TaskClosing;
         return .{
@@ -5133,14 +4349,7 @@ pub const Runtime = struct {
     pub const CredentialOrigin = enum { delivery, admission };
 
     /// What Control observed for one plan. None of it is a credential.
-    pub const BindingFacts = struct {
-        authorized: bool = true,
-        /// Account's current generation; zero when no Account governs the use.
-        credential_generation: u64 = 0,
-        target: ?models_contract.TargetFacts = null,
-        /// The installed binding may go on without resolving its target.
-        installed_available: bool = false,
-    };
+    pub const BindingFacts = protocol.BindingFacts;
 
     pub const BindingPlan = union(enum) {
         keep,
@@ -5213,9 +4422,9 @@ pub const Runtime = struct {
     /// What the Task's live Session carries of the user's instructions, and
     /// the observation it was installed from. Null without a live Session or
     /// before its first Run.
-    pub fn installedInstructions(self: *Runtime, task_id: u64) ?product_instructions.Installed {
-        const task = self.find(task_id) orelse return null;
-        const attached = task.runtime.attached() orelse return null;
+    pub fn installedInstructions(self: *const Runtime, task_id: u64) ?product_instructions.Installed {
+        const task = self.findConst(task_id) orelse return null;
+        const attached = task.runtime.attachedConst() orelse return null;
         return attached.instructions;
     }
 
@@ -5690,7 +4899,30 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn catalogBindingMatches(self: *Runtime, task_id: u64, current: product_skill.catalog.CatalogProjection, lease: *agent.CatalogLease, grants: []const []const u8) bool {
+    /// Put the offered catalog in place of the Task's pinned one, unless
+    /// the Task already holds it with these grants: then null. The Task
+    /// keeps its own copy of the offered snapshot.
+    pub fn installCatalog(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+        offer: protocol.CatalogOffer,
+    ) (CatalogRefreshError || agent.Error || product_skill.catalog.Error)!?protocol.CatalogInstalled {
+        if (self.catalogBindingMatches(task_id, offer.snapshot.view(), offer.lease, offer.granted_skill_ids)) return null;
+        var replacement = try offer.snapshot.clone(self.allocator, offer.limits, offer.available_projection_bytes);
+        errdefer replacement.deinit();
+        const charged_bytes = replacement.projected_bytes;
+        const released_bytes = try self.installCatalogRefresh(
+            task_id,
+            expected_binding_epoch,
+            offer.lease,
+            offer.granted_skill_ids,
+            &replacement,
+        );
+        return .{ .released_bytes = released_bytes, .charged_bytes = charged_bytes };
+    }
+
+    fn catalogBindingMatches(self: *Runtime, task_id: u64, current: product_skill.catalog.CatalogProjection, lease: *agent.CatalogLease, grants: []const []const u8) bool {
         const task = self.find(task_id) orelse return false;
         if (task.skills_unavailable) return false;
         const pinned = task.runtime.pinnedCatalogConst() orelse return false;
@@ -5701,7 +4933,7 @@ pub const Runtime = struct {
     }
 
     /// On success takes `replacement`; on failure the caller retains it.
-    pub fn installCatalogRefresh(
+    fn installCatalogRefresh(
         self: *Runtime,
         task_id: u64,
         expected_binding_epoch: u64,
@@ -5809,6 +5041,7 @@ pub const Runtime = struct {
     pub fn setProject(self: *Runtime, task_id: u64, project_id: ?u64) MutationError!bool {
         const task = self.find(task_id) orelse return error.UnknownTask;
         if (task.read_only_history != null) return error.TaskReadOnly;
+        if (task.durable.archived) return error.TaskBusy;
         if (task.deletion == .deleting or task.runtime.close_requested) return error.TaskBusy;
         if (task.durable.project_id == project_id) return false;
         task.durable.project_id = project_id;
@@ -5861,6 +5094,7 @@ pub const Runtime = struct {
         };
         if (task.durable.archived == archived) return false;
         task.durable.archived = archived;
+        self.noteSearchChange();
         if (archived) {
             _ = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
             _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
@@ -5881,8 +5115,7 @@ pub const Runtime = struct {
         const task = self.find(task_id) orelse return error.UnknownTask;
         if (delegated) {
             if (self.permission_reviews_closed) return error.TaskBusy;
-            if (task.durable.permission_profile != .approval_required or
-                task.durable.permission_interaction != .interactive)
+            if (task.durable.permission_profile != .approval_required)
                 return error.UnsupportedPermissionProfile;
             if (task.durable.archived or task.deletion != .idle or
                 task.runtime.close_requested or !task.runtime.hasAttachedSession())
@@ -6008,10 +5241,6 @@ pub const Runtime = struct {
             task.read_only_history == null;
     }
 
-    pub fn isAdvancingInputs(self: *const Runtime) bool {
-        return self.advancing_inputs;
-    }
-
     pub const DeletionStart = union(enum) { unchanged, requested, stop_failed: ControlError };
 
     pub fn beginDeletion(self: *Runtime, task_id: u64, effects: OperationEffects) DeletionError!DeletionStart {
@@ -6021,13 +5250,6 @@ pub const Runtime = struct {
             return .{ .stop_failed = err };
         };
         return .requested;
-    }
-
-    pub fn sessionReleaseFailureTaskId(self: *const Runtime) ?u64 {
-        for (self.tasks) |entry| if (entry) |task| {
-            if (task.runtime.close_failed and task.runtime.liveConst() != null) return task.durable.id;
-        };
-        return null;
     }
 
     fn requestDeletion(self: *Runtime, task_id: u64) DeletionError!bool {
@@ -6067,9 +5289,7 @@ pub const Runtime = struct {
                     task.runtime.worker_leases.hasLive(),
                 // A requested close may still be waiting for worker leases;
                 // deletion must not issue a second detach in that interval.
-                .close_operation_running = task.runtime.close_requested or
-                    task.runtime.close_completion.load(.acquire) == .running or
-                    task.runtime.close_thread != null,
+                .close_operation_running = sessionState(task) == .closing,
                 .unfinalized_terminal_events = task_state.hasUnfinalizedTerminalEvents(task),
                 .session = session,
                 .has_live_workers = task.runtime.worker_leases.hasLive(),
@@ -6099,9 +5319,11 @@ pub const Runtime = struct {
                     switch (commit) {
                         .committed => {
                             if (effects.task_deleted_fn) |deleted| deleted(effects.context, task_id);
-                            effects.deleteCheckpointTask(task_id);
-                            effects.deleteFileChangeTask(task_id);
-                            effects.deleteAttachmentTask(task_id);
+                            if (self.ownsTaskStorage(task_id)) {
+                                effects.deleteCheckpointTask(task_id);
+                                effects.deleteFileChangeTask(task_id);
+                                effects.deleteAttachmentTask(task_id);
+                            }
                             deinitTask(self, removed, effects.release);
                             self.allocator.destroy(removed);
                             self.noteSearchChange();
@@ -6186,9 +5408,214 @@ pub const Runtime = struct {
         return .{
             .outcome = terminal.outcome,
             .cause = terminal.cause,
-            .permission_required = terminal.cause == .permission_required,
-            .permission_profile = run.permission_profile,
+            .unapproved_steps = hasUnansweredRecord(task, run.id),
         };
+    }
+
+    /// Whether this Task's active Run is a scheduled occurrence's Run with an
+    /// approval request pending, with the reviewer or with a person. What
+    /// Schedule asks when the plan is due again: it then registers that
+    /// fact rather than skip the due point.
+    pub fn awaitingUnattendedApproval(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        _ = activeUnattendedRunConst(task) orelse return false;
+        return task.runtime.pending_ui_request_id != 0;
+    }
+
+    /// Whether this Task's active Run is a scheduled occurrence's Run whose
+    /// approval request waits on a person now (not on the reviewer).
+    pub fn unattendedWaitingOnUser(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        _ = activeUnattendedRunConst(task) orelse return false;
+        return announceableApprovalRequestId(task) != null;
+    }
+
+    /// Whether this Task's active Run is still its occurrence's own Run, the
+    /// one nobody may be watching. False once the user's own Run is the
+    /// active one, and for every Task a schedule did not create.
+    pub fn unattendedRunActive(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return activeUnattendedRunConst(task) != null;
+    }
+
+    /// When this Task's unattended wait on a person reaches its limit, by
+    /// the wall clock. Null when no such wait is being timed.
+    pub fn unattendedWaitExpiry(self: *const Runtime, task_id: u64) ?u64 {
+        const task = self.findConst(task_id) orelse return null;
+        const wait = task.unattended_wait orelse return null;
+        return wait.since_unix_ms +| unattended_wait_limit_ms;
+    }
+
+    /// The earliest moment a lifecycle pass must run for an unattended
+    /// wait: a wait's limit, or the retry of a release that failed. Null
+    /// when none waits.
+    pub fn earliestUnattendedExpiry(self: *const Runtime) ?u64 {
+        var earliest: ?u64 = null;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const wait = task.unattended_wait orelse continue;
+            const at = unattendedWaitDue(wait);
+            earliest = if (earliest) |value| @min(value, at) else at;
+        }
+        return earliest;
+    }
+
+    /// Starts the clock on each unattended request that waits on a person
+    /// now and has none yet: one adopted this pass, or one the reviewer
+    /// just handed over. Time with the reviewer never counts. Whether any
+    /// clock started (a card now shows its deadline).
+    pub fn startUnattendedWaits(self: *Runtime, now_unix_ms: ?u64) bool {
+        var changed = false;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const run = activeUnattendedRun(task) orelse continue;
+            if (task.successor_due_run_id == run.id) continue;
+            const request_id = announceableApprovalRequestId(task) orelse continue;
+            if (task.unattended_wait) |wait|
+                if (wait.run_id == run.id and wait.request_id == request_id) continue;
+            // Without the wall clock nothing can be timed; the next pass
+            // that has it starts the clock.
+            const now = now_unix_ms orelse continue;
+            task.unattended_wait = .{ .run_id = run.id, .request_id = request_id, .since_unix_ms = now };
+            run.noteProjectionChange();
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// Takes, by value, when each running scheduled Task's plan is due
+    /// again (Control reads it from Schedule, and only while Schedule would
+    /// really fire it). Whether a waiting card's deadline changed.
+    pub fn notePlanDues(self: *Runtime, dues: []const PlanDue) bool {
+        var changed = false;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            var next: ?u64 = null;
+            for (dues) |due| if (due.task_id == task.durable.id) {
+                next = due.due_unix_ms;
+                break;
+            };
+            if (next == task.plan_due_unix_ms) continue;
+            task.plan_due_unix_ms = next;
+            const wait = task.unattended_wait orelse continue;
+            const run = task_state.findRun(task.durable.runs, wait.run_id) orelse continue;
+            run.noteProjectionChange();
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// Settles unattended Runs' approval waits after this pass adopted its
+    /// requests. A Run whose plan Schedule found due again is marked; a
+    /// request that now waits on a person starts its clock; a request whose
+    /// wait reached the limit, or whose Run is marked, ends unanswered.
+    /// A release that fails keeps the clock and is tried again a minute
+    /// later; a request that went away meanwhile clears the wait on the
+    /// next pass.
+    fn settleUnattendedWaits(self: *Runtime, now_unix_ms: ?u64, successor_due: []const u64) LifecycleSync {
+        var result: LifecycleSync = .{};
+        for (successor_due) |task_id| {
+            const task = self.find(task_id) orelse continue;
+            const run = activeUnattendedRun(task) orelse continue;
+            task.successor_due_run_id = run.id;
+        }
+        result.changed = self.startUnattendedWaits(now_unix_ms);
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const run = activeUnattendedRun(task) orelse {
+                task.unattended_wait = null;
+                task.successor_due_run_id = 0;
+                continue;
+            };
+            if (task.successor_due_run_id != run.id) task.successor_due_run_id = 0;
+            const request_id = task.runtime.pending_ui_request_id;
+            if (request_id == 0) {
+                task.unattended_wait = null;
+                continue;
+            }
+            if (task.successor_due_run_id == 0) {
+                if (announceableApprovalRequestId(task) == null) {
+                    task.unattended_wait = null;
+                    continue;
+                }
+                const wait = task.unattended_wait orelse continue;
+                if (wait.run_id != run.id or wait.request_id != request_id) continue;
+                const now = now_unix_ms orelse continue;
+                if (now < unattendedWaitDue(wait)) continue;
+            }
+            var access = task.runtime.acquireAccess() catch {
+                retryUnattendedRelease(task, now_unix_ms);
+                continue;
+            };
+            defer access.deinit();
+            if (self.releaseUnanswered(task, &access, run, request_id)) {
+                task.unattended_wait = null;
+                result.changed = true;
+                result.durable_changed = true;
+            } else retryUnattendedRelease(task, now_unix_ms);
+        }
+        return result;
+    }
+
+    /// Ends the pending request of an unattended Run unanswered: records
+    /// `unanswered`, then releases the Agent's wait, so AgentCore denies the
+    /// step with its own "nobody could be asked" text and the Run goes on.
+    /// The record and the release stand or fall together.
+    ///
+    /// Like a policy answer, it is delivered before this pass's history
+    /// commit, not after it as a person's answer is. Nothing is lost by it:
+    /// a failed commit keeps the record in memory, where the occurrence's
+    /// result reads it, and the next commit writes it (history commits are
+    /// best-effort for answers too); a crash before any commit ends the Run
+    /// as interrupted, so no result claims the step was skipped.
+    fn releaseUnanswered(
+        self: *Runtime,
+        task: *task_state.Task,
+        access: *task_agent_session.Access,
+        run: *task_state.RunRecord,
+        request_id: u64,
+    ) bool {
+        std.debug.assert(run.permission_interaction == .noninteractive);
+        var pending = access.copyPendingUiRequest(self.allocator) catch return false;
+        defer {
+            std.crypto.secureZero(u8, pending.json);
+            pending.deinit();
+        }
+        if (pending.run_id != run.id or pending.request_id != request_id) return false;
+        var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch return false;
+        defer {
+            std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
+            parsed.deinit();
+        }
+        if (classifyUiRecordIdentity(task.durable.ui_history, run.id, request_id) != .inserted) return false;
+        ensureUiHistory(self.allocator, task) catch return false;
+        var record = task_state.UiRecord{
+            .request_id = request_id,
+            .run_id = run.id,
+            .kind = .permission,
+            .state = .unanswered,
+            .review = task.runtime.permission_review.auditFor(run.id, request_id, self.log_clock.now()),
+        };
+        fillUiRecord(&record, parsed.value(), run.redactionSecrets());
+        const history_slot = task.durable.ui_history_next;
+        const previous_record = task.durable.ui_history[history_slot];
+        const previous_next = task.durable.ui_history_next;
+        const previous_count = task.durable.ui_history_count;
+        const previous_request_id = task.runtime.pending_ui_request_id;
+        const previous_order = task.runtime.pending_ui_order;
+        const previous_activity_order = run.next_activity_order;
+        const previous_review = task.runtime.permission_review;
+        const inserted = pushUiRecord(task, record);
+        std.debug.assert(inserted == .inserted);
+        task.runtime.permission_review.settle(request_id, .{});
+        access.releaseUiUnanswered(run.id, request_id) catch {
+            rollbackUiRecord(task, run, history_slot, previous_record, previous_next, previous_count, previous_request_id, previous_order, previous_activity_order);
+            task.runtime.permission_review = previous_review;
+            return false;
+        };
+        run.permission_unanswered +|= 1;
+        self.recordPermissionAnswer(task.durable.id, &task.durable.ui_history[history_slot].?);
+        return true;
     }
 
     pub fn workspaceRemovalState(
@@ -6228,7 +5655,7 @@ pub const Runtime = struct {
     }
 
     pub fn projectHistory(
-        self: *Runtime,
+        self: *const Runtime,
         checkpoint_override: ?task_persistence.CheckpointPersistenceOverride,
     ) (std.mem.Allocator.Error || error{ProjectionCapacity})!HistoryFrames {
         var task_count: usize = 0;
@@ -6283,6 +5710,7 @@ pub const Runtime = struct {
             .retained = self.retained.items,
             .next_task_id = self.next_task_id,
             .next_recent_order = self.next_recent_order,
+            .owned_task_floor = self.owned_task_floor,
         };
     }
 
@@ -6313,6 +5741,23 @@ pub const Runtime = struct {
     }
 
     /// Only Runtime-owned originals are replaced. Workers own separate inputs.
+    /// Credentials Control registered while it executed a need, handed on by
+    /// the driver before the need's outcome is settled: every Task, not only
+    /// the one whose need it was, scrubs its projections and preserved
+    /// history of them before anything of the pass is published or captured
+    /// for history.
+    pub fn noteCredentialsLearned(self: *Runtime, credentials: []const []const u8, redaction: RedactionEffects) protocol.CredentialsScrubbed {
+        var scrubbed: protocol.CredentialsScrubbed = .{};
+        for (credentials) |credential| {
+            if (credential.len == 0) continue;
+            self.redactPreservedHistory(credential) catch {
+                scrubbed.history_write_failed = true;
+            };
+            if (self.redactProjectionsNoFail(credential, redaction)) scrubbed.rewrote = true;
+        }
+        return scrubbed;
+    }
+
     pub fn redactPreservedHistory(self: *Runtime, credential: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -6437,9 +5882,48 @@ pub const Runtime = struct {
         self: *Runtime,
         next_task_id: u64,
         next_recent_order: u64,
+        owned_task_floor: u64,
     ) void {
         self.next_task_id = next_task_id;
         self.next_recent_order = next_recent_order;
+        self.owned_task_floor = owned_task_floor;
+    }
+
+    /// Never hands out a number below `lowest_free`: something on disk still
+    /// claims it. Called before the first allocation.
+    pub fn reserveTaskNumbers(self: *Runtime, lowest_free: u64) void {
+        self.next_task_id = @max(self.next_task_id, lowest_free);
+    }
+
+    /// Whether a Task's blob directories belong to this history, and so
+    /// may be deleted with it.
+    pub fn ownsTaskStorage(self: *const Runtime, task_id: u64) bool {
+        return task_id >= self.owned_task_floor;
+    }
+
+    /// Every Task number this history still names, restored or not. A
+    /// directory under one of them is never an orphan.
+    pub fn historyTaskIds(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u64 {
+        var ids: std.ArrayList(u64) = .empty;
+        errdefer ids.deinit(allocator);
+        for (self.tasks) |entry| if (entry) |task| try ids.append(allocator, task.durable.id);
+        try self.appendUnrestoredTaskIds(allocator, &ids);
+        return ids.toOwnedSlice(allocator);
+    }
+
+    /// Task numbers this history holds but could not restore: a record kept
+    /// as it is, or a failure record naming it. Which blobs they reference
+    /// cannot be read, so their whole directories count as referenced.
+    pub fn unrestoredTaskIds(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u64 {
+        var ids: std.ArrayList(u64) = .empty;
+        errdefer ids.deinit(allocator);
+        try self.appendUnrestoredTaskIds(allocator, &ids);
+        return ids.toOwnedSlice(allocator);
+    }
+
+    fn appendUnrestoredTaskIds(self: *const Runtime, allocator: std.mem.Allocator, ids: *std.ArrayList(u64)) std.mem.Allocator.Error!void {
+        for (self.retained.items) |record| if (record.kind == .task) try ids.append(allocator, record.id);
+        for (self.failures.items) |failure| try ids.append(allocator, failure.task_id);
     }
 
     pub fn takeRecentOrder(self: *Runtime) u64 {
@@ -7017,7 +6501,12 @@ pub const Runtime = struct {
                 references[index] = record.blob;
                 index += 1;
             };
-        store.cleanupOrphans(self.allocator, references) catch |err| {
+        const unrestored = self.unrestoredTaskIds(self.allocator) catch {
+            health.store(.unavailable, .release);
+            return;
+        };
+        defer self.allocator.free(unrestored);
+        store.cleanupOrphans(self.allocator, references, self.owned_task_floor, unrestored) catch |err| {
             health.store(
                 if (err == error.PersistenceOutcomeUnknown)
                     .outcome_unknown
@@ -7068,7 +6557,9 @@ pub const Runtime = struct {
                 }
             }
         }
-        store.cleanupOrphans(self.allocator, references, max_bytes) catch return;
+        const unrestored = self.unrestoredTaskIds(self.allocator) catch return;
+        defer self.allocator.free(unrestored);
+        store.cleanupOrphans(self.allocator, references, max_bytes, self.owned_task_floor, unrestored) catch return;
     }
 
     fn syncCheckpointPostprocess(
@@ -7305,6 +6796,7 @@ pub const Runtime = struct {
         std.debug.assert(self.taskCount() == 0);
         self.next_task_id = 1;
         self.next_recent_order = 1;
+        self.owned_task_floor = 1;
     }
 
     pub fn taskCount(self: *const Runtime) usize {
@@ -7581,7 +7073,7 @@ pub const Runtime = struct {
                 .available_approval_modes = modes,
                 .shutting_down = external.shutting_down,
                 .input_acceptance_reason = acceptance_reason,
-                .model_input_blocker = external.model_input_blocker,
+                .model_input_blocker = metaskInput(task, external).blocker,
                 .session_close_retry_available = !external.shutting_down and canRetryFailedSessionClose(task),
                 .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
                 .text = effects.text,
@@ -7634,7 +7126,7 @@ pub const Runtime = struct {
                 units += 1;
                 continue;
             };
-            if (cursor.run > task.durable.runs.len) {
+            if (task.durable.archived or cursor.run > task.durable.runs.len) {
                 cursor.task += 1;
                 cursor.run = 0;
                 cursor.part = 0;
@@ -7889,7 +7381,7 @@ pub const Runtime = struct {
             .available_approval_modes = self.availableApprovalModes(task, external, &available_modes),
             .shutting_down = external.shutting_down,
             .input_acceptance_reason = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task),
-            .model_input_blocker = external.model_input_blocker,
+            .model_input_blocker = metaskInput(task, external).blocker,
             .session_close_retry_available = !external.shutting_down and canRetryFailedSessionClose(task),
             .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
             .text = effects.text,
@@ -7905,380 +7397,30 @@ pub const Runtime = struct {
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     }
 
-    pub fn modelRebindFacts(self: *const Runtime, task_id: u64) error{ UnknownTask, RestoreBusy, RecoveryUnavailable }!struct {
-        attached: bool,
-        workspace_id: u64,
-        workspace_epoch: u64,
-        execution_generation: u64,
-        has_model_intent: bool,
-    } {
-        const task = self.findConst(task_id) orelse return error.UnknownTask;
-        if (task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) return error.RestoreBusy;
-        if (task.durable.archived or task.read_only_history != null) return error.RecoveryUnavailable;
-        return .{
-            .attached = task.runtime.hasAttachedSession(),
-            .workspace_id = task.durable.workspace_id,
-            .workspace_epoch = task.durable.workspace_epoch,
-            .execution_generation = task.durable.execution_generation,
-            .has_model_intent = task.durable.model_intent != null,
-        };
+    pub fn modelRebindFacts(self: *const Runtime, task_id: u64) @typeInfo(@TypeOf(recovery_runtime.modelRebindFacts)).@"fn".return_type.? {
+        return recovery_runtime.modelRebindFacts(self, task_id);
     }
 
-    pub const RestoreFilters = struct {
-        skill: ?*agent.SkillRestoreInputs,
-        mcp: ?*agent.McpSelection,
-        mcp_catalog_generation: ?u64,
-    };
+    pub const RestoreFilters = recovery_runtime.RestoreFilters;
 
-    pub const RestoreCapabilityEffects = struct {
-        context: *anyopaque,
-        prepare_fn: *const fn (*anyopaque, u64, *const agent.SessionRestoreInputs) anyerror!RestoreFilters,
-        /// Whether the current Account authorization admits the provider.
-        authorized_fn: *const fn (*anyopaque, []const u8) bool,
-    };
-
-    pub fn restoreSkillFacts(self: *const Runtime, task_id: u64) ?struct {
-        workspace_id: u64,
-        workspace_epoch: u64,
-        catalog: ?product_skill.catalog.CatalogProjection,
-    } {
-        const task = self.findConst(task_id) orelse return null;
-        const pinned = task.runtime.pinnedCatalogConst() orelse
-            if (task.runtime.restore_catalog) |*snapshot| snapshot else null;
-        return .{
-            .workspace_id = task.durable.workspace_id,
-            .workspace_epoch = task.durable.workspace_epoch,
-            .catalog = if (pinned) |snapshot| snapshot.view() else null,
-        };
-    }
-
-    pub fn modelRestoreAuthority(self: *Runtime, task_id: u64, effects: RestoreCapabilityEffects) RecoveryExternalAuthority.Execution {
-        const task = self.find(task_id) orelse return .unavailable;
-        const job = task.runtime.restore_job orelse return .unavailable;
-        const rebind = if (job.rebind) |*value| value else return .unavailable;
-        if (task.durable.approval_revision != rebind.approval_revision) return .changed;
-        const execution = if (job.outcome == .candidate) &job.outcome.candidate.execution else &job.attempt.execution;
-        if (!effects.authorized_fn(effects.context, execution.provider_id)) return .changed;
-        const capabilities = if (rebind.capabilities) |*value| value else return .exact;
-        const current = effects.prepare_fn(effects.context, task_id, &capabilities.original) catch return .unavailable;
-        defer if (current.skill) |value| capabilities.original.agent.releaseSkillRestoreInputs(value) catch {};
-        defer if (current.mcp) |value| value.deinit();
-        return if (sameRestoreFilters(capabilities, current) catch return .unavailable) .exact else .changed;
+    pub fn restoreSkillFacts(self: *const Runtime, task_id: u64) @typeInfo(@TypeOf(recovery_runtime.restoreSkillFacts)).@"fn".return_type.? {
+        return recovery_runtime.restoreSkillFacts(self, task_id);
     }
 
     fn sameRestoreFilters(capabilities: *const RestoreCapabilities, current: RestoreFilters) error{Unavailable}!bool {
-        if (capabilities.mcp_catalog_generation != current.mcp_catalog_generation) return false;
-        // A failed borrow cannot establish whether the grants changed.
-        const before_ids: []const []const u8 = if (capabilities.skill) |value| borrowed: {
-            const borrow = capabilities.original.agent.borrowSkillRestoreInputs(value) orelse
-                return error.Unavailable;
-            break :borrowed borrow.policy.granted_skill_ids;
-        } else &.{};
-        const after_ids: []const []const u8 = if (current.skill) |value| borrowed: {
-            const borrow = capabilities.original.agent.borrowSkillRestoreInputs(value) orelse
-                return error.Unavailable;
-            break :borrowed borrow.policy.granted_skill_ids;
-        } else &.{};
-        if (before_ids.len != after_ids.len) return false;
-        for (before_ids, after_ids) |before, after| if (!std.mem.eql(u8, before, after)) return false;
-        const before_tools = if (capabilities.mcp) |value| value.selectedTools() else &.{};
-        const after_tools = if (current.mcp) |value| value.selectedTools() else &.{};
-        if (before_tools.len != after_tools.len) return false;
-        for (before_tools, after_tools) |before, after|
-            if (!std.mem.eql(u8, before.server_id, after.server_id) or !std.mem.eql(u8, before.name, after.name)) return false;
-        return true;
-    }
-
-    pub fn refreshModelRestoreCapabilities(self: *Runtime, task_id: u64, effects: RestoreCapabilityEffects) bool {
-        const task = self.find(task_id) orelse return false;
-        const job = task.runtime.restore_job orelse return false;
-        const rebind = if (job.rebind) |*value| value else return false;
-        const capabilities = if (rebind.capabilities) |*value| value else return true;
-        const current = effects.prepare_fn(effects.context, task_id, &capabilities.original) catch return false;
-        if (capabilities.skill) |value| capabilities.original.agent.releaseSkillRestoreInputs(value) catch {
-            capabilities.skill = null;
-            if (current.skill) |replacement| capabilities.original.agent.releaseSkillRestoreInputs(replacement) catch {};
-            if (current.mcp) |replacement| replacement.deinit();
-            return false;
-        };
-        if (capabilities.mcp) |value| value.deinit();
-        capabilities.skill = current.skill;
-        capabilities.mcp = current.mcp;
-        capabilities.mcp_catalog_generation = current.mcp_catalog_generation;
-        return true;
+        return recovery_runtime.sameRestoreFilters(capabilities, current);
     }
 
     pub fn restoreAdmissionDetached(self: *const Runtime, task_id: u64) error{ UnknownTask, RecoveryUnavailable }!bool {
-        const task = self.findConst(task_id) orelse return error.UnknownTask;
-        if (task.durable.model_intent == null or task.runtime.active_operation != .none)
-            return error.RecoveryUnavailable;
-        return task.runtime.attachment == .detached;
+        return recovery_runtime.restoreAdmissionDetached(self, task_id);
     }
 
     pub fn recoveryReleaseRoute(self: *const Runtime, task_id: u64) ?u64 {
-        const task = self.findConst(task_id) orelse return null;
-        const attached = task.runtime.attachedConst() orelse return null;
-        return if (attached.health == .available) attached.binding.routeId() else null;
+        return recovery_runtime.recoveryReleaseRoute(self, task_id);
     }
 
-    /// An owned copy survives release of the live Session access.
     pub fn captureModelRebindInputs(self: *Runtime, task_id: u64) !?agent.SessionRestoreInputs {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (task.runtime.hasAttachedSession()) {
-            var access = try task.runtime.acquireAccess();
-            defer access.deinit();
-            return try access.captureRestoreInputs();
-        }
-        const parked = task.runtime.parked_capabilities orelse return null;
-        var original = parked;
-        original.skill = null;
-        errdefer original.release() catch {};
-        if (parked.skill) |skill| original.skill = try parked.agent.cloneSkillRestoreInputs(skill);
-        return original;
-    }
-
-    pub fn recoveryStartFacts(
-        self: *const Runtime,
-        task_id: u64,
-        expected_binding_epoch: u64,
-        effects: RecoveryAdmissionEffects,
-    ) error{ UnknownTask, BindingEpochMismatch, RecoveryUnavailable, SessionCapacity, McpRestoreBusy }!RecoveryStartFacts {
-        const task = self.findConst(task_id) orelse return error.UnknownTask;
-        if (expected_binding_epoch == 0 or
-            expected_binding_epoch != task.durable.binding_epoch)
-            return error.BindingEpochMismatch;
-        const external = effects.authority(projectionAuthorityQuery(task));
-        switch (task_recovery.evaluateRecoveryAdmission(
-            self.recoveryAdmissionFacts(task, external),
-        )) {
-            .admitted => {},
-            .denied => |reason| {
-                if (reason == .runtime_unavailable and external.authority_stable) switch (external.runtime_admission) {
-                    .capacity_reached => return error.SessionCapacity,
-                    .busy => return error.McpRestoreBusy,
-                    else => {},
-                };
-                return error.RecoveryUnavailable;
-            },
-        }
-        return .{
-            .mode = if (freshConversationAllowed(task)) .fresh else .checkpoint,
-            .workspace_id = task.durable.workspace_id,
-            .workspace_epoch = task.durable.workspace_epoch,
-            .execution_model = task.durable.execution_model,
-        };
-    }
-
-    /// Enqueues attachment reconstruction from a checkpoint or an empty
-    /// Conversation. Excluded Product history supplies only allocation floors.
-    pub fn startRecovery(
-        self: *Runtime,
-        task_id: u64,
-        input: RecoveryStartInput,
-    ) RecoveryStartError!u64 {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (self.inputContinuation(task_id)) |source| {
-            if (input.continuation_source_id != source.id or input.rebind == null or
-                source.input_continuation_attempted or source.input_continuation_cancelled or
-                !source.event_stream_finalized) return error.RestoreBusy;
-        } else if (input.continuation_source_id != null) return error.RecoveryUnavailable;
-        if (input.expected_binding_epoch == 0 or
-            input.expected_binding_epoch != task.durable.binding_epoch)
-            return error.BindingEpochMismatch;
-        if (input.approval_revision) |revision| {
-            const change = task.approval_change orelse return error.RecoveryUnavailable;
-            if (task.runtime.attachment != .detached or input.continuation_source_id != null or
-                change.revision != revision or change.recovery_attempt_id != null or
-                (change.phase != .waiting and change.phase != .recovering))
-                return error.RecoveryUnavailable;
-        } else if (task.approval_change != null) return error.RecoveryUnavailable;
-        const checkpoint = task.durable.checkpoint;
-        const attached_rebind = input.rebind != null and task.runtime.hasAttachedSession();
-        if (attached_rebind) _ = try taskExecutionInput(task);
-        if (input.workspace_id != task.durable.workspace_id or
-            input.workspace_epoch != task.durable.workspace_epoch or
-            (!attached_rebind and checkpoint == null and !freshConversationAllowed(task)) or
-            (checkpoint != null and input.checkpoint_store == null))
-            return error.RecoveryUnavailable;
-        if (input.execution.execution_generation == 0 or
-            (input.rebind == null and input.execution.target.protocol != task.durable.execution_protocol))
-            return error.RecoveryUnavailable;
-        if (task.runtime.active_operation != .none or
-            (!attached_rebind and task.runtime.liveConst() != null) or task.runtime.close_requested or task.runtime.close_failed or
-            task.runtime.worker_leases.hasLive() or task_state.hasUnfinalizedTerminalEvents(task) or
-            task.model_intent_prepared or task.durable.archived or
-            (attached_rebind and (input.checkpoint_store == null or input.rebind.?.capabilities == null)) or
-            (input.rebind != null and input.checkpoint_store != null and input.checkpoint_store_health == null))
-            return error.RecoveryUnavailable;
-        if (self.next_restore_attempt_id == 0 or
-            self.next_restore_attempt_id == std.math.maxInt(u64))
-            return error.RestoreAttemptExhausted;
-        const attempt_id = self.next_restore_attempt_id;
-        var checkpoint_copy = if (checkpoint) |record| try record.clone(self.allocator) else null;
-        var checkpoint_live = true;
-        errdefer if (checkpoint_live) if (checkpoint_copy) |*record| record.deinit(self.allocator);
-        var epoch_storage: [32]u8 = undefined;
-        const epoch_token = std.fmt.bufPrint(
-            &epoch_storage,
-            "{d}",
-            .{input.workspace_epoch},
-        ) catch unreachable;
-        var workspace = try recovery_job.OwnedWorkspaceBinding.init(
-            self.allocator,
-            input.workspace_root,
-            input.canonical_user_home,
-            if (input.canonical_user_home.len != 0) epoch_token else "",
-            switch (input.workspace_trust) {
-                .explicitly_trusted => .explicitly_trusted,
-                .temporary => .temporary,
-            },
-        );
-        var workspace_live = true;
-        errdefer if (workspace_live) workspace.deinit();
-        var restored_execution = input.execution;
-        if (input.rebind == null) restored_execution.target.model = task.durable.execution_model;
-        var execution = try owned_task_execution.OwnedTaskExecution.clone(
-            self.allocator,
-            restored_execution,
-        );
-        execution.source_generation = input.source_generation;
-        execution.credential_generation = input.credential_generation;
-        if (input.rebind) |rebind| execution.model_intent_revision = rebind.selection_revision;
-        errdefer execution.deinit();
-        const model = try self.allocator.dupe(u8, restored_execution.target.model);
-        var model_live = true;
-        errdefer if (model_live) self.allocator.free(model);
-        var restore_lease = task.runtime.worker_leases.acquire() catch return error.RestoreBusy;
-        var restore_lease_owned = true;
-        errdefer if (restore_lease_owned) restore_lease.deinit();
-        const job = try self.allocator.create(recovery_job.Job);
-        var job_owned = true;
-        var job_initialized = false;
-        errdefer if (job_owned) {
-            if (job_initialized) {
-                job.state.store(.cancelled, .release);
-                if (job.rebind) |*rebind| if (rebind.projected_model) |value| {
-                    input.rebind.?.text.discardCandidate(value);
-                    rebind.projected_model = null;
-                };
-                if (!job.deinit()) self.recovery_poisoned = true;
-            } else {
-                self.allocator.destroy(job);
-            }
-        };
-        const permission = agentSessionPermission(
-            task.durable.permission_profile,
-            task.durable.permission_interaction,
-        );
-        job.* = .{
-            .allocator = self.allocator,
-            .runtime = input.agent_runtime,
-            .store = input.checkpoint_store,
-            .notifier = .{
-                .context = input.notifier.context,
-                .notify_fn = input.notifier.notify_fn,
-            },
-            .checkpoint_limits = input.checkpoint_limits,
-            .durable_budget = input.durable_budget,
-            .lease = restore_lease.take(),
-            .attempt = .{
-                .attempt_id = attempt_id,
-                .task_id = task_id,
-                .binding_epoch = input.expected_binding_epoch,
-                .workspace_id = input.workspace_id,
-                .workspace_epoch = input.workspace_epoch,
-                .workspace_kind = input.workspace_kind,
-                .checkpoint = checkpoint_copy,
-                .run_id_floor = task_policy.runHistoryHighWater(task),
-                .last_live_profile_run_id = task.durable.last_live_profile_run_id,
-                .compact_id_floor = task_policy.compactHistoryHighWater(task),
-                .ui_request_id_floor = task_policy.uiRequestHistoryHighWater(task),
-                .workspace = workspace,
-                .execution = execution.take(),
-                .source_execution_generation = task.durable.execution_generation,
-                .target_execution_generation = input.execution.execution_generation,
-                .task_model = model,
-                .protocol = restored_execution.target.protocol,
-                .permission_mode = permission.mode,
-                .shell_policy = permission.shell,
-                .permission_interaction = permission.interaction,
-            },
-        };
-        job.continuation_source_id = input.continuation_source_id;
-        job.credential = job.attempt.execution.projectedSecret();
-        restore_lease_owned = false;
-        job_initialized = true;
-        checkpoint_live = false;
-        workspace_live = false;
-        model_live = false;
-        if (input.rebind) |rebind_input| {
-            const intent = task.durable.model_intent orelse return error.RecoveryUnavailable;
-            if (intent.revision != rebind_input.selection_revision or !std.mem.eql(u8, intent.source_id, rebind_input.source_id) or
-                !std.mem.eql(u8, intent.model_id, model)) return error.RecoveryUnavailable;
-            var original: ?owned_task_execution.OwnedTaskExecution = null;
-            errdefer if (original) |*value| value.deinit();
-            if (attached_rebind) {
-                const installed = task.runtime.executionConst().?;
-                original = try owned_task_execution.OwnedTaskExecution.clone(self.allocator, installed.input());
-                original.?.source_generation = installed.source_generation;
-                original.?.credential_generation = installed.credential_generation;
-                original.?.model_intent_revision = installed.model_intent_revision;
-            }
-            const original_model = if (attached_rebind) try self.allocator.dupe(u8, task.durable.execution_model) else null;
-            errdefer if (original_model) |value| self.allocator.free(value);
-            const source_id = try self.allocator.dupe(u8, rebind_input.source_id);
-            errdefer self.allocator.free(source_id);
-            const projected = try rebind_input.text.project(model, models_contract.Limits.model_id_bytes, &.{input.execution.projectedKey()}, 0);
-            errdefer rebind_input.text.discardCandidate(projected.value);
-            var access = if (attached_rebind) try task.runtime.acquireAccess() else null;
-            errdefer if (access) |*value| value.deinit();
-            const capabilities = if (rebind_input.capabilities) |owner| owner.* orelse return error.RecoveryUnavailable else null;
-            job.rebind = .{
-                .phase = if (attached_rebind) .exporting_baseline else .restoring_target,
-                .source_id = source_id,
-                .selection_revision = rebind_input.selection_revision,
-                .source_generation = input.source_generation,
-                .catalog_generation = rebind_input.catalog_generation,
-                .approval_revision = task.durable.approval_revision,
-                .last_run_id = task_policy.lastConversationRunId(task) orelse 0,
-                .last_compact_id = task_policy.lastConversationCompactId(task),
-                .original_execution = if (original) |*value| value.take() else null,
-                .original_credential = &.{},
-                .original_model = original_model,
-                .capabilities = capabilities,
-                .projected_model = projected.value,
-                .baseline_access = if (access) |*value| value.take() else null,
-                .store_health = input.checkpoint_store_health,
-            };
-            if (rebind_input.capabilities) |owner| owner.* = null;
-            if (job.rebind.?.original_execution) |value| job.rebind.?.original_credential = value.projectedSecret();
-            job.export_checkpoint_fn = exportRecoveryCheckpoint;
-            if (capabilities) |value| {
-                job.attempt.permission_mode = value.original.permission_mode;
-                job.attempt.shell_policy = value.original.shell_policy;
-                job.attempt.permission_interaction = value.original.permission_interaction;
-            }
-        }
-        task.runtime.active_operation = .{ .restore = .{ .id = attempt_id } };
-        job.log_started_ms = if (self.log_sink != null) self.log_clock.now() else null;
-        task.runtime.restore_job = job;
-        task.runtime.last_restore_failure = null;
-        input.executor.enqueue(
-            job,
-            job,
-            recovery_job.Job.execute,
-            recovery_job.Job.cancelQueued,
-        ) catch |err| {
-            task.runtime.restore_job = null;
-            task.runtime.active_operation = .none;
-            job.outcome = .{ .failure = .cancelled };
-            job.state.store(.cancelled, .release);
-            return err;
-        };
-        job_owned = false;
-        self.next_restore_attempt_id += 1;
-        if (input.approval_revision != null) task.approval_change.?.recovery_attempt_id = attempt_id;
-        return attempt_id;
+        return recovery_runtime.captureModelRebindInputs(self, task_id);
     }
 
     pub fn continuationAvailable(
@@ -8291,13 +7433,13 @@ pub const Runtime = struct {
         return continuationAdmitted(task, external.shutting_down, self.recoveryProjectionWithAuthority(task, external));
     }
 
-    fn continuationAdmitted(task: *const task_state.Task, shutting_down: bool, recovery: task_recovery.Projection) bool {
+    pub fn continuationAdmitted(task: *const task_state.Task, shutting_down: bool, recovery: task_recovery.Projection) bool {
         return !shutting_down and
             task_policy.taskLifecycle(task) == .open and
             task_policy.continuationAvailable(recovery.continuation);
     }
 
-    fn compactAdmission(task: *const task_state.Task, binding_epoch: u64, checkpoint_health: checkpoint_store.Health) error{ TaskBusy, BindingEpochMismatch, ExecutionUnavailable, ExecutionGenerationMismatch, NoSuchRun }!u64 {
+    pub fn compactAdmission(task: *const task_state.Task, binding_epoch: u64, checkpoint_health: checkpoint_store.Health) error{ TaskBusy, BindingEpochMismatch, ExecutionUnavailable, ExecutionGenerationMismatch, NoSuchRun }!u64 {
         const impact = task_policy.mutationImpact(.manual_compact);
         // A mutation that holds queued input cannot start on top of a batch
         // still waiting to drive the next execution.
@@ -8355,7 +7497,7 @@ pub const Runtime = struct {
         );
     }
 
-    fn recoveryProjectionWithAuthority(
+    pub fn recoveryProjectionWithAuthority(
         self: *const Runtime,
         task: *const task_state.Task,
         external: ProjectionAuthority,
@@ -8367,51 +7509,14 @@ pub const Runtime = struct {
                 .continuation = .{ .unavailable = if (task.runtime.last_restore_failure != null) .session_recovery_failed else .session_recovery_required },
                 .recovery_available = !external.shutting_down and !task.durable.archived and task.read_only_history == null and
                     external.task_persistence_ready and external.checkpoint_store_ready and external.workspace_identity_exact and
-                    external.automatic_owner_exact and external.authority_stable and external.runtime_admission == .available,
+                    external.automatic_owner_exact and external.authority_stable and runtimeAdmission(external) == .available,
             };
         }
         return task_recovery.project(self.recoveryAdmissionFacts(task, external));
     }
 
-    fn recoveryAdmissionFacts(
-        self: *const Runtime,
-        task: *const task_state.Task,
-        external: ProjectionAuthority,
-    ) task_recovery.RecoveryAdmissionFacts {
-        const checkpoint = task.durable.checkpoint;
-        const checkpoint_binding_valid = if (checkpoint) |record| binding: {
-            if (record.blob.generation == 0) break :binding false;
-            record.validateBinding(task.durable.id, task.durable.binding_epoch) catch
-                break :binding false;
-            break :binding true;
-        } else false;
-        return .{
-            .archived = task.durable.archived,
-            .attachment = if (task.deletion == .deleting)
-                .closing
-            else
-                task_policy.recoveryAttachment(task.runtime.attachment),
-            .operation = task_policy.recoveryOperation(task.runtime.active_operation),
-            .task_persistence_ready = external.task_persistence_ready,
-            .checkpoint_store_ready = external.checkpoint_store_ready,
-            .runtime_admission = external.runtime_admission,
-            .execution_admission = external.execution_admission,
-            .core = .{
-                .fresh_conversation_allowed = freshConversationAllowed(task),
-                .checkpoint_available = checkpoint != null and
-                    task.durable.checkpoint_anchor == .available,
-                .checkpoint_binding_exact = checkpoint_binding_valid,
-                .checkpoint_history_exact = if (checkpoint) |record|
-                    task_policy.checkpointMatchesCurrentHistory(task, record)
-                else
-                    false,
-                .workspace_identity_exact = external.workspace_identity_exact,
-                .automatic_owner_exact = external.automatic_owner_exact,
-                .authority_stable = !self.recovery_poisoned and external.authority_stable,
-            },
-            .recovery_failed = task.runtime.last_restore_failure != null,
-            .history_read_only = task.read_only_history != null,
-        };
+    fn recoveryAdmissionFacts(self: *const Runtime, task: *const task_state.Task, external: ProjectionAuthority) task_recovery.RecoveryAdmissionFacts {
+        return recovery_runtime.recoveryAdmissionFacts(self, task, external);
     }
 
     fn settleCheckpointPostprocessForShutdown(
@@ -8490,6 +7595,30 @@ pub const Runtime = struct {
                     result.changed = true;
                 },
             };
+            // Decided at adoption, before the request is counted, ranked,
+            // notified or projected: an answer here never shows a card.
+            if (pending) |observation| {
+                if (task.runtime.pending_ui_request_id != observation.request_id) switch (self.answerFromPolicy(task, &observation_access.?, observation)) {
+                    .unanswered => if (successorDueRun(task, observation.run_id)) |run| {
+                        // Its plan is due again: nobody is waited for, so
+                        // the request never shows a card.
+                        if (self.releaseUnanswered(task, &observation_access.?, run, observation.request_id)) {
+                            pending = null;
+                            result.changed = true;
+                            result.durable_changed = true;
+                        }
+                    },
+                    .answered => {
+                        pending = null;
+                        result.changed = true;
+                    },
+                    .recorded => {
+                        pending = null;
+                        result.changed = true;
+                        result.durable_changed = true;
+                    },
+                };
+            }
             const pending_request_id = if (pending) |value| value.request_id else 0;
             if (task.runtime.pending_ui_request_id != pending_request_id) {
                 if (task.runtime.pending_ui_order != 0) {
@@ -8643,40 +7772,6 @@ pub const Runtime = struct {
         sink.report_fn(sink.context, execution.credential_generation, detail.detail.view().code);
     }
 
-    /// Turns the Agent-owned noninteractive permission stop observation into
-    /// a bounded Run-control effect. Terminal publication remains worker-owned
-    /// and is reconciled separately by `syncOperationRecords`.
-    pub fn requestPermissionStops(self: *Runtime) bool {
-        var changed = false;
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            if (!task.runtime.worker_leases.hasLive() or
-                task.runtime.active_run_id == 0 or
-                task.runtime.cancel_requested)
-                continue;
-            const active_run_id = switch (task.runtime.active_operation) {
-                .run => |run_id| run_id,
-                .none, .compact, .restore => continue,
-            };
-            if (active_run_id != task.runtime.active_run_id) continue;
-            const run = task_state.findRun(
-                task.durable.runs,
-                active_run_id,
-            ) orelse continue;
-            if (task_state.terminalPayload(run) != null) continue;
-            var access = task.runtime.acquireAccess() catch continue;
-            defer access.deinit();
-            if (access.permissionStopRequest() != active_run_id) continue;
-            const dispatch = requestPermissionTermination(run);
-            const stopping = dispatchStops(dispatch, .pending_waits);
-            if (!stopping) continue;
-            task.runtime.cancel_requested = true;
-            changed = true;
-            if (task_state.setActivePhase(run, .stopping)) changed = true;
-        }
-        return changed;
-    }
-
     pub fn syncCloseCompletions(
         self: *Runtime,
         effects: ReleaseEffects,
@@ -8806,683 +7901,6 @@ pub const Runtime = struct {
         return changed;
     }
 
-    fn retireUnusedRecoveryCheckpoint(task: *const task_state.Task, record: checkpoint_record.Record, effects: RecoveryEffects) void {
-        if (task.durable.checkpoint) |current| if (checkpointIdentityEqual(current.blob, record.blob)) return;
-        if (effects.retire_checkpoint_fn) |retire| retire(effects.context, record.blob);
-    }
-
-    fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, effects: RecoveryEffects, release: ReleaseEffects) void {
-        // Pending/unknown history owns every possible witness. Main must
-        // resolve it, or transfer the barrier to Control during shutdown;
-        // Control declines all retirement while shutting down.
-        std.debug.assert(job.binding_commit != .pending and job.binding_commit != .outcome_unknown);
-        if (job.attempt.checkpoint) |record| retireUnusedRecoveryCheckpoint(task, record, effects);
-        if (job.outcome == .baseline) retireUnusedRecoveryCheckpoint(task, job.outcome.baseline, effects);
-        if (job.rebind) |*rebind| {
-            if (rebind.baseline) |record| retireUnusedRecoveryCheckpoint(task, record, effects);
-            if (rebind.projected_model) |value| {
-                release.releaseProjectionBytes(value.len);
-                self.allocator.free(value);
-                rebind.projected_model = null;
-            }
-            if (task.runtime.parked_capabilities == null) if (task.runtime.restore_catalog) |*snapshot| {
-                release.releaseProjectionBytes(snapshot.projected_bytes);
-                snapshot.deinit();
-                task.runtime.restore_catalog = null;
-            };
-        }
-        const continuation = job.continuation_source_id;
-        const original_epoch = job.attempt.binding_epoch;
-        const continued = job.rebind != null and job.rebind.?.phase == .restoring_target and
-            task.runtime.executionConst() != null and
-            task.runtime.executionConst().?.execution_generation == job.attempt.target_execution_generation;
-        const attempt_id = job.attempt.attempt_id;
-        const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
-        const rebind_failure = if (job.rebind) |rebind| rebind.failure else null;
-        const log_cause = job.log_cause;
-        const session_state: enum { target, original_restored, existing, detached, closing } = if (task.runtime.hasAttachedSession())
-            if (job.rebind) |rebind| switch (rebind.phase) {
-                .restoring_target => .target,
-                .restoring_original => .original_restored,
-                else => .existing,
-            } else .target
-        else if (task.runtime.hasClosingSession() and !task.runtime.discarding_restore) .closing else .detached;
-        const started_ms = job.log_started_ms;
-        task.runtime.restore_job = null;
-        task.runtime.active_operation = .none;
-        if (!job.deinit()) {
-            self.recovery_poisoned = true;
-            task.runtime.last_restore_failure = .candidate_cleanup_failed;
-        }
-        if (self.log_sink) |sink| {
-            const product_failure = task.runtime.last_restore_failure orelse rebind_failure;
-            const cause: recovery_job.LogCause = if (product_failure == .candidate_cleanup_failed)
-                .{ .failure = .candidate_cleanup_failed }
-            else if (log_cause != .none)
-                log_cause
-            else if (product_failure) |reason|
-                .fromFailure(reason)
-            else
-                .none;
-            const failure: ?recovery_job.Failure = switch (cause) {
-                .failure => |reason| reason,
-                .cancelled => .cancelled,
-                .none, .authority_changed => null,
-            };
-            const origin: ?log.Origin = if (cause == .authority_changed) .user else if (failure) |reason| switch (reason) {
-                .cancelled => .user,
-                .checkpoint_io => .environment,
-                .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
-                .checkpoint_mismatch, .runtime_busy, .runtime_refresh_required, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
-            } else null;
-            const usable = if (task.runtime.attachedConst()) |attached| attached.health == .available and !self.recovery_poisoned and failure != .candidate_cleanup_failed else false;
-            const outcome: enum { recovered, cancelled, invalidated, recovery_required, rolled_back, failed } = switch (cause) {
-                .cancelled => .cancelled,
-                .authority_changed => if (session_state == .detached) .recovery_required else .invalidated,
-                .failure => if (usable and session_state == .original_restored) .rolled_back else .failed,
-                .none => if (session_state == .detached) .recovery_required else .recovered,
-            };
-            const level: log.Level = if (cause == .failure)
-                if (usable) .warn else .@"error"
-            else
-                .info;
-            sink.record(level, .@"task.recovery_finished", .{
-                .session_state = session_state,
-                .recovery_poisoned = self.recovery_poisoned,
-                .authority_changed = cause == .authority_changed,
-                .task_id = task.durable.id,
-                .attempt_seq = attempt_id,
-                .mode = mode,
-                .outcome = outcome,
-                .failure = failure,
-                .origin = origin,
-                .duration_ms = self.log_clock.elapsed(started_ms),
-            });
-        }
-        if (continuation) |source_id| {
-            const source = task_state.findRun(task.durable.runs, source_id) orelse unreachable;
-            if (!source.input_continuation_pending) return;
-            if (!continued or task.runtime.last_restore_failure != null) {
-                _ = self.cancelInputContinuation(task.durable.id, source_id, .admission_failed);
-            } else if (source.input_continuation_binding_epoch != original_epoch) {
-                _ = self.cancelInputContinuation(task.durable.id, source_id, .binding_changed);
-            } else {
-                // Only the successful, explicitly owned transaction can move
-                // this pending batch to the new binding. It has not been sent.
-                source.input_continuation_binding_epoch = task.durable.binding_epoch;
-                source.noteProjectionChange();
-            }
-        }
-    }
-
-    fn rebindAuthority(task: *const task_state.Task, job: *const recovery_job.Job, effects: RecoveryEffects) RecoveryExternalAuthority {
-        const rebind = &job.rebind.?;
-        return effects.authority(.{
-            .task_id = task.durable.id,
-            .workspace_id = task.durable.workspace_id,
-            .workspace_epoch = task.durable.workspace_epoch,
-            .target_execution_generation = job.attempt.target_execution_generation,
-            .task_model = job.attempt.task_model,
-            .protocol = job.attempt.protocol,
-            .model_intent = if (rebind.phase == .restoring_original) null else rebind.authority(),
-            .original_restore = rebind.phase == .restoring_original,
-        });
-    }
-
-    fn enqueueRecovery(job: *recovery_job.Job, effects: RecoveryEffects) void {
-        job.outcome = .none;
-        job.state.store(.queued, .release);
-        const executor = effects.executor orelse {
-            job.outcome = .{ .failure = .runtime_unavailable };
-            job.state.store(.completed, .release);
-            return;
-        };
-        executor.enqueue(job, job, recovery_job.Job.execute, recovery_job.Job.cancelQueued) catch |err| {
-            job.outcome = .{ .failure = if (err == error.QueueFull) .runtime_busy else .runtime_unavailable };
-            job.state.store(.completed, .release);
-        };
-    }
-
-    fn beginOriginalRestore(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, effects: RecoveryEffects, release: ReleaseEffects) void {
-        const rebind = &job.rebind.?;
-        if (rebind.original_execution == null or !rebind.original_execution.?.owned or effects.refresh_capabilities_fn == null or
-            !effects.refresh_capabilities_fn.?(effects.context, task.durable.id))
-        {
-            self.finishRecovery(task, job, effects, release);
-            return;
-        }
-        const authority = rebindAuthority(task, job, effects);
-        if (authority.shutting_down or !authority.workspace_authority_exact or !authority.automatic_owner_exact) {
-            self.finishRecovery(task, job, effects, release);
-            return;
-        }
-        job.credential = &.{};
-        job.attempt.execution.deinit();
-        job.attempt.execution = rebind.original_execution.?.take();
-        job.credential = job.attempt.execution.projectedSecret();
-        self.allocator.free(job.attempt.task_model);
-        job.attempt.task_model = rebind.original_model.?;
-        rebind.original_model = null;
-        job.attempt.protocol = job.attempt.execution.protocol;
-        job.attempt.source_execution_generation = task.durable.execution_generation;
-        job.attempt.target_execution_generation = job.attempt.execution.execution_generation;
-        job.attempt.binding_epoch = task.durable.binding_epoch;
-        job.attempt.checkpoint.?.anchor.binding_epoch = task.durable.binding_epoch;
-        rebind.phase = .restoring_original;
-        job.binding_commit = .not_started;
-        job.cancellation.store(false, .release);
-        enqueueRecovery(job, effects);
-    }
-
-    fn startRebindCloseWorker(self: *Runtime, task: *task_state.Task, notifier: task_execution.Notifier, retrying: bool) std.Thread.SpawnError!void {
-        if (@import("builtin").is_test) {
-            if (self.test_rebind_close_start_failure) |err| {
-                self.test_rebind_close_start_failure = null;
-                return err;
-            }
-        }
-        return startCloseWorker(task, notifier, retrying);
-    }
-
-    /// Advances preparation on the composition thread. Core export/restore,
-    /// history confirmation and close each retain their existing worker owner.
-    fn syncRebindPreparation(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, effects: RecoveryEffects, release: ReleaseEffects, notifier: task_execution.Notifier) enum { waiting, advanced, finished, candidate } {
-        const rebind = &job.rebind.?;
-        switch (rebind.phase) {
-            .exporting_baseline => {
-                if (job.outcome == .baseline) {
-                    var duplicate = job.outcome.baseline.clone(self.allocator) catch {
-                        task.runtime.last_restore_failure = .checkpoint_io;
-                        self.finishRecovery(task, job, effects, release);
-                        return .finished;
-                    };
-                    if (job.attempt.checkpoint) |*previous| previous.deinit(self.allocator);
-                    job.attempt.checkpoint = duplicate;
-                    duplicate = undefined;
-                    rebind.baseline = job.outcome.baseline;
-                    job.outcome = .none;
-                    rebind.phase = .confirming_baseline;
-                    return .advanced;
-                }
-                task.runtime.last_restore_failure = job.failure() orelse .checkpoint_io;
-                if (rebind.export_poisoned) if (task.runtime.attached()) |attached| {
-                    attached.health = .session_poisoned;
-                };
-                self.finishRecovery(task, job, effects, release);
-                return .finished;
-            },
-            .confirming_baseline => {
-                switch (job.binding_commit) {
-                    .pending, .outcome_unknown => return .waiting,
-                    .not_started => {
-                        if (job.cancellation.load(.acquire)) {
-                            task.runtime.last_restore_failure = .cancelled;
-                            self.finishRecovery(task, job, effects, release);
-                            return .finished;
-                        }
-                        const candidate: task_state.CheckpointCandidate = .{ .record = rebind.baseline.?, .metrics = .{ .chunk_count = 0, .export_duration_ns = 0 } };
-                        const overlay = beginCheckpointCoverageOverlay(task, &candidate) orelse {
-                            task.runtime.last_restore_failure = .checkpoint_mismatch;
-                            self.finishRecovery(task, job, effects, release);
-                            return .finished;
-                        };
-                        const previous = task.durable.checkpoint;
-                        const previous_anchor = task.durable.checkpoint_anchor;
-                        task.durable.checkpoint = rebind.baseline;
-                        task.durable.checkpoint_anchor = .available;
-                        const commit = effects.queueBinding(task.durable.id) catch |err| failed: {
-                            break :failed @as(?DurableCommit, if (err == error.TaskBusy or err == error.QueueFull) null else .failed);
-                        };
-                        task.durable.checkpoint = previous;
-                        task.durable.checkpoint_anchor = previous_anchor;
-                        rollbackCheckpointCoverageOverlay(task, overlay);
-                        if (commit) |outcome| job.binding_commit = switch (outcome) {
-                            .committed => .committed,
-                            .failed => .failed,
-                            .outcome_unknown => .outcome_unknown,
-                        };
-                        return if (job.binding_commit == .not_started) .waiting else .advanced;
-                    },
-                    .failed => {
-                        task.runtime.last_restore_failure = task.runtime.last_restore_failure orelse .binding_persistence_failed;
-                        self.finishRecovery(task, job, effects, release);
-                        return .finished;
-                    },
-                    .committed => {
-                        const candidate: task_state.CheckpointCandidate = .{ .record = rebind.baseline.?, .metrics = .{ .chunk_count = 0, .export_duration_ns = 0 } };
-                        _ = beginCheckpointCoverageOverlay(task, &candidate) orelse unreachable;
-                        if (task.durable.checkpoint) |*old| {
-                            if (!checkpointIdentityEqual(old.blob, rebind.baseline.?.blob))
-                                if (effects.retire_checkpoint_fn) |retire| retire(effects.context, old.blob);
-                            old.deinit(self.allocator);
-                        }
-                        task.durable.checkpoint = rebind.baseline;
-                        task.durable.checkpoint_anchor = .available;
-                        task.durable.checkpoint_attempt = .none;
-                        rebind.baseline = null;
-                        job.binding_commit = .not_started;
-                        const authority = rebindAuthority(task, job, effects);
-                        if (job.cancellation.load(.acquire) or authority.shutting_down or !authority.workspace_authority_exact or
-                            !authority.automatic_owner_exact or authority.target_execution != .exact)
-                        {
-                            job.noteLogCause(if (job.cancellation.load(.acquire) or authority.shutting_down) .cancelled else if (authority.authorityChanged()) .authority_changed else .{ .failure = .restore_rejected });
-                            task.runtime.last_restore_failure = if (job.cancellation.load(.acquire)) .cancelled else .restore_rejected;
-                            self.finishRecovery(task, job, effects, release);
-                            return .finished;
-                        }
-                        std.debug.assert(task.runtime.worker_leases.liveCount() == 1);
-                        const attached = task.runtime.attached().?;
-                        task.runtime.restore_catalog = attached.pinned_catalog;
-                        attached.pinned_catalog = null;
-                        rebind.phase = .closing_original;
-                        self.startRebindCloseWorker(task, notifier, false) catch {
-                            task.runtime.attached().?.pinned_catalog = task.runtime.restore_catalog;
-                            task.runtime.restore_catalog = null;
-                            task.runtime.last_restore_failure = .runtime_busy;
-                            self.finishRecovery(task, job, effects, release);
-                            return .finished;
-                        };
-                        return .advanced;
-                    },
-                }
-            },
-            .closing_original, .closing_candidate => {
-                if (task.runtime.close_thread != null) return .waiting;
-                if (task.runtime.close_failed) {
-                    if (rebind.phase == .closing_original) if (task.runtime.live()) |live| {
-                        live.pinned_catalog = task.runtime.restore_catalog;
-                        task.runtime.restore_catalog = null;
-                    };
-                    task.runtime.last_restore_failure = .candidate_cleanup_failed;
-                    self.finishRecovery(task, job, effects, release);
-                    return .finished;
-                }
-                if (task.runtime.attachment != .detached) return .waiting;
-                const authority = rebindAuthority(task, job, effects);
-                if (authority.shutting_down) {
-                    task.runtime.last_restore_failure = .cancelled;
-                    self.finishRecovery(task, job, effects, release);
-                    return .finished;
-                }
-                if (rebind.phase == .closing_candidate or job.cancellation.load(.acquire) or
-                    !authority.workspace_authority_exact or !authority.automatic_owner_exact or authority.target_execution != .exact)
-                {
-                    if (job.cancellation.load(.acquire)) {
-                        job.noteLogCause(.cancelled);
-                    } else if (rebind.phase == .closing_original) {
-                        job.noteLogCause(if (authority.authorityChanged()) .authority_changed else .{ .failure = .restore_rejected });
-                    }
-                    rebind.failure = rebind.failure orelse .restore_rejected;
-                    self.beginOriginalRestore(task, job, effects, release);
-                    return .advanced;
-                }
-                rebind.phase = .restoring_target;
-                enqueueRecovery(job, effects);
-                return .advanced;
-            },
-            .restoring_target, .restoring_original => {
-                if (job.outcome == .candidate) return .candidate;
-                task.runtime.last_restore_failure = job.failure() orelse .restore_rejected;
-                job.noteLogCause(.fromFailure(task.runtime.last_restore_failure.?));
-                if (rebind.phase == .restoring_target) {
-                    rebind.failure = task.runtime.last_restore_failure;
-                    self.beginOriginalRestore(task, job, effects, release);
-                    return .advanced;
-                }
-                self.finishRecovery(task, job, effects, release);
-                return .finished;
-            },
-        }
-    }
-
-    pub fn syncRecoveryCompletions(
-        self: *Runtime,
-        effects: RecoveryEffects,
-        release: ReleaseEffects,
-        notifier: task_execution.Notifier,
-    ) RecoverySync {
-        var result: RecoverySync = .{};
-        // Confirmed results still hold the shared history barrier until their
-        // Task adopts/rejects them. Settle these owners before an earlier Task
-        // tries the writer, so its only completion wake also serves waiters.
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            const job = task.runtime.restore_job orelse continue;
-            if (job.binding_commit != .committed and job.binding_commit != .failed) continue;
-            result.include(self.syncTaskRecovery(task, effects, release, notifier));
-        }
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            result.include(self.syncTaskRecovery(task, effects, release, notifier));
-        }
-        return result;
-    }
-
-    /// Continue only after a synchronous transition. Reacquire the job on every
-    /// step: finishing recovery destroys it, and enqueuing transfers its state
-    /// to a worker until completionReady publishes the result.
-    fn syncTaskRecovery(
-        self: *Runtime,
-        task: *task_state.Task,
-        effects: RecoveryEffects,
-        release: ReleaseEffects,
-        notifier: task_execution.Notifier,
-    ) RecoverySync {
-        var result: RecoverySync = .{};
-        while (true) {
-            const job = task.runtime.restore_job orelse break;
-            if (!job.completionReady()) break;
-            if (!effects.shutting_down and checkpointRetirementWaiting(task)) break;
-            if (job.rebind != null) switch (self.syncRebindPreparation(task, job, effects, release, notifier)) {
-                .waiting => break,
-                .finished => {
-                    std.debug.assert(task.runtime.restore_job == null);
-                    result.changed = true;
-                    break;
-                },
-                .advanced => {
-                    result.changed = true;
-                    continue;
-                },
-                .candidate => {},
-            };
-            const external = if (job.rebind != null) rebindAuthority(task, job, effects) else effects.authority(.{
-                .task_id = task.durable.id,
-                .workspace_id = task.durable.workspace_id,
-                .workspace_epoch = task.durable.workspace_epoch,
-                .target_execution_generation = job.attempt.target_execution_generation,
-                .task_model = task.durable.execution_model,
-                .protocol = task.durable.execution_protocol,
-            });
-            const active_attempt_id: ?u64 = switch (task.runtime.active_operation) {
-                .restore => |attempt| attempt.id,
-                .none, .run, .compact => null,
-            };
-            if (job.outcome == .candidate) {
-                const rejection: ?recovery_job.Failure = if (job.cancellation.load(.acquire)) .cancelled else job.outcome.candidate.rejection;
-                if (rejection) |reason| task.runtime.last_restore_failure = reason;
-                const checkpoint_matches = if (job.rebind != null and job.rebind.?.phase == .restoring_original) original: {
-                    const expected = job.attempt.checkpoint.?;
-                    const current = task.durable.checkpoint orelse break :original false;
-                    break :original std.mem.eql(u8, current.session.logical_session_id, expected.session.logical_session_id) and
-                        current.session.last_run_id == expected.session.last_run_id and current.session.last_compact_id == expected.session.last_compact_id;
-                } else if (job.attempt.checkpoint) |expected|
-                    if (task.durable.checkpoint) |record|
-                        checkpointIdentityEqual(record.blob, expected.blob) and task_policy.checkpointMatchesCurrentHistory(task, record)
-                    else
-                        false
-                else
-                    freshConversationAllowed(task) and
-                        task_policy.runHistoryHighWater(task) == job.attempt.run_id_floor and
-                        task_policy.compactHistoryHighWater(task) == job.attempt.compact_id_floor and
-                        task_policy.uiRequestHistoryHighWater(task) == job.attempt.ui_request_id_floor;
-                const allowed = rejection == null and recovery_job.commitAllowed(
-                    &job.attempt,
-                    .{
-                        .task_id = task.durable.id,
-                        .binding_epoch = task.durable.binding_epoch,
-                        .workspace_id = task.durable.workspace_id,
-                        .workspace_epoch = task.durable.workspace_epoch,
-                        .workspace_kind = external.workspace_kind,
-                        .workspace_root = external.workspace_root,
-                        .source_execution_generation = task.durable.execution_generation,
-                        .target_execution_generation = external.target_execution_generation,
-                        .task_model = if (job.rebind != null) job.attempt.task_model else task.durable.execution_model,
-                        .protocol = if (job.rebind != null) job.attempt.protocol else task.durable.execution_protocol,
-                        .active_attempt_id = active_attempt_id,
-                        .shutting_down = external.shutting_down,
-                        .archived = task.durable.archived,
-                        .attachment_detached = task.runtime.attachment == .detached,
-                        .checkpoint_matches = checkpoint_matches,
-                        .workspace_authority_exact = external.workspace_authority_exact,
-                        .automatic_owner_exact = external.automatic_owner_exact,
-                        .target_execution_authority_exact = external.target_execution == .exact,
-                    },
-                );
-                var install_candidate = allowed;
-                const advances_binding = job.attempt.source_execution_generation != job.attempt.target_execution_generation;
-                if (advances_binding or job.rebind != null) {
-                    switch (job.binding_commit) {
-                        .pending, .outcome_unknown => break,
-                        .not_started => if (allowed) adoption: {
-                            const previous_epoch = task.durable.binding_epoch;
-                            // The same function the Session was opened
-                            // through, so the epoch it carries and the epoch
-                            // installed here cannot be two different numbers.
-                            const next_epoch = checkpoint_record.installedBindingEpoch(
-                                previous_epoch,
-                                advances_binding,
-                            ) catch {
-                                task.runtime.last_restore_failure = .binding_epoch_exhausted;
-                                install_candidate = false;
-                                break :adoption;
-                            };
-                            const previous_checkpoint = task.durable.checkpoint;
-                            const previous_model = task.durable.execution_model;
-                            const previous_protocol = task.durable.execution_protocol;
-                            var checkpoint = job.outcome.candidate.checkpoint;
-                            if (checkpoint == null) checkpoint = previous_checkpoint;
-                            if (advances_binding) if (checkpoint) |*record| {
-                                record.adoptBindingEpoch(previous_epoch, next_epoch) catch {
-                                    task.runtime.last_restore_failure = .binding_persistence_failed;
-                                    install_candidate = false;
-                                    break :adoption;
-                                };
-                            };
-                            task.durable.checkpoint = checkpoint;
-                            if (job.rebind) |rebind| {
-                                if (rebind.phase == .restoring_target or !std.mem.eql(u8, previous_model, job.attempt.task_model))
-                                    task.durable.execution_model = rebind.projected_model.?;
-                                task.durable.execution_protocol = job.attempt.protocol;
-                            }
-                            task.durable.execution_generation = job.attempt.target_execution_generation;
-                            task.durable.binding_epoch = next_epoch;
-                            const commit = effects.queueBinding(task.durable.id) catch |err| failed: {
-                                if (err == error.TaskBusy or err == error.QueueFull) break :failed null;
-                                break :failed @as(?DurableCommit, .failed);
-                            };
-                            task.durable.execution_generation = job.attempt.source_execution_generation;
-                            task.durable.binding_epoch = previous_epoch;
-                            task.durable.checkpoint = previous_checkpoint;
-                            task.durable.execution_model = previous_model;
-                            task.durable.execution_protocol = previous_protocol;
-                            // null means an accepted worker or temporarily full
-                            // writer. Composition marks pending upon admission.
-                            if (commit) |outcome| job.binding_commit = switch (outcome) {
-                                .committed => .committed,
-                                .failed => .failed,
-                                .outcome_unknown => .outcome_unknown,
-                            };
-                            if (job.binding_commit != .not_started) result.changed = true;
-                            if (job.binding_commit == .committed or job.binding_commit == .failed) continue;
-                            break;
-                        },
-                        .committed => {
-                            // Durable truth must be adopted even if external
-                            // authority became stale after the writer started.
-                            std.debug.assert(task.durable.binding_epoch == job.attempt.binding_epoch);
-                            std.debug.assert(task.durable.execution_generation == job.attempt.source_execution_generation);
-                            const previous_epoch = task.durable.binding_epoch;
-                            // The same function the open and the `.not_started`
-                            // arm use. `unreachable` is sound here and nowhere
-                            // else: the assert above pins this epoch to the
-                            // attempt's, and the attempt could not have been
-                            // opened at `maxInt` with an advancing binding --
-                            // `openSession` refuses that before a Session
-                            // exists.
-                            const next_epoch = checkpoint_record.installedBindingEpoch(
-                                previous_epoch,
-                                advances_binding,
-                            ) catch unreachable;
-                            if (job.rebind) |*rebind| {
-                                if (job.outcome.candidate.checkpoint) |value| {
-                                    var record = value;
-                                    if (advances_binding) record.adoptBindingEpoch(previous_epoch, next_epoch) catch unreachable;
-                                    if (task.durable.checkpoint) |*old| {
-                                        // The original baseline is still needed
-                                        // for a possible rollback. A superseded
-                                        // committed target is no longer needed.
-                                        const baseline_owned = if (job.attempt.checkpoint) |baseline| checkpointIdentityEqual(old.blob, baseline.blob) else false;
-                                        if (!baseline_owned and !checkpointIdentityEqual(old.blob, record.blob))
-                                            if (effects.retire_checkpoint_fn) |retire| retire(effects.context, old.blob);
-                                        old.deinit(self.allocator);
-                                    }
-                                    task.durable.checkpoint = record;
-                                } else if (advances_binding) if (task.durable.checkpoint) |*record| record.adoptBindingEpoch(previous_epoch, next_epoch) catch unreachable;
-                                job.outcome.candidate.checkpoint = null;
-                                if (rebind.phase == .restoring_target or !std.mem.eql(u8, task.durable.execution_model, job.attempt.task_model)) {
-                                    const previous_model = task.durable.execution_model;
-                                    task.durable.execution_model = rebind.projected_model.?;
-                                    rebind.projected_model = previous_model;
-                                }
-                                task.durable.execution_protocol = job.attempt.protocol;
-                            } else if (task.durable.checkpoint) |*record| record.adoptBindingEpoch(previous_epoch, next_epoch) catch unreachable;
-                            task.durable.binding_epoch = next_epoch;
-                            task.durable.execution_generation = job.attempt.target_execution_generation;
-                        },
-                        .failed => {
-                            if (task.runtime.last_restore_failure != .binding_persistence_unknown and task.runtime.last_restore_failure != .cancelled)
-                                task.runtime.last_restore_failure = .binding_persistence_failed;
-                            install_candidate = false;
-                        },
-                    }
-                }
-                var candidate = job.takeCandidate().?;
-                if (candidate.checkpoint) |*record| {
-                    retireUnusedRecoveryCheckpoint(task, record.*, effects);
-                    record.deinit(self.allocator);
-                }
-                if (install_candidate) {
-                    // Core restores the checkpoint's selection intersected
-                    // with the one passed in; the next Run replaces it.
-                    task.runtime.mcp_digest = null;
-                    task.runtime.credential_update_failed = false;
-                    task.runtime.credential_failed_generation = 0;
-                    task.runtime.credential_renewal_deferred = false;
-                    task.runtime.last_restore_report = candidate.report;
-                    task.runtime.last_restore_permission = if (candidate.report) |report| .{
-                        .restored_rules = if (report.revoked_after_restore) 0 else report.restored_permission_rules,
-                        .invalidated_rules = report.invalidated_permission_rules +| (if (report.revoked_after_restore) report.restored_permission_rules else 0),
-                    } else null;
-                    var pinned: ?product_skill.catalog.Snapshot = null;
-                    if (job.rebind != null and job.rebind.?.capabilities != null) {
-                        const rebind = &job.rebind.?;
-                        pinned = task.runtime.restore_catalog;
-                        task.runtime.restore_catalog = null;
-                        if (pinned) |*snapshot| for (snapshot.skills) |*skill| {
-                            // The one site that keeps the empty default,
-                            // because here empty already restricts: a skill
-                            // is enabled only if the grant list names it, so
-                            // an empty list enables nothing. Unlike the
-                            // comparison above, an empty list cannot be
-                            // mistaken for an unchanged one.
-                            const granted: []const []const u8 = if (rebind.capabilities) |capabilities|
-                                if (capabilities.skill) |inputs|
-                                    if (capabilities.original.agent.borrowSkillRestoreInputs(inputs)) |borrow|
-                                        borrow.policy.granted_skill_ids
-                                    else
-                                        &.{}
-                                else
-                                    &.{}
-                            else
-                                &.{};
-                            skill.enabled = skill.enabled and for (granted) |id| {
-                                if (std.mem.eql(u8, id, skill.skill_id)) break true;
-                            } else false;
-                        };
-                        if (pinned) |*snapshot| if (candidate.report) |report| if (report.invalidated_skill_authority != 0) {
-                            snapshot.health = .degraded;
-                        };
-                        task.initial_catalog_preparation = .unavailable;
-                    } else {
-                        task.runtime.mcp_authority = null;
-                        task.initial_catalog_preparation = .uninitialized;
-                    }
-                    task.runtime.attachment = .{ .attached = .{
-                        .binding = candidate.takeBinding(),
-                        .execution = candidate.takeExecution(),
-                        .pinned_catalog = pinned,
-                    } };
-                    if (task.runtime.parked_capabilities) |*inputs| {
-                        inputs.release() catch {};
-                        task.runtime.parked_capabilities = null;
-                    }
-                    task.conversation_observation = .{};
-                    task.runtime.last_restore_failure = if (job.rebind) |rebind| if (rebind.phase == .restoring_original) rebind.failure else null else null;
-                } else {
-                    // Capture the worker result before cancellation, shutdown
-                    // or a stale grant can replace it in the product projection.
-                    if (candidate.rejection) |reason| job.noteLogCause(.fromFailure(reason));
-                    if (job.binding_commit == .failed or allowed) {
-                        job.noteLogCause(.fromFailure(task.runtime.last_restore_failure orelse .restore_rejected));
-                    } else if (rejection == .cancelled or external.shutting_down) {
-                        job.noteLogCause(.cancelled);
-                    } else if (external.authorityChanged()) {
-                        job.noteLogCause(.authority_changed);
-                    } else if (candidate.rejection == null) {
-                        job.noteLogCause(.{ .failure = .restore_rejected });
-                    }
-                    std.debug.assert(task.runtime.attachment == .detached);
-                    release.redactAll(candidate.execution.projectedSecret());
-                    job.credential = &.{};
-                    if (job.rebind) |*rebind| if (rebind.original_credential.ptr == candidate.execution.secret.ptr) {
-                        rebind.original_credential = &.{};
-                    };
-                    candidate.execution.clearCredential();
-                    // Only the ordinary close worker receives this binding.
-                    // It is never published as an executable attachment.
-                    task.initial_catalog_preparation = .uninitialized;
-                    task.runtime.attachment = .{ .attached = .{
-                        .binding = candidate.takeBinding(),
-                        .execution = candidate.takeExecution(),
-                        .pinned_catalog = null,
-                        .health = .session_poisoned,
-                    } };
-                    std.debug.assert(task.runtime.beginClosing());
-                    task.runtime.discarding_restore = true;
-                    task.runtime.close_requested = true;
-                    if (job.rebind) |*rebind| {
-                        rebind.failure = rebind.failure orelse task.runtime.last_restore_failure orelse .restore_rejected;
-                        const restore_original = !external.shutting_down and rebind.phase != .restoring_original and
-                            rebind.original_execution != null and rebind.original_execution.?.owned;
-                        if (restore_original) {
-                            rebind.phase = .closing_candidate;
-                            task.runtime.close_requested = false;
-                            self.startRebindCloseWorker(task, notifier, true) catch {
-                                task.runtime.close_failed = true;
-                            };
-                            result.changed = true;
-                            continue;
-                        }
-                    }
-                }
-            } else if (job.failure()) |failure| {
-                task.runtime.last_restore_failure = failure;
-                result.mcp_refresh_needed = result.mcp_refresh_needed or
-                    failure == .runtime_refresh_required;
-                switch (failure) {
-                    .checkpoint_missing => {
-                        task.durable.checkpoint_anchor = .blob_missing;
-                        result.durable_changed = true;
-                    },
-                    .checkpoint_mismatch => {
-                        task.durable.checkpoint_anchor = .blob_mismatch;
-                        result.durable_changed = true;
-                    },
-                    .checkpoint_io => {
-                        task.durable.checkpoint_attempt = .io_failed;
-                        result.durable_changed = true;
-                    },
-                    .candidate_cleanup_failed => self.recovery_poisoned = true,
-                    else => {},
-                }
-            }
-            self.finishRecovery(task, job, effects, release);
-            result.changed = true;
-        }
-        return result;
-    }
-
     /// The only production entry point that settles asynchronous Task-owned
     /// lifecycle state on the composition thread.
     pub fn reconcileLifecycle(
@@ -9497,15 +7915,13 @@ pub const Runtime = struct {
         result.changed = titles.changed;
         result.durable_changed = titles.durable_changed;
 
-        const recovery = self.syncRecoveryCompletions(effects.recovery, effects.release, effects.notifier);
-        result.changed = recovery.changed or result.changed;
-        result.durable_changed = recovery.durable_changed or result.durable_changed;
-        result.mcp_refresh_needed = recovery.mcp_refresh_needed;
-
-        result.changed = self.requestPermissionStops() or result.changed;
         const operations = self.syncOperationRecords(effects.events);
         result.changed = operations.changed or result.changed;
         result.durable_changed = operations.durable_changed or result.durable_changed;
+        if (self.notePlanDues(effects.plan_dues)) result.changed = true;
+        const unattended = self.settleUnattendedWaits(effects.now_unix_ms, effects.successor_due);
+        result.changed = unattended.changed or result.changed;
+        result.durable_changed = unattended.durable_changed or result.durable_changed;
         result.changed = self.syncCheckpointPostprocesses(effects.checkpoint) or result.changed;
         result.changed = self.requestPoisonedSessionCloses() or result.changed;
         result.changed = self.syncRequestedCloses(effects.notifier) or result.changed;
@@ -9519,11 +7935,11 @@ pub const Runtime = struct {
             rebind_close_settled = (close.changed and rebind_close) or rebind_close_settled;
         }
         // A settled close can end recovery and release the shared history
-        // barrier. Advance its owner and every writer waiter in this turn,
-        // including shutdown where no later wake runs. This is one bounded
-        // pass after physical closes, never a loop driven by `changed`.
-        if (rebind_close_settled)
-            result.include(self.syncRecoveryCompletions(effects.recovery, effects.release, effects.notifier));
+        // barrier: Control's lifecycle pass settles its owner and every
+        // writer waiter in this turn, including shutdown where no later wake
+        // runs. One bounded pass after physical closes, never a loop driven
+        // by `changed`.
+        result.rebind_close_settled = rebind_close_settled;
         // Checkpoint/close reconciliation above can retire the final lease on
         // this very pass. Do not retain the scrub credential until another wake.
         self.releaseQuiescentRunEffects(effects.release);
@@ -9539,14 +7955,14 @@ pub const Runtime = struct {
     }
 };
 
-const CheckpointCoverageOverlay = struct {
+pub const CheckpointCoverageOverlay = struct {
     prior_run_id: u64,
     prior_compact_id: u64,
     next_run_id: u64,
     next_compact_id: u64,
 };
 
-fn beginCheckpointCoverageOverlay(
+pub fn beginCheckpointCoverageOverlay(
     task: *task_state.Task,
     candidate: *const task_state.CheckpointCandidate,
 ) ?CheckpointCoverageOverlay {
@@ -9607,7 +8023,7 @@ fn beginCheckpointCoverageOverlay(
     return overlay;
 }
 
-fn rollbackCheckpointCoverageOverlay(
+pub fn rollbackCheckpointCoverageOverlay(
     task: *task_state.Task,
     overlay: CheckpointCoverageOverlay,
 ) void {
@@ -9659,7 +8075,33 @@ fn markAutomaticTitleUserOverride(task: *task_state.Task) void {
     }
 }
 
-fn projectionAuthorityQuery(
+/// What a Metask use means for this Task's next message: a reason it waits
+/// or fails, and the renewal epoch a wait is for. Only a Task that uses
+/// Metask is held by it.
+pub const MetaskInput = struct {
+    blocker: ?SendInputReason = null,
+    /// The renewal epoch a message waits out while Account connects.
+    recovery_epoch: ?u64 = null,
+};
+
+pub fn metaskInput(task: *const task_state.Task, authority: ProjectionAuthority) MetaskInput {
+    const uses_metask = if (task.durable.model_intent) |intent|
+        std.mem.eql(u8, intent.modelRef().source_id, models_contract.metask_source_id)
+    else if (task.runtime.executionConst()) |execution|
+        execution.isMetask()
+    else
+        false;
+    if (!uses_metask) return .{};
+    return switch (authority.metask_gate orelse return .{}) {
+        .account_wait => |epoch| .{ .blocker = .metask_authorization_recovering, .recovery_epoch = epoch },
+        .stop, .absent => .{ .blocker = .metask_authorization_required },
+        .ready => .{},
+        .catalog_loading => .{ .blocker = .models_catalog_loading },
+        .catalog_failed => .{ .blocker = .models_catalog_failed },
+    };
+}
+
+pub fn projectionAuthorityQuery(
     task: *const task_state.Task,
 ) ProjectionAuthorityQuery {
     return .{
@@ -9937,6 +8379,13 @@ fn writePendingUiProjection(
         return;
     }
     const run = task_state.findRun(task.durable.runs, pending.run_id) orelse return error.InvalidUiResponse;
+    const runtime: *const Runtime = pending_context.runtime;
+    // Path and host buffers are tens of KiB: kept off the snapshot writer's stack.
+    const input = runtime.allocator.create(PolicyInput) catch return error.OutOfMemory;
+    defer runtime.allocator.destroy(input);
+    input.* = .{};
+    const outcome = input.decide(runtime, task, parsed.value(), pending.facts) catch return error.OutOfMemory;
+    const scope = rememberScope(task, run, pending.request_id, parsed.value(), outcome);
     task_view.writePendingUi(
         writer,
         text_projection,
@@ -9944,13 +8393,39 @@ fn writePendingUiProjection(
         pending.run_id,
         task.runtime.pending_ui_order,
         parsed.value(),
-        run.prior_policy_request_id == pending.request_id,
+        .{
+            .previous_policy = run.prior_policy_request_id == pending.request_id,
+            .remember = scope == .core,
+            .remember_allow = rememberAllowAvailable(runtime.allocator, text_projection, parsed.value()) catch return error.OutOfMemory,
+            .scope = switch (scope) {
+                .own => |remember| remember,
+                .none, .core => null,
+            },
+            .scope_target = switch (pending.facts.target) {
+                .path => |path| if (path.final.len != 0) path.final else path.opened,
+                else => null,
+            },
+            .reason = switch (outcome) {
+                .ask => |ask| ask.reason,
+                else => null,
+            },
+            .unattended_deadline_unix_ms = unattendedDeadline(task, pending.run_id, pending.request_id),
+        },
     ) catch |err| return err;
+}
+
+/// When the unattended Run's waiting request ends unanswered if nobody
+/// answers: its wait's limit, or its plan being due again if sooner.
+fn unattendedDeadline(task: *const task_state.Task, run_id: u64, request_id: u64) ?u64 {
+    const wait = task.unattended_wait orelse return null;
+    if (wait.run_id != run_id or wait.request_id != request_id) return null;
+    const expiry = wait.since_unix_ms +| unattended_wait_limit_ms;
+    return if (task.plan_due_unix_ms) |due| @min(expiry, due) else expiry;
 }
 
 // Inline media and submitted messages have a Task-wide presentation identity.
 // Reserve their position in both clocks so they also delimit Run process segments.
-fn takeRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
+pub fn takeRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
     task.durable.next_presentation_order = @max(task.durable.next_presentation_order, run.next_activity_order);
     const order = try task.durable.takePresentationOrder();
     run.next_activity_order = order + 1;
@@ -9958,315 +8433,40 @@ fn takeRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) 
     return order;
 }
 
-fn takeActivityOrder(run: *task_state.RunRecord) u64 {
+pub fn takeActivityOrder(run: *task_state.RunRecord) u64 {
     const order = run.next_activity_order;
     std.debug.assert(order != std.math.maxInt(u64));
     run.next_activity_order += 1;
     return order;
 }
 
-fn freeEventText(raw_context: *anyopaque, target: *task_state.TrackedText) void {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    context.effects.text.releaseBytes(target.list.capacity);
-    target.list.deinit(context.runtime.allocator);
-}
+const freeEventText = task_events.freeEventText;
+const appendEventAssistant = task_events.appendEventAssistant;
+const appendEventGroup = task_events.appendEventGroup;
+const replaceEventText = task_events.replaceEventText;
+const findOrCreateEventTool = task_events.findOrCreateEventTool;
+pub const captureTrackedOutputs = task_events.captureTrackedOutputs;
+const freeTrackedOutputs = task_events.freeTrackedOutputs;
+const recordEventOutput = task_events.recordEventOutput;
+const retainEventGeneratedMedia = task_events.retainEventGeneratedMedia;
+const retainGeneratedMedia = task_events.retainGeneratedMedia;
+const replaceEventFileReferences = task_events.replaceEventFileReferences;
+const projectReferenceText = task_events.projectReferenceText;
+const discardReferenceText = task_events.discardReferenceText;
+const clearEventFileReferences = task_events.clearEventFileReferences;
+const recordEventFileChanges = task_events.recordEventFileChanges;
+const markFileChangesIncomplete = task_events.markFileChangesIncomplete;
+const fileChangeRouteDigest = task_events.fileChangeRouteDigest;
+const findFileChangeByRouteDigest = task_events.findFileChangeByRouteDigest;
+const findEmptyFileChange = task_events.findEmptyFileChange;
+const normalizedFileChangePath = task_events.normalizedFileChangePath;
+const absoluteInsideWorkspace = task_events.absoluteInsideWorkspace;
+const findEmptyTool = task_events.findEmptyTool;
+const reserveToolSlot = task_events.reserveToolSlot;
+const findToolByRouteDigest = task_events.findToolByRouteDigest;
+const formatFileReferenceId = task_events.formatFileReferenceId;
 
-fn appendEventAssistant(
-    raw_context: *anyopaque,
-    target: *task_state.TrackedText,
-    suffix: []const u8,
-    max: usize,
-    credential: []const u8,
-) task_state.EventProjectionError!bool {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    if (suffix.len > max - target.list.items.len)
-        return error.ProjectionCapacity;
-    const needed = target.list.items.len + suffix.len;
-    if (needed > target.list.capacity) {
-        const growth = @max(@as(usize, 1024), target.list.capacity / 2);
-        const desired = @min(max, @max(needed, target.list.capacity + growth));
-        const added = desired - target.list.capacity;
-        try context.effects.text.reserveBytes(added);
-        target.list.ensureTotalCapacityPrecise(
-            context.runtime.allocator,
-            desired,
-        ) catch |err| {
-            context.effects.text.releaseBytes(added);
-            return err;
-        };
-    }
-    target.list.appendSliceAssumeCapacity(suffix);
-    return redactTrackedTextSecrets(target, context.secrets(credential));
-}
-
-fn appendEventGroup(
-    raw_context: *anyopaque,
-    target: *task_state.TrackedText,
-    first: []const u8,
-    second: []const u8,
-    max: usize,
-    credential: []const u8,
-) task_state.EventProjectionError!bool {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    const added = std.math.add(usize, first.len, second.len) catch
-        return error.ProjectionCapacity;
-    if (target.list.items.len > max or added > max - target.list.items.len)
-        return error.ProjectionCapacity;
-    const needed = target.list.items.len + added;
-    if (needed > target.list.capacity) {
-        const growth = @max(@as(usize, 1024), target.list.capacity / 2);
-        const desired = @min(max, @max(needed, target.list.capacity + growth));
-        const reserved = desired - target.list.capacity;
-        try context.effects.text.reserveBytes(reserved);
-        target.list.ensureTotalCapacityPrecise(
-            context.runtime.allocator,
-            desired,
-        ) catch |err| {
-            context.effects.text.releaseBytes(reserved);
-            return err;
-        };
-    }
-    // No fallible operation remains after the reserve, so callers may commit
-    // their segment state immediately after this returns.
-    target.list.appendSliceAssumeCapacity(first);
-    target.list.appendSliceAssumeCapacity(second);
-    return redactTrackedTextSecrets(target, context.secrets(credential));
-}
-
-fn replaceEventText(
-    raw_context: *anyopaque,
-    target: *[]u8,
-    value: []const u8,
-    max: usize,
-    credential: []const u8,
-) task_state.EventProjectionError!task_state.TextProjectionResult {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    const previous = target.*;
-    const projected = try context.effects.text.project(
-        value,
-        max,
-        context.secrets(credential),
-        previous.len,
-    );
-    target.* = projected.value;
-    context.effects.text.discardPrevious(previous);
-    return .{ .truncated = projected.truncated, .redacted = projected.redacted };
-}
-
-fn findOrCreateEventTool(
-    raw_context: *anyopaque,
-    run_record: *task_state.RunRecord,
-    id: []const u8,
-    name: []const u8,
-    input: []const u8,
-) task_state.EventProjectionError!*task_state.ToolView {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    const digest = toolRouteDigest(id);
-    if (findToolByRouteDigest(run_record.tools, digest)) |tool| return tool;
-    const slot = try reserveToolSlot(context.runtime.allocator, run_record);
-    const order = run_record.next_activity_order;
-    var product_id_storage: [task_state.tool_product_id_capacity]u8 = undefined;
-    const product_id = std.fmt.bufPrint(
-        &product_id_storage,
-        "tool-{d}",
-        .{order},
-    ) catch unreachable;
-    const owned_id = (try context.effects.text.project(
-        product_id,
-        task_state.tool_product_id_capacity,
-        &.{},
-        0,
-    )).value;
-    errdefer context.effects.text.discardCandidate(owned_id);
-    const owned_name = try context.effects.text.project(
-        name,
-        context.effects.max_tool_field_bytes,
-        run_record.redactionSecrets(),
-        0,
-    );
-    errdefer context.effects.text.discardCandidate(owned_name.value);
-    const owned_input = try context.effects.text.project(
-        input,
-        context.effects.max_tool_field_bytes,
-        run_record.redactionSecrets(),
-        0,
-    );
-    errdefer context.effects.text.discardCandidate(owned_input.value);
-    const progress = (try context.effects.text.project(
-        "",
-        context.effects.max_tool_field_bytes,
-        &.{},
-        0,
-    )).value;
-    errdefer context.effects.text.discardCandidate(progress);
-    const content = (try context.effects.text.project(
-        "",
-        context.effects.max_tool_field_bytes,
-        &.{},
-        0,
-    )).value;
-    errdefer context.effects.text.discardCandidate(content);
-    // References arrive with the result and are allocated for their count.
-    run_record.tools[slot] = .{
-        .route_digest = digest,
-        .id = owned_id,
-        .order = takeActivityOrder(run_record),
-        .name = owned_name.value,
-        .input = owned_input.value,
-        .progress = progress,
-        .content = content,
-        .state = .running,
-        .input_truncated = owned_input.value.len < input.len,
-        .redacted = owned_name.redacted or owned_input.redacted,
-    };
-    return &run_record.tools[slot].?;
-}
-
-fn captureTrackedOutputs(allocator: std.mem.Allocator, task: *const task_state.Task) ![]task_state.TrackedOutput {
-    var tracked: std.ArrayList(task_state.TrackedOutput) = .empty;
-    errdefer {
-        for (tracked.items) |output| allocator.free(output.locator);
-        tracked.deinit(allocator);
-    }
-    for (task.durable.runs) |*entry| if (entry.*) |*run| {
-        if (!task_policy.runProjected(task, run)) continue;
-        for (&run.outputs) |*slot| if (slot.*) |*output| {
-            if (output.redacted or output.locator.len == 0 or task_policy.conversationOutput(task, output) != output) continue;
-            const locator = try allocator.dupe(u8, output.locator);
-            errdefer allocator.free(locator);
-            try tracked.append(allocator, .{ .id = std.fmt.bytesToHex(output.id, .lower), .locator = locator });
-        };
-    };
-    return tracked.toOwnedSlice(allocator);
-}
-
-fn freeTrackedOutputs(allocator: std.mem.Allocator, tracked: []task_state.TrackedOutput) void {
-    for (tracked) |output| allocator.free(output.locator);
-    allocator.free(tracked);
-}
-
-fn recordEventOutput(
-    raw_context: *anyopaque,
-    run: *task_state.RunRecord,
-    receipt: *const agent.FileDeliveryReceipt,
-) task_state.EventProjectionError!void {
-    receipt.validate() catch return error.InvalidDeliveryReceipt;
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    var empty: ?*?task_state.OutputRecord = null;
-    for (&run.outputs) |*entry| {
-        if (entry.*) |*existing| {
-            if (!std.mem.eql(u8, &existing.id, &receipt.id)) continue;
-            if (existing.size_bytes != receipt.size_bytes or
-                !std.mem.eql(u8, &existing.sha256, &receipt.sha256) or
-                (!existing.redacted and !std.mem.eql(u8, existing.locator, receipt.pathView())))
-                return error.InvalidDeliveryReceipt;
-            return;
-        } else if (empty == null) empty = entry;
-    }
-    const slot = empty orelse return error.ToolCapacity;
-    const path = try context.effects.text.projectReceipt(
-        receipt.pathView(),
-        agent.FileDeliveryReceipt.max_path_bytes,
-        run.redactionSecrets(),
-    );
-    slot.* = .{
-        .id = receipt.id,
-        .locator = path.value,
-        .size_bytes = receipt.size_bytes,
-        .sha256 = receipt.sha256,
-        .redacted = path.redacted or path.truncated,
-    };
-}
-
-fn retainEventGeneratedMedia(raw_context: *anyopaque, run: *task_state.RunRecord, id: []const u8, path: []const u8, task_id: u64, media: task_state.GeneratedMedia) task_state.EventProjectionError!*task_state.ToolView {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    return retainGeneratedMedia(context, run, toolRouteDigest(id), path, task_id, media);
-}
-
-fn retainGeneratedMedia(context: *EventContext, run: *task_state.RunRecord, digest: [agent.tool_route_digest_bytes]u8, path: []const u8, task_id: u64, media: task_state.GeneratedMedia) task_state.EventProjectionError!*task_state.ToolView {
-    const generated = [_]CoreFileReference{.{ .locator = .{ .workspace_path = path }, .title = "", .kind = @tagName(media) }};
-    // Terminal receipt tails reach this outside an event. The revision moves
-    // only once a record carries the references; a failure changes none.
-    if (findToolByRouteDigest(run.tools, digest)) |tool| {
-        try replaceToolFileReferences(context, tool, &generated, media, run.initial_credentials[0], task_id, run.generation);
-        run.tool_revision +%= 1;
-        if (!tool.receipt_metadata) {
-            // Existing owned identity moves from display accounting to the
-            // already bounded trusted metadata owner, without copying it.
-            context.effects.text.releaseBytes(tool.id.len + tool.name.len);
-            tool.receipt_metadata = true;
-        }
-        return tool;
-    }
-    const slot = try reserveToolSlot(context.runtime.allocator, run);
-    var storage: [task_state.tool_product_id_capacity]u8 = undefined;
-    const id = std.fmt.bufPrint(&storage, "tool-{d}", .{run.next_activity_order}) catch unreachable;
-    const owned_id = try context.effects.text.projectReceipt(id, storage.len, &.{});
-    errdefer context.runtime.allocator.free(owned_id.value);
-    const name = try context.effects.text.projectReceipt(if (media == .image) "GenerateImage" else "GenerateVideo", context.effects.max_tool_field_bytes, run.redactionSecrets());
-    errdefer context.runtime.allocator.free(name.value);
-    var candidate = task_state.ToolView{
-        .route_digest = digest,
-        .id = owned_id.value,
-        .name = name.value,
-        .order = takeActivityOrder(run),
-        .input = &.{},
-        .progress = &.{},
-        .content = &.{},
-        .state = .completed,
-        .receipt_metadata = true,
-        .redacted = name.redacted,
-    };
-    errdefer {
-        clearEventFileReferences(context, &candidate);
-        if (candidate.file_refs) |refs| context.runtime.allocator.free(refs);
-    }
-    try replaceToolFileReferences(context, &candidate, &generated, media, run.initial_credentials[0], task_id, run.generation);
-    run.tool_revision +%= 1;
-    run.tools[slot] = candidate;
-    return &run.tools[slot].?;
-}
-
-fn replaceEventFileReferences(
-    raw_context: *anyopaque,
-    tool: *task_state.ToolView,
-    envelope: *const agent.OwnedCoreEvent,
-    credential: []const u8,
-    task_id: u64,
-    run_generation: u64,
-) task_state.EventProjectionError!void {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    const event = switch (envelope.event.value) {
-        .unknown => unreachable,
-        .known => |known| known,
-    };
-    const result = switch (event) {
-        .tool_result => |value| value,
-        else => unreachable,
-    };
-    const refs = if (comptime @hasField(@TypeOf(result), "file_refs"))
-        result.file_refs
-    else
-        null;
-    const generated = [_]CoreFileReference{.{ .locator = .{ .workspace_path = envelope.generated_image_path orelse "" }, .title = "", .kind = "image" }};
-    const values = if (envelope.generated_image_path != null) &generated else refs orelse &.{};
-    return replaceToolFileReferences(context, tool, values, if (envelope.generated_image_path != null) .image else null, credential, task_id, run_generation);
-}
-
-const CoreKnownEvent = @FieldType(@FieldType(@FieldType(agent.OwnedCoreEvent, "event"), "value"), "known");
-const CoreToolResult = @FieldType(CoreKnownEvent, "tool_result");
-const CoreFileReference = std.meta.Child(std.meta.Child(@FieldType(CoreToolResult, "file_refs")));
-
-fn projectReferenceText(context: *EventContext, receipt: bool, value: []const u8, max: usize, sensitive: []const []const u8, reclaimable: usize) task_state.EventProjectionError!ProjectedText {
-    if (receipt) return context.effects.text.projectReceipt(value, max, sensitive);
-    return context.effects.text.project(value, max, sensitive, reclaimable);
-}
-
-fn discardReferenceText(context: *EventContext, receipt: bool, value: []u8) void {
-    if (receipt) context.runtime.allocator.free(value) else context.effects.text.discardCandidate(value);
-}
-
-fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView, values: []const CoreFileReference, media: ?task_state.GeneratedMedia, credential: []const u8, task_id: u64, run_generation: u64) task_state.EventProjectionError!void {
+pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView, values: []const CoreFileReference, media: ?task_state.GeneratedMedia, credential: []const u8, task_id: u64, run_generation: u64) task_state.EventProjectionError!void {
     const receipt = media != null;
     var candidate = tool.*;
     candidate.file_refs = null;
@@ -10409,316 +8609,17 @@ fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView,
     tool.redacted = candidate.redacted;
 }
 
-fn clearEventFileReferences(context: *EventContext, tool: *task_state.ToolView) void {
-    const refs = tool.file_refs orelse return;
-    for (refs) |*entry| {
-        if (entry.*) |*reference| {
-            discardReferenceText(context, reference.generated(), reference.id);
-            discardReferenceText(context, reference.generated(), reference.title);
-            discardReferenceText(context, reference.generated(), reference.display_path);
-            discardReferenceText(context, reference.generated(), reference.kind);
-            discardReferenceText(context, reference.generated(), reference.locator);
-        }
-        entry.* = null;
-    }
-}
+const CoreKnownEvent = @FieldType(@FieldType(@FieldType(agent.OwnedCoreEvent, "event"), "value"), "known");
+const CoreToolResult = @FieldType(CoreKnownEvent, "tool_result");
+pub const CoreFileReference = std.meta.Child(std.meta.Child(@FieldType(CoreToolResult, "file_refs")));
 
-fn recordEventFileChanges(
-    raw_context: *anyopaque,
-    run: *task_state.RunRecord,
-    envelope: *const agent.OwnedCoreEvent,
-    task_id: u64,
-    workspace_root: []const u8,
-) bool {
-    const context: *EventContext = @ptrCast(@alignCast(raw_context));
-    const event = switch (envelope.event.value) {
-        .unknown => unreachable,
-        .known => |known| known,
-    };
-    const observation = switch (event) {
-        .file_changes => |value| value,
-        else => unreachable,
-    };
-    var changed = false;
-    if (observation.overflow or observation.lost)
-        changed = markFileChangesIncomplete(run) or changed;
-    for (observation.changes, 0..) |change, index| {
-        const status: task_state.FileChangeStatus = switch (change.status) {
-            .applied => .applied,
-            .partial => .partial,
-            .no_change, .failed, .rejected => continue,
-        };
-        const kind: task_state.FileChangeKind = switch (change.kind) {
-            .created => .created,
-            .modified => .modified,
-            .deleted => .deleted,
-            .moved => .moved,
-        };
-        const route_digest = fileChangeRouteDigest(observation.id, index);
-        if (findFileChangeByRouteDigest(run.file_changes, route_digest) != null)
-            continue;
-        const slot = findEmptyFileChange(run.file_changes) orelse {
-            changed = markFileChangesIncomplete(run) or changed;
-            break;
-        };
-        var path_storage: [4096]u8 = undefined;
-        const display_path = normalizedFileChangePath(
-            change.locator,
-            workspace_root,
-            &path_storage,
-        ) orelse {
-            changed = markFileChangesIncomplete(run) or changed;
-            continue;
-        };
-        var from_storage: [4096]u8 = undefined;
-        const from_display_path = if (kind == .moved) blk: {
-            const from = change.from_locator orelse {
-                changed = markFileChangesIncomplete(run) or changed;
-                continue;
-            };
-            break :blk normalizedFileChangePath(
-                from,
-                workspace_root,
-                &from_storage,
-            ) orelse {
-                changed = markFileChangesIncomplete(run) or changed;
-                continue;
-            };
-        } else null;
-        const order = run.next_activity_order;
-        var id_storage: [task_state.file_change_product_id_capacity]u8 = undefined;
-        const product_id = std.fmt.bufPrint(
-            &id_storage,
-            "change-{d}-{d}-{d}",
-            .{ task_id, run.generation, order },
-        ) catch unreachable;
-        var owned_id: ?[]u8 = null;
-        var owned_path: ?[]u8 = null;
-        var owned_from: ?[]u8 = null;
-        const id_projection = context.effects.text.project(
-            product_id,
-            product_id.len,
-            &.{},
-            0,
-        ) catch {
-            changed = markFileChangesIncomplete(run) or changed;
-            continue;
-        };
-        owned_id = id_projection.value;
-        const path_projection = context.effects.text.project(
-            display_path,
-            context.effects.max_file_change_field_bytes,
-            run.redactionSecrets(),
-            0,
-        ) catch {
-            context.effects.text.discardCandidate(owned_id.?);
-            changed = markFileChangesIncomplete(run) or changed;
-            continue;
-        };
-        owned_path = path_projection.value;
-        if (path_projection.truncated) {
-            context.effects.text.discardCandidate(owned_path.?);
-            context.effects.text.discardCandidate(owned_id.?);
-            changed = markFileChangesIncomplete(run) or changed;
-            continue;
-        }
-        var from_redacted = false;
-        if (from_display_path) |from| {
-            const from_projection = context.effects.text.project(
-                from,
-                context.effects.max_file_change_field_bytes,
-                run.redactionSecrets(),
-                0,
-            ) catch {
-                context.effects.text.discardCandidate(owned_path.?);
-                context.effects.text.discardCandidate(owned_id.?);
-                changed = markFileChangesIncomplete(run) or changed;
-                continue;
-            };
-            owned_from = from_projection.value;
-            if (from_projection.truncated) {
-                context.effects.text.discardCandidate(owned_from.?);
-                context.effects.text.discardCandidate(owned_path.?);
-                context.effects.text.discardCandidate(owned_id.?);
-                changed = markFileChangesIncomplete(run) or changed;
-                continue;
-            }
-            from_redacted = from_projection.redacted;
-        }
-        run.file_changes[slot] = .{
-            .route_digest = route_digest,
-            .id = owned_id.?,
-            .order = takeActivityOrder(run),
-            .kind = kind,
-            .status = status,
-            .display_path = owned_path.?,
-            .from_display_path = owned_from,
-            .before_bytes = change.before_bytes,
-            .after_bytes = change.after_bytes,
-            .diff_complete = change.diff_complete,
-            .redacted = path_projection.redacted or from_redacted,
-        };
-        std.debug.assert(run.file_changes[slot].?.order == order);
-        if (change.unified_diff) |diff| if (diff.len != 0) {
-            switch (context.effects.file_change_diff.enqueue(
-                task_id,
-                run.generation,
-                order,
-                diff,
-            )) {
-                .queued => |queued| {
-                    run.pending_file_change_artifacts += 1;
-                    run.file_changes[slot].?.redacted =
-                        run.file_changes[slot].?.redacted or queued.redacted;
-                },
-                .unavailable => changed = markFileChangesIncomplete(run) or changed,
-            }
-        };
-        changed = true;
-    }
-    return changed;
-}
-
-fn markFileChangesIncomplete(run: *task_state.RunRecord) bool {
-    run.file_changes_known_loss = true;
-    if (run.file_change_observation == .incomplete) return false;
-    run.file_change_observation = .incomplete;
-    return true;
-}
-
-fn fileChangeRouteDigest(
-    event_id: []const u8,
-    index: usize,
-) [task_state.file_change_route_digest_bytes]u8 {
-    var digest = std.crypto.hash.sha2.Sha256.init(.{});
-    digest.update(event_id);
-    digest.update(&.{0});
-    var index_bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &index_bytes, @intCast(index), .big);
-    digest.update(&index_bytes);
-    var result: [task_state.file_change_route_digest_bytes]u8 = undefined;
-    digest.final(&result);
-    return result;
-}
-
-fn findFileChangeByRouteDigest(
-    changes: []?task_state.FileChangeView,
-    digest: [task_state.file_change_route_digest_bytes]u8,
-) ?*task_state.FileChangeView {
-    for (changes) |*entry| if (entry.*) |*change|
-        if (std.mem.eql(u8, &change.route_digest, &digest)) return change;
-    return null;
-}
-
-fn findEmptyFileChange(changes: []?task_state.FileChangeView) ?usize {
-    for (changes, 0..) |entry, index| if (entry == null) return index;
-    return null;
-}
-
-fn normalizedFileChangePath(
-    locator: anytype,
-    workspace_root: []const u8,
-    storage: []u8,
-) ?[]const u8 {
-    const source = switch (locator) {
-        .workspace_path => |path| path,
-        .absolute_path => |absolute| absoluteInsideWorkspace(
-            workspace_root,
-            absolute,
-        ) orelse return null,
-        .uri => return null,
-    };
-    if (source.len == 0 or source.len > storage.len or std.fs.path.isAbsolute(source))
-        return null;
-    var written: usize = 0;
-    var component_start: usize = 0;
-    var index: usize = 0;
-    while (index <= source.len) : (index += 1) {
-        if (index != source.len and source[index] != '/' and source[index] != '\\')
-            continue;
-        const component = source[component_start..index];
-        if (component.len == 0 or std.mem.eql(u8, component, ".") or
-            std.mem.eql(u8, component, "..") or
-            std.mem.indexOfScalar(u8, component, 0) != null or
-            (@import("builtin").os.tag == .windows and
-                std.mem.indexOfScalar(u8, component, ':') != null))
-            return null;
-        if (written != 0) {
-            if (written == storage.len) return null;
-            storage[written] = '/';
-            written += 1;
-        }
-        if (component.len > storage.len - written) return null;
-        @memcpy(storage[written..][0..component.len], component);
-        written += component.len;
-        component_start = index + 1;
-    }
-    return storage[0..written];
-}
-
-fn absoluteInsideWorkspace(root: []const u8, absolute: []const u8) ?[]const u8 {
-    if (!std.fs.path.isAbsolute(absolute)) return null;
-    var root_len = root.len;
-    while (root_len > 1 and (root[root_len - 1] == '/' or root[root_len - 1] == '\\'))
-        root_len -= 1;
-    if (absolute.len <= root_len) return null;
-    for (root[0..root_len], absolute[0..root_len]) |left, right| {
-        const same_separator = (left == '/' or left == '\\') and
-            (right == '/' or right == '\\');
-        const same = if (@import("builtin").os.tag == .windows)
-            std.ascii.toLower(left) == std.ascii.toLower(right)
-        else
-            left == right;
-        if (!same and !same_separator) return null;
-    }
-    if (absolute[root_len] != '/' and absolute[root_len] != '\\') return null;
-    return absolute[root_len + 1 ..];
-}
-
-fn findEmptyTool(entries: []?task_state.ToolView) ?usize {
-    for (entries, 0..) |entry, index| if (entry == null) return index;
-    return null;
-}
-
-/// A Run keeps every Tool record; the slots double when full. Growth moves
-/// the records, which is safe because a `*ToolView` lives only inside one
-/// main-thread event or receipt application: snapshots and Tool pages format
-/// synchronously, file previews copy what they resolve, persistence copies
-/// into its own wire array and no worker reads a Run's Tool slots.
-fn reserveToolSlot(allocator: std.mem.Allocator, run: *task_state.RunRecord) std.mem.Allocator.Error!usize {
-    return findEmptyTool(run.tools) orelse growHistory(allocator, task_state.ToolView, &run.tools);
-}
-
-const toolRouteDigest = agent.toolRouteDigest;
-
-fn findToolByRouteDigest(
-    tools: []?task_state.ToolView,
-    digest: [task_state.tool_route_digest_bytes]u8,
-) ?*task_state.ToolView {
-    for (tools) |*entry| if (entry.*) |*tool|
-        if (std.mem.eql(u8, &tool.route_digest, &digest)) return tool;
-    return null;
-}
-
-fn formatFileReferenceId(
-    storage: []u8,
-    task_id: u64,
-    run_generation: u64,
-    tool_order: u64,
-    index: usize,
-) []const u8 {
-    return std.fmt.bufPrint(
-        storage,
-        "file-{d}-{d}-{d}-{d}",
-        .{ task_id, run_generation, tool_order, index },
-    ) catch unreachable;
-}
+pub const toolRouteDigest = agent.toolRouteDigest;
 
 fn redactTrackedText(target: *task_state.TrackedText, credential: []const u8) bool {
     return redactTrackedTextSecrets(target, &.{credential});
 }
 
-fn redactTrackedTextSecrets(target: *task_state.TrackedText, secrets: []const []const u8) bool {
+pub fn redactTrackedTextSecrets(target: *task_state.TrackedText, secrets: []const []const u8) bool {
     std.debug.assert(target.committed_len <= target.list.items.len);
     var read = target.committed_len;
     var write = target.committed_len;
@@ -10923,7 +8824,7 @@ fn deinitTool(
     tool.* = undefined;
 }
 
-fn deinitRunInput(
+pub fn deinitRunInput(
     self: *Runtime,
     effects: ReleaseEffects,
     input: *task_state.RunInputRecord,
@@ -10980,7 +8881,7 @@ fn cancelTaskCheckpoints(task: *task_state.Task) void {
     }
 }
 
-fn checkpointMutationPending(
+pub fn checkpointMutationPending(
     task: *const task_state.Task,
     health: *const std.atomic.Value(checkpoint_store.Health),
 ) bool {
@@ -10988,14 +8889,50 @@ fn checkpointMutationPending(
         task.runtime.worker_leases.hasLive();
 }
 
-fn freshConversationAllowed(task: *const task_state.Task) bool {
+pub fn freshConversationAllowed(task: *const task_state.Task) bool {
     return task.durable.checkpoint == null and
         task_policy.maxCoveredRunId(task) == 0 and
         task_policy.maxCoveredCompactId(task) == 0 and
         !task_policy.hasPendingConversationCoverage(task);
 }
 
-fn taskExecutionInput(
+/// Whether a Task's Session can take work, or its close is asked for, under
+/// way or failed: the one answer deletion, Session pressure, an approval
+/// change's restore, a resent input, the approval lane's history work and a
+/// Run's admission read (§3: each used to tell it its own way).
+pub const SessionState = union(enum) {
+    /// No Session.
+    none,
+    /// A Session no close is asked of.
+    live,
+    /// Its close is asked for or under way. `started` from the start of its
+    /// worker until its result is taken: the close releases the Session only
+    /// without a live lease, so the Task must gain none in between.
+    closing: struct { started: bool },
+    /// Its close failed: the Session stays, not executable, until an
+    /// explicit retry asks for another close.
+    close_failed,
+};
+
+pub const SessionCloseBlockers = struct { closing: ?u64 = null, close_failed: ?u64 = null };
+
+pub fn sessionState(task: *const task_state.Task) SessionState {
+    const started = task.runtime.close_completion.load(.acquire) != .none;
+    if (task.runtime.close_requested or task.runtime.close_thread != null or started)
+        return .{ .closing = .{ .started = started } };
+    if (task.runtime.close_failed and task.runtime.liveConst() != null) return .close_failed;
+    if (task.runtime.hasClosingSession()) return .{ .closing = .{ .started = false } };
+    return if (task.runtime.liveConst() != null) .live else .none;
+}
+
+fn closeStarted(task: *const task_state.Task) bool {
+    return switch (sessionState(task)) {
+        .closing => |closing| closing.started,
+        .none, .live, .close_failed => false,
+    };
+}
+
+pub fn taskExecutionInput(
     task: *const task_state.Task,
 ) error{ ExecutionUnavailable, ExecutionGenerationMismatch }!models_contract.ConfigInput {
     if (task.runtime.credential_update_failed) return error.ExecutionUnavailable;
@@ -11011,695 +8948,46 @@ fn taskExecutionInput(
 const AgentSessionPermission = struct {
     mode: agent.PermissionMode,
     shell: agent.ShellPolicy,
-    interaction: agent.PermissionInteraction,
 };
 
 /// The sole Product compiler from an admitted MetaWork profile to AgentCore
 /// execution configuration. Fresh create and checkpoint restore both consume
 /// this function; callers must not reconstruct the mapping independently.
-fn agentSessionPermission(
-    profile: task_state.PermissionProfile,
-    interaction: task_state.PermissionInteraction,
-) AgentSessionPermission {
+/// A scheduled Task's Session is no different: which Run nobody may be
+/// watching is a Run's fact, and Product bounds that Run's waits itself.
+pub fn agentSessionPermission(profile: task_state.PermissionProfile) AgentSessionPermission {
     return .{
         .mode = switch (profile) {
             .approval_required => .accept_edits,
             .full_access => .full_access,
         },
         .shell = .unrestricted,
-        .interaction = switch (interaction) {
-            .interactive => .interactive,
-            .noninteractive => .noninteractive,
-        },
     };
 }
 
-pub fn selectSkillInput(input: RunInput, current: product_skill.catalog.CatalogProjection) RunError!?task_state.SkillSelection {
-    const selected = input.skillReference() orelse return null;
-    return try selectSkillReference(selected, current);
-}
-
-/// Captures the logical selection an exact Skill reference makes against the
-/// catalog the user saw.
-pub fn selectSkillReference(selected: task_state.SkillReference, current: product_skill.catalog.CatalogProjection) RunError!task_state.SkillSelection {
-    if (current.availability != .ready and current.availability != .degraded) return error.CatalogUnavailable;
-    if (!std.mem.eql(u8, current.revision, selected.catalog_revision) or current.selection_revision != selected.selection_revision)
-        return error.StaleCatalog;
-    const skill = for (current.skills) |candidate| {
-        if (std.mem.eql(u8, candidate.skill_id, selected.skill_id)) break candidate;
-    } else return error.SkillNotFound;
-    if (!skill.enabled) return error.SkillUnavailable;
-    return .{ .policy_key = skill.skill_policy_key, .argument_shape = product_skill.catalog.argumentShape(skill) };
-}
-
-pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection, current: product_skill.catalog.CatalogProjection) RunError!RunInput {
-    if (input.skillReference() == null) return input;
-    const intent = selection orelse return error.StaleCatalog;
-    if (current.availability != .ready and current.availability != .degraded) return error.CatalogUnavailable;
-    const skill = for (current.skills) |candidate| {
-        if (std.mem.eql(u8, candidate.skill_policy_key, intent.policy_key)) break candidate;
-    } else return error.SkillNotFound;
-    if (!skill.enabled) return error.SkillUnavailable;
-    const selection_revision = current.selection_revision orelse return error.CatalogUnavailable;
-    return switch (input) {
-        .text => unreachable,
-        .skill => |value| {
-            if (!std.mem.eql(u8, &intent.argument_shape, &product_skill.catalog.argumentShape(skill)))
-                return error.InvalidSkillArguments;
-            return .{ .skill = .{
-                .skill_id = skill.skill_id,
-                .catalog_revision = current.revision,
-                .selection_revision = selection_revision,
-                .argument_values = value.argument_values,
-            } };
-        },
-        // A message with attachments sends no Skill arguments, so a changed
-        // argument definition leaves it as executable as before.
-        .multimodal => |value| .{ .multimodal = .{
-            .text = value.text,
-            .attachments = value.attachments,
-            .skill = .{
-                .skill_id = skill.skill_id,
-                .catalog_revision = current.revision,
-                .selection_revision = selection_revision,
-            },
-        } },
-    };
-}
-
-const PinnedSkill = struct {
-    pinned: product_skill.catalog.CatalogProjection,
-    skill: product_skill.catalog.SkillProjection,
-};
-
-/// The pinned catalog entry an exact Skill selection names; a Skill message
-/// and a multimodal message with a selected Skill both require one.
-fn pinnedSkill(
-    task: *const task_state.Task,
-    reference: task_state.SkillReference,
-    input_catalog: ?product_skill.catalog.CatalogProjection,
-) RunError!PinnedSkill {
-    const pinned = input_catalog orelse (if (task.runtime.pinnedCatalogConst()) |snapshot| snapshot.view() else return error.CatalogUnavailable);
-    if (!std.mem.eql(u8, reference.catalog_revision, pinned.revision) or
-        reference.selection_revision != pinned.selection_revision)
-        return error.StaleCatalog;
-    const skill = for (pinned.skills) |candidate| {
-        if (std.mem.eql(u8, candidate.skill_id, reference.skill_id)) break candidate;
-    } else return error.SkillNotFound;
-    if (!skill.enabled) return error.SkillUnavailable;
-    return .{ .pinned = pinned, .skill = skill };
-}
-
-/// Bytes the host supplies. Core-generated context and Skill expansion are opaque.
-fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agent.RunInput, limits: OperationLimits) RunError!u64 {
-    const bytes: u64 = switch (input) {
-        .text => |text| text.len,
-        .skill => |skill| blk: {
-            var size: u64 = skill.skill_id.len + skill.catalog_revision.len;
-            for (skill.argument_values) |arg| size += arg.len;
-            break :blk size;
-        },
-        .multimodal => |multi| blk: {
-            var size: u64 = if (multi.selected_skill) |skill| try agent.multimodal.selectedSkillTextSize(skill) + agent.multimodal.selected_skill_block_label.len else 0;
-            for (multi.parts) |part| size += switch (part) {
-                .text => |text| text.len,
-                .text_attachment => |item| try agent.multimodal.textAttachmentEncodedSize(item.display_name, item.bytes),
-                .image => |image| try agent.multimodal.imageBase64Size(image.bytes.len) + image.format.mediaType().len,
-            };
-            break :blk size;
-        },
-    };
-    if (limits.durable_budget) |profile| if (bytes > profile.input_cap_bytes) {
-        if (limits.rejected_size) |out| out.* = .{ .measured = bytes, .limit = profile.input_cap_bytes };
-        if (sink) |logger| logger.record(.info, .@"run.budget_limit", .{
-            .stage = .host_input,
-            .task_id = task_id,
-            .run_id = run_id,
-            .host_input_bytes = bytes,
-            .input_cap_bytes = profile.input_cap_bytes,
-            .reason = .combined_input_too_large,
-        });
-        return error.RunInputTooLarge;
-    };
-    return bytes;
-}
-
-fn validateRunInput(
-    task: *const task_state.Task,
-    input: RunInput,
-    limits: OperationLimits,
-    parts: *[agent.multimodal_input_limits.max_parts]agent.InputPart,
-    input_catalog: ?product_skill.catalog.CatalogProjection,
-    image_reference_allocator: ?std.mem.Allocator,
-) RunError!agent.RunInput {
-    return switch (input) {
-        .text => |value| .{ .text = value },
-        .multimodal => |multimodal| blk: {
-            if (multimodal.attachments.len == 0) return error.InvalidRunInput;
-            var part_count: usize = 0;
-            if (multimodal.text.len != 0) {
-                parts[part_count] = .{ .text = multimodal.text };
-                part_count += 1;
-            }
-            if (multimodal.attachments.len > parts.len - part_count)
-                return error.RunInputTooLarge;
-            for (multimodal.attachments) |item| {
-                if (part_count >= parts.len) return error.RunInputTooLarge;
-                if (item.kind == .image) {
-                    if (image_reference_allocator) |allocator| {
-                        const reference = if (item.reference.len != 0)
-                            try std.mem.concat(allocator, u8, &.{ item.reference, "\n这是一张图片，你无法直接查看；需要时用 ViewImage 查看，传入上面的路径和你的问题。" })
-                        else
-                            "这是一张图片，缺少原件路径。";
-                        parts[part_count] = .{ .text_attachment = .{ .display_name = item.display_name, .bytes = reference } };
-                        part_count += 1;
-                        continue;
-                    }
-                }
-                parts[part_count] = switch (item.kind) {
-                    .image => .{ .image = .{
-                        .format = switch (item.format orelse return error.InvalidRunInput) {
-                            .png => .png,
-                            .jpeg => .jpeg,
-                            .webp => .webp,
-                        },
-                        .bytes = item.bytes,
-                    } },
-                    .file => text: {
-                        if (item.format != null) return error.InvalidRunInput;
-                        break :text .{ .text_attachment = .{
-                            .display_name = item.display_name,
-                            .bytes = item.bytes,
-                        } };
-                    },
-                };
-                part_count += 1;
-                if (item.reference.len != 0) {
-                    if (part_count >= parts.len) return error.RunInputTooLarge;
-                    parts[part_count] = .{ .text_attachment = .{ .display_name = item.display_name, .bytes = item.reference } };
-                    part_count += 1;
-                }
-            }
-            // The Agent renders the selection as the Run's one context block
-            // from these two pinned catalog facts, never from caller text.
-            const selected_skill: ?agent.SelectedSkill = if (multimodal.skill) |reference| selected: {
-                const resolved = try pinnedSkill(task, reference, input_catalog);
-                break :selected .{
-                    .skill_id = resolved.skill.skill_id,
-                    .invocation_name = resolved.skill.invocation_name,
-                };
-            } else null;
-            break :blk .{ .multimodal = .{ .parts = parts[0..part_count], .selected_skill = selected_skill } };
-        },
-        .skill => |skill_input| blk: {
-            const resolved = try pinnedSkill(task, input.skillReference().?, input_catalog);
-            const pinned = resolved.pinned;
-            const skill = resolved.skill;
-            if (skill_input.argument_values.len > @min(
-                @as(usize, @intCast(skill.max_values)),
-                limits.max_skill_arguments,
-            )) return error.InvalidSkillArguments;
-            var bytes = std.math.add(
-                usize,
-                skill.skill_id.len,
-                pinned.revision.len,
-            ) catch return error.ProjectionCapacity;
-            if (bytes > @min(limits.max_user_message_bytes, 64 * 1024))
-                return error.ProjectionCapacity;
-            for (skill_input.argument_values) |value| {
-                if (!std.unicode.utf8ValidateSlice(value))
-                    return error.InvalidSkillArguments;
-                bytes = std.math.add(usize, bytes, value.len) catch
-                    return error.ProjectionCapacity;
-                if (bytes > @min(limits.max_user_message_bytes, 64 * 1024))
-                    return error.ProjectionCapacity;
-            }
-            break :blk .{ .skill = .{
-                .skill_id = skill.skill_id,
-                .catalog_revision = pinned.revision,
-                .argument_values = skill_input.argument_values,
-            } };
-        },
-    };
-}
-
-fn copyRunInput(
-    self: *Runtime,
-    task: *const task_state.Task,
-    input: RunInput,
-    credentials: []const []const u8,
-    effects: OperationEffects,
-) RunError!task_state.RunInputRecord {
-    return switch (input) {
-        .text => |value| blk: {
-            if (value.len > effects.limits.max_user_message_bytes)
-                return error.ProjectionCapacity;
-            const projected = try effects.text.project(
-                value,
-                effects.limits.max_user_message_bytes,
-                credentials,
-                0,
-            );
-            break :blk .{ .text = .{
-                .value = projected.value,
-                .redacted = projected.redacted,
-            } };
-        },
-        .multimodal => |multimodal| blk: {
-            if (multimodal.text.len > effects.limits.max_user_message_bytes)
-                return error.ProjectionCapacity;
-            var text: ?[]u8 = null;
-            var redacted = false;
-            if (multimodal.text.len != 0) {
-                const projected = try effects.text.project(
-                    multimodal.text,
-                    effects.limits.max_user_message_bytes,
-                    credentials,
-                    0,
-                );
-                text = projected.value;
-                redacted = projected.redacted;
-            }
-            errdefer if (text) |value| effects.text.discardCandidate(value);
-            const records = try self.allocator.alloc(
-                task_state.AttachmentRecord,
-                multimodal.attachments.len,
-            );
-            errdefer self.allocator.free(records);
-            var initialized: usize = 0;
-            errdefer for (records[0..initialized]) |record|
-                effects.text.discardCandidate(record.display_name);
-            for (multimodal.attachments, records) |item, *record| {
-                const display = try effects.text.project(
-                    item.display_name,
-                    effects.limits.max_tool_field_bytes,
-                    credentials,
-                    0,
-                );
-                record.* = .{
-                    .resource_id = item.resource_id,
-                    .kind = item.kind,
-                    .format = item.source_format orelse item.format,
-                    .display_name = display.value,
-                    .size_bytes = item.size_bytes orelse item.bytes.len,
-                    .redacted = display.redacted,
-                    .media = item.media,
-                    .referenced = item.referenced,
-                    .original_name = if (display.redacted) null else item.original_name,
-                };
-                initialized += 1;
-                redacted = redacted or display.redacted;
-            }
-            const skill: ?task_state.SelectedSkillRecord = if (multimodal.skill) |reference| selected: {
-                const resolved = try pinnedSkill(task, reference, effects.input_catalog);
-                const projected = try projectSelectedSkill(effects, resolved, credentials);
-                redacted = redacted or projected.redacted;
-                break :selected projected.record;
-            } else null;
-            break :blk .{ .multimodal = .{
-                .text = text,
-                .attachments = records,
-                .skill = skill,
-                .redacted = redacted,
-            } };
-        },
-        .skill => |skill_input| blk: {
-            const resolved = try pinnedSkill(task, input.skillReference().?, effects.input_catalog);
-            const selected = try projectSelectedSkill(effects, resolved, credentials);
-            errdefer discardSelectedSkill(effects, selected.record);
-            const values = try self.allocator.alloc(
-                []u8,
-                skill_input.argument_values.len,
-            );
-            errdefer self.allocator.free(values);
-            var initialized: usize = 0;
-            var redacted = selected.redacted;
-            errdefer for (values[0..initialized]) |value|
-                effects.text.discardCandidate(value);
-            for (skill_input.argument_values, values) |value, *target| {
-                const projected = try effects.text.project(
-                    value,
-                    effects.limits.max_user_message_bytes,
-                    credentials,
-                    0,
-                );
-                target.* = projected.value;
-                initialized += 1;
-                redacted = redacted or projected.redacted;
-            }
-            break :blk .{ .skill = .{
-                .skill_id = selected.record.skill_id,
-                .catalog_revision = selected.record.catalog_revision,
-                .invocation_name = selected.record.invocation_name,
-                .display_name = selected.record.display_name,
-                .argument_values = values,
-                .redacted = redacted,
-            } };
-        },
-    };
-}
-
-/// The safe history form of a pinned Skill: its identity as Core minted it,
-/// and its names as the user saw them, redacted like any other text.
-fn projectSelectedSkill(
-    effects: OperationEffects,
-    resolved: PinnedSkill,
-    credentials: []const []const u8,
-) RunError!struct { record: task_state.SelectedSkillRecord, redacted: bool } {
-    const skill_id = (try effects.text.project(
-        resolved.skill.skill_id,
-        effects.limits.max_catalog_projection_bytes,
-        &.{},
-        0,
-    )).value;
-    errdefer effects.text.discardCandidate(skill_id);
-    const revision = (try effects.text.project(
-        resolved.pinned.revision,
-        effects.limits.max_catalog_projection_bytes,
-        &.{},
-        0,
-    )).value;
-    errdefer effects.text.discardCandidate(revision);
-    const invocation = try effects.text.project(
-        resolved.skill.invocation_name,
-        effects.limits.max_catalog_projection_bytes,
-        credentials,
-        0,
-    );
-    errdefer effects.text.discardCandidate(invocation.value);
-    const display = try effects.text.project(
-        resolved.skill.display_name,
-        effects.limits.max_catalog_projection_bytes,
-        credentials,
-        0,
-    );
-    return .{
-        .record = .{
-            .skill_id = skill_id,
-            .catalog_revision = revision,
-            .invocation_name = invocation.value,
-            .display_name = display.value,
-        },
-        .redacted = invocation.redacted or display.redacted,
-    };
-}
-
-fn discardSelectedSkill(effects: OperationEffects, record: task_state.SelectedSkillRecord) void {
-    effects.text.discardCandidate(record.skill_id);
-    effects.text.discardCandidate(record.catalog_revision);
-    effects.text.discardCandidate(record.invocation_name);
-    effects.text.discardCandidate(record.display_name);
-}
-
-/// Takes every turn from `position` on out of the Conversation, attributing
-/// each to the Run that rewound it. The turns stay in Product history, and so
-/// do the files and other effects they produced: only the Conversation lost
-/// them. A Run with no recorded position cannot be placed against the
-/// position, so it is left alone rather than guessed at.
-fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, by_run_id: u64) void {
-    for (task.durable.runs) |*entry| {
-        const run = &(entry.* orelse continue);
-        if (run.id == by_run_id or run.superseded_by_run_id != null) continue;
-        const recorded = run.conversation_position orelse continue;
-        if (recorded < position) continue;
-        run.superseded_by_run_id = by_run_id;
-        run.noteProjectionChange();
-        // The one explicit resend a retired message gets is offered in its own
-        // turn's card, and this turn no longer has one. Nothing can reach that
-        // text again, so it is released here instead of being held for a
-        // resend that can never be offered.
-        for (run.additional_inputs) |*input| if (input.*) |*record| self.releaseAdditionalRetryText(record);
-    }
-}
-
-fn reserveRun(
-    self: *Runtime,
-    task: *task_state.Task,
-    input: RunInput,
-    effects: OperationEffects,
-) RunError!usize {
-    const execution = try taskExecutionInput(task);
-    const slot = findEmptyRun(task.durable.runs) orelse growth: {
-        // Every worker pointer into this array is protected by a Task lease.
-        if (task.runtime.worker_leases.hasLive()) return error.TaskBusy;
-        break :growth try growHistory(self.allocator, task_state.RunRecord, &task.durable.runs);
-    };
-    if (task.durable.next_run_generation == std.math.maxInt(u64))
-        return error.RunGenerationExhausted;
-    // Keep one no-allocation cancellation receipt beyond the next decision.
-    try ensureUiHistory(self.allocator, task);
-    const initial_credentials = [3][]const u8{
-        execution.projectedKey(),
-        if (effects.image_execution) |owned| if (owned.*) |*image| image.candidate.input().bearer else &.{} else &.{},
-        if (effects.video_execution) |owned| if (owned.*) |*video| video.candidate.input().bearer else &.{} else &.{},
-    };
-    var input_record = try copyRunInput(self, task, input, &initial_credentials, effects);
-    errdefer deinitRunInput(self, effects.release, &input_record);
-    // Tool slots grow as records arrive; a Run has no record count limit.
-    const tools: []?task_state.ToolView = &.{};
-    const commentary_ends = try self.allocator.alloc(
-        u64,
-        effects.limits.max_commentary_segments_per_run,
-    );
-    errdefer self.allocator.free(commentary_ends);
-    const file_changes = try self.allocator.alloc(
-        ?task_state.FileChangeView,
-        effects.limits.max_file_changes_per_run,
-    );
-    errdefer self.allocator.free(file_changes);
-    @memset(file_changes, null);
-    const diagnostic = try effects.text.allocateCapacity(
-        effects.limits.max_terminal_diagnostic_bytes,
-    );
-    errdefer effects.text.discardCandidate(diagnostic);
-    const execution_model = (try effects.text.project(
-        task.durable.execution_model,
-        effects.limits.max_model_id_bytes,
-        &.{},
-        0,
-    )).value;
-    errdefer effects.text.discardCandidate(execution_model);
-    const additional = try self.allocator.alloc(?task_state.AdditionalInput, agent.max_submitted_inputs);
-    errdefer self.allocator.free(additional);
-    @memset(additional, null);
-    const run_execution = try self.allocator.create(task_state.RunExecution);
-    errdefer self.allocator.destroy(run_execution);
-    const model_error_storage = try self.allocator.create(task_state.RunModelError);
-    errdefer self.allocator.destroy(model_error_storage);
-    run_execution.* = .{};
-    task.durable.next_run_generation += 1;
-    var title = task_state.AutomaticTitle{};
-    if (task.durable.next_run_generation == 1 and task.durable.title.len == 0)
-        title.state.store(.pending, .release);
-    run_execution.automatic_title = title;
-    task.durable.runs[slot] = .{
-        .submitted_at_unix_ms = effects.run_clock.nowUnixMs(),
-        .id = 0,
-        .generation = task.durable.next_run_generation,
-        .execution_generation = task.durable.execution_generation,
-        .execution_protocol = task.durable.execution_protocol,
-        .execution_model = execution_model,
-        .execution_model_owned = true,
-        .permission_profile = task.durable.permission_profile,
-        .permission_interaction = task.durable.permission_interaction,
-        .input = input_record,
-        .additional_inputs = additional,
-        .commentary_ends = commentary_ends,
-        .tools = tools,
-        .file_change_observation = .collecting,
-        .file_changes = file_changes,
-        .terminal_diagnostic = diagnostic,
-        .initial_credentials = initial_credentials,
-        .execution = run_execution,
-        .model_error_storage = model_error_storage,
-        .model_error_source = if (std.mem.eql(u8, execution.target.provider_id, models_contract.metask_source_id)) .metask else .custom_provider,
-    };
-    return slot;
-}
-
-fn growHistory(allocator: std.mem.Allocator, comptime T: type, records: *[]?T) std.mem.Allocator.Error!usize {
-    const old = records.len;
-    records.* = try allocator.realloc(records.*, @max(4, old * 2));
-    @memset(records.*[old..], null);
-    return old;
-}
-
-fn findEmptyRun(entries: []?task_state.RunRecord) ?usize {
-    for (entries, 0..) |entry, index| if (entry == null) return index;
-    return null;
-}
-
-fn findEmptyCompact(entries: []?task_state.CompactRecord) ?usize {
-    for (entries, 0..) |entry, index| if (entry == null) return index;
-    return null;
-}
-
-fn discardCompact(
-    self: *Runtime,
-    task: *task_state.Task,
-    slot: usize,
-    release: ReleaseEffects,
-) void {
-    const compact = &(task.durable.compacts[slot] orelse return);
-    deinitCompact(self, release, compact);
-    task.durable.compacts[slot] = null;
-}
-
-fn discardRun(
-    self: *Runtime,
-    task: *task_state.Task,
-    slot: usize,
-    release: ReleaseEffects,
-) void {
-    const run_record = &(task.durable.runs[slot] orelse return);
-    deinitRun(self, release, run_record);
-    task.durable.runs[slot] = null;
-}
-
-fn applyProvisionalTitle(
-    task: *task_state.Task,
-    run_record: *const task_state.RunRecord,
-    max_title_bytes: usize,
-    text: TextProjection,
-    credential: []const u8,
-) bool {
-    if (task.durable.title.len != 0 or run_record.generation != 1) return false;
-    const candidate = task_policy.automaticTitleCandidate(&run_record.input) orelse
-        return false;
-    const previous = task.durable.title;
-    const projected = text.project(
-        task_policy.boundAutomaticTitle(candidate),
-        max_title_bytes,
-        &.{credential},
-        previous.len,
-    ) catch return false;
-    if (projected.value.len == 0) {
-        text.discardCandidate(projected.value);
-        text.restorePrevious(previous.len);
-        return false;
-    }
-    task.durable.title = projected.value;
-    task.durable.title_redacted = projected.redacted;
-    return true;
-}
-
-fn cleanRunEffects(effects: OperationEffects) OperationEffects {
-    var clean = effects;
-    clean.model_target = null;
-    clean.instructions = null;
-    clean.input_catalog = null;
-    clean.prepared_input = null;
-    clean.image_execution = null;
-    clean.video_execution = null;
-    clean.file_readers = null;
-    clean.file_delivery = null;
-    clean.mcp_installation = null;
-    return clean;
-}
-
-/// Installs this turn's user instructions in the idle Session and says what
-/// the Run carries. Nothing about the user's files stops a Run: a file that
-/// cannot be read or that Core refuses is left out, and a Session that cannot
-/// be updated keeps what it had. A busy Session defers the Run, and a Session
-/// lost on the way fails it, as any other use of a lost Session would.
-fn applyInstructions(
-    log_sink: ?log.Sink,
-    task: *task_state.Task,
-    access: *task_agent_session.Access,
-    effects: OperationEffects,
-) RunError!?product_instructions.InstructionsUse {
-    const preparation = effects.instructions orelse return null;
-    const attached = task.runtime.attached() orelse return null;
-    const candidate = switch (preparation.found) {
-        .unchanged => return if (attached.instructions) |installed| installed.use else null,
-        .changed => |*value| value,
-    };
-    const carries = if (attached.instructions) |installed| installed.sections else false;
-    // A Session without instruction sections needs no call to stay so.
-    if (!candidate.hasDocuments() and !carries) {
-        const use = candidate.use(.{});
-        attached.instructions = .{ .fingerprint = candidate.fingerprint, .use = use, .sections = false };
-        return use;
-    }
-    const applied = access.setInstructions(candidate.instructions()) catch |err| switch (err) {
-        error.SessionNotIdle => return error.TaskBusy,
-        // The Session itself is lost, not just this update: no Run can start
-        // on it. Marking it poisoned hands it to the ordinary close, and the
-        // next message's recovery builds a Session that installs the files.
-        error.SessionPoisoned => {
-            attached.health = .session_poisoned;
-            return error.SessionPoisoned;
-        },
-        else => {
-            // The profile Core had stays, so this Run carries what the last
-            // install left, which may be nothing of the user's; the
-            // unchanged fingerprint makes the next turn retry.
-            if (log_sink) |sink| sink.record(.warn, .@"task.instructions_update_failed", .{
-                .task_id = task.durable.id,
-                .@"error" = err,
-                .origin = log.Origin.internal,
-            });
-            return candidate.useKept(if (attached.instructions) |installed| installed.use else null);
-        },
-    };
-    const use = candidate.use(applied);
-    attached.instructions = .{
-        .fingerprint = candidate.fingerprint,
-        .use = use,
-        .sections = applied.global or applied.project,
-    };
-    return use;
-}
-
-/// The project instruction file this Run reports: the one its preparation
-/// opened, projected like the Run's other display text. A path longer than
-/// the Agent accepts is not shown at all rather than shown cut.
-fn projectInstructionsPath(
-    effects: OperationEffects,
-    used: ?product_instructions.InstructionsUse,
-) RunError!?[]u8 {
-    const report = used orelse return null;
-    if (report.project == null) return null;
-    const preparation = effects.instructions orelse return null;
-    const path = preparation.project_path orelse return null;
-    if (path.len > product_instructions.max_path_bytes) return null;
-    return (try effects.text.project(path, product_instructions.max_path_bytes, &.{}, 0)).value;
-}
-
-fn applyModelIntent(
-    self: *Runtime,
-    task: *task_state.Task,
-    access: *task_agent_session.Access,
-    effects: OperationEffects,
-) RunError!void {
-    if (task.model_intent_prepared) return error.TaskPersistenceOutcomeUnknown;
-    const intent = task.durable.model_intent orelse return;
-    const installed = task.runtime.execution().?;
-    if (installed.model_intent_revision == intent.revision and effects.model_target == null) return;
-    const target = effects.model_target orelse return error.ExecutionUnavailable;
-    if (!std.mem.eql(u8, intent.model_id, target.target.model)) return error.ExecutionGenerationMismatch;
-    if (!installed.servesTarget(target.facts()))
-        return error.ExecutionGenerationMismatch;
-    if (std.mem.eql(u8, intent.model_id, task.durable.execution_model)) {
-        installed.model_intent_revision = intent.revision;
-        return;
-    }
-    const owned_model = try self.allocator.dupe(u8, intent.model_id);
-    errdefer self.allocator.free(owned_model);
-    const previous = task.durable.execution_model;
-    const replacement = try effects.text.project(intent.model_id, effects.limits.max_model_id_bytes, &.{installed.projectedSecret()}, previous.len);
-    errdefer {
-        effects.text.discardCandidate(replacement.value);
-        effects.text.restorePrevious(previous.len);
-    }
-    // Every fallible Host allocation precedes the Session mutation.
-    try access.setModel(intent.model_id);
-    task.durable.execution_model = replacement.value;
-    effects.text.discardPrevious(previous);
-    self.allocator.free(installed.model);
-    installed.model = owned_model;
-    installed.model_intent_revision = intent.revision;
-}
+pub const selectSkillInput = run_admission.selectSkillInput;
+pub const selectSkillReference = run_admission.selectSkillReference;
+pub const compileSkillInput = run_admission.compileSkillInput;
+const PinnedSkill = run_admission.PinnedSkill;
+const pinnedSkill = run_admission.pinnedSkill;
+pub const checkInputBudget = run_admission.checkInputBudget;
+pub const validateRunInput = run_admission.validateRunInput;
+pub const copyRunInput = run_admission.copyRunInput;
+const projectSelectedSkill = run_admission.projectSelectedSkill;
+const discardSelectedSkill = run_admission.discardSelectedSkill;
+const supersedeFrom = run_admission.supersedeFrom;
+const reserveRun = run_admission.reserveRun;
+pub const growHistory = run_admission.growHistory;
+const findEmptyRun = run_admission.findEmptyRun;
+const findEmptyCompact = run_admission.findEmptyCompact;
+const discardCompact = run_admission.discardCompact;
+const discardRun = run_admission.discardRun;
+const applyProvisionalTitle = run_admission.applyProvisionalTitle;
+const cleanRunEffects = run_admission.cleanRunEffects;
+const applyInstructions = run_admission.applyInstructions;
+const projectInstructionsPath = run_admission.projectInstructionsPath;
+const applyReasoningEffort = run_admission.applyReasoningEffort;
+const applyModelIntent = run_admission.applyModelIntent;
 
 fn cancelTaskAutomaticTitles(task: *task_state.Task) void {
     for (task.durable.runs) |*entry| {
@@ -11722,8 +9010,6 @@ fn acknowledgeLatestCompletion(task: *task_state.Task) void {
 /// The two callers differ on this one value and agree on every other: a user
 /// cancel of a Run still being handed over is a stop in progress, while the
 /// permission path acts only on a Run already running.
-const PendingReading = enum { pending_stops, pending_waits };
-
 /// Whether a termination dispatch means the Run is now winding down.
 ///
 /// Named once rather than switched twice, so that the group meaning "the
@@ -11731,13 +9017,10 @@ const PendingReading = enum { pending_stops, pending_waits };
 /// belongs in it: a request that never arrived cannot have started a stop,
 /// and claiming otherwise would show the Task as stopping over a Run nobody
 /// asked anything of.
-fn dispatchStops(
-    dispatch: task_state.RunTerminationDispatch,
-    pending: PendingReading,
-) bool {
+fn dispatchStops(dispatch: task_state.RunTerminationDispatch) bool {
     return switch (dispatch) {
-        .pending => pending == .pending_stops,
-        .requested, .already_requested => true,
+        // A Run not yet running stops when it starts.
+        .pending, .requested, .already_requested => true,
         .already_finishing,
         .already_terminal,
         .stale_run,
@@ -11774,28 +9057,6 @@ fn requestRunTermination(
     var lease = lease_value;
     defer lease.deinit();
     return switch (lease.requestTermination(task_policy.pendingTerminationSignal(run))) {
-        .requested => .requested,
-        .already_requested => .already_requested,
-        .already_terminal => .already_terminal,
-        .stale_run => .stale_run,
-        .session_closing => .session_closing,
-        .dependency_contract => .dependency_contract,
-    };
-}
-
-fn requestPermissionTermination(
-    run: *task_state.RunRecord,
-) task_state.RunTerminationDispatch {
-    switch (run.agent_handoff.load(.acquire)) {
-        .queued, .starting => return .pending,
-        .finishing => return .already_finishing,
-        .running => {},
-    }
-    const lease_value = run.execution.?.run_control.tryAcquireLease() orelse
-        return .already_finishing;
-    var lease = lease_value;
-    defer lease.deinit();
-    return switch (lease.requestTermination(.permission_required)) {
         .requested => .requested,
         .already_requested => .already_requested,
         .already_terminal => .already_terminal,
@@ -11856,35 +9117,9 @@ const RetainedCredentials = struct {
     }
 };
 
-fn exportRecoveryCheckpoint(job: *recovery_job.Job, access: *task_agent_session.Access, model: []const u8) recovery_job.ExportOutcome {
-    const rebind = &job.rebind.?;
-    var work: approval_job.CheckpointWork = .{
-        .access = access.*,
-        .store = job.store.?,
-        .store_health = rebind.store_health.?,
-        .limits = job.checkpoint_limits,
-        .task_id = job.attempt.task_id,
-        .binding_epoch = job.attempt.binding_epoch,
-        .approval_revision = rebind.approval_revision,
-        .last_run_id = rebind.last_run_id,
-        .last_compact_id = rebind.last_compact_id,
-        .model = model,
-        .expected_mode = job.attempt.permission_mode,
-        .target_mode = job.attempt.permission_mode,
-        .mutate = false,
-    };
-    return switch (approval_job.exportCheckpoint(job.allocator, &job.cancellation, &work)) {
-        .checkpoint => |record| .{ .checkpoint = record },
-        .failure => |failure| .{ .failure = .{ .reason = switch (failure.reason) {
-            .cancelled => .cancelled,
-            .busy => .runtime_busy,
-            else => .checkpoint_io,
-        }, .poisoned = failure.restore_required } },
-        .none, .history, .retired => unreachable,
-    };
-}
+const exportRecoveryCheckpoint = recovery_runtime.exportRecoveryCheckpoint;
 
-fn acceptsOrdinaryInput(task: *const task_state.Task) bool {
+pub fn acceptsOrdinaryInput(task: *const task_state.Task) bool {
     return task.read_only_history == null and !task.durable.archived and task.deletion != .deleting and
         failedDeletionCanBeAbandoned(task);
 }
@@ -11895,7 +9130,7 @@ fn failedDeletionCanBeAbandoned(task: *const task_state.Task) bool {
             !task.model_intent_prepared and !task.runtime.worker_leases.hasLive());
 }
 
-fn inputContinuationSlot(task: *const task_state.Task) ?usize {
+pub fn inputContinuationSlot(task: *const task_state.Task) ?usize {
     for (task.durable.runs, 0..) |entry, slot| if (entry) |run| {
         if (run.input_continuation_pending) return slot;
     };
@@ -12041,7 +9276,7 @@ fn closeReady(task: *const task_state.Task) bool {
     return true;
 }
 
-fn startCloseWorker(
+pub fn startCloseWorker(
     task: *task_state.Task,
     notifier: task_execution.Notifier,
     retrying: bool,
@@ -12152,12 +9387,57 @@ fn failUiRequestIdentityCollision(
     poisonAttachment(task);
 }
 
+/// The Task's active Run when it is a scheduled occurrence's Run still
+/// going: the only Run whose approval waits are bounded and end unanswered.
+fn activeUnattendedRun(task: *task_state.Task) ?*task_state.RunRecord {
+    const run_id = switch (task.runtime.active_operation) {
+        .run => |id| id,
+        .none, .compact, .restore => return null,
+    };
+    if (run_id != task.runtime.active_run_id) return null;
+    const run = task_state.findRun(task.durable.runs, run_id) orelse return null;
+    if (run.permission_interaction != .noninteractive or task_state.terminalPayload(run) != null) return null;
+    return run;
+}
+
+fn activeUnattendedRunConst(task: *const task_state.Task) ?*const task_state.RunRecord {
+    return activeUnattendedRun(@constCast(task));
+}
+
+/// How long a release that failed waits before the next attempt. The
+/// clock keeps running: the request stays past its limit until a release
+/// succeeds or the request goes away.
+const unattended_release_retry_ms: u64 = std.time.ms_per_min;
+
+/// When a timed wait next needs a pass: its limit, or after a failed
+/// release, the retry.
+fn unattendedWaitDue(wait: task_state.Task.UnattendedWait) u64 {
+    return @max(wait.since_unix_ms +| unattended_wait_limit_ms, wait.retry_at_unix_ms);
+}
+
+fn retryUnattendedRelease(task: *task_state.Task, now_unix_ms: ?u64) void {
+    const now = now_unix_ms orelse return;
+    if (task.unattended_wait) |*wait| wait.retry_at_unix_ms = now +| unattended_release_retry_ms;
+}
+
+/// The active unattended Run `run_id` names, when its plan is due again.
+fn successorDueRun(task: *task_state.Task, run_id: u64) ?*task_state.RunRecord {
+    const run = activeUnattendedRun(task) orelse return null;
+    return if (run.id == run_id and task.successor_due_run_id == run.id) run else null;
+}
+
+fn hasUnansweredRecord(task: *const task_state.Task, run_id: u64) bool {
+    for (task.durable.ui_history) |entry| if (entry) |record| {
+        if (record.run_id == run_id and record.state == .unanswered) return true;
+    };
+    return false;
+}
+
 fn reviewTaskEligible(task: *const task_state.Task) bool {
     if (task.approval_change != null) return false;
     const attached = task.runtime.attachedConst() orelse return false;
     return task.durable.permission_review_delegated and
         task.durable.permission_profile == .approval_required and
-        task.durable.permission_interaction == .interactive and
         !task.durable.archived and task.deletion == .idle and
         !task.runtime.close_requested and !task.runtime.cancel_requested and
         task.runtime.active_operation == .run and task.runtime.active_run_id != 0 and
@@ -12218,7 +9498,7 @@ fn messageInput(task: *const task_state.Task, message: task_state.MessageIdentit
     return if (task_policy.runProjected(task, run)) &run.input else null;
 }
 
-fn hasWaitingInputs(task: *const task_state.Task) bool {
+pub fn hasWaitingInputs(task: *const task_state.Task) bool {
     for (task.input_submissions.items) |record| if (record.state == .waiting) return true;
     return false;
 }
@@ -12399,6 +9679,8 @@ fn prepareUiRecord(
     request_id: u64,
     response: UiResponse,
     secrets: []const []const u8,
+    grant: *?task_state.PermissionGrant,
+    remember_text: ?task_view.TextProjection,
 ) ControlError!task_state.UiRecord {
     var record = task_state.UiRecord{
         .request_id = request_id,
@@ -12406,7 +9688,7 @@ fn prepareUiRecord(
         .kind = kindForResponse(response),
         .state = stateForResponse(response),
         .answered_by = .user,
-        .review = task.runtime.permission_review.auditFor(run_id, request_id),
+        .review = task.runtime.permission_review.auditFor(run_id, request_id, self.log_clock.now()),
     };
     var pending = try access.copyPendingUiRequest(self.allocator);
     defer {
@@ -12425,18 +9707,548 @@ fn prepareUiRecord(
     const request = parsed.value();
     // Validate before inserting the history candidate and invalidating review.
     // Session delivery still rechecks freshness and encodes the actual response.
+    // Core is always answered once; a remembered answer is MetaWork's own.
     if (request.run_id != run_id or
-        std.mem.indexOfScalar(agent.PermissionChoice, request.responses, permissionChoice(response.permission)) == null)
+        std.mem.indexOfScalar(agent.PermissionChoice, request.responses, coreAnswer(response.permission)) == null)
         return error.InvalidUiResponse;
     switch (response.permission) {
         .allow_session, .deny_session => {
             const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
-            if (request.candidate == null or run.prior_policy_request_id == request_id) return error.InvalidUiResponse;
+            // The same judgement the card was drawn with: an allow it did not
+            // offer to remember is refused, however it arrives.
+            if (response.permission == .allow_session) {
+                const text = remember_text orelse return error.InvalidUiResponse;
+                if (!try rememberAllowAvailable(self.allocator, text, request)) return error.InvalidUiResponse;
+            }
+            const input = try self.allocator.create(PolicyInput);
+            defer self.allocator.destroy(input);
+            input.* = .{};
+            const outcome = try input.decide(self, task, request, pending.facts);
+            grant.* = switch (rememberScope(task, run, request_id, request, outcome)) {
+                .none => return error.InvalidUiResponse,
+                .core => blk: {
+                    // Core's own candidate: only where Core offered its Session choice.
+                    if (std.mem.indexOfScalar(agent.PermissionChoice, request.responses, permissionChoice(response.permission)) == null)
+                        return error.InvalidUiResponse;
+                    break :blk try newPermissionGrant(self.allocator, task.durable.workspace_root, run_id, request_id, response, request);
+                },
+                .own => |scope| try newScopedGrant(self.allocator, run_id, request_id, response, request, scope),
+            } orelse return error.InvalidUiResponse;
         },
         .allow_once, .deny_once => {},
     }
     fillUiRecord(&record, request, secrets);
     return record;
+}
+
+/// Whether a card may offer to remember its answer for the Task. Core must
+/// also have offered its Session choice, which it never does for its own
+/// safety ceiling. Product keeps every hard-to-undo request, and every
+/// request raised under the previous policy, to a single answer, and stops
+/// at the Task's grant capacity.
+pub fn rememberAvailable(
+    task: *const task_state.Task,
+    run: *const task_state.RunRecord,
+    request_id: u64,
+    request: agent.PermissionRequest,
+) bool {
+    return request.candidate != null and !request.hard_to_undo and
+        run.prior_policy_request_id != request_id and
+        !task.durable.permission_grants.full();
+}
+
+/// Whether a card may offer to remember an allow: only one it can state in
+/// full. The one judgement: the card is drawn with it and an answer is
+/// checked against it, with the projection the card uses (Control's known
+/// credentials). Never for a request any of whose text the card would hide
+/// (its tool name, its arguments as sent or any string they decode to, its
+/// candidate target) or whose arguments do not decode, nor for a command
+/// that runs code from a file or from its own text, whose effect is
+/// whatever that code becomes. A remembered denial only narrows, so this
+/// never withholds one.
+pub fn rememberAllowAvailable(
+    allocator: std.mem.Allocator,
+    text: task_view.TextProjection,
+    request: agent.PermissionRequest,
+) std.mem.Allocator.Error!bool {
+    if (text.containsSensitive(request.tool.name) or text.containsSensitive(request.arguments_json)) return false;
+    if (request.candidate) |candidate| if (candidate.target) |target| if (text.containsSensitive(target)) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, request.arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+        .parse_numbers = false,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    defer parsed.deinit();
+    if (decodedTextHidden(text, parsed.value, 0)) return false;
+    if (request.tool.namespace == .builtin and std.mem.eql(u8, request.tool.name, "Bash")) {
+        // Arguments with no command string run nothing: Core refuses them.
+        const command = switch (parsed.value) {
+            .object => |object| switch (object.get("command") orelse return true) {
+                .string => |value| value,
+                else => return true,
+            },
+            else => return true,
+        };
+        if (permission_decision.command_programs.runsCode(command)) return false;
+    }
+    return true;
+}
+
+/// Whether any key or string the arguments decode to, escapes undone, holds
+/// a known credential. Deeper than the reviewer's own bound counts as hidden.
+fn decodedTextHidden(text: task_view.TextProjection, value: std.json.Value, depth: usize) bool {
+    if (depth > permission_review.max_arguments_depth) return true;
+    switch (value) {
+        .string, .number_string => |string| return text.containsSensitive(string),
+        .array => |array| for (array.items) |item| {
+            if (decodedTextHidden(text, item, depth + 1)) return true;
+        },
+        .object => |object| {
+            var entries = object.iterator();
+            while (entries.next()) |entry| {
+                if (text.containsSensitive(entry.key_ptr.*) or decodedTextHidden(text, entry.value_ptr.*, depth + 1)) return true;
+            }
+        },
+        else => {},
+    }
+    return false;
+}
+
+/// The Task grant a remembered answer creates. Null when the request cannot
+/// be keyed or its text cannot be stored and restored unchanged; the card
+/// then answers once only.
+fn newPermissionGrant(
+    allocator: std.mem.Allocator,
+    workspace_root: []const u8,
+    run_id: u64,
+    request_id: u64,
+    response: UiResponse,
+    request: agent.PermissionRequest,
+) std.mem.Allocator.Error!?task_state.PermissionGrant {
+    const candidate = request.candidate orelse return null;
+    var buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+    const kind: task_state.PermissionGrant.Kind, const key = switch (candidate.scope) {
+        .exact_arguments => .{ .exact_call, request.canonical_arguments_digest },
+        .file_target => .{ .file_target, permission_decision.pathKey(&buffer, candidate.target orelse return null, workspace_root, .{}) orelse return null },
+    };
+    const storable = task_state.PermissionGrant.storableText;
+    if (!storable(request.tool.name, task_state.permission_summary_field_capacity, false) or
+        !storable(request.tool.binding, task_state.permission_summary_field_capacity, true) or
+        !storable(key, task_state.permission_grant_key_capacity, false))
+        return null;
+    var grant: task_state.PermissionGrant = .{
+        .id = 0,
+        .effect = switch (response.permission) {
+            .allow_session => .allow,
+            .deny_session => .deny,
+            .allow_once, .deny_once => unreachable,
+        },
+        .kind = kind,
+        .tool_namespace = request.tool.namespace,
+        .key = try allocator.dupe(u8, key),
+        .run_id = run_id,
+        .request_id = request_id,
+    };
+    @memcpy(grant.tool_name[0..request.tool.name.len], request.tool.name);
+    grant.tool_name_len = request.tool.name.len;
+    @memcpy(grant.tool_binding[0..request.tool.binding.len], request.tool.binding);
+    grant.tool_binding_len = request.tool.binding.len;
+    return grant;
+}
+
+/// The Task grant a remembered read or fetch creates: the exact path in its
+/// sensitive place for every read, or the host for every fetch. Null when its
+/// text cannot be stored and restored unchanged.
+fn newScopedGrant(
+    allocator: std.mem.Allocator,
+    run_id: u64,
+    request_id: u64,
+    response: UiResponse,
+    request: agent.PermissionRequest,
+    scope: permission_decision.Remember,
+) std.mem.Allocator.Error!?task_state.PermissionGrant {
+    const kind: task_state.PermissionGrant.Kind, const key: []const u8, const place: ?task_state.PermissionGrant.Place, const access: ?task_state.PermissionGrant.Access = switch (scope) {
+        .sensitive_read => |read| .{ .sensitive_read, read.key, read.place, read.access },
+        .domain => |host| .{ .domain, host, null, null },
+    };
+    const storable = task_state.PermissionGrant.storableText;
+    if (!storable(request.tool.name, task_state.permission_summary_field_capacity, false) or
+        !storable(request.tool.binding, task_state.permission_summary_field_capacity, true) or
+        !storable(key, task_state.permission_grant_key_capacity, false))
+        return null;
+    var grant: task_state.PermissionGrant = .{
+        .id = 0,
+        .effect = switch (response.permission) {
+            .allow_session => .allow,
+            .deny_session => .deny,
+            .allow_once, .deny_once => unreachable,
+        },
+        .kind = kind,
+        .tool_namespace = request.tool.namespace,
+        .key = try allocator.dupe(u8, key),
+        .place = place,
+        .access = access,
+        .run_id = run_id,
+        .request_id = request_id,
+    };
+    @memcpy(grant.tool_name[0..request.tool.name.len], request.tool.name);
+    grant.tool_name_len = request.tool.name.len;
+    @memcpy(grant.tool_binding[0..request.tool.binding.len], request.tool.binding);
+    grant.tool_binding_len = request.tool.binding.len;
+    return grant;
+}
+
+/// Keys one request for `permission_decision`, in buffers that outlive the
+/// decision.
+const PolicyKeys = struct {
+    file_target: [task_state.permission_grant_key_capacity]u8 = undefined,
+    write_target: [task_state.permission_grant_key_capacity]u8 = undefined,
+    opened: [task_state.permission_grant_key_capacity]u8 = undefined,
+    final: [task_state.permission_grant_key_capacity]u8 = undefined,
+
+    fn request(
+        self: *PolicyKeys,
+        allocator: std.mem.Allocator,
+        workspace_root: []const u8,
+        permission: agent.PermissionRequest,
+        facts: agent.PermissionFacts,
+    ) std.mem.Allocator.Error!permission_decision.Request {
+        const candidate_target: ?[]const u8 = if (permission.candidate) |candidate| switch (candidate.scope) {
+            .file_target => candidate.target,
+            .exact_arguments => null,
+        } else null;
+        const tool_kind = agent.permission_facts.kind(switch (permission.tool.namespace) {
+            .builtin => .builtin,
+            .host => .host,
+            .mcp => .mcp,
+        }, permission.tool.name);
+        const writes_file = tool_kind == .write;
+        var result: permission_decision.Request = .{
+            .tool_namespace = permission.tool.namespace,
+            .tool_name = permission.tool.name,
+            .tool_binding = permission.tool.binding,
+            .arguments_digest = permission.canonical_arguments_digest,
+            .hard_to_undo = permission.hard_to_undo,
+            .writes_file = writes_file,
+            .file_target_key = if (candidate_target) |target| permission_decision.pathKey(&self.file_target, target, workspace_root, .{}) else null,
+            .write_target_key = if (!writes_file) null else if (candidate_target) |target|
+                permission_decision.pathKey(&self.write_target, target, workspace_root, .{})
+            else
+                try writeArgumentKey(&self.write_target, allocator, workspace_root, permission),
+        };
+        if (tool_kind) |value| switch (value) {
+            .read, .host_read => result.read = self.read(.read, facts),
+            .search => result.read = self.read(if (std.mem.eql(u8, permission.tool.name, "Glob")) .list else .search, facts),
+            .fetch => result.fetch = .{ .host = switch (facts.target) {
+                .url => |url| if (url.host.len == 0) null else url.host,
+                else => null,
+            } },
+            .write => switch (facts.target) {
+                .path => |path| if (path.final.len != 0) {
+                    result.write_final_key = permission_decision.pathKey(&self.final, path.final, null, .{});
+                    // A final name too long to key cannot be shown to stay
+                    // out of the protected directories.
+                    if (result.write_final_key == null) result.write_target_key = null;
+                },
+                else => {},
+            },
+        };
+        if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash"))
+            result.command_place = try commandPlace(allocator, permission.arguments_json);
+        return result;
+    }
+
+    /// What a read reaches. A target the Agent did not establish, or one it
+    /// could not resolve, is not one MetaWork can verify.
+    fn read(self: *PolicyKeys, access: permission_decision.ReadAccess, facts: agent.PermissionFacts) permission_decision.Read {
+        const path = switch (facts.target) {
+            .path => |value| value,
+            else => return .{ .access = access, .resolved = false },
+        };
+        switch (path.state) {
+            .artifact => return .{ .access = access, .resolved = true, .artifact = true },
+            .file, .directory, .missing => {},
+            .unresolved, .network, .device, .stream => return .{ .access = access, .resolved = false },
+        }
+        const opened = permission_decision.pathKey(&self.opened, path.opened, null, .{}) orelse
+            return .{ .access = access, .resolved = false };
+        // A final name the OS gave but no key can hold is not verifiable:
+        // the spelling alone would hide where it leads.
+        const final = if (path.final.len != 0)
+            permission_decision.pathKey(&self.final, path.final, null, .{}) orelse return .{ .access = access, .resolved = false }
+        else
+            null;
+        return .{ .access = access, .resolved = true, .opened_key = opened, .final_key = final };
+    }
+};
+
+/// The sensitive place a Bash command names in its text, by the same words
+/// that made AgentCore ask.
+fn commandPlace(allocator: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error!?permission_decision.sensitive.Id {
+    const platform = permission_decision.sensitive.currentPlatform() orelse return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+        .parse_numbers = false,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return null,
+    };
+    return switch (object.get("command") orelse return null) {
+        .string => |command| permission_decision.sensitive.commandPlace(platform, command),
+        else => null,
+    };
+}
+
+/// Hosts the user wrote in this Task's own messages: every `http://` or
+/// `https://` URL in a Run's input text, the argument values of a Skill the
+/// user chose and every additional message the Run adopted, read with the
+/// same parser as the fetch itself. Lines quoting another message (`> `, the
+/// form an inbox handoff quotes its source in) and attachments do not count;
+/// tool results and the model's text never reach these records.
+const UserHosts = struct {
+    const capacity = 64;
+    storage: [capacity][agent.permission_facts.max_host_bytes]u8 = undefined,
+    slices: [capacity][]const u8 = undefined,
+    count: usize = 0,
+
+    fn collect(self: *UserHosts, task: *const task_state.Task) void {
+        for (task.durable.runs) |*entry| {
+            const run = if (entry.*) |*value| value else continue;
+            switch (run.input) {
+                .text => |text| self.scan(text.value),
+                .multimodal => |multimodal| if (multimodal.text) |text| self.scan(text),
+                .skill => |skill| for (skill.argument_values) |value| self.scan(value),
+            }
+            for (run.additional_inputs) |input| {
+                const record = input orelse continue;
+                if (record.state == .adopted) self.scan(record.text);
+            }
+        }
+    }
+
+    fn views(self: *const UserHosts) []const []const u8 {
+        return self.slices[0..self.count];
+    }
+
+    fn scan(self: *UserHosts, text: []const u8) void {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), ">")) continue;
+            var rest = line;
+            while (nextUrl(rest)) |found| {
+                self.add(found.url);
+                rest = rest[found.end..];
+            }
+        }
+    }
+
+    const Found = struct { url: []const u8, end: usize };
+
+    /// The next URL in `text`, or a skipped one (`url` empty) whose host
+    /// prose cannot delimit: one running into a non-ASCII letter before its
+    /// authority ends (`https://ex例子.com` is not `ex`).
+    fn nextUrl(text: []const u8) ?Found {
+        const http = std.mem.indexOf(u8, text, "http://");
+        const https = std.mem.indexOf(u8, text, "https://");
+        const start = if (http != null and https != null) @min(http.?, https.?) else http orelse https orelse return null;
+        const authority_start = start + (if (std.mem.startsWith(u8, text[start..], "https://")) "https://".len else "http://".len);
+        var end = authority_start;
+        var in_authority = true;
+        while (end < text.len) {
+            const byte = text[end];
+            if (byte >= 0x80) {
+                // Full-width punctuation ends a URL in CJK prose with no space.
+                if (fullWidthStop(text[end..])) break;
+                if (in_authority) return .{ .url = "", .end = end };
+                break;
+            }
+            if (urlStop(byte)) break;
+            if (byte == '/' or byte == '?' or byte == '#') in_authority = false;
+            end += 1;
+        }
+        var url = text[start..end];
+        // Sentence punctuation after a URL is not part of it.
+        while (url.len > 0 and std.mem.indexOfScalar(u8, ".,;:!?)]}'\"", url[url.len - 1]) != null) url = url[0 .. url.len - 1];
+        return .{ .url = url, .end = @max(end, start + 1) };
+    }
+
+    fn urlStop(byte: u8) bool {
+        // Whitespace, quotes and brackets end a URL in prose.
+        return byte <= 0x20 or std.mem.indexOfScalar(u8, "\"'<>`()[]{}", byte) != null;
+    }
+
+    /// 、。，；：！？）】」』 and full-width space at the start of `rest`.
+    fn fullWidthStop(rest: []const u8) bool {
+        const stops = [_][]const u8{ "\u{3001}", "\u{3002}", "\u{FF0C}", "\u{FF1B}", "\u{FF1A}", "\u{FF01}", "\u{FF1F}", "\u{FF09}", "\u{3011}", "\u{300D}", "\u{300F}", "\u{3000}" };
+        for (stops) |stop| if (std.mem.startsWith(u8, rest, stop)) return true;
+        return false;
+    }
+
+    fn add(self: *UserHosts, url: []const u8) void {
+        if (url.len == 0 or self.count == capacity) return;
+        const host = agent.permission_facts.urlHost(&self.storage[self.count], url) orelse return;
+        for (self.views()) |known| if (std.mem.eql(u8, known, host)) return;
+        self.slices[self.count] = host;
+        self.count += 1;
+    }
+};
+
+/// Everything one decision borrows, in buffers that outlive it and the
+/// outcome it returns. Tens of KiB: callers allocate it.
+const PolicyInput = struct {
+    keys: PolicyKeys = .{},
+    grants: [task_state.permission_grant_capacity]permission_decision.Grant = undefined,
+    roots: [1][]const u8 = undefined,
+    writable: [1][]const u8 = undefined,
+    exception: [task_state.permission_grant_key_capacity]u8 = undefined,
+    hosts: UserHosts = .{},
+
+    fn decide(
+        self: *PolicyInput,
+        runtime: *const Runtime,
+        task: *const task_state.Task,
+        permission: agent.PermissionRequest,
+        facts: agent.PermissionFacts,
+    ) std.mem.Allocator.Error!permission_decision.Outcome {
+        const request = try self.keys.request(runtime.allocator, task.durable.workspace_root, permission, facts);
+        if (request.fetch) |fetch| if (fetch.host != null) self.hosts.collect(task);
+        return permission_decision.decide(request, .{
+            .mode = switch (task.durable.permission_profile) {
+                .approval_required => .approval_required,
+                .full_access => .full_access,
+            },
+            .protected_roots = if (runtime.protected_write_root_key) |key| blk: {
+                self.roots[0] = key;
+                break :blk &self.roots;
+            } else &.{},
+            .writable_roots = if (runtime.writable_root_key) |key| blk: {
+                self.writable[0] = key;
+                break :blk &self.writable;
+            } else &.{},
+            .grants = decisionGrants(&task.durable.permission_grants, &self.grants),
+            .places = .{
+                .roots = runtime.sensitive_places,
+                .exception = if (runtime.attachments_root_key) |root|
+                    std.fmt.bufPrint(&self.exception, "{s}{s}{d}", .{ root, if (std.mem.endsWith(u8, root, "/")) "" else "/", task.durable.id }) catch null
+                else
+                    null,
+            },
+            .user_hosts = self.hosts.views(),
+        });
+    }
+};
+
+/// What a card may remember for the Task: MetaWork's own scope for a read
+/// or a fetch, Core's candidate for any other tool, or nothing.
+const RememberScope = union(enum) {
+    none,
+    core,
+    own: permission_decision.Remember,
+};
+
+fn rememberScope(
+    task: *const task_state.Task,
+    run: *const task_state.RunRecord,
+    request_id: u64,
+    permission: agent.PermissionRequest,
+    outcome: permission_decision.Outcome,
+) RememberScope {
+    if (run.prior_policy_request_id == request_id or task.durable.permission_grants.full()) return .none;
+    const tool_kind = agent.permission_facts.kind(switch (permission.tool.namespace) {
+        .builtin => .builtin,
+        .host => .host,
+        .mcp => .mcp,
+    }, permission.tool.name);
+    const decided_here = if (tool_kind) |value| value != .write else false;
+    if (decided_here) {
+        return switch (outcome) {
+            .ask => |ask| if (ask.remember) |remember| .{ .own = remember } else .none,
+            else => .none,
+        };
+    }
+    return if (rememberAvailable(task, run, request_id, permission)) .core else .none;
+}
+
+/// The path argument a built-in Write or Edit reads (Write falls back to the
+/// historical `path`), keyed from the Workspace root. Null when the
+/// arguments are not one unambiguous object with a string path.
+fn writeArgumentKey(
+    buffer: []u8,
+    allocator: std.mem.Allocator,
+    workspace_root: []const u8,
+    permission: agent.PermissionRequest,
+) std.mem.Allocator.Error!?[]const u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, permission.arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return null,
+    };
+    const write = std.mem.eql(u8, permission.tool.name, "Write");
+    const value = object.get("file_path") orelse (if (write) object.get("path") else null) orelse return null;
+    return switch (value) {
+        .string => |path| permission_decision.pathKey(buffer, path, workspace_root, .{}),
+        else => null,
+    };
+}
+
+fn decisionGrants(
+    grants: *const task_state.PermissionGrants,
+    buffer: *[task_state.permission_grant_capacity]permission_decision.Grant,
+) []const permission_decision.Grant {
+    const items = grants.items.items[0..@min(grants.items.items.len, buffer.len)];
+    for (items, buffer[0..items.len]) |*grant, *target| target.* = .{
+        .id = grant.id,
+        .effect = switch (grant.effect) {
+            .allow => .allow,
+            .deny => .deny,
+        },
+        .kind = switch (grant.kind) {
+            .exact_call => .exact_call,
+            .file_target => .file_target,
+            .sensitive_read => .sensitive_read,
+            .domain => .domain,
+        },
+        .tool_namespace = grant.tool_namespace,
+        .tool_name = grant.toolName(),
+        .tool_binding = grant.toolBinding(),
+        .key = grant.key,
+        .access = grant.access,
+    };
+    return buffer[0..items.len];
+}
+
+/// Why MetaWork hands a request it keeps from the reviewer to a person.
+fn policyHandoffCause(ask: permission_decision.Ask) ReviewState.Cause {
+    return switch (ask.reason orelse .unverifiable_path) {
+        .sensitive_location, .sensitive_command => .sensitive_location,
+        .unverifiable_path, .unverifiable_url => .unverifiable_target,
+    };
+}
+
+fn sourceGrant(source: permission_decision.Source) ?u64 {
+    return switch (source) {
+        .hard_limit, .routine, .user_named_host => null,
+        .grant => |id| id,
+    };
+}
+
+fn policyBasis(source: permission_decision.Source) ?task_state.UiRecord.PolicyBasis {
+    return switch (source) {
+        .hard_limit => .hard_limit,
+        .grant => .grant,
+        .user_named_host => .user_named_host,
+        .routine => null,
+    };
 }
 
 fn prepareCancelledUiRecord(
@@ -12458,7 +10270,7 @@ fn prepareCancelledUiRecord(
         .run_id = run_id,
         .kind = .permission,
         .state = .cancelled,
-        .review = task.runtime.permission_review.auditFor(run_id, pending.request_id),
+        .review = task.runtime.permission_review.auditFor(run_id, pending.request_id, self.log_clock.now()),
     };
     fillUiRecord(&record, parsed.value(), secrets);
     return record;
@@ -12508,7 +10320,7 @@ fn classifyUiRecordIdentity(
     return .inserted;
 }
 
-fn ensureUiHistory(allocator: std.mem.Allocator, task: *task_state.Task) std.mem.Allocator.Error!void {
+pub fn ensureUiHistory(allocator: std.mem.Allocator, task: *task_state.Task) std.mem.Allocator.Error!void {
     if (task.durable.ui_history_next + 2 <= task.durable.ui_history.len) return;
     _ = try growHistory(allocator, task_state.UiRecord, &task.durable.ui_history);
 }
@@ -12564,7 +10376,7 @@ fn pushUiRecord(
         stored.after_output_count = task.runtime.pending_ui_after_output_count;
         task.runtime.pending_ui_request_id = 0;
         task.runtime.pending_ui_order = 0;
-        if (stored.isUserDenial() != was_boundary) {
+        if (stored.splitsProcessGroup() != was_boundary) {
             if (task_state.findRun(task.durable.runs, stored.run_id)) |run| run.noteProcessGroupChange();
         }
     } else {
@@ -12604,6 +10416,16 @@ fn rollbackUiRecord(
     run_record.next_activity_order = previous_activity_order;
 }
 
+/// What Core receives. A remembered answer lives in the Task's grants; Core
+/// only ever answers this one call, so a rule update or mode switch in Core
+/// never clears what the user chose.
+fn coreAnswer(choice: PermissionChoice) agent.PermissionChoice {
+    return switch (choice) {
+        .allow_once, .allow_session => .allow_once,
+        .deny_once, .deny_session => .deny_once,
+    };
+}
+
 fn permissionChoice(choice: PermissionChoice) agent.PermissionChoice {
     return switch (choice) {
         .allow_once => .allow_once,
@@ -12635,7 +10457,7 @@ fn trimHistoryEntries(comptime T: type, allocator: std.mem.Allocator, entries: *
     entries.* = allocator.realloc(entries.*, len) catch entries.*;
 }
 
-fn deinitRun(
+pub fn deinitRun(
     self: *Runtime,
     effects: ReleaseEffects,
     run: *task_state.RunRecord,
@@ -12684,7 +10506,7 @@ fn deinitRun(
     run.* = undefined;
 }
 
-fn deinitCompact(
+pub fn deinitCompact(
     self: *Runtime,
     effects: ReleaseEffects,
     compact: *task_state.CompactRecord,
@@ -12774,6 +10596,7 @@ fn deinitTask(
         deinitCompact(self, effects, compact);
     self.allocator.free(task.durable.compacts);
     self.allocator.free(task.durable.ui_history);
+    task.durable.permission_grants.deinit(self.allocator);
     if (task.durable.model_intent) |*intent| intent.deinit(self.allocator);
     releaseProjectedSlice(self, effects, task.durable.execution_model);
     if (task.durable.handoff) |link| link.deinit(self.allocator);
@@ -12788,7 +10611,7 @@ fn deinitTask(
     task.* = undefined;
 }
 
-fn checkpointIdentityEqual(left: anytype, right: @TypeOf(left)) bool {
+pub fn checkpointIdentityEqual(left: anytype, right: @TypeOf(left)) bool {
     return left.task_id == right.task_id and
         left.generation == right.generation and
         left.byte_size == right.byte_size and
@@ -12874,6 +10697,307 @@ fn testModelIntentTask() task_state.Task {
         },
         .runtime = .{},
     };
+}
+
+test "a rejected restore candidate is scrubbed of its credential, then loses it, before the close owner takes its Session" {
+    // PA §4.6: a rejected candidate is handed to the close owner only after
+    // its product facts are scrubbed and its Host credential copy cleared.
+    // The scrub sees the credential still the candidate's and the Session
+    // not yet handed over; the close owner gets the Session without it.
+    const Observer = struct {
+        task: *task_state.Task,
+        redactions: usize = 0,
+        saw_credential: bool = false,
+        saw_handover: bool = false,
+        fn redact(context: *anyopaque, credential: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.redactions += 1;
+            self.saw_credential = std.mem.eql(u8, credential, "candidate-secret");
+            self.saw_handover = self.task.runtime.attachment != .detached or self.task.runtime.close_requested;
+        }
+        fn prepareRelease(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn releaseBytes(_: *anyopaque, _: usize) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn notify(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var observer: Observer = .{ .task = &task };
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var operation = projection.effects();
+    operation.release = .{ .context = &observer, .redact_all_fn = Observer.redact, .release_projection_bytes_fn = Observer.releaseBytes, .prepare_credential_release_fn = Observer.prepareRelease };
+    const port = agent.RuntimePort.testUnreachableBorrow();
+    const leaves: Leaves = .{
+        .operation = operation,
+        .redaction = .{ .context = &observer, .redact_fn = Observer.ignoreRedaction, .release_projection_bytes_fn = Observer.releaseBytes },
+        .workspace_order = .{ .context = &observer, .manual = false, .recent_order = 0, .apply_fn = Observer.ignoreOrder, .rollback_fn = Observer.ignoreOrder },
+        .recovery = .{ .agent_runtime = port, .durable_budget = null },
+        .settle_restores = .{ .approval_executor = undefined, .approval_notifier = undefined, .persistence = .{} },
+    };
+    // A plain restore whose worker returned a candidate holding a credential.
+    var lease = try task.runtime.worker_leases.acquire();
+    const job = try std.testing.allocator.create(recovery_job.Job);
+    job.* = .{
+        .allocator = std.testing.allocator,
+        .runtime = port,
+        .store = null,
+        .notifier = .{ .notify_fn = Observer.notify },
+        .checkpoint_limits = std.mem.zeroes(agent.CheckpointLimits),
+        .attempt = .{
+            .attempt_id = 1,
+            .task_id = 1,
+            .binding_epoch = task.durable.binding_epoch,
+            .workspace_id = 1,
+            .workspace_epoch = 0,
+            .workspace_kind = .manual,
+            .checkpoint = null,
+            .run_id_floor = 0,
+            .compact_id_floor = 0,
+            .ui_request_id_floor = 0,
+            .workspace = try recovery_job.OwnedWorkspaceBinding.init(std.testing.allocator, "root", "", "", .explicitly_trusted),
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 8,
+                .target = .{ .provider_id = "custom_provider:synthetic", .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+                .api_key = "candidate-secret",
+            }),
+            .source_execution_generation = 7,
+            .target_execution_generation = 8,
+            .task_model = try std.testing.allocator.dupe(u8, "installed-model"),
+            .protocol = .openai_responses,
+            .permission_mode = .default,
+            .shell_policy = .sandboxed,
+        },
+        .lease = lease.take(),
+        .outcome = .{ .candidate = .{
+            .binding = task_agent_session.Binding.testFixture(1),
+            .report = null,
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 8,
+                .target = .{ .provider_id = "custom_provider:synthetic", .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+                .api_key = "candidate-secret",
+            }),
+        } },
+    };
+    job.state.store(.completed, .release);
+    task.runtime.restore_job = job;
+    task.runtime.active_operation = .{ .restore = .{ .id = 1 } };
+    defer {
+        if (task.runtime.live()) |live| live.execution.deinit();
+        task.runtime.attachment = .{ .detached = .cold_start };
+    }
+    // The owners answer that the Workspace moved: the candidate is rejected.
+    const ticket: protocol.Ticket = .{ .task_id = 1, .unit = .recovery, .binding_epoch = task.durable.binding_epoch, .serial = 1 };
+    runtime.attempt_awaiting = ticket;
+    const settled = recovery_runtime.attemptSettle(&runtime, ticket, .{ .restore_inputs = .{ .checked = .{
+        .shutting_down = false,
+        .workspace = .{ .canonical_root = "root", .kind = .manual, .identity_exact = false, .automatic_owner_exact = true },
+        .target_current = null,
+        .provider_authorized = true,
+        .filters = null,
+    } } }, leaves).?;
+    try std.testing.expect(settled.published);
+    try std.testing.expect(task.runtime.restore_job == null);
+    try std.testing.expectEqual(@as(usize, 1), observer.redactions);
+    try std.testing.expect(observer.saw_credential);
+    try std.testing.expect(!observer.saw_handover);
+    // The close owner has the Session, and no credential with it.
+    try std.testing.expect(task.runtime.hasClosingSession());
+    try std.testing.expect(task.runtime.close_requested);
+    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.secret.len);
+    try std.testing.expectEqual(task_attachment.AttachedHealth.session_poisoned, task.runtime.liveConst().?.health);
+}
+
+test "a restore attempt that ends gives back its Task's quiescent Run effects as it settles" {
+    // The attempt's lease was the Task's last. An ended Run's frozen effects
+    // and scrub credentials go back as the attempt settles, not at the next
+    // lifecycle sweep: the attempt may settle after this pass's sweep (a
+    // rebind's close settled in it), and during shutdown no later pass runs.
+    const Observer = struct {
+        task: *task_state.Task,
+        redactions: usize = 0,
+        saw_credential: bool = false,
+        saw_handover: bool = false,
+        fn redact(context: *anyopaque, credential: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.redactions += 1;
+            self.saw_credential = std.mem.eql(u8, credential, "candidate-secret");
+            self.saw_handover = self.task.runtime.attachment != .detached or self.task.runtime.close_requested;
+        }
+        fn prepareRelease(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn releaseBytes(_: *anyopaque, _: usize) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn notify(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    // A Run that ended, published and drained: only the restore's lease
+    // keeps its execution.
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "retained input")};
+    task.durable.runs = &runs;
+    const run = &runs[0].?;
+    run.execution = try std.testing.allocator.create(task_state.RunExecution);
+    run.execution.?.* = .{};
+    defer if (run.execution) |execution| std.testing.allocator.destroy(execution);
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_publication.store(.published, .release);
+    run.terminal_observed = true;
+    run.event_stream_finalized = true;
+    var observer: Observer = .{ .task = &task };
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var operation = projection.effects();
+    operation.release = .{ .context = &observer, .redact_all_fn = Observer.redact, .release_projection_bytes_fn = Observer.releaseBytes, .prepare_credential_release_fn = Observer.prepareRelease };
+    const port = agent.RuntimePort.testUnreachableBorrow();
+    const leaves: Leaves = .{
+        .operation = operation,
+        .redaction = .{ .context = &observer, .redact_fn = Observer.ignoreRedaction, .release_projection_bytes_fn = Observer.releaseBytes },
+        .workspace_order = .{ .context = &observer, .manual = false, .recent_order = 0, .apply_fn = Observer.ignoreOrder, .rollback_fn = Observer.ignoreOrder },
+        .recovery = .{ .agent_runtime = port, .durable_budget = null },
+        .settle_restores = .{ .approval_executor = undefined, .approval_notifier = undefined, .persistence = .{} },
+    };
+    // A plain restore whose worker returned a candidate holding a credential.
+    var lease = try task.runtime.worker_leases.acquire();
+    const job = try std.testing.allocator.create(recovery_job.Job);
+    job.* = .{
+        .allocator = std.testing.allocator,
+        .runtime = port,
+        .store = null,
+        .notifier = .{ .notify_fn = Observer.notify },
+        .checkpoint_limits = std.mem.zeroes(agent.CheckpointLimits),
+        .attempt = .{
+            .attempt_id = 1,
+            .task_id = 1,
+            .binding_epoch = task.durable.binding_epoch,
+            .workspace_id = 1,
+            .workspace_epoch = 0,
+            .workspace_kind = .manual,
+            .checkpoint = null,
+            .run_id_floor = 0,
+            .compact_id_floor = 0,
+            .ui_request_id_floor = 0,
+            .workspace = try recovery_job.OwnedWorkspaceBinding.init(std.testing.allocator, "root", "", "", .explicitly_trusted),
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 8,
+                .target = .{ .provider_id = "custom_provider:synthetic", .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+                .api_key = "candidate-secret",
+            }),
+            .source_execution_generation = 7,
+            .target_execution_generation = 8,
+            .task_model = try std.testing.allocator.dupe(u8, "installed-model"),
+            .protocol = .openai_responses,
+            .permission_mode = .default,
+            .shell_policy = .sandboxed,
+        },
+        .lease = lease.take(),
+        .outcome = .{ .candidate = .{
+            .binding = task_agent_session.Binding.testFixture(1),
+            .report = null,
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 8,
+                .target = .{ .provider_id = "custom_provider:synthetic", .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+                .api_key = "candidate-secret",
+            }),
+        } },
+    };
+    job.state.store(.completed, .release);
+    task.runtime.restore_job = job;
+    task.runtime.active_operation = .{ .restore = .{ .id = 1 } };
+    defer {
+        if (task.runtime.live()) |live| live.execution.deinit();
+        task.runtime.attachment = .{ .detached = .cold_start };
+    }
+    // The owners answer that the Workspace moved: the candidate is rejected.
+    const ticket: protocol.Ticket = .{ .task_id = 1, .unit = .recovery, .binding_epoch = task.durable.binding_epoch, .serial = 1 };
+    runtime.attempt_awaiting = ticket;
+    const settled = recovery_runtime.attemptSettle(&runtime, ticket, .{ .restore_inputs = .{ .checked = .{
+        .shutting_down = false,
+        .workspace = .{ .canonical_root = "root", .kind = .manual, .identity_exact = false, .automatic_owner_exact = true },
+        .target_current = null,
+        .provider_authorized = true,
+        .filters = null,
+    } } }, leaves).?;
+    try std.testing.expect(settled.published);
+    try std.testing.expect(task.runtime.restore_job == null);
+    try std.testing.expect(!task.runtime.worker_leases.hasLive());
+    // Given back in this settle.
+    try std.testing.expect(run.execution == null);
+}
+
+test "what a restore's stale outcome carries is released once" {
+    // A ticket no admission, command or attempt awaits any more: `settle`
+    // only releases the candidate and filters the outcome hands back. The
+    // testing allocator reports a leak or a second free.
+    const Harness = struct {
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var harness: u8 = 0;
+    const leaves: Leaves = .{
+        .operation = projection.effects(),
+        .redaction = .{ .context = &harness, .redact_fn = Harness.ignoreRedaction, .release_projection_bytes_fn = Harness.ignoreBytes },
+        .workspace_order = .{ .context = &harness, .manual = false, .recent_order = 0, .apply_fn = Harness.ignoreOrder, .rollback_fn = Harness.ignoreOrder },
+    };
+    for ([_]protocol.Unit{ .input, .continuation, .recovery }) |unit| {
+        const candidate = try models_contract.OwnedSourceCandidate.initOwned(
+            std.testing.allocator,
+            .metask,
+            .openai_responses,
+            try std.testing.allocator.dupe(u8, "installed-model"),
+            try std.testing.allocator.dupe(u8, "https://synthetic.invalid/v1"),
+            1,
+            try std.testing.allocator.dupe(u8, "stale-secret"),
+            "",
+        );
+        const settled = runtime.settle(.{ .task_id = 1, .unit = unit, .binding_epoch = 1, .serial = 99 }, .{ .restore_inputs = .{ .ready = .{
+            .candidate = candidate,
+            .capabilities = null,
+            .workspace = .{ .id = 1, .canonical_root = "root", .trust = .explicitly_trusted, .kind = .manual },
+            .canonical_user_home = "",
+            .execution_generation = 8,
+            .authority = .{ .source_id = models_contract.metask_source_id, .selection_revision = 1, .catalog_generation = 1 },
+        } } }, leaves);
+        try std.testing.expect(!settled.published and !settled.changes.durable);
+        try std.testing.expectEqual(@as(usize, 0), settled.effects.len);
+        try std.testing.expect(task.runtime.restore_job == null);
+        // An attempt's recheck no step awaits is only released too.
+        const rechecked = runtime.settle(.{ .task_id = 1, .unit = unit, .binding_epoch = 1, .serial = 99 }, .{ .restore_inputs = .{ .checked = .{
+            .shutting_down = false,
+            .workspace = .{ .canonical_root = "root", .kind = .manual, .identity_exact = true, .automatic_owner_exact = true },
+            .target_current = null,
+            .provider_authorized = true,
+            .filters = .unavailable,
+        } } }, leaves);
+        try std.testing.expect(!rechecked.published and !rechecked.changes.durable);
+        try std.testing.expectEqual(@as(usize, 0), rechecked.effects.len);
+    }
 }
 
 test "Task model retired credential waits for Compact return and the canonical event drain" {
@@ -13129,7 +11253,7 @@ test "approval recovery waits for the observed blocker before admitting one atte
         .start_fn = Harness.start,
         .mcp_apply_pending_fn = Harness.applyingNow,
     };
-    try std.testing.expectEqual(@as(?u64, 2), runtime.pendingSessionCloseTask());
+    try std.testing.expectEqual(@as(?u64, 2), runtime.sessionCloseBlockers().closing);
     try std.testing.expect(runtime.advanceDetachedApprovalRecovery(1, effects));
     try std.testing.expect(task.approval_result == null and task.approval_change.?.recovery_attempt_id == null);
     try std.testing.expect(!runtime.advanceDetachedApprovalRecovery(1, effects));
@@ -13281,8 +11405,10 @@ test "permission review delegation defaults off is revocable and is independent 
     task.durable.permission_profile = .full_access;
     try std.testing.expectError(error.UnsupportedPermissionProfile, runtime.testSetPermissionReviewDelegation(1, true));
     task.durable.permission_profile = .approval_required;
+    // A Task a schedule created delegates too: its plan's auto-review mode.
     task.durable.permission_interaction = .noninteractive;
-    try std.testing.expectError(error.UnsupportedPermissionProfile, runtime.testSetPermissionReviewDelegation(1, true));
+    try std.testing.expect(try runtime.testSetPermissionReviewDelegation(1, true));
+    try std.testing.expect(try runtime.testSetPermissionReviewDelegation(1, false));
     task.durable.permission_interaction = .interactive;
     task.runtime.permission_review.generation = std.math.maxInt(u64);
     try std.testing.expectError(error.ReviewGenerationExhausted, runtime.testSetPermissionReviewDelegation(1, true));
@@ -13524,7 +11650,7 @@ test "pending model rebind never hides poisoned or closing attachment truth" {
         .execution_admission = .available,
         .workspace_identity_exact = true,
         .automatic_owner_exact = true,
-        .runtime_admission = .available,
+        .restore_capacity = .{ .admission = .available },
         .authority_stable = true,
         .model_selection_availability = .available,
         .model_rebind_required = true,
@@ -13543,12 +11669,6 @@ test "pending model rebind never hides poisoned or closing attachment truth" {
 }
 
 test "approval intent CAS, no-op, delegation commit and history authority stay distinct" {
-    const Harness = struct {
-        fn authority(context: *anyopaque, _: ProjectionAuthorityQuery) ProjectionAuthority {
-            const facts: *const ProjectionAuthority = @ptrCast(@alignCast(context));
-            return facts.*;
-        }
-    };
     var runtime = try Runtime.init(std.testing.allocator, 1 + approval_job.max_operations);
     defer runtime.deinitStorage();
     var task_fixture: task_state.Task = .{
@@ -13577,8 +11697,7 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
     defer runtime.tasks[0] = null;
 
     const task = runtime.find(1).?;
-    var authority = ProjectionAuthority{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .runtime_admission = .available, .authority_stable = true, .model_selection_availability = .available };
-    const effects = RecoveryAdmissionEffects{ .context = &authority, .authority_fn = Harness.authority };
+    var authority = ProjectionAuthority{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available };
     const generation = task.runtime.permission_review.generation;
     var mode_buffer: [3]task_state.ApprovalMode = undefined;
     try std.testing.expectEqualSlices(task_state.ApprovalMode, &.{ .manual, .auto_review, .full_access }, runtime.availableApprovalModes(task, authority, &mode_buffer));
@@ -13593,16 +11712,16 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
     authority.shutting_down = false;
     try std.testing.expect(task.approval_change == null);
     try std.testing.expectEqual(generation, task.runtime.permission_review.generation);
-    try std.testing.expectEqual(@as(u64, 1), try runtime.beginApprovalChange(1, 1, 1, .manual, effects));
+    try std.testing.expectEqual(@as(u64, 1), try runtime.beginApprovalChange(1, 1, 1, .manual, authority));
     try std.testing.expectEqual(generation, task.runtime.permission_review.generation);
     try std.testing.expect(task.approval_change == null);
-    try std.testing.expectError(error.BindingEpochMismatch, runtime.beginApprovalChange(1, 2, 1, .auto_review, effects));
-    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 2, .auto_review, effects));
-    try std.testing.expectEqual(@as(u64, 2), try runtime.beginApprovalChange(1, 1, 1, .auto_review, effects));
+    try std.testing.expectError(error.BindingEpochMismatch, runtime.beginApprovalChange(1, 2, 1, .auto_review, authority));
+    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 2, .auto_review, authority));
+    try std.testing.expectEqual(@as(u64, 2), try runtime.beginApprovalChange(1, 1, 1, .auto_review, authority));
     try std.testing.expect(task_policy.hasActiveOperation(task));
     try std.testing.expect(!task.durable.permission_review_delegated);
     try std.testing.expectEqual(@as(usize, 0), runtime.availableApprovalModes(task, authority, &mode_buffer).len);
-    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 1, .manual, effects));
+    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 1, .manual, authority));
     task.approval_change.?.phase = .mode_commit;
     const prepared = try runtime.prepareApprovalCommit(1);
     try std.testing.expect(task.durable.permission_review_delegated);
@@ -13639,7 +11758,7 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
         task.runtime.permission_review.phase = .reviewing;
         task.runtime.permission_review.identity = old_review;
         try std.testing.expect(task.runtime.permission_review.matches(old_review));
-        try std.testing.expectEqual(@as(u64, 3), try runtime.beginApprovalChange(1, 1, 2, .manual, effects));
+        try std.testing.expectEqual(@as(u64, 3), try runtime.beginApprovalChange(1, 1, 2, .manual, authority));
         try std.testing.expectEqual(.needs_user, task.runtime.permission_review.phase);
         try std.testing.expectEqual(@as(u64, 7), task.runtime.permission_review.settled_request_id);
         try std.testing.expect(!runtime.finishPermissionReview(old_review, .{ .cause = .reviewer_concern }));
@@ -13656,10 +11775,10 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
     // A -> B -> A returns to the same mode, but an old intent remains stale,
     // including an otherwise harmless no-op or delayed duplicate.
     const settled_generation = task.runtime.permission_review.generation;
-    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 1, .manual, effects));
-    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 2, .auto_review, effects));
-    try std.testing.expectError(error.BindingEpochMismatch, runtime.beginApprovalChange(1, 0, 3, .auto_review, effects));
-    try std.testing.expectEqual(@as(u64, 3), try runtime.beginApprovalChange(1, 1, 3, .manual, effects));
+    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 1, .manual, authority));
+    try std.testing.expectError(error.ApprovalRevisionMismatch, runtime.beginApprovalChange(1, 1, 2, .auto_review, authority));
+    try std.testing.expectError(error.BindingEpochMismatch, runtime.beginApprovalChange(1, 0, 3, .auto_review, authority));
+    try std.testing.expectEqual(@as(u64, 3), try runtime.beginApprovalChange(1, 1, 3, .manual, authority));
     try std.testing.expectEqual(settled_generation, task.runtime.permission_review.generation);
     const ready_authority = authority;
     const invalid = enum { shutdown, persistence, workspace, automatic_owner, unstable, checkpoint, execution, runtime };
@@ -13679,10 +11798,10 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
             },
             .runtime => {
                 task.runtime.attachment = .{ .detached = .cold_start };
-                authority.runtime_admission = .unavailable;
+                authority.restore_capacity = .{ .admission = .unavailable };
             },
         }
-        try std.testing.expectError(error.ApprovalUnavailable, runtime.beginApprovalChange(1, 1, 3, .full_access, effects));
+        try std.testing.expectError(error.ApprovalUnavailable, runtime.beginApprovalChange(1, 1, 3, .full_access, authority));
         try std.testing.expect(task.approval_change == null);
         try std.testing.expectEqual(@as(u64, 3), task.durable.approval_revision);
         try std.testing.expectEqual(settled_generation, task.runtime.permission_review.generation);
@@ -13690,21 +11809,21 @@ test "approval intent CAS, no-op, delegation commit and history authority stay d
     }
     authority = ready_authority;
     task.durable.archived = true;
-    try std.testing.expectError(error.TaskClosing, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskClosing, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     task.durable.archived = false;
     task.deletion = .deleting;
-    try std.testing.expectError(error.TaskClosing, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskClosing, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     task.deletion = .idle;
     task.runtime.active_operation = .{ .compact = 7 };
-    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     task.runtime.active_operation = .{ .restore = .{ .id = 7 } };
-    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     task.runtime.active_operation = .none;
     runtime.permission_reviews_closed = true;
-    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, effects));
+    try std.testing.expectError(error.TaskBusy, runtime.beginApprovalChange(1, 1, 3, .auto_review, authority));
     runtime.permission_reviews_closed = false;
     task.durable.permission_interaction = .noninteractive;
-    try std.testing.expectError(error.UnsupportedPermissionProfile, runtime.beginApprovalChange(1, 1, 3, .full_access, effects));
+    try std.testing.expectError(error.UnsupportedPermissionProfile, runtime.beginApprovalChange(1, 1, 3, .full_access, authority));
     try std.testing.expect(task.approval_change == null);
     try std.testing.expectEqual(settled_generation, task.runtime.permission_review.generation);
 }
@@ -13832,7 +11951,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqualStrings("message A", task.input_submissions.items[0].payload.?.input.text);
     try std.testing.expectEqualStrings("message A", task.input_submissions.items[0].input.text.value);
     try std.testing.expectEqual(@as(?u64, 1000), task.input_submissions.items[0].submission.received_at_unix_ms);
-    try std.testing.expectEqual(InputAction.wait, runtime.inputAction(1));
+    try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = .session_recovering } }, runtime.inputAction(1));
     try std.testing.expect(runtime.stopInputs(1));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
     _ = try runtime.receiveInput(1, "C", .{ .text = "after stop" }, effects);
@@ -13841,7 +11960,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqual(.waiting, task.input_submissions.items[2].state);
     task.runtime.active_operation = .none;
     var lease = try task.runtime.worker_leases.acquire();
-    try std.testing.expectEqual(InputAction.wait, runtime.inputAction(1));
+    try std.testing.expectEqual(InputAction{ .wait = .{ .index = 2, .reason = .task_busy } }, runtime.inputAction(1));
     lease.deinit();
     try std.testing.expectEqual(InputAction{ .start = 2 }, runtime.inputAction(1));
     runtime.failWaitingInput(1, 2, .{ .reason = .admission_failed });
@@ -14131,6 +12250,282 @@ test "an accepted attachment answers for its message from waiting through its Ru
     task.deletion = .idle;
 }
 
+test "Task logs every wait reason of a message once and stops when it leaves the queue" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    var records: log.testing.Records = .{ .only = .@"input.waiting" };
+    runtime.log_sink = records.sink();
+    _ = try runtime.receiveInput(1, "waiting", .{ .text = "private-log-sentinel" }, projection.effects());
+    for (std.enums.values(InputWaitReason)) |reason| {
+        records.count = 0;
+        runtime.recordInputWaiting(1, 0, reason);
+        runtime.recordInputWaiting(1, 0, reason);
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"input.waiting", .info, .{ .task_id = 1, .input_order = 1, .reason = @tagName(reason) });
+    }
+    records.count = 0;
+    runtime.recordInputWaiting(1, 0, .task_busy);
+    try records.expect(0, .@"input.waiting", .info, .{ .task_id = 1, .input_order = 1, .reason = "task_busy" });
+    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
+    runtime.recordInputWaiting(1, 0, .compacting);
+    try std.testing.expectEqual(1, records.count);
+}
+
+test "a message that waited through a failed rebind to the Task's intent does not ask for it again" {
+    // PA §4.6: one failed attempt ends the rebind. A message that waited
+    // through it fails as a capped preparation does, keeping its retry; a
+    // message marked for an older intent asks for the binding again.
+    const Harness = struct {
+        authority: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+
+        fn facts(self: *const @This()) protocol.TaskFacts {
+            return .{
+                .shutting_down = false,
+                .authority = self.authority,
+                // The intent's target is on another route: a rebind.
+                .binding = .{ .target = .{
+                    .source_id = models_contract.metask_source_id,
+                    .model_id = "target-model",
+                    .protocol = .anthropic_messages,
+                    .base_url = "https://synthetic.invalid/v1",
+                    .declared = .{},
+                    .source_generation = 1,
+                } },
+                .workspace = .available,
+                .history_blocked = false,
+                .checkpoint_detach_open = true,
+                .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+            };
+        }
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    var source_id = "metask".*;
+    var model_id = "target-model".*;
+    task_fixture.durable.model_intent = .{ .source_id = &source_id, .model_id = &model_id, .revision = 4 };
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const task = runtime.find(1).?;
+    task.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .pinned_catalog = null,
+        .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+            .execution_generation = 7,
+            .target = .{ .provider_id = models_contract.metask_source_id, .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+            .api_key = "synthetic-key",
+        }),
+    } };
+    defer {
+        task.runtime.execution().?.deinit();
+        task.runtime.attachment = .{ .detached = .cold_start };
+    }
+    // The installed execution is the intent before this one.
+    task.runtime.execution().?.model_intent_revision = 3;
+    var harness: Harness = .{};
+    const leaves: Leaves = .{
+        .operation = projection.effects(),
+        .redaction = .{ .context = &harness, .redact_fn = Harness.ignoreRedaction, .release_projection_bytes_fn = Harness.ignoreBytes },
+        .workspace_order = .{ .context = &harness, .manual = false, .recent_order = 0, .apply_fn = Harness.ignoreOrder, .rollback_fn = Harness.ignoreOrder },
+    };
+    _ = try runtime.receiveInput(1, "waited", .{ .text = "send after the rebind" }, projection.effects());
+    _ = try runtime.receiveInput(1, "older", .{ .text = "marked for an older intent" }, projection.effects());
+    task.input_submissions.items[0].restore_failed_revision = 4;
+    task.input_submissions.items[1].restore_failed_revision = 3;
+    const facts = harness.facts();
+    // The first message waited through the failed rebind to revision 4: it
+    // fails with the capped preparation's reason and keeps its retry.
+    switch (runtime.step(1, &facts, leaves)) {
+        .need => return error.TestUnexpectedResult,
+        .idle, .progressed => {},
+    }
+    try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(SendInputReason.binding_unavailable, task.input_submissions.items[0].reason.?);
+    try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
+    // The next one was marked for revision 3: it asks for the binding.
+    const step = runtime.step(1, &facts, leaves);
+    try std.testing.expectEqual(protocol.Work.resolve_binding, std.meta.activeTag(step.need.work));
+    _ = runtime.settle(step.need.ticket, .{ .binding = .{ .refused = error.TaskBusy } }, leaves);
+}
+
+test "Task queue logs a message's waits as they change and nothing after its Run starts" {
+    // Drives the queue through the protocol as Control's driver does, with
+    // scripted outcomes in place of the other owners.
+    const Harness = struct {
+        authority: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+        history_blocked: bool = false,
+        admission: union(enum) { retry: anyerror, admitted: u64 } = .{ .retry = error.TaskBusy },
+        // Admission installs the real Run before it answers.
+        task: ?*task_state.Task = null,
+        runs: []?task_state.RunRecord = &.{},
+        runtime: ?*Runtime = null,
+        release: ?ReleaseEffects = null,
+
+        fn facts(self: *const @This()) protocol.TaskFacts {
+            return .{
+                .shutting_down = false,
+                .authority = self.authority,
+                .binding = .{ .installed_available = true },
+                .workspace = .available,
+                .history_blocked = self.history_blocked,
+                .checkpoint_detach_open = true,
+                .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+            };
+        }
+        fn answer(self: *@This(), work: protocol.Work) protocol.Outcome {
+            switch (work) {
+                .prepare_skills => switch (self.admission) {
+                    .retry => |err| return .{ .skills = .{ .refused = err } },
+                    .admitted => |id| {
+                        self.task.?.durable.runs = self.runs;
+                        self.runtime.?.finishWaitingInput(1, 0, id, null, self.release.?);
+                        return .{ .skills = .{ .refused = error.RunChanged } };
+                    },
+                },
+                else => unreachable,
+            }
+        }
+        fn pass(self: *@This(), leaves: Leaves) void {
+            const runtime_ = self.runtime.?;
+            var units = runtime_.unitsWithWork();
+            while (units.next()) |task_id| while (true) {
+                const observed = self.facts();
+                switch (runtime_.step(task_id, &observed, leaves)) {
+                    .idle => break,
+                    .progressed => |progress| if (progress.pass_done) break,
+                    .need => |need| if (runtime_.settle(need.ticket, self.answer(need.work), leaves).pass_done) break,
+                }
+            };
+        }
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+        fn ignoreRedaction(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    var records: log.testing.Records = .{ .only = .@"input.waiting" };
+    runtime.log_sink = records.sink();
+    _ = try runtime.receiveInput(1, "queued", .{ .text = "private-log-sentinel" }, projection.effects());
+    const task = runtime.find(1).?;
+    task.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .pinned_catalog = null,
+        .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+            .execution_generation = 7,
+            .target = .{ .provider_id = models_contract.metask_source_id, .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+            .api_key = "synthetic-key",
+        }),
+    } };
+    defer {
+        task.runtime.execution().?.deinit();
+        task.runtime.attachment = .{ .detached = .cold_start };
+    }
+    var harness: Harness = .{ .task = task, .runtime = &runtime, .release = projection.effects().release };
+    const leaves: Leaves = .{
+        .operation = projection.effects(),
+        .redaction = .{ .context = &harness, .redact_fn = Harness.ignoreRedaction, .release_projection_bytes_fn = Harness.ignoreBytes },
+        .workspace_order = .{ .context = &harness, .manual = false, .recent_order = 0, .apply_fn = Harness.ignoreOrder, .rollback_fn = Harness.ignoreOrder },
+    };
+    const Check = struct {
+        fn logged(harness_: *Harness, records_: *log.testing.Records, leaves_: Leaves, reason: ?[]const u8) !void {
+            records_.count = 0;
+            // The queue rechecks on every wake; a reason it already logged is quiet.
+            for (0..3) |_| harness_.pass(leaves_);
+            if (reason) |name| {
+                try std.testing.expectEqual(1, records_.count);
+                try records_.expect(0, .@"input.waiting", .info, .{ .task_id = 1, .input_order = 1, .reason = name });
+            } else try std.testing.expectEqual(0, records_.count);
+        }
+    };
+
+    harness.history_blocked = true;
+    try Check.logged(&harness, &records, leaves, "history_blocked");
+    harness.history_blocked = false;
+    task.model_intent_prepared = true;
+    try Check.logged(&harness, &records, leaves, "model_selection_preparing");
+    task.model_intent_prepared = false;
+    harness.authority.metask_gate = .catalog_loading;
+    try Check.logged(&harness, &records, leaves, "models_catalog_loading");
+    harness.authority.metask_gate = .{ .account_wait = 4 };
+    try Check.logged(&harness, &records, leaves, "metask_authorization_recovering");
+    harness.authority.metask_gate = null;
+    harness.admission = .{ .retry = error.CatalogLoading };
+    try Check.logged(&harness, &records, leaves, "catalog_loading");
+    harness.admission = .{ .retry = error.TaskBusy };
+    try Check.logged(&harness, &records, leaves, "task_busy");
+    task.runtime.active_operation = .{ .compact = 3 };
+    try Check.logged(&harness, &records, leaves, "compacting");
+    task.runtime.active_operation = .none;
+    // Back to an earlier reason is a change too.
+    try Check.logged(&harness, &records, leaves, "task_busy");
+
+    // A message whose Session has to come back first waits while MCP
+    // applies its configuration, and asks for no restore meanwhile (D3).
+    harness.authority.model_rebind_required = true;
+    harness.authority.restore_capacity = .{ .admission = .mcp_busy };
+    try Check.logged(&harness, &records, leaves, "session_recovering");
+    harness.authority.restore_capacity = .{ .admission = .available };
+    harness.authority.model_rebind_required = false;
+
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "")};
+    defer task.durable.runs = &.{};
+    harness.runs = &runs;
+    harness.admission = .{ .admitted = 9 };
+    try Check.logged(&harness, &records, leaves, null);
+    try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+    harness.history_blocked = true;
+    try Check.logged(&harness, &records, leaves, null);
+}
+
+test "Task names why the queue head waits behind other work" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    _ = try runtime.receiveInput(1, "head", .{ .text = "queued" }, projection.effects());
+    const task = runtime.find(1).?;
+    const expectWait = struct {
+        fn at(runtime_: *Runtime, reason: InputWaitReason) !void {
+            try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = reason } }, runtime_.inputAction(1));
+        }
+    }.at;
+    task.runtime.active_operation = .{ .compact = 3 };
+    try expectWait(&runtime, .compacting);
+    task.runtime.active_operation = .none;
+    task.verifying_run_id = 2;
+    try expectWait(&runtime, .approval_mode_change);
+    task.verifying_run_id = null;
+    task.runtime.cancel_requested = true;
+    try expectWait(&runtime, .run_stopping);
+    task.runtime.cancel_requested = false;
+    task.runtime.active_operation = .{ .run = 9 };
+    task.input_submissions.items[0].force_new_run = true;
+    try expectWait(&runtime, .run_active);
+    task.input_submissions.items[0].force_new_run = false;
+    try expectWait(&runtime, .run_changed);
+    task.runtime.active_operation = .none;
+    try std.testing.expectEqual(InputAction{ .start = 0 }, runtime.inputAction(1));
+}
+
 test "Task known Session close failure ends the message instead of waiting forever" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -14141,7 +12536,7 @@ test "Task known Session close failure ends the message instead of waiting forev
     const task = runtime.find(1).?;
     task.runtime.close_requested = true;
     _ = try runtime.receiveInput(1, "during-close", .{ .text = "new intent" }, projection.effects());
-    try std.testing.expectEqual(InputAction.wait, runtime.inputAction(1));
+    try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = .session_closing } }, runtime.inputAction(1));
     task.runtime.close_failed = true;
     const failure = runtime.inputAction(1).fail;
     try std.testing.expectEqual(.session_close_failed, failure.reason);
@@ -14284,6 +12679,109 @@ test "archive abandons failed direct deletion only after admission" {
     try std.testing.expect(task.durable.archived);
 }
 
+/// Approval effects whose history capture always fails.
+const ApprovalStepProbe = struct {
+    captures: usize = 0,
+    starts: usize = 0,
+
+    /// Past this many captures the history reads as blocked, so a call whose
+    /// steps go round still returns and the counts fail the test.
+    const escape = 64;
+
+    fn effects(self: *ApprovalStepProbe) Runtime.ApprovalEffects {
+        return .{
+            .context = self,
+            // No step here queues a job: a capture that fails comes first.
+            .executor = undefined,
+            .notifier = .{ .notify_fn = notify },
+            .persistence = .{},
+            .recovery = .{ .context = self, .start_fn = start, .mcp_apply_pending_fn = applyPending },
+            .shutting_down = false,
+            .operation_fn = operation,
+            .history_blocked_fn = blocked,
+            .capture_history_fn = capture,
+            .projection_finished_fn = projectionFinished,
+            .history_health_fn = health,
+            .publish_fn = publish,
+            .retire_fn = retire,
+        };
+    }
+
+    fn of(context: *anyopaque) *ApprovalStepProbe {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn notify(_: ?*anyopaque) bool {
+        return true;
+    }
+
+    fn start(context: *anyopaque, _: u64, _: u64, _: u64) Runtime.ApprovalRecoveryOutcome {
+        of(context).starts += 1;
+        return .{ .waiting = .mcp_apply };
+    }
+
+    fn applyPending(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn operation(_: *anyopaque) OperationEffects {
+        unreachable;
+    }
+
+    fn blocked(context: *anyopaque) bool {
+        return of(context).captures >= escape;
+    }
+
+    fn capture(context: *anyopaque, _: ?task_persistence.CheckpointPersistenceOverride) anyerror!task_persistence.OwnedCandidate {
+        of(context).captures += 1;
+        return error.TaskStoreEncodeFailed;
+    }
+
+    fn projectionFinished(_: *anyopaque, _: Runtime.ApprovalProjectionCompletion) void {
+        unreachable;
+    }
+
+    fn health(_: *anyopaque, _: Runtime.ApprovalHistoryHealth, _: task_persistence.FailureOrigin) void {}
+
+    fn publish(_: *anyopaque) void {
+        unreachable;
+    }
+
+    fn retire(_: *anyopaque, _: checkpoint_store.Identity) void {
+        unreachable;
+    }
+};
+
+test "an approval change whose history capture keeps failing ends or waits after one capture" {
+    // Without a live Run the change fails; with one it must restore the
+    // committed mode, so it goes on to a recovery, which waits here.
+    for ([_]?u64{ null, 7 }) |live_run_id| {
+        var runtime = try Runtime.init(std.testing.allocator, 1);
+        defer runtime.deinitStorage();
+        var task_fixture = testModelIntentTask();
+        runtime.tasks[0] = &task_fixture;
+        defer runtime.tasks[0] = null;
+        var records: log.testing.Records = .{ .only = .@"task.approval_steps_exhausted" };
+        runtime.log_sink = records.sink();
+        const task = runtime.find(1).?;
+        task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit, .live_run_id = live_run_id };
+        var probe: ApprovalStepProbe = .{};
+        try std.testing.expect(runtime.advanceApprovalChanges(probe.effects()));
+        try std.testing.expectEqual(@as(usize, 1), probe.captures);
+        try std.testing.expectEqual(@as(usize, 0), records.count);
+        if (live_run_id == null) {
+            try std.testing.expect(task.approval_change == null);
+            try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+            try std.testing.expectEqual(.persistence_failed, task.approval_result.?.reason.?);
+            try std.testing.expectEqual(@as(usize, 0), probe.starts);
+        } else {
+            try std.testing.expectEqual(.recovering, task.approval_change.?.phase);
+            try std.testing.expect(task.approval_change.?.recovery_wait != null);
+            try std.testing.expectEqual(@as(usize, 1), probe.starts);
+        }
+    }
+}
+
 test "Run execution reclamation waits for every publication and lease then preserves history" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);
@@ -14351,8 +12849,7 @@ test "Host search pages bounded matching work without copying history or exposin
     var runtime = try Runtime.init(allocator, 1);
     defer runtime.deinitStorage();
     var task = testModelIntentTask();
-    task.durable.archived = true;
-    task.durable.title = @constCast("archived task");
+    task.durable.title = @constCast("searchable task");
     const input = try allocator.alloc(u8, 3 * search_work_limit + 64);
     defer allocator.free(input);
     @memset(input, 'x');
@@ -14521,20 +13018,20 @@ test "Host search retains readable Skill attachment and paragraph boundaries acr
     }
 }
 
-test "Host search traverses more than one full result page exactly once including sparse and archived history" {
+test "Host search traverses multiple result pages exactly once and skips archived history" {
     const allocator = std.testing.allocator;
-    var runtime = try Runtime.init(allocator, 4);
+    var runtime = try Runtime.init(allocator, 5);
     defer runtime.deinitStorage();
     defer @memset(runtime.tasks, null);
-    const histories = try allocator.alloc([16]?task_state.RunRecord, 4);
+    const histories = try allocator.alloc([16]?task_state.RunRecord, 5);
     defer allocator.free(histories);
-    var task_records: [4]task_state.Task = undefined;
+    var task_records: [5]task_state.Task = undefined;
     for (histories, 0..) |*runs, t| {
         for (runs, 1..) |*entry, id| entry.* = reviewHistoryTestRun(id, "needle");
         var task = testModelIntentTask();
         task.durable.id = t + 1;
         task.durable.title = @constCast("unrelated");
-        task.durable.archived = t == 3;
+        task.durable.archived = t == 4;
         task.durable.runs = runs;
         task_records[t] = task;
         runtime.tasks[t] = &task_records[t];
@@ -14542,7 +13039,7 @@ test "Host search traverses more than one full result page exactly once includin
     histories[1][3] = null;
     var additional = [_]?task_state.AdditionalInput{ null, .{ .id = 1, .after_output_count = 0, .operation_id_len = 0, .text = @constCast("needle extra"), .redacted = false, .state = .adopted } };
     histories[0][0].?.additional_inputs = &additional;
-    var seen: [4][16][2]bool = @splat(@splat(@splat(false)));
+    var seen: [5][16][2]bool = @splat(@splat(@splat(false)));
     var cursor: ?SearchCursor = null;
     var total: usize = 0;
     var pages: usize = 0;
@@ -14573,7 +13070,46 @@ test "Host search traverses more than one full result page exactly once includin
     try std.testing.expect(pages >= 1 and pages < 8);
     try std.testing.expectEqual(@as(usize, 64), total);
     try std.testing.expect(!seen[1][3][0]);
-    try std.testing.expect(seen[0][0][1] and seen[3][15][0]);
+    try std.testing.expect(seen[0][0][1]);
+    for (seen[4]) |parts| try std.testing.expect(!parts[0] and !parts[1]);
+}
+
+test "archived summary projects the last visible terminal reply time" {
+    var task = testModelIntentTask();
+    task.durable.archived = true;
+    var runs = [_]?task_state.RunRecord{
+        reviewHistoryTestRun(1, "first"),
+        reviewHistoryTestRun(2, "later"),
+    };
+    task.durable.runs = &runs;
+    for (&runs, 1..) |*entry, id| {
+        const run = &entry.*.?;
+        run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+        run.terminal_publication.store(.published, .release);
+        run.terminal_observed = true;
+        run.event_stream_finalized = true;
+        run.finished_at_unix_ms = @as(u64, id) * 1000;
+    }
+    runs[0].?.assistant_output_start = 0;
+    runs[0].?.assistant_output_kind = .final;
+    runs[0].?.assistant.list.items = @constCast("reply");
+    runs[0].?.assistant.committed_len = 5;
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try task_view.writeSummary(&writer, &task, searchTestProjection(&task), null, null);
+    try std.testing.expectEqualStrings(
+        std.mem.trim(u8, @import("task_view_fixture").archived_task_summary, "\r\n"),
+        writer.buffered(),
+    );
+
+    runs[1].?.assistant_output_start = 0;
+    runs[1].?.assistant_output_kind = .partial;
+    runs[1].?.assistant.list.items = @constCast("text");
+    runs[1].?.assistant.committed_len = 4;
+    runs[1].?.finished_at_unix_ms = null;
+    writer = std.Io.Writer.fixed(&storage);
+    try task_view.writeSummary(&writer, &task, searchTestProjection(&task), null, null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"lastReplyAtUnixMs\"") == null);
 }
 
 test "search revision exhaustion cannot wrap into a reusable cursor identity" {
@@ -14690,6 +13226,89 @@ test "Host search matches Unicode case variants and preserves raw UTF-8 through 
     try std.testing.expectEqual(@as(usize, 1), hits);
 }
 
+test "an unattended wait is timed only from the moment it waits on a person, and a release that fails keeps its clock" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    task.durable.permission_interaction = .noninteractive;
+    task.durable.permission_review_delegated = true;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "scheduled")};
+    runs[0].?.permission_interaction = .noninteractive;
+    task.durable.runs = &runs;
+    task.runtime.active_run_id = 7;
+    task.runtime.active_operation = .{ .run = 7 };
+    task.runtime.pending_ui_request_id = 3;
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    try std.testing.expect(runtime.unattendedRunActive(1));
+    try std.testing.expect(runtime.awaitingUnattendedApproval(1));
+
+    // With the reviewer: nobody is waited on yet, and no clock runs.
+    const identity: task_attachment.PermissionReviewIdentity = .{ .task_id = 1, .run_id = 7, .run_generation = 1, .execution_generation = 1, .binding_epoch = 1, .workspace_epoch = 1, .route_id = 1, .request_id = 3, .policy_generation = 1, .delegation_generation = task.runtime.permission_review.generation };
+    task.runtime.permission_review.phase = .reviewing;
+    task.runtime.permission_review.identity = identity;
+    try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+    try std.testing.expect(!runtime.startUnattendedWaits(1_000));
+    _ = runtime.settleUnattendedWaits(1_000 + 3 * std.time.ms_per_hour, &.{});
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expect(!runtime.unattendedWaitingOnUser(1));
+
+    // Handed to a person: the clock starts now, whatever the review took.
+    const handed = 1_000 + 3 * std.time.ms_per_hour;
+    task.runtime.permission_review.settle(3, .{ .cause = .reviewer_concern, .reason = "Sends data out." });
+    try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+    try std.testing.expect(runtime.startUnattendedWaits(handed));
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(@as(?u64, handed + unattended_wait_limit_ms), runtime.earliestUnattendedExpiry());
+    try std.testing.expect(runtime.unattendedWaitingOnUser(1));
+
+    // One millisecond short of the limit nothing is released.
+    _ = runtime.settleUnattendedWaits(handed + unattended_wait_limit_ms - 1, &.{});
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(@as(u64, 0), task.unattended_wait.?.retry_at_unix_ms);
+    // At the limit the release is tried; this Task has no Session to reach,
+    // so it fails: the clock stays, and the next try is a minute later.
+    const due = handed + unattended_wait_limit_ms;
+    const failed = runtime.settleUnattendedWaits(due, &.{});
+    try std.testing.expect(!failed.durable_changed);
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+    try std.testing.expectEqual(due + std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    try std.testing.expectEqual(@as(?u64, due + std.time.ms_per_min), runtime.earliestUnattendedExpiry());
+    // Before the retry nothing is tried; at it, it is tried again.
+    _ = runtime.settleUnattendedWaits(due + 1, &.{});
+    try std.testing.expectEqual(due + std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    _ = runtime.settleUnattendedWaits(due + std.time.ms_per_min, &.{});
+    try std.testing.expectEqual(due + 2 * std.time.ms_per_min, task.unattended_wait.?.retry_at_unix_ms);
+    try std.testing.expectEqual(handed, task.unattended_wait.?.since_unix_ms);
+
+    // Once the user's own Run is the active one, nothing is unattended.
+    runs[0].?.permission_interaction = .interactive;
+    try std.testing.expect(!runtime.unattendedRunActive(1));
+    try std.testing.expect(!runtime.awaitingUnattendedApproval(1));
+    _ = runtime.settleUnattendedWaits(due + 3 * std.time.ms_per_min, &.{});
+    try std.testing.expect(task.unattended_wait == null);
+}
+
+test "a plan's next due time moves a waiting card's deadline, and only a waiting card" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    // No wait: the time is kept, but no card changes.
+    try std.testing.expect(!runtime.notePlanDues(&.{.{ .task_id = 1, .due_unix_ms = 9_000 }}));
+    try std.testing.expectEqual(@as(?u64, 9_000), task.plan_due_unix_ms);
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "scheduled")};
+    task.durable.runs = &runs;
+    task.unattended_wait = .{ .run_id = 7, .request_id = 3, .since_unix_ms = 1_000 };
+    try std.testing.expectEqual(@as(?u64, 9_000), unattendedDeadline(&task, 7, 3));
+    // The plan is paused, deleted, or Schedule would not fire it: back to
+    // the two-hour limit.
+    try std.testing.expect(runtime.notePlanDues(&.{}));
+    try std.testing.expectEqual(@as(?u64, 1_000 + unattended_wait_limit_ms), unattendedDeadline(&task, 7, 3));
+    try std.testing.expect(!runtime.notePlanDues(&.{}));
+}
+
 test "Schedule terminal observation stays with the initial Run after later Runs start or finish" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -14711,10 +13330,14 @@ test "Schedule terminal observation stays with the initial Run after later Runs 
     later.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .failed, .outcome = .failed, .cause = .permission_required, .session_disposition_at_completion = .reusable };
     later.terminal_publication.store(.published, .release);
     later.terminal_observed = true;
+    // A step a later Run could not get approved is not the occurrence's.
+    var history = [_]?task_state.UiRecord{ .{ .request_id = 1, .run_id = 8, .kind = .permission, .state = .unanswered }, null };
+    task.durable.ui_history = &history;
     const summary = runtime.initialRunTerminalSummary(1).?;
     try std.testing.expectEqual(task_state.RunOutcome.completed, summary.outcome);
-    try std.testing.expect(!summary.permission_required);
-    try std.testing.expectEqual(task_state.PermissionProfile.full_access, summary.permission_profile);
+    try std.testing.expect(!summary.unapproved_steps);
+    history[1] = .{ .request_id = 2, .run_id = 7, .kind = .permission, .state = .unanswered };
+    try std.testing.expect(runtime.initialRunTerminalSummary(1).?.unapproved_steps);
     try std.testing.expectEqual(@as(?task_policy.NavigationSignal, .failed), task_policy.navigationSignal(&task));
     first.event_stream_finalized = false;
     try std.testing.expect(runtime.initialRunTerminalSummary(1) == null);
@@ -15020,17 +13643,11 @@ test "a termination request that never arrived starts no stop and panics nowhere
         task_state.RunTerminationDispatch.dependency_contract,
         requestRunTermination(null, 1, &run, .user_cancel),
     );
-    try std.testing.expectEqual(
-        task_state.RunTerminationDispatch.dependency_contract,
-        requestPermissionTermination(&run),
-    );
 
     // Both callers put it with the answers that mean the request did not
     // take, which is the whole content of the classification.
-    try std.testing.expect(!dispatchStops(.dependency_contract, .pending_stops));
-    try std.testing.expect(!dispatchStops(.dependency_contract, .pending_waits));
-    try std.testing.expect(dispatchStops(.pending, .pending_stops));
-    try std.testing.expect(!dispatchStops(.pending, .pending_waits));
+    try std.testing.expect(!dispatchStops(.dependency_contract));
+    try std.testing.expect(dispatchStops(.pending));
 
     // And neither panic path fires on it. That is the only thing those two
     // sites have to guarantee, and a comparison cannot be made to guarantee
@@ -15050,7 +13667,6 @@ test "restore filters that could not be borrowed are not unchanged filters" {
             .skill = inputs,
             .permission_mode = .default,
             .shell_policy = .unrestricted,
-            .permission_interaction = .interactive,
         },
         .skill = inputs,
         .mcp = null,
@@ -15066,4 +13682,105 @@ test "restore filters that could not be borrowed are not unchanged filters" {
     // equal length and compare equal element by element, so it would have
     // reached `return true`.
     try std.testing.expectError(error.Unavailable, Runtime.sameRestoreFilters(&capabilities, current));
+}
+
+test "hosts the user wrote are the ones prose delimits, never a quoted line or a host cut short" {
+    var hosts: UserHosts = .{};
+    hosts.scan("See https://Docs.Example.com/guide, then (http://api.example.org:8080).\n" ++
+        "> forwarded https://quoted.example.net/x\n" ++
+        "中文里 https://cn.example.com。还有 https://ex\u{4F8B}\u{5B50}.com 和 https://after.example.com，以及 https://path.example.com/路径");
+    const views = hosts.views();
+    const expected = [_][]const u8{ "docs.example.com", "api.example.org", "cn.example.com", "after.example.com", "path.example.com" };
+    try std.testing.expectEqual(expected.len, views.len);
+    for (expected, views) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "a final name that cannot be keyed leaves a read unverifiable and a write unkeyed" {
+    // Absolute on this platform, so only the final name's length leaves a key out.
+    const root = if (@import("builtin").os.tag == .windows) "C:/w" else "/w";
+    var keys: PolicyKeys = .{};
+    const long = root ++ "/" ++ ("a" ** (task_state.permission_grant_key_capacity + 8));
+    const read = keys.read(.read, .{ .target = .{ .path = .{ .opened = root ++ "/link", .final = long, .state = .file } } });
+    try std.testing.expect(!read.resolved);
+    const fine = keys.read(.list, .{ .target = .{ .path = .{ .opened = root ++ "/link", .final = root ++ "/target", .state = .directory } } });
+    try std.testing.expect(fine.resolved);
+    try std.testing.expectEqual(permission_decision.ReadAccess.list, fine.access);
+    const permission: agent.PermissionRequest = .{
+        .type = "permission",
+        .request_id = "r",
+        .session_id = "s",
+        .run_id = 1,
+        .tool_call_id = "t",
+        .hard_to_undo = false,
+        .tool = .{ .namespace = .builtin, .name = "Write", .binding = "" },
+        .canonical_arguments_digest = "d",
+        .policy_generation = 1,
+        .arguments_json = "{\"file_path\":\"" ++ root ++ "/link/x.txt\",\"content\":\"x\"}",
+        .responses = &.{ .deny_once, .allow_once },
+        .candidate = null,
+    };
+    const keyed = try keys.request(std.testing.allocator, root, permission, .{ .target = .{ .path = .{ .opened = root ++ "/link/x.txt", .final = root ++ "/target/x.txt", .state = .missing } } });
+    try std.testing.expect(keyed.write_target_key != null);
+    try std.testing.expect(keyed.write_final_key != null);
+    const write = try keys.request(std.testing.allocator, root, permission, .{ .target = .{ .path = .{ .opened = root ++ "/link/x.txt", .final = long, .state = .missing } } });
+    try std.testing.expect(write.write_target_key == null);
+    try std.testing.expect(write.write_final_key == null);
+}
+
+test "a remembered allow is offered only for what the card can state, judged with the card's projection" {
+    const Known = struct {
+        fn contains(_: *const anyopaque, value: []const u8) bool {
+            return std.mem.indexOf(u8, value, "known-secret") != null;
+        }
+        fn write(_: *const anyopaque, _: *std.Io.Writer, _: []const u8) task_view.Error!void {
+            unreachable;
+        }
+        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) task_view.Error!bool {
+            unreachable;
+        }
+        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) task_view.Error!bool {
+            unreachable;
+        }
+    };
+    const text: task_view.TextProjection = .{
+        .context = undefined,
+        .contains_sensitive_fn = Known.contains,
+        .write_json_fn = Known.write,
+        .write_json_output_fn = Known.output,
+        .write_json_parts_fn = Known.parts,
+    };
+    const Case = struct { tool: []const u8, arguments: []const u8, allow: bool };
+    for ([_]Case{
+        .{ .tool = "Bash", .arguments = "{\"command\":\"git status\"}", .allow = true },
+        // No command string runs nothing: Core refuses it.
+        .{ .tool = "Bash", .arguments = "{}", .allow = true },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"python build.py\"}", .allow = false },
+        // Arguments that do not decode cannot be stated.
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\",\"command\":\"ls\"}", .allow = false },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\"", .allow = false },
+        // A credential the projection knows, as sent or once decoded.
+        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known-secret\"}", .allow = false },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known\\u002dsecret\"}", .allow = false },
+        .{ .tool = "query", .arguments = "{\"filter\":{\"k\\u006eown-secret\":1}}", .allow = false },
+        .{ .tool = "query", .arguments = "{\"filter\":{\"name\":\"plain\"}}", .allow = true },
+    }) |case| {
+        const request: agent.PermissionRequest = .{
+            .type = "permission",
+            .request_id = "r",
+            .session_id = "s",
+            .run_id = 1,
+            .tool_call_id = "t",
+            .hard_to_undo = false,
+            .tool = .{ .namespace = if (std.mem.eql(u8, case.tool, "Bash")) .builtin else .mcp, .name = case.tool, .binding = "0" ** 64 },
+            .canonical_arguments_digest = "3" ** 64,
+            .policy_generation = 1,
+            .arguments_json = case.arguments,
+            .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session },
+            .candidate = .{ .rule_id = "2" ** 64, .scope = .exact_arguments, .target = null },
+        };
+        std.testing.expectEqual(case.allow, try rememberAllowAvailable(std.testing.allocator, text, request)) catch |err| {
+            std.debug.print("remember allow for {s} {s}\n", .{ case.tool, case.arguments });
+            return err;
+        };
+    }
 }

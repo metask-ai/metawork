@@ -17,7 +17,7 @@ const { SkillsPage, filterSkills } = await vite.ssrLoadModule(
   "/src/features/skills/SkillsPage.tsx",
 );
 const { statusVisibleInCommandBar } = await vite.ssrLoadModule(
-  "/src/app/command-bar-status.ts",
+  "/src/stores/feedback-state.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -109,8 +109,6 @@ function render(props = {}) {
       },
       createElement(SkillsPage, {
         management: readyManagement,
-        scope: { kind: "personal" },
-        scopeLabel: "Personal",
         sourceDiscovery: null,
         catalog: {
           revision: "personal-catalog-1",
@@ -122,6 +120,9 @@ function render(props = {}) {
         disabled: false,
         onQuery() {},
         onRefresh() {},
+        onUseSkill() {
+          return "skill_unavailable";
+        },
         async onSetEnabled() {
           return { applied: true, selectionRevision: "4", reason: null };
         },
@@ -304,15 +305,23 @@ test("Skills route uses canonical management and enablement commands", async () 
     "utf8",
   );
   const commands = await readFile(
-    join(process.cwd(), "frontend/src/bridge/commands.ts"),
+    join(process.cwd(), "frontend/src/contracts/commands.ts"),
     "utf8",
   );
   const page = await readFile(
     join(process.cwd(), "frontend/src/features/skills/SkillsPage.tsx"),
     "utf8",
   );
-  assert.match(app, /managementSkills\.view\?\.management/);
-  assert.match(app, /commitSkillMutation/);
+  const management = await readFile(
+    join(process.cwd(), "frontend/src/features/skills/SkillsManagement.tsx"),
+    "utf8",
+  );
+  // The route mounts the feature's page, which shows what the management
+  // reader reads. Its commands' refresh rules are behavior tests in
+  // skills-host.test.mjs.
+  assert.match(app, /route === "skills" \? \(\s*<SkillsManagement/);
+  assert.match(management, /useSkillScope\(\s*"management"/);
+  assert.match(management, /scope\.view\?\.management/);
   for (const command of [
     "chooseImport",
     "install",

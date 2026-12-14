@@ -13,7 +13,7 @@ import {
   selectCommandBarFeedback,
   settleFeedback,
   statusVisibleInCommandBar,
-} from "../frontend/src/app/command-bar-status.ts";
+} from "../frontend/src/stores/feedback-state.ts";
 
 const account = attentionStatus("account.command_failed", { scope: "account" });
 const connection = attentionStatus("connection.refresh_failed", {

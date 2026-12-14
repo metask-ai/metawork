@@ -1,6 +1,6 @@
 ## Reading document content
 
-Call `ReadOffice` with the attachment or workspace path to read DOCX paragraphs and tables, XLSX cells and stored formulas, or PPTX slide text. Follow `nextCursor` with the same path until it is null. This works offline without preparing an environment.
+Call `ReadOffice` with the attachment or workspace path to read DOCX paragraphs and table rows, XLSX rows with formulas and saved values, or PPTX slides. It works offline without preparing an environment. Its first page is an overview; then read only what the task needs with `sheet`, `range` or `find`, and follow `nextCursor` with otherwise identical arguments only when you need the rest. Use ReadOffice to read, summarize, review or locate content. To calculate, count, sum, sort, filter or compare across many rows, or to check every value of a large sheet exactly, write an openpyxl script and run it with this Skill's private Python entry below instead of computing from pages by hand.
 
 ## Execution environment for creation, editing and validation
 

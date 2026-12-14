@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type {
   FileDescriptionResult,
   FileTarget,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { formatFileSize } from "../../i18n/formatters.ts";
 import { FileCard, fileName } from "./FileCard.tsx";

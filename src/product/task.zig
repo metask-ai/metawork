@@ -12,6 +12,8 @@ const view = @import("product_task_view");
 const execution_binding = @import("product_task_execution_binding");
 
 pub const Runtime = runtime.Runtime;
+pub const SensitivePlace = runtime.Runtime.SensitivePlace;
+pub const sensitive_places = runtime.sensitive_places;
 pub const HistoryInput = runtime.HistoryInput;
 pub const SearchCursor = runtime.SearchCursor;
 pub const search_query_bytes = runtime.search_query_bytes;
@@ -31,6 +33,7 @@ pub const PermissionReviewIdentity = runtime.PermissionReviewIdentity;
 pub const PermissionReviewEffects = runtime.PermissionReviewEffects;
 pub const PermissionReviewOutcome = runtime.PermissionReviewOutcome;
 pub const TerminalSummary = runtime.TerminalSummary;
+pub const PlanDue = runtime.PlanDue;
 pub const RunInput = runtime.RunInput;
 pub const SkillReference = runtime.SkillReference;
 pub const selectSkillInput = runtime.selectSkillInput;
@@ -75,7 +78,7 @@ pub const ProjectionAuthority = runtime.ProjectionAuthority;
 pub const ProjectionEffects = runtime.ProjectionEffects;
 pub const ProcessPage = runtime.ProcessPage;
 pub const ProcessPageState = runtime.ProcessPageState;
-pub const RecoveryAdmissionEffects = runtime.RecoveryAdmissionEffects;
+pub const RestoreOrigin = runtime.RestoreOrigin;
 pub const RecoveryWorkspaceTrust = runtime.RecoveryWorkspaceTrust;
 pub const ProjectedText = runtime.ProjectedText;
 pub const TextProjection = runtime.TextProjection;
@@ -93,12 +96,18 @@ pub const RunNotifier = runtime.RunNotifier;
 pub const EventDrainStatus = runtime.EventDrainStatus;
 pub const EventEffects = runtime.EventEffects;
 pub const ReleaseEffects = runtime.ReleaseEffects;
-pub const RecoveryAuthorityQuery = runtime.RecoveryAuthorityQuery;
 pub const RestoreCapabilities = runtime.RestoreCapabilities;
 pub const ModelIntentAuthority = runtime.ModelIntentAuthority;
-pub const RecoveryExternalAuthority = runtime.RecoveryExternalAuthority;
-pub const RecoveryEffects = runtime.RecoveryEffects;
 pub const LifecycleEffects = runtime.LifecycleEffects;
+
+/// The Task protocol (docs/plans/product-owner-architecture.md §1.2): the
+/// needs Task returns, the facts Control hands back, and the leaf
+/// capabilities Task is lent for a `step` or a `settle`.
+pub const protocol = runtime.protocol;
+pub const Leaves = runtime.Leaves;
+pub const CommandResult = runtime.CommandResult;
+pub const RedactionEffects = runtime.RedactionEffects;
+pub const RunAcceptanceEffect = runtime.RunAcceptanceEffect;
 
 pub const Protocol = state.Protocol;
 pub const PermissionProfile = state.PermissionProfile;
@@ -144,8 +153,8 @@ pub const testing = if (builtin.is_test) struct {
     pub const attachment_module = attachment;
     pub const deletion_module = deletion;
     pub const view_module = view;
+    pub const recovery_runtime_module = runtime.recovery_runtime;
 } else struct {};
 
 pub const SendInputResult = runtime.SendInputResult;
 pub const InputAcceptance = state.InputAcceptance;
-pub const SendInputReason = runtime.SendInputReason;

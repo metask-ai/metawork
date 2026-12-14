@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { BridgeClient } from "../frontend/src/bridge/client.ts";
+import { BridgeClient } from "../frontend/src/services/client.ts";
 import {
   decodeUpdateView,
   decodeUpdateCommandResult,
   decodeUpdateWebsiteResult,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 
 const fixture = JSON.parse(
   readFileSync(
@@ -111,19 +111,22 @@ test("updates client submits only explicit fixed intent and expected release ver
       },
     },
   });
-  assert.equal((await client.checkUpdates()).outcome, "accepted");
-  assert.equal((await client.openUpdateDownload("0.2.10")).outcome, "accepted");
-  assert.equal((await client.openUpdateWebsite()).outcome, "opened");
+  assert.equal((await client.updates.check()).outcome, "accepted");
   assert.equal(
-    (await client.prepareUpdateInstall("0.2.10")).outcome,
+    (await client.updates.openDownload("0.2.10")).outcome,
+    "accepted",
+  );
+  assert.equal((await client.updates.openWebsite()).outcome, "opened");
+  assert.equal(
+    (await client.updates.prepareInstall("0.2.10")).outcome,
     "accepted",
   );
   assert.equal(
-    (await client.cancelUpdateInstall("0.2.10")).outcome,
+    (await client.updates.cancelInstall("0.2.10")).outcome,
     "accepted",
   );
   assert.equal(
-    (await client.restartToInstallUpdate("0.2.10")).outcome,
+    (await client.updates.restartToInstall("0.2.10")).outcome,
     "accepted",
   );
   assert.deepEqual(calls, [

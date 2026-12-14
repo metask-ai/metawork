@@ -18,7 +18,7 @@ const vite = await createServer({
 const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
-const { AppShell, resolveWorkbenchColumns } = await vite.ssrLoadModule(
+const { AppShell, resolveAppColumns } = await vite.ssrLoadModule(
   "/src/app/AppShell.tsx",
 );
 import {
@@ -561,7 +561,7 @@ test("model selection keeps its exact identity when display metadata is absent",
   assert.doesNotMatch(markup, />Available model</);
 });
 
-test("Workbench places the brand before the sidebar and Search controls", () => {
+test("App places the brand before the sidebar and Search controls", () => {
   const markup = renderShell(null);
   const leading = markup.indexOf('class="commandbar-leading-actions"');
   const brand = markup.indexOf('aria-label="MetaWork"');
@@ -606,7 +606,7 @@ test("a closed Task Panel keeps its shell but unmounts its content", () => {
 
 test("bounded proportional columns preserve both docked minimums", () => {
   const resolve = (viewportWidth, leftOpen, leftWidth = 320) =>
-    resolveWorkbenchColumns({
+    resolveAppColumns({
       containerWidth: viewportWidth,
       leftOpen,
       leftWidth,
@@ -1038,7 +1038,7 @@ test("New task keeps the titlebar quiet while a real Task retains context", () =
   assert.match(contextual, /New task/);
 });
 
-test("Workbench semantic text colors meet WCAG AA contrast", async () => {
+test("App semantic text colors meet WCAG AA contrast", async () => {
   const tokens = await readFile(
     join(process.cwd(), "frontend/src/styles/metask-tokens.css"),
     "utf8",
@@ -1354,7 +1354,7 @@ test("Task list shows tasks from different workspaces without workspace controls
   assert.match(markup, /Beta task/);
   assert.doesNotMatch(markup, /Archived task/);
   assert.doesNotMatch(markup, /aria-label="Archived"/);
-  assert.match(markup, /task-pinned-projects/);
+  assert.doesNotMatch(markup, /aria-label="Pinned"/);
   assert.doesNotMatch(markup, /<h3/);
   assert.doesNotMatch(markup, /workspace-card|workspace-picker|>Add</);
 });
@@ -1794,7 +1794,7 @@ test("A failed queued resume names the Task blocking its Session", () => {
   const fixture = JSON.parse(
     readFileSync(
       new URL(
-        "../frontend/src/bridge/__fixtures__/session-pressure.fixture",
+        "../frontend/src/contracts/__fixtures__/session-pressure.fixture",
         import.meta.url,
       ),
       "utf8",

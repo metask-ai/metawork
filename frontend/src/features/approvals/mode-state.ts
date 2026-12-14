@@ -1,9 +1,9 @@
 import type {
   ApprovalMode,
   TaskView,
-  WorkbenchSnapshot,
+  AppSnapshot,
   ApprovalFailureReason,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 
 export type ApprovalIntent = {
   taskId: string;
@@ -95,10 +95,7 @@ export class TaskApprovalRequests {
       });
   }
 
-  observe(
-    snapshot: WorkbenchSnapshot,
-    generation: string,
-  ): ApprovalObservation[] {
+  observe(snapshot: AppSnapshot, generation: string): ApprovalObservation[] {
     if (generation !== this.generation) return [];
     this.snapshotRevision = snapshot.revision;
     const results: ApprovalObservation[] = [];

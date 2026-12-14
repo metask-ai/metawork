@@ -416,6 +416,35 @@ pub fn uninstall(
         recoverAfterFileFailure(context, &root, install_id, now_unix_seconds, err);
         return err;
     };
+    return verifyUninstall(context, transactions, scope, install_id, target_entry);
+}
+
+pub fn uninstallExternal(
+    context: Context,
+    canonical_base: []const u8,
+    target_entry: []const u8,
+    now_unix_seconds: ?u64,
+) Error!state.MutationResult {
+    const now = validTimestamp(now_unix_seconds) orelse return error.PersistenceFailed;
+    var root = try openSkillRoot(context, .personal, canonical_base, false);
+    defer root.deinit();
+    const transactions = if (context.state.transactions) |*value| value else return error.PersistenceFailed;
+    var install_id: management.InstallId = undefined;
+    std.Io.randomSecure(context.io, &install_id) catch return error.PersistenceFailed;
+    transactions.uninstallExternal(&root, install_id, target_entry, now) catch |err| {
+        recoverAfterFileFailure(context, &root, install_id, now_unix_seconds, err);
+        return err;
+    };
+    return verifyUninstall(context, transactions, .personal, install_id, target_entry);
+}
+
+fn verifyUninstall(
+    context: Context,
+    transactions: *management.Transactions,
+    scope: management.Scope,
+    install_id: management.InstallId,
+    target_entry: []const u8,
+) Error!state.MutationResult {
     transactions.markReconciliationUnavailable(install_id) catch |err| {
         notePersistenceFailure(context, err);
         return err;
@@ -733,17 +762,38 @@ fn openManagedRoot(
     scope: management.Scope,
     canonical_base: []const u8,
 ) Error!management.CanonicalRoot {
-    const root_path = try std.fs.path.join(
-        context.allocator,
-        &.{ canonical_base, ".agents", "skills" },
-    );
-    defer context.allocator.free(root_path);
-    return management.CanonicalRoot.open(
-        context.io,
-        context.allocator,
-        scope,
-        root_path,
-    );
+    return openSkillRoot(context, scope, canonical_base, true);
+}
+
+fn openSkillRoot(
+    context: Context,
+    scope: management.Scope,
+    canonical_base: []const u8,
+    create: bool,
+) Error!management.CanonicalRoot {
+    const io = context.io;
+    const base = std.Io.Dir.openDirAbsolute(io, canonical_base, .{ .follow_symlinks = false }) catch
+        return error.RootUnavailable;
+    defer base.close(io);
+    const agents = try openRootComponent(io, base, ".agents", create);
+    defer agents.close(io);
+    const skills = try openRootComponent(io, agents, "skills", create);
+    errdefer skills.close(io);
+    return management.CanonicalRoot.fromDirectory(io, context.allocator, scope, skills);
+}
+
+fn openRootComponent(io: std.Io, parent: std.Io.Dir, name: []const u8, create: bool) Error!std.Io.Dir {
+    if (create) parent.createDir(io, name, privateDirectoryPermissions()) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return error.RootUnavailable,
+    };
+    const entry = parent.statFile(io, name, .{ .follow_symlinks = false }) catch return error.RootUnavailable;
+    if (entry.kind != .directory) return error.RootUnavailable;
+    const dir = parent.openDir(io, name, .{ .follow_symlinks = false }) catch return error.RootUnavailable;
+    errdefer dir.close(io);
+    const opened = dir.stat(io) catch return error.RootUnavailable;
+    if (entry.inode != opened.inode) return error.RootUnavailable;
+    return dir;
 }
 
 fn setReconciliation(

@@ -69,7 +69,7 @@ pub const Method = enum(u16) {
     respond_permission = 23,
     fail_ui_request_identity_contract = 24,
     pending_ui_observation = 25,
-    permission_stop_request = 26,
+    // 26 named permission_stop_request until revision 13; never reuse.
     copy_pending_ui_request = 27,
     export_checkpoint = 28,
     run_execute = 29,
@@ -92,6 +92,11 @@ pub const Method = enum(u16) {
     run_update_permission_mode = 44,
     /// Replaces an idle Session's MCP selection; null names none.
     update_mcp_selection = 45,
+    /// Sets an idle Session's reasoning effort; null names the default.
+    set_reasoning_effort = 46,
+    /// Ends the pending UI request's wait without an answer: AgentCore
+    /// then denies the step as one nobody could ask about.
+    release_ui_unanswered = 47,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -252,7 +257,6 @@ pub const RestoreInputs = struct {
     skill: ?[]const []const u8,
     permission_mode: control.PermissionMode,
     shell_policy: control.ShellPolicy,
-    permission_interaction: surface.PermissionInteraction,
 };
 
 /// A skill catalog query without its source lifetime: the UI half keeps that
@@ -447,13 +451,13 @@ fn MethodRequest(comptime method: Method) type {
         .conversation_bounds,
         .prepare_compact,
         .pending_ui_observation,
-        .permission_stop_request,
         .copy_pending_ui_request,
         => Empty,
         .request_run_termination => struct { session_id: u64, run_id: u64, signal: control.TerminationSignal },
         .restore_admission => struct { releasing_route_id: ?u64 },
         .close => struct { interruption: control.ExternalInterruption },
         .set_model => struct { model: []const u8 },
+        .set_reasoning_effort => struct { effort: ?surface.ReasoningEffort },
         .update_permission_mode => struct { expected: control.PermissionMode, target: control.PermissionMode },
         .rewind_to_user_message => struct { position: u64 },
         .set_instructions => surface.Instructions,
@@ -472,6 +476,7 @@ fn MethodRequest(comptime method: Method) type {
         .cancel_prepared_compact, .execute_prepared_compact => struct { operation_id: u64 },
         .request_compact_cancellation => struct { operation_id: u64, interruption: control.ExternalInterruption },
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
+        .release_ui_unanswered => struct { run_id: u64, request_id: u64 },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
         .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
@@ -499,12 +504,14 @@ fn MethodResponse(comptime method: Method) type {
         .stop_event_delivery,
         .clear_skill_policy,
         .set_model,
+        .set_reasoning_effort,
         .update_credential,
         .request_termination,
         .cancel_prepared_run,
         .cancel_prepared_compact,
         .request_compact_cancellation,
         .respond_permission,
+        .release_ui_unanswered,
         .fail_ui_request_identity_contract,
         => void,
         .restore_admission => port.RuntimePort.RestoreAdmission,
@@ -518,7 +525,6 @@ fn MethodResponse(comptime method: Method) type {
         .begin_run => BeginRun,
         .execute_prepared_compact => shapes.CompactTerminalResult,
         .pending_ui_observation => ?port.SessionPort.PendingUiObservation,
-        .permission_stop_request => ?u64,
         .copy_pending_ui_request => shapes.PendingUiRequest,
         .export_checkpoint => ExportResponse,
         .run_execute => shapes.TerminalResult,
@@ -686,7 +692,6 @@ pub fn openOptionsToWire(
         .model_binding = value.model_binding,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
-        .permission_interaction = value.permission_interaction,
         .workspace = value.workspace,
         .canonical_user_home = value.canonical_user_home,
         .workspace_epoch = value.workspace_epoch,
@@ -731,7 +736,6 @@ pub fn openOptionsFromWire(
             .model_binding = value.model_binding,
             .permission_mode = value.permission_mode,
             .shell_policy = value.shell_policy,
-            .permission_interaction = value.permission_interaction,
             .workspace = value.workspace,
             .canonical_user_home = value.canonical_user_home,
             .workspace_epoch = value.workspace_epoch,
@@ -808,6 +812,25 @@ test "a request carries its method and handle ahead of its body" {
     try testing.expectEqualStrings("fixture", value.model);
 }
 
+test "a reasoning effort crosses to the execution half, and so does asking for the default" {
+    for ([_]?surface.ReasoningEffort{ .max, .minimal, null }) |effort| {
+        const bytes = try encodeRequest(.set_reasoning_effort, testing.allocator, 9, .{ .effort = effort });
+        defer testing.allocator.free(bytes);
+        const received = try decodeRequestHeader(bytes);
+        try testing.expectEqual(Method.set_reasoning_effort, received.method);
+        try testing.expectEqual(@as(u64, 9), received.handle);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const value = try decodeRequest(.set_reasoning_effort, arena.allocator(), received.body);
+        try testing.expectEqual(effort, value.effort);
+    }
+    const accepted = try encodeOk(.set_reasoning_effort, testing.allocator, {});
+    defer testing.allocator.free(accepted);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = (try decodeResponse(.set_reasoning_effort, arena.allocator(), accepted)).ok;
+}
+
 test "a Run's selected Skill crosses with its parts" {
     const skill_id = "0123456789abcdef" ** 4;
     const parts = [_]contract.InputPart{
@@ -847,8 +870,9 @@ test "user instruction documents cross whole, both at their limit, and the answe
     defer arena.deinit();
     const cases = [_]surface.Instructions{
         .{ .global = .{ .path = path, .text = text, .truncated = true }, .project = .{ .path = "D:\\repo\\AGENTS.md", .text = text, .truncated = false } },
-        .{ .project = .{ .path = "D:\\repo\\AGENTS.md", .text = "only the project", .truncated = false } },
+        .{ .project = .{ .path = "D:\\repo\\AGENTS.md", .text = "only the project", .truncated = false }, .unattended = true },
         .{},
+        .{ .unattended = true },
     };
     for (cases) |sent| {
         const bytes = try encodeRequest(.set_instructions, testing.allocator, 5, sent);
@@ -858,6 +882,7 @@ test "user instruction documents cross whole, both at their limit, and the answe
         const received = try decodeRequestHeader(bytes);
         try testing.expectEqual(Method.set_instructions, received.method);
         const value = try decodeRequest(.set_instructions, arena.allocator(), received.body);
+        try testing.expectEqual(sent.unattended, value.unattended);
         for ([_]?surface.InstructionDocument{ sent.global, sent.project }, [_]?surface.InstructionDocument{ value.global, value.project }) |expected, actual| {
             if (expected) |document| {
                 try testing.expectEqualStrings(document.path, actual.?.path);
@@ -916,6 +941,25 @@ test "an MCP selection replacement crosses with its owner, generation and select
         defer testing.allocator.free(refused);
         try testing.expectEqual(cause, (try decodeResponse(.update_mcp_selection, arena.allocator(), refused)).err);
     }
+}
+
+test "an unanswered release names the Run and the request it ends" {
+    const bytes = try encodeRequest(.release_ui_unanswered, testing.allocator, 3, .{ .run_id = 11, .request_id = 4 });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    try testing.expectEqual(Method.release_ui_unanswered, received.method);
+    try testing.expect(received.method.namesSession());
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const value = try decodeRequest(.release_ui_unanswered, arena.allocator(), received.body);
+    try testing.expectEqual(@as(u64, 11), value.run_id);
+    try testing.expectEqual(@as(u64, 4), value.request_id);
+    const stale = try encodeError(testing.allocator, error.StaleUiResponse);
+    defer testing.allocator.free(stale);
+    try testing.expectEqual(
+        @as(error_code.LinkError, error.StaleUiResponse),
+        (try decodeResponse(.release_ui_unanswered, arena.allocator(), stale)).err,
+    );
 }
 
 test "a method number this build does not declare is refused, not guessed" {

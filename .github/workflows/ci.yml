@@ -298,6 +298,15 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/windows-migration.ps1
 
+      # Transition T2 (packaging/windows/identity-retire.nsh): a release-identity
+      # installer upgrading an NSIS installation of the retired identity. It
+      # builds the other identity's installer from the image staged above, so
+      # it runs here only, not in release.yml. Remove with T2.
+      - name: Verify Windows x64 retirement of the 0.3.x installation
+        if: runner.os == 'Windows' && (needs.pr-check-plan.outputs.migration == 'true' || github.event.label.name == 'unsigned-package')
+        shell: pwsh
+        run: ./scripts/ci/windows-identity-retire.ps1
+
       # Reporting only; there is no size assertion here or in the packaging
       # scripts. Putting the measurement in the run summary is what makes a
       # drifting package visible on the pull request that moves it, rather than

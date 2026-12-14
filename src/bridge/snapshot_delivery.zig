@@ -1,5 +1,5 @@
 //! Snapshot identity and bounded chunk transport state.
-//! Workbench remains the only owner of snapshot serialization.
+//! Product Control remains the only owner of snapshot serialization.
 
 const std = @import("std");
 

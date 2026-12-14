@@ -18,6 +18,7 @@ const pending = {
   policyGeneration: "7",
   canonicalArgumentsDigest: "digest-a",
   candidate: { ruleId: "rule-a", scope: "exact_arguments" },
+  unattendedDeadlineUnixMs: null,
 };
 
 function record(state = "allowed_always", overrides = {}) {

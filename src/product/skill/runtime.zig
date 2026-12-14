@@ -132,7 +132,7 @@ pub const PackageError = management_runtime.Error;
 
 pub const AssetError = PackageError || Error;
 
-pub const MutationError = AssetError || error{TaskBusy};
+pub const MutationError = AssetError || error{ TaskBusy, StaleCatalog, SkillNotFound };
 
 const Scope = union(enum) {
     personal,
@@ -1454,6 +1454,31 @@ pub const Runtime = struct {
             now_unix_seconds,
         );
         self.scheduleReconciliation(scope) catch {
+            self.state.reconciliation = null;
+        };
+        return result;
+    }
+
+    pub fn uninstallExternal(
+        self: *Runtime,
+        skill_id: []const u8,
+        expected_catalog_revision: []const u8,
+        now_unix_seconds: ?u64,
+    ) MutationError!state.MutationResult {
+        try self.requireMutationAvailable(.personal);
+        const snapshot = self.state.catalog.slot.snapshotConst() orelse return error.CatalogUnavailable;
+        if (!std.mem.eql(u8, expected_catalog_revision, snapshot.revision)) return error.StaleCatalog;
+        const skill = snapshot.findSkill(skill_id) orelse return error.SkillNotFound;
+        if (!policy.canUninstallPersonalContribution(skill.*) or
+            self.state.inventoryConst().findTarget(.personal, skill.invocation_name) != null)
+            return error.AssetNotFound;
+        const result = try management_runtime.uninstallExternal(
+            self.managementContext(),
+            try self.canonicalBase(.personal),
+            skill.invocation_name,
+            now_unix_seconds,
+        );
+        self.scheduleReconciliation(.personal) catch {
             self.state.reconciliation = null;
         };
         return result;

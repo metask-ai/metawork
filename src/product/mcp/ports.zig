@@ -1,5 +1,5 @@
 //! Narrow effects consumed by the Product MCP aggregate and refresh worker.
-//! Capability values grant no Workbench, concrete Executor, or Agent Runtime identity.
+//! Capability values grant no Product Control, concrete Executor, or Agent Runtime identity.
 
 const agent = @import("metawork_agent_contract");
 const std = @import("std");

@@ -5,7 +5,7 @@ import {
   rechargeAmounts,
   rechargePackages,
   vipTiers,
-} from "../frontend/src/features/settings/recharge-catalog.ts";
+} from "../frontend/src/features/account/recharge-catalog.ts";
 
 test("Recharge quotes match the approved 2026-12-08 customer-facing workbook rows", () => {
   assert.deepEqual(

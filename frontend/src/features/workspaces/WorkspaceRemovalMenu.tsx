@@ -8,7 +8,7 @@ import {
 import type {
   WorkspaceOpenResult,
   WorkspaceView,
-} from "../../bridge/contracts.ts";
+} from "../../contracts/contracts.ts";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
@@ -18,6 +18,7 @@ import {
   type ContextMenuAnchor,
 } from "../../components/ui/context-menu-anchor.ts";
 import { useI18n } from "../../i18n/context.ts";
+import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import { useWorkspaceDirectoryOpen } from "./useWorkspaceDirectoryOpen.ts";
 import { WorkspaceOpenFailureNotice } from "./WorkspaceOpenFailureNotice.tsx";
 
@@ -84,8 +85,9 @@ export function WorkspaceRemovalMenu({
     try {
       if (await onRemove()) setConfirming(false);
       else setRemoveFailed(true);
-    } catch {
-      setRemoveFailed(true);
+    } catch (error) {
+      // An answer of an older generation shows nothing.
+      if (!isStaleHostCommand(error)) setRemoveFailed(true);
     } finally {
       setRemoving(false);
     }

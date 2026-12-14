@@ -83,7 +83,6 @@ fn restoreInputsPort(runtime: *root.Runtime, value: root.SessionRestoreInputs) p
         .skill = if (value.skill) |skill| @ptrCast(skill) else null,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
-        .permission_interaction = value.permission_interaction,
     };
 }
 
@@ -92,7 +91,6 @@ fn restoreInputsOwned(value: *const port.SessionRestoreInputs) root.SessionResto
         .skill = if (value.skill) |skill| @ptrCast(skill) else null,
         .permission_mode = value.permission_mode,
         .shell_policy = value.shell_policy,
-        .permission_interaction = value.permission_interaction,
     };
 }
 
@@ -168,6 +166,11 @@ const session_vtable: port.SessionPort.VTable = .{
     .set_model = struct {
         fn call(context: ?*anyopaque, model: []const u8) surface.Error!void {
             return sessionOf(context).setModel(model);
+        }
+    }.call,
+    .set_reasoning_effort = struct {
+        fn call(context: ?*anyopaque, effort: ?surface.ReasoningEffort) surface.Error!void {
+            return sessionOf(context).setReasoningEffort(effort);
         }
     }.call,
     .clear_skill_policy = struct {
@@ -283,6 +286,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).respondPermission(run_id, request_id, choice);
         }
     }.call,
+    .release_ui_unanswered = struct {
+        fn call(context: ?*anyopaque, run_id: u64, request_id: u64) surface.Error!void {
+            return sessionOf(context).releaseUiUnanswered(run_id, request_id);
+        }
+    }.call,
     .fail_ui_request_identity_contract = struct {
         fn call(context: ?*anyopaque, run_id: u64) surface.Error!void {
             return sessionOf(context).failUiRequestIdentityContract(run_id);
@@ -291,11 +299,6 @@ const session_vtable: port.SessionPort.VTable = .{
     .pending_ui_observation = struct {
         fn call(context: ?*anyopaque) ?port.SessionPort.PendingUiObservation {
             return sessionOf(context).pendingUiObservation();
-        }
-    }.call,
-    .permission_stop_request = struct {
-        fn call(context: ?*anyopaque) ?u64 {
-            return sessionOf(context).permissionStopRequest();
         }
     }.call,
     .copy_pending_ui_request = struct {

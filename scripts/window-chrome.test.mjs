@@ -10,12 +10,12 @@ import {
   assertDisconnected,
   assertWindowChromeHandled,
   decodeWindowChromeEnvironment,
-} from "../frontend/src/bridge/decode-contracts.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
 import {
   bindWindowTitlebar,
   installWindowChromeBridge,
-} from "../frontend/src/bridge/window-chrome.ts";
-import { commands } from "../frontend/src/bridge/commands.ts";
+} from "../frontend/src/services/window-chrome.ts";
+import { commands } from "../frontend/src/contracts/commands.ts";
 
 const fixture = JSON.parse(
   readFileSync(
@@ -196,7 +196,7 @@ test("real WindowTitlebar ref survives StrictMode, view switches and portals, th
   };
   const root = createRoot(h.query("main"));
   try {
-    for (const page of ["account", "workbench", "account"]) {
+    for (const page of ["account", "app", "account"]) {
       await act(async () =>
         root.render(
           createElement(

@@ -6,7 +6,7 @@ const protocol = @import("single_instance.zig");
 const compat = @import("metawork_app_single_instance_compat");
 
 const builtin = @import("builtin");
-const product = @import("metawork_product_identity");
+const product = @import("metawork_app_identity");
 
 pub const Request = protocol.DecodedRequest;
 pub const Status = protocol.Status;
@@ -63,7 +63,7 @@ pub const Target = struct {
     fn inspect(io: std.Io, pathname: []const u8) !std.Io.File.Stat {
         var root_buf: [protocol.max_path]u8 = undefined;
         const root = switch (builtin.os.tag) {
-            .windows => try compat.platform.installRoot(&root_buf),
+            .windows => try compat.platform.installRoot(product.bundle_id, &root_buf),
             .macos => "/Applications",
             else => return error.Unsupported,
         };
@@ -191,7 +191,7 @@ const handoff_attempts = 60;
 const handoff_retry_interval_ms = 50;
 
 pub const LaunchReport = struct {
-    stage: enum { startup, lease, encode, connect, reply, after_exit } = .startup,
+    stage: enum { startup, startup_migration, lease, encode, connect, reply, after_exit } = .startup,
     result: enum { activated, switch_prompted, legacy_unsupported, primary_unresponsive, failed } = .failed,
     attempts: usize = 0,
     failure: ?compat.Failure = null,
@@ -219,6 +219,41 @@ pub const LaunchReport = struct {
 };
 
 pub const Disposition = enum { primary, secondary };
+
+/// The data-root lease on a directory that is not the data root yet, for a
+/// startup step that must exclude every other instance while it makes the
+/// directory the data root. The lock file moves with the directory, so the
+/// step releases this lease before the Coordinator takes the data root's.
+pub const DirectoryLease = struct {
+    inner: compat.Lease,
+
+    pub fn release(self: *DirectoryLease) void {
+        self.inner.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Null when another process holds the lease on `canonical_root`.
+pub fn tryLeaseDirectory(io: std.Io, canonical_root: []const u8) !?DirectoryLease {
+    return switch (try compat.tryAcquireLease(io, canonical_root)) {
+        .acquired => |lease| .{ .inner = lease },
+        .occupied => null,
+    };
+}
+
+/// Why a launch stopped before single-instance arbitration.
+pub const EarlyFailure = enum { older_version_running, data_move_failed };
+
+/// Records a launch a startup migration stopped, for its log line and its
+/// prompt (`LaunchReport.showFailure`).
+pub fn stopBeforeArbitration(report: *LaunchReport, failure: EarlyFailure, detail: ?anyerror) void {
+    report.stage = .startup_migration;
+    report.failure = switch (failure) {
+        .older_version_running => .legacy,
+        .data_move_failed => .data_move_failed,
+    };
+    report.detail = detail;
+}
 
 pub const CoordinateError = error{
     ActivationFailed,

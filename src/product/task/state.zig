@@ -12,6 +12,7 @@ const task_deletion = @import("product_task_deletion");
 const task_recovery = @import("product_task_recovery");
 const worker_lease = @import("product_task_worker_lease");
 const execution_credentials = @import("product_task_execution_binding").credential;
+const permission_decision = @import("product_permission_decision");
 pub const product_instructions = @import("metawork_product_instructions").source;
 
 pub const automatic_title_result_capacity: usize = 512;
@@ -48,8 +49,19 @@ pub const ApprovalMode = enum {
     }
 };
 
-/// Whether an uncovered permission may suspend this Task for a local user
-/// decision. The fact is immutable for the Task lifetime.
+/// Whether somebody is expected to be there to answer an approval request.
+///
+/// It means two different things on the two records that carry it:
+/// - On a Run (`RunRecord.permission_interaction`): `noninteractive` is a
+///   scheduled occurrence's Run, which nobody may be watching. Its approval
+///   waits are bounded (two hours, or until its plan is due again) and end
+///   unanswered; its prompt says so. Every Run the user starts is
+///   `interactive`, also in a Task a schedule created.
+/// - On a Task (`DurableTaskRecord.permission_interaction`): `noninteractive`
+///   only says that a schedule created the Task. It no longer says whether
+///   anyone is there: read the active Run's value for that. It still keeps
+///   what a scheduled Task cannot do (change approval mode, take a
+///   message hand-off). Immutable for the Task's lifetime.
 pub const PermissionInteraction = enum {
     interactive,
     noninteractive,
@@ -693,6 +705,40 @@ pub const InputSubmission = struct {
     /// Account's attempt epoch when this message began waiting to connect to
     /// Metask; it waits for that one attempt only. Runtime-only.
     metask_recovery_epoch: ?u64 = null,
+    /// The wait last logged for this message, so each wait and each change
+    /// of reason is logged once. Runtime-only.
+    waiting_reason: ?InputWaitReason = null,
+    /// The model intent revision a restore or rebind failed for while this
+    /// message waited: the message does not ask for that restore again
+    /// (PA §4.6, no implicit retry). Runtime-only.
+    restore_failed_revision: ?u64 = null,
+};
+
+/// Why an accepted message has neither started a Run nor joined one yet.
+/// Diagnostic only: no decision reads it.
+pub const InputWaitReason = enum {
+    /// A Run is in progress and the message needs a Run of its own or a free
+    /// slot in it.
+    run_active,
+    /// The Run in progress cannot take another message at this moment.
+    run_not_ready,
+    run_stopping,
+    /// The Run has ended and its terminal events are still settling.
+    run_finishing,
+    run_changed,
+    /// Other work holds the Task, such as a worker or a continuation.
+    task_busy,
+    compacting,
+    session_closing,
+    /// Restoring the Session, including one this message started.
+    session_recovering,
+    approval_mode_change,
+    model_selection_preparing,
+    /// Task history cannot be written, or its last write has no known outcome.
+    history_blocked,
+    models_catalog_loading,
+    catalog_loading,
+    metask_authorization_recovering,
 };
 
 // Fixed message metadata is charged to the shared projection budget. Its
@@ -1233,6 +1279,8 @@ pub const RunRecord = struct {
     execution_model: []const u8,
     execution_model_owned: bool = false,
     permission_profile: PermissionProfile,
+    /// `noninteractive`: this is a scheduled occurrence's Run, which nobody
+    /// may be watching. See `PermissionInteraction`.
     permission_interaction: PermissionInteraction,
     input: RunInputRecord,
     submission: ?Submission = null,
@@ -1283,6 +1331,8 @@ pub const RunRecord = struct {
     provider_retries: u32 = 0,
     permission_asks: u32 = 0,
     permission_auto_allowed: u32 = 0,
+    /// Requests of an unattended Run that ended unanswered.
+    permission_unanswered: u32 = 0,
     /// Latest monotonic Agent execution observation. These fields are
     /// runtime-only: an interrupted process never persists in-flight state.
     agent_phase: ?agent.RunStatePhase = null,
@@ -1429,9 +1479,22 @@ pub const UiRecordState = enum {
     denied,
     denied_session,
     cancelled,
+    /// Nobody answered: an unattended Run's wait reached its limit, or its
+    /// plan was due again. AgentCore denied the step as one nobody could be
+    /// asked about, and the Run went on. Never a person's decision, so
+    /// `answered_by` is null.
+    unanswered,
 };
 
 pub const UiRecord = struct {
+    pub const PolicyBasis = enum {
+        /// A remembered grant answered it (`grant_id`).
+        grant,
+        /// A hard limit denied it.
+        hard_limit,
+        /// A fetch of a host the user wrote in this Task.
+        user_named_host,
+    };
     pub const ReviewAuthority = struct { approval_revision: u64, policy_generation: u64 };
     pub const Review = task_attachment.PermissionReviewState.Audit;
     pub const ReviewOutcome = task_attachment.PermissionReviewState.Outcome;
@@ -1443,7 +1506,15 @@ pub const UiRecord = struct {
     kind: UiRecordKind,
     log_namespace: ?agent.PermissionToolNamespace = null,
     state: UiRecordState,
-    answered_by: ?enum { user, reviewer } = null,
+    /// `policy`: MetaWork's own decision layer answered without a person,
+    /// for the reason `policy_basis` names. Routine reads are answered
+    /// without a record.
+    answered_by: ?enum { user, reviewer, policy } = null,
+    /// The Task grant this record created (a remembered user answer) or that
+    /// answered it (`policy`). Null for answers that touch no grant.
+    grant_id: ?u64 = null,
+    /// Present exactly when `answered_by` is `policy`.
+    policy_basis: ?PolicyBasis = null,
     review_authority: ?ReviewAuthority = null,
     review: ?Review = null,
     review_reason: [ui_record_detail_capacity]u8 = undefined,
@@ -1457,8 +1528,18 @@ pub const UiRecord = struct {
     detail_truncated: bool = false,
     redacted: bool = false,
 
-    pub fn isUserDenial(self: *const UiRecord) bool {
-        return self.answered_by == .user and (self.state == .denied or self.state == .denied_session);
+    /// The step did not run because someone or something said no: the
+    /// user, the reviewer, or MetaWork's own policy (a hard limit or a
+    /// remembered denial).
+    pub fn isDenial(self: *const UiRecord) bool {
+        return self.answered_by != null and (self.state == .denied or self.state == .denied_session);
+    }
+
+    /// The conversation shows a line of its own at this record, so the Run's
+    /// process groups split there: a step that did not run, whoever denied
+    /// it, or a step nobody answered. Steps that ran stay inside their group.
+    pub fn splitsProcessGroup(self: *const UiRecord) bool {
+        return self.isDenial() or self.state == .unanswered;
     }
 
     pub fn detailSlice(self: *const UiRecord) []const u8 {
@@ -1467,6 +1548,85 @@ pub const UiRecord = struct {
 
     pub fn reviewReason(self: *const UiRecord) ?[]const u8 {
         return if (self.review_reason_len == 0) null else self.review_reason[0..self.review_reason_len];
+    }
+};
+
+/// Most remembered answers one Task keeps. When full the card stops offering
+/// to remember, so a remembered answer is never silently dropped.
+pub const permission_grant_capacity: usize = 64;
+/// Longest grant key: a canonical arguments digest, or a normalized file path.
+pub const permission_grant_key_capacity: usize = 4096;
+
+/// A remembered answer that holds for one Task: MetaWork's replacement for
+/// AgentCore's Session grants, which Core clears on every rule update and on
+/// a mode switch. Matched only by Product's decision layer; Core only ever
+/// receives allow_once or deny_once.
+pub const PermissionGrant = struct {
+    pub const Effect = enum { allow, deny };
+    /// `exact_call`: the same tool with the same canonical arguments digest.
+    /// `file_target`: the same tool changing the same file.
+    /// `sensitive_read`: the same access (`access`) to the same path in a
+    /// sensitive place, by any tool.
+    /// `domain`: any fetch of the same host.
+    pub const Kind = enum { exact_call, file_target, sensitive_read, domain };
+    pub const Place = permission_decision.sensitive.Id;
+    pub const Access = permission_decision.ReadAccess;
+
+    id: u64,
+    effect: Effect,
+    kind: Kind,
+    tool_namespace: agent.PermissionToolNamespace,
+    tool_name: [permission_summary_field_capacity]u8 = undefined,
+    tool_name_len: usize = 0,
+    tool_binding: [permission_summary_field_capacity]u8 = undefined,
+    tool_binding_len: usize = 0,
+    /// Digest for `exact_call`; normalized path key for `file_target` and
+    /// `sensitive_read`; host for `domain`.
+    key: []u8,
+    /// The sensitive place a `sensitive_read` is in; null for other kinds.
+    place: ?Place = null,
+    /// What a `sensitive_read` covers: reading the file, listing names under
+    /// the root, or searching contents under it. Null for other kinds.
+    access: ?Access = null,
+    /// The answer that created it.
+    run_id: u64,
+    request_id: u64,
+
+    pub fn toolName(self: *const PermissionGrant) []const u8 {
+        return self.tool_name[0..self.tool_name_len];
+    }
+
+    pub fn toolBinding(self: *const PermissionGrant) []const u8 {
+        return self.tool_binding[0..self.tool_binding_len];
+    }
+
+    /// Text a grant may hold and history restores unchanged: valid UTF-8
+    /// within capacity, no control characters.
+    pub fn storableText(value: []const u8, capacity: usize, allow_empty: bool) bool {
+        if ((!allow_empty and value.len == 0) or value.len > capacity or !std.unicode.utf8ValidateSlice(value)) return false;
+        for (value) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+        return true;
+    }
+};
+
+/// The Task's remembered answers, deny and allow, in creation order.
+pub const PermissionGrants = struct {
+    items: std.ArrayList(PermissionGrant) = .empty,
+    next_id: u64 = 1,
+
+    pub fn full(self: *const PermissionGrants) bool {
+        return self.items.items.len >= permission_grant_capacity;
+    }
+
+    pub fn find(self: *const PermissionGrants, id: u64) ?*const PermissionGrant {
+        for (self.items.items) |*grant| if (grant.id == id) return grant;
+        return null;
+    }
+
+    pub fn deinit(self: *PermissionGrants, allocator: std.mem.Allocator) void {
+        for (self.items.items) |grant| allocator.free(grant.key);
+        self.items.deinit(allocator);
+        self.* = .{};
     }
 };
 
@@ -1583,6 +1743,8 @@ pub const DurableTaskRecord = struct {
     execution_model: []u8,
     model_intent: ?ModelIntent = null,
     permission_profile: PermissionProfile,
+    /// `noninteractive`: a schedule created this Task. Not whether anyone is
+    /// there to answer; see `PermissionInteraction`.
     permission_interaction: PermissionInteraction,
     binding_epoch: u64 = initial_binding_epoch,
     approval_revision: u64 = 1,
@@ -1616,6 +1778,8 @@ pub const DurableTaskRecord = struct {
     ui_history: []?UiRecord,
     ui_history_count: usize = 0,
     ui_history_next: usize = 0,
+    /// Remembered answers for this Task; deleted with it.
+    permission_grants: PermissionGrants = .{},
     checkpoint: ?checkpoint_record.Record = null,
     checkpoint_anchor: CheckpointAnchor = .none,
     checkpoint_attempt: CheckpointAttempt = .none,
@@ -1699,6 +1863,17 @@ pub const Task = struct {
     /// replay a banner. Deliberately runtime-only for the same reason — a
     /// completion is worth announcing when it happens or not at all.
     notification_marks: ?NotificationMarks = null,
+    /// The approval request an unattended Run has been waiting on a person
+    /// for, since when by the wall clock. Runtime-only: a restart interrupts
+    /// the Run, so there is no wait to resume.
+    unattended_wait: ?UnattendedWait = null,
+    /// The unattended Run whose plan is due again: its waiting request, and
+    /// any it raises later, end unanswered at once. Runtime-only.
+    successor_due_run_id: u64 = 0,
+    /// When the plan that created this Task is due again, as Control read
+    /// it from Schedule on the last pass: an unattended wait ends then at
+    /// the latest. Runtime-only, and only for display.
+    plan_due_unix_ms: ?u64 = null,
     /// Original history frame of a Task restored by ignoring unknown fields.
     /// Such a Task is read-only and commits write this frame back unchanged.
     read_only_history: ?ReadOnlyHistory = null,
@@ -1713,6 +1888,14 @@ pub const Task = struct {
     pub const ReadOnlyHistory = struct {
         recent_order: u64,
         payload: []u8,
+    };
+
+    pub const UnattendedWait = struct {
+        run_id: u64,
+        request_id: u64,
+        since_unix_ms: u64,
+        /// After a release that failed: not before this.
+        retry_at_unix_ms: u64 = 0,
     };
 
     pub fn permissionReviewPhase(self: *const Task) task_attachment.PermissionReviewState.Phase {

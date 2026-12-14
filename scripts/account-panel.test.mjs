@@ -7,6 +7,7 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -14,16 +15,14 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
-const { SettingsPage } = await vite.ssrLoadModule(
-  "/src/features/settings/SettingsPage.tsx",
-);
+const SettingsPage = await loadSettingsPage(vite);
 const { ConnectionFailureScreen } = await vite.ssrLoadModule(
   "/src/features/connection/ConnectionFailureScreen.tsx",
 );
 const { formatAccountDecimal, formatAccountSyncedAt } =
-  await vite.ssrLoadModule("/src/features/settings/account-summary-format.ts");
+  await vite.ssrLoadModule("/src/features/account/account-summary-format.ts");
 const { buildUsageCalendar } = await vite.ssrLoadModule(
-  "/src/features/settings/AccountUsageHeatmap.tsx",
+  "/src/features/account/AccountUsageHeatmap.tsx",
 );
 const { accountErrorMessageId } = await vite.ssrLoadModule(
   "/src/i18n/account-error.ts",
@@ -51,8 +50,8 @@ const readyAutomaticWorkspaceRoot = {
   canRetry: false,
 };
 
-const appSource = readFileSync(
-  new URL("../frontend/src/app/App.tsx", import.meta.url),
+const accountCommandsSource = readFileSync(
+  new URL("../frontend/src/features/account/hooks.ts", import.meta.url),
   "utf8",
 );
 
@@ -583,7 +582,7 @@ test("Models canonical recovery preserves Account identity without restoring def
     { ...readyModels, errorCode: "credentials_retained" },
     { initialSection: "models" },
   );
-  assert.match(retainedMarkup, /Some credentials may not have been cleaned up/);
+  assert.match(retainedMarkup, /The original configuration was saved aside/);
   assert.doesNotMatch(modelsMarkup, />Sign in with Metask</);
   assert.doesNotMatch(modelsMarkup, /id="settings-model"/);
   assert.match(modelsMarkup, />Recover model configuration</);
@@ -606,20 +605,12 @@ test("Models without a persistence capability do not offer destructive reset", (
 
 test("Execution commands never enter the Account busy or error scope", () => {
   assert.doesNotMatch(
-    appSource,
-    /runAccountCommand\(\(\) =>\s*client\.(?:refreshModelsCatalog|configureMetaskSelection|selectModelsDefault|createCustomProvider|updateCustomProvider|replaceCustomProviderCredential|removeCustomProvider|testCustomModel)/,
+    accountCommandsSource,
+    /runAccountCommand\(\(\) =>\s*client\.models\./,
   );
-  assert.match(
-    appSource,
-    /runExecutionCommand\(\(\) =>\s*client\.createCustomProvider/,
-  );
-});
-
-test("opening Account settings has no hidden catalog mutation", () => {
-  assert.doesNotMatch(
-    appSource,
-    /function openSettings[\s\S]*?runAccountCommand\(\(\) => client\.refreshAccountCatalog\(\)\)[\s\S]*?function closeSettings/,
-  );
+  // That the model configuration runs under its own key, and not under
+  // `account`, is models-host's "a configuration command holds
+  // models.configuration, not account, and one runs at a time".
 });
 
 test("authorization has one cancel path and no reopen or reauthenticate branch", () => {

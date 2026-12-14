@@ -6,6 +6,42 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `ReadOffice` 按单位返回：XLSX 每行一个以列字母为键的对象，跳过空单元格，附合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落和表格行，带标题与列表层级；PPTX 每页一条，含标题、表格、隐藏状态和讲者备注。第一页附工作表清单、标题大纲或幻灯片数。
+- `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python。
+- 执行链路修订号从 11 升到 12；没有新的历史库迁移。
+- Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
+- Windows 卸载项写入发布者 `Hangzhou Yuan Renwu Technology Co., Ltd.`，与代码签名证书的组织名一致（Native SDK 没有这项配置）。安装钩子改从 `app.zon` 读取安装包的 app_id，Inno 迁移不再写死 `com.metask.metawork.dev`。
+- macOS 图标预检移到 `scripts/macos-icon-preflight.mjs`，不再登记为 Native SDK 兼容能力：从 0.3.5 起图标就由 Native SDK 编译，剩下的源结构和 actool build 检查是 MetaWork 自己的打包检查。高层架构补登记 `system_ui_language`（系统首选界面语言的读取），并把收件箱打开文件列为 `external_link_handoff` 的消费者。
+- 内置 Office 资源发布和 MCP 配置隔离改走 Foundation fs 的排他移动（客户端 `office_resources`、`mcp_quarantine`），删除 `native_sdk_compat` 里的 `office_resource_publish.macos` 和 `mcp_quarantine.macos`：排他改名缺的是 std 的能力，不是 Native SDK 的。两个平台现在走同一条路径，Windows 由 `renamePreserve` 换成不替换、写穿的改名，macOS 改名前后都按 `F_FULLFSYNC` 落盘。MCP 隔离的 Product 端口 `QuarantineMove` 增加 `context`。
+- 打开 HTML 成果改用 Native SDK 的 `Runtime.defaultApp("https")` 和 `Runtime.openPath`，删除兼容能力 `output_browser_handoff`。Windows 不再自己解析可执行文件，而是按 ProgId 交给系统，打包版浏览器也能打开。为此运行时授予 `filesystem` 权限；architecture guard 锁定运行时权限只有这一项、SDK 内置 bridge 和 JavaScript window API 关闭、全仓不使用 SDK Effects。
+- Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。
+
+## [0.3.7] - 2026-12-10
+
+### Added
+
+- 可以在模型详情里选择推理强度，只对 Metask `/v1/models` 在 `capabilities.reasoning` 里声明了至少两档的模型显示。档位按模型记住，所有 Task 共用，存在 `reasoning-efforts.json`；每轮 Run 开始前通过 AgentCore `set_reasoning_effort` 生效。
+- 主动反馈附上 `logs.zip`（日志目录里的全部 `.log`，超过上传上限时不附并注明），报告带上日志 session 标识；从任务里发起的还带任务和运行编号。
+- 新增 `scripts/read-logs.mjs`：把日志目录或 `logs.zip` 里各进程的日志合成一条时间线，可以筛选，并标出被丢弃的记录和序号缺口。
+- 新增日志事件 `input.waiting`（消息已收下、还没开始运行时在等什么）和 `task.recovery_started`。
+- 技能页可以卸载共享 `.agents/skills` 里的个人技能，确认框说明对其他客户端的影响；内置技能仍然只能启用或停用。
+
+### Changed
+
+- 已有 Task 的 MCP 选择改为跟随用户配置，不再跟随可用性：服务暂时连不上、目录过期、OAuth 续期中或 `reauth_required` 时，保留选择和会话授权。缺席期间有新工具加入，仍整张替换，缺席服务的授权随之丢失。
+- 去掉启动时的「上次异常退出」弹窗。开着自动上报时，上次非正常退出静默上报一次（来源 `crash` 或新增的 `abnormal_exit`），不带令牌和日志，开发构建不发。反馈入口统一命名。
+- 反馈默认不附会话，去掉运行出错后询问是否附上会话的提示。
+- 模型菜单改为贴着按钮弹出的紧凑列表，宽窗口下右侧显示已选模型的详情；只展示 Host 声明的能力。
+- 左栏没有置顶项时隐藏「置顶」分组；全局技能页去掉工作目录下拉框；统一每一轮的结束状态、耗时和过程折叠的展示。
+- Release 草稿的标题只写版本号。
+- 没有新的历史库迁移，schema 仍为 22，执行链路修订号仍为 11；旧版本不读取 `reasoning-efforts.json`。
+
+### Fixed
+
+- 卸载技能时留下的备份不再出现在技能发现中，正常卸载后不再提示目录有问题。
+
 ## [0.3.6] - 2026-12-10
 
 ### Added
@@ -825,7 +861,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.6...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/metask-ai/metawork/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/metask-ai/metawork/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/metask-ai/metawork/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/metask-ai/metawork/compare/v0.3.3...v0.3.4

@@ -22,7 +22,7 @@ const packagingInputs = new Set([
   "scripts/package-metadata.mjs",
   "scripts/main-package-contents.mjs",
   "scripts/macos-executable-integrity.mjs",
-  "scripts/native-sdk-compat/macos-icon-composer.mjs",
+  "scripts/macos-icon-preflight.mjs",
   "scripts/verify-native-automation-isolation.mjs",
   "scripts/verify-frontend-build.mjs",
   "scripts/generate-renderer-wire.mjs",
@@ -35,6 +35,7 @@ const packagingInputs = new Set([
 const windowsInputs = new Set([
   "scripts/ci/windows-migration.ps1",
   "scripts/ci/windows-migration-hooks.nsi",
+  "scripts/ci/windows-identity-retire.ps1",
   "scripts/ci/install-nsis.ps1",
   "scripts/package-windows.mjs",
   "scripts/sign-windows-file.mjs",

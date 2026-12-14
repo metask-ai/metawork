@@ -49,11 +49,11 @@ pub fn fixtureIo() std.Io {
 // tasks.run is synchronous: a fresh catalog wait returns no Run identity.
 // Only successful direct-admission fixtures wait and retry that public command;
 // sendInput tests below exercise one-shot reception and Host-owned preparation.
-pub fn runPreparedTask(workbench: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
+pub fn runPreparedTask(control: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
     for (0..5000) |_| {
-        return workbench.runTask(task_id, input) catch |err| switch (err) {
+        return control.runTask(task_id, input) catch |err| switch (err) {
             error.CatalogLoading => {
-                try workbench.drainAgentEvents();
+                try control.drainAgentEvents();
                 try std.Io.sleep(fixtureIo(), .fromMilliseconds(1), .awake);
                 continue;
             },
@@ -429,6 +429,10 @@ pub const FakeSession = struct {
     reject_terminal_permission_publication: bool = false,
     model: [256]u8 = [_]u8{0} ** 256,
     model_len: usize = 0,
+    /// The effort `set_reasoning_effort` left, as named on the wire; null
+    /// is the provider's default, where create and restore leave it.
+    reasoning_effort: [16]u8 = @splat(0),
+    reasoning_effort_len: ?usize = null,
     /// Observe the immutable credential supplied at the ABI boundary without
     /// retaining its bytes. Only synthetic test credentials are used here.
     credential_digest: [32]u8 = @splat(0),
@@ -453,6 +457,14 @@ pub const FakeSession = struct {
 
     pub fn lock(self: *FakeSession) void {
         self.mutex.lockUncancelable(fixtureIo());
+    }
+
+    /// The effort the Session's next provider request would carry.
+    pub fn reasoningEffort(self: *FakeSession) ?[]const u8 {
+        self.lock();
+        defer self.unlock();
+        const len = self.reasoning_effort_len orelse return null;
+        return self.reasoning_effort[0..len];
     }
 
     pub fn unlock(self: *FakeSession) void {
@@ -595,6 +607,9 @@ pub const FakeCore = struct {
     malformed_session_create_handle: bool = false,
     forced_skill_update_status: ?u32 = null,
     forced_set_model_status: ?u32 = null,
+    forced_reasoning_effort_status: ?u32 = null,
+    /// Accepted `set_reasoning_effort` calls, whatever their value.
+    reasoning_effort_updates: usize = 0,
     forced_mcp_update_status: ?u32 = null,
     forced_mcp_refresh_status: ?u32 = null,
     forced_mcp_apply_status: ?u32 = null,
@@ -613,6 +628,9 @@ pub const FakeCore = struct {
     forced_checkpoint_describe_status: ?u32 = null,
     description_poisoned: bool = false,
     forced_checkpoint_restore_status: ?u32 = null,
+    /// Every checkpoint restore of this protocol fails until cleared: a
+    /// target that keeps failing while the original still restores.
+    failing_restore_protocol: ?u32 = null,
     forced_prompt_status: ?u32 = null,
     /// Every profile with a section containing this text is refused with
     /// INVALID_ARGUMENT, as Core refuses a whole profile for one bad section.
@@ -658,6 +676,14 @@ pub const FakeCore = struct {
     permission_tool_namespace: []const u8 = "builtin",
     permission_tool_name: []const u8 = "Bash",
     permission_session_choices: bool = true,
+    permission_hard_to_undo: bool = false,
+    /// The choice the Host last answered a permission callback with.
+    last_permission_choice: ?sdk.protocol.PermissionChoice = null,
+    /// Answers that asked Core to remember them for the Session.
+    session_choice_answers: usize = 0,
+    /// Permission answers decoded so far; `last_permission_choice` is the
+    /// latest of them.
+    decoded_permission_answers: usize = 0,
     ui_unavailable_callbacks: usize = 0,
     ui_fatal_callbacks: usize = 0,
     permission_response_valid: bool = false,
@@ -671,6 +697,8 @@ pub const FakeCore = struct {
     completion_controlled: bool = false,
     completion_entered: bool = false,
     allow_completion: bool = false,
+    /// A controlled restore entering also ends this wait: see `Reached`.
+    reached_wakes: ?*std.atomic.Value(u32) = null,
 
     pub fn lock(self: *FakeCore) void {
         self.mutex.lockUncancelable(fixtureIo());
@@ -682,6 +710,18 @@ pub const FakeCore = struct {
 
     pub fn reset(self: *FakeCore) void {
         self.* = .{};
+    }
+
+    /// A controlled restore entering also ends `wake_wait`'s `next`, as
+    /// `Reached.alsoEnds` does; `reset` forgets it.
+    pub fn restoreEnteredAlsoEnds(self: *FakeCore, wake_wait: *const WakeWait) void {
+        self.lock();
+        defer self.unlock();
+        self.reached_wakes = wake_wait.count;
+    }
+
+    fn noteReachedLocked(self: *FakeCore) void {
+        if (self.reached_wakes) |count| countWake(count);
     }
 
     pub fn setNextPlan(self: *FakeCore, plan: Plan) void {
@@ -955,6 +995,12 @@ pub const FakeCore = struct {
         self.forced_checkpoint_restore_status = status;
     }
 
+    pub fn failRestoresOfProtocol(self: *FakeCore, protocol: ?u32) void {
+        self.lock();
+        defer self.unlock();
+        self.failing_restore_protocol = protocol;
+    }
+
     pub fn forceNextCheckpointRestoreDegraded(self: *FakeCore) void {
         self.lock();
         defer self.unlock();
@@ -1212,9 +1258,21 @@ fn validHostBudget(optional: ?*const wire.DurableBudgetProfileV1) bool {
         std.mem.allEqual(u64, &budget.reserved, 0) and budget.soft_bytes < budget.hard_bytes;
 }
 
+/// A noninteractive Session allows the read-only Host tools; an interactive
+/// one routes every read, fetch and Host read to the callback instead.
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
-    return rules.allow_count == 2 and rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0 and rules.deny_count == 0;
+    if (rules.deny_count != 0) return false;
+    if (rules.allow_count == 2) {
+        return rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and
+            std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0;
+    }
+    const routed = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice" };
+    if (rules.allow_count != 0 or rules.ask_count < routed.len or rules.ask == null) return false;
+    for (routed, rules.ask.?[0..routed.len]) |name, view| {
+        if (!std.mem.eql(u8, sdk.borrowedBytes(view) catch "", name)) return false;
+    }
+    return true;
 }
 
 pub fn runtimeDestroy(
@@ -1559,6 +1617,63 @@ pub fn sessionDestroy(
     return wire.STATUS_OK;
 }
 
+pub fn sessionSetReasoningEffort(
+    handle: ?*wire.SessionHandle,
+    request: wire.BytesViewV1,
+    out_result: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result) |out| out.* = .{ .ptr = null, .len = 0 };
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    fake_core.lock();
+    const forced_status = fake_core.forced_reasoning_effort_status;
+    fake_core.forced_reasoning_effort_status = null;
+    fake_core.unlock();
+    if (forced_status) |status| {
+        diagnostic(out_error);
+        return status;
+    }
+    const session: *FakeSession = @ptrCast(@alignCast(handle orelse {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }));
+    const bytes = sdk.borrowedBytes(request) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    var scratch: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    const parsed = std.json.parseFromSliceLeaky(struct { reasoning_effort: ?[]const u8 }, fba.allocator(), bytes, .{}) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    const known = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    if (parsed.reasoning_effort) |value| for (known) |name| {
+        if (std.mem.eql(u8, name, value)) break;
+    } else {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    session.lock();
+    defer session.unlock();
+    if (!session.in_use or session.destroyed) {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }
+    if (session.running or session.compacting) {
+        diagnostic(out_error);
+        return wire.STATUS_BUSY;
+    }
+    if (parsed.reasoning_effort) |value| {
+        @memcpy(session.reasoning_effort[0..value.len], value);
+        session.reasoning_effort_len = value.len;
+    } else session.reasoning_effort_len = null;
+    fake_core.lock();
+    fake_core.reasoning_effort_updates += 1;
+    fake_core.unlock();
+    return wire.STATUS_OK;
+}
+
 pub fn sessionSetModel(
     handle: ?*wire.SessionHandle,
     value: wire.BytesViewV1,
@@ -1800,13 +1915,15 @@ pub fn sessionRestore(
     fake_core.checkpoint_restores += 1;
     fake_core.last_restored_provider_kind_code = host.provider_kind_code;
     fake_core.last_restored_protocol_kind_code = host.protocol_kind_code;
-    const forced_status = fake_core.forced_checkpoint_restore_status;
+    const forced_status = fake_core.forced_checkpoint_restore_status orelse
+        if (fake_core.failing_restore_protocol != null and fake_core.failing_restore_protocol == host.protocol_kind_code) wire.STATUS_CORE_ERROR else null;
     fake_core.forced_checkpoint_restore_status = null;
     const restore_degraded = fake_core.forced_checkpoint_restore_degraded;
     fake_core.forced_checkpoint_restore_degraded = false;
     if (fake_core.restore_controlled and !fake_core.restore_after_create) {
         fake_core.restore_controlled = false;
         fake_core.restore_entered = true;
+        fake_core.noteReachedLocked();
         fake_core.checkpoint_condition.broadcast(fixtureIo());
         while (!fake_core.allow_restore)
             fake_core.checkpoint_condition.waitUncancelable(fixtureIo(), &fake_core.mutex);
@@ -1913,6 +2030,7 @@ pub fn sessionRestore(
         if (fake_core.restore_controlled and fake_core.restore_after_create) {
             fake_core.restore_controlled = false;
             fake_core.restore_entered = true;
+            fake_core.noteReachedLocked();
             fake_core.checkpoint_condition.broadcast(fixtureIo());
             while (!fake_core.allow_restore)
                 fake_core.checkpoint_condition.waitUncancelable(fixtureIo(), &fake_core.mutex);
@@ -2654,6 +2772,14 @@ pub fn sessionRunInput(
                 var provenance_failed = false;
                 const response_valid = switch (decoded_response.value) {
                     .permission => |permission| blk: {
+                        fake_core.lock();
+                        fake_core.last_permission_choice = permission.permission;
+                        fake_core.decoded_permission_answers += 1;
+                        switch (permission.permission) {
+                            .allow_session, .deny_session => fake_core.session_choice_answers += 1,
+                            else => {},
+                        }
+                        fake_core.unlock();
                         const valid = std.mem.eql(
                             u8,
                             permission.request_id,
@@ -3342,7 +3468,7 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_run_policy = unopenedSessionJsonRequest,
     .reload_hooks = unopenedSessionJsonRequest,
-    .set_reasoning_effort = unopenedSessionJsonRequest,
+    .set_reasoning_effort = sessionSetReasoningEffort,
     .set_route = unopenedSessionJsonRequest,
     .set_additional_directories = unopenedSessionJsonRequest,
     .poll_events = unopenedSessionOperation,
@@ -3629,6 +3755,7 @@ fn permissionRequestJson(
     const namespace = fake_core.permission_tool_namespace;
     const name = fake_core.permission_tool_name;
     const session_choices = fake_core.permission_session_choices;
+    const hard_to_undo = fake_core.permission_hard_to_undo;
     fake_core.unlock();
     const binding = if (std.mem.eql(u8, namespace, "builtin"))
         "0000000000000000000000000000000000000000000000000000000000000000"
@@ -3639,8 +3766,8 @@ fn permissionRequestJson(
     std.json.Stringify.value(arguments, .{}, &writer) catch return error.NoSpaceLeft;
     return std.fmt.bufPrint(
         storage,
-        "{{\"type\":\"permission\",\"hard_to_undo\":false,\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"{s}\",\"run_id\":{d},\"tool_call_id\":\"tool-1\",\"tool\":{{\"namespace\":\"{s}\",\"name\":\"{s}\",\"binding\":\"{s}\"}},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":{d},\"arguments_json\":{s},\"responses\":{s},\"candidate\":{s}}}",
-        .{ session_id, run_id, namespace, name, binding, policy_generation, writer.buffered(), if (session_choices) "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]" else "[\"deny_once\",\"allow_once\"]", if (session_choices) "{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}" else "null" },
+        "{{\"type\":\"permission\",\"hard_to_undo\":{},\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"{s}\",\"run_id\":{d},\"tool_call_id\":\"tool-1\",\"tool\":{{\"namespace\":\"{s}\",\"name\":\"{s}\",\"binding\":\"{s}\"}},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":{d},\"arguments_json\":{s},\"responses\":{s},\"candidate\":{s}}}",
+        .{ hard_to_undo, session_id, run_id, namespace, name, binding, policy_generation, writer.buffered(), if (session_choices) "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]" else "[\"deny_once\",\"allow_once\"]", if (session_choices) "{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}" else "null" },
     );
 }
 
@@ -3747,7 +3874,11 @@ pub const TestCompositionLimits = struct {
     per_session_control_reserved_capacity: ?usize = null,
     max_event_bytes: ?usize = null,
     max_ui_response_bytes: ?usize = null,
-    event_ready_notifier: ?lifecycle.EventReadyNotifier = null,
+    /// Counted in `default_wakes` unless a test wires its own. Never
+    /// absent: a wait on Product Control counts these wakes, so a
+    /// composition whose events wake nothing leaves every such wait to its
+    /// deadline.
+    event_ready_notifier: lifecycle.EventReadyNotifier = default_event_ready_notifier,
 
     pub fn hostLimits(self: @This()) lifecycle.Limits {
         var limits = lifecycle.Limits{ .max_sessions = self.max_sessions };
@@ -3950,21 +4081,156 @@ pub fn createTestRuntime(limits: lifecycle.Limits) !*lifecycle.Runtime {
     );
 }
 
+/// Waits for the next wake Product Control gets from work off its thread,
+/// the one the app's main loop runs a pass on. That work publishes its
+/// result before it wakes Control, so a test whose condition is still false
+/// after a pass waits here for the next wake instead of counting passes: no
+/// pass budget runs out on a loaded machine, and work that never wakes
+/// Control fails the wait instead of being polled past. Write a wait as
+/// `var wait = wakes.begin(); while (true) : (try wait.next()) { pass; if (done) break; }`,
+/// with `begin` before the first pass.
+pub const WakeWait = struct {
+    count: *std.atomic.Value(u32),
+    /// Wakes a `LifecycleWakeLoop` holds that no pass has drained yet.
+    undrained: ?*const std.atomic.Value(usize) = null,
+    /// Wakes counted before the pass that just ran began.
+    seen: u32,
+    deadline: std.Io.Clock.Timestamp,
+
+    /// One deadline bounds a whole wait, for a lost wake only.
+    pub const limit: std.Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
+
+    /// The pass that just ran left the condition false. Returns once a wake
+    /// has come since that pass began, or at once while a wake waits to be
+    /// drained: a result published before the pass began, the pass saw.
+    pub fn next(self: *WakeWait) error{NoWakeBeforeDeadline}!void {
+        while (true) {
+            if (std.Io.Clock.Timestamp.now(fixtureIo(), .awake).compare(.gte, self.deadline))
+                return error.NoWakeBeforeDeadline;
+            const count = self.count.load(.acquire);
+            if (count != self.seen) {
+                self.seen = count;
+                return;
+            }
+            if (self.undrained) |pending| if (pending.load(.acquire) != 0) return;
+            fixtureIo().futexWaitTimeout(u32, &self.count.raw, count, .{ .deadline = self.deadline }) catch {};
+        }
+    }
+};
+
+fn countWake(count: *std.atomic.Value(u32)) void {
+    _ = count.fetchAdd(1, .release);
+    fixtureIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
+}
+
+fn beginWait(count: *std.atomic.Value(u32), undrained: ?*const std.atomic.Value(usize)) WakeWait {
+    return .{
+        .count = count,
+        .undrained = undrained,
+        .seen = count.load(.acquire),
+        .deadline = .fromNow(fixtureIo(), WakeWait.limit),
+    };
+}
+
+/// Product Control's change notifier and the Agent's event readiness,
+/// counted for a test that runs Control's passes itself. Wire both:
+/// `configuration.change_notifier` and the composition's
+/// `event_ready_notifier`.
+pub const ControlWakes = struct {
+    count: std.atomic.Value(u32) = .init(0),
+    /// A test's own observer of Control's change notifications. It runs
+    /// before the wake is counted, so a wait that wakes sees what it recorded.
+    also: ?product_control.ChangeNotifier = null,
+
+    pub fn changed(context: ?*anyopaque) bool {
+        const self: *ControlWakes = @ptrCast(@alignCast(context.?));
+        const result = if (self.also) |observer| observer.notify() else true;
+        countWake(&self.count);
+        return result;
+    }
+
+    pub fn eventReady(context: ?*anyopaque) lifecycle.EventReadyNotification {
+        const self: *ControlWakes = @ptrCast(@alignCast(context.?));
+        countWake(&self.count);
+        return .scheduled;
+    }
+
+    pub fn begin(self: *ControlWakes) WakeWait {
+        return beginWait(&self.count, null);
+    }
+};
+
+/// A point a test fake reaches on a worker thread, such as entering a call it
+/// then blocks in. Product Control gets no wake for it, so the test waits on
+/// the fake: `wait` blocks until the point is reached. A loop that has to run
+/// Control's passes until a worker gets there registers its wait with
+/// `alsoEnds` first, so reaching the point also ends that `WakeWait.next`.
+pub const Reached = struct {
+    state: std.atomic.Value(u32) = .init(0),
+    wakes: std.atomic.Value(?*std.atomic.Value(u32)) = .init(null),
+
+    pub fn mark(self: *Reached) void {
+        self.state.store(1, .seq_cst);
+        fixtureIo().futexWake(u32, &self.state.raw, std.math.maxInt(u32));
+        if (self.wakes.load(.seq_cst)) |count| countWake(count);
+    }
+
+    pub fn isMarked(self: *const Reached) bool {
+        return self.state.load(.seq_cst) != 0;
+    }
+
+    /// Reaching this point also ends `wake_wait`'s `next`. Call it before
+    /// the loop checks `isMarked` the first time.
+    pub fn alsoEnds(self: *Reached, wake_wait: *const WakeWait) void {
+        self.wakes.store(wake_wait.count, .seq_cst);
+    }
+
+    pub fn wait(self: *const Reached) error{NotReachedBeforeDeadline}!void {
+        const deadline: std.Io.Clock.Timestamp = .fromNow(fixtureIo(), WakeWait.limit);
+        while (!self.isMarked()) {
+            if (std.Io.Clock.Timestamp.now(fixtureIo(), .awake).compare(.gte, deadline))
+                return error.NotReachedBeforeDeadline;
+            fixtureIo().futexWaitTimeout(u32, &self.state.raw, 0, .{ .deadline = deadline }) catch {};
+        }
+    }
+};
+
 /// Models native wake queuing and the Agent coordinator's separate coalescing
 /// flag. Every delivered effects_wake drains Product exactly once.
 pub const LifecycleWakeLoop = struct {
     pending: std.atomic.Value(usize) = .init(0),
     agent_pending: std.atomic.Value(bool) = .init(false),
+    /// Every wake delivered, and every Agent event readiness even when it
+    /// coalesces, for `begin`: a helper that drains the Agent's events
+    /// itself never clears the coalescing flag.
+    delivered: std.atomic.Value(u32) = .init(0),
 
     pub fn wake(context: ?*anyopaque) bool {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         _ = self.pending.fetchAdd(1, .release);
+        countWake(&self.delivered);
         return true;
+    }
+
+    /// A wait whose passes are `drain`: it returns at once while a wake is
+    /// queued, and otherwise waits for the next one.
+    pub fn begin(self: *@This()) WakeWait {
+        return beginWait(&self.delivered, &self.pending);
+    }
+
+    /// A wait whose loop runs no pass and only reads what a worker publishes
+    /// before it wakes Control, such as a job's completion: wakes still
+    /// queued do not end it.
+    pub fn beginWithoutPasses(self: *@This()) WakeWait {
+        return beginWait(&self.delivered, null);
     }
 
     pub fn agentWake(context: ?*anyopaque) lifecycle.EventReadyNotification {
         const self: *@This() = @ptrCast(@alignCast(context.?));
-        if (self.agent_pending.swap(true, .acq_rel)) return .already_pending;
+        if (self.agent_pending.swap(true, .acq_rel)) {
+            countWake(&self.delivered);
+            return .already_pending;
+        }
         _ = wake(context);
         return .scheduled;
     }
@@ -3977,22 +4243,49 @@ pub const LifecycleWakeLoop = struct {
     }
 };
 
+/// Its change notifier is counted in `default_wakes`, like the Agent's
+/// event readiness in a default `createTestComposition`.
 pub fn productControlConfiguration() product_control.Configuration {
-    return .{};
+    return .{ .change_notifier = default_change_notifier };
+}
+
+/// For a configuration a test writes out in full.
+pub const default_change_notifier: product_control.ChangeNotifier = .{ .context = &default_wakes, .wake = ControlWakes.changed };
+
+/// For a composition a test writes out in full: the Agent's event
+/// readiness counted with `default_change_notifier`.
+pub const default_event_ready_notifier: lifecycle.EventReadyNotifier = .{ .context = &default_wakes, .notify_fn = ControlWakes.eventReady };
+
+/// The wakes `productControlConfiguration` and `createTestComposition` count
+/// unless a test wires its own counter. Tests in one process run one at a
+/// time; a wake a previous test's worker sends late only costs a pass.
+pub var default_wakes: ControlWakes = .{};
+
+/// Begins a wait on what wakes `control`: the counter its change notifier
+/// feeds, which the composition's event readiness must feed too. For a
+/// helper whose passes are `control.drainAgentEvents` and need no test
+/// state: a `LifecycleWakeLoop`'s queued wakes do not end it.
+pub fn beginControlWait(control: *const product_control.Runtime) WakeWait {
+    const notifier = control.change_notifier;
+    if (notifier.wake == &ControlWakes.changed)
+        return @as(*ControlWakes, @ptrCast(@alignCast(notifier.context.?))).begin();
+    if (notifier.wake == &LifecycleWakeLoop.wake)
+        return @as(*LifecycleWakeLoop, @ptrCast(@alignCast(notifier.context.?))).beginWithoutPasses();
+    @panic("a wait on Product Control needs its wakes counted: wire ControlWakes or LifecycleWakeLoop");
 }
 
 pub fn installProductControlExecution(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
 ) !void {
-    return installProductControlExecutionGeneration(workbench, 1);
+    return installProductControlExecutionGeneration(control, 1);
 }
 
 pub fn installProductControlExecutionGeneration(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     generation: u64,
 ) !void {
     try product_control.TestSupport.configureMetaskSourceWithCredential(
-        workbench,
+        control,
         generation,
         "fixture-secret",
     );
@@ -4011,17 +4304,16 @@ pub fn productControlTaskInput() product_control.TaskCreateInput {
 }
 
 pub fn waitProductControlSnapshot(
-    workbench: *product_control.Runtime,
+    control: *product_control.Runtime,
     needle: []const u8,
 ) !void {
     var output: [512 * 1024]u8 = undefined;
-    for (0..10_000) |_| {
-        try workbench.drainAgentEvents();
-        const snapshot = try workbench.writeAggregateFixture(&output);
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        const snapshot = try control.writeAggregateFixture(&output);
         if (std.mem.indexOf(u8, snapshot, needle) != null) return;
-        std.Thread.yield() catch {};
     }
-    return error.TestUnexpectedResult;
 }
 
 pub fn closeOnThread(session: *lifecycle.Session) void {

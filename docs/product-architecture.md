@@ -70,6 +70,8 @@ Metask catalog completion 只交付 owned 目录，不选择模型。Models 独�
 
 Metask 的输入能力仅来自 `capabilities.input.{text,image,pdf,audio,video}.supported`，输出能力仅来自 `capabilities.output.{text,image,audio,video,embedding}.supported`；只有 boolean true 表示支持，缺失、null、false 均投影为不支持，非法已知字段类型使整个目录响应无效。旧 `*_input/*_output`、`input.document` 与端点内部 input/output 不解析、不回退；PDF 支持只由 `input.pdf.supported` 声明，格式列表不能授予能力。Models 有界持有全部已知声明并随目录复制和替换，下游 metadata 保存这些事实；图片输入与 token 上限声明随已解析执行配置冻结并交给 Agent，Session 创建、恢复与模型切换的消费合同见 [AgentCore 集成契约](agentcore-integration.md)。声明不增加第二套模型用途 gate，也不自动开放 MetaWork 尚未实现的附件或输出功能。
 
+Metask 的推理强度只来自 `capabilities.reasoning`：`supported` 为 true 时，`efforts` 按返回顺序去掉 `none`、本版不认识的取值和重复项，剩下至少两档才算这个对话模型可选，`default_effort` 只在它是其中一档时保留；生图、生视频模型和自定义服务商没有可选档位。`reasoning.disable` 仍只供 ViewImage 关闭思考，旧 `effort`、`thinking` 声明和网关的 `translated` 都不参与。每个模型记住用户上次为它选的档位，全部 Task 共用，模型之间互不影响。Models 投影每个可选模型的档位和选中项：记住的档位仍可选就选中它，否则选中 `default_effort`，都没有就不预选。每一轮交给 Agent 的是这一轮所用模型记住且仍可选的档位，否则不指定（null），由模型取默认；新 Task、已有 Task 与 Scheduled occurrence 都这样取，Task 和 Scheduled Task 都不保存档位。目录少了某一档时不删除记忆，这一档回来后恢复。
+
 Metask 当前只消费模型根级 `max_input_tokens` 与 `max_tokens`，分别保存为 metadata 的输入与输出 token 上限；暂不解析或应用 `capabilities.limits`，也不从其中回退、补齐或推断根级字段。Token 值只接纳十进制非负 JSON integer，零、缺失、null 表示未知；负数、字符串、浮点、指数或 u64 溢出使整个目录无效。所有已知字段校验在模型筛选之前完成。其他限制的字段校对与消费另行确定。Custom Provider 的声明仍允许 null 表示未知，已有持久数据省略新增能力字段时保持其原有声明；`models.json` 写出时省略声明里的 null，读时缺省即 null，这是当前格式的写法规则，各版本都能读；本地配置中的已退役 `metadata.limits` 只在读取时丢弃，不能覆盖 token 或能力，后续写出不再包含它，其他未知持久字段仍拒绝。
 
 Models 的目录失败只改变 Models 自己的状态：不调用 Account abort、不改变登录状态，也不补写 Account error；catalog worker 不拥有 committed state，陈旧 completion 只能销毁。
@@ -97,7 +99,7 @@ Product Control 协调 Task-owned execution 安装与恢复，已有 Session/Run
 
 New task 创建只接受完整 `ModelRef + source generation + catalog generation`。Models 精确解析该来源全部配置；没有 active default 或 null 选择路径，不把跨来源选择降格为替换某个默认配置的 model 字段。
 
-既有 Task 的模型选择由 Task owner 准备完整 ModelRef 与独立 revision 的 history overlay，Product Control 验证目标来源并完成 confirmed commit；选择不调用忙碌的 Session，不改变当前 Run 或实际 binding。明确失败回滚 overlay；未知结果保留精确历史候选与原意图，复用既有 history worker 读回，确认前禁止该 Task 新 Run 和再次选择。确认提交后保留新意图，确认未提交则恢复原意图；不能用后来状态重写未知候选来推断原结果。尚未安装的新意图在执行接纳前重新解析目标；已安装的同一意图保持自己的模型，不借用目录刷新或全局默认改变用户意图。Custom Provider 的 protocol、endpoint 与 credential 保持到用户再次选择；连接（source generation）不变而模型自己的图片声明与已安装会话不同时，下一次接纳按当前目录重建一次会话，不换连接，同来源其他模型的变化不影响它；Metask 模型自己的 protocol、endpoint 或图片声明与已安装会话不同时，下一次接纳按当前目录重建一次会话，同来源其他模型的变化不影响它。
+既有 Task 的模型选择由 Task owner 准备完整 ModelRef 与独立 revision 的 history overlay，Product Control 验证目标来源并完成 confirmed commit；选择不调用忙碌的 Session，不改变当前 Run 或实际 binding。明确失败回滚 overlay；未知结果保留精确历史候选与原意图，由历史写入器在既有 history worker 上自动读回（只读、一次一个，仍未知则按退避再读，显式恢复动作可以立即再读），确认前禁止该 Task 新 Run 和再次选择，读回仍未知时保持冻结，不重试写入、不推测结果。确认提交后保留新意图，确认未提交则恢复原意图；不能用后来状态重写未知候选来推断原结果。尚未安装的新意图在执行接纳前重新解析目标；已安装的同一意图保持自己的模型，不借用目录刷新或全局默认改变用户意图。Custom Provider 的 protocol、endpoint 与 credential 保持到用户再次选择；连接（source generation）不变而模型自己的图片声明与已安装会话不同时，下一次接纳按当前目录重建一次会话，不换连接，同来源其他模型的变化不影响它；Metask 模型自己的 protocol、endpoint 或图片声明与已安装会话不同时，下一次接纳按当前目录重建一次会话，同来源其他模型的变化不影响它。
 
 Metask 的凭据续期与新执行接纳分开：Account 刷新或任意一次登录后，Application 通过独立 capability 借出当前 access token；Product Control 以该凭据更新已接纳的 Metask 执行，不经过 Models catalog gate。credential 的新旧由随 candidate 交付的 Account 凭据代次表示，不由 source generation 表示；已选模型失格或合法空目录时仍接收新 credential，保留的模型意图仍不可执行，其他合格模型按新 credential 解析；纯 credential 轮换不改变用户的模型 selection revision。idle、queued、在飞或等待审批的 Session 使用官方原位更新，同步替换 attachment 的当前凭据；单纯轮换不改变 Task binding epoch、execution generation、模型意图、对话或权限，也不重建 Session、重放 Run 或工具。新的 Run 接纳仍校验 Account 与当前目录；Task 已安装的凭据代次与 Account 当前代次不同，或上次原位更新失败，才算凭据旧；代次随解析出的候选带入，安装时不读取 Account 现值，因此恢复期间的续期不会把旧凭据记为当前凭据，下一次接纳原位更新。投影与接纳共用同一个绑定判断（保持、换凭据、setModel、重建、恢复、阻塞），投影不解析 credential。恢复候选沿用既有接纳校验，过时的配置、来源或目录代次拒绝发布，不新增候选热更新或自动重试路径。
 
@@ -119,9 +121,11 @@ Canonical snapshot 保持 owner 边界：Account 发布身份与授权事实，M
 
 Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 的调用方 owned candidate。Product Control 在 Task 创建、恢复/rebind 安装、凭据续期及释放边界执行产品文本与 Schedule durable scrub；完成必要持久提交后才安装、转移或 secure-zero 对应 credential。失败保留所需 owner 与诊断，不建立 default desired/active mismatch。
 
-`models.json` 是 Models aggregate 的唯一 canonical store；当前 schema 3 保存 Metask 来源身份的无 secret 记录（principal 与 source generation；身份以 Models 内存为准：装入哪个账号的目录，来源就是那个账号、代次由 principal 派生；记录写不进时只是欠着，每次目录请求成功落地后补写，从不影响 Metask 的回答）、source-qualified 起始偏好及其 revision、Metask 起始偏好的可选 `default_selection.display_name`、Custom Provider 的 id/display name/protocol/normalized endpoint、有界 model metadata、credential/test status、provider/source/catalog revision 和待完成 credential deletion tombstone。旧版写入的随机 Metask source generation 以本文件的记录为准（不看内存里跟随的是哪个账号），在启动或重置 Models 时改写为派生值：先改 Schedule 中等于它的绑定，未写成则两边都保持原值；再写本文件，未写成则文件留着原值；下次启动或重置时重做。改写完成前，记录里的旧值只由这次改写来改：换号后目录落地也不覆盖它，内存里账号的记录先欠着，改写成功时一并写入。它不保存 Provider-local 模型选择、OAuth token、API credential、credential locator 或 Product binding generation；Custom Provider credential 只进入系统安全存储。Metask source id 固定为 `metask`。确认交互选择时，Models 从当时的有效 Metask 目录保存非空显示名。Metask 偏好缺少显示名时，新任务要求用户明确重选。读取偏好和目录刷新均不改写已保存偏好。生图不形成用户选择、独立 revision 或持久化 intent。
+`models.json` 是 Models aggregate 的 canonical store，按模型记住的推理强度除外；当前 schema 3 保存 Metask 来源身份的无 secret 记录（principal 与 source generation；身份以 Models 内存为准：装入哪个账号的目录，来源就是那个账号、代次由 principal 派生；记录写不进时只是欠着，每次目录请求成功落地后补写，从不影响 Metask 的回答）、source-qualified 起始偏好及其 revision、Metask 起始偏好的可选 `default_selection.display_name`、Custom Provider 的 id/display name/protocol/normalized endpoint、有界 model metadata、credential/test status、provider/source/catalog revision 和待完成 credential deletion tombstone。旧版写入的随机 Metask source generation 以本文件的记录为准（不看内存里跟随的是哪个账号），在启动或重置 Models 时改写为派生值：先改 Schedule 中等于它的绑定，未写成则两边都保持原值；再写本文件，未写成则文件留着原值；下次启动或重置时重做。改写完成前，记录里的旧值只由这次改写来改：换号后目录落地也不覆盖它，内存里账号的记录先欠着，改写成功时一并写入。它不保存 Provider-local 模型选择、OAuth token、API credential、credential locator 或 Product binding generation；Custom Provider credential 只进入系统安全存储。Metask source id 固定为 `metask`。确认交互选择时，Models 从当时的有效 Metask 目录保存非空显示名。Metask 偏好缺少显示名时，新任务要求用户明确重选。读取偏好和目录刷新均不改写已保存偏好。生图不形成用户选择、独立 revision 或持久化 intent。
 
-Models 退役格式硬切前只提取可验证的 Custom Provider id 和已有待删除 id，合并去重后持久写入当前空 registry 的 credential deletion 队列；canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。该过程不恢复旧 Provider、模型、偏好或执行 authority；无法完整保全清理义务时保留原文件并报告恢复失败。用户显式重置当前或未知 schema 解不开的文件时：先原样另存（读得了的复制，超出字节上限的不读、直接改名），删除队列为内存里的 Provider id 与 tombstone 加上原文件里能读出且是合法凭据槽的 id；读不全照常重置，并以 `credentials_retained` 说明可能仍有凭据未清理；空文件按缺失处理。
+按模型记住的推理强度单独存在 Models 目录下的 `reasoning-efforts.json`，格式为 `{"schema":1,"entries":[{"source_id","model_id","effort"}]}`，键是完整 `ModelRef`，本版只接受 Metask。它与 `models.json` 的读取、persistence health 和重置互不影响，其他版本不读它。文件缺失、读不了、解不开或 schema 不认识时一律当作空表，下一次写入直接覆盖。写入是原子替换（写临时文件后改名），每次只保留当前目录里还有的模型；写入失败时命令报告没有保存，内存里的记忆不变。
+
+Models 退役格式硬切把原文件原样另存后装上空的当前格式，不恢复旧 Provider、模型、偏好或执行 authority。用户显式重置当前或未知 schema 解不开的文件时，同样先原样另存（读得了的复制，超出字节上限的不读、直接改名）再装空。被另存的文件所指的 Key 一律保留在系统凭据库，内存里随它一起丢弃的 Provider 的 Key 也保留：修好另存的副本时 Key 仍可用。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。显式重置另存了文件时以 `credentials_retained` 说明原文件所指的 Key 仍在系统凭据库；空文件按缺失处理，此时内存里 Provider 的 Key 照旧排进删除队列。
 
 
 看图在 Run 准备时按主模型来源冻结。Metask 首选支持图片输入的对话模型 `DeepSeek-V4.1-Flash-1017`，其次取目录顺序中首个明确支持图片的对话模型。自定义服务取同一实例中用户标为支持图片的首个模型。无合格模型时返回不可用，每次调用只发送一次请求。
@@ -130,7 +134,7 @@ Models 退役格式硬切前只提取可验证的 Custom Provider id 和已有�
 
 生成执行 candidate 由 Models 在解析时经凭据端口取当次凭据构造：凭据的账号须与目录的 principal 一致，没有目录时拒绝。Models 在同一主线程调用内解析模型并复制这份有界 credential，不保存它，也不获取、刷新或持久化授权。owned model、固定 Metask target、catalog generation 与 credential 构成生成配置，并带上取凭据时的 Account 代次，供之后原位续期与 401 报告；不包含对话 protocol、Product execution generation 或 principal。消费者不提交或覆盖模型与 URL。已接纳 Run 冻结目标、模型与可用性，credential 按上述续期规则消费，执行 owner 静止后清零释放。
 
-Bootstrap 只严格读取当前 canonical 格式。退休 schema 1/2 先保留 exact bytes quarantine，再以原子提交安装空的当前 store 并继续，不迁移、不双读、不重放旧记录。quarantine 或安装失败必须发布真实 persistence health，旧 bytes 不丢失；quarantine 不进入任何 active decoder。canonical 缺失时初始化空 store；`preferences.json` 与 `custom-providers.json` 不参与读取、恢复或 fallback。
+Bootstrap 只严格读取当前 canonical 格式。退休 schema 1/2 先保留 exact bytes quarantine，再以原子提交安装空的当前 store 并继续，不迁移、不双读、不重放旧记录。quarantine 或安装失败必须发布真实 persistence health，旧 bytes 不丢失；quarantine 不进入任何 active decoder。canonical 缺失时初始化空 store；`preferences.json` 与 `custom-providers.json` 不参与读取、恢复或 fallback。[退役格式识别](transition-compatibility.md#models-退役格式识别)与 [Metask 来源代次改写](transition-compatibility.md#metask-来源代次改写)登记在过渡兼容，删除条件见该文。
 
 Models persistence health 精确区分：当前 canonical 可用为 `ready`；file capability 存在但当前 canonical 读取、严格解码或提交结果不可信为 `recovery_required`；file capability 不存在为 `unavailable`。这三态只约束 Custom Provider 与起始偏好：Metask 的目录加载与完成、解析、生图生视频与来源身份都不读它。不是 `ready` 时不写 `models.json`；每个 Custom 来源都答"现在答不了"，绑定它的 Task 不改持久状态（意图、已装绑定、生命周期、历史），修好后照常可用，期间消息在准入时以 `binding_unavailable` 被拒，定时任务只等待、不停止。只差偏好、Metask 来源记录或凭据删除 tombstone 的提交结果不确定时不降级：两种可能的文件授予的执行资格相同。只有 `recovery_required` 允许显式 reset。恢复重新读取 canonical：当前合法格式非破坏性重装，中断 `testing` 状态收敛为 `failed` 后确认提交；读取失败或资源耗尽拒绝且不写盘；退休格式沿用 exact quarantine 后空 store 的 hard cut，当前或未知格式解不开、或超出字节上限的文件按上文另存后装空 store。恢复不要求没有在途的 Metask 目录请求，也不重新加载目录。commit outcome unknown 通过 exact readback 决议。恢复不得改写 Account、Workspace、Task、Run 或 checkpoint；Task-owned 配置按原生命周期收口。
 
@@ -178,6 +182,10 @@ Task aggregate 独占普通消息的接收、顺序、推进、停止及失败�
 
 Task 使用有界待处理列表和现有 lifecycle wake。队首文本可在已就绪文本 Run 中通过现有 RunControlLease 同步 submitInput；Skill、附件、未就绪或收尾阶段等待。空闲后队首领取和普通 Run admission 在同一主线程事务中完成，自身预留不阻挡自身，显式 run 不得越过队首。必要准备只登记一次，Control 调用对应 owner；明确失败不循环修复。瞬时时序拒绝保留等待，真正的无效输入、依赖/预算失败结束该消息，unknown 保留真实合同失败，不改投。复用 Session 同步控制能力，不建立 submit Executor job 或异步回执归并屏障。
 
+输入的推进经 Task 的协议。Task 的 `step` 交出下一步：已推进、需要 Control 做一件事（Skill 目录准备、MCP 成员、绑定候选、Run 资源、恢复的输入、开 Run 前的历史写入与恢复的确认提交），或无事可做。Control 的 Task 驱动（`control/task_driver.zig`）是唯一调 `step` 与 `settle` 的地方：它执行这件事，把各 owner 报出的事实和原错误交回 `settle`，由 Task 决定继续、等待还是失败（`task/policy.zig` 的 `dispose`，按单元与错误逐行显式）。执行这件事的函数只持 Control 的不透明句柄，经 `control/exec_resources.zig` 的转发取资源，到不了驱动、lifecycle 同步、命令入口或 Task 的可变方法。执行时若登记了 Product 原本不知道的凭据（绑定候选、图片或视频准备），驱动在 `settle` 之前把它交给所有 Task，各 Task 清洗自己的投影和保留历史，再交历史 Store；所以本轮之后发布的快照与抓取的历史候选里都已没有它。这与 Product 在协议之外取得凭据时是同一组步骤。一个准入在一轮驱动内走完；每轮每个 Task 推进的其余步数有上限，用完而仍有输入工作时再请求一次唤醒。每个等待原因都登记由谁唤醒（`wakeOf`）。显式 `tasks.run` 是同一个准入，命令入口经驱动跑完它再报结果；它不越过等待中的消息，先报自己准入里遇到的（rebind 进行中、目录仍在加载），到 Run 准备时才因等待中的消息被拒。排队消息需要恢复 Session 而 MCP 正在应用配置时，消息以 `session_recovering` 等待，apply 结束的唤醒之后再恢复，不失败；驱动算过事实之后 apply 才开始的，执行表收集恢复输入时再问一次 MCP，同样交回等待；无原因可报的拒绝仍以 `admission_failed` 结束，日志按拒绝它的 owner 记录级别与来源。
+
+恢复与重绑（§4.6 的事务）走同一协议，准入只有一处，在 Task：用户的显式恢复、排队消息需要的恢复、消息、续跑与 compaction 的重绑、审批切换的恢复都经它，由发起方决定适用哪些检查、拒绝报成什么（用户的恢复把 MCP 正在应用报为不可用，排队消息等待，审批切换等 Session 关闭或 MCP apply）。消息与显式 Run 的重绑和排队消息的恢复一样，先问 MCP 是否正在应用。一次恢复或重绑的尝试失败后，等过它的消息不再为同一模型意图自动再试，以 `binding_unavailable` 失败并保留重试；用户重试、新发消息或改意图才再试一次。名额已满而另一个 Task 有可让出的空闲 Session 时，Task 集合自己发起让出，本次以 `SessionReleasing` 结束；Control 只报告 Agent 的回答，以及让出那个 Session 能否腾出名额。Task 先捕获 Session 的恢复输入，再请 Control 收集恢复的输入（Workspace 绑定、用户目录、意图在 Models 与 Account 的授权、从捕获收窄的能力过滤、新的 execution generation，候选凭据按上文登记），在 `settle` 里自己开始恢复作业。作业的结果仍在 Control 的 lifecycle 同步中回到 Task：驱动借给 Task 结算所需的能力，Task 每一步先问 Control 此刻的事实（Workspace、Models 与 Account 是否仍认作业解析的目标、Account 是否接纳作业的 provider、从作业捕获的副本重新收窄的过滤），在 `settle` 里对作业结果做一步转换；意图修订号、来源、模型与审批修订号的比较在 Task。重绑基线的确认与候选采纳的确认提交由 Task 交历史写入器抓取，再排到自己的审批 lane。「Session 是否正在关闭」只有一个回答（`sessionState`：无、可用、关闭中、关闭失败），删除、Session 压力、审批切换的恢复、重发输入、审批 lane 的历史作业与 Run 准入都读它，各自决定等待还是失败。
+
 接收 metadata 随所有权移入根输入或 additional input，保留 operationId、原接收时间与展示位置且只投影一次。原文复用共享内存预算；附件接收时由 Control 协调一次性 grant 与原件移交 Task，等待期间不得保存栈上 callback 或 grant。未交付资源在取消时由原 owner 清理，已交付原件沿 Task 生命周期保留，清理失败保留原 owner 的有界 cleanup debt。安全历史保存展示记录、执行关联和已确认失败的稳定原因类别。重启时仍在等待的提交转为中断，原始输入不从历史重建。
 
 确认未进入 Run 的失败提交可在独立有界额度内保留重建输入所需的数据；Task 在失败结算时释放在途 payload，附件条目继续持有重发所需的图片字节，生命周期见[附件能力](#26-文件-attachment-staging)。保留原件移回启动可清理的暂存目录，逻辑上归原 Task 和失败提交独占；保留项继续计入物理容量，正常暂存需要容量时优先整条淘汰。Task 记录挤出、放弃和删除调用同一资源清理，实际删除后才释放额度。显式重发保护来源记录，重新校验 authority 并准备新 payload；新提交接收、原件移交和进程内关联在同一主线程事务完成。新提交进入新 Run 的正常顺序，原历史保留失败原因。失败或结果未知的命令不会自行再次执行。
@@ -198,11 +206,11 @@ Product Task 还拥有绑定 Run identity 的 completion receipt。durable `comp
 
 Product Control 拥有全局的新 Task 默认 `ApprovalMode`，在 create admission 时复制；成功提交交互式 Task 时，同一 canonical mutation 记住其模式，并随 Task 历史进行同一次 best-effort projection commit，admission 拒绝、回滚和 noninteractive Scheduled occurrence 均不得改变。历史写入失败不回滚已发布的交互式 Task 或进程内默认值，后续完整 snapshot 按现有恢复规则重试持久化。旧合法历史缺少模式默认值时，从原默认 profile 恢复人工审批或完全访问；不得把新默认值覆盖到已有 Task。
 
-Product Task 持有当前 effective profile、是否采用自动评审、interaction fact 与单调 approval revision；每个 Run 保留创建时的 profile 与 interaction provenance。`ApprovalMode` 从 Task 的唯一 profile 和评审事实派生，不建立平行的模式或委托真源；自动评审选择随 Task 持久化恢复。显式切换在同一 interactive Task、Workspace、Session 和 Conversation 中完成，Manual 与 Automatic Workspace 都适用；noninteractive Scheduled occurrence 不开放切换。新 Task 默认模式仍由 create transaction 独立拥有，已有 Task 切换不改变默认值。模式的产品语义及 Core profile 映射见[产品需求](requirements.md#55-审批与输入)。
+Product Task 持有当前 effective profile、是否采用自动评审、interaction fact 与单调 approval revision；每个 Run 保留创建时的 profile 与 interaction provenance。两处 interaction 的含义不同：Task 上的 `permission_interaction = noninteractive` 只表示这个 Task 是定时任务建的，管它不能切换审批模式、不能接收消息接力这类限制，不表示有没有人在；有没有人在看 Run 上的值——只有触发记录开出的 Run 是 `noninteractive`，用户在同一 Task 里发起的 Run 都是 `interactive`。字段名沿用旧名，读的时候不要照字面理解成「这个 Task 有没有人在」。`ApprovalMode` 从 Task 的唯一 profile 和评审事实派生，不建立平行的模式或委托真源；自动评审选择随 Task 持久化恢复。显式切换在同一 interactive Task、Workspace、Session 和 Conversation 中完成，Manual 与 Automatic Workspace 都适用；noninteractive Scheduled occurrence 不开放切换。新 Task 默认模式仍由 create transaction 独立拥有，已有 Task 切换不改变默认值。模式的产品语义及 Core profile 映射见[产品需求](requirements.md#55-审批与输入)。
 
 审批切换 admission 同时校验 Task identity、binding epoch 与 approval revision，拒绝 stale、并发 mutation、归档、删除和 shutdown。每个 Task 最多持有一个待处理切换意图；共享后台作业容量独立约束实际入队的作业。相同模式无副作用；真正提交推进 approval revision，防止 A→B→A 使旧意图重新有效。人工与自动评审共享同一 Core profile：切到自动评审可以为当前未回答 request 启动一次评审，切回人工立即使旧 review identity 失效并请求取消，保留当前 request，不能等待审核线程退出或接纳已排队的旧结果。离开自动评审同样撤销旧评审资格。跨 profile 调用绑定当前 Run 的控制 lease；保留当前工具、旧请求与输入队列。新 Run 等待已提交模式的终态核对。
 
-Product Control 在 Core 受理运行中切换后原子提交 Task profile、委托、approval revision 和本次跨 profile 切换所属的 Run ID，保留现有 checkpoint 与覆盖边界。确认提交后发布可再次选择的快照。Run worker 在返回时观察 Core 的实际模式；若退回旧模式，空闲时按最后一次受理的目标重试一次。仍不一致时 Product 提交实际模式并报告失败。随后沿用 Run 的 checkpoint 导出。冷启动按已提交 profile 恢复既有 checkpoint；Core 依据 fingerprint 作废不兼容的 grants。若最近一次已提交跨 profile 切换的 Run ID 超过 checkpoint 自身覆盖的 last_run_id，旧 blob 即使与当前 profile 匹配，也可能含有已撤销的会话规则。恢复时若 Core 报告还原了规则，Host 在候选 Session 空闲、尚未交付前重新提交原 Host rules，并通过 describe 核对相同 Session、模式与递增的 policy generation。任一步失败都关闭候选。该标记记录已提交事实；若进程在 Core 发布前退出，也可能多询问一次。人工与自动评审之间的切换不推进标记。空闲切换仍使用基线导出、官方 mutation、新 blob 与 metadata 确认事务。写入失败须待 Run 静止才回收 attachment 或恢复旧基线。RPC 送达不明或 history 提交结果未知时，阻止冲突准入；保留恢复点，RPC 未获回执且尚无写入 token 时，回收旧连接并按已提交的 profile 恢复；有 history token 时先读回确认写入结果。两种情况下均不重放切换或原 Run。已明确拒绝且不被 canonical checkpoint 引用的 candidate blob 交由同一有界 retirement owner 清理；暂时没有作业容量时保留可退休 identity，容量释放后继续清理。审批阶段在尚未入队的作业容量暂满时保留进度，等待完成唤醒。Session 关闭只在 Task 没有 worker lease 时开始，也只在没有时释放，而审批历史写入与读回不经 Session 准入：从关闭开始到其结果收口，不启动该 Task 的审批历史作业，收口后继续。结果仍未知时不得删除 candidate 或旧恢复点。
+Product Control 在 Core 受理运行中切换后原子提交 Task profile、委托、approval revision 和本次跨 profile 切换所属的 Run ID，保留现有 checkpoint 与覆盖边界。确认提交后发布可再次选择的快照。Run worker 在返回时观察 Core 的实际模式；若退回旧模式，空闲时按最后一次受理的目标重试一次。仍不一致时 Product 提交实际模式并报告失败。随后沿用 Run 的 checkpoint 导出。冷启动按已提交 profile 恢复既有 checkpoint；Core 依据 fingerprint 作废不兼容的 grants。若最近一次已提交跨 profile 切换的 Run ID 超过 checkpoint 自身覆盖的 last_run_id，旧 blob 即使与当前 profile 匹配，也可能含有已撤销的会话规则。恢复时若 Core 报告还原了规则，Host 在候选 Session 空闲、尚未交付前重新提交原 Host rules，并通过 describe 核对相同 Session、模式与递增的 policy generation。任一步失败都关闭候选。该标记记录已提交事实；若进程在 Core 发布前退出，也可能多询问一次。人工与自动评审之间的切换不推进标记。空闲切换仍使用基线导出、官方 mutation、新 blob 与 metadata 确认事务。写入失败须待 Run 静止才回收 attachment 或恢复旧基线。RPC 送达不明或 history 提交结果未知时，阻止冲突准入；保留恢复点，RPC 未获回执且尚无写入 token 时，回收旧连接并按已提交的 profile 恢复；有 history token 时先读回确认写入结果：读回由历史写入器自动排队（一次一个，仍未知则按退避再读），显式恢复动作也可以立即再读。两种情况下均不重放切换或原 Run。已明确拒绝且不被 canonical checkpoint 引用的 candidate blob 交由同一有界 retirement owner 清理；暂时没有作业容量时保留可退休 identity，容量释放后继续清理。审批阶段在尚未入队的作业容量暂满时保留进度，等待完成唤醒。Session 关闭只在 Task 没有 worker lease 时开始，也只在没有时释放，而审批历史写入与读回不经 Session 准入：从关闭开始到其结果收口，不启动该 Task 的审批历史作业，收口后继续。结果仍未知时不得删除 candidate 或旧恢复点。
 
 权限诊断是 Product Task history 的有界审计投影，不是第二个 policy engine。Pending request 与 resolved occurrence 可以投影 AgentCore 已提供的 canonical arguments digest、policy generation 和 candidate/rule identity，并与既有 tool identity、decision source、Session rule 命中和 restore 结果共同用于解释重复请求。Product 不记录原始参数、credential 或可重放 response，不从 digest/tool text 推断 effect，也不自行匹配或生成 grant。
 
@@ -216,7 +224,7 @@ Schedule aggregate 拥有 Scheduled Task definition、触发游标、occurrence 
 
 到期 callback 只唤醒 Schedule reconciliation，不能直接调用 Agent。一个已接纳 occurrence 必须通过 Product Control 的既有 Task 创建、命名和 Run admission 形成真实 Task，并复用同一 Workspace、ExecutionConfig、Executor、Session、event pump、permission、persistence 与 snapshot 路径；不得建立绕过这些 Gate 的 schedule queue、worker 或 AgentCore 调用路径。
 
-Schedule definition 固定自己的 PermissionProfile；每个 occurrence 在 launch 时复制当时的 definition profile，并以 `noninteractive` interaction 创建 Task/Run。后续 definition update 只影响未来 occurrence，不改写历史 Task。Agent 遇到第一个未覆盖 permission request 时不得发布 pending UI 或等待 Renderer，而要提交 stop fact 并唤醒 canonical Product event consumer 请求中止；只有真实 Run 收口后才能发布 `permission_required`。Schedule 从初始 Run 读取随 Run 历史持久化的权限配置，按[定时任务产品规则](requirements.md#511-定时任务)结算。
+Schedule definition 固定自己的审批模式；每个 occurrence 在 launch 时复制当时的模式，建一个 `noninteractive` 的 Task（自动审批模式同时委托审核），开它的第一个 Run，也是唯一的 `noninteractive` Run。后续 definition update 只影响未来 occurrence，不改写历史 Task。这个 Run 的审批等待归 Task：要人的请求在可通知时开始按墙钟计时（审核期间不计），到 2 小时由 Task 写 `unanswered` 记录并调 Agent 的无人应答出口，Run 继续；Control 按 Task 给出的最早到期时间设一次性计时器（每次最多睡 60 秒），每轮生命周期（以及计划被编辑、暂停、删除时）把每个运行中的定时任务 Task 的计划下一次到期时间按值交给 Task，只给 Schedule 真会触发的计划（后台可用、存储就绪、有执行绑定、没被账号挂起），卡片的截止时间取两者较早的一个。放行失败时保留计时，一分钟后再试。计划再次到期而上一轮的当前 Run 还在等审批时，Schedule 只做纯查询和登记：登记交给 Control，Control 在下一轮生命周期开始时按值交给 Task，Task 在自己的协调里结束那次等待；Schedule 推迟本次、60 秒重试，不跳过；重试时只要还是那次触发自己的 Run 在跑就继续推迟，换成用户在这个 Task 里发起的 Run 挡着时照旧跳过。Schedule 从初始 Run 读取终态和「有步骤未获批准」（是否有 `unanswered` 记录），按[定时任务产品规则](requirements.md#511-定时任务)结算，不再因为权限进入 `needs_attention`；旧版本留下的 `permission_required` 记录照旧可读。
 
 Schedule 只持久化已提交的 occurrence 与 Task identity，不持有 Product Control capability、可变 Task 指针、API credential 或 live Session。Task launch 的明确失败按 occurrence transaction 收口；结果不确定时不得重放可能已经创建 Task 的 launch。 已确认持久化的启动拒绝只影响该定义，其他到期计划继续由共享 timer 调度。真实 Task 一旦已经创建，其 identity 必须先保留在 Schedule 的 live candidate；后续 Schedule commit 失败时保留该 candidate 并关闭 timer，显式 recovery 可提交当前真相，进程重启则由 durable `claimed` fact 收口为 `host_interrupted`，两条路径都不得重复 launch。Task 仍存在但未 terminal 时跳过，Task 已永久不可用时把该 occurrence 收口为 `unavailable`；单条不可用记录不得阻塞后续 occurrence reconciliation，也不得伪装成 Task 执行失败并发送失败通知。系统通知只消费已提交的 occurrence/Task terminal fact，通知失败不能回滚产品事实或伪造 Run cause。
 
@@ -228,7 +236,7 @@ Schedule 的可执行定义保存 `ModelRef + source_generation + protocol`。Pr
 
 Schedule persistence recovery 由 Schedule owner 决策；旧格式自动 hard cut 时先保留 exact quarantine，再安装空当前 store。当前格式的显式恢复校验全局 snapshot revision，先stage并sync当前内存候选，再保留旧canonical并安装；中断证据不丢失，再次恢复收口精确pending artifacts。只有提交确认后重新开放mutation与timer；quarantine不进入decoder或自动迁移。
 
-Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + source_generation + protocol`，删除 global selection revision。被替代旧格式先 exact quarantine 再原子安装空当前 store，无转换、双读或重放；失败保持真实错误。当前格式的提交、未知结果与显式恢复仍由 Schedule owner 处理，不用起始偏好作为恢复依据。启动或重置 Models 时对 Metask 来源代次的改写只替换绑定中的代次，不改 epoch、启用状态与健康；已经 needs_attention 的定义不自动恢复。
+Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + source_generation + protocol`，删除 global selection revision。被替代旧格式先 exact quarantine 再原子安装空当前 store，无转换、双读或重放；失败保持真实错误。当前格式的提交、未知结果与显式恢复仍由 Schedule owner 处理，不用起始偏好作为恢复依据。启动或重置 Models 时对 Metask 来源代次的改写只替换绑定中的代次，不改 epoch、启用状态与健康；已经 needs_attention 的定义不自动恢复。[旧格式识别](transition-compatibility.md#定时任务退役格式识别)与[计时边界补建](transition-compatibility.md#定时任务计时边界补建)登记在过渡兼容，删除条件见该文。
 
 ### 2.4 Skill authority 与本地资产
 
@@ -248,13 +256,13 @@ Personal 或 Workspace 的 committed Skill authority 必须不可分地拥有 im
 
 Enablement mutation 先构造受影响 authority 的完整 candidate，再提交无 secret policy store，最后 no-fail 替换 committed authority。明确 write failure 保持旧 authority；outcome unknown 必须冻结新的 Skill authority mutation 和 Skill admission，不能降级为全启用。尚无 committed authority 的 Workspace 不得锁死无关 scope 的 mutation，但以后取得 catalog 时必须按最新 committed policy 编译。
 
-交互 Task 的 Skill authority 在每个新 Run 的准备边界自动更新。Product Control 在消息接收、必要的 Conversation 恢复或模型切换完成后，以 owning Workspace 的 root/home/epoch 查询当前目录并应用 committed policy；只有 Session 空闲、原 Run 等共享 Session 的 operation 已收口时才原子绑定 catalog 和 grants，再创建 Run。已经接纳的 Run 与其插话保留原绑定；排队输入和自动接续形成新 Run 时重新准备。相同 catalog/selection 不重复绑定。Conversation recovery 不以 Skill readiness 为资格，恢复事务保持原有能力上限，新的运行准备在恢复安装完成后独立进行。Schedule 不因此取得 Skill 或启动 catalog job。
+交互 Task 的 Skill authority 在每个新 Run 的准备边界自动更新。Product Control 在消息接收、必要的 Conversation 恢复或模型切换完成后，以 owning Workspace 的 root/home/epoch 查询当前目录并应用 committed policy；只有 Session 空闲、原 Run 等共享 Session 的 operation 已收口时才原子绑定 catalog 和 grants，再创建 Run。已经接纳的 Run 与其插话保留原绑定；排队输入和自动接续形成新 Run 时重新准备。相同 catalog/selection 不重复绑定：是否相同由 Task 判断，Control 只提供 Skill 的当前目录、授权与投影预算，Task 自己保留安装的副本。Conversation recovery 不以 Skill readiness 为资格，恢复事务保持原有能力上限，新的运行准备在恢复安装完成后独立进行。Schedule 不因此取得 Skill 或启动 catalog job。
 
 Composer 的下一轮候选来自 owning Workspace current authority。个人 Skill 安装或卸载后，当前 Composer 订阅的范围自动重查，其他空闲 Workspace 在下次读取或准备 Run 时重查。未选工作目录的新任务草稿使用 personal current authority 发现候选。带 Skill 版本对的 Automatic Task 创建请求先校验该 personal 版本对，再分配工作区。Task 仅在进程内保留该版本对，首条接纳的消息消耗它。匹配该版本对的首条 Skill 消息以当前 personal catalog 验真并捕获逻辑选择，随后按已有 Run 准备流程在 owning Workspace 下查询、重新校验并绑定执行授权。Session 的 pinned snapshot 只表示当前安装的执行绑定，不要求用户手动推进。显式 Skill 消息（含带所选 Skill 的附件消息）先按用户看到的 revision pair 和 concrete identity 验证，再捕获 Core 提供的逻辑 policy key、参数定义与 owned 参数；附件消息不带参数，参数定义变化不阻止它执行。运行准备从当前 resolved winners 编译该逻辑选择，不根据显示名称或文件路径猜测。内容更新或无关目录变化可自动跟随；参数定义改变须保留输入并要求检查，禁用、删除或冲突不得执行。历史 Run 保存实际执行的身份与 revision，不重写旧历史，也不恢复或重放未执行的原文。
 
 每条待执行输入只登记一次有界准备，按 Task/binding、Workspace epoch、来源与 policy 代次接纳查询完成；过期结果只释放。查询失败不能把 last-good 绑定当成更新成功：显式 Skill 输入（含带所选 Skill 的 multimodal）失败并保留安全展示，普通 Text/multimodal 只有在可靠撤去 Skill grants 后才可继续；Session mutation 的合同失败按其真实生命周期收口。空 grants 是授权收缩，不伪造查询成功的空 catalog。停止、删除与 shutdown 撤销准备意图并收口 jobs/leases，不分配虚假 Run identity。
 
-本地资产 import、reimport、uninstall 与 retry 使用同一 staged transaction：preview capability 绑定 source、内容摘要、目标 scope 与有效期；commit 重新校验 capability、目标 Workspace authority、冲突 generation 和相关 Task quiescence；publish 后必须完成 Agent catalog reconciliation。明确且可归因于候选的失败回滚 candidate/backup；catalog 暂时不可验证时保留可恢复 transaction 并发布 `pending_verification`，不能声称 ready。恢复只能完成或回滚已登记 transaction，不扫描、接管或删除 canonical root 外的目录。
+本地资产 import、reimport、uninstall 与 retry 使用同一 staged transaction：preview capability 绑定 source、内容摘要、目标 scope 与有效期；commit 重新校验 capability、目标 Workspace authority、冲突 generation 和相关 Task quiescence；publish 后必须完成 Agent catalog reconciliation。卸载备份保留在同一管理根中、技能发现层级之外，由事务记录定位。明确且可归因于候选的失败回滚 candidate/backup；catalog 暂时不可验证时保留可恢复 transaction 并发布 `pending_verification`，不能声称 ready。恢复只能完成或回滚已登记 transaction，不扫描、接管或删除 canonical root 外的目录。
 
 恢复 durable `prepared` transaction 时，只有 transaction 记录了 backup 才检查 target/backup 物理状态：target 存在且 backup 不存在表示 rename 尚未发生或回滚已恢复；target 不存在且 backup 存在时必须先原子恢复 backup，再幂等删除未发布 candidate；两者同时存在或同时缺失必须保留全部 artifact 与 transaction 并 fail closed。fresh install 没有 backup，target 与 backup 同时缺失是正常的未发布状态。恢复磁盘事实后才能清除 transaction 或临时 inventory owner；任一步持久化结果不确定必须将 management health 置为 `outcome_unknown`，明确写失败置为 `write_failed`，两者都阻止后续 management mutation，直到重启严格加载 canonical 后重新尝试恢复；不得用当前领先于磁盘的内存 phase 开放普通 mutation。状态/phase 或 health 的变化均通过 Product revision 发布，即使原操作仍返回错误、或资产已从内存清除。
 
@@ -268,13 +276,41 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 每个查询 scope 至多保留一个 job 与一个 latest reschedule intent。内置来源替换时即推进 request generation；旧 generation 或 Workspace epoch 的结果只释放，不得因 A→B→A 恢复同值而发布。shared Executor 的 QueueFull 保留 intent，沿既有 completion/wake 与 Control sync 有界轮转重试；其他错误结束该次准备，后续显式输入或重查可以重新请求，不增加 timer、watcher 或无限自动重试。管理发布只验证精确资产 scope，并标记依赖它的 current authority 需要重新查询；个人变更不能遗漏已授权项目，也不主动重扫全部项目。选择器打开和新 Run 准备通过同一 query 路径发现外部文件变化；普通查询不得完成管理 transaction。
 
-管理资产关联必须同时证明 query purpose、provider、固定 source identity/scope 与 invocation，不能仅凭同名 winner 借用外部来源的健康、policy 或文件权限。管理记录与同名 external winner 可同时存在。验证 job 绑定 install identity、operation、scope/epoch 和 request generation；普通刷新不得完成 pending transaction，取消只清理匹配的 active verification，不丢弃 durable pending。发布验证还必须核对授权目标的实际 package 与 candidate 摘要；卸载验证证明该精确管理目标不存在，不要求其他来源的同名 Skill 一并消失。
+管理资产关联必须同时证明 query purpose、provider、固定 source identity/scope 与 invocation，不能仅凭同名 winner 借用外部来源的健康、policy 或文件权限。管理记录与同名 external winner 可同时存在。验证 job 绑定 install identity、operation、scope/epoch 和 request generation；普通刷新不得完成 pending transaction，取消只清理匹配的 active verification，不丢弃 durable pending。发布验证还必须核对授权目标的实际 package 与 candidate 摘要；卸载验证证明该精确管理目标不存在，不要求其他来源的同名 Skill 一并消失。未登记的个人 Skill 仅可按当前目录 revision 与确切贡献身份移除个人共享根内的直接目录条目。Host 以不跟随链接的方式打开管理根及目标。卸载由临时 inventory 记录复用同一文件事务，回滚时恢复目录并移除临时记录。
+
+#### Office Python 组件
+
+组件身份由目标架构、组装布局和所选上游输入摘要决定。应用升级而输入不变时复用原代次。安装失败保留原来的已发布目录；重新安装产生新代次。
+
+职责按「更新」的拆法分两层：
+- **Product**（`src/product/office_component.zig` 的 `Runtime`）：管阶段、原因、revision、当前作业和用户动作，只在主线程运行，不做 I/O。它和更新的 Runtime 一样由 Product Control 持有，状态变化的日志也由 Product Control 写；Application 经 `office_component.Management` 的 recover、request、report 三个入口调用它。动作按 revision 提交，通过后交给 Application 一个作业：恢复、安装或取消，每个作业有自己的 id。Application 的汇报按作业 id 认领，不是当前作业的汇报一律丢弃。重复的安装请求共享正在运行的作业；作业结束后才到的取消不接受，状态也不退回。
+- **Application**（`src/app/office_component.zig` 的 `Installer`）：只跑作业，不判断状态。它在一个 worker 上逐文件下载、核对长度与摘要、在本机组装、验证清单及导入后原子发布，并经主线程唤醒汇报各阶段、进度和结果；进度每秒最多唤醒几次。Application 的 `Coordinator` 只把命令交给 `Installer`、把汇报交回 Product，自己不持有状态。
+- 取消与切换当前代次在同一提交边界排序：替换 `current` 之前收到的取消使作业结束为已取消，之后收到的不再生效。
+
+下载规则由组件自己的模块（`src/app/office_component_download.zig`）负责。调用方只交出锁定的输入和来源，不交出地址。自家下载站与更新一样不跟随跳转；只有上游 GitHub 的运行时归档允许跳转一次，并且只能跳到 `release-assets.githubusercontent.com`。下载站可用时，上游一个请求都不发；下载站不可达或字节不符时，才读同一文件的锁定上游地址。
+
+组件保存在数据目录的 `components` 下，该目录与其他状态目录一样对 built-in Write/Edit 关闭。启动时组件先显示校验中，由 worker 在安装锁内完成恢复后再报告结果：
+- 收拾未提交的 staging；
+- 把带产品归属标记、空闲的旧代次先改名为退役名再删除，删除中断留下的退役目录在下次启动时删除；
+- 检查已发布的代次，全部通过才是就绪：`current` 指向有效；归属标记和清单的摘要与锁一致；清单里每个文件都存在，大小与组装时记录在清单旁的一致；没有清单外的文件。这一步只取文件元数据，不读内容；
+- 从未安装过时尽快落到「未安装」。
+
+启动线程不等待这些工作。完整的内容摘要只在这几个时机计算：组装完成、发布之前；修复时；安装时复用已有代次之前。修复和安装都先对已发布的代次做一次完整校验，通过就重写清单旁的记账文件、直接就绪，不再下载；失败才重新下载组装。记账文件整份替换写入，内容不变就不写。安装后内容被改动但大小不变的情况，启动时有意不检查，留给使用解释器时发现。Shell 启动的解释器仍在使用旧代次，或宿主无法确认代次空闲时，须保留整个目录到后续启动。解释器自己写在 `__pycache__/` 下的 `.pyc`（包括写入中断留下的 `.pyc.<数字>` 临时文件）不在清单内也不算损坏，其他额外文件仍判为需要修复。运行时归档自带的 `__pycache__/` 字节码不解包、不进清单：它头部记的是构建机上的源文件时间，解包后必然过期，解释器不带 `-B` 运行时会原地重写，若在清单内就会被判为损坏。下载地址、解释器路径、文件内容均由 Host 持有。
+
+发布时 staging 改名为代次若被扫描或索引程序暂时占用而拒绝，有限次退避重试，总时长有上限；只有替换 `current` 才是提交。失败原因按发生的步骤区分：
+- 下载失败为 network；
+- 本机步骤超时为 timeout；
+- 系统拒绝运行解释器为 blocked；
+- 组装脚本按退出码区分归档无效、磁盘已满与存储失败；
+- 解释器无法完成步骤为 imports。
+
+取消和退出应用会立即结束正在运行的子进程。
 
 #### 内置 Office Skill
 
 普通 Office 读取由 Product 冻结本轮授权的附件原件和 Workspace 文件范围，Application 在 worker 上有界读取 OOXML 部件。创作依赖和 Skill 状态不影响读取。
 
-Application 发布随主包压缩携带的完整 Office Skill、必要 helper 和 OOXML 校验资源。资源按内容哈希发布到自有目录，不覆盖已有版本；发布失败只撤销 Office 来源，应用继续启动。不维护基础/完整双来源或组件版本 catalog lease；准备依赖不替换来源，不要求刷新已有 Task。资源入口必须是明确的绝对路径，不从 AgentCore 临时物化目录的父路径推断程序位置。旧资源目录首版不自动清理。
+Application 发布随主包压缩携带的完整 Office Skill、必要 helper 和 OOXML 校验资源。资源按内容哈希发布到自有目录，不覆盖已有版本：先在同目录的临时 stage 里写好并核验，再经 Foundation fs 的排他移动（客户端 `office_resources`）一次改名为版本目录；名字已被别的进程占用时打开赢家完整核验，丢弃自己的 stage。发布失败只撤销 Office 来源，应用继续启动。不维护基础/完整双来源或组件版本 catalog lease；准备依赖不替换来源，不要求刷新已有 Task。资源入口必须是明确的绝对路径，不从 AgentCore 临时物化目录的父路径推断程序位置。旧资源目录首版不自动清理。
 
 XLSX 检查脚本经所属 Skill 的固定私有 Python 入口执行，只读取受控工作副本，不编辑候选或安装依赖。检查说明是有界、不可执行的声明；检查器区分断言不满足、说明错误、必要检查未支持与执行异常，选择器缺失、歧义或空跑不能形成通过。报告绑定实际受检候选的大小与 SHA-256，声明已执行的方法、范围及未执行项；无业务说明只报告基础检查，公式字符串和存储样式不等于重算或视觉验收。报告独占创建于新路径，属于可能含文档内容的普通 Workspace 文件，不写入日志、Snapshot，也不默认交付；它不是 Host authority。候选修改后必须复验；XLSX 工作流将检查身份与真实 DeliverFile 回执比较，不匹配时保留实际交付事实并明确检查不覆盖交付字节，不自动删除或重复交付。DOCX/PPTX 使用各自格式的检查流程，不由共有执行说明追加 XLSX 检查门槛。
 
@@ -316,7 +352,7 @@ Host 从 `<MetaWork data dir>/mcp/registry.json` schema 3 恢复稳定 identity/
 
 Host 分别生成外部稳定 server identity 与 AgentCore namespace：identity 使用 `mcp-<20 位小写 hex>`，namespace 使用 `mcp_<20 位小写 hex>`，namespace 必须以 ASCII 字母开头且其余字符只允许 ASCII 字母、数字或 `_`，不能把 identity 直接复用为 namespace。
 
-旧 registry 中结构可恢复但不满足运行时语法的 namespace 只使对应 server 进入 `invalid_catalog`，不得污染整个 registry 或进入 Agent Runtime；用户删除后重新创建服务即可获得新 namespace。schema 1 只迁移既有 identity/config/allowlist/locator，并统一落为 disabled + unapproved；schema 2 单向迁移保留既有批准、工具选择和凭据引用，不因升级自动扩权。
+旧 registry 中结构可恢复但不满足运行时语法的 namespace 只使对应 server 进入 `invalid_catalog`，不得污染整个 registry 或进入 Agent Runtime；用户删除后重新创建服务即可获得新 namespace。schema 1 只迁移既有 identity/config/allowlist/locator，并统一落为 disabled + unapproved；schema 2 单向迁移保留既有批准、工具选择和凭据引用，不因升级自动扩权；它的删除条件见[过渡兼容](transition-compatibility.md#mcp-配置-schema-2-迁移)。
 
 Registry 保持单一全局 desired generation、单一 credential transaction journal 和全 registry locator 引用差分，不保存 secret、token、authorization code 或 PKCE verifier。写入/清除 operation marker 是同一 registry 文件上的 operation-state commit，不推进 desired generation；只有 server target 变化才推进 generation。
 
@@ -340,13 +376,13 @@ Desired Registry、Runtime Manifest 和 Admission Authority 是三个不同事�
 
 授权缺失的 absence proof 按连接是否真正需要加载对账：未具备加载条件时，consent、DCR 注册所得 client identity/secret locator 或 reauthorization 中间状态变化不能单独使正式 Runtime 失配；具备加载条件后仍须真实 apply 才能成为 loaded，不能将授权成功当作 Runtime 接管成功。static credential absence 仍绑定对应 credential 引用，不能借 OAuth 中间态规则放宽其校验。
 
-MCP mutation 先提交 canonical Desired；Product Control 再以最后已确认的 Runtime Manifest 为起点，每步加入、替换或移除一个目标，构造完整成员集合。Application coordinator 只执行该步 preparation、Agent declarative apply 与正式 Activation；Product Control 逐步接纳 Manifest、Activation 与按当前授权派生的 Admission Authority，不等待整轮结束。Agent 复用未变化成员的 connector owner，不为每步复制整组执行资源。已有 Task 的 Session 在每轮 Run 准入时替换为此刻新 Task 的 Selection，见〈Task 恢复、目录刷新与关闭〉。
+MCP mutation 先提交 canonical Desired；Product Control 再以最后已确认的 Runtime Manifest 为起点，每步加入、替换或移除一个目标，构造完整成员集合。Application coordinator 只执行该步 preparation、Agent declarative apply 与正式 Activation；Product Control 逐步接纳 Manifest、Activation 与按当前授权派生的 Admission Authority，不等待整轮结束。Agent 复用未变化成员的 connector owner，不为每步复制整组执行资源。已有 Task 的 Session 在每轮 Run 准入时，成员（Desired 中的启用、来源指纹、工具清单、连接批准）有变化或出现新的可用工具时，才替换为此刻新 Task 的 Selection；只有可用性变化时不调用，见〈Task 恢复、目录刷新与关闭〉。
 
 registry commit 明确失败时保持旧 Desired 与 authority；commit 结果不确定时不能宣称 canonical generation，必须保留 recovery fact 并冻结后续 mutation。正式拒绝只记录对应目标本次未接管，并保留仍可证明有效的旧 Runtime/catalog authority；新准入仍须按当前已提交授权、来源版本与原 deadline 过滤，不能恢复旧权限或重置 TTL。无法信任的 ABI/report 必须停止后续 MCP effect、关闭相应准入，并保留 Core 可能持有的资源直到安全释放；不能把未确认的 descriptor 标记为 loaded。已应用但 Activation 失败时保留接管事实，以既有有界目录刷新恢复 authority，不重新应用已确认的成员。candidate Runtime test 与正式 Runtime 隔离，不安装 Manifest、Admission 或 Task authority。 Application 只对尚未接管的 candidate 绑定本次 apply 的额外绝对 transport 预算；只有其 connector 尚不可能被 Session 使用时，该归属才成立。普通 candidate 在 APPLIED 后立即解除。首次安装的新成员在尚未发布新 Task authority 的作用域内，可将首次握手预算延续至同一 apply job 的 Activation 结算；结算即释放，已加载成员和工具调用均不借用该预算，也不得从 `purpose=actual` 推断用途。`timeout_ms` 按官方 SDK 的单次 RPC 语义消费；有效运行上限和 candidate 总尝试窗口由 Product MCP contract 的唯一常量拥有，历史较大值仍可读取且保留原值，Host 执行时收紧到公开投影的上限，Renderer 明确提示。已有成员时，candidate 总尝试预算为若干完整请求窗口，不能直接等同于一次 RPC timeout，也不按成员数量平分；空 Runtime 不施加额外总预算。Host timeout 上限只限制连接和目录管理回调；传给 SDK 的 descriptor 保留用户 timeout 原值，官方 `tools/call` 回调也原样传递 timeout，避免在任何一层压短长工具调用。独立连接测试采用相同管理上限；OAuth 保留自身有界 deadline。apply 与 refresh 不能并行执行，正式 apply 没有官方取消。调度先执行已到期且可执行的维护，再推进 candidate；不能用缩短用户请求 timeout 来保证目录永不过期，也不得重置或延长 TTL。每个来源的准入窗口以旧授权实际到期时刻 E 与新鲜目录、Admission 完成发布时刻 P 为界，缺口长度为 `max(0, P - E)`；P 包括实际串行等待、apply、Activation 或恢复刷新及发布耗时。只收缩失去有效证明的来源，其他来源继续按自己的 deadline 准入；窗口内创建的 Task 以当时的集合创建，下一轮 Run 准入时再按当刻集合替换。每步结算后让维护获得一次调度机会，目录退避及 OAuth Host 全局时间下限期间仍可推进候选，不因一个已到期但尚不能调度的维护项永远阻塞收敛。
 
 Product 使用同一纯成员规划结果驱动 alignment、选步与 row 状态；未加载、替换、资格失效、停用及删除均按实际成员和 Task 保留义务处理。已启用但不具备加载资格时，有引用保留实际版本，无引用则移除；等待认证或 approval 不构成持续调度的工作。没有可执行动作时停止自唤醒；全部候选失败且没有实际成员时结束 pending 状态，普通 Task 使用空 MCP authority。`runtimeAlignment = current` 表示目标已处理且结果已接纳，不表示全部服务健康。逐目标结果绑定来源版本；无关 Desired generation 或成员增加不重开失败。相关成员移除、替换可以在本轮结束后重开，单轮每个候选最多尝试一次；显式应用重试可重开失败结果，目录刷新不隐式重试未加入的来源。结果存储必须在 effect 前准备，后续失败不能抹掉此前已确认的接管。
 
-Task 的进程内 MCP 引用记录其 Session 当前持有的工具与来源版本，不拥有凭据；创建时建立，每次 Run 准入替换成功后更新，创建失败、null authority 降级或 prepared rollback 必须释放。Task 删除明确提交后释放，删除失败或结果未知必须保留。引用只在该 Task 有进行中的 Run 时，为已停用、已删除或不再具备加载资格的成员承担保留义务；Task 空闲时不保留这些成员，因为它的下一轮在调用任何工具前先替换 Selection。成员保留按逻辑服务计算，来源指纹只参与比较和授权，保留计数本身不授权新版本，也不阻止 enabled 来源替换。
+Task 的进程内 MCP 引用记录其 Session 当前持有的工具与来源版本，不拥有凭据；创建时建立，每次 Run 准入替换成功后更新，创建失败、null authority 降级或 prepared rollback 必须释放。Task 删除明确提交后释放，删除失败或结果未知必须保留。引用只在该 Task 有进行中的 Run 时，为已停用、已删除或不再具备加载资格的成员承担保留义务；Task 空闲时不保留这些成员：成员停用、删除或改了来源时，它的下一轮在调用任何工具前先替换 Selection；只是不再具备加载资格（如 `reauth_required`）时，成员卸载后 Core 在每轮物化时不提供它的工具。成员保留按逻辑服务计算，来源指纹只参与比较和授权，保留计数本身不授权新版本，也不阻止 enabled 来源替换。
 
 Disable/Delete 从下一轮 Run 起对所有 Task 生效；仍有进行中的 Run 引用该成员时保留实际成员，最后一个进行中的 Run 收口后自动收敛移除。disabled Edit 只更新 Desired，重新启用后才尝试替换。同进程恢复传入此刻新 Task 的 Selection，取不到时传 null，冷启动恢复传 null；Core 与 checkpoint 求交，下一轮 Run 准入时的替换补齐，来源变化不拒绝恢复。进程引用不写入持久化格式，也不在冷启动重建已删除来源。OAuth grant 恢复必须证明 Desired 仍存在、连接获批且当前授权绑定有效；enabled 来源不以 Runtime 已加载为前提，disabled 来源仍须与实际版本一致且有进行中的 Run 引用。未加载目标使用当前授权连接失败后停止该绑定的自动 grant 恢复；该失败跨其他成员移除/替换触发的收敛轮次保持有效，不能在重新准备候选时丢失；相关配置或显式用户重试才能重开，无关成员变更、目录刷新、唤醒或再次到期不得重开。已知 expiry 只阻止新增或替换候选在授权恢复前执行，不改变成员资格、指纹或移除规则；等待授权是已处理的等待结果，由授权 completion、退避 timer 或显式用户操作重新推进。只有该 id 不存在实际已加载成员时，无法刷新且已过期的 grant 才因本地 expiry 进入重新授权；同 id 旧成员仍在线时，不因该时钟事实退休 grant 或调度移除。若待替换目标使用此类 grant，则记为可重试且可重新登录的失败，不宣称存在自动恢复。Delete 不续期，按现有事务立即退休凭据，已有执行副本只使用现存 access token 到自然到期。refresh 开始时固定未加载、当前 descriptor 匹配或同 id 旧 descriptor 仍在线的进程内 Product 证明，持久 marker 与 apply 串行化边界保证其交接。未加载目标可以独立提交新 grant；当前 descriptor 匹配时必须预备 HTTP snapshot rotation，slot 缺失或版本不匹配必须 recover。仅有同 id 旧 descriptor 时仍尝试轮换兼容 slot；slot 缺失或 consent epoch 不同则保留旧成员并独立提交新 grant，不能让旧成员的认证方式或旧 consent 退休当前授权；token revision 冲突仍必须 recover。主循环先结算已完成的目录工作再调度 MCP；已加载连接的到期维护优先，未加载授权恢复与普通候选交替，timer 只唤醒同一调度入口。浏览器交互授权期间保留全局 apply 限制，由页面明确说明等待状态。目录不可用不应与 OAuth 续期互相等待：可先持久提交 blocked/reduced Admission 后开始操作；不能证明已收缩授权、准备失败或接管结果未知时不产生外部 effect。
 
@@ -360,7 +396,7 @@ MCP 启动遇到可读取但无法按已支持格式解码的配置时，保留�
 
 credential journal 的恢复资格必须同时来自可信 canonical registry 和 journal：generation 必须对应 base 或 target，candidate 与 retired locator 的当前引用关系也必须分别符合该阶段。任何 credential 删除前先完成整组关联检查；不从无法解码、未知格式或读取失败的 registry 推导删除资格，OOM 也不得被重分类为损坏。
 
-损坏记录的隔离必须由持久 pending intent 绑定待处理文件的 exact bytes，先核验 registry 与 journal 的整组物理状态，再移动文件。registry 不可信时先隔离关联 journal，再保存原 registry，确认这些步骤后才建立当前空 registry；只损坏或不匹配的 journal 可以独立隔离并保留可信 registry。重启只完成 pending intent，不读取已完成隔离记录来重建 Desired 或产生凭据 effect；文件内容已变、状态冲突或持久化未确认时保持 recovery required/outcome unknown。每次恢复必须重新确认已移动文件的持久化屏障。
+损坏记录的隔离必须由持久 pending intent 绑定待处理文件的 exact bytes，先核验 registry 与 journal 的整组物理状态，再移动文件。每次移动由 Application 经 Foundation fs 的排他移动（客户端 `mcp_quarantine`）执行：同卷原子、不覆盖已有目标，调用前检查取消；任何失败都按写失败交回 Product，移动后同步失败同样如此，由 Product 的 pending intent 在重启时收敛。registry 不可信时先隔离关联 journal，再保存原 registry，确认这些步骤后才建立当前空 registry；只损坏或不匹配的 journal 可以独立隔离并保留可信 registry。重启只完成 pending intent，不读取已完成隔离记录来重建 Desired 或产生凭据 effect；文件内容已变、状态冲突或持久化未确认时保持 recovery required/outcome unknown。每次恢复必须重新确认已移动文件的持久化屏障。
 
 Application 启动时只创建一次 canonical empty Agent Runtime；恢复出的 Desired 必须在 Product Control 与 coordinator 就绪后沿与后续 mutation 相同的 apply 路径安装。empty create 后 apply 是正常启动协议，不是失败 fallback 或第二条 Runtime path。Agent Runtime create 失败终止启动；外部 MCP child、network、handshake 或 catalog failure 只能使相关 MCP authority unavailable，不能关闭普通 Text Task admission。
 
@@ -390,7 +426,7 @@ MCP apply、catalog refresh、durable OAuth mutation 与运行时 reauthorizatio
 
 #### Task 恢复、目录刷新与关闭
 
-普通 Text Task admission 不属于 MCP 边界：MCP 未就绪、refresh/apply/OAuth 在途或 freshness failure 都不得拒绝 Task 创建。创建时复制当刻安全可用的 Selection，不可用时以 null 创建；之后每轮 Run 准入时替换为此刻新 Task 的 Selection，成员摘要未变化时不调用。只增加工具的替换失败时沿用原 Selection 继续本轮；有移除的替换遇到刷新在途或 generation 交接时等待（`catalog_loading`），遇到 Core 拒绝时改为 null 继续本轮，null 也失败则拒绝本轮（`mcp_update_failed`）。Task 的进程期 authority fact 记录最近一次创建或替换后的 `ready(selected)`、`ready(none)` 或 `unavailable`，进入 Snapshot 与 create result，不进入 Task persistence；冷启动恢复的 Task 在首轮 Run 前没有该事实。freshness failure 必须使旧 MCP Admission fail closed 并触发现有异步 refresh；原 restore 或 mutation 不自动重放。边界忙时必须保留 runtime authorization failure 与 refresh pending 事实；refresh enqueue 失败必须由 owner timer 有界重试。关闭时先停止 MCP management、OAuth/refresh timer 与新 MCP admission，再 settle/join worker，释放 Admission 与 Activation，最后由 Agent owner 释放 transport 与 Runtime。
+普通 Text Task admission 不属于 MCP 边界：MCP 未就绪、refresh/apply/OAuth 在途或 freshness failure 都不得拒绝 Task 创建。创建时复制当刻安全可用的 Selection，不可用时以 null 创建；之后每轮 Run 准入时，成员（Desired 中的启用、来源指纹、工具清单、连接批准）有变化或出现新的可用工具时，才替换为此刻新 Task 的 Selection；只有可用性变化（目录缺席、TTL 过期、OAuth 续期或 `reauth_required`、Admission blocked）时不调用，Core 在每轮物化时不提供暂时不可用成员的工具，会话授权保留；用户重新登录使 consent epoch 加一、来源指纹随之变化，按成员变化处理；注册表结果未知时按现行收紧。替换时 Core 不接受解析不了的选择器，暂时不可用的成员随之移除、会话授权随之丢失，服务恢复后的下一轮补回并重新询问。不移除用户已撤下成员的替换失败时沿用原 Selection 继续本轮；移除用户已撤下成员的替换遇到刷新在途或 generation 交接时等待（`catalog_loading`），遇到 Core 拒绝时改为 null 继续本轮，null 也失败则拒绝本轮（`mcp_update_failed`）。Task 的进程期 authority fact 记录最近一次创建或替换后的 `ready(selected)`、`ready(none)` 或 `unavailable`，进入 Snapshot 与 create result，不进入 Task persistence；冷启动恢复的 Task 在首轮 Run 前没有该事实。freshness failure 必须使旧 MCP Admission fail closed 并触发现有异步 refresh；原 restore 或 mutation 不自动重放。边界忙时必须保留 runtime authorization failure 与 refresh pending 事实；refresh enqueue 失败必须由 owner timer 有界重试。关闭时先停止 MCP management、OAuth/refresh timer 与新 MCP admission，再 settle/join worker，释放 Admission 与 Activation，最后由 Agent owner 释放 transport 与 Runtime。
 
 纯目录主动刷新不撤销仍有效的已发布 Admission；创建及恢复可以在原来源、配置、授权 ceiling 和保守 deadline 内继续借用它，Core 的正式收缩或拒绝仍是强制结果。Selection 与创建时 authority fact 必须在同一准入观察中取得，不能因两次 freshness 读取跨过 deadline 而彼此矛盾。deadline 从 Agent 的官方 descriptor 观测派生，并扣除排队与 completion 交付耗时；不能从安装时间重置 TTL。到期及时收缩，不以正在刷新或重试频率限制延长有效期。只有明确的未发布拒绝可保留旧目录至原 deadline；未知失败不能据此保留。恢复准入中的 MCP 事务屏障与 Runtime 不可用不得走 Session 容量回收路径。
 
@@ -399,7 +435,7 @@ Product MCP 的自动刷新共享单一作业并合并重复请求；极短 TTL 
 AgentCore 在一次 MCP exchange 得到 `MCP_EXCHANGE_FATAL` 后永久退休该客户端，只有之后的目录刷新才会为该服务打开替代连接。Agent connector 在 `actual` 连接上返回 FATAL 时向该成员的 transport 报告一次连接丢失（执行进程经执行链路回调 `mcp_connection_lost` 交给窗口进程），Application 把它记为该成员的连接观测；transport 自己持有这份观测，直到 transport 释放，所以替换、结果未知的 apply 或先于 Agent 停止的 Host 都不会让报告落空。Product MCP 只接受当前 Runtime 仍以同一来源加载、且用户仍以同一来源启用的成员：
 
 - 该服务显示为 `disconnected`，`connectionRecovery` 为 `reconnecting` 或 `stopped`，直到之后的刷新证明它已恢复，或该成员不再可恢复（停用、删除、编辑导致来源变化，或离开 Runtime）；在证明恢复之前，同一成员的后续报告都属于这次丢失，不重新计数；
-- 恢复使用普通目录刷新（重连全部服务），刷新期间不使 Admission 失效。新目录取决于刷新时该服务的状态：已恢复的，它的工具与丢失前相同，新 Task 拿到的工具集合不变，既有 Task 的成员不变、不调用 `update_selection`，会话授权保留；仍不可用的，新目录里没有它的工具，Admission 随之缩小，新 Task 拿不到这些工具，既有 Task 在下一轮 Run 准入时按上文的成员替换规则移除它们，相关会话授权随之丢失，服务恢复后再用要重新询问。服务暂时不可用时保留既有 Task 的工具与会话授权是已知的后续问题，尚未解决；
+- 恢复使用普通目录刷新（重连全部服务），不使 Admission 失效。Task 的 Selection 按成员（用户配置）而不是可用性决定：恢复刷新成功与否都不替换既有 Task 的 Selection，服务仍连不上时 Core 在每轮物化时不提供它的工具，会话授权保留，恢复后的下一轮直接可用；新 Task 拿到的是此刻可用的集合，服务恢复后在下一轮补齐；
 - 任何在丢失之后才开始打开连接的刷新（其 request generation 不小于记录的 generation），只要显示该服务 ready 且目录新鲜，就清除记录，不论是谁发起的、记录正在等待、退避还是已停止；
 - 每次重连尝试是记录所依托的一次刷新：自己排的，或已在路上、且在丢失之后才开始的那次；只有这次刷新结束时服务仍未 ready 才计一次尝试，目录为自身原因（如 TTL）做的刷新不消耗次数。失败后按 5 s、30 s、2 min、5 min 再试，共 5 次后停止自动重连，由用户的显式刷新重新开始；
 - 整个目录刷新暂停时不自动重连，显示为 `stopped`，记录保留已有次数；刷新或 apply 解除暂停后自动重连继续；
@@ -425,17 +461,17 @@ Attachment staging 是 Product Control 内部候选资源 owner，原件存储�
 
 添加普通附件的路径和字节入口都整批原子 staging，共用单文件、数量和总容量限制。Product 按签名识别 PNG/JPEG/WebP，在 worker 上检查容器结构、尺寸、动画标记及结束位置。容器检查通过、恰好在文件末尾结束且符合模型字节和像素预算的静态图片，由 Application 在 Native 主线程按缩略图预算解码一次，成功后原件字节连同容器内元数据直接作为模型输入。其余已识别图片（包括容器检查失败或带尾随数据的图片）均按模型像素预算交给 Native 解码一次。解码失败时拒绝该批次，成功后立即清零并释放内存中的原件副本，由 worker 从像素生成 PNG，超出字节预算时对同一批像素做面积平均缩小后再编码；其他非空普通文件保留为不透明原件，不校验 UTF-8 或 NUL。图片和其他文件共用单文件上限，不按扩展名或 MIME 分类；非图片仍使用既有 file grant，不新增 binary wire kind。所有来源共用一个 Product 输入批次与固定容量的资源槽；整批元数据和数量、字节配额必须在创建任何原件前完成校验与预留。失败必须撤销整批候选 authority；清理候选时，只有确认物理删除的原件才返还配额。删除失败的 identity 保留为有界 cleanup debt，不发布 descriptor，不阻止其他合法 ready/borrowed 附件；后续显式添加可有界重试清理，不能用重连或取消假装释放。原件的存储 identity 只由 Host 生成。未发送原件位于 store 的 staging namespace，重启清除该 namespace，已接纳原件不因此丢失。
 
-主模型明确声明不支持图片时，提交按附件顺序保留原件引用和看图提示。模型可在本轮或后续轮次按需调用 `ViewImage`。Host 根据本任务持有的原件身份和当前工作区授权读取文件。
+主模型明确声明不支持图片时，提交按附件顺序保留原件引用和看图提示。模型可在本轮或后续轮次按需调用 `ViewImage`。Host 根据本任务持有的原件身份和当前工作区授权读取文件。数据根整体搬走以后，对话里写着的旧根路径先按历史库记下的搬迁换到新根下面，再这样判断（长期规则，见[过渡兼容](transition-compatibility.md#读取工具认旧路径)）。
 
 附件条目在首次准备图片时取得模型输入、缩略图及其尺寸，交给 Task 时只清零释放本次借用的引用文字。输入仍待交付、转为可重发或重发借用回滚时，条目继续持有这些派生数据。显式重发同步借用首次发送的模型输入字节，跳过原件内容读取、Native 解码和 worker 转换。输入交付、放弃、驱逐或关闭时清零释放派生字节；原件物理清理失败时仍保留清理记录和相应配额。
 
 Core 在准入时拒收后，Task 仍持有该提交在进程内的原始输入和原附件引用。用户显式重发才分配新提交，关联原操作并再次校验 Task、工作区和 Skill。重发、放弃或释放 Task 时清零原文。重启后保留历史原因，原文重发资格仅在持有执行副本期间发布。
 
-每张图片的模型输入最多 560,000 B，长边最多 2000 px，总像素最多 210 万。经验证完整、静态且符合三项边界的容器可原样发送；需要转换时优先在目标尺寸编码 PNG，超出字节上限再等比缩小。缩略图最多 160 KiB（163,840 B）。每条消息最多 8 个附件；128 个共享槽位全为图片时，模型图与缩略图的合计上限为 92,651,520 B。该上限只计条目持有的两份字节。暂存容量不足时优先整组驱逐最老的可重发输入。
+每张图片的模型输入最多 560,000 B，长边最多 2000 px，总像素最多 210 万。经验证完整、静态、Exif 方向为正常且符合三项边界的容器可原样发送，方向不正常的原图按转正后的像素重新编码；需要转换时先在目标尺寸编码 PNG；超出字节上限时，不透明的图片改编 JPEG（质量由 Product 固定），有透明像素的继续用 PNG，再等比缩小直到不超限。缩略图始终是 PNG。缩略图最多 160 KiB（163,840 B）。每条消息最多 8 个附件；128 个共享槽位全为图片时，模型图与缩略图的合计上限为 92,651,520 B。该上限只计条目持有的两份字节。暂存容量不足时优先整组驱逐最老的可重发输入。
 
 staging 状态精确为 `staging | ready | borrowed | consumed | released | failed`。Bridge 在 `tasks.sendInput` 或 `tasks.run` 前校验 token 属于当前 connection/window、均为 ready 且不重复。Product 在 Task authority 校验后将原件移入 Task namespace并构造有界、不可信资料引用；图片同时提供带实际格式的有界模型输入，非图片原件不嵌入 prompt。顺序为可空用户文字 part 后接 chip 顺序的图片预览/原件引用。文件和图片均可单独发送，选了 Skill 时文字也可为空。消息带所选 Skill 时仍是一个 multimodal Run：Product 在 Run 准备时从已绑定的 catalog 取出该 Skill 的 concrete identity 与调用名交给 Agent，由 Agent 渲染本轮唯一的 Host context block，见 [AgentCore 集成契约](agentcore-integration.md#agent-session-多模态输入)；Product 不写提示文字。历史记录以 Skill 输入同样的四个身份字段记下所选 Skill，旧记录没有这四项即没有所选 Skill。Agent 消费普通 text/image part，按文件格式选择可用 Skill 与工具；文本仍可用既有 built-in Read/Grep，Office 文件可使用固定的 ReadOffice 工具，不增加 AgentCore ABI 或 Provider-specific document path。准备失败回滚至可重试 staging。普通 Composer 以 Task 接收 `tasks.sendInput` 为 token 消费点：Task 取得 owned payload，Attachment 将原件标为 Task-owned 并结束草稿借用，Bridge 消费 grants；waiting 原件仍占共享记录和原件字节额度。进入 Run 时保留原件并退出该工作集，未执行取消则在物理删除成功后返还资源，删除失败继续占用。显式 `tasks.run` 仍以 Run 接纳为 token 消费点。任一接纳成功后，即使 history save、enqueue、transport 或 terminal 失败也不得恢复或重放 token。
 
-已接纳原件完整保留在 Task namespace，文件名由 Host 随机 identity 与有界 ASCII 安全后缀构成；非图片保留原名称的安全后缀，缺失或不安全后缀使用中性后缀，图片使用已识别格式；既有持久化原件路径保持不变，上传文件的模型引用指向 Task 内的原件副本；引用工作区文件时不复制原文件：模型取得经过原目标授权核对的工作区绝对路径，并被告知那是工作区里的当前文件；只有图片在选择时暂存字节，作为视觉输入和缩略图，随消息存入 Task，说明里写明它是选择时的快照。重新选择已上传文件须通过原消息和附件序号解析其私有原件标识。引用暂存、消息接收时都要复核来源权限，草稿不可移交给其他 Task；附件输入历史只投影原名称、类型、原图片格式、原大小和顺序。Task 删除必须在 Session、executor 和 worker lease 静止后释放整个 Task 原件目录。Product 不解析 opaque checkpoint，不从模型文本反推附件 identity，也不自动将路径或原件正文写入附件输入 Snapshot、Task history metadata 或日志；Agent 按需读取产生的 Tool 记录继续遵守既有有界投影与脱敏合同。恢复继续使用原 checkpoint 中的引用与保留的原件；原件无法读取时明确失败，不能改读用户源路径或伪造空内容。
+已接纳原件完整保留在 Task namespace，文件名由 Host 随机 identity 与有界 ASCII 安全后缀构成；非图片保留原名称的安全后缀，缺失或不安全后缀使用中性后缀，图片使用已识别格式；既有持久化原件路径保持不变，上传文件的模型引用指向 Task 内的原件副本；引用工作区文件时不复制原文件：模型取得经过原目标授权核对的工作区绝对路径，并被告知那是工作区里的当前文件；只有图片在选择时暂存字节，作为视觉输入和缩略图，随消息存入 Task，说明里写明它是选择时的快照。重新选择已上传文件须通过原消息和附件序号解析其私有原件标识。引用暂存、消息接收时都要复核来源权限，草稿不可移交给其他 Task；附件输入历史只投影原名称、类型、原图片格式、原大小和顺序。Task 删除必须在 Session、executor 和 worker lease 静止后释放整个 Task 原件目录，owned Task floor 以下的目录除外（见 §4.3）。删除提交后、目录释放前进程退出留下的原件目录，由可信启动在 history 为 ready 时清理：只删 floor 以上、history 不再提到该编号（含保留帧与失败记录）的 Task 原件目录。Product 不解析 opaque checkpoint，不从模型文本反推附件 identity，也不自动将路径或原件正文写入附件输入 Snapshot、Task history metadata 或日志；Agent 按需读取产生的 Tool 记录继续遵守既有有界投影与脱敏合同。恢复继续使用原 checkpoint 中的引用与保留的原件；原件无法读取时明确失败，不能改读用户源路径或伪造空内容。
 
 本地开发归档资源由 Application 通过 `METAWORK_LOCAL_ARCHIVE_HELPER` 取得、canonicalize 并验证为普通文件；可选的 `METAWORK_LOCAL_ARCHIVE_PYTHON` 显式指定解释器，存在时同样严格校验，配置损坏明确失败，不切换其他来源。release 不消费该开发入口。未指定解释器不撤销 helper 入口，也不证明系统缺少 Python；Agent 经既有 Bash/权限机制根据任务需要检查可用的 Python、调用 helper，并依据实际工具结果说明缺失依赖或处理失败，Product 不新增环境状态或专门提示。Application 仅注入有界资源描述，不替 Product 执行解包；Product Attachment 初始化时验证并复制描述及依赖要求，在非图片原件引用中把产品提供的调用方法与不可信文件资料分开，不新增 Snapshot、Bridge command、Product 持久化格式或 Skill policy。归档资源是 Product Control 提供的执行方法，ZIP 不加入 Skill catalog；Office 自包含资源从同一 canonical helper 生成。
 
@@ -563,7 +599,7 @@ Inbox aggregate（`src/product/inbox.zig`）独占 MetaTeam 连接的识别规�
 
 Task 拥有捕获的自动评审模式、当前请求状态、结果接纳与审批历史。preparation 只转移有界 owned 输入和完整身份令牌，用户文本或明确选择的 Skill/附件 metadata 可解释意图；未提供的 Skill 指令、附件内容和脚本效果不得被猜测为授权。超限或准备失败保留原人工等待，同一请求不因轮询重试，只在新的请求重新准备。 固定 Host 生图工具的评审输入还必须携带 Agent 拥有的实际效果说明，明确可能收费、失败或中断后可能已生成及不可自动重试；只按精确 Host namespace/name 取得该事实，同名 built-in/MCP 或模型参数不能提供或覆盖它。效果事实不授予权限，不携带 credential 或推测价格，也不改变[产品需求](requirements.md#55-审批与输入)定义的自动评审资格。
 
-审核必需输入包含当次用户意图、最近一段 Agent 文字、工具名、参数和工作目录；必需输入超限拒绝而不截断。历史用户指令从最新完整消息组向前选择连续后缀，按最终 JSON 编码使用全部剩余容量，首个放不下即停止并计数省略消息，不能使合法必需输入失败。当前 AgentCore 合同没有提供与待批请求绑定的完整前序工具调用事实，因此历史工具输入和结果不进入评审输入；Host 观测顺序、进度采样或单条 Permission provenance 不构成完整性证明，不据此选择旧脚本内容作为补证。Product 在发送前脱敏已知 credential，并按 JSON 解码后的字符串处理转义值；builtin、Host 与 MCP 统一复用现有参数脱敏和有界输入，不因 namespace 或没有工具描述整类回退；准备失败保留人工。上下文和原始参数仅存在于有界内存，用完清零，不进入日志或历史。策略引用、lifecycle 注释不进入模型请求。审核建议经 projector 脱敏后，先保存在当前请求运行期状态；转人工不预建 UiRecord，回答或取消时才随唯一终态记录保存可选 `review={outcome,cause,reason}`。复制早于 settle/invalidate，rollback 恢复当前解释。旧 `review_reason` 仍仅属于 reviewer 决定，人工和取消的模型理由只进入 `review.reason`；取消没有决定来源。请求解决前崩溃或终态保存失败可能丢失本次原因，不承诺完整审计；旧合法历史未带来源时仍按原用户决定恢复。Completion 生命周期由[Completion 架构](completion-architecture.md#6-取消与生命周期)定义；模型判断不是安全边界。
+审核必需输入包含当次用户意图、最近一段 Agent 文字、工具名、参数和工作目录；必需输入超限拒绝而不截断。历史用户指令从最新完整消息组向前选择连续后缀，按最终 JSON 编码使用全部剩余容量，首个放不下即停止并计数省略消息，不能使合法必需输入失败。当前 AgentCore 合同没有提供与待批请求绑定的完整前序工具调用事实，因此历史工具输入和结果不进入评审输入；Host 观测顺序、进度采样或单条 Permission provenance 不构成完整性证明，不据此选择旧脚本内容作为补证。Product 在发送前脱敏已知 credential，并按 JSON 解码后的字符串处理转义值；builtin、Host 与 MCP 统一复用现有参数脱敏和有界输入，不因 namespace 或没有工具描述整类回退；准备失败保留人工。上下文和原始参数仅存在于有界内存，用完清零，不进入日志或历史。策略引用、lifecycle 注释不进入模型请求。审核建议经 projector 脱敏后，先保存在当前请求运行期状态；转人工不预建 UiRecord，回答或取消时才随唯一终态记录保存可选 `review={outcome,cause,reason,duration_ms,usage}`。`duration_ms` 是请求处在审核中的时长，用 Control 交给 Task 的单调时钟量，与是否记日志无关；从没送审的（`not_started`）没有。`usage` 是审核模型报告的 token 数，只在模型回复过时有：回复了但不是有效结论（无效输出、超长、未完成）也算；超时、取消或看门狗不可用发生在回复已经到达之后的，也带着那次回复的 usage（Completion 在取消之后到达的回复直接丢弃，所以这只在 `complete()` 返回后才到期或取消时出现）；回复之前就结束的和连接失败没有。审核还在进行时请求就被别的事结束，记 `superseded`：被人回答、随 Run 停止或会话关闭、无人值守的请求被释放（计划再次到点），或审批模式从自动审核切走后再由人回答。它不是失败，没有 cause、理由和 usage，只记已用时长。审核已经转给人的请求，切换审批模式时保留原来的审核审计。审计只属于它评审过的那个请求：之后不经审核直接转给人的请求，不会带上前一个请求的审计。审核进行中，Task 详情发布它的墙钟开始时刻，供卡片显示已用时间；这个时刻只在进程内，不落盘。复制早于 settle/invalidate，rollback 恢复当前解释。旧 `review_reason` 仍仅属于 reviewer 决定，人工和取消的模型理由只进入 `review.reason`；取消没有决定来源。请求解决前崩溃或终态保存失败可能丢失本次原因，不承诺完整审计；旧合法历史未带来源时仍按原用户决定恢复。Completion 生命周期由[Completion 架构](completion-architecture.md#6-取消与生命周期)定义；模型判断不是安全边界。
 
 准备与提交均在 Host 主线程经过 Task authority。结果接纳必须精确匹配 Task、Run、generation、binding、Workspace epoch、route、request、policy 与评审 generation，并重新确认当前 Workspace authorization 和当次 `responses[]`。`allow_once` 只映射 `allow_once`，`deny` 只映射 `deny_once`；其他建议、失败、取消、超时、容量或准备不足均 settle 为人工，不重试同一请求，不使原 Core request 过期。人工与自动共用既有 prepare/deliver 入口，谁先被 Host 接纳谁生效；人工 prepare 立即使旧评审失效。自动 candidate 必须 confirmed durable commit 后才能 deliver，失败或 outcome unknown 回滚并保留人工等待，不沿用人工决定的 best-effort 保存路径。
 Run 连续拒绝计数仅在自动 deny 经 confirmed commit 且 deliver 成功后增加；Task attachment 按 Run 身份持有，不持久化，请求级 invalidate 不清除跨请求计数，settle 的人工路径结束序列。连续第三次有效 deny 将当前请求以 `rejection_limit` settle 为人工，保留该次模型建议与原 callback，不自动 deliver，不提交未解决记录；用户成功回答后清零并恢复自动，rollback 保留当前解释，模式切换和新 Run 清零。不存在整轮人工接管、Core mode mutation 或自动重发。
@@ -632,7 +668,7 @@ Task 主线程独占用户消息接收与可信生成图片引用接纳的单调
 
 高水位随 Task 保存，裁剪不降低；序号允许空洞，已提交记录的序号不回用，溢出或非法关系明确失败。图片引用、锚点和高水位进入同一历史快照；保存失败沿用既有健康及 outcome_unknown，不扩展执行幂等保证。锚点按容量校验，允许撤回后超过现存输出数。
 
-canonical Task record 的 `presentation_format=1` 明确启用位置编码：`next_presentation_order` 必填；submission 及生成图片引用的 `presentation_state` 必须为 `anchored | legacy`。anchored 必须含合法位置，legacy 必须显式为空且仅表示受控读取的旧事实；新接收/生成记录只能写 anchored。旧 Task 无 format 时只按既有 canonical 旧字段受控读取为位置未知，下一次写回显式保留 legacy；新版缺字段或非法状态不得退作旧历史。保持原 framed store、损坏隔离、原 payload 保护与恢复机制，不伪造旧数据顺序。Renderer 展示规则由 [UI 设计规范](ui-design.md#72-agent-对话渲染机制) 唯一拥有。
+canonical Task record 的 `presentation_format=1` 明确启用位置编码：`next_presentation_order` 必填；submission 及生成图片引用的 `presentation_state` 必须为 `anchored | legacy`。anchored 必须含合法位置，legacy 必须显式为空且仅表示受控读取的旧事实；新接收/生成记录只能写 anchored。旧 Task 无 format 时只按既有 canonical 旧字段受控读取为位置未知，下一次写回显式保留 legacy；新版缺字段或非法状态不得退作旧历史。保持原 framed store、损坏隔离、原 payload 保护与恢复机制，不伪造旧数据顺序；旧记录的读取登记为[长期过渡兼容](transition-compatibility.md#历史中位置未知的旧记录)。Renderer 展示规则由 [UI 设计规范](ui-design.md#72-agent-对话渲染机制) 唯一拥有。
 
 插话 `transferred` 只表示输入已交给同一 Task 内真实存在且顺序更后的目标 Run，不表示原轮采纳或目标执行成功；必须保留 receipt，且不能携带原轮采纳活动锚点。其他状态不得关联转入目标。旧记录缺少可空转入关联时仅解释为没有转入事实，不推测目标；等待接续、失败原因和原文均为运行时事实，不由恢复重新激活。
 
@@ -647,6 +683,8 @@ Product history 保存用户可观察且跨重启仍有意义的 Workspace、Tas
 Durable Task record 与 runtime attachment 必须分离。durable record 不保存 live Agent Session、catalog lease、pointer、atomic、worker/control payload、credential 或 `closed` 产品终态；runtime attachment 线性拥有 Agent Binding、ExecutionConfig 与必要 lease 的唯一使用和归还责任。Task detach 或 replacement 必须先关闭并归还 live Binding，不能丢弃或复制所有权。
 
 Task 的下一轮模型意图是可空的 `ModelRef` 与非零 selection revision，独立于已安装 binding 以及历史 Run 的 execution 事实。它只保存有界、有效 UTF-8、无控制字符的来源和模型 identity，不含 credential 或连接 authority。旧 Task frame 缺少该可选字段时保持未知意图，不能从当前全局默认选择推断来源；读写继续保留原 binding、Run 历史与 checkpoint。该附属记录在既有 framed history 内编码，不改变 frame identity 或替换历史存储。
+
+推理强度不属于模型意图。两个运行入口（交互准入与 Scheduled occurrence）按这一轮所用模型（有意图时取意图目标，否则取已安装的模型）向 Models 取值，`prepareRun` 在应用模型意图之后、安装用户指令之前，每一轮都调用 Session 的 idle-only `setReasoningEffort`，不指定时也调用：检查点不带推理强度，新建与恢复的 Session 都从模型默认开始，跟踪“Session 当前是哪一档”的状态省掉，代价是每轮一次跨进程调用。Session 忙时按 `TaskBusy` 让排队稍后再来；Session 在调用中失效按用户指令同样的 poisoned 流程处理；其他拒绝（包括 provider 不接受推理强度的 `effort_unsupported`）记一条 warn 日志 `task.reasoning_effort_update_failed`，这一轮照常以 Session 已有的设置运行。推理强度不阻止用户的消息。
 
 Run 的 execution generation 与 protocol 是接纳时冻结的历史事实，同一 generation 必须使用同一 protocol。非终态 Run 及属于当前 Task generation 的 Run 必须与当前 binding protocol 一致；旧 generation 的终态 Run 可以使用不同 protocol，连接切换不得重写或隔离这些合法历史。
 
@@ -681,7 +719,9 @@ Run worker 对开始前已登记的可见成果复用冻结的 Workspace 文件�
 
 工作区文件操作由 Product Control 按文件身份在同一处解析：三种身份（引用、成果、工作区路径）共用一套规则，拒绝尚未退出删除事务的 Task、不可见的 Run、失效 Workspace 以及脱敏或含已知 credential 的路径。进入异步文件工作前须复制文件身份、根路径、相对路径、Workspace 身份、安全代次以及成果的交付摘要和大小；不得借用 Task 内部指针。该 owned 输入只是一次操作的冻结事实，不是持续授权：在 worker 返回后、发布内容或执行系统动作前，必须以同一身份再解析一次，结果与接纳时不同即不再继续。文件校验还须独立证明实际的文件；两项检查不能互相代替，也不替代 Bridge connection/window 的有效性检查。定位、打开、复制路径和引用前的检查只核对路径指向哪个普通文件，不读内容；“检查文件”与登记读取整个文件算摘要；另存复制文件的当前内容。文件校验消费 Application 冻结的能力，使用独立、懒启动且有界的 worker，不占 File Preview lane；结果只包含状态，不持有文件内容。请求期限、取消与 shutdown 都须先停止执行并观测物理静止，再由主线程释放 effect 和冻结输入。系统动作（在文件管理器中选中、写入剪贴板、交给默认应用）只在文件校验成功、当前 Product authority 通过且 Bridge 请求仍有效之后，在主线程通过 Application 注入的窄 effect 执行；文件校验、显示路径或先前 ready 结果不能单独触发它。取消、断连或安全代次变化不得在 worker 返回后补发系统动作。另存由 Application 的系统保存对话框选择目标，并返回只持有冻结源身份及所选目标的 owned effect；Product 和 Renderer 不接收该目标路径。worker 将一次稳定读取的字节暂存，再等待主线程核对当前 Product authority 和 Bridge 请求；主线程的一次性发布决定是保存提交点。提交前撤销会唤醒 worker 丢弃，提交后取消须被拒绝，shutdown 等待已提交的发布完成。保存终态据实际 I/O 返回，不因之后的 Task、连接或安全代次变化虚构 cancelled；该结果不授予未来读取权限。失败保留已有目标，暂存清理失败必须单独报告。
 
-正式 SQL 不存在时，单向导入旧 canonical framed store，保留合法事实、只读 payload、无法解释的完整记录及身份高水位；不读取更早的 JSON envelope 或开发期废弃格式。导入在同目录临时库中完成，经完整 loader 校验、WAL TRUNCATE 和连接关闭后才 rename 发布。原 framed 文件原样保留；成功迁移后不再读取、清洗、写回或自动合并它，本阶段不删除或自动隔离。既有 SQL（包括已发布版本创建的库）直接使用 SQL，不为核对旧来源重新读取 `.store`。正式 SQL 一旦存在就不退回旧 store。缺 canonical 但存在恢复证据不是首次启动；未知 schema 版本不得保存、quarantine 或替换正式库，即使显式恢复也必须拒绝。损坏或不可读的当前版本历史不自动覆盖，沿既有显式恢复入口保全原件和现存 DB/WAL/SHM 组件，再发布经验证的关闭候选。
+正式 SQL 不存在时，单向导入旧 canonical framed store（删除条件见[过渡兼容](transition-compatibility.md#历史库一次性导入)），保留合法事实、只读 payload、无法解释的完整记录及身份高水位；不读取更早的 JSON envelope 或开发期废弃格式。导入在同目录临时库中完成，经完整 loader 校验、WAL TRUNCATE 和连接关闭后才 rename 发布。原 framed 文件原样保留；成功迁移后不再读取、清洗、写回或自动合并它，本阶段不删除或自动隔离。既有 SQL（包括已发布版本创建的库）直接使用 SQL，不为核对旧来源重新读取 `.store`。正式 SQL 一旦存在就不退回旧 store。缺 canonical 但存在恢复证据不是首次启动；未知 schema 版本不得保存、quarantine 或替换正式库，即使显式恢复也必须拒绝。损坏或不可读的当前版本历史不自动覆盖，沿既有显式恢复入口保全原件和现存 DB/WAL/SHM 组件，再发布经验证的关闭候选。
+
+数据根整体搬走以后（目前只有正式版身份迁移在 macOS 上这样做，见[过渡兼容](transition-compatibility.md#正式版身份迁移)），Application 在加载前把「旧根 → 新根」交给历史库。Product Control 在读出历史之后、交出 restore 之前，把它自己记下的绝对路径改到新根：Workspace 和 Task 的根（两者逐字节一致）、`locator_kind` 为 `absolute_path` 的文件引用，以及只读 payload 和保留帧里以旧根开头的整段 JSON 字符串；并在同一个事务里向 `data_root_relocations` 写一行（旧根、新根）。只有正好是旧根或在它下面的路径才改，只是前缀相同的不改；对话文本、工具输入输出、审批记录（工具参数的投影）和 AgentCore checkpoint 不改写，Task 授权的键也不改写（见下文 Task 授权的「数据根搬迁」）。搬迁记录是 Product Control 的长期数据，不在逐行 diff 的表里；对话里旧路径的读取按它把旧前缀映射到当前位置。已经搬过的历史再搬一次时不改任何行，也不重复记录；搬迁失败时原样交出历史，下次启动再试。
 
 framed 恢复分类必须包含实际 Task 恢复约束：仅解码或局部校验通过、但完整恢复失败的 Task 继续保留原帧，不能使整批导入或随后携带保留帧的正常保存失败。同 kind、同身份的多条保留帧仍是不同 occurrence，必须保留各自 payload、顺序事实和重复次数，不能按身份覆盖或按内容去重。Automatic Workspace 的 owner 无法恢复时，其 scope 原帧一并保留；只读映射只引用已恢复的 Task，高水位不因降级而倒退。默认审批偏好的导入回退复用 Runtime 判定并反馈启动降级事实，不改变历史 Task/Run 的权限；执行资源、I/O 或提交失败仍中止导入，不发布空候选代替有效记录。当前 SQL 加载与业务候选继续严格校验，导入恢复不构成静默 SQL 修复路径。
 
@@ -689,11 +729,48 @@ framed 恢复分类必须包含实际 Task 恢复约束：仅解码或局部校�
 
 非健康 history store 的显式 recovery 必须校验全局 revision，并由 Product 编码当前内存 Workspace/Task snapshot；Application 只能把当前 canonical 文件改名为唯一 quarantine artifact，再通过既有 durable atomic replace 安装该 candidate。读取/codec 失败时当前内存为空，因此形成 canonical empty history；write failure 或 outcome unknown 时保存当前进程仍持有的有效历史。失败不得清空内存或删除原文件，outcome unknown 继续发布 typed health；只有 committed 才恢复 ready。Renderer 不接触文件名、路径或 bytes，quarantine artifact 不进入 snapshot、日志或自动清理。
 
+Task 编号也是 checkpoint、File Changes 与附件 store 里 Task 目录的十进制名字，这些目录可以比写下它们的 history 活得久：history 被 recovery 移开、或文件丢失后，目录仍在。因此 Task 编号不复用磁盘上仍被占着的编号：启动时在任何分配之前，Product 把下一编号提高到 history 记录的下一编号、三个 blob store 中规范十进制名字的最大编号加一（任何类型的条目都算）与 Schedule 可读 occurrence 记录中最大 Task 编号加一三者之上；Schedule 记录读不出时只少这一个来源，occurrence 不占目录。每个 history 记录一个 owned Task floor：floor 以下的 blob 目录属于同一数据目录里更早的 history，孤儿清理与 Task 删除都不碰。数据目录首次发布的 history，以及本进程没能恢复磁盘 history 时由显式 recovery 发布的 history，floor 高于开始时磁盘上全部 blob 目录的编号；计算时任一 blob store 读不了就证明不了任何编号空闲，新 history 不拥有任何 Task 目录。从旧 framed store 导入的 history 与 floor 出现之前写下的 history 拥有全部编号，但导入时若有记录连 Task 编号都读不出，导入的 history 不拥有导入时磁盘上已有的任何目录；recovery 发布的是本进程已恢复的 history 时沿用它的 floor。history 持有但没能恢复的 Task（原样保留的记录与失败记录）只知道编号、不知道引用了哪些 blob，它们的整个目录视为有引用，三类孤儿清理都跳过。被 recovery 移开的 history 所引用的 blob 因此留在原处，把 quarantine 改回去仍能从 checkpoint 继续，代价是这些 blob 一直占着磁盘，直到用户删除隔离物。已知限制：手工把 quarantine 改回 canonical 时，换回来的 history 不知道之后那份 history 存在过；它的 floor 若低于后者用过的编号（floor 出现之前写下的 history 为 1），会把后者 Task 的目录当成自己的，孤儿清理可能删掉其中的 blob。
+
 交互式 Product Task mutation 以内存 Runtime 为当前进程真源，持久化是 best-effort projection；保存失败不得回滚已经接纳的新建、Run、模型选择、权限响应、重命名、置顶、归档、取消或 Workspace 导航 mutation。Schedule occurrence 是独立的无人值守边界：Product Control 必须为其 Task create、命名与 Run intent 注入 required durable effect，任一步未可靠提交都拒绝本次 occurrence，Schedule 按既有 transaction 进入可诊断状态，但不得冻结其他 Product Task。若 required commit 明确失败，Control 回滚候选并删除仍可证明未发布的 Automatic Workspace 空目录；若结果不确定，Control 同样回滚内存 Task/Run/Workspace 候选但必须保留物理目录，因为 canonical store 可能已经引用它。两种拒绝都保持 occurrence `task_id = 0`，不得伪造 interrupted Run 或 terminal cause。Task 物理删除仍遵守 §4.2 的 commit-before-release 边界。
 
 completion receipt 是上述 best-effort Task projection 的低频视图事实。acknowledgement 只修改当前内存 Task 并发布 revision，不得为每个前台完成额外强制重写完整 history store；它随下一次既有 Task durable commit 或 clean shutdown 的最终 commit 合并写入。异常强杀可以丢失尚未进入 durable boundary 的最后一条 receipt，但不得损坏或回滚 Task/Run 历史。旧 Task record 缺少 receipt 字段时，必须在恢复出 canonical Task 并完成无 live owner 的 interrupted normalization 后，把当时最新 terminal `completed` Run 初始化为已读；当前 writer 始终写出明确数字，避免升级后把全部历史完成误报为新提醒。
 
 旧 framed 导入源仍遵守其原有读取边界，正式 SQL 不继承整库 16 MiB 上限。普通提交通过 SQL 原子事务确认，区分 `committed | failed | outcome_unknown`；临时候选仅用于首次导入及显式恢复，关闭后同目录发布。具体额度、帧布局与 SQL 字段由唯一实现与测试拥有，不在本文镜像。
+
+Task 授权保存的是用户在审批卡片上选择「记住」的结果（判断顺序见 [architecture §6](architecture.md#6-安全边界)）。
+- **归属与生效**：授权归 Task 所有，只对这个 Task 生效。当前进程内的真源是内存里的 Runtime：判断只读内存，新授权在回答 AgentCore 之前就已生效。持久化与其他交互式 mutation 一样是 best-effort；没提交成功的授权，重启后丢失，用户会被再问一次。
+- **存储**：存在 `task_permission_grants`，一行一个授权，payload 是带 rule schema 版本的 typed JSON。删 Task 时在同一事务里显式删除，外键延迟检查、不级联。
+- **记录内容**：
+  - 效果：allow 或 deny；
+  - 种类，以及各自的键和适用范围：
+    - `exact_call`：键是 AgentCore 的 canonical arguments digest；
+    - `file_target`：键是 AgentCore 候选目标的规范化路径；
+    - `sensitive_read`：键是敏感位置里那个路径的最终路径规范化后的结果，另记它所在的位置 `place` 和访问方式 `access`：`read`（读这个文件：Read、ViewImage、ReadOffice）、`list`（列出文件名的搜索：Glob）、`search`（读内容的搜索：Grep）。三种访问方式精确匹配、互不覆盖；只管这一个路径，不含其下的其他路径；
+    - `domain`：键是 WebFetch 的规范化主机；只管 WebFetch，精确匹配，不支持通配；
+  - 工具身份：namespace、name、binding。`sensitive_read` 和 `domain` 匹配时不看工具身份；
+  - 产生它的 Run 和请求。
+- **MCP 工具的匹配**：MCP 工具按 server/schema binding 区分。工具因为服务断连暂时离开选择、之后以同一个 binding 回来时，授权仍然命中；binding 一变，授权就不再命中。
+- **容量**：每个 Task 最多 64 条，满了以后卡片不再提供「记住」。
+- **谁能产生**：只有用户在卡片上的选择能产生授权；自动审核只给「这一次」。hard-to-undo 的请求、上一个审批策略下提出的请求，以及目标或主机无法核对的读取和抓取，都不提供「记住」。
+- **「直接允许」只在卡片能说清它放行什么时提供**（`rememberAllowAvailable`，卡片和对回答的校验用同一个判断；绕过卡片送来的 `allow_session` 被拒绝）。下面两种只留「直接拒绝」，因为拒绝只会收窄：
+  - 卡片要遮住请求的任何部分：工具名、原样的参数、参数解码后（转义还原）的任何键和字符串、候选目标里带着 Control 已知的凭据；参数解码不了也算。判断用卡片绘制时的同一个投影：回答经 `respondUi` 带着 Control 当时的投影过来，不带投影的回答（审核器自己的一次性回答）一律不能记住允许；
+  - Bash 命令会执行文件或命令自身文字里的代码：命令里任何一个程序在 Product 的程序表上（解释器、shell、运行项目脚本的包管理和构建工具、测试运行器、容器、启动别的程序的启动器，`src/product/permission/command_programs.zig`），或者按路径、按脚本扩展名运行文件，或者带着运行代码的参数（`find -exec`、`awk -f`、`sed -f`），或者程序位置上是变量（`$CMD`），或者有命令替换、转义的引号，或者分不出词。shell 关键字（`if`、`then`、`do`、`else`、`while` 等）后面的词按程序算；PowerShell 赋值（`$r = node x.js`）右边按命令算。同一条命令以后执行的是文件那时的内容，而人工审批下 Agent 改工作区文件不用问，所以记住它等于以后放进去的代码都能跑。没有 `command` 字符串的参数什么也不运行（AgentCore 拒绝它），不受此限。
+- **由谁提供「记住」**：
+  - 读取和抓取的「记住」范围由 Product 提供，不看 AgentCore 有没有给出它的会话选择：它们是由 MetaWork 的 ask 规则送来的，AgentCore 本来就不提供；
+  - 其他工具仍要 AgentCore 给出了会话选择才提供；
+  - 两种情况下，回答 AgentCore 都只用 `allow_once`、`deny_once`。
+- **ui_history 记录**：
+  - 用户选「记住」的那条记录带 `grant_id`；
+  - 被 MetaWork 直接回答的请求记 `answered_by=policy`，并记 `policy_basis`：
+    - `grant`：带 `grant_id`；
+    - `hard_limit`：只会是 deny，不带 `grant_id`；
+    - `user_named_host`：只会是 allow，不带 `grant_id`；
+  - 普通读取和完全访问下的 WebFetch 直接放行，不写记录，这和 AgentCore 自行放行时一样；
+  - 以上记录都不带审核理由。
+- **解码**：严格解码。被凭据扫描遮盖过的 digest 仍是合法历史，但不再命中任何请求。
+- **数据根搬迁**：历史跟着数据根搬迁时（见上文），授权的键不改写。键是判断时比较用的，不是记下的路径：`exact_call` 是参数摘要；路径键经过规范化，在 macOS 和 Windows 上折叠大小写，`sensitive_read` 取 OS 解析出的最终路径。macOS 上的路径键全是小写，而记下的旧根含大写（`/Users/…/Library/Application Support/…`），所以不会被当成旧根下的路径改写，只读 payload 里的也一样。旧根下的授权（自动 Workspace 里的文件、MetaWork 数据目录里的路径）搬迁后不再命中，同一操作按没有记住过处理：敏感位置的读取交给人，写入按 Task 的审批方式交给审核或卡片。记住的允许因此失效，记住的拒绝也不再自动拒绝。数据目录以外的授权不受影响。
+- **切换模式**：不清除授权。完全访问模式下，记住的允许不起作用，记住的拒绝照样生效。
+- **一次性硬切换**：MetaWork 从此不再把 Session 授权交给 AgentCore，Host 规则也随之改变。从旧 checkpoint 恢复的 Core Session 授权会被 Core 判为失效，用户以前的「记住」选择要再确认一次。不做迁移。
 
 Host 重启从通过校验的 store 重建 durable history 和 detached attachment。没有 live owner 的 non-terminal Run/compact 保守收口为 interrupted，不重放输入、工具、permission 或结果不确定 mutation；所有在进程终止时仍为 `pending` 的 Run/compact 都原子转为 `excluded`，terminal operation 保留原 phase/outcome，non-terminal operation 再收口为 interrupted。其 File Changes `collecting` 若存在必须收口为 `incomplete` 并保留已记录项。旧历史缺少 Run 提交时间或 File Changes 字段时恢复为 `null`，不能伪造时间或空观测。未完成 Tool 不进入恢复 projection，已经 durable 完成的 Tool result 保留。
 
@@ -711,13 +788,31 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 
 持久化 JSON 的结构、枚举域或接受语义发生版本变化时，必须同步推进唯一 migration identity；即使没有 DDL 也须有标记迁移，使旧版本在解码前以 `VersionUnknown` 拒绝写入和替换。验证须覆盖允许持久化的枚举全集及未知值拒绝，不将运行时专用状态误当作持久化能力。
 
+迁移 0024（`task_permission_grants`）做两件事：
+- 新建 Task 授权表；
+- 作为 ui_history payload 两处变化的 migration identity：`answered_by` 增加 `policy`，记录增加 `grant_id`。
+
+迁移 0025（`permission_reads_and_fetches`）不改 DDL，作为下面这些 typed JSON 变化的 migration identity：
+- 授权 payload 增加 kind `sensitive_read`（带 `place` 和 `access`）和 `domain`；
+- ui_history 记录增加 `policy_basis`；
+- 审核审计的 cause 增加 `sensitive_location` 和 `unverifiable_target`。
+
+0024 写下的 `answered_by=policy` 记录只有两种：带 `grant_id` 的授权答复和不带 `grant_id` 的硬限制拒绝。0025 按这一点给它们补上 `policy_basis`（`grant` 或 `hard_limit`），严格解码才能继续接受这些 Task；不补的话，整个历史库会读失败，所有 Task 都打不开。此后旧版本会在解码前拒绝这个库。
+
+迁移 0027（`unattended_approval`）做三件事：
+- 把 `tasks_delegated_permission` 换成只要求 `permission_profile='approval_required'`：定时任务的自动审批模式也委托审核，委托不再要求 Task 是 interactive；
+- 作为 ui_history 状态 `unanswered` 的 migration identity（`answered_by` 为 null，所属 Run 必须是 `noninteractive`）；
+- 作为 `runs.permission_interaction` 含义变化的 migration identity：它改为每个 Run 自己的事实，只有定时任务触发记录开出的 Run 是 `noninteractive`。取值域不变；交互式 Task 的 Run 必须是 `interactive`，定时任务 Task 的 Run 两种都可以，所以以前写下的定时任务 Task（每个 Run 都是 `noninteractive`）照常读取。
+
+迁移 0028（`permission_review_audit`）不改 DDL，作为审核审计三处 typed JSON 变化的 migration identity：`review` 增加 `duration_ms` 和 `usage`，`outcome` 增加 `superseded`。之前写下的记录两个字段都没有，照常读取；旧版本在解码前拒绝这个库。严格解码拒绝审核不会产生的组合：`not_started` 带时长或 usage；`superseded` 带 cause、理由或 usage（它只出现在人的回答或没人回答的记录上：取消、关闭、无人值守释放；审核器的回答必须是它的决定，policy 回答不带审核，这两条已有规则排除了其他来源）；审核的三种结论（`allow_once`、`deny`、`needs_user`）记了时长就必须有 usage。Product 写出审计的每条路径在每个审核阶段写出的形状，列在 Renderer 合同 fixture `permission-review-audits.fixture` 里：Product 的生命周期测试逐条驱动并校验历史，Renderer 的合同测试逐条解码。
+
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 
 schema 迁移仅建立空业务表，不建立默认 Runtime 状态。迁移完成不等于 history ready；loader 必须验证业务状态和完整关系，不能把已有业务记录但缺少根状态的库当作空新库。`MigrationMismatch`、`VersionUnknown` 与恢复资格归 Product Control，Application 只转交开库结果和执行被授权的文件 effect；不能自动清空、重建或把一次主文件 rename 当作完整 WAL 恢复。
 
 普通同步保存仅在调用期间借用 typed 候选；Repository prepare 必须独立拥有后续提交和确认需要的 SQL 参数、索引及 witness，不能保留对调用方内存的引用。已有跨线程审批及恢复任务独立拥有 typed 输入，沿用同一 writer、lease、完成通知和确认屏障。普通保存严格校验完整候选；任一 Task 无效时拒绝整次提交，保留内存事实并报告不含 secret 的 Task 身份及失败类别，不隐式降级成保留帧。旧 store 导入仍按逐条恢复规则降级。启动由 Application 移交 owned typed 恢复结果，Product 恢复后释放；SQL 加载不经过 framed 编解码，分页超出 Storage 预算时必须丢弃整页后缩小重读，不采纳部分结果。
 
-生产使用单个串行写入者。每次提交将已确认行摘要与完整候选事实比较，只写变化及删除；此前失败、TaskBusy 跳过和被动已读回执都必须随后续候选补齐，只有整个候选被确认才恢复 ready。共享业务原子组不拆分；大候选按 Storage 输入额度分块，同一事务提交全部块及 witness，不把单块额度当作累计历史上限。每次新 prepare 由 Application 的安全随机源生成 32 字节不透明提交标识，随机失败拒绝写入；该标识与单调 generation 组成 witness，与变化同事务保存，不作为全量内容摘要。结果不确定时保留 Prepared 和原 token、暂停后续写入及磁盘清洗，重开并读回原 witness，再完成 Storage 同步确认，不重放业务 effect。凭据首次获知时清洗当前及保留历史，清除旧 WAL 版本；重复借用不重复触发维护，未完成清洗的有界凭据副本不得提前释放。旧迁移源不再参与日常清洗，不影响 SQL 保存及安全状态；SQL 本身的清洗及 purge 失败仍须保持原有屏障。历史写入 capability 冻结凭据安全代次；首次获知凭据后，旧代次候选即使尚未派发、且凭据后来已释放，也不得再写入。未确认事务只能读回原 witness，不能借换代重放；冻结缓冲释放时清零。历史 Task 数不消耗 Session 名额，Task、Run 和 Compact 集合按需增长；借用中的记录地址必须稳定，Run/Compact 仅在全部 worker lease 静止后移动容器。历史额度与 Renderer 单次快照、catalog 额度分开，达到历史额度保留既有历史并拒绝新增占用，不删除旧记录。
+生产使用单个串行写入者。每次提交将已确认行摘要与完整候选事实比较，只写变化及删除；此前失败、TaskBusy 跳过和被动已读回执都必须随后续候选补齐，只有整个候选被确认才恢复 ready。共享业务原子组不拆分；大候选按 Storage 输入额度分块，同一事务提交全部块及 witness，不把单块额度当作累计历史上限。每次新 prepare 由 Application 的安全随机源生成 32 字节不透明提交标识，随机失败拒绝写入；该标识与单调 generation 组成 witness，与变化同事务保存，不作为全量内容摘要。结果不确定时保留 Prepared 和原 token、暂停后续写入及磁盘清洗，重开并读回原 witness，再完成 Storage 同步确认，不重放业务 effect。读回只由 Product Control 的历史写入器在审批 lane 上发起，不在主线程、也不在后续提交中顺带执行：一次一个，仍未知则从 1 s 起倍增、封顶 60 s 后再读；读回确认前，等待历史的消息与 required 提交保持等待，确认后自行继续。凭据首次获知时清洗当前及保留历史，清除旧 WAL 版本；重复借用不重复触发维护，未完成清洗的有界凭据副本不得提前释放。旧迁移源不再参与日常清洗，不影响 SQL 保存及安全状态；SQL 本身的清洗及 purge 失败仍须保持原有屏障。历史写入 capability 冻结凭据安全代次；首次获知凭据后，旧代次候选即使尚未派发、且凭据后来已释放，也不得再写入。未确认事务只能读回原 witness，不能借换代重放；冻结缓冲释放时清零。历史 Task 数不消耗 Session 名额，Task、Run 和 Compact 集合按需增长；借用中的记录地址必须稳定，Run/Compact 仅在全部 worker lease 静止后移动容器。历史额度与 Renderer 单次快照、catalog 额度分开，达到历史额度保留既有历史并拒绝新增占用，不删除旧记录。
 
 ### 4.4 File Changes artifact transaction
 
@@ -727,7 +822,7 @@ schema 迁移仅建立空业务表，不建立默认 Runtime 状态。迁移完�
 
 Task 删除必须等该 Task 的 FileChange read/write job 及 completion 被 owner 收口，才能释放 artifact 目录；其他 Task 的 job 不阻止它。
 
-可信启动只在 Task history health 为 ready 时根据完整 reference 集合删除临时文件和明确 orphan；history 不可用、degraded 或不可信时禁止 orphan cleanup。读取必须重新校验 identity、size、digest 和 UTF-8，missing/corrupt 作为 typed unavailable 结果返回。Task record 只有在 durable history 删除提交成功后才删除对应 artifact 目录；删除期间迟到的异步成功写入因无 Product owner 而立即回收。
+可信启动只在 Task history health 为 ready 时根据完整 reference 集合删除临时文件和明确 orphan，且只处理编号不低于 owned Task floor 的 Task 目录（见 §4.3）；history 不可用、degraded 或不可信时禁止 orphan cleanup。读取必须重新校验 identity、size、digest 和 UTF-8，missing/corrupt 作为 typed unavailable 结果返回。Task record 只有在 durable history 删除提交成功后才删除对应 artifact 目录，floor 以下的目录不删；删除期间迟到的异步成功写入因无 Product owner 而立即回收。
 
 ### 4.5 Checkpoint transaction
 
@@ -743,7 +838,7 @@ checkpoint record 只保存：
 
 它不保存 credential、catalog handle、permission rule、raw Conversation、临时 export metrics 或 live Session identity。
 
-新 blob 明确成功但 history record 明确失败时，blob 可以暂时成为孤儿；record commit outcome unknown 时必须把相关 blob 当作可能的 orphan 保留，但不能冻结 Product Task，后续完整 history commit 可以建立新的 canonical snapshot。可信启动先校验 record 引用 blob 的 identity，再清除明确失效的 record，最后反向删除无 record 的 orphan。Product history degraded 或 checkpoint store 不可信时不得执行孤儿清理，以免删除未知 Task 的有效数据。
+新 blob 明确成功但 history record 明确失败时，blob 可以暂时成为孤儿；record commit outcome unknown 时必须把相关 blob 当作可能的 orphan 保留，但不能冻结 Product Task，后续完整 history commit 可以建立新的 canonical snapshot。可信启动先校验 record 引用 blob 的 identity，再清除明确失效的 record，最后反向删除无 record 的 orphan；orphan 只在编号不低于 owned Task floor 的 Task 目录中认定（见 §4.3），Task 删除同样不删 floor 以下的目录。Product history degraded 或 checkpoint store 不可信时不得执行孤儿清理，以免删除未知 Task 的有效数据。
 
 ### 4.6 Conversation attachment recovery
 
@@ -768,7 +863,7 @@ detached Task 的显式模型意图沿同一恢复事务提交：冻结该来源
 
 用户显式发起恢复后，Product 冻结完整 source/target authority 并提交 bounded recovery job。checkpoint restore 与上述空 Conversation fresh attach 使用同一恢复执行与提交边界；job 不保存 Task/Workspace 指针，不查询 Product Skill，不构造 MCP Selection，也不取得 durable permission rule，只按不可变输入验证 checkpoint source 并调用 Agent restore，或创建符合无 checkpoint 例外的空 Session。I/O、Agent Runtime、capacity、cancellation 与 typed AgentCore refusal 必须作为 attempt 结果返回；排队取消或一次失败结束本次 attempt，不得隐式重试或重放历史。
 
-成功 candidate 回到主线程后必须再次校验全部 source/target token、attachment、archive/removal、replacement 与 shutdown。持久 adoption 前失效的 candidate 只销毁。若 target generation 与 durable binding 不同，主线程只捕获独立拥有、无 secret 的 typed 候选历史，由既有共享 bounded history writer 执行一次 durable adoption transaction，同时推进 Task binding、binding epoch 与存在的 checkpoint anchor；保存待决时，旧内存 binding 不变，candidate 与恢复 lease 保留，不能发布 attachment。确认提交后先接受 canonical binding，再重新校验 Session 安装资格；外部 authority 在保存期间失效时丢弃 Session，但不得回滚或覆盖已确认的 binding。明确失败结束 attempt 并拒绝 candidate；结果未知保留 exact 候选历史、Session 与 lease，冻结其他 history write/recovery，只有显式恢复动作可以排队执行不写入、不 quarantine 的 canonical 读回。读回仍未知或取消不得丢弃候选、隐式重试或推测结果；确认 candidate 或旧 canonical 后才分别接受或拒绝 adoption。事务期间的独立产品事实由后续共享 writer 补齐，补写失败不得由生命周期轮询自动重试。
+成功 candidate 回到主线程后必须再次校验全部 source/target token、attachment、archive/removal、replacement 与 shutdown。持久 adoption 前失效的 candidate 只销毁。若 target generation 与 durable binding 不同，主线程只捕获独立拥有、无 secret 的 typed 候选历史，由既有共享 bounded history writer 执行一次 durable adoption transaction，同时推进 Task binding、binding epoch 与存在的 checkpoint anchor；保存待决时，旧内存 binding 不变，candidate 与恢复 lease 保留，不能发布 attachment。确认提交后先接受 canonical binding，再重新校验 Session 安装资格；外部 authority 在保存期间失效时丢弃 Session，但不得回滚或覆盖已确认的 binding。明确失败结束 attempt 并拒绝 candidate；结果未知保留 exact 候选历史、Session 与 lease，冻结其他 history write/recovery；历史写入器自动排队执行不写入、不 quarantine 的 canonical 读回（一次一个，仍未知则按退避再读），显式恢复动作也可以立即再读。读回仍未知或取消不得丢弃候选、重试写入或推测结果，冻结保持到读回确认；确认 candidate 或旧 canonical 后才分别接受或拒绝 adoption。事务期间的独立产品事实由后续共享 writer 补齐，补写失败不得由生命周期轮询自动重试。
 
 被拒绝的恢复 candidate 必须线性转交同一有界 Session close/release owner，不得在主线程同步调用 Agent destroy，也不得短暂发布可执行 attachment。转交前脱敏产品事实并清除 candidate 的 Host credential 副本，关闭 owner 只保留资源释放所需 metadata 和 Binding。它没有已接纳的 Run，可以在恢复 lease 释放后直接进入异步关闭；关闭成功才 detach，关闭失败保留真实 closing/attached owner、诊断和不可执行状态。即使失败报告为 reusable，也不能将这个未获安装资格的 candidate 变成可执行 attachment；生命周期轮询不得自动重试，既有显式 Host close 动作仍可安全重试。
 
@@ -787,6 +882,37 @@ Skill 的原 pinned 投影留在 Task attachment，由主线程管理；worker �
 graceful close/shutdown 必须先停止 admission，对已进入 AgentCore 的 operation 请求终止并等待真实 terminal/event drain（等待期间持续消费事件，terminal 可能排在尚未获得空间的事件之后），再等待 checkpoint postprocess 与全部 worker lease settled；只有此后才能把剩余 pending 标为 excluded、持久化最终历史并开始 Session close/release。checkpoint commit 与 pending exclusion 不得并发交错。已提交 history 但尚未进入 Core 的失败直接归为 excluded；尚未提交 history 的 prepared operation 不产生可排除记录。
 
 Agent terminal fact 将当前 attachment 标记为 poisoned 后，Product 必须停止该 Session 的新 admission，并在 terminal event、checkpoint postprocess、Session access 与全部 worker lease 收口后自动进入同一 close/release 路径。只有 Session 已成功 close、Agent Runtime slot 已 release 且 Product 仍持有完整 owner 事实时，Task 才能 detach，并按本节的 checkpoint restore 或 fresh attach 规则继续；close 失败必须保留真实的 attached/closing attachment、execution authority 与资源 owner，不得伪装 detached、开放 recovery 或自动形成无界重试循环。已获接纳 attachment 的可复用 close failure 可以恢复原 admission；poisoned/closing failure 继续不可用，直到已有显式生命周期动作安全重试。
+
+### 4.7 Composer 草稿
+
+Composer 草稿是用户写下还没发送的内容，由 Product Control 保存（`src/product/drafts.zig`），与 Task 历史分开：不进入历史库，不加历史迁移，坏掉的草稿只影响它自己。草稿按历史库身份分目录，存在 `<data>/drafts/<store>/`，`<store>` 是历史库的身份（32 位小写十六进制）。Task 与 Workspace id 只在它们所属的历史中有意义，所以换了历史库就换目录；其他历史的目录不读、不删。
+
+每个槽位一个文件，`schema` 为 1，严格解码：未知或缺少的键、重复的键、类型不符或超过上限都算解不开。
+
+| 槽位           | 文件                                          | 内容                                                           |
+| -------------- | --------------------------------------------- | -------------------------------------------------------------- |
+| Task 草稿      | `task-<taskId>.json`                          | `{ schema, draft }`                                            |
+| New task 槽位  | `new-unscoped.json`、`new-<workspaceId>.json` | `{ schema, directory, draft, original_message: null }`         |
+| 交接的内容槽位 | `new-handoff-<operationId>.json`              | 同上，`original_message` 可为 `{ quote, included }`            |
+| 交接记录       | `handoff-<operationId>.json`                  | `{ schema, source, title, aliases, model, pending_workspace }` |
+
+`draft` 是 `{ kind: "text", text, attachments_reload_required }` 或带 Skill 身份、双 revision、参数名与参数值的 Skill 草稿；`skill_policy_key` 为 null 表示这个选择需要重选。附件从不保存：带附件的草稿只保存文字或 Skill 草稿，并记下附件需要重新选择。
+
+上限：文字 512 KiB（UTF-8 字节），Skill 草稿的身份与参数合计 128 KiB，交接引用的原文 256 KiB；单个文件 1 MiB，交接记录 4 KiB，最多 128 条交接，一个目录最多 4096 个文件、合计 64 MiB。Renderer 读写的值还要放得进一条 Bridge 消息。到了上限一律拒绝新写入，已有内容不动，不按条数淘汰旧草稿。
+
+读写由 Application 的草稿 I/O 线程经 Foundation fs 端口执行（`src/app/drafts_coordinator.zig`，客户端编号 `drafts`），主线程只做解码、校验和编码。同一槽位排队中的写入被新写入取代。写入是 `replace`，删除是 `remove`。解不开的文件改名为 `.<原名>.<16 位十六进制>.quarantine`，该槽位按空处理并记日志，隔离文件不自动删；物理读失败时只回答 `unavailable`，不改文件。退出时排队的写入最多等 1 s。
+
+草稿存储在 Product Control 读完历史后、Bridge 打开之前开始：历史不可读时，本次启动草稿不可用，Renderer 只在内存里保留草稿。同一次启动内，历史库被恢复为新的存储时，Task 原样写入新库，草稿仍用启动时的目录；下次启动按新身份打开新目录，旧目录里的草稿留在原处。
+
+| 事件                        | 处理                                                                                                                        |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 删除 Task                   | 提交 Task 已不存在之后删除它的草稿，与 checkpoint、附件同属删除清理；提交失败或结果不确定时不删                             |
+| 启动                        | 历史为 `ready` 时，删除 Task 不在历史中的 `task-*`、Workspace 已退出 registry 的 `new-<id>`，以及没有交接记录的交接内容槽位 |
+| 归档 Task、退出登录、换账号 | 草稿保留；交接按账号范围显示                                                                                                |
+| 发送                        | Renderer 立即清空输入框；Host 中的草稿在输入被接受后才删除，未被接受或结果未知时保留                                        |
+| 交接完成                    | 先写目标 Task 草稿，再删除交接的内容槽位和记录                                                                              |
+
+Renderer 一侧的写入节流、发送时序和 Bridge 命令见 [UI 设计规范](ui-design.md)与 [Renderer Bridge 合同](renderer-bridge-contract.md#composer-草稿)。0.3.0 起的交接草稿曾存在 WebView localStorage，一次性导入见[过渡兼容](transition-compatibility.md)。
 
 ## 5. `.skill` 交换 artifact
 

@@ -8,6 +8,8 @@ const builtin = @import("builtin");
 const sdk = @import("metask_agentcore");
 const contract = @import("agent_contract");
 const surface = contract.surface;
+const session_permission_facts = surface.permission_facts;
+pub const permission_facts = session_permission_facts;
 const wire = sdk.types;
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");
@@ -47,9 +49,9 @@ pub const RewindOutcome = surface.RewindOutcome;
 pub const InstructionDocument = surface.InstructionDocument;
 pub const Instructions = surface.Instructions;
 pub const InstructionsApplied = surface.InstructionsApplied;
+pub const ReasoningEffort = surface.ReasoningEffort;
 pub const max_instruction_text_bytes = surface.max_instruction_text_bytes;
 pub const max_instruction_path_bytes = surface.max_instruction_path_bytes;
-pub const PermissionInteraction = surface.PermissionInteraction;
 pub const McpActivationUnavailableReason = surface.McpActivationUnavailableReason;
 pub const McpActivationOutcome = surface.McpActivationOutcome;
 pub const WorkspaceTrust = surface.WorkspaceTrust;
@@ -459,7 +461,6 @@ pub const SessionRestoreInputs = struct {
     skill: ?*SkillRestoreInputs,
     permission_mode: PermissionMode,
     shell_policy: ShellPolicy,
-    permission_interaction: PermissionInteraction,
 
     pub fn deinit(self: *SessionRestoreInputs) Error!void {
         defer self.* = undefined;
@@ -477,6 +478,18 @@ const default_event_limits: event_pump.Limits = .{ .session_slots = 1 };
 pub const Limits = struct {
     /// Absolute AgentCore state root, borrowed during Runtime creation.
     state_dir: ?[]const u8 = null,
+    /// Absolute path patterns no built-in Write or Edit may target, in
+    /// AgentCore's path syntax after its filesystem-root anchor: `*` within
+    /// one segment, `**` across segments. Every Session this Runtime opens
+    /// carries them as deny rules, in every permission mode. Borrowed during
+    /// Runtime creation.
+    protected_write_patterns: []const []const u8 = &.{},
+    /// Words that name a sensitive location in a command's text. An
+    /// interactive Session asks for every Bash command containing one, so
+    /// MetaWork decides it; the match is literal (case and spelling as
+    /// written), so it routes commands and is not a boundary. Borrowed during
+    /// Runtime creation.
+    sensitive_command_words: []const []const u8 = &.{},
     log_sink: ?@import("metawork_log_contract").Sink = null,
     max_sessions: usize,
     /// Consumed exactly once during successful Agent Runtime construction.
@@ -605,9 +618,7 @@ pub const Session = struct {
     file_changes_lost: std.atomic.Value(bool) = .init(false),
     event_delivery_stopped: std.atomic.Value(bool) = .init(false),
     event_delivery_lost: std.atomic.Value(bool) = .init(false),
-    permission_interaction: PermissionInteraction = .interactive,
     shell_policy: ShellPolicy = .disabled,
-    permission_stop_requested: bool = false,
     skill_restore_inputs: ?*SkillRestoreInputs = null,
     core_session_identity: CoreSessionIdentity = .unbound,
     cancel_requested: bool = false,
@@ -620,6 +631,9 @@ pub const Session = struct {
     ui_input_adopted_count: u32 = 0,
     ui_answered: bool = false,
     ui_request_json: ?[]u8 = null,
+    /// What the Agent established about the waiting request's target.
+    ui_request_facts: surface.PermissionFacts = .{},
+    ui_raised_boot_ms: u64 = 0,
     ui_request_value: ?*const sdk.UiRequest = null,
     ui_response_json: ?[]u8 = null,
     close_finished: bool = false,
@@ -791,7 +805,6 @@ pub const Session = struct {
         self.file_changes_lost.store(false, .release);
         self.event_delivery_stopped.store(false, .release);
         self.event_delivery_lost.store(false, .release);
-        self.permission_stop_requested = false;
         self.cancel_requested = false;
         self.state = .queued;
         self.unlock();
@@ -1181,6 +1194,49 @@ pub const Session = struct {
         return switch (status) {
             .ok => {},
             .busy => error.SessionNotIdle,
+            .invalid_argument => error.CoreCallFailed,
+            .invalid_state => self.failModelUpdateContract(),
+            else => error.CoreCallFailed,
+        };
+    }
+
+    /// Sets the effort every later provider request of this idle Session
+    /// carries; null returns the provider to its default. Core refuses a
+    /// provider that takes no effort, and keeps the effort across `setModel`
+    /// but not across a checkpoint: a restored Session starts at the default.
+    pub fn setReasoningEffort(self: *Session, effort: ?ReasoningEffort) Error!void {
+        var request_storage: [64]u8 = undefined;
+        const request: []const u8 = if (effort) |value|
+            std.fmt.bufPrint(&request_storage, "{{\"reasoning_effort\":\"{s}\"}}", .{@tagName(value)}) catch unreachable
+        else
+            "{\"reasoning_effort\":null}";
+        self.lock();
+        defer self.unlock();
+        if (self.credential_updates_in_progress != 0) return error.SessionNotIdle;
+        if (self.agent_runtime.shutting_down.load(.acquire))
+            return error.RuntimeShuttingDown;
+        switch (self.state) {
+            .idle => {},
+            .queued, .running, .waiting_ui, .compact_queued, .compacting, .checkpointing => return error.SessionNotIdle,
+            .poisoned => return error.SessionPoisoned,
+            .closing, .closed => return error.SessionClosing,
+        }
+        var result = emptyOwnedBytes();
+        var diagnostic = emptyOwnedBytes();
+        const status_code = self.agent_runtime.api.sessionControl().setReasoningEffort()(
+            self.raw,
+            sdk.bytesView(request),
+            &result,
+            &diagnostic,
+        );
+        releaseOwned(self.agent_runtime.api, &result);
+        releaseOwned(self.agent_runtime.api, &diagnostic);
+        const status = sdk.Status.fromCode(status_code) catch
+            return self.failModelUpdateContract();
+        return switch (status) {
+            .ok => {},
+            .busy => error.SessionNotIdle,
+            // `effort_unsupported` among others: the effort stays as it was.
             .invalid_argument => error.CoreCallFailed,
             .invalid_state => self.failModelUpdateContract(),
             else => error.CoreCallFailed,
@@ -1646,7 +1702,6 @@ pub const Session = struct {
             .skill = skill,
             .permission_mode = permission.mode,
             .shell_policy = self.shell_policy,
-            .permission_interaction = self.permission_interaction,
         };
     }
 
@@ -1897,6 +1952,19 @@ pub const Session = struct {
         } });
     }
 
+    /// Ends the named request's wait with no answer, as if this Session had
+    /// no way to ask: the callback returns `UI_UNAVAILABLE`, AgentCore denies
+    /// the step with its own "nobody could be asked" text, and the Run goes
+    /// on. Nothing is encoded and no termination is requested. The caller
+    /// (Product) decides when nobody is going to answer.
+    pub fn releaseUiUnanswered(self: *Session, run_id: u64, request_id: u64) Error!void {
+        self.lock();
+        defer self.unlock();
+        _ = try self.pendingUiRequestLocked(run_id, request_id);
+        self.ui_active = false;
+        self.broadcast();
+    }
+
     fn pendingUiRequestLocked(
         self: *Session,
         run_id: u64,
@@ -1941,13 +2009,6 @@ pub const Session = struct {
         return if (self.ui_active) self.ui_request_id else null;
     }
 
-    pub fn permissionStopRequest(self: *Session) ?u64 {
-        self.lock();
-        defer self.unlock();
-        if (!self.permission_stop_requested or self.run_done) return null;
-        return self.active_run_id;
-    }
-
     pub const PendingUiObservation = SessionPort.PendingUiObservation;
 
     /// Bounded execution observation that exposes neither Session lifecycle nor
@@ -1961,6 +2022,7 @@ pub const Session = struct {
             .request_id = self.ui_request_id,
             .preceding_event_sequence = self.ui_preceding_event_sequence,
             .input_adopted_count = self.ui_input_adopted_count,
+            .raised_boot_ms = self.ui_raised_boot_ms,
         };
     }
 
@@ -1972,12 +2034,15 @@ pub const Session = struct {
         defer self.unlock();
         const json = self.ui_request_json orelse return error.NoPendingUiRequest;
         if (!self.ui_active) return error.StaleUiResponse;
+        const json_copy = try allocator.dupe(u8, json);
+        errdefer allocator.free(json_copy);
         return .{
             .session_id = self.id,
             .run_id = self.active_run_id,
             .request_id = self.ui_request_id,
             .input_adopted_count = self.ui_input_adopted_count,
-            .json = try allocator.dupe(u8, json),
+            .json = json_copy,
+            .facts = try self.ui_request_facts.clone(allocator),
             .allocator = allocator,
         };
     }
@@ -2819,6 +2884,7 @@ pub const Session = struct {
         if (self.compact_terminal_diagnostic) |buffer|
             self.agent_runtime.allocator.free(buffer);
         if (self.ui_request_json) |json| self.agent_runtime.allocator.free(json);
+        self.ui_request_facts.deinit(self.agent_runtime.allocator);
         if (self.ui_response_json) |json| self.agent_runtime.allocator.free(json);
         self.agent_runtime.allocator.free(self.provider_id);
         self.agent_runtime.allocator.free(self.workspace_root);
@@ -2911,7 +2977,7 @@ pub const Session = struct {
         };
         const origin: log.Origin = switch (T) {
             read_office.Failure => switch (reason) {
-                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .invalid_cursor, .cancelled => .user,
+                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .not_found, .invalid_cursor, .cancelled => .user,
                 .source_changed, .read_failed => .environment,
                 .unavailable => .unknown,
                 .capacity => .internal,
@@ -3256,7 +3322,7 @@ pub const Session = struct {
         const outcome = self.performOffice(sdk.borrowedBytes(arguments) catch return wire.HOST_FATAL);
         const bytes = switch (outcome) {
             .page => |page| page,
-            .failed => |reason| std.json.Stringify.valueAlloc(runtime.allocator, .{ .status = reason }, .{}) catch return wire.HOST_FATAL,
+            .failed => |reason| read_office.failureJson(runtime.allocator, reason) catch return wire.HOST_FATAL,
         };
         result.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
         return if (outcome == .failed) self.toolFailed(raw_run.?.run_id, outcome.failed) else wire.HOST_OK;
@@ -3812,6 +3878,22 @@ pub const Session = struct {
         return wire.EVENT_CONTINUE;
     }
 
+    fn permissionFacts(self: *Session, request: sdk.UiRequest) surface.PermissionFacts {
+        const permission = switch (request) {
+            .permission => |value| value,
+            .ask_question => return .{},
+        };
+        const namespace: surface.permission_facts.Namespace = switch (permission.tool.namespace) {
+            .builtin => .builtin,
+            .host => .host,
+            .mcp => .mcp,
+        };
+        return surface.permission_facts.establish(self.agent_runtime.allocator, namespace, permission.tool.name, permission.arguments_json, .{
+            .workspace_root = self.workspace_root,
+            .home = self.workspace_home,
+        }) catch .{};
+    }
+
     fn handleUiRequest(self: *Session, callback_run_id: u64, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) u32 {
         const output = out_response orelse {
             self.recordCallbackRejection(.{ .boundary = .ui_response, .reason = .invalid_response });
@@ -3839,14 +3921,18 @@ pub const Session = struct {
             self.recordTerminationSignal(.{ .callback_failure = .ui });
             return wire.UI_FATAL;
         }
-        const owned_request = if (self.permission_interaction == .interactive)
-            self.agent_runtime.allocator.dupe(u8, encoded_request) catch {
-                self.recordCallbackRejection(.{ .boundary = .ui_admission, .reason = .allocation, .encoded_bytes = encoded_request.len });
-                self.recordTerminationSignal(.{ .event_pump_failure = .allocation });
-                return wire.UI_FATAL;
-            }
-        else
-            null;
+        const owned_request = self.agent_runtime.allocator.dupe(u8, encoded_request) catch {
+            self.recordCallbackRejection(.{ .boundary = .ui_admission, .reason = .allocation, .encoded_bytes = encoded_request.len });
+            self.recordTerminationSignal(.{ .event_pump_failure = .allocation });
+            return wire.UI_FATAL;
+        };
+        // Established before the lock: resolving a path may touch the disk.
+        // A request whose facts cannot be established carries none, and
+        // Product then leaves a read or a fetch to a person.
+        var facts: surface.PermissionFacts = self.permissionFacts(parsed.value);
+        var facts_owned = true;
+        defer if (facts_owned) facts.deinit(self.agent_runtime.allocator);
+        const raised_boot_ms = bootMilliseconds(self.agent_runtime.io);
 
         self.lock();
         if (!self.coreIdentityHealthyLocked() or
@@ -3855,37 +3941,27 @@ pub const Session = struct {
             self.recordCallbackRejectionLocked(.{ .boundary = .ui_admission, .reason = .identity_mismatch, .encoded_bytes = encoded_request.len });
             self.failCoreIdentityLocked();
             self.unlock();
-            if (owned_request) |bytes| self.agent_runtime.allocator.free(bytes);
+            self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
         }
         if (self.state == .closing) {
             self.controlled_callback_close = self.close_interruption;
             self.unlock();
-            if (owned_request) |bytes| self.agent_runtime.allocator.free(bytes);
+            self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
         }
         if (self.state != .running or self.ui_active) {
             self.recordCallbackRejectionLocked(.{ .boundary = .ui_admission, .reason = .invalid_state, .encoded_bytes = encoded_request.len });
             setTerminationSignalLocked(self, .{ .callback_failure = .ui });
             self.unlock();
-            if (owned_request) |bytes| self.agent_runtime.allocator.free(bytes);
+            self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
-        }
-        if (self.permission_interaction == .noninteractive) {
-            setTerminationSignalLocked(self, .permission_required);
-            self.permission_stop_requested = true;
-            self.broadcast();
-            self.unlock();
-            const unavailable = self.agent_runtime.notifyEventConsumer() == .unavailable;
-            if (unavailable)
-                self.recordCallbackRejection(.{ .boundary = .notifier, .reason = .consumer_unavailable, .encoded_bytes = encoded_request.len });
-            return if (unavailable) wire.UI_FATAL else wire.UI_UNAVAILABLE;
         }
         if (self.ui_request_id == std.math.maxInt(u64)) {
             self.recordCallbackRejectionLocked(.{ .boundary = .ui_admission, .reason = .counter_exhausted, .encoded_bytes = encoded_request.len });
             self.dependency_contract_failure = true;
             self.unlock();
-            self.agent_runtime.allocator.free(owned_request.?);
+            self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
         }
         self.ui_request_id += 1;
@@ -3896,7 +3972,10 @@ pub const Session = struct {
         std.debug.assert(self.ui_request_json == null);
         std.debug.assert(self.ui_request_value == null);
         std.debug.assert(self.ui_response_json == null);
-        self.ui_request_json = owned_request.?;
+        self.ui_request_json = owned_request;
+        self.ui_request_facts = facts;
+        facts_owned = false;
+        self.ui_raised_boot_ms = raised_boot_ms;
         self.ui_request_value = &parsed.value;
         self.state = .waiting_ui;
         self.broadcast();
@@ -3915,10 +3994,12 @@ pub const Session = struct {
             self.unlock();
         }
 
-        // The wait is indefinite by contract: a UI request ends only through
-        // an answer, cancellation, close, or Runtime shutdown — every one of
-        // those paths wakes this loop (wakeUiLocked / respond paths). A
-        // human decision must never be expired by the Host.
+        // The wait has no timeout here: a UI request ends only through an
+        // answer, an unanswered release, cancellation, close, or Runtime
+        // shutdown — every one of those paths wakes this loop (wakeUiLocked /
+        // respond paths). The Agent never expires a human decision on its
+        // own; only Product, which knows whether anyone is there, releases
+        // one unanswered (`releaseUiUnanswered`).
         self.lock();
         while (self.ui_active and self.state == .waiting_ui)
             self.wait();
@@ -3930,11 +4011,15 @@ pub const Session = struct {
         self.ui_response_json = null;
         const request_copy = self.ui_request_json.?;
         self.ui_request_json = null;
+        var facts_copy = self.ui_request_facts;
+        self.ui_request_facts = .{};
+        self.ui_raised_boot_ms = 0;
         self.ui_request_value = null;
         self.broadcast();
         self.unlock();
 
         self.agent_runtime.allocator.free(request_copy);
+        facts_copy.deinit(self.agent_runtime.allocator);
         _ = self.agent_runtime.notifyEventConsumer();
 
         if (answered) {
@@ -4192,6 +4277,8 @@ fn compactStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => null,
     };
 }
@@ -4228,6 +4315,8 @@ fn isCompactAbortStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => false,
     };
 }
@@ -4269,6 +4358,8 @@ fn skillUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => null,
     };
 }
@@ -4313,6 +4404,8 @@ fn runStatusDisposition(status: sdk.Status, has_images: bool) ?SessionStatusDisp
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => null,
     };
 }
@@ -4377,6 +4470,8 @@ fn isAbortStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => false,
     };
 }
@@ -4418,6 +4513,8 @@ fn isSessionDestroyStatus(status: sdk.Status) bool {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => false,
     };
 }
@@ -4459,6 +4556,8 @@ pub fn mcpUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition 
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         => null,
     };
 }
@@ -4474,7 +4573,6 @@ fn abortReason(signal: TerminationSignal) u32 {
             wire.ABORT_TIMEOUT
         else
             wire.ABORT_USER_REQUEST,
-        .permission_required,
         .callback_failure,
         .event_pump_failure,
         .event_consumer_notification_failure,
@@ -4488,6 +4586,12 @@ fn wakeUiLocked(self: *Session) void {
         self.ui_active = false;
         self.broadcast();
     }
+}
+
+/// Milliseconds on the boot clock, which Product's log clock also reads.
+fn bootMilliseconds(io: std.Io) u64 {
+    const nanoseconds = std.Io.Timestamp.now(io, .boot).nanoseconds;
+    return std.math.cast(u64, @divFloor(nanoseconds, std.time.ns_per_ms)) orelse 0;
 }
 
 fn secureZero(bytes: []u8) void {
@@ -4527,6 +4631,7 @@ test {
     _ = multimodal;
     _ = session_wire;
     _ = session_control;
+    _ = session_permission_facts;
     _ = session_model_error;
     _ = session_environment_fault;
     _ = session_binding;

@@ -1,6 +1,6 @@
 ---
 name: pptx
-description: Create, read, edit, combine, split, and refine PowerPoint presentations. Use for .pptx files, slides, decks, presentations, templates, layouts, speaker notes, comments, and extracting presentation content.
+description: Create, edit, combine, split and refine PowerPoint presentations. Use for .pptx files, slides, decks, presentations, templates, layouts, speaker notes and comments. To read, summarize or extract a .pptx's content, call ReadOffice instead.
 ---
 
 # PPTX Skill

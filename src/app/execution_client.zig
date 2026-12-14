@@ -2437,6 +2437,10 @@ fn sessionSetModel(context: ?*anyopaque, model: []const u8) Error!void {
     return sessionCall(remoteOf(context), .set_model, Error, .{ .model = model });
 }
 
+fn sessionSetReasoningEffort(context: ?*anyopaque, effort: ?surface.ReasoningEffort) Error!void {
+    return sessionCall(remoteOf(context), .set_reasoning_effort, Error, .{ .effort = effort });
+}
+
 fn sessionClearSkillPolicy(context: ?*anyopaque) Allocating!void {
     const remote = remoteOf(context);
     try sessionCall(remote, .clear_skill_policy, Allocating, .{});
@@ -2486,7 +2490,6 @@ fn sessionCaptureRestoreInputs(context: ?*anyopaque) Allocating!port.SessionRest
         .skill = skill,
         .permission_mode = captured.permission_mode,
         .shell_policy = captured.shell_policy,
-        .permission_interaction = captured.permission_interaction,
     };
 }
 
@@ -2686,6 +2689,13 @@ fn sessionRespondPermission(context: ?*anyopaque, run_id: u64, request_id: u64, 
     });
 }
 
+fn sessionReleaseUiUnanswered(context: ?*anyopaque, run_id: u64, request_id: u64) Error!void {
+    return sessionCall(remoteOf(context), .release_ui_unanswered, Error, .{
+        .run_id = run_id,
+        .request_id = request_id,
+    });
+}
+
 fn sessionFailUiRequestIdentityContract(context: ?*anyopaque, run_id: u64) Error!void {
     return sessionCall(remoteOf(context), .fail_ui_request_identity_contract, Error, .{ .run_id = run_id });
 }
@@ -2693,13 +2703,6 @@ fn sessionFailUiRequestIdentityContract(context: ?*anyopaque, run_id: u64) Error
 fn sessionPendingUiObservation(context: ?*anyopaque) ?port.SessionPort.PendingUiObservation {
     const remote = remoteOf(context);
     var reply = call(remote.generation, .pending_ui_observation, remote.handle, .{}) orelse return null;
-    defer reply.deinit();
-    return reply.answer.ok;
-}
-
-fn sessionPermissionStopRequest(context: ?*anyopaque) ?u64 {
-    const remote = remoteOf(context);
-    var reply = call(remote.generation, .permission_stop_request, remote.handle, .{}) orelse return null;
     defer reply.deinit();
     return reply.answer.ok;
 }
@@ -2761,6 +2764,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .close_outcome = sessionCloseOutcome,
     .refresh_skill_catalog = sessionRefreshSkillCatalog,
     .set_model = sessionSetModel,
+    .set_reasoning_effort = sessionSetReasoningEffort,
     .clear_skill_policy = sessionClearSkillPolicy,
     .skill_policy_matches = sessionSkillPolicyMatches,
     .update_mcp_selection = sessionUpdateMcpSelection,
@@ -2781,9 +2785,9 @@ const session_vtable: port.SessionPort.VTable = .{
     .execute_prepared_compact = sessionExecutePreparedCompact,
     .request_compact_cancellation = sessionRequestCompactCancellation,
     .respond_permission = sessionRespondPermission,
+    .release_ui_unanswered = sessionReleaseUiUnanswered,
     .fail_ui_request_identity_contract = sessionFailUiRequestIdentityContract,
     .pending_ui_observation = sessionPendingUiObservation,
-    .permission_stop_request = sessionPermissionStopRequest,
     .copy_pending_ui_request = sessionCopyPendingUiRequest,
     .export_checkpoint = sessionExportCheckpoint,
 };

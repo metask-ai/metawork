@@ -6,8 +6,8 @@ import {
   decodeAttachmentAddBegin,
   decodeAttachmentAddAcceptance,
   decodeAttachmentCancelResult,
-} from "../frontend/src/bridge/decode-contracts.ts";
-import { AttachmentAddOperation } from "../frontend/src/bridge/attachment-receive.ts";
+} from "../frontend/src/contracts/decode-contracts.ts";
+import { AttachmentAddOperation } from "../frontend/src/services/attachment-receive.ts";
 const wire = JSON.parse(
   readFileSync(
     new URL("../src/bridge/attachment_add.fixture", import.meta.url),

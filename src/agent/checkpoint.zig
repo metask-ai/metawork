@@ -408,6 +408,8 @@ fn exportCheckpoint(
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
+        .checkpoint_superseded,
+        .transcript_format_unsupported,
         .ok,
         => dependencyFailure(.checkpoint_export),
     } };
@@ -476,6 +478,8 @@ pub fn describe(
             .message_position_out_of_range,
             .not_user_message,
             .message_position_compacted,
+            .checkpoint_superseded,
+            .transcript_format_unsupported,
             => dependencyFailure(.describe),
         } };
     }
