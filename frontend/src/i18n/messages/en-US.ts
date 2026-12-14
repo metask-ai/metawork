@@ -22,6 +22,28 @@ export const enUS = {
   "model_picker.effort.medium": "Medium",
   "model_picker.effort.high": "High",
   "model_picker.effort.xhigh": "Extra high",
+  "quick_model.configure": "Configure custom models",
+  "quick_model.manage": "Manage",
+  "quick_model.add": "Add a custom model",
+  "quick_model.provider": "Provider",
+  "quick_model.endpoint": "API URL",
+  "quick_model.key_placeholder": "Enter your API key",
+  "quick_model.show_key": "Show API key",
+  "quick_model.hide_key": "Hide API key",
+  "quick_model.model_choice": "Select or enter a model ID",
+  "quick_model.suggestions": "Show available model IDs",
+  "quick_model.model_entry": "Enter the model ID",
+  "quick_model.long_key":
+    "The API key exceeds the 4096-byte limit. Re-enter the key.",
+  "quick_model.long_id": "Model IDs can be up to 256 bytes.",
+  "quick_model.submit": "Test and save",
+  "quick_model.retry": "Test again",
+  "quick_model.review":
+    "Couldn't verify this configuration. Check it in Models before trying again.",
+  "quick_model.failed":
+    "Model saved. The connection test didn't pass. Try again or edit the model in settings.",
+  "quick_model.rejected":
+    "Couldn't save this model. Check the settings and re-enter your API key.",
   "model_picker.effort.max": "Max",
   "model_picker.effort_unavailable":
     "This reasoning effort can't be set right now.",

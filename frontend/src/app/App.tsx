@@ -292,6 +292,7 @@ import {
   metaskAdmission,
   type ModelSetupAction,
 } from "../stores/model-setup.ts";
+import { QuickModelDialog } from "../features/models/QuickModelDialog.tsx";
 import {
   ModelSetupDialog,
   ModelSetupNotices,
@@ -1902,6 +1903,34 @@ function AppContent() {
     openTask: navigation.openTask,
     showResult: navigation.showSearchResult,
   });
+  const [quickModelOwner, setQuickModelOwner] = useState<string | null>(null);
+  const modelContext =
+    route === "workbench" &&
+    !settingsOpen &&
+    !searchOpen &&
+    !viewSyncFailed &&
+    !connectionBusy
+      ? JSON.stringify([bridgeGeneration, composerDraftScope])
+      : null;
+  const modelOwner =
+    !bridgeUnavailable &&
+    modelSetup.customProvidersAvailable &&
+    snapshot.models.persistenceHealth === "ready"
+      ? modelContext
+      : null;
+  // Admitting a new key briefly revokes the snapshot. Keep only the original
+  // conversation's dialog controller mounted while it verifies the new view.
+  const showQuickModel =
+    quickModelOwner !== null &&
+    quickModelOwner === modelContext &&
+    (modelOwner !== null || !snapshotLoaded || !bridgeReady);
+  useEffect(() => {
+    if (!showQuickModel) setQuickModelOwner(null);
+  }, [showQuickModel]);
+  function manageModels() {
+    setQuickModelOwner(null);
+    navigation.openSettings("models", composerModelTrigger.current);
+  }
   function runModelSetupAction(action: ModelSetupAction) {
     switch (action) {
       case "start":
@@ -4134,6 +4163,14 @@ function AppContent() {
           )
         }
         modelTriggerRef={composerModelTrigger}
+        modelMenuActions={
+          modelOwner
+            ? {
+                add: () => setQuickModelOwner(modelOwner),
+                manage: manageModels,
+              }
+            : undefined
+        }
         textareaRef={composer}
         sendDisabledReason={inputDisabledReason}
         approvalModeControl={
@@ -5281,6 +5318,15 @@ function AppContent() {
         {...search.dialog}
         onClose={() => navigation.closeSearch("opener")}
       />
+      {showQuickModel && (
+        <QuickModelDialog
+          models={snapshot.models}
+          configuration={modelConfiguration}
+          returnFocus={composerModelTrigger}
+          onClose={() => setQuickModelOwner(null)}
+          onManage={manageModels}
+        />
+      )}
       <ModelSetupDialog
         open={modelSetup.dialogOpen}
         customProvidersAvailable={modelSetup.customProvidersAvailable}
