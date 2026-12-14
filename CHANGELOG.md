@@ -6,17 +6,43 @@
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-14
+
+### Added
+
+- 正式版身份的迁移和退役代码已经就位，但切换（R5）还没做，本版打出的仍是开发身份 `com.metask.metawork.dev`，升级时不迁移身份：从 0.3.x 迁移数据根、旧路径按需读取、macOS 征得同意后导入钥匙串凭据、Windows 安装器退役旧安装，都只在切换后的正式版构建里运行（#518、#520、#525、#528）。本版就生效的只有两项：Windows 卸载项写入发布者，历史库迁移 0026 建好 `data_root_relocations` 表。
+- 审批由 Product 决定：MetaWork 自己保存 Task 范围的授权，从不回答 Core 的 allow_session（#515）。读取敏感位置（`.ssh`、浏览器资料、凭据库等）在任何模式下都问人，搜索根覆盖敏感位置时也问；WebFetch 按主机判断，可记住到本 Task（#521，迁移 0024、0025）。
+- 定时任务的审批：无人值守的 Run 遇到需要人确认的步骤时，等到 2 小时或下一次触发，没人回答就拒绝该步并继续，结果记明未执行的步骤（#538，迁移 0027）。
+- 审批卡片与审核记录：自动审核进行中也显示卡片和计时；对话里记录审核的结论、理由、用时和 token 用量，执行过的步骤收成「自动处理了 N 项」；只有卡片能说清范围时才提供「记住」，运行文件或内联代码的 Bash 不提供；工作台导航显示等你确认的任务数（#554、#563，迁移 0028，wire 新增 `UiRecord.policyBasis`）。授权卡片按窗口宽度排列（#516）。
+- 在对话的模型菜单里添加并测试自定义模型（#562）；模型菜单显示厂商图标，详情卡片按可用空间左右放置（#561）。
+- 「立即运行」之后打开开始的那个 Task（#543）。
+- 产品管理的 Office Python 组件：CPython 3.14.11 与锁定的 wheel，从 `downloads.metask-ai.com` 下载并逐文件核对（#409、#524）。本版还没有用户入口，Office Skill 仍按原方式准备环境。
+
 ### Changed
 
-- `ReadOffice` 按单位返回：XLSX 每行一个以列字母为键的对象，跳过空单元格，附合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落和表格行，带标题与列表层级；PPTX 每页一条，含标题、表格、隐藏状态和讲者备注。第一页附工作表清单、标题大纲或幻灯片数。
-- `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python。
-- 执行链路修订号从 11 升到 12；没有新的历史库迁移。
-- Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
-- Windows 卸载项写入发布者 `Hangzhou Yuan Renwu Technology Co., Ltd.`，与代码签名证书的组织名一致（Native SDK 没有这项配置）。安装钩子改从 `app.zon` 读取安装包的 app_id，Inno 迁移不再写死 `com.metask.metawork.dev`。
-- macOS 图标预检移到 `scripts/macos-icon-preflight.mjs`，不再登记为 Native SDK 兼容能力：从 0.3.5 起图标就由 Native SDK 编译，剩下的源结构和 actool build 检查是 MetaWork 自己的打包检查。高层架构补登记 `system_ui_language`（系统首选界面语言的读取），并把收件箱打开文件列为 `external_link_handoff` 的消费者。
-- 内置 Office 资源发布和 MCP 配置隔离改走 Foundation fs 的排他移动（客户端 `office_resources`、`mcp_quarantine`），删除 `native_sdk_compat` 里的 `office_resource_publish.macos` 和 `mcp_quarantine.macos`：排他改名缺的是 std 的能力，不是 Native SDK 的。两个平台现在走同一条路径，Windows 由 `renamePreserve` 换成不替换、写穿的改名，macOS 改名前后都按 `F_FULLFSYNC` 落盘。MCP 隔离的 Product 端口 `QuarantineMove` 增加 `context`。
-- 打开 HTML 成果改用 Native SDK 的 `Runtime.defaultApp("https")` 和 `Runtime.openPath`，删除兼容能力 `output_browser_handoff`。Windows 不再自己解析可执行文件，而是按 ProgId 交给系统，打包版浏览器也能打开。为此运行时授予 `filesystem` 权限；architecture guard 锁定运行时权限只有这一项、SDK 内置 bridge 和 JavaScript window API 关闭、全仓不使用 SDK Effects。
-- Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。
+- 设置和 Composer 草稿改由 Host 保存（#513、#517）；「关于」、诊断和已归档任务简化（#519）。
+- 反馈：失败轮次直接显示经脱敏、限长的服务端错误，可从该轮的「…」菜单反馈，报告错误时可不填描述；从任务发起的反馈默认附带完整会话，可预览后发送；启动连接失败页去掉反馈入口（#567）。运行日志补充经脱敏的模型错误字段。
+- 技能页按列表的实际宽度在单列和双列之间切换（#558）。
+- Windows 上照片按 Exif 方向转正，超过预算的大照片转成 JPEG 发送（#511）。
+- `ReadOffice` 按单位返回：XLSX 每行一个以列字母为键的对象，跳过空单元格，附合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落和表格行，带标题与列表层级；PPTX 每页一条，含标题、表格、隐藏状态和讲者备注。第一页附工作表清单、标题大纲或幻灯片数（#503）。
+- `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python（#503、#508）。
+- Metask 账号已就绪而模型目录还没建好时，消息等待目录加载（`models_catalog_loading`），模型菜单显示目录正在更新，不再报「请登录 Metask」（#566）。
+- 打开 HTML 成果改用 Native SDK 的 `Runtime.defaultApp("https")` 和 `Runtime.openPath`，删除兼容能力 `output_browser_handoff`。Windows 按 ProgId 交给系统，打包版浏览器也能打开；运行时为此授予 `filesystem` 权限，architecture guard 锁定运行时权限只有这一项（#533）。
+- 内置 Office 资源发布和 MCP 配置隔离改走 Foundation fs 的排他移动（客户端 `office_resources`、`mcp_quarantine`），删除 `native_sdk_compat` 里的对应实现；两个平台走同一条路径，macOS 改名前后按 `F_FULLFSYNC` 落盘（#532）。
+- Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。
+- Windows 卸载项的发布者是 `Hangzhou Yuan Renwu Technology Co., Ltd.`，与代码签名证书的组织名一致。安装钩子改从 `app.zon` 读取安装包的 app_id。
+- macOS 图标预检移到 `scripts/macos-icon-preflight.mjs`，不再登记为 Native SDK 兼容能力（#531）。
+- 每一轮只提交一次 Agent 事件历史，提交历史时已知凭据只扫描一遍（#535、#536）。
+- AgentCore 升到 `0.22.0-fork.1`（ABI 35，经 `0.21.1-fork.2`）：模型因图片返回 400 后，历史里未被接受的图片换成文字说明，同一 Task 之后的 Run 不再因为这张图失败；图片输入按头部字节校验（#510、#572）。Native SDK 升到 `0.11.1-fork.9`，MetaWork 不用的页面权限一律拒绝（#529）。
+- 内部重构，行为不变：Renderer 按功能分层，App.tsx 拆出定时任务、MCP、Skill、账号、模型、设置、审批、工作区、导航、任务列表（#523、#527、#537、#539、#541、#544、#545、#547、#549、#550、#551、#552、#555、#565）；Product 的 owner 重构 PR 1–3：历史单一写入者与终态规则、Task 输入经协议推进、恢复与重绑单一准入、审批与模型绑定移入 Task（#542、#548、#553、#566）；Foundation 新增 fs 与图片模块（#501、#504、#505、#506、#507、#509）；应用身份移到 Application（#514）；Workbench 改名为 App（#500）；过渡兼容登记在 `docs/transition-compatibility.md`（#512）。
+- 历史库迁移 0023–0028，schema 从 22 升到 28；执行链路修订号从 11 升到 14。
+
+### Fixed
+
+- 恢复和清理不能证明是孤儿的数据一律保留（#502）。
+- 审批模式切换在应用空闲时不再停在 `mode_commit`（#556）；无人值守 Run 没人回答的请求，重启后不再被当成用户回答，此前会让该 Task 之后的历史提交一直失败（#557）。
+- Run 交给 Core 后唤醒 Control，Run 的开始不再等到下一次别的唤醒（#571）。
+- 从 0.3.0–0.3.4（Inno）升级时，只要当前用户有 `msedgewebview2.exe` 在运行（新版 Teams、Outlook、Windows 11 小组件等都会启动它），迁移脚本就会在 Windows PowerShell 5.1 下出错，安装停在「迁移未完成」。现在安装脚本按枚举传比较方式。CI 新增两个场景：别的应用的 WebView2 在运行时做 Inno 迁移，以及已发布的 0.3.7 安装原地升级（#573）。
 
 ## [0.3.7] - 2026-12-10
 
@@ -861,7 +887,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.7...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/metask-ai/metawork/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/metask-ai/metawork/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/metask-ai/metawork/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/metask-ai/metawork/compare/v0.3.4...v0.3.5
