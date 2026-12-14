@@ -255,6 +255,8 @@ export const enUS = {
   "app.toggle_navigation": "Toggle navigation drawer",
   "app.navigation": "Primary navigation",
   "app.workbench": "Workbench",
+  "navigation.workbench_waiting":
+    "Workbench, {count} waiting for your approval",
   "app.workbench_tools": "Workbench tools",
   "inbox.title": "Messages",
   "inbox.toggle_conversations": "Toggle conversation list",

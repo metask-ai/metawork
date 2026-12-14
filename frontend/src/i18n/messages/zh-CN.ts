@@ -210,6 +210,7 @@ export const zhCN: Record<MessageId, string> = {
   "app.toggle_navigation": "切换导航抽屉",
   "app.navigation": "一级导航",
   "app.workbench": "工作台",
+  "navigation.workbench_waiting": "工作台，{count} 个任务等你确认",
   "app.workbench_tools": "工作台工具",
   "inbox.title": "消息",
   "inbox.toggle_conversations": "切换会话列表",

@@ -762,6 +762,79 @@ test("the request that needs attention gets focus from the Task's locator", asyn
   );
 });
 
+test("the Workbench item counts the Tasks waiting for approval, on every page, and none under review", async (ctx) => {
+  const request = (requestId) => ({
+    requestId,
+    runId: "7",
+    order: "90",
+    redacted: false,
+    kind: "permission",
+    toolNamespace: "builtin",
+    tool: "Bash",
+    toolBinding: "builtin:Bash",
+    args: "npm test",
+    presentation: null,
+    availableChoices: ["deny_once", "allow_once"],
+    policyGeneration: "1",
+    canonicalArgumentsDigest: "digest",
+    candidate: null,
+    remember: null,
+    reason: null,
+    unattendedDeadlineUnixMs: null,
+  });
+  const app = await renderApp(ctx);
+  const workbench = () =>
+    screen.getByRole("button", {
+      name: (name) =>
+        name === t("app.workbench") ||
+        name.startsWith(t("app.workbench") + ","),
+    });
+  const badge = () =>
+    workbench().querySelector('[data-badge="approval"]')?.textContent ?? null;
+  assert.equal(badge(), null);
+  const wait = (task, permissionReviewState) =>
+    Object.assign(task, {
+      currentRunPhase: "waiting_ui",
+      pendingUi: request(`request-${task.id}`),
+      permissionReviewState,
+    });
+  // Under automatic review a request calls for nobody yet.
+  wait(app.snapshot.tasks[1], "reviewing");
+  await app.publish();
+  assert.equal(badge(), null);
+  wait(app.snapshot.tasks[1], "needs_user");
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), "1"));
+  assert.equal(
+    workbench().getAttribute("aria-label"),
+    t("navigation.workbench_waiting", { count: 1 }),
+  );
+  // Seen from a page without the Task list.
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: t("plugins.title") })),
+  );
+  await waitFor(() =>
+    assert.equal(workbench().getAttribute("aria-current"), null),
+  );
+  wait(app.snapshot.tasks[0], "idle");
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), "2"));
+  // While the session cannot show Host state, it shows none.
+  await app.raise("onReady", false);
+  await waitFor(() => assert.equal(badge(), null));
+  await app.raise("onReady", true);
+  await waitFor(() => assert.equal(badge(), "2"));
+  // Answered, the requests leave and so does the count.
+  for (const task of app.snapshot.tasks)
+    Object.assign(task, {
+      currentRunPhase: null,
+      pendingUi: null,
+      permissionReviewState: "idle",
+    });
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), null));
+});
+
 const completedTask = (runId) =>
   idleTask("3", "First task", { unreadCompletionRunId: runId });
 /** The Task list's reminder of a completion not yet seen. */
