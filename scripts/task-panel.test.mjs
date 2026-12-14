@@ -6946,10 +6946,21 @@ test("permission actions expose all and only Host choices without granting on re
 test("the card offers exactly the choices the Host publishes, and judges none itself", () => {
   // The Host hides a remembered allow the card cannot state, keeping the
   // remembered denial; the card does not second-guess what it publishes.
-  for (const availableChoices of [
-    ["deny_once", "allow_once"],
-    ["deny_once", "allow_once", "deny_session"],
-    ["deny_once", "allow_once", "deny_session", "allow_session"],
+  for (const [candidate, availableChoices] of [
+    [
+      { ruleId: "rule-1", scope: "exact_arguments" },
+      ["deny_once", "allow_once"],
+    ],
+    [
+      { ruleId: "rule-1", scope: "exact_arguments" },
+      ["deny_once", "allow_once", "deny_session"],
+    ],
+    [
+      { ruleId: "rule-1", scope: "exact_arguments" },
+      ["deny_once", "allow_once", "deny_session", "allow_session"],
+    ],
+    // Whatever the request carries, the Host's choices are the card's.
+    [null, ["deny_once", "allow_once", "deny_session"]],
   ]) {
     const view = render(
       localizedView(
@@ -6959,7 +6970,7 @@ test("the card offers exactly the choices the Host publishes, and judges none it
             tool: "GenerateImage",
             presentation: null,
             args: "{}",
-            candidate: { ruleId: "rule-1", scope: "exact_arguments" },
+            candidate,
             availableChoices,
           },
           task: {
