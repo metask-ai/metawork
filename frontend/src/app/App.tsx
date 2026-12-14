@@ -241,8 +241,8 @@ import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
 import { navigationStore } from "../stores/navigation.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
 import { useNavigation } from "./navigation.ts";
-import { taskModelSelectionState } from "./task-model-selection.ts";
-import { AttachmentRemovalCoordinator } from "./attachment-removal.ts";
+import { taskModelSelectionState } from "../features/composer/task-model-selection.ts";
+import { AttachmentRemovalCoordinator } from "../features/composer/attachment-removal.ts";
 import {
   metaskAdmission,
   type ModelSetupAction,

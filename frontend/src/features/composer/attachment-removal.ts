@@ -1,7 +1,7 @@
 import {
   draftWithoutAttachments,
   type ComposerDraft,
-} from "../features/composer/slash.ts";
+} from "./slash.ts";
 
 type RemovalTarget = {
   currentDraft(id: string | null): ComposerDraft | null;

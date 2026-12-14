@@ -96,7 +96,7 @@ test.after(async () => {
 });
 
 const { AttachmentRemovalCoordinator } = await vite.ssrLoadModule(
-  "/src/app/attachment-removal.ts",
+  "/src/features/composer/attachment-removal.ts",
 );
 const { useTaskDrafts, useNewTaskDrafts } = await vite.ssrLoadModule(
   "/src/features/composer/useTaskDrafts.ts",
