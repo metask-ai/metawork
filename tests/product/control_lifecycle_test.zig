@@ -18327,3 +18327,78 @@ test "recovery contract: a failure before the target is confirmed keeps the inte
     try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
     try std.testing.expect(task.durable.runs[2] == null);
 }
+
+/// S7 (docs/plans/product-owner-architecture.md §4.2, PR 4): what a
+/// creation request becomes, in the order the rows run, so each row's
+/// default is what the rows before it left. A person's new Task remembers
+/// its mode; a noninteractive create (a scheduled occurrence's) neither
+/// reads nor writes the remembered default.
+const creation_admissions = struct {
+    const Request = union(enum) {
+        /// `createTaskInWorkspace` from the new-Task flow.
+        manual: product_control.TaskPermissionRequest,
+        /// `createTaskForWorkspace(.automatic)`.
+        automatic: product_control.TaskPermissionRequest,
+    };
+    const Row = struct {
+        request: Request,
+        mode: product_control.ApprovalMode,
+        profile: product_control.PermissionProfile,
+        interaction: product_control.PermissionInteraction,
+        default_after: product_control.ApprovalMode,
+    };
+    const rows = [_]Row{
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .auto_review, .profile = .approval_required, .interaction = .interactive, .default_after = .auto_review },
+        .{ .request = .{ .manual = .{ .interactive = .manual } }, .mode = .manual, .profile = .approval_required, .interaction = .interactive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .manual, .profile = .approval_required, .interaction = .interactive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .noninteractive = .full_access } }, .mode = .full_access, .profile = .full_access, .interaction = .noninteractive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .noninteractive = .auto_review } }, .mode = .auto_review, .profile = .approval_required, .interaction = .noninteractive, .default_after = .manual },
+        .{ .request = .{ .automatic = .{ .interactive = .full_access } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .automatic = .{ .interactive = null } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .manual = .{ .interactive = .auto_review } }, .mode = .auto_review, .profile = .approval_required, .interaction = .interactive, .default_after = .auto_review },
+    };
+};
+
+test "Product ownership: Task creation admission by request is pinned (S7 table)" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = creation_admissions.rows.len });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+    defer automatic_root.deinit();
+    var configuration = productControlConfiguration();
+    configuration.directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = creation_admissions.rows.len + 1,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace = try control.openWorkspace(productControlTaskInput());
+    try std.testing.expectEqual(.auto_review, control.defaultApprovalMode());
+    for (creation_admissions.rows, 0..) |row, index| {
+        errdefer std.debug.print("creation row {d}\n", .{index});
+        const selection = try product_control.TestSupport.fixtureModelSelection(&control);
+        const task_id = switch (row.request) {
+            .manual => |permission| try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), selection, null, null, permission),
+            .automatic => |permission| try control.createTaskForWorkspace(.automatic, null, selection, null, null, permission),
+        };
+        try std.testing.expectEqual(row.mode, try control.taskApprovalMode(task_id));
+        try std.testing.expectEqual(row.profile, try control.taskPermissionProfile(task_id));
+        try std.testing.expectEqual(row.interaction, try control.taskPermissionInteraction(task_id));
+        try std.testing.expectEqual(row.default_after, control.defaultApprovalMode());
+        try std.testing.expectEqual(row.default_after.profile(), control.defaultPermissionProfile());
+    }
+    // A create Session capacity refuses (no checkpoint store, so no idle
+    // Session is released) leaves the default as it was.
+    try std.testing.expectError(error.SessionCapacity, control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = .full_access }));
+    try std.testing.expectEqual(.auto_review, control.defaultApprovalMode());
+}
