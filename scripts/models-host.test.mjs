@@ -302,15 +302,25 @@ test("a configuration command holds models.configuration, not account, and one r
     "model_setup.catalog_failed",
   );
 
-  await act(async () =>
-    app.sent[0].reply.resolve({ accepted: true, errorCode: "none" }),
-  );
-  // Accepted, it waits for the committed view before it answers.
+  const receipt = {
+    accepted: true,
+    errorCode: "none",
+    attemptId: null,
+    provider: {
+      id: "source-1",
+      providerRevision: "3",
+      sourceGeneration: "5",
+      catalogGeneration: "7",
+    },
+    securityEpoch: "2",
+  };
+  await act(async () => app.sent[0].reply.resolve(receipt));
+  // Accepted, it waits for the committed view before it answers its receipt.
   assert.equal(app.refreshes.length, 1);
   assert.equal(await settledYet(created), false);
   assert.equal(app.view.result.current.configuring, true);
   await act(async () => app.refreshes[0].resolve());
-  assert.equal(await accepted(created), true);
+  assert.deepEqual((await created).value, receipt);
   assert.equal(app.view.result.current.configuring, false);
 });
 
@@ -697,8 +707,10 @@ function UnkeyedModelSettings({ models }) {
     onChooseAutomaticWorkspaceRoot: async () => false,
     onResetAutomaticWorkspaceRoot: async () => false,
     onRetryAutomaticWorkspaceRoot: async () => false,
-    onCreateCustomProvider: configuration.createCustomProvider,
-    onCreateBuiltinProvider: configuration.createBuiltinProvider,
+    onCreateCustomProvider: async (input) =>
+      (await configuration.createCustomProvider(input)).accepted,
+    onCreateBuiltinProvider: async (input) =>
+      (await configuration.createBuiltinProvider(input)).accepted,
     onSaveCustomModel: (input) => configuration.saveCustomModel(models, input),
     onRemoveCustomModel: configuration.removeCustomModel,
     onTestCustomModel: configuration.testCustomModel,
@@ -944,12 +956,33 @@ async function quickModel(ctx) {
     );
     await act(async () => app.refreshes.at(-1).resolve());
   }
+  /** Answers the create with its receipt: the source it names (null:
+   * refused) and the security epoch the Host answered in. */
+  async function answerCreate(source, securityEpoch = snapshot.securityEpoch) {
+    assert.match(app.sent.at(-1).name, /^create(Builtin|Custom)Provider$/);
+    await act(async () =>
+      app.sent.at(-1).reply.resolve({
+        accepted: source !== null,
+        errorCode: source ? "none" : "invalid_provider",
+        attemptId: null,
+        provider: source && {
+          id: source.id,
+          providerRevision: source.providerRevision,
+          sourceGeneration: source.sourceGeneration,
+          catalogGeneration: source.catalogGeneration,
+        },
+        securityEpoch,
+      }),
+    );
+    await act(async () => app.refreshes.at(-1).resolve());
+  }
   return {
     ...app,
     snapshot,
     invalidate,
     publish,
     answerLast,
+    answerCreate,
     closed: () => closed,
   };
 }
@@ -998,7 +1031,7 @@ test("quick add tests the committed source and retries its test only, closing on
   );
   assert.equal(key.value, "");
   await app.publish(savedSource("untested"));
-  await app.answerLast();
+  await app.answerCreate(savedSource("untested"));
   assert.equal(app.sent[1].name, "testCustomModel");
   assert.deepEqual(app.sent[1].values, ["fresh", "7", "typed-id", "11", "13"]);
   await app.publish(savedSource("testing"));
@@ -1016,7 +1049,7 @@ test("quick add tests the committed source and retries its test only, closing on
   assert.equal(app.sent.length, 3);
 });
 
-test("quick add validates custom endpoints, requires Gemini confirmation and never guesses the source", async (ctx) => {
+test("quick add validates custom endpoints, requires Gemini confirmation and tests the source its receipt names", async (ctx) => {
   const app = await quickModel(ctx);
   const user = userEvent.setup({ document });
   await user.click(screen.getByRole("combobox", { name: "Provider" }));
@@ -1040,7 +1073,7 @@ test("quick add validates custom endpoints, requires Gemini confirmation and nev
   assert.equal(app.sent[0].name, "createCustomProvider");
   assert.equal(app.sent[0].values[0].protocol, "gemini_native");
   assert.equal(key.value, "");
-  await app.answerLast(false);
+  await app.answerCreate(null);
   assert.equal(screen.getByLabelText("Model ID").value, "model-a");
   assert.equal(screen.getByLabelText("API key").value, "");
   await user.type(screen.getByLabelText("API key"), "second-fixture");
@@ -1051,11 +1084,20 @@ test("quick add validates custom endpoints, requires Gemini confirmation and nev
     normalizedBaseUrl: "https://example.test",
     models: [{ ...team.models[0], testStatus: "untested", ready: false }],
   };
-  await app.publish({ ...fresh, id: "source-a" }, { ...fresh, id: "source-b" });
-  await app.answerLast();
-  assert.equal(app.sent.length, 2);
-  assert.ok(screen.getByRole("button", { name: "Manage" }));
-  assert.equal(screen.queryByRole("button", { name: "Test and save" }), null);
+  // Two new sources alike: the receipt says which one this create made.
+  const made = { ...fresh, id: "source-b", providerRevision: "17" };
+  await app.publish({ ...fresh, id: "source-a" }, made);
+  await app.answerCreate(made);
+  assert.equal(app.sent.length, 3);
+  assert.equal(app.sent[2].name, "testCustomModel");
+  assert.deepEqual(app.sent[2].values, [
+    "source-b",
+    "17",
+    "model-a",
+    "11",
+    "13",
+  ]);
+  assert.equal(screen.queryByRole("button", { name: "Manage" }), null);
   assert.equal(app.closed(), 0);
 });
 
@@ -1117,7 +1159,8 @@ test("new credentials revoke the old view before a fresh snapshot starts the exa
   assert.equal(app.closed(), 0);
   assert.equal(screen.queryByLabelText("API key"), null);
   await app.publish(savedSource("untested"));
-  await app.answerLast();
+  // The receipt answers in the epoch the new key moved to.
+  await app.answerCreate(savedSource("untested"), "2");
   assert.equal(app.sent.length, 1);
   await app.raise("onReady", true);
   assert.equal(app.sent[1].name, "testCustomModel");
@@ -1149,7 +1192,7 @@ for (const state of ["signed_out", "authenticated"]) {
       app.snapshot.account = savedAccount;
       await app.publish(savedSource("untested"));
       await app.raise("onReady", true);
-      await app.answerLast();
+      await app.answerCreate(savedSource("untested"));
       assert.equal(app.sent.length, 1);
     },
   );
@@ -1161,26 +1204,71 @@ test("a disconnected quick add cannot test after reconnect", async (ctx) => {
   assert.equal(app.closed(), 1);
   await app.publish(savedSource("untested"));
   await app.raise("onReady", true);
-  await app.answerLast();
+  await app.answerCreate(savedSource("untested"));
   assert.equal(app.sent.length, 1);
 });
 
-test("quick add does not cross a second revocation while saving", async (ctx) => {
+test("quick add stays open while its create is unanswered, whatever the epoch does, and tests in the epoch the receipt names", async (ctx) => {
+  const app = await submitNewModel(ctx);
+  await app.invalidate();
+  await app.raise("onSecurityInvalidated", "3", "1");
+  app.snapshot.securityEpoch = "3";
+  await app.publish(savedSource("untested"));
+  assert.equal(app.closed(), 0);
+  await app.raise("onReady", true);
+  assert.equal(app.closed(), 0);
+  assert.equal(screen.getByLabelText("Model ID").value, "typed-id");
+  await app.answerCreate(savedSource("untested"), "3");
+  assert.equal(app.sent.length, 2);
+  assert.equal(app.sent[1].name, "testCustomModel");
+  assert.deepEqual(app.sent[1].values, ["fresh", "7", "typed-id", "11", "13"]);
+  assert.equal(app.closed(), 0);
+});
+
+test("quick add reviews a create whose receipt names an epoch the view has moved past", async (ctx) => {
   const app = await submitNewModel(ctx);
   await app.invalidate();
   await app.raise("onSecurityInvalidated", "3", "1");
   app.snapshot.securityEpoch = "3";
   await app.publish(savedSource("untested"));
   await app.raise("onReady", true);
-  await app.answerLast();
-  assert.equal(app.closed(), 1);
+  // The Host answered in epoch 2; epoch 3 came after: another change.
+  await app.answerCreate(savedSource("untested"), "2");
+  assert.ok(await screen.findByRole("button", { name: "Manage" }));
+  assert.ok(screen.getByText(text("quick_model.review")));
   assert.equal(app.sent.length, 1);
+  assert.equal(app.closed(), 0);
+});
+
+test("quick add does not take a move it did not cause for its own: a key too short to be held moves nothing", async (ctx) => {
+  const app = await submitNewModel(ctx);
+  // Elsewhere, a key joins while this create runs.
+  await app.invalidate();
+  await app.publish(savedSource("untested"));
+  await app.raise("onReady", true);
+  // This create's placeholder key moved nothing: the Host answered in epoch 1.
+  await app.answerCreate(savedSource("untested"), "1");
+  assert.ok(await screen.findByRole("button", { name: "Manage" }));
+  assert.ok(screen.getByText(text("quick_model.review")));
+  assert.equal(app.sent.length, 1);
+  assert.equal(app.closed(), 0);
+});
+
+test("quick add reviews a source that changed between its receipt and the view", async (ctx) => {
+  const app = await submitNewModel(ctx);
+  // Another window edited the new source before this one read the view.
+  await app.publish({ ...savedSource("untested"), providerRevision: "8" });
+  await app.answerCreate(savedSource("untested"));
+  assert.ok(await screen.findByRole("button", { name: "Manage" }));
+  assert.ok(screen.getByText(text("quick_model.review")));
+  assert.equal(app.sent.length, 1);
+  assert.equal(app.closed(), 0);
 });
 
 test("quick add ignores a connected result from a replaced provider", async (ctx) => {
   const app = await submitNewModel(ctx);
   await app.publish(savedSource("untested"));
-  await app.answerLast();
+  await app.answerCreate(savedSource("untested"));
   await app.publish(savedSource("testing"));
   await app.answerLast();
   await app.publish({ ...savedSource("connected"), providerRevision: "8" });

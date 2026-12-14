@@ -29,11 +29,7 @@ import {
   suggestChatCompletionsEndpoint,
 } from "./model-connection.ts";
 import { emptyModelMetadata } from "./model-declaration.ts";
-import {
-  createdModelTarget,
-  testedModel,
-  type TestTarget,
-} from "./quick-model.ts";
+import { testedModel, type TestTarget } from "./quick-model.ts";
 import "./quick-model.css";
 
 type Stage =
@@ -118,17 +114,21 @@ export function QuickModelDialog({
     };
   }, []);
 
-  // A new credential can advance the security epoch exactly once. Drop
-  // the old content immediately. Only an accepted create can resume, and
-  // only from its own fresh snapshot, under the same account and connection.
-  const rotating =
-    (stage === "saving" || (stage === "queued" && epoch === securityEpoch)) &&
-    BigInt(securityEpoch) === BigInt(owner.securityEpoch) + 1n;
+  // The security epoch may move while the create is unanswered (a new key
+  // moves it); the dialog waits for the receipt rather than judge whose move
+  // it was. The receipt names the epoch the Host answered in, and the dialog
+  // goes on only in that one, once the session has caught up with it. A
+  // connection lost in the dialog's own epoch, or a later move, still ends it.
+  const settling =
+    (stage === "saving" && securityEpoch !== epoch) ||
+    (stage === "queued" &&
+      epoch !== owner.securityEpoch &&
+      epoch === securityEpoch);
   const revoked =
     owner.generation !== generation ||
     retrying ||
     viewSyncFailed ||
-    (!rotating && (unavailable || epoch !== securityEpoch));
+    (!settling && (unavailable || epoch !== securityEpoch));
   useLayoutEffect(() => {
     function verifyOwner() {
       const view = snapshotStore.get();
@@ -197,14 +197,13 @@ export function QuickModelDialog({
     setIssue(null);
     setRejected(false);
   }
-  function currentView(afterCreate = false) {
+  function currentView(expectedEpoch = epoch) {
     const view = snapshotStore.get();
     if (
       !active.current ||
       !view ||
       accountScope(view.account) !== owner.account ||
-      (view.securityEpoch !== epoch &&
-        !(afterCreate && BigInt(view.securityEpoch) === BigInt(epoch) + 1n)) ||
+      view.securityEpoch !== expectedEpoch ||
       view.models.persistenceHealth !== "ready" ||
       !supportsCustomProviders({
         management: view.capabilities.customProviderManagement,
@@ -266,10 +265,7 @@ export function QuickModelDialog({
     if (!name) return report("modelId", "settings.model_form_error.model_id");
     if (new TextEncoder().encode(name).length > 256)
       return report("modelId", "quick_model.long_id");
-    const before = currentView()?.models.customProviders.map(
-      (source) => source.id,
-    );
-    if (!before) {
+    if (!currentView()) {
       setStage("review");
       return;
     }
@@ -298,28 +294,24 @@ export function QuickModelDialog({
             model,
           });
       apiKey.current.value = "";
-      const accepted = await request;
+      const receipt = await request;
       if (!active.current) return;
-      if (!accepted) {
+      // Only an accepted create names a source.
+      if (!receipt.provider) {
         setRejected(true);
         setStage("draft");
         return;
       }
-      const after = currentView(true);
-      const next =
-        after &&
-        createdModelTarget(new Set(before), after.models, {
-          provider: preset?.id ?? null,
-          protocol,
-          endpoint: destination,
-          modelId: name,
-        });
-      if (!after || !next) {
+      // The view must be in the epoch the Host answered in. One that moved
+      // since is another change: it asks for a review, in the epoch shown.
+      if (!currentView(receipt.securityEpoch)) {
+        const shown = snapshotStore.get();
+        if (shown) setEpoch(shown.securityEpoch);
         setStage("review");
         return;
       }
-      setEpoch(after.securityEpoch);
-      setTarget(next);
+      setEpoch(receipt.securityEpoch);
+      setTarget({ ...receipt.provider, modelId: name });
       setStage("queued");
     } catch (e) {
       if (apiKey.current) apiKey.current.value = "";
