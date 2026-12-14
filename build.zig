@@ -275,6 +275,36 @@ pub fn build(b: *std.Build) void {
     const office_pipeline_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-pipeline", .root_module = office_pipeline_cases }));
     office_pipeline_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
     b.step("test-office-pipeline", "Run canonical Core and Product Office event pipeline qualification").dependOn(&office_pipeline_tests.step);
+    // A Task's Office request with real Core, a local provider and the real
+    // component installer (the real installation needs METAWORK_OFFICE_INPUT_DIR).
+    const office_request_component = b.createModule(.{
+        .root_source_file = b.path("src/app/office_component.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = true,
+    });
+    for ([_][]const u8{ "metawork_product_office_component", "metawork_log_contract", "metawork_http_transport", "office_input_lock" }) |name|
+        office_request_component.addImport(name, existingImport(test_modules.app, name));
+    if (test_modules.app.resolved_target.?.result.os.tag == .macos)
+        office_request_component.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
+    const office_request_options = b.addOptions();
+    office_request_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office request fixture"));
+    office_request_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_request.mjs"));
+    const office_request_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/office_request_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    office_request_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    office_request_cases.addImport("app_office_component", office_request_component);
+    office_request_cases.addImport("office_input_lock", existingImport(test_modules.app, "office_input_lock"));
+    office_request_cases.addImport("metawork_product_office_component", existingImport(test_modules.app, "metawork_product_office_component"));
+    office_request_cases.addOptions("office_request_options", office_request_options);
+    const office_request_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-request", .root_module = office_request_cases }));
+    office_request_tests.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
+    b.step("test-office-request", "Run a Task's Office request through real Core, a local provider and the component installer").dependOn(&office_request_tests.step);
+    artifacts.tests.step.dependOn(&office_request_tests.step);
     const skill_resource_tests = b.addRunArtifact(b.addTest(.{
         .name = "metawork-skill-resource-context",
         .root_module = office_pipeline_cases,
