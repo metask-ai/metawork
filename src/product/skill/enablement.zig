@@ -3,8 +3,10 @@
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
+/// Transition: schema 1 stores, read once and carried over.
+const office_preferences_v1 = @import("office_preferences_v1.zig");
 
-pub const schema_version: u8 = 1;
+pub const schema_version: u8 = 2;
 pub const file_name = "skill-enablement.json";
 pub const max_store_bytes: usize = 512 * 1024;
 
@@ -466,7 +468,7 @@ pub fn decode(
     else
         error.StoreCorrupt;
     defer parsed.deinit();
-    if (parsed.value.schema != schema_version or
+    if ((parsed.value.schema != schema_version and parsed.value.schema != office_preferences_v1.schema) or
         parsed.value.last_revision == 0 or
         parsed.value.user.policy_revision == 0 or
         parsed.value.user.policy_revision > parsed.value.last_revision)
@@ -508,6 +510,8 @@ pub fn decode(
             if (findPolicyKey(policy.disabled_override_skill_policy_keys.items, key) != null)
                 return error.StoreCorrupt;
     }
+    if (parsed.value.schema == office_preferences_v1.schema)
+        try office_preferences_v1.carryOver(allocator, &result);
     return result;
 }
 
@@ -699,16 +703,16 @@ test "Skill enablement ownership is keyed by Workspace id and a repeated id is c
     var output: [max_store_bytes]u8 = undefined;
     const encoded = try encode(&output, &store);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "workspace_epoch") == null);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"schema\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"schema\":2") != null);
     try std.testing.expect(store.retire(7));
     try std.testing.expect(!store.retire(7));
     try std.testing.expectEqual(@as(usize, 0), store.items().len);
     // Strict decode: a repeated id, an epoch field, or an unknown schema is corrupt.
-    const prefix = "{\"schema\":1,\"last_revision\":2,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[";
+    const prefix = "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[";
     inline for (.{
         prefix ++ "{\"workspace_id\":7,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]},{\"workspace_id\":7,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]}]}",
         prefix ++ "{\"workspace_id\":7,\"workspace_epoch\":3,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]}]}",
-        "{\"schema\":2,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[]}",
+        "{\"schema\":3,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[]}",
     }) |bytes| try std.testing.expectError(error.StoreCorrupt, decode(std.testing.allocator, bytes, limits));
 }
 
@@ -746,12 +750,12 @@ test "Skill enablement codec is strict and retirement removes a Workspace id" {
     try std.testing.expectEqual(@as(usize, 0), restored.items().len);
     try std.testing.expectError(error.StoreCorrupt, decode(
         std.testing.allocator,
-        "{\"schema\":1,\"last_revision\":1,\"user\":{\"selection_revision\":1,\"disabled_skill_ids\":[]},\"workspaces\":[],\"extra\":true}",
+        "{\"schema\":2,\"last_revision\":1,\"user\":{\"selection_revision\":1,\"disabled_skill_ids\":[]},\"workspaces\":[],\"extra\":true}",
         limits,
     ));
     try std.testing.expectError(error.StoreCorrupt, decode(
         std.testing.allocator,
-        "{\"schema\":1,\"workspaces\":[]}",
+        "{\"schema\":2,\"workspaces\":[]}",
         limits,
     ));
 }
@@ -844,10 +848,14 @@ test "Skill enablement file store atomically restores committed bytes" {
     var file_store = try FileStore.init(std.testing.io, absolute);
     defer file_store.deinit();
     const expected =
-        "{\"schema\":1,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]}]}";
+        "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]}]}";
     try file_store.commit(expected);
     const restored = (try file_store.loadAlloc(std.testing.allocator)) orelse
         return error.TestExpectedEqual;
     defer std.testing.allocator.free(restored);
     try std.testing.expectEqualStrings(expected, restored);
+}
+
+test {
+    _ = office_preferences_v1;
 }

@@ -424,6 +424,7 @@ pub const State = struct {
                 .unavailable;
         if (configuration.enablement.restore_failed)
             enablement_health = .read_failed;
+        var enablement_abandoned = false;
         var enablement_store = if (enablement_health == .ready and
             configuration.enablement.restored_bytes != null)
             enablement.decode(
@@ -433,6 +434,7 @@ pub const State = struct {
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => abandoned: {
+                    enablement_abandoned = true;
                     if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
                     var empty = try enablement.Store.init(
                         allocator,
@@ -457,6 +459,18 @@ pub const State = struct {
         else
             try enablement.Store.init(allocator, enablement_limits);
         errdefer enablement_store.deinit();
+        // A store read in an earlier schema is written back once in the
+        // current one, so the old schema stops being read at the next start.
+        if (enablement_health == .ready and !enablement_abandoned and configuration.enablement.restored_bytes != null) {
+            const output = try allocator.alloc(u8, enablement.max_store_bytes);
+            defer allocator.free(output);
+            const bytes = try enablement.encode(output, &enablement_store);
+            if (!std.mem.eql(u8, bytes, configuration.enablement.restored_bytes.?))
+                configuration.enablement.file_store.?.commit(bytes) catch |err| {
+                    log.storageHealthChanged(configuration.log_sink, .skills, enablement_health, .write_failed, log.storageFailureOrigin(err));
+                    enablement_health = .write_failed;
+                };
+        }
         return .{
             .inventory = if (transactions == null) inventory else null,
             .transactions = transactions,
@@ -542,6 +556,35 @@ test "undecodable persisted Skill records are abandoned without recovery" {
     );
     defer restored_enablement.deinit();
     try std.testing.expectEqual(@as(usize, 0), restored_enablement.items().len);
+}
+
+test "an enablement store read in an earlier schema is written back once in the current one" {
+    const Fixture = struct {
+        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
+    };
+    var storage = std.testing.tmpDir(.{});
+    defer storage.cleanup();
+    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+    const earlier = "{\"schema\":1,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[]}";
+    const current = "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[]}";
+    try file_store.commit(earlier);
+    var records: log.testing.Records = .{};
+    for ([_][]const u8{ earlier, current }) |restored| {
+        var value = try State.init(std.testing.io, std.testing.allocator, .{
+            .log_sink = records.sink(),
+            .enablement = .{ .file_store = &file_store, .restored_bytes = restored },
+        }, .{
+            .max_assets = 4,
+            .max_policy_key_bytes = 64,
+        });
+        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
+        try std.testing.expect(!value.enablement_store.isUserEnabled("review"));
+        const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
+        defer std.testing.allocator.free(bytes);
+        try std.testing.expectEqualStrings(current, bytes);
+    }
+    try std.testing.expectEqual(0, records.count);
 }
 
 test "failed abandoned management replacement remains corrupt" {

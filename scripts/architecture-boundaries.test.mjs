@@ -5634,6 +5634,60 @@ test("an installed distribution runs as the Bundle ID its installer and signatur
   );
 });
 
+const officePreferencesV1 = "src/product/skill/office_preferences_v1.zig";
+const skillEnablementPersistence = [
+  "src/product/skill/enablement.zig",
+  "src/product/skill/state.zig",
+];
+
+/**
+ * The Office Skill preference carry-over (docs/transition-compatibility.md):
+ * only the enablement codec imports it, and the files that persist Skill
+ * enablement do not spell the former Office Skill keys themselves.
+ */
+function officePreferencesV1Violations(file, source) {
+  const violations = [];
+  if (
+    file !== "src/product/skill/enablement.zig" &&
+    file !== officePreferencesV1 &&
+    /@import\("[^"]*office_preferences_v1\.zig"\)/.test(source)
+  )
+    violations.push(`${file} imports ${officePreferencesV1}`);
+  if (
+    skillEnablementPersistence.includes(file) &&
+    /"(?:docx|pptx|xlsx)"/.test(source)
+  )
+    violations.push(`${file} names a former Office Skill key`);
+  return violations;
+}
+
+test("the Office Skill preference carry-over stays in its transition module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(
+      officePreferencesV1Violations(file, read(file)),
+      [],
+      `${file} may not reach ${officePreferencesV1}`,
+    );
+  assert.ok(existsSync(new URL(officePreferencesV1, root)));
+  const codec = read("src/product/skill/enablement.zig");
+  assert.match(codec, /@import\("office_preferences_v1\.zig"\)/);
+  assert.match(codec, /office_preferences_v1\.carryOver\(allocator, &result\)/);
+  assert.doesNotMatch(codec, /schema != 1\b|schema == 1\b/);
+  for (const [file, source] of [
+    [
+      "src/product/skill/runtime.zig",
+      'const v1 = @import("office_preferences_v1.zig");',
+    ],
+    ["src/product/skill/state.zig", 'const former = "docx";'],
+    ["src/product/skill/enablement.zig", '_ = findPolicyKey(keys, "xlsx");'],
+  ])
+    assert.notDeepEqual(
+      officePreferencesV1Violations(file, source),
+      [],
+      `the carry-over rule must reject ${source} in ${file}`,
+    );
+});
+
 const legacyHandoffImport = "src/product/drafts/legacy_handoff_import.zig";
 
 /**
