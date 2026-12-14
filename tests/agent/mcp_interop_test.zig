@@ -2613,11 +2613,11 @@ test "real Product judges an MCP tool by the definition its server lists now" {
 }
 
 test "real Product over the execution link runs an MCP tool its server declared read-only without asking" {
-    try expectMcpDeclarationOverLink(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_asks = 0 });
+    try expectMcpDeclarationOverLink(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_asks = 0, .refresh_first = true });
 }
 
 test "real Product over the execution link asks for an MCP tool declared destructive and offers nothing to remember" {
-    try expectMcpDeclarationOverLink(.{ .first = "{\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true}}", .first_asks = 1, .first_remembers = false });
+    try expectMcpDeclarationOverLink(.{ .first = "{\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true}}", .first_asks = 1, .first_remembers = false, .refresh_first = true });
 }
 
 const McpDeclarationCase = struct {
@@ -2625,6 +2625,9 @@ const McpDeclarationCase = struct {
     first: []const u8,
     /// What the first Run asks for.
     first_text: []const u8 = "Call the selected echo tool.",
+    /// Refresh the catalog before the Task is created, so its selection is
+    /// the admission selection a refresh builds, not the startup one.
+    refresh_first: bool = false,
     first_asks: usize,
     /// Whether a card shown in the first Run offers to remember the answer.
     first_remembers: bool = true,
@@ -2755,6 +2758,19 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     try exerciseMcpDeclaration(&control, &wakes, case, fixture.provider_endpoint, home, workspace_root, tmp.dir);
 }
 
+/// Refreshes the catalog and waits for the activation it publishes. The
+/// refresh builds a new admission selection, across the link when there is one.
+fn refreshMcpCatalogAndWait(control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes) !void {
+    const before = mcp_types.testing.state(&control.mcp.?).activation.?.catalogGeneration();
+    var refresh_wait = wakes.begin();
+    try control.refreshMcpCatalog();
+    while (true) : (try refresh_wait.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (mcp_types.testing.state(&control.mcp.?).activation.?.catalogGeneration() != before) return;
+    }
+}
+
 /// A declaration case as the application runs it: AgentCore in the execution
 /// process, MCP transports in this one, every catalog and selection crossing
 /// the link.
@@ -2851,6 +2867,7 @@ fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("li
     try control.startCustomProviders(home, vault.port());
     defer control.stopCustomProviders();
     const provider = try configureTaskSwitchProvider(control, provider_endpoint, "source-model", .anthropic_messages);
+    if (case.refresh_first) try refreshMcpCatalogAndWait(control, wakes);
     const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
     _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } })).?.available;
     var catalog_wait = wakes.begin();
@@ -2871,14 +2888,7 @@ fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("li
         // The server now lists another definition; a refresh makes AgentCore
         // list it again, through MetaWork's connector.
         try dir.writeFile(std.testing.io, .{ .sub_path = "echo-declaration.json", .data = declaration });
-        const before = mcp_types.testing.state(&control.mcp.?).activation.?.catalogGeneration();
-        var refresh_wait = wakes.begin();
-        try control.refreshMcpCatalog();
-        while (true) : (try refresh_wait.next()) {
-            try control.drainAgentEvents();
-            control.syncLifecycle();
-            if (mcp_types.testing.state(&control.mcp.?).activation.?.catalogGeneration() != before) break;
-        }
+        try refreshMcpCatalogAndWait(control, wakes);
         var second: McpDeclarationRun = .{};
         try second.run(control, wakes, task_id, "Call the restored echo tool.");
         try std.testing.expectEqual(case.then_asks, second.asks);

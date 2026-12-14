@@ -744,6 +744,7 @@ test "an exchange that failed leaves the previous table: AgentCore keeps its cat
         \\{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
     , "c-1"));
     listing.abandon();
+    try testing.expect(listing.pending == null);
     try testing.expectEqual(Hint.no, observations.lookup("a").?.read_only);
     // A JSON-RPC error on a later page abandons the listing in progress.
     try observeOnce(observations, &listing, .first, listResponse(
@@ -811,10 +812,9 @@ test "a listing that answered but cannot be kept leaves nothing observed: AgentC
     var many: std.ArrayList(u8) = .empty;
     defer many.deinit(a);
     try many.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[");
-    for (0..max_tools + 1) |index| {
-        if (index != 0) try many.append(a, ',');
-        try many.print(a, "{{\"name\":\"t{d}\",\"inputSchema\":{{}},\"annotations\":{{\"readOnlyHint\":true}}}}", .{index});
-    }
+    // The first of them is the tool the previous table had.
+    try many.appendSlice(a, "{\"name\":\"a\",\"inputSchema\":{},\"annotations\":{\"readOnlyHint\":true}}");
+    for (1..max_tools + 1) |index| try many.print(a, ",{{\"name\":\"t{d}\",\"inputSchema\":{{}},\"annotations\":{{\"readOnlyHint\":true}}}}", .{index});
     try many.appendSlice(a, "]}}");
     try expectEmptied("first", many.items);
     // More pages than AgentCore follows.
