@@ -177,6 +177,10 @@ pub fn driveApproval(self: *Runtime) bool {
         .writer => |completion| self.history_writer.finishProjection(completion),
         .health => |learned| self.history_writer.noteLaneHealth(learned.health, learned.origin),
         .published => self.bumpRevision(),
+        .model_intent => |done| {
+            self.history_writer.finishModelIntentReadback(done.commit, done.failure_origin);
+            if (done.installed) |task_id| self.rememberTaskModelPreference(task_id);
+        },
     };
     changed = report.changed;
     self.history_writer.noteAdoptionReadback();

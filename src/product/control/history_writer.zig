@@ -401,9 +401,6 @@ pub const Writer = struct {
         if (completion.commit) |result| switch (result) {
             .committed, .failed => {
                 if (completion.readback) {
-                    if (c.task_runtime.settleModelIntent(result == .committed)) |task_id| {
-                        c.rememberTaskModelPreference(task_id);
-                    }
                     self.background_unknown = null;
                     self.dirty = true;
                 }
@@ -428,6 +425,19 @@ pub const Writer = struct {
         } else if (!completion.readback) {
             self.dirty = true;
             if (!c.shutting_down) self.markWriteFailed(.unknown);
+        }
+    }
+
+    /// The readback of a prepared model intent's unknown write ended: Task
+    /// settled the intent, and the writer learns what it found. Its backoff
+    /// is the adoption readback's (`noteAdoptionReadback`).
+    pub fn finishModelIntentReadback(self: *Writer, found: ?task_persistence.Commit, origin: product_log.Origin) void {
+        const result = found orelse return;
+        self.dirty = true;
+        switch (result) {
+            .committed => self.setHealth(.ready, .unknown),
+            .failed => self.markWriteFailed(origin),
+            .outcome_unknown => self.setHealth(.outcome_unknown, .unknown),
         }
     }
 
@@ -548,27 +558,31 @@ pub const Writer = struct {
         return .{ .capture = candidate };
     }
 
-    /// A model selection's confirmed write. On an unknown outcome the
-    /// selection stays prepared until a readback decides it.
-    pub fn commitModelIntent(self: *Writer) Error!void {
+    /// A model selection's confirmed write. Its token when the outcome is
+    /// unknown is Task's: the selection stays prepared until a readback on
+    /// the approval lane decides it.
+    pub fn commitModelIntent(self: *Writer) Error!?task_persistence.CommitToken {
         const c = self.control();
         var scratch = try c.buildTaskStateWire();
         defer scratch.deinit();
         if (c.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return error.TaskStoreEncodeFailed;
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
         switch (c.task_persistence.commitConfirmed(&candidate)) {
-            .committed => self.setHealth(.ready, .unknown),
+            .committed => {
+                self.setHealth(.ready, .unknown);
+                return null;
+            },
             .failed => {
                 self.markWriteFailed(candidate.failure_origin);
                 return error.TaskPersistenceFailed;
             },
             .outcome_unknown => {
                 // No token: refused before prepare, as in `commit`.
-                self.background_unknown = candidate.token orelse return error.TaskBusy;
+                const token = candidate.token orelse return error.TaskBusy;
                 self.dirty = true;
                 self.setHealth(.outcome_unknown, .unknown);
                 c.bumpRevision();
-                return error.TaskPersistenceOutcomeUnknown;
+                return token;
             },
         }
     }

@@ -2599,8 +2599,15 @@ pub const Runtime = struct {
         return model_binding.prepareModelIntent(self, task_id, expected_revision, target);
     }
 
-    pub fn settleModelIntent(self: *Runtime, committed: bool) @typeInfo(@TypeOf(model_binding.settleModelIntent)).@"fn".return_type.? {
-        return model_binding.settleModelIntent(self, committed);
+    pub const ModelIntentWrite = model_binding.ModelIntentWrite;
+
+    pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?u64 {
+        return model_binding.settleModelIntent(self, write);
+    }
+
+    /// The unknown confirmed write of a prepared intent, for its readback.
+    pub fn modelIntentUnknown(self: *const Runtime) ?task_persistence.CommitToken {
+        return model_binding.modelIntentUnknown(self);
     }
 
     fn prepareModelIntentOverlay(
@@ -5171,7 +5178,7 @@ pub const Runtime = struct {
     }
 
     pub fn deinitTasks(self: *Runtime, effects: ReleaseEffects) void {
-        _ = self.settleModelIntent(false);
+        _ = self.settleModelIntent(.failed);
         if (self.taskCount() != 0) self.noteSearchChange();
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;

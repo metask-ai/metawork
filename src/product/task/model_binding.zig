@@ -10,6 +10,7 @@ const models_contract = @import("metawork_product_models_contract");
 const log = @import("metawork_log_contract");
 const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
+const task_persistence = @import("product_task_persistence");
 const task_execution = @import("product_task_execution");
 const owned_task_execution = @import("product_task_execution_binding");
 const protocol = @import("protocol.zig");
@@ -37,6 +38,9 @@ pub const PreparedModelIntent = struct {
     task: *task_state.Task,
     previous: ?task_state.ModelIntent,
     active: bool = true,
+    /// The confirmed write's token when its outcome is unknown: the intent
+    /// stays prepared until a readback on the approval lane decides it.
+    unknown: ?task_persistence.CommitToken = null,
 
     pub fn complete(self: *PreparedModelIntent) void {
         std.debug.assert(self.active);
@@ -97,17 +101,42 @@ pub fn prepareModelIntent(
     return prepared.task.durable.model_intent.?.revision;
 }
 
+/// What the history writer's confirmed write of a prepared intent came to.
+pub const ModelIntentWrite = union(enum) {
+    committed,
+    failed,
+    /// Its outcome is unknown: the intent stays prepared, frozen, until a
+    /// readback of this token decides it (§1.5).
+    unknown: task_persistence.CommitToken,
+};
+
 /// Only confirmed history makes the new preference available to callers.
-pub fn settleModelIntent(self: *Runtime, committed: bool) ?u64 {
+/// The Task whose intent was installed, or null.
+pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?u64 {
     var pending = self.pending_model_intent orelse return null;
-    self.pending_model_intent = null;
-    if (!committed) {
-        pending.rollback();
-        return null;
+    switch (write) {
+        .committed => {},
+        .failed => {
+            self.pending_model_intent = null;
+            pending.rollback();
+            return null;
+        },
+        .unknown => |token| {
+            std.debug.assert(pending.unknown == null);
+            self.pending_model_intent.?.unknown = token;
+            return null;
+        },
     }
+    self.pending_model_intent = null;
     const task_id = pending.task.durable.id;
     pending.complete();
     return task_id;
+}
+
+/// The unknown confirmed write of the prepared intent, for its readback.
+pub fn modelIntentUnknown(self: *const Runtime) ?task_persistence.CommitToken {
+    const pending = self.pending_model_intent orelse return null;
+    return pending.unknown;
 }
 
 pub fn prepareModelIntentOverlay(

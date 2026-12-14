@@ -5942,19 +5942,21 @@ pub const Runtime = struct {
         const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target);
         var rollback = true;
         defer if (rollback) {
-            _ = self.task_runtime.settleModelIntent(false);
+            _ = self.task_runtime.settleModelIntent(.failed);
         };
         switch (gate) {
             .not_configured => {},
             .unavailable => return error.TaskPersistenceUnavailable,
-            .open => self.history_writer.commitModelIntent() catch |err| {
-                // An unknown outcome keeps the prepared intent for the readback.
-                if (err == error.TaskPersistenceOutcomeUnknown) rollback = false;
-                return err;
+            .open => if (try self.history_writer.commitModelIntent()) |token| {
+                // An unknown outcome keeps the prepared intent, with its
+                // token, for the readback.
+                rollback = false;
+                _ = self.task_runtime.settleModelIntent(.{ .unknown = token });
+                return error.TaskPersistenceOutcomeUnknown;
             },
             .busy, .outcome_unknown => unreachable,
         }
-        const settled_task_id = self.task_runtime.settleModelIntent(true).?;
+        const settled_task_id = self.task_runtime.settleModelIntent(.committed).?;
         std.debug.assert(settled_task_id == task_id);
         rollback = false;
         self.rememberTaskModelPreference(task_id);
@@ -17994,16 +17996,16 @@ test "Task model selection unknown commit resolves the original candidate before
         try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model-2")));
         try std.testing.expect(task.model_intent_prepared);
         try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
-        const witness = control.history_writer.background_unknown.?;
+        const witness = control.task_runtime.modelIntentUnknown().?;
         const digest = std.crypto.hash.sha2.Sha256.hash;
         var original_digest: [32]u8 = undefined;
         digest(&witness, &original_digest, .{});
         try std.testing.expectError(error.TaskBusy, control.selectTaskModel(3, testTaskModelSelectionInput(&control, 1, "fixture-model")));
         try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.runTask(3, .{ .text = "must not use an unconfirmed selection" }));
         try control.renameTask(3, "later title");
-        try std.testing.expectEqualSlices(u8, &witness, &control.history_writer.background_unknown.?);
+        try std.testing.expectEqualSlices(u8, &witness, &control.task_runtime.modelIntentUnknown().?);
         var retained_digest: [32]u8 = undefined;
-        digest(&control.history_writer.background_unknown.?, &retained_digest, .{});
+        digest(&control.task_runtime.modelIntentUnknown().?, &retained_digest, .{});
         try std.testing.expectEqualSlices(u8, &original_digest, &retained_digest);
         var snapshot_bytes: [16 * 1024]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&snapshot_bytes), "\"state\":\"outcome_unknown\"") != null);
@@ -18012,7 +18014,7 @@ test "Task model selection unknown commit resolves the original candidate before
         try settleTestHistoryWriter(&control);
         try std.testing.expectEqual(@as(usize, 1), history.resolutions);
         try std.testing.expect(task.model_intent_prepared);
-        try std.testing.expectEqualSlices(u8, &witness, &control.history_writer.background_unknown.?);
+        try std.testing.expectEqualSlices(u8, &witness, &control.task_runtime.modelIntentUnknown().?);
         history.result = .committed;
         history.resolution_result = resolution;
         try std.testing.expectEqual(PersistenceRecoveryOutcome.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));

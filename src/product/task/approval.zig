@@ -14,6 +14,7 @@ const task_execution = @import("product_task_execution");
 const checkpoint_store = @import("product_task_checkpoint_store");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const recovery_runtime = @import("recovery_runtime.zig");
+const model_binding = @import("model_binding.zig");
 const runtime = @import("runtime.zig");
 const protocol = @import("protocol.zig");
 const Runtime = runtime.Runtime;
@@ -41,12 +42,14 @@ pub const ApprovalJobRecipient = union(enum) {
     recovery: struct { task_id: u64, attempt_id: u64 },
     history_projection,
     checkpoint_retirement,
+    /// The readback of a prepared model intent's unknown confirmed write.
+    model_intent,
 
     pub fn taskId(self: ApprovalJobRecipient) ?u64 {
         return switch (self) {
             .approval => |id| id,
             .recovery => |identity| identity.task_id,
-            .history_projection, .checkpoint_retirement => null,
+            .history_projection, .checkpoint_retirement, .model_intent => null,
         };
     }
 };
@@ -173,6 +176,7 @@ pub fn approvalHistoryWorkerActive(self: *const Runtime) bool {
 
 pub fn approvalHistoryBlocked(self: *const Runtime) bool {
     if (approvalHistoryWorkerActive(self)) return true;
+    if (model_binding.modelIntentUnknown(self) != null) return true;
     for (self.tasks) |entry| if (entry) |task| {
         if (task.approval_change) |change| if (change.phase == .outcome_unknown) return true;
         if (task.runtime.restore_job) |job| if (job.binding_commit != .not_started) return true;
@@ -668,6 +672,10 @@ pub fn queueTaskHistoryReadback(self: *Runtime, capability: task_persistence.Cap
         if (change.phase == .outcome_unknown)
             return queueApprovalResolution(self, task.durable.id, capability, executor, notifier);
     };
+    if (model_binding.modelIntentUnknown(self)) |token| {
+        if (approvalHistoryWorkerActive(self)) return error.TaskBusy;
+        return queueApprovalHistoryWork(self, .model_intent, .{ .resolution = token }, capability, executor, notifier);
+    }
     return error.ApprovalUnavailable;
 }
 
@@ -694,6 +702,13 @@ pub const LaneEvent = union(enum) {
     health: struct { health: ApprovalHistoryHealth, origin: task_persistence.FailureOrigin },
     /// A confirmed mode is installed and admission reopened.
     published,
+    /// The readback of a model intent's unknown write: what it found (null:
+    /// it did not run), and the Task whose intent it installed.
+    model_intent: struct {
+        commit: ?DurableCommit,
+        installed: ?u64 = null,
+        failure_origin: task_persistence.FailureOrigin = .unknown,
+    },
 };
 
 pub const LaneReport = struct {
@@ -726,6 +741,23 @@ pub fn reapApprovalJobs(self: *Runtime, retirement: Retirement) LaneReport {
             .checkpoint_retirement => {
                 slot.job.deinit();
                 entry.* = null;
+                continue;
+            },
+            .model_intent => {
+                const commit: ?DurableCommit = if (slot.job.outcome == .history) slot.job.outcome.history else null;
+                const origin = slot.job.historyFailureOrigin();
+                slot.job.deinit();
+                entry.* = null;
+                // Task's own write: it settles the intent once the readback
+                // decides. The writer learns the store's health and Models
+                // remembers the preference.
+                const installed = if (commit) |result| switch (result) {
+                    .committed => model_binding.settleModelIntent(self, .committed),
+                    .failed => model_binding.settleModelIntent(self, .failed),
+                    .outcome_unknown => null,
+                } else null;
+                report.add(.{ .model_intent = .{ .commit = commit, .installed = installed, .failure_origin = origin } });
+                report.changed = true;
                 continue;
             },
             .history_projection => {
