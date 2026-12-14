@@ -624,3 +624,82 @@ test("an edit accepted after a new generation began still brings back the queued
     assert.equal(composerInput().value, "Queued first\n\nQueued second"),
   );
 });
+
+// D9: an answer of an older generation ends in it. It shows nothing and
+// reads no view in the new one (the new generation reset the feedback it
+// began), and a lost resend asks no receipt there.
+
+/** Connects generation "2" and reads the views it asks for. */
+async function newGeneration(app) {
+  await app.connect("2");
+  await app.viewsRead();
+  return app.refreshes.length;
+}
+
+test("a compaction answered in a newer generation reads no view", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(task) {
+      task.runs = [finishedRun()];
+      task.compactBlocker = null;
+    },
+  });
+  await compact();
+  await waitFor(() => assert.equal(app.named(command.compact).length, 1));
+  const views = await newGeneration(app);
+  await app.answer(command.compact, {
+    accepted: false,
+    taskId: "3",
+    operationId: null,
+    reason: "task_busy",
+  });
+  assert.equal(app.refreshes.length, views);
+  assert.equal(notices(t("mutation.reason.task_busy")), 0);
+});
+
+test("a resend whose answer is lost in a newer generation asks no receipt and reads no view", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.inputSubmissions = [failedInput()]),
+  });
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("input.retry_original") }),
+  );
+  await waitFor(() => assert.equal(app.named(command.retryInput).length, 1));
+  const views = await newGeneration(app);
+  await app.fail(command.retryInput, new Error("lost"));
+  assert.equal(app.receiptReads.length, 0);
+  assert.equal(app.refreshes.length, views);
+  assert.equal(notices(t("feedback.unconfirmed")), 0);
+});
+
+test("a discard answered in a newer generation reads no view", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.inputSubmissions = [failedInput()]),
+  });
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("input.discard_retry") }),
+  );
+  await waitFor(() =>
+    assert.equal(app.named(command.discardInputRetry).length, 1),
+  );
+  const views = await newGeneration(app);
+  await app.answer(command.discardInputRetry, { discarded: true });
+  assert.equal(app.refreshes.length, views);
+});
+
+test("a Session close retry answered in a newer generation reads no view", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.sessionCloseRetryAvailable = true),
+  });
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: t("input.retry_session_close"),
+    }),
+  );
+  await waitFor(() =>
+    assert.equal(app.named(command.retrySessionClose).length, 1),
+  );
+  const views = await newGeneration(app);
+  await app.answer(command.retrySessionClose, { accepted: false });
+  assert.equal(app.refreshes.length, views);
+  assert.equal(notices(t("input.session_close_failed")), 0);
+});

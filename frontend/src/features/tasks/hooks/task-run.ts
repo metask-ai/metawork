@@ -5,6 +5,7 @@ import type {
   FileTarget,
   MediaTarget,
   SendInputReason,
+  SendInputResult,
   TaskCompactReason,
   TaskView,
 } from "../../../contracts/contracts.ts";
@@ -120,8 +121,12 @@ export function useTaskRun(input: TaskRunInput) {
     refresh: refreshSnapshot,
   } = useHostSession();
   // A Task's operations hold `task:<id>` (plan §6, D4), one at a time
-  // whichever feature starts them; the compaction is the Run's.
+  // whichever feature starts them; the compaction is the Run's. Each Host
+  // request goes through `request`: an answer of an older generation ends
+  // there (D9), reading no view and showing nothing, while the key is held
+  // through the view the command waits for, as before.
   const taskOperation = useHostCommand({ exclusive: true });
+  const request = useHostCommand();
   const [inputRetryActions] = useState(() => new Set<string>());
   const [taskReadingMemory] = useState(createTaskReadingMemory);
   useEffect(() => {
@@ -214,24 +219,33 @@ export function useTaskRun(input: TaskRunInput) {
     const audience = { scope: "task" as const, taskId };
     const token = feedback.begin(`input-retry:${key}`, audience);
     const operationId = newOperationId();
+    let current = true;
     try {
-      if (discard) {
-        await client.tasks.discardInputRetry(taskId, original);
-        feedback.settle(token, null);
-      } else {
-        const result = await client.tasks.retryInput(
-          taskId,
-          original,
-          operationId,
-        );
+      const outcome = await request.run<SendInputResult | boolean>(() =>
+        discard
+          ? client.tasks.discardInputRetry(taskId, original)
+          : client.tasks.retryInput(taskId, original, operationId),
+      );
+      if (outcome.kind === "stale") {
+        current = false;
+        return;
+      }
+      if (outcome.kind === "settled") {
+        const result = outcome.value;
         feedback.settle(
           token,
-          result.outcome === "accepted"
+          typeof result === "boolean" || result.outcome === "accepted"
             ? null
             : attentionStatus(mutationReasonMessageId(result.reason), audience),
         );
+        return;
       }
-    } catch {
+      // Not sent: the session became unavailable after the render that
+      // asked. What began ends, with nothing to show.
+      if (outcome.kind !== "failed") {
+        feedback.settle(token, null);
+        return;
+      }
       const observed = discard
         ? false
         : await client
@@ -261,7 +275,7 @@ export function useTaskRun(input: TaskRunInput) {
       );
     } finally {
       inputRetryActions.delete(key);
-      await refreshSnapshot().catch(() => undefined);
+      if (current) await refreshSnapshot().catch(() => undefined);
     }
   }
   // The messages the user had queued behind the turns an edit replaces never
@@ -322,21 +336,28 @@ export function useTaskRun(input: TaskRunInput) {
     inputRetryActions.add(key);
     const audience = { scope: "task" as const, taskId };
     const token = feedback.begin(key, audience);
+    let current = true;
     try {
-      const accepted = await client.tasks.retrySessionClose(
-        taskId,
-        bindingEpoch,
+      const outcome = await request.run(() =>
+        client.tasks.retrySessionClose(taskId, bindingEpoch),
       );
+      if (outcome.kind === "stale") {
+        current = false;
+        return;
+      }
       feedback.settle(
         token,
-        accepted
-          ? null
-          : attentionStatus("input.session_close_failed", audience),
+        outcome.kind === "settled"
+          ? outcome.value
+            ? null
+            : attentionStatus("input.session_close_failed", audience)
+          : outcome.kind === "failed"
+            ? attentionStatus("feedback.unconfirmed", audience)
+            : // Not sent: what began ends, with nothing to show.
+              null,
       );
-    } catch {
-      feedback.settle(token, attentionStatus("feedback.unconfirmed", audience));
     } finally {
-      await refreshSnapshot().catch(() => undefined);
+      if (current) await refreshSnapshot().catch(() => undefined);
       inputRetryActions.delete(key);
     }
   }
@@ -349,8 +370,7 @@ export function useTaskRun(input: TaskRunInput) {
     )
       return;
     const task = activeTask;
-    // Held under the Task's key; what the compaction does after its answer
-    // is as it was.
+    // Held under the Task's key through the view its answer waits for.
     await taskOperation.run(() => sendCompaction(task), {
       key: `task:${task.id}`,
     });
@@ -361,8 +381,11 @@ export function useTaskRun(input: TaskRunInput) {
       scope: "task",
       taskId,
     });
-    try {
-      const result = await client.tasks.compact(taskId, task.binding.epoch);
+    const outcome = await request.run(() =>
+      client.tasks.compact(taskId, task.binding.epoch),
+    );
+    if (outcome.kind === "settled") {
+      const result = outcome.value;
       if (!result.accepted) {
         await refreshSnapshot().catch(() => undefined);
         feedback.settle(
@@ -374,7 +397,12 @@ export function useTaskRun(input: TaskRunInput) {
         );
         return;
       }
-    } catch (error) {
+      feedback.settle(token, null);
+      await refreshCommittedView();
+      return;
+    }
+    if (outcome.kind === "failed") {
+      const error = outcome.error;
       if (error instanceof BridgeCommandTimeoutError) {
         feedback.settle(
           token,
@@ -403,8 +431,10 @@ export function useTaskRun(input: TaskRunInput) {
       );
       return;
     }
-    feedback.settle(token, null);
-    await refreshCommittedView();
+    // Not sent: what began ends, with nothing to show. An answer of an older
+    // generation reads no view and settles nothing: the new generation reset
+    // the feedback it began.
+    if (outcome.kind !== "stale") feedback.settle(token, null);
   }
 
   // The acceptance hub's steps of the Run, in the hub's order. Each uses
