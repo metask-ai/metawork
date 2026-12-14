@@ -3732,10 +3732,9 @@ pub const Runtime = struct {
     }
 
     fn newTaskMetask(self: *Runtime, use: ?account_contract.Authorization.Use) execution_state.MetaskAdmission {
-        return switch (use orelse return .none) {
-            .ready => .none,
-            .wait => if (self.account_projection.view().cannot_reach) .@"unreachable" else .recovering,
-            .stop => .none,
+        return switch (self.metaskGate(use) orelse return .none) {
+            .account_wait => if (self.account_projection.view().cannot_reach) .@"unreachable" else .recovering,
+            .ready, .stop, .catalog_loading, .catalog_failed, .absent => .none,
         };
     }
 
@@ -8267,16 +8266,18 @@ pub const Runtime = struct {
     /// What one Scheduled Task binding allows now. Reads only `Use`, so the
     /// Account states behind it are mapped in one place, `Authorization.use`.
     fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Use, binding: product_schedule.ModelBinding) product_schedule.Admission {
-        const metask = std.mem.eql(u8, binding.model_ref.source_id, models_contract.metask_source_id);
-        if (metask) {
-            switch (use orelse account_contract.Authorization.Use{ .ready = 0 }) {
+        // The one composition of the Account sample and the Models answer for
+        // the account it follows; what it means for a plan is Schedule's.
+        if (std.mem.eql(u8, binding.model_ref.source_id, models_contract.metask_source_id)) {
+            if (self.metaskGate(use)) |gate| switch (gate) {
                 .stop => return .{ .hold = .signed_out },
-                .wait => return .wait,
+                .account_wait => return .wait,
+                // Without a catalog for this account its content says
+                // nothing yet; a renewal leaves the catalog as it is.
+                .catalog_loading, .catalog_failed, .absent => return .catalog_loading,
                 .ready => {},
-            }
-            // Without a catalog for this account its content says nothing
-            // yet; a renewal leaves the catalog as it is.
-            _ = self.admittedMetaskGeneration(use) orelse return .catalog_loading;
+            };
+            if (self.shutting_down) return .catalog_loading;
         }
         return switch (self.custom_providers.lookup(binding.model_ref, .{ .route = .{ .source_generation = binding.source_generation, .protocol = binding.protocol } })) {
             .not_ready => .catalog_loading,
