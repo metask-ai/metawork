@@ -477,7 +477,10 @@ pub fn metaskInput(task: *const task_state.Task, authority: ProjectionAuthority)
     if (!uses_metask) return .{};
     return switch (authority.metask_gate orelse return .{}) {
         .account_wait => |epoch| .{ .blocker = .metask_authorization_recovering, .recovery_epoch = epoch },
-        .stop, .absent => .{ .blocker = .metask_authorization_required },
+        .stop => .{ .blocker = .metask_authorization_required },
+        // Account has a login and Models has not followed it yet: the
+        // catalog for it is on its way, as every consumer of the pair says.
+        .absent => .{ .blocker = .models_catalog_loading },
         .ready => .{},
         .catalog_loading => .{ .blocker = .models_catalog_loading },
         .catalog_failed => .{ .blocker = .models_catalog_failed },

@@ -9853,7 +9853,7 @@ test "Product ownership: a Metask message's reason by gate is pinned (S6 table)"
         .{ .gate = .catalog_loading, .blocker = .models_catalog_loading },
         .{ .gate = .catalog_failed, .blocker = .models_catalog_failed },
         .{ .gate = .stop, .blocker = .metask_authorization_required },
-        .{ .gate = .absent, .blocker = .metask_authorization_required },
+        .{ .gate = .absent, .blocker = .models_catalog_loading },
         .{ .gate = null, .blocker = null },
     };
     var task = testModelIntentTask();
