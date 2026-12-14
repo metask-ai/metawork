@@ -1298,6 +1298,18 @@ test("a step handed over by review reads as the reviewer's concern, whoever then
     { state: "denied", review: failed("state_changed") },
     { state: "denied", review: failed("input_changed") },
     { state: "denied", review: failed(null) },
+    // A decision with no cause under a person's answer: a shape the decoder
+    // accepts though no path writes it today. Still the reviewer's words.
+    {
+      state: "denied",
+      review: {
+        outcome: "deny",
+        cause: null,
+        reason: "Writes outside.",
+        durationMs: "800",
+        usage,
+      },
+    },
     {
       state: "allowed_always",
       review: {
@@ -1331,6 +1343,7 @@ test("a step handed over by review reads as the reviewer's concern, whoever then
         "Bash did not run because you denied permission.Permission settings changed, so this review no longer counted.Reviewed in 0.5s · cost unknown",
         "Bash did not run because you denied permission.Automatic review hadn't yet considered your new instructions.Reviewed in 0.5s · cost unknown",
         "Bash did not run because you denied permission.Automatic review reached no decision.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Review's concern: Writes outside.Reviewed in 0.8s · 1.2K tokens",
       ],
       "You allowed 2",
       [
@@ -1345,6 +1358,7 @@ test("a step handed over by review reads as the reviewer's concern, whoever then
         "你拒绝了授权，本次 Bash 未执行。授权设置变了，这次审核不再作数。审核用时 0.5 秒 · 花费未知",
         "你拒绝了授权，本次 Bash 未执行。自动审核当时还没考虑你的新指令。审核用时 0.5 秒 · 花费未知",
         "你拒绝了授权，本次 Bash 未执行。自动审核没有给出结论。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。审核意见：Writes outside.审核用时 0.8 秒 · 1200 tokens",
       ],
       "你允许了 2 项",
       [
