@@ -263,7 +263,6 @@ pub fn build(b: *std.Build) void {
     office_pipeline_options.addOptionPath("component_host", office_host.getEmittedBin());
     office_pipeline_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office pipeline fixture"));
     office_pipeline_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_pipeline.mjs"));
-    office_pipeline_options.addOption([]const u8, "office_archive", b.pathFromRoot("src/app/office-skills.tar.gz"));
     const office_pipeline_cases = b.createModule(.{
         .root_source_file = b.path("tests/integration/lifecycle/office_pipeline_test.zig"),
         .target = test_modules.app.resolved_target,
