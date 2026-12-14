@@ -97,7 +97,7 @@
 - `app.zon` 的 `.resources` 加一条 `{ .path = "src/product/skill/builtin/office/SKILL.md", .target = "skills/office/SKILL.md" }`，不限平台。Native SDK 的 `native package` 复制资源：macOS 到 `Contents/Resources/skills/office/SKILL.md`，Windows 到 stage 的 `resources/skills/office/SKILL.md`，NSIS 装到 `<INSTDIR>\app\resources\skills\office\SKILL.md`（与 `app\bin\metawork.exe` 同级）。现有资源都限 macOS，这是第一条两平台都带的资源；Windows 的图标是 `package-windows.mjs:514-515` 手工放的，这条不用手工放。`native check --strict` 会检查资源来源（SDK `manifest.zig:725-735`），只有一个文件，不涉及目录复制。
 - 开发构建：`build.zig` 用 `addInstallDirectory` 把 `src/product/skill/builtin` 装到 `<prefix>/Resources/skills`（macOS）或 `<prefix>/resources/skills`（Windows）。这样 `zig-out` 和 `scripts/dev.mjs` 的 `.zig-cache/development/run-*/app` 里，`<exe 目录>/../{Resources|resources}/skills` 都和正式安装一致。现在开发构建里没有这个目录。
 - 运行时：新 `src/app/office_skill_root.zig` 的 `resolve` 从可执行文件目录推出 `../Resources/skills` 或 `../resources/skills`，不跟随链接打开，要求 `office/SKILL.md` 是非空普通文件，返回 realpath。写法参照已有的 `src/app/frontend.zig:24-43`（`resolveAssetRoot`）。
-- **找不到时必须传 null**：内置根缺失或不是规范路径时，`appendBuiltin` 会把来源标为 blocked，整个目录查询失败，个人和项目 Skill 也一起丢（`src/product/skill/sources.zig:85-109`）。所以 `resolve` 失败只记 `app.office_skill_unavailable`（事件已有，`src/foundation/log/contract.zig:34`），传 null，应用照常启动，`ReadOffice` 不受影响。
+- **启动时找不到就传 null，运行中丢了只少内置 Skill**：启动时内置根缺失或不完整，`resolve` 失败只记 `app.office_skill_unavailable` 并传 null。运行中内置根打不开（macOS 上应用被移动、改名或从 DMG 替换），12-14 审查后改为：`appendBuiltin` 仍记 blocked，但 `additionalSources` 不再因此拒绝整张列表，目录查询只少掉内置 Skill，个人和项目 Skill 照常返回，不钉内置来源，每个根记一次 `skill.builtin_unavailable`；标准默认根被挡时仍拒绝部分列表。读取不受影响。
 - 不再在启动时写数据目录，也不做内容哈希发布；内置 Skill 随应用版本走，升级即替换。
 
 #### 3.1.3 旧归档怎么退役
@@ -113,10 +113,10 @@
 
 #### 3.1.4 禁用偏好怎么迁移
 - `skill-enablement.json` 升到 schema 2。schema 1 用**原来的严格规则**解码（字段、版本号、重复、重叠检查都不放宽，`enablement.zig:454-512`），然后一次性映射；Skill 状态在同次启动把结果写回 schema 2（实现时改的：只等下一次提交的话，从不改偏好的用户的文件会一直停在 schema 1，过渡代码删掉后就丢光偏好）。写回按「重新编码后与读到的字节不同」判断，不认识 schema 1，删过渡代码时保留。schema 3 及其他值仍判损坏。
-- 映射规则（沿用 #413）：
-  - 用户级：docx/pptx/xlsx 任一在禁用列表里 → `office` 禁用；三个旧键全部删掉。
-  - 工作区覆盖：任一旧键被禁用 → `office` 禁用覆盖；三个旧键**都**显式启用 → `office` 启用覆盖；其余情况不留覆盖。
-  - 已有 `office` 键时以它为准，只删旧键。
+- 映射规则（12-14 审查后改为按实际生效状态算，取代 #413 只看显式设置的规则）：
+  - 每个范围（用户级、每个工作区）先算出 docx、pptx、xlsx 在这个范围里是否生效（工作区有覆盖用覆盖，没有就用用户级），`office` 取三者的「与」。
+  - 工作区的结果和用户级一样就不留覆盖，不一样才写覆盖。例：用户级禁用 docx、某工作区只显式启用 docx，在这个工作区三者都生效，于是写 `office` 启用覆盖。
+  - 已经写着 `office` 的范围以它为准；三个旧键一律删掉。写回失败只记 `storage.rewrite_failed`，状态仍为 `ready`，下次启动再写。
 - 只能往后追加：schema 1 的解码与映射放在单独的过渡模块（例如 `src/product/skill/enablement_v1.zig`，单一入口），按 `docs/transition-compatibility.md:28-45` 登记（做什么 / 代码 / owner / 为什么需要：0.2.4–0.3.x 写 schema 1 / 删除条件 / 删除后怎么升级），加一行登记表，加守卫。先例是 MCP `migrateSchemaTwo`（`src/product/mcp/configuration.zig:4334`，登记在 `transition-compatibility.md:112-119`）。
 - 合同要改：`docs/product-architecture.md:253` 和 `docs/requirements.md:346` 现在写的是「保持唯一 schema 1、不迁移」，改成「schema 2；schema 1 按登记的过渡规则转换」。`skill-management.json` 不涉及内置 Skill，不动。
 - 不迁移的后果（为什么要迁）：旧键会一直留在文件里（键不按目录校验），以后有人导入同名的个人 Skill 会意外继承禁用状态；禁用过旧 Office Skill 的用户升级后 `office` 会默认启用。
@@ -200,7 +200,7 @@
 - **前端迁移 10**：`App.tsx` 的 `renderRunSupplement` 一处小改。
 
 ### 3.3 安装包核对
-- 新 `scripts/office-skill-assets.mjs`：`verifyOfficeSkill(resourceRoot)` 检查 `skills/office` 下恰好只有 `SKILL.md`，并与源文件逐字节相同；`skills` 下也只有 `office`。
+- 新 `scripts/office-skill-assets.mjs`：`verifyOfficeSkill(resourceRoot)` 按源目录 `src/product/skill/builtin` 的实际文件生成期望清单（12-14 审查后改，不再写死文件列表），要求安装后的 `skills` 文件集合和字节都一致，并核对 `app.zon` 把整个目录打成 `skills`、不限平台；`src/product/skill/builtin/**` 的改动也触发打包和 Windows 迁移 CI。
 - macOS：`scripts/package-macos.mjs` 的 `verifyApp`（:626-659）加一项，对 `Contents/Resources` 调用；它同时用于 `.app`（:875）和 DMG 里的应用（:764）。
 - Windows：`scripts/package-windows.mjs` 的 `verifyWindowsRuntimeStage`（:342-407）对 stage 的 `resources` 调用；NSIS 实装后的核对放在 `scripts/ci/windows-migration.ps1` 的 `Check-Installed`（:77-95），对 `$Root\app\resources` 调用。`scripts/package-windows.test.mjs`（:326-402）的 stage 夹具要带上这 4 个文件。
 - `scripts/main-package-contents.mjs`：禁止名单加 `office-skills.tar.gz`、`office_resources`；更新 :13-15 的注释（现在说压缩资源随主包）。现有对整名 `docx|xlsx|pptx` 的禁止不受影响。测试 `main-package-contents.test.mjs:22` 补两例。
@@ -283,6 +283,8 @@
 5. `test(packaging): verify the installed office Skill in each installer`：§3.3。
 6. `feat(prompts): point ReadOffice and attachments at the office Skill`：T1、T2。
 7. `docs: …`：§3.6 的段落、`transition-compatibility.md` 登记、CHANGELOG、README，以及本文件。
+
+12-14 审查后补的提交（不改写历史）：内置根运行中消失只少内置 Skill（P2）；打包核对按源目录生成清单、`app.zon` 打整个目录；启动写回失败只记日志；迁移改按实际生效状态；`<O>` 由守卫保证升版本时填上；CHANGELOG 去掉本分支删掉的三条。
 
 和初稿不同、没改的：`scripts/composer-submission.test.mjs` 的 "Built-in Word" 和 `frontend/src/contracts/__fixtures__/skill-builtin.fixture` 只是把 docx 当示例数据，不依赖实际随包的 Skill，保持不动。`validation.md` 长期证据账本里的旧 Office 实测记录是历史记录，保持不动。
 

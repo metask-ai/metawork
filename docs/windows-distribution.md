@@ -67,7 +67,7 @@ npm run package:windows -- arm64 --signing none
 
 安装包通过 Renderer 资源携带仓库根目录的 [MetaWork MIT 许可证](../LICENSE)。
 
-发布产物前，runtime stage 必须通过主包资源检查，不混入展开的 Office 资源树、Python、Node 或文档库。内置 office Skill 是安装目录 `app\resources\skills\office\SKILL.md` 这一个文件，runtime stage 检查和 NSIS 实装检查都逐字节核对它与源文件一致、目录里没有别的文件（`scripts/office-skill-assets.mjs`）；文件缺失不阻止应用启动。整包体积不设上限，也不记录基线：打包成功日志输出最终安装器的体积与 SHA-256，不与任何历史版本比较。应用自身代码的合理增长可以接受，主包不携带解释器、文档库和展开资源树才是边界，由 [`scripts/main-package-contents.mjs`](../scripts/main-package-contents.mjs) 的主包资源检查强制执行：命中即抛出，不接受任何体积数字替代，也不以单个 executable 或资源压缩量代替整包测量。已发布产物的权威体积在下载主机上，每个文件的 `content-length` 都可直接查询，仓库不维护副本。
+发布产物前，runtime stage 必须通过主包资源检查，不混入展开的 Office 资源树、Python、Node 或文档库。内置 Skill 在安装目录的 `app\resources\skills`（现在只有 `office\SKILL.md`），runtime stage 检查和 NSIS 实装检查都要求它与源目录 `src/product/skill/builtin` 的文件集合和字节一致（`scripts/office-skill-assets.mjs`）；文件缺失不阻止应用启动。整包体积不设上限，也不记录基线：打包成功日志输出最终安装器的体积与 SHA-256，不与任何历史版本比较。应用自身代码的合理增长可以接受，主包不携带解释器、文档库和展开资源树才是边界，由 [`scripts/main-package-contents.mjs`](../scripts/main-package-contents.mjs) 的主包资源检查强制执行：命中即抛出，不接受任何体积数字替代，也不以单个 executable 或资源压缩量代替整包测量。已发布产物的权威体积在下载主机上，每个文件的 `content-length` 都可直接查询，仓库不维护副本。
 
 跨平台标签、CI 打包、正式产物上传和更新清单发布见[发布流程](release.md)。
 
