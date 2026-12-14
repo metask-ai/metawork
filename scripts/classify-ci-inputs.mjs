@@ -33,6 +33,9 @@ const packagingInputs = new Set([
   "frontend/package.json",
 ]);
 
+// Installers carry this directory (app.zon) and check it file by file.
+const builtinSkillPrefix = "src/product/skill/builtin/";
+
 const windowsInputs = new Set([
   "scripts/ci/windows-migration.ps1",
   "scripts/ci/windows-migration-hooks.nsi",
@@ -50,6 +53,7 @@ export function selectsWindowsMigration(file) {
     windowsInputs.has(file) ||
     file.startsWith("packaging/windows/") ||
     file.startsWith("assets/icons/") ||
+    file.startsWith(builtinSkillPrefix) ||
     (packagingInputs.has(file) && !file.includes("macos"))
   );
 }
@@ -66,7 +70,8 @@ export function classifyChangedPaths(paths) {
       windowsInputs.has(file) ||
       packagingInputs.has(file) ||
       file.startsWith("packaging/") ||
-      file.startsWith("assets/icons/")
+      file.startsWith("assets/icons/") ||
+      file.startsWith(builtinSkillPrefix)
     ) {
       packaging.push(file);
     }
