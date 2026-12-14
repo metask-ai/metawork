@@ -343,15 +343,18 @@ const metask_gate_dispositions = struct {
         /// What choosing the Metask model for an open Task is refused with.
         /// It asks Models for the exact choice and never asks Account.
         select: ?Error,
+        /// What the Task's model menu says while its intent is Metask's:
+        /// Control's composition of the facts above.
+        menu: product_task.ModelSelectionAvailability,
     };
     const signed_in: account_contract.Authorization = .{ .available = .{ .account_id = "account-1", .generation = 1 } };
     const rows = [_]Row{
-        .{ .account = signed_in, .catalog = .ready, .gate = .{ .ready = 1 }, .schedule = .run, .new_task = null, .selection = .available, .select = null },
-        .{ .account = signed_in, .catalog = .loading, .gate = .catalog_loading, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_loading, .select = error.ModelSelectionChanged },
-        .{ .account = signed_in, .catalog = .failed, .gate = .catalog_failed, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged },
-        .{ .account = signed_in, .catalog = .absent, .gate = .absent, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged },
-        .{ .account = .{ .checking = 4 }, .catalog = .ready, .gate = .{ .account_wait = 4 }, .schedule = .wait, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null },
-        .{ .account = .signed_out, .catalog = .ready, .gate = .stop, .schedule = .hold, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null },
+        .{ .account = signed_in, .catalog = .ready, .gate = .{ .ready = 1 }, .schedule = .run, .new_task = null, .selection = .available, .select = null, .menu = .available },
+        .{ .account = signed_in, .catalog = .loading, .gate = .catalog_loading, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_loading, .select = error.ModelSelectionChanged, .menu = .catalog_loading },
+        .{ .account = signed_in, .catalog = .failed, .gate = .catalog_failed, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged, .menu = .catalog_unavailable },
+        .{ .account = signed_in, .catalog = .absent, .gate = .absent, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged, .menu = .catalog_unavailable },
+        .{ .account = .{ .checking = 4 }, .catalog = .ready, .gate = .{ .account_wait = 4 }, .schedule = .wait, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null, .menu = .available },
+        .{ .account = .signed_out, .catalog = .ready, .gate = .stop, .schedule = .hold, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null, .menu = .available },
     };
 
     /// Puts the fixture's Models into `catalog` for the Metask account.
@@ -408,6 +411,15 @@ test "Product ownership: Metask admissions by Account and Models are pinned (S6 
         else
             try control.validateNewTaskModelAdmission(selection);
         try std.testing.expectEqual(row.selection, models_aggregate.Runtime.selectionCatalogAvailability(control.custom_providers.view(), models_contract.metask_source_id));
+        // A Task whose intent is Metask's.
+        const task = control.testTask(3).?;
+        const previous_intent = task.durable.model_intent;
+        task.durable.model_intent = try product_task.testing.state_module.ModelIntent.init(std.testing.allocator, metask_model, 1);
+        defer {
+            task.durable.model_intent.?.deinit(std.testing.allocator);
+            task.durable.model_intent = previous_intent;
+        }
+        try std.testing.expectEqual(row.menu, control.taskModelSelectionAvailability(control.task_runtime.authorityQuery(3).?));
         const select = control.selectTaskModel(3, .{
             .expected_selection_revision = control.task_runtime.modelFacts(3).?.intent_revision,
             .target = metask_model,
