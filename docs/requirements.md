@@ -357,6 +357,10 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 全局搜索覆盖 Task、用户指令、完成消息和 Output 文件名；Workspace 只作为 Task 与 New task 的路径上下文，不作为独立导航结果；工具原始日志默认不进入普通搜索；
 - `en-US` 是规范产品文案和回退语言，`zh-CN` 是首个完整 locale；Host 传递 structured code 与参数，Renderer 负责本地化。
 
+#### 知识空间
+
+一级导航提供知识空间入口，可查看个人和共享分类及使用说明。知识服务未接入时，显示服务不可用和未知统计，保留当前工作台任务与草稿。空间内容、共享权限和整理结果由服务提供。新建、修改、移除、添加资料、整理、分享及对话引用仅在对应能力可用时开放。没有服务数据时不得在本地生成空间、口令、链接或成功状态。
+
 ### 5.10 MCP 服务
 
 连接器是应用级配置，独立于账号、Workspace 和当前 Task。连接器入口常驻左栏。服务只提供 Tools，传输支持 STDIO 和 Streamable HTTP，认证方式为无凭据、静态凭据或 OAuth（仅 HTTP）。协议策略 `modern_only` 和 `compat_only` 分别固定 `2026-07-28` 和 `2025-11-25`，自动协商还可使用 `2025-06-18`。legacy SSE、Resources、Prompts、Apps、Tasks 不在支持范围。

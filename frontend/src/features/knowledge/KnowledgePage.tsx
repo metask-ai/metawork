@@ -1,0 +1,836 @@
+import {
+  KnowledgeGraphPanel,
+  KnowledgeSharingPanel,
+} from "./KnowledgeDetailPanels.tsx";
+import { useState } from "react";
+import { Icon } from "../../components/ui/Icon.tsx";
+import { Dialog } from "../../components/ui/dialog.tsx";
+import { useI18n } from "../../i18n/context.ts";
+
+import "./knowledge.css";
+import {
+  knowledgeDroppedFiles,
+  type KnowledgeActions,
+  type KnowledgeMaterial,
+  type KnowledgeSpace,
+} from "./knowledge-types.ts";
+import {
+  KnowledgeFilesPanel,
+  KnowledgeWikiPanel,
+} from "./KnowledgeReaders.tsx";
+import { KnowledgeMaterialsDialog } from "./KnowledgeMaterialsDialog.tsx";
+import { KnowledgeGuide } from "./KnowledgeGuide.tsx";
+import { Menu } from "../../components/ui/menu.tsx";
+type Category = "mine" | "shared";
+
+export function KnowledgePage({
+  spaces,
+  actions = {},
+}: {
+  spaces?: readonly KnowledgeSpace[];
+  actions?: KnowledgeActions;
+}) {
+  const { t } = useI18n();
+  const available = spaces !== undefined;
+  const canCreate = available && !!actions.create;
+  const canReceive = available && !!actions.receive;
+  const [category, setCategory] = useState<Category>("mine");
+  const [currentId, setCurrentId] = useState<string | null>(null);
+  const [tab, setTab] = useState<"files" | "wiki" | "graph" | "sharing">(
+    "files",
+  );
+  const [pageTitle, setPageTitle] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [editing, setEditing] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [materialsSpaceId, setMaterialsSpaceId] = useState<string | null>(null);
+  const [organizeOnly, setOrganizeOnly] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [receiving, setReceiving] = useState(false);
+  const [shareInput, setShareInput] = useState("");
+  const [dropped, setDropped] = useState<KnowledgeMaterial[]>([]);
+  const [dropError, setDropError] = useState(false);
+  const [fileJump, setFileJump] = useState<string | null>(null);
+  const [jumpRevision, setJumpRevision] = useState(0);
+  function readFile(name: string) {
+    setFileJump(name);
+    setTab("files");
+    setJumpRevision((n) => n + 1);
+  }
+  function readWiki(title: string) {
+    setPageTitle(title);
+    setTab("wiki");
+    setJumpRevision((n) => n + 1);
+  }
+  function addShared() {
+    setShareInput("");
+    setReceiving(true);
+  }
+
+  const current = spaces?.find((space) => space.id === currentId);
+  const filtered = (spaces ?? []).filter(
+    (space) =>
+      (category !== "mine" || !space.shared) &&
+      (category !== "shared" || space.shared),
+  );
+  const contentBytes = filtered.reduce(
+    (total, space) =>
+      total +
+      space.pages.reduce(
+        (bytes, page) => bytes + new TextEncoder().encode(page.body).byteLength,
+        0,
+      ),
+    0,
+  );
+  const [guideOpen, setGuideOpen] = useState(false);
+  function openCreate() {
+    setGuideOpen(false);
+    setEditing(false);
+    setName("");
+    setDescription("");
+    setCreating(true);
+  }
+  const countFiles = (space: KnowledgeSpace) =>
+    space.files.filter((file) => file.status !== "deleted").length;
+  const fileCount = filtered.reduce(
+    (total, space) => total + countFiles(space),
+    0,
+  );
+  const pageCount = filtered.reduce(
+    (total, space) => total + space.pages.length,
+    0,
+  );
+  function selectCategory(next: Category) {
+    setCategory(next);
+    setCurrentId(null);
+    setDropError(false);
+    setPageTitle(null);
+  }
+  return (
+    <section
+      data-reader={Boolean(current)}
+      data-sidebar-collapsed={!sidebarOpen}
+      data-guide={guideOpen}
+      onDragOver={(event) => {
+        if (
+          current &&
+          !current.shared &&
+          actions.addMaterials &&
+          Array.from(event.dataTransfer.types).includes("Files")
+        ) {
+          event.preventDefault();
+          setDragging(true);
+        }
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+          setDragging(false);
+      }}
+      onDrop={async (event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        setDragging(false);
+        if (!current || current.shared || !actions.addMaterials) return;
+        setDropError(false);
+        try {
+          const items = await knowledgeDroppedFiles(event.dataTransfer);
+          if (items.length) {
+            setDropped(items);
+            setOrganizeOnly(false);
+            setMaterialsSpaceId(current.id);
+          }
+        } catch {
+          setDropError(true);
+        }
+      }}
+      className="knowledge-page"
+      aria-label={t("knowledge.title")}
+    >
+      {!current && !guideOpen && (
+        <aside className="knowledge-sidebar" inert={!sidebarOpen}>
+          <div className="knowledge-sidebar-heading">
+            <h1>{t("knowledge.title")}</h1>
+            <button
+              type="button"
+              aria-label={t("knowledge.collapse_sidebar")}
+              onClick={() => setSidebarOpen(false)}
+            >
+              <Icon name="sidebar" />
+            </button>
+          </div>
+          <nav aria-label={t("knowledge.navigation")}>
+            {(
+              [
+                ["mine", "account"],
+                ["shared", "messages"],
+              ] as const
+            ).map(([id, icon]) => (
+              <button
+                type="button"
+                key={id}
+                className="focus-ring"
+                aria-current={!current && category === id ? "page" : undefined}
+                onClick={() => selectCategory(id)}
+              >
+                <Icon name={icon} />
+                <span>{t(`knowledge.${id}`)}</span>
+                {spaces && (
+                  <small>
+                    {
+                      spaces.filter((s) => s.shared === (id === "shared"))
+                        .length
+                    }
+                  </small>
+                )}
+              </button>
+            ))}
+          </nav>
+        </aside>
+      )}
+      <div className="knowledge-content">
+        {guideOpen ? (
+          <KnowledgeGuide
+            available={available}
+            onBack={() => setGuideOpen(false)}
+            onCreate={canCreate ? openCreate : undefined}
+          />
+        ) : (
+          <>
+            {!current && !sidebarOpen && (
+              <button
+                className="knowledge-expand-sidebar"
+                aria-label={t("knowledge.expand_sidebar")}
+                onClick={() => setSidebarOpen(true)}
+              >
+                <Icon name="sidebar" />
+              </button>
+            )}
+            <header className="knowledge-header">
+              <div>
+                {current && (
+                  <button
+                    type="button"
+                    className="knowledge-back focus-ring"
+                    onClick={() => {
+                      setDropError(false);
+                      setCurrentId(null);
+                      setPageTitle(null);
+                    }}
+                  >
+                    <Icon name="arrow-left" />
+                    {t("knowledge.back")}
+                  </button>
+                )}
+                <h2
+                  aria-label={
+                    current
+                      ? `${t("knowledge.title")}——${current.name}`
+                      : t(`knowledge.${category}`)
+                  }
+                >
+                  {current
+                    ? `${t("knowledge.title")}——${current.name}`
+                    : t(`knowledge.${category}`)}
+                  {current && (
+                    <span
+                      className="knowledge-state"
+                      data-ready={current.pages.length > 0}
+                    >
+                      <i />
+                      {t(
+                        current.files.some((file) => file.status === "pending")
+                          ? "knowledge.pending"
+                          : current.pages.length
+                            ? "knowledge.ready"
+                            : "knowledge.empty_status",
+                      )}
+                    </span>
+                  )}
+                </h2>
+                {current && (
+                  <>
+                    <span className="knowledge-reader-owner">
+                      {t("knowledge.author")} · {current.owner}
+                    </span>
+                    <p>{current.description}</p>
+                  </>
+                )}
+              </div>
+              <div className="knowledge-actions">
+                {current && (
+                  <>
+                    <button
+                      type="button"
+                      className="knowledge-secondary"
+                      disabled={
+                        !actions.useInChat || current.chatEnabled !== true
+                      }
+                      onClick={() => actions.useInChat?.(current.id)}
+                    >
+                      <Icon name="messages" />
+                      {t("knowledge.add_to_chat")}
+                    </button>
+                    {!current.shared && (
+                      <>
+                        {current.files.some(
+                          (file) =>
+                            file.status === "pending" ||
+                            file.status === "deleted",
+                        ) && (
+                          <button
+                            type="button"
+                            className="knowledge-secondary"
+                            disabled={!actions.addMaterials}
+                            onClick={() => {
+                              setDropped([]);
+                              setOrganizeOnly(true);
+                              setMaterialsSpaceId(current.id);
+                            }}
+                          >
+                            {t("knowledge.start_organizing")}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="knowledge-primary"
+                          disabled={!actions.addMaterials}
+                          onClick={() => {
+                            setDropped([]);
+                            setOrganizeOnly(false);
+                            setMaterialsSpaceId(current.id);
+                          }}
+                        >
+                          <Icon name="plus" />
+                          {t("knowledge.add_materials")}
+                        </button>
+                        <Menu.Root>
+                          <Menu.Trigger
+                            className="knowledge-secondary"
+                            aria-label={t("knowledge.more_actions")}
+                            disabled={!actions.edit && !actions.remove}
+                          >
+                            <Icon name="more" />
+                          </Menu.Trigger>
+                          <Menu.Portal>
+                            <Menu.Positioner sideOffset={6}>
+                              <Menu.Popup>
+                                <Menu.Item
+                                  disabled={!actions.edit}
+                                  onClick={() => {
+                                    setEditing(true);
+                                    setName(current.name);
+                                    setDescription(current.description);
+                                    setCreating(true);
+                                  }}
+                                >
+                                  <Icon name="edit" />
+                                  {t("knowledge.edit_space")}
+                                </Menu.Item>
+                                <Menu.Item
+                                  variant="danger"
+                                  disabled={!actions.remove}
+                                  onClick={() => setDeleting(true)}
+                                >
+                                  <Icon name="trash" />
+                                  {t("knowledge.delete_space")}
+                                </Menu.Item>
+                              </Menu.Popup>
+                            </Menu.Positioner>
+                          </Menu.Portal>
+                        </Menu.Root>
+                      </>
+                    )}
+                    {current.shared && (
+                      <button
+                        className="knowledge-secondary"
+                        disabled={!actions.remove}
+                        onClick={() => setDeleting(true)}
+                      >
+                        {t("knowledge.remove_shared")}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </header>
+            {dropError && current && (
+              <p role="alert">{t("knowledge.drop_error")}</p>
+            )}
+            {current ? (
+              current.files.length === 0 && current.pages.length === 0 ? (
+                <button
+                  className="knowledge-empty-dropzone"
+                  disabled={!actions.addMaterials || current.shared}
+                  onClick={() => {
+                    setDropped([]);
+                    setOrganizeOnly(false);
+                    setMaterialsSpaceId(current.id);
+                  }}
+                >
+                  <Icon name="upload" />
+                  <strong>{t("knowledge.drop_materials")}</strong>
+                  <span>{t("knowledge.supported_materials")}</span>
+                </button>
+              ) : (
+                <>
+                  <div
+                    className="knowledge-reader-tabs"
+                    role="tablist"
+                    aria-label={t("knowledge.contents")}
+                    onKeyDown={(event) => {
+                      if (
+                        !["ArrowLeft", "ArrowRight", "Home", "End"].includes(
+                          event.key,
+                        )
+                      )
+                        return;
+                      event.preventDefault();
+                      const tabs = [
+                        "files",
+                        "wiki",
+                        "graph",
+                        "sharing",
+                      ] as const;
+                      const index =
+                        event.key === "Home"
+                          ? 0
+                          : event.key === "End"
+                            ? 3
+                            : (tabs.indexOf(tab) +
+                                (event.key === "ArrowRight" ? 1 : 3)) %
+                              4;
+                      setTab(tabs[index]);
+                      setPageTitle(null);
+                      setFileJump(null);
+                      document
+                        .getElementById(`knowledge-tab-${tabs[index]}`)
+                        ?.focus();
+                    }}
+                  >
+                    {(["files", "wiki", "graph", "sharing"] as const).map(
+                      (id) => (
+                        <button
+                          type="button"
+                          key={id}
+                          role="tab"
+                          aria-selected={tab === id}
+                          tabIndex={tab === id ? 0 : -1}
+                          aria-controls="knowledge-reader-content"
+                          id={`knowledge-tab-${id}`}
+                          className="focus-ring"
+                          onClick={() => {
+                            setTab(id);
+                            setPageTitle(null);
+                            setFileJump(null);
+                          }}
+                        >
+                          <Icon
+                            name={
+                              id === "files"
+                                ? "skill-file"
+                                : id === "wiki"
+                                  ? "book"
+                                  : id === "graph"
+                                    ? "radar"
+                                    : "external-link"
+                            }
+                          />
+                          {t(`knowledge.${id}`)}
+                        </button>
+                      ),
+                    )}
+                  </div>
+                  <div
+                    role="tabpanel"
+                    id="knowledge-reader-content"
+                    aria-labelledby={`knowledge-tab-${tab}`}
+                  >
+                    {tab === "graph" ? (
+                      <KnowledgeGraphPanel key={current.id} space={current} />
+                    ) : tab === "sharing" ? (
+                      <KnowledgeSharingPanel
+                        key={current.id}
+                        space={current}
+                        actions={actions}
+                        onRemove={
+                          actions.remove ? () => setDeleting(true) : undefined
+                        }
+                      />
+                    ) : tab === "files" ? (
+                      <KnowledgeFilesPanel
+                        key={`${current.id}-${jumpRevision}`}
+                        space={current}
+                        onRemove={
+                          current.shared ? undefined : actions.removeMaterials
+                        }
+                        jump={fileJump}
+                        onReadWiki={readWiki}
+                      />
+                    ) : (
+                      <KnowledgeWikiPanel
+                        key={`${current.id}-${jumpRevision}`}
+                        space={current}
+                        jump={pageTitle}
+                        onReadFile={readFile}
+                      />
+                    )}
+                  </div>
+                </>
+              )
+            ) : (
+              <>
+                {!available && (
+                  <p className="knowledge-unavailable">
+                    {t("knowledge.unavailable")}
+                  </p>
+                )}
+                <dl className="knowledge-overview">
+                  <div>
+                    <dt>
+                      <Icon name="model" />
+                      {t("knowledge.capacity")}
+                    </dt>
+                    <dd>
+                      {available
+                        ? `${(contentBytes / 1024).toFixed(1)} KB`
+                        : "—"}
+                    </dd>
+                    <p>{t("knowledge.capacity_hint")}</p>
+                  </div>
+                  <div>
+                    <dt>
+                      <Icon name="copy" />
+                      {t("knowledge.material_count")}
+                    </dt>
+                    <dd>
+                      {available ? fileCount : "—"}
+                      {available && <span>{t("knowledge.material_unit")}</span>}
+                    </dd>
+                    <p>
+                      {available &&
+                        t("knowledge.space_number", {
+                          count: String(filtered.length),
+                        })}
+                    </p>
+                  </div>
+                  <div>
+                    <dt>
+                      <Icon name="book" />
+                      {t("knowledge.organized")}
+                    </dt>
+                    <dd>
+                      {available ? pageCount : "—"}
+                      {available && <span>{t("knowledge.page_unit")}</span>}
+                    </dd>
+                    <p>{t("knowledge.wiki_pages")}</p>
+                  </div>
+                </dl>
+                <div className="knowledge-toolbar">
+                  {category === "shared" && (
+                    <button
+                      className="knowledge-secondary"
+                      disabled={!available || !actions.refreshShared}
+                      onClick={actions.refreshShared}
+                    >
+                      {t("knowledge.refresh_shared")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="knowledge-primary focus-ring"
+                    disabled={category === "shared" ? !canReceive : !canCreate}
+                    onClick={category === "shared" ? addShared : openCreate}
+                  >
+                    <Icon name="plus" />
+                    {t(
+                      category === "shared"
+                        ? "knowledge.add_shared"
+                        : "knowledge.create",
+                    )}
+                  </button>
+                </div>
+                <div className="knowledge-grid">
+                  <button
+                    type="button"
+                    className="knowledge-card knowledge-create-card focus-ring"
+                    disabled={category === "shared" ? !canReceive : !canCreate}
+                    onClick={category === "shared" ? addShared : openCreate}
+                  >
+                    <span>
+                      <Icon name="plus" />
+                    </span>
+                    {t(
+                      category === "shared"
+                        ? "knowledge.add_shared"
+                        : "knowledge.create",
+                    )}
+                  </button>
+                  {filtered.map((space) => (
+                    <article
+                      className="knowledge-card"
+                      key={space.id}
+                      aria-label={space.name}
+                    >
+                      <button
+                        className="knowledge-card-open focus-ring"
+                        aria-label={t("knowledge.open", { name: space.name })}
+                        onClick={() => {
+                          setCurrentId(space.id);
+                          setPageTitle(null);
+                          setFileJump(null);
+                          setMaterialsSpaceId(null);
+                          setDropped([]);
+                          setTab("files");
+                        }}
+                      />
+                      <div className="knowledge-card-top">
+                        <span className="knowledge-card-icon">
+                          <Icon name="book" />
+                        </span>
+                        <h3>{space.name}</h3>
+                        <span
+                          className="knowledge-state"
+                          data-ready={space.pages.length > 0}
+                        >
+                          <i />
+                          {t(
+                            space.pages.length
+                              ? "knowledge.ready"
+                              : space.files.length
+                                ? "knowledge.pending"
+                                : "knowledge.empty_status",
+                          )}
+                        </span>
+                      </div>
+                      <p>{space.description || t("knowledge.add_hint")}</p>
+                      {space.shared && (
+                        <span className="knowledge-shared-label">
+                          {t("knowledge.shared_space")}
+                        </span>
+                      )}
+                      <div className="knowledge-card-footer">
+                        <span>
+                          {t("knowledge.file_number", {
+                            count: String(countFiles(space)),
+                          })}
+                        </span>
+                        <span>
+                          <Icon name="account" />
+                          {space.owner}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="knowledge-chat"
+                        disabled={
+                          !actions.useInChat || space.chatEnabled !== true
+                        }
+                        onClick={() => actions.useInChat?.(space.id)}
+                      >
+                        <Icon name="messages" />
+                        {t("knowledge.use_chat")}
+                      </button>
+                    </article>
+                  ))}
+                  {category !== "shared" && (
+                    <button
+                      type="button"
+                      className="knowledge-card knowledge-guide-card focus-ring"
+                      onClick={() => setGuideOpen(true)}
+                    >
+                      <span className="knowledge-card-top">
+                        <span className="knowledge-card-icon">
+                          <Icon name="book" />
+                        </span>
+                        <Icon name="external-link" />
+                      </span>
+                      <strong>{t("knowledge.guide")}</strong>
+                      <span>{t("knowledge.guide_hint")}</span>
+                    </button>
+                  )}
+                  {!filtered.length && available && (
+                    <div className="knowledge-empty">
+                      <Icon name="book" />
+                      <h3>{t("knowledge.no_spaces")}</h3>
+                      {category === "mine" && canCreate && (
+                        <p>{t("knowledge.create_hint")}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </>
+        )}
+      </div>
+      <Dialog.Root open={creating} onOpenChange={setCreating}>
+        <Dialog.Portal>
+          <Dialog.Backdrop />
+          <Dialog.Popup
+            className="knowledge-create-dialog"
+            aria-describedby={undefined}
+          >
+            <div className="knowledge-dialog-title">
+              <Dialog.Title>
+                {t(editing ? "knowledge.edit_space" : "knowledge.create")}
+              </Dialog.Title>
+              <Dialog.Close aria-label={t("common.close")}>
+                <Icon name="close" />
+              </Dialog.Close>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!name.trim()) return;
+                if (editing) {
+                  if (!current || current.shared || !actions.edit) return;
+                  actions.edit(current.id, name.trim(), description.trim());
+                } else {
+                  if (!canCreate) return;
+                  actions.create?.(name.trim(), description.trim());
+                }
+                setCreating(false);
+              }}
+            >
+              <label>
+                {t("knowledge.name")}
+                <small>{t("knowledge.required")}</small>
+                <input
+                  autoFocus
+                  required
+                  maxLength={60}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={t("knowledge.name_hint")}
+                />
+              </label>
+              <label>
+                {t("knowledge.description")}
+                <small>{t("knowledge.optional")}</small>
+                <input
+                  maxLength={300}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder={t("knowledge.description_hint")}
+                />
+              </label>
+              <footer>
+                <Dialog.Close type="button">{t("common.cancel")}</Dialog.Close>
+                <button
+                  className="knowledge-primary focus-ring"
+                  type="submit"
+                  disabled={!name.trim()}
+                >
+                  {t(editing ? "knowledge.save" : "knowledge.create")}
+                </button>
+              </footer>
+            </form>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {current &&
+        !current.shared &&
+        actions.addMaterials &&
+        current.id === materialsSpaceId && (
+          <KnowledgeMaterialsDialog
+            key={current.id}
+            space={current}
+            initialItems={dropped}
+            onSubmit={actions.addMaterials}
+            organizeOnly={organizeOnly}
+            onClose={() => {
+              setMaterialsSpaceId(null);
+              setDropped([]);
+            }}
+          />
+        )}
+      <Dialog.Root open={deleting} onOpenChange={setDeleting}>
+        <Dialog.Portal>
+          <Dialog.Backdrop />
+          <Dialog.Popup className="knowledge-create-dialog">
+            <Dialog.Title>
+              {t(
+                current?.shared
+                  ? "knowledge.remove_shared"
+                  : "knowledge.delete_space",
+              )}
+            </Dialog.Title>
+            <Dialog.Description>
+              {t("knowledge.delete_space_confirm", {
+                name: current?.name ?? "",
+              })}
+            </Dialog.Description>
+            <footer>
+              <Dialog.Close>{t("common.cancel")}</Dialog.Close>
+              <button
+                className="knowledge-primary"
+                onClick={() => {
+                  if (!current || !actions.remove) return;
+                  actions.remove(current.id);
+                  setDeleting(false);
+                }}
+              >
+                {t("knowledge.confirm_delete")}
+              </button>
+            </footer>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+      <Dialog.Root
+        open={receiving}
+        onOpenChange={(open) => {
+          setReceiving(open);
+          if (!open) setShareInput("");
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop />
+          <Dialog.Popup className="knowledge-create-dialog">
+            <Dialog.Title>{t("knowledge.add_shared")}</Dialog.Title>
+            <Dialog.Description>
+              {t("knowledge.receive_description")}
+            </Dialog.Description>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!canReceive || !shareInput.trim()) return;
+                actions.receive?.(shareInput.trim());
+                setShareInput("");
+                setReceiving(false);
+              }}
+            >
+              <textarea
+                value={shareInput}
+                rows={3}
+                aria-label={t("knowledge.share_content")}
+                placeholder={t("knowledge.share_content")}
+                onChange={(e) => setShareInput(e.target.value)}
+              />
+              <footer>
+                <Dialog.Close type="button">{t("common.cancel")}</Dialog.Close>
+                <button
+                  className="knowledge-primary"
+                  disabled={!shareInput.trim()}
+                >
+                  {t("knowledge.add")}
+                </button>
+              </footer>
+            </form>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+      {dragging && (
+        <div className="knowledge-drop-overlay">
+          <Icon name="upload" />
+          <strong>
+            {t("knowledge.add_destination", { name: current?.name ?? "" })}
+          </strong>
+        </div>
+      )}
+    </section>
+  );
+}
