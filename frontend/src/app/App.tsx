@@ -176,7 +176,7 @@ import {
 import {
   WorkspaceFileTree,
   useWorkspaceFileTree,
-} from "../features/workspaces/WorkspaceFileTree.tsx";
+} from "../features/task-panel/WorkspaceFileTree.tsx";
 import {
   MediaLightbox,
   type MediaViewerTarget,

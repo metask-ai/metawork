@@ -126,7 +126,7 @@ const { TaskPanel, taskPanelTabLabels } = await vite.ssrLoadModule(
   "/src/features/task-panel/TaskPanel.tsx",
 );
 const { WorkspaceFileTree, useWorkspaceFileTree } = await vite.ssrLoadModule(
-  "/src/features/workspaces/WorkspaceFileTree.tsx",
+  "/src/features/task-panel/WorkspaceFileTree.tsx",
 );
 const {
   RunProcess: ProcessGroup,
