@@ -4842,6 +4842,11 @@ function AppContent() {
                           </ProjectHeading>
                         )}
                         taskMutationDisabled={appMutationDisabled}
+                        // A Task's rename, archive and deletion wait while
+                        // another of its operations holds `task:<id>`.
+                        taskHeld={(taskId) =>
+                          taskOperationPending(`task:${taskId}`)
+                        }
                         synchronized={!bridgeUnavailable}
                         retainedTaskCount={Number(
                           snapshot.capabilities.retainedTaskHistoryCount,

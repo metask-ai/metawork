@@ -67,6 +67,8 @@ function SidebarGroup({
   );
 }
 
+const noTaskHeld = () => false;
+
 export function TaskList({
   tasks,
   workspaces,
@@ -82,6 +84,7 @@ export function TaskList({
   addProjectNotice,
   renderWorkspaceHeading,
   taskMutationDisabled,
+  taskHeld = noTaskHeld,
   synchronized = true,
   retainedTaskCount = 0,
 }: {
@@ -106,6 +109,11 @@ export function TaskList({
     heading: ReactNode,
   ) => ReactNode;
   taskMutationDisabled: boolean;
+  /**
+   * Another operation on the Task is in flight: its rename, archive and
+   * deletion would do nothing until it ends.
+   */
+  taskHeld?: (taskId: string) => boolean;
   synchronized?: boolean;
   retainedTaskCount?: number;
 }) {
@@ -174,7 +182,9 @@ export function TaskList({
   }
 
   function archiveDisabled(task: TaskSummary) {
-    return taskMutationDisabled || task.archiveBlocker !== null;
+    return (
+      taskMutationDisabled || task.archiveBlocker !== null || taskHeld(task.id)
+    );
   }
 
   function openTaskMenu(
@@ -657,7 +667,8 @@ export function TaskList({
                     disabled={
                       taskMutationDisabled ||
                       menuTaskReadOnly ||
-                      menuTask.deletionStatus === "deleting"
+                      menuTask.deletionStatus === "deleting" ||
+                      taskHeld(menuTask.id)
                     }
                     onClick={() => {
                       openingDialog.current = true;
@@ -723,7 +734,9 @@ export function TaskList({
                   <Menu.Item
                     variant="danger"
                     disabled={
-                      taskMutationDisabled || menuTask.deleteBlocker !== null
+                      taskMutationDisabled ||
+                      menuTask.deleteBlocker !== null ||
+                      taskHeld(menuTask.id)
                     }
                     title={
                       menuTask.deleteBlocker

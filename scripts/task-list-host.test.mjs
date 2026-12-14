@@ -383,6 +383,35 @@ async function confirmDeletion(user, id) {
   );
 }
 
+/**
+ * Whether a Task's menu offers its rename, archive and deletion, and its
+ * quick archive: `true` where the entry is unavailable. Closes the menu.
+ */
+async function heldEntries(user, id) {
+  const row = taskRows(id)[0];
+  assert.ok(row, `Task ${id} is listed`);
+  const quickArchive = row.parentElement.querySelector(
+    ".task-list-archive-trigger",
+  ).disabled;
+  fireEvent.contextMenu(row);
+  const unavailable = async (name) =>
+    (await screen.findByRole("menuitem", { name, exact: true })).getAttribute(
+      "aria-disabled",
+    ) === "true";
+  const entries = {
+    rename: await unavailable(t("task.rename")),
+    archive: await unavailable(t("task.archive")),
+    delete: await unavailable(t("task.delete")),
+    pin: await unavailable(t("task.pin")),
+    quickArchive,
+  };
+  await user.keyboard("{Escape}");
+  await waitFor(() =>
+    assertNotShown(screen.queryByRole("menu"), "the Task's menu"),
+  );
+  return entries;
+}
+
 const noticeText = () =>
   document.querySelector(".archive-notice p")?.textContent ?? null;
 
@@ -465,20 +494,7 @@ test("an archive shows its notice once the view it waits for is read; the Task i
   await app.refreshed(1);
   assert.equal(noticeText(), null);
   // The Task is held: its deletion is not offered.
-  await chooseFromMenu(app.user, "3", t("task.delete"));
-  const dialog = await waitFor(() => {
-    const found = deleteDialog();
-    assertShown(found, "the delete confirmation");
-    return found;
-  });
-  assert.equal(
-    within(dialog).getByRole("button", { name: t("task.delete") }).disabled,
-    true,
-  );
-  fireEvent.click(
-    within(dialog).getByRole("button", { name: t("common.cancel") }),
-  );
-  await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
+  assert.equal((await heldEntries(app.user, "3")).delete, true);
 
   await app.publish();
   await app.viewRead(0);
@@ -568,6 +584,14 @@ test("a deletion closes its confirmation when the Host accepts, before the view 
   await confirmDeletion(app.user, "3");
   await waitFor(() => assert.equal(app.named(command.delete).length, 1));
   assert.deepEqual(app.named(command.delete)[0][1], { taskId: "3" });
+  // In flight, the confirmation's Delete waits.
+  await waitFor(() =>
+    assert.equal(
+      within(deleteDialog()).getByRole("button", { name: t("task.delete") })
+        .disabled,
+      true,
+    ),
+  );
   await app.answer(command.delete, { taskId: "3", deleting: true });
   await app.refreshed(1);
   await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
@@ -615,6 +639,50 @@ test("a deletion whose answer is lost reads the view, does not resend, and says 
     ),
   );
   assert.equal(app.named(command.delete).length, 1);
+});
+
+// A held Task's rename, archive and deletion are unavailable while they
+// would do nothing, in its menu and its quick archive alike; another
+// Task's are not, nor the Task's pin, which is not held.
+
+test("a Task held by an operation offers no rename, archive or deletion until the view is read; another Task's stay offered", async (ctx) => {
+  const app = await renderApp(ctx);
+  const free = {
+    rename: false,
+    archive: false,
+    delete: false,
+    pin: false,
+    quickArchive: false,
+  };
+  assert.deepEqual(await heldEntries(app.user, "3"), free);
+  await rename(app.user, "3", "Held");
+  await waitFor(() => assert.equal(app.named(command.rename).length, 1));
+  await app.answer(command.rename, { taskId: "3", renamed: true });
+  await app.refreshed(1);
+  await waitFor(() => assertNotShown(renameDialog(), "the rename dialog"));
+  assert.deepEqual(await heldEntries(app.user, "3"), {
+    rename: true,
+    archive: true,
+    delete: true,
+    pin: false,
+    quickArchive: true,
+  });
+  assert.deepEqual(await heldEntries(app.user, "5"), free);
+  await app.viewRead(0);
+  await waitFor(async () =>
+    assert.deepEqual(await heldEntries(app.user, "3"), free),
+  );
+});
+
+test("a new generation offers a held Task's entries again at once", async (ctx) => {
+  const app = await renderApp(ctx);
+  await chooseFromMenu(app.user, "3", t("task.archive"));
+  await waitFor(() => assert.equal(app.named(command.archive).length, 1));
+  assert.equal((await heldEntries(app.user, "3")).archive, true);
+  // The older generation's archive never answers.
+  await app.connect("2");
+  await waitFor(() => assert.equal(taskRows("3").length > 0, true));
+  assert.equal((await heldEntries(app.user, "3")).archive, false);
 });
 
 // The Task's other operations, whichever feature starts them, wait while
