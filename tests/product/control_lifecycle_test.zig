@@ -18402,3 +18402,95 @@ test "Product ownership: Task creation admission by request is pinned (S7 table)
     try std.testing.expectError(error.SessionCapacity, control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = .full_access }));
     try std.testing.expectEqual(.auto_review, control.defaultApprovalMode());
 }
+
+/// S8 (docs/plans/product-owner-architecture.md §4.2, PR 4): what a Task's
+/// deletion leaves for each outcome of the history write that removes its
+/// record. The first deletion releases the Session and commits once the
+/// close settles; a failed deletion is asked again with the Session gone, so
+/// the command itself reports the write.
+const deletion_commits = struct {
+    const Row = struct {
+        write: product_task.history.Commit,
+        /// What asking again with the Session gone does: the command reports
+        /// the write, or the deletion waits while the writer is blocked on
+        /// the unknown write.
+        retry: union(enum) { none, reports: anyerror, waits },
+    };
+    const rows = [_]Row{
+        .{ .write = .committed, .retry = .none },
+        .{ .write = .failed, .retry = .{ .reports = error.TaskPersistenceFailed } },
+        .{ .write = .outcome_unknown, .retry = .waits },
+    };
+    const Drafts = struct {
+        removed: [4]u64 = @splat(0),
+        count: usize = 0,
+        fn remove(context: *anyopaque, task_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.removed[self.count] = task_id;
+            self.count += 1;
+        }
+    };
+};
+
+test "Product ownership: what a Task's deletion leaves by its history write is pinned (S8 table)" {
+    for (deletion_commits.rows) |row| {
+        errdefer std.debug.print("deletion write {s}\n", .{@tagName(row.write)});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+        defer std.testing.allocator.free(storage);
+        var persistence = TaskPersistenceProbe{ .storage = storage };
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 1,
+            .max_runs_per_task = 1,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        var drafts: deletion_commits.Drafts = .{};
+        control.setDraftsPort(.{ .context = &drafts, .remove_task_fn = deletion_commits.Drafts.remove });
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        persistence.result = row.write;
+        // The Session is attached: the command only starts its release.
+        try control.deleteTask(task_id);
+        var settled = beginControlWait(&control);
+        while (true) : (try settled.next()) {
+            control.syncLifecycle();
+            if (control.testTask(task_id) == null) break;
+            if (control.task_runtime.taskDeletionState(task_id) == .failed) break;
+        }
+        try std.testing.expectEqual(@as(usize, 1), fake_core.session_destroyed);
+        switch (row.retry) {
+            .none => {},
+            .reports => |failure| {
+                try std.testing.expect(!control.testTask(task_id).?.durable.archived);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                try std.testing.expectError(failure, control.deleteTask(task_id));
+                try std.testing.expectEqual(.failed, control.task_runtime.taskDeletionState(task_id).?);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                persistence.result = .committed;
+                try control.deleteTask(task_id);
+            },
+            .waits => {
+                try std.testing.expect(!control.testTask(task_id).?.durable.archived);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                try control.deleteTask(task_id);
+                try std.testing.expectEqual(.deleting, control.task_runtime.taskDeletionState(task_id).?);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                // The writer's readback timer is Application's; none runs
+                // here, so the deletion still waits when the row ends.
+                continue;
+            },
+        }
+        try std.testing.expect(control.testTask(task_id) == null);
+        try std.testing.expectEqual(@as(usize, 1), drafts.count);
+        try std.testing.expectEqual(task_id, drafts.removed[0]);
+    }
+}
