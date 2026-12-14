@@ -125,7 +125,7 @@ Product 主线程接住请求 ─▶ PolicyKeys.request ─▶ DZ.decide ─▶ 
 | 注解不合法：annotations 不是对象、hint 不是布尔值 | 按 `invalid`，问 | 能（指纹照算，注解原样进指纹） |
 | `readOnlyHint: true` 加不合法的 `destructiveHint` | 问（P2.2） | 能 |
 | `readOnlyHint: true` 又 `destructiveHint: true`，自相矛盾 | 按显式破坏性：问，不给「记住」 | 不能 |
-| `readOnlyHint: true`，参数写到敏感位置 | 交给人，任何模式都不送审核（P2.3） | 能；但 `mcp_tool` 不命中写到敏感位置的调用（§3.3） |
+| `readOnlyHint: true`，参数写到敏感位置 | 交给人，任何模式都不送审核（P2.3） | 能；但 `mcp_tool` 不命中写到敏感位置的调用（§3.2） |
 | 同一份列表里同名工具出现两次且定义不同 | 这个工具按「没观察到」，问 | 不能，退回本任务的「相同操作」 |
 | 没观察到：connector 没见过这次的列表（例如 Core 从别处拿到目录），binding 对不上，或最近一份列表留不下来（表已清空） | 问 | 不能，退回本任务的「相同操作」 |
 | **工具变了**：下一份完整列表替换观察表 | 只读与否按新定义；记住的全局授权因指纹或 binding 不同而不再命中，下次照常问，卡片可以重新记住 | 能（记新的，旧的被替换，§3.3） |
