@@ -41,9 +41,8 @@ const vite = await createServer({
 const { HostProvider, useHostSession } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
 );
-const { useHostCommand, useHostCommandPending } = await vite.ssrLoadModule(
-  "/src/services/react/host-command.ts",
-);
+const { useHostCommand, useHostCommandPending, useHostCommandsPending } =
+  await vite.ssrLoadModule("/src/services/react/host-command.ts");
 const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
@@ -217,6 +216,40 @@ test("a call fenced by its generation alone outlives a security epoch", async (c
   await act(async () => reply.resolve("done"));
   assert.deepEqual(await outcome, { kind: "settled", value: "done" });
   assert.equal(view.result.current.shared, false);
+});
+
+test("a view asks about the keys it renders: each in flight in this generation, and this security epoch for a call fenced by it", async (ctx) => {
+  const { view, raise } = await renderCommands(ctx, () => ({
+    task: useHostCommand(),
+    account: useHostCommand({ fence: "securityEpoch" }),
+    pending: useHostCommandsPending(),
+  }));
+  const before = view.result.current.pending;
+  assert.equal(before("task:a"), false);
+  const task = deferred();
+  const account = deferred();
+  await act(async () => {
+    view.result.current.task.run(() => task.promise, { key: "task:a" });
+    view.result.current.account.run(() => account.promise, {
+      key: "account",
+    });
+  });
+  // A new test for what is now in flight; the old one keeps its answers.
+  assert.notEqual(view.result.current.pending, before);
+  assert.equal(view.result.current.pending("task:a"), true);
+  assert.equal(view.result.current.pending("task:b"), false);
+  assert.equal(view.result.current.pending("account"), true);
+  // A new security epoch ends what it fences, and only that.
+  await raise("onSecurityInvalidated", "2", "1");
+  assert.equal(view.result.current.pending("account"), false);
+  assert.equal(view.result.current.pending("task:a"), true);
+  // A new generation ends the rest.
+  await raise("onGeneration", "2");
+  assert.equal(view.result.current.pending("task:a"), false);
+  await act(async () => {
+    task.resolve();
+    account.resolve();
+  });
 });
 
 test("a command settles with its result, pending meanwhile, called at once", async (ctx) => {
