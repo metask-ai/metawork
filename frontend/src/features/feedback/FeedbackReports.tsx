@@ -14,7 +14,6 @@ import {
   type FeedbackReport,
   type FeedbackResult,
 } from "../../contracts/feedback.ts";
-import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
@@ -254,11 +253,10 @@ function FeedbackDialog({
   );
   const [detailLogs, setDetailLogs] = useState(false);
   const [step, setStep] = useState<Step>({ kind: "compose" });
-  const [confirming, setConfirming] = useState(false);
   const key = useRef(newFeedbackKey());
   const descriptionRequired = request.kind !== "error";
   const taskError = request.kind === "error" && sessions.length === 1;
-  const previewRequired = session !== null && !taskError;
+  const connectionError = request.diagnostics?.source === "connection";
   const ready = !descriptionRequired || description.trim().length > 0;
 
   useEffect(() => {
@@ -328,9 +326,8 @@ function FeedbackDialog({
   }
 
   const busy = step.kind === "preparing" || step.kind === "sending";
-  const preview = "preview" in step ? step.preview : null;
+  const preview = step.kind === "preview" ? step.preview : null;
   const composing = step.kind === "compose" || step.kind === "preparing";
-  const reportPreview = taskError && step.kind === "preview";
 
   return (
     <Dialog.Root
@@ -344,7 +341,7 @@ function FeedbackDialog({
         <Dialog.Popup className="feedback-dialog">
           <div className="flex items-center justify-between gap-3">
             <Dialog.Title>
-              {t(reportPreview ? "report.preview_title" : titles[request.kind])}
+              {t(preview ? "report.preview_title" : titles[request.kind])}
             </Dialog.Title>
             <Dialog.Close
               className="icon-button"
@@ -354,7 +351,7 @@ function FeedbackDialog({
               <Icon name="close" />
             </Dialog.Close>
           </div>
-          {(composing || reportPreview) && (
+          {(composing || preview) && (
             <>
               <Dialog.Description>
                 {request.errorSummary && (
@@ -363,12 +360,9 @@ function FeedbackDialog({
                   </span>
                 )}
                 {t(
-                  taskError
-                    ? "report.error_privacy_note"
+                  connectionError
+                    ? "report.connection_privacy_note"
                     : "report.privacy_note",
-                )}
-                {previewRequired && (
-                  <span className="block">{t("report.session_note")}</span>
                 )}
               </Dialog.Description>
               {detailLogs && (
@@ -404,14 +398,9 @@ function FeedbackDialog({
                   >
                     <Checkbox.Indicator>✓</Checkbox.Indicator>
                   </Checkbox.Root>
-                  {t(
-                    taskError
-                      ? "report.attach_error_session"
-                      : "report.attach_session",
-                    {
-                      title: taskTitle(sessions[0]!),
-                    },
-                  )}
+                  {t("report.attach_session", {
+                    title: taskTitle(sessions[0]!),
+                  })}
                 </label>
               )}
               {sessions.length > 1 && (
@@ -433,7 +422,7 @@ function FeedbackDialog({
                 </label>
               )}
               <div className="flex flex-wrap justify-end gap-2">
-                {taskError && (
+                {!connectionError && (
                   <Button
                     variant="ghost"
                     className="mr-auto"
@@ -449,93 +438,69 @@ function FeedbackDialog({
                 <Button
                   className="disabled:opacity-50"
                   disabled={!ready || busy}
-                  onClick={() =>
-                    void prepare(previewRequired ? "preview" : "send")
-                  }
+                  onClick={() => void prepare("send")}
                 >
                   {t(
                     step.kind === "preparing"
                       ? "report.preparing"
-                      : taskError
-                        ? "report.send_report"
-                        : previewRequired
-                          ? "report.preview"
-                          : "report.send",
+                      : connectionError
+                        ? "report.send"
+                        : "report.send_report",
                   )}
                 </Button>
               </div>
             </>
           )}
-          {preview &&
-            (step.kind === "preview" ||
-              (previewRequired && step.kind === "sending")) && (
-              <>
-                {taskError ? (
-                  <>
-                    {preview.report.model && (
-                      <p className="text-sm">
-                        {t("report.preview_model", {
-                          model: preview.report.model,
-                        })}
-                      </p>
-                    )}
-                    {preview.report.description.trim() && (
-                      <div className="text-sm">
-                        <p className="text-(--ui-content-muted)">
-                          {t("report.description_label")}
-                        </p>
-                        <p className="max-h-32 overflow-auto whitespace-pre-wrap select-text">
-                          {preview.report.description}
-                        </p>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <Dialog.Description>
-                    {t("report.preview_description")}
-                  </Dialog.Description>
-                )}
-                <ul className="feedback-files">
-                  {preview.files.map((file) => (
-                    <li key={file.name}>
-                      <code>{file.name}</code>
-                      {file.bytes && (
-                        <span>{formatFileSize(locale, file.bytes)}</span>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-                {preview.excerpt && (
-                  <TranscriptPreview excerpt={preview.excerpt} />
-                )}
-                <div className="flex justify-end gap-2">
-                  <Button
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => setStep({ kind: "compose" })}
-                  >
-                    {t("report.back")}
-                  </Button>
-                  <Button
-                    disabled={busy}
-                    onClick={() =>
-                      taskError
-                        ? void send(preview, "upload")
-                        : setConfirming(true)
-                    }
-                  >
-                    {t(
-                      taskError
-                        ? "report.send_report"
-                        : busy
-                          ? "report.sending"
-                          : "report.upload_session",
-                    )}
-                  </Button>
+          {preview && (
+            <>
+              {preview.report.model && (
+                <p className="text-sm">
+                  {t("report.preview_model", {
+                    model: preview.report.model,
+                  })}
+                </p>
+              )}
+              {preview.report.description.trim() && (
+                <div className="text-sm">
+                  <p className="text-(--ui-content-muted)">
+                    {t("report.description_label")}
+                  </p>
+                  <p className="max-h-32 overflow-auto whitespace-pre-wrap select-text">
+                    {preview.report.description}
+                  </p>
                 </div>
-              </>
-            )}
-          {step.kind === "sending" && !previewRequired && (
+              )}
+              <ul className="feedback-files">
+                {preview.files.map((file) => (
+                  <li key={file.name}>
+                    <code>{file.name}</code>
+                    {file.bytes && (
+                      <span>{formatFileSize(locale, file.bytes)}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              {preview.excerpt && (
+                <TranscriptPreview excerpt={preview.excerpt} />
+              )}
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="secondary"
+                  onClick={() => setStep({ kind: "compose" })}
+                >
+                  {t("report.back")}
+                </Button>
+                <Button
+                  className="disabled:opacity-50"
+                  disabled={!ready}
+                  onClick={() => void send(preview, "upload")}
+                >
+                  {t("report.send_report")}
+                </Button>
+              </div>
+            </>
+          )}
+          {step.kind === "sending" && (
             <Dialog.Description>{t("report.sending")}</Dialog.Description>
           )}
           {step.kind === "done" && (
@@ -573,28 +538,6 @@ function FeedbackDialog({
           )}
         </Dialog.Popup>
       </Dialog.Portal>
-      <AlertDialog.Root open={confirming} onOpenChange={setConfirming}>
-        <AlertDialog.Portal>
-          <AlertDialog.Backdrop />
-          <AlertDialog.Popup>
-            <AlertDialog.Title>{t("report.confirm_title")}</AlertDialog.Title>
-            <AlertDialog.Description>
-              {t("report.confirm_description")}
-            </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <AlertDialog.Close render={<Button variant="secondary" />}>
-                {t("common.cancel")}
-              </AlertDialog.Close>
-              <AlertDialog.Close
-                render={<Button />}
-                onClick={() => preview && void send(preview, "upload")}
-              >
-                {t("report.confirm_upload")}
-              </AlertDialog.Close>
-            </div>
-          </AlertDialog.Popup>
-        </AlertDialog.Portal>
-      </AlertDialog.Root>
     </Dialog.Root>
   );
 }

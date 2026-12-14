@@ -603,7 +603,7 @@ test("About follows Archived tasks in settings and shows offline metadata in the
     true,
   );
   assert.equal(
-    within(section).queryByRole("button", { name: "反馈建议" }),
+    within(section).queryByRole("button", { name: "反馈意见" }),
     null,
   );
   await user.click(screen.getByRole("link", { name: "通用" }));

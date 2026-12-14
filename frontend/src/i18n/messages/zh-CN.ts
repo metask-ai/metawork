@@ -340,16 +340,15 @@ export const zhCN: Record<MessageId, string> = {
   "about.visit_website": "前往官网",
   "about.contact_us": "联系我们",
   "about.about_us": "关于我们",
-  "report.entry": "反馈建议",
+  "report.entry": "反馈意见",
   "report.report_problem": "反馈问题",
   "report.report_error": "反馈此错误",
-  "report.title.suggestion": "反馈建议",
+  "report.title.suggestion": "反馈意见",
   "report.title.error": "报告错误",
   "report.title.bug": "反馈问题",
-  "report.privacy_note":
+  "report.connection_privacy_note":
     "报告包含 MetaWork 版本、系统信息和运行日志。常规日志不含对话内容、文件路径或密钥。",
-  "report.session_note": "会话包含工具的输入和输出，预览并确认后才会发送。",
-  "report.error_privacy_note":
+  "report.privacy_note":
     "报告将发送给 Metask，包含应用版本、系统信息和运行日志。常规日志不含对话内容、文件路径或密钥。",
   "report.detail_logs_note":
     "日志中有详细诊断记录，可能含有文件路径和外部服务返回的原文。",
@@ -357,19 +356,14 @@ export const zhCN: Record<MessageId, string> = {
   "report.description_placeholder":
     "遇到了什么问题，或者希望有什么改进？（必填）",
   "report.description_optional": "补充说明（可选）",
-  "report.attach_session": "附上「{title}」的完整会话",
-  "report.attach_error_session":
-    "附上「{title}」的完整会话（含工具输入和输出）",
+  "report.attach_session": "附上「{title}」的完整会话（含工具输入和输出）",
   "report.preparing": "正在准备…",
-  "report.preview": "预览会话",
   "report.preview_report": "预览报告",
   "report.preview_title": "报告预览",
   "report.preview_model": "运行模型：{model}",
   "report.send": "发送",
   "report.send_report": "发送报告",
   "report.sending": "正在发送…",
-  "report.preview_description":
-    "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，已隐藏 MetaWork 保存的账号和模型凭据；文件内容和命令输出里的其他密钥无法识别，发送前请检查。不会发送原始会话检查点。",
   "report.preview_recent":
     "当前显示最近 {shown} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
   "report.preview_single":
@@ -390,11 +384,6 @@ export const zhCN: Record<MessageId, string> = {
   "report.preview_next_page": "下一页",
   "report.preview_transcript": "查看对话内容",
   "report.back": "返回",
-  "report.upload_session": "上传",
-  "report.confirm_title": "确认上传完整会话？",
-  "report.confirm_description":
-    "此任务的全部对话（包括工具的输入和输出）将发送给 Metask，用于排查问题。",
-  "report.confirm_upload": "确认上传",
   "report.retry": "重试",
   "report.copy_id": "复制报告编号",
   "report.export_zip": "导出为 zip",
@@ -423,7 +412,7 @@ export const zhCN: Record<MessageId, string> = {
     "MetaWork 和 AgentCore 的版本、构建类型、操作系统和处理器架构。",
   "report.automatic_errors_excluded":
     "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
-  "report.attach_recent_session": "附上一个任务的会话",
+  "report.attach_recent_session": "附上任务的完整会话（含工具输入和输出）",
   "report.no_session": "不附会话",
   "report.session_task": "任务 {id}",
   "about.developer": "开发者",

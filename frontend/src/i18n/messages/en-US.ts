@@ -396,11 +396,9 @@ export const enUS = {
   "report.title.suggestion": "Send feedback",
   "report.title.error": "Report an error",
   "report.title.bug": "Report a problem",
-  "report.privacy_note":
+  "report.connection_privacy_note":
     "The report includes your MetaWork version, system details and logs. Standard logs exclude conversations, file paths and keys.",
-  "report.session_note":
-    "The conversation includes tool inputs and outputs. It’s sent only after you preview and confirm.",
-  "report.error_privacy_note":
+  "report.privacy_note":
     "Metask will receive the app version, system details and logs. Standard logs exclude conversations, file paths and keys.",
   "report.detail_logs_note":
     "The logs include detailed diagnostics, which may contain file paths and text returned by outside services.",
@@ -408,19 +406,15 @@ export const enUS = {
   "report.description_placeholder":
     "What happened, or what would you like to see? (required)",
   "report.description_optional": "Anything to add (optional)",
-  "report.attach_session": "Attach the full conversation for “{title}”",
-  "report.attach_error_session":
+  "report.attach_session":
     "Attach the full conversation for “{title}”, including tool inputs and outputs",
   "report.preparing": "Preparing…",
-  "report.preview": "Preview conversation",
   "report.preview_report": "Preview report",
   "report.preview_title": "Report preview",
   "report.preview_model": "Model used: {model}",
   "report.send": "Send",
   "report.send_report": "Send report",
   "report.sending": "Sending…",
-  "report.preview_description":
-    "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with the account and model credentials MetaWork stores hidden. Other keys in file contents or command output can't be recognized, so check it before you send it. The raw session checkpoint is not sent.",
   "report.preview_recent":
     "Showing the last {shown} of {total} turns. The full conversation will be sent.",
   "report.preview_single":
@@ -441,11 +435,6 @@ export const enUS = {
   "report.preview_next_page": "Next page",
   "report.preview_transcript": "Show conversation",
   "report.back": "Back",
-  "report.upload_session": "Upload",
-  "report.confirm_title": "Upload the full conversation?",
-  "report.confirm_description":
-    "Metask will receive the entire conversation for this task, including tool inputs and outputs, to investigate the issue.",
-  "report.confirm_upload": "Upload",
   "report.retry": "Try again",
   "report.copy_id": "Copy report number",
   "report.export_zip": "Save as zip",
@@ -475,7 +464,8 @@ export const enUS = {
     "MetaWork and AgentCore versions, build type, operating system, and processor architecture.",
   "report.automatic_errors_excluded":
     "Diagnostic reports do not include the original error message, conversation content, logs, or account details.",
-  "report.attach_recent_session": "Attach a Task's conversation",
+  "report.attach_recent_session":
+    "Attach a Task’s full conversation, including tool inputs and outputs",
   "report.no_session": "Don't attach",
   "report.session_task": "Task {id}",
   "about.developer": "Developer",
