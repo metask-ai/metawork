@@ -117,6 +117,14 @@ function run(id) {
   };
 }
 
+function previewText({ turns, first, last }) {
+  return turns
+    .slice(first - 1, last)
+    .flat()
+    .map((row) => row.text)
+    .join("\n");
+}
+
 test("a transcript covers every Run of the Task, not only the loaded page", async () => {
   const ids = ["1", "2", "3", "4", "5", "6", "7", "8"];
   const scopes = [];
@@ -154,9 +162,9 @@ test("a transcript covers every Run of the Task, not only the loaded page", asyn
   assert.deepEqual(scopes, [null, "5"]);
   assert.equal(excerpt.first, 4);
   assert.equal(excerpt.last, 8);
-  assert.equal(excerpt.total, 8);
-  assert.doesNotMatch(excerpt.text, /ask [123]/);
-  assert.match(excerpt.text, /ask 4.*answer 8/s);
+  assert.equal(excerpt.turns.length, 8);
+  assert.doesNotMatch(previewText(excerpt), /ask [123]/);
+  assert.match(previewText(excerpt), /ask 4.*answer 8/s);
 });
 
 test("historical previews count Runs, including additional inputs and tools, and preserve the full transcript", async () => {
@@ -179,20 +187,34 @@ test("historical previews count Runs, including additional inputs and tools, and
     nextAfterOrder: null,
   });
   const { text, excerpt } = await buildTranscript("9", read, tools, "6");
-  assert.deepEqual([excerpt.first, excerpt.last, excerpt.total], [2, 6, 8]);
-  assert.match(excerpt.text, /ask 2.*follow-up.*read result.*answer 6/s);
-  assert.doesNotMatch(excerpt.text, /ask 1|ask 7|ask 8/);
+  assert.deepEqual(
+    [excerpt.first, excerpt.last, excerpt.turns.length],
+    [2, 6, 8],
+  );
+  assert.match(
+    previewText(excerpt),
+    /ask 2.*follow-up.*read result.*answer 6/s,
+  );
+  assert.doesNotMatch(previewText(excerpt), /ask 1|ask 7|ask 8/);
+  assert.deepEqual(excerpt.turns[5], [
+    { role: "user", text: "ask 6" },
+    { role: "user", text: "follow-up" },
+    { role: "tool_input", name: "Read", text: "file" },
+    { role: "tool_output", name: "Read", text: "read result" },
+    { role: "assistant", text: "answer 6" },
+  ]);
+  assert.match(text, /"type":"tool_use".*"type":"tool_result"/s);
   assert.match(text, /ask 1.*answer 8/s);
   const early = await buildTranscript("9", read, tools, "2");
   assert.deepEqual([early.excerpt.first, early.excerpt.last], [1, 2]);
-  assert.doesNotMatch(early.excerpt.text, /ask 3/);
+  assert.doesNotMatch(previewText(early.excerpt), /ask 3/);
   assert.equal(early.text, text);
 
   runs[4].output.response = "x".repeat(transcriptPreviewCharacters);
   const large = await buildTranscript("9", read, tools, "6");
   assert.equal(large.excerpt.first, 6);
-  assert.match(large.excerpt.text, /ask 6/);
-  assert.doesNotMatch(large.excerpt.text, /ask 5/);
+  assert.match(previewText(large.excerpt), /ask 6/);
+  assert.doesNotMatch(previewText(large.excerpt), /ask 5/);
   assert.ok(large.text.length > transcriptPreviewCharacters);
 });
 

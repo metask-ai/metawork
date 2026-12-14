@@ -115,11 +115,18 @@ function text(value: string): Block[] {
 export const transcriptPreviewCharacters = 200_000;
 const previewTurns = 5;
 
+export type TranscriptRow =
+  | { role: Message["role"]; text: string }
+  | {
+      role: "tool_input" | "tool_output" | "tool_error";
+      name: string;
+      text: string;
+    };
+
 export type TranscriptExcerpt = {
-  text: string;
+  turns: TranscriptRow[][];
   first: number;
   last: number;
-  total: number;
 };
 
 /**
@@ -142,7 +149,8 @@ export async function buildTranscript(
     throw new Error("Reported run unavailable");
 
   // A Run can contribute several user and assistant lines, including tool results.
-  const turns: string[] = [];
+  const lines: string[] = [];
+  const turns: TranscriptRow[][] = [];
   for (const run of runs) {
     const messages: Message[] = [];
     messages.push({ role: "user", blocks: text(inputText(run)) });
@@ -173,28 +181,43 @@ export async function buildTranscript(
       });
     const response = text(run.output.response || run.output.provisional);
     if (response.length) messages.push({ role: "assistant", blocks: response });
-    turns.push(
-      messages
-        .filter((message) => message.blocks.length)
-        .map((message) => JSON.stringify(message) + "\n")
-        .join(""),
-    );
+    const rows: TranscriptRow[] = [];
+    const toolNames = new Map(tools.map((tool) => [tool.id, tool.name]));
+    for (const message of messages) {
+      if (!message.blocks.length) continue;
+      lines.push(JSON.stringify(message) + "\n");
+      for (const block of message.blocks) {
+        if (block.type === "text") {
+          rows.push({ role: message.role, text: block.text });
+        } else if (block.type === "tool_use") {
+          rows.push({
+            role: "tool_input",
+            name: block.name,
+            text: block.input,
+          });
+        } else {
+          rows.push({
+            role: block.is_error ? "tool_error" : "tool_output",
+            name: toolNames.get(block.tool_use_id)!,
+            text: block.content,
+          });
+        }
+      }
+    }
+    turns.push(rows);
   }
 
   // Keep the selected Run even if it alone needs clipping in the preview.
   let start = Math.max(0, last - 1);
-  let length = turns[start]?.length ?? 0;
+  const size = (index: number) =>
+    turns[index]?.reduce((sum, row) => sum + row.text.length, 0) ?? 0;
+  let length = size(start);
   while (start > 0 && last - start < previewTurns) {
-    const previous = turns[start - 1]!;
-    if (length + previous.length > transcriptPreviewCharacters) break;
-    length += previous.length;
+    const previous = size(start - 1);
+    if (length + previous > transcriptPreviewCharacters) break;
+    length += previous;
     start--;
   }
-  const excerpt: TranscriptExcerpt = {
-    text: turns.slice(start, last).join(""),
-    first: start + 1,
-    last,
-    total: turns.length,
-  };
-  return { text: turns.join(""), excerpt };
+  const excerpt: TranscriptExcerpt = { turns, first: start + 1, last };
+  return { text: lines.join(""), excerpt };
 }

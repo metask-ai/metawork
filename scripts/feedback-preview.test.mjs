@@ -27,6 +27,7 @@ test.after(async () => {
 });
 
 function render(locale, text, first = 1, last = 1, total = 1) {
+  const rows = typeof text === "string" ? [{ role: "user", text }] : text;
   return renderToStaticMarkup(
     createElement(
       I18nContext.Provider,
@@ -38,11 +39,31 @@ function render(locale, text, first = 1, last = 1, total = 1) {
         },
       },
       createElement(TranscriptPreview, {
-        excerpt: { text, first, last, total },
+        excerpt: {
+          turns: Array.from({ length: total }, () => rows),
+          first,
+          last,
+        },
       }),
     ),
   );
 }
+
+test("speakers and tools are distinct and conversation content stays plain text", () => {
+  const html = render("zh-CN", [
+    { role: "user", text: "查看文件" },
+    { role: "tool_input", name: "Read", text: "notes.txt" },
+    { role: "tool_output", name: "Read", text: "<b>hello</b>" },
+    { role: "tool_error", name: "List", text: "无法打开" },
+    { role: "assistant", text: "第一行\n第二行" },
+  ]);
+  assert.match(
+    html,
+    /你.*查看文件.*Read · 工具输入.*notes.txt.*Read · 工具输出.*&lt;b&gt;hello&lt;\/b&gt;.*List · 调用失败.*无法打开.*助手.*第一行\n第二行/su,
+  );
+  assert.doesNotMatch(html, /"blocks"|"role"|<b>/);
+  assert.equal(html.match(/data-speaker="user"/g)?.length, 1);
+});
 
 test("a session the preview shows whole carries no truncation note", () => {
   for (const transcript of [
@@ -50,7 +71,7 @@ test("a session the preview shows whole carries no truncation note", () => {
     "x".repeat(transcriptPreviewCharacters),
   ]) {
     const zh = render("zh-CN", transcript);
-    assert.doesNotMatch(zh, /仅预览/u);
+    assert.doesNotMatch(zh, /当前显示|查看更多/u);
     assert.ok(zh.includes(transcript));
     assert.doesNotMatch(render("en-US", transcript), /Showing/u);
   }
@@ -59,15 +80,15 @@ test("a session the preview shows whole carries no truncation note", () => {
 test("the preview names the latest turns or the historical range and makes the full upload clear", () => {
   assert.match(
     render("zh-CN", "recent", 28, 32, 32),
-    /仅预览最近 5 轮对话，共 32 轮。发送报告时将附上完整会话。/u,
+    /当前显示最近 5 轮对话，共 32 轮。发送报告时将附上完整会话。/u,
   );
   assert.match(
     render("zh-CN", "earlier", 3, 7, 32),
-    /仅预览第 3–7 轮对话，共 32 轮/u,
+    /当前显示第 3–7 轮对话，共 32 轮/u,
   );
   assert.match(
     render("zh-CN", "first", 1, 1, 32),
-    /仅预览第 1 轮对话，共 32 轮/u,
+    /当前显示第 1 轮对话，共 32 轮/u,
   );
   assert.match(
     render("en-US", "recent", 4, 8, 8),
@@ -90,14 +111,15 @@ test("an oversized turn shows the character limit and its position in the conver
   const zh = render("zh-CN", transcript, 6, 6, 8);
   assert.ok(
     zh.includes(
-      "仅预览第 6 轮的前 200,000 个字符，共 8 轮。发送报告时将附上完整会话。",
+      "当前显示第 6 轮的前 200,000 个字符，共 8 轮。发送报告时将附上完整会话。",
     ),
   );
   // The preview itself stops where the note says.
-  const shown = zh.match(/<pre[^>]*>(x*)<\/pre>/u)?.[1];
+  const shown = zh.match(/<p>(x*)<\/p>/u)?.[1];
   assert.equal(shown?.length, transcriptPreviewCharacters);
   // The note comes before the preview.
-  assert.ok(zh.indexOf("仅预览") < zh.indexOf("<details>"));
+  assert.ok(zh.indexOf("当前显示") < zh.indexOf("<details>"));
+  assert.match(zh, /查看更多/u);
   assert.ok(
     render("en-US", transcript, 6, 6, 8).includes(
       "Showing the first 200,000 characters of turn 6 of 8. The full conversation will be sent.",

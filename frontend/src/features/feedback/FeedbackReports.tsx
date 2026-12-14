@@ -32,6 +32,7 @@ import {
   buildTranscript,
   transcriptPreviewCharacters,
   type TranscriptExcerpt,
+  type TranscriptRow,
 } from "./transcript.ts";
 
 /**
@@ -598,20 +599,65 @@ function FeedbackDialog({
   );
 }
 
+// Keep messages together when possible. Split oversized messages without losing the speaker.
+function transcriptPages(turns: TranscriptRow[][]) {
+  const pages: TranscriptRow[][] = [[]];
+  let used = 0;
+  for (const row of turns.flat()) {
+    let text = row.text;
+    if (used && used + text.length > transcriptPreviewCharacters) {
+      pages.push([]);
+      used = 0;
+    }
+    while (text.length > transcriptPreviewCharacters) {
+      const chunk = text
+        .slice(0, transcriptPreviewCharacters)
+        .replace(/[\uD800-\uDBFF]$/, "");
+      pages.at(-1)!.push({ ...row, text: chunk });
+      pages.push([]);
+      text = text.slice(chunk.length);
+    }
+    pages.at(-1)!.push(text === row.text ? row : { ...row, text });
+    used += text.length;
+  }
+  return pages;
+}
+
 export function TranscriptPreview({ excerpt }: { excerpt: TranscriptExcerpt }) {
   const { locale, t } = useI18n();
-  const { first, last, total, text } = excerpt;
+  const [full, setFull] = useState<{
+    pages: TranscriptRow[][];
+    index: number;
+  } | null>(null);
+  const { first, last, turns } = excerpt;
+  const total = turns.length;
   const count = last - first + 1;
   const format = (n: number) => formatInteger(locale, n);
-  // Don't leave half a surrogate pair at the cutoff.
-  const visible = text
-    .slice(0, transcriptPreviewCharacters)
-    .replace(/[\uD800-\uDBFF]$/, "");
+  const initial = useMemo(
+    () => transcriptPages(turns.slice(first - 1, last)),
+    [turns, first, last],
+  );
+  const visible = full ? full.pages[full.index]! : initial[0]!;
+  function showMore() {
+    const pages = transcriptPages(turns);
+    const index =
+      first === 1 && pages.length > 1 && pages[0]!.length <= visible.length
+        ? 1
+        : 0;
+    setFull({ pages, index });
+  }
+
   let note;
-  if (visible.length < text.length) {
+  if (full) {
+    if (full.pages.length > 1)
+      note = t("report.preview_page", {
+        page: format(full.index + 1),
+        pages: format(full.pages.length),
+      });
+  } else if (initial.length > 1) {
     note = t("report.preview_truncated", {
       turn: format(last),
-      shown: format(visible.length),
+      shown: format(visible.reduce((sum, row) => sum + row.text.length, 0)),
       total: format(total),
     });
   } else if (count === 1 && total > 1) {
@@ -634,9 +680,58 @@ export function TranscriptPreview({ excerpt }: { excerpt: TranscriptExcerpt }) {
   return (
     <>
       {note && <p className="text-sm text-(--ui-content-muted)">{note}</p>}
-      <details>
+      <details
+        onToggle={(event) => {
+          if (!event.currentTarget.open) setFull(null);
+        }}
+      >
         <summary>{t("report.preview_transcript")}</summary>
-        <pre className="feedback-transcript">{visible}</pre>
+        <div key={full?.index ?? "initial"} className="feedback-transcript">
+          {visible.map((row, index) =>
+            "name" in row ? (
+              <details key={index} className="feedback-tool">
+                <summary>{t(`report.${row.role}`, { name: row.name })}</summary>
+                <pre>{row.text}</pre>
+              </details>
+            ) : (
+              <div key={index} data-speaker={row.role}>
+                <span>{t(`report.${row.role}`)}</span>
+                <p>{row.text}</p>
+              </div>
+            ),
+          )}
+        </div>
+        {!full && (initial.length > 1 || count < total) && (
+          <Button
+            variant="secondary"
+            size="sm"
+            className="mt-2 w-full border-(--ui-action-primary-border) text-(--ui-action-primary)"
+            onClick={showMore}
+          >
+            {t("report.preview_more")}
+            <Icon name="chevron" />
+          </Button>
+        )}
+        {full && full.pages.length > 1 && (
+          <div className="flex justify-between">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={full.index === 0}
+              onClick={() => setFull({ ...full, index: full.index - 1 })}
+            >
+              {t("report.preview_previous_page")}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={full.index === full.pages.length - 1}
+              onClick={() => setFull({ ...full, index: full.index + 1 })}
+            >
+              {t("report.preview_next_page")}
+            </Button>
+          </div>
+        )}
       </details>
     </>
   );

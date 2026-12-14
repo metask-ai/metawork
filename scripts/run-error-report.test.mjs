@@ -501,17 +501,99 @@ test("the error report preview shows the reason, model, description and attachme
   assert.ok(dialog.getByText("transcript.jsonl"));
   assert.equal(popup.querySelector("details").open, false);
   await app.user.click(dialog.getByText("Show conversation"));
-  const transcript = popup.querySelector("details[open] pre").textContent;
-  assert.ok(transcript);
+  const transcript = popup.querySelector(
+    "details[open] [data-speaker=user] p",
+  ).textContent;
+  assert.equal(transcript, fixture.tasks[0].runs[0].input.text);
+  assert.ok(dialog.getByText("You"));
+  assert.doesNotMatch(
+    popup.querySelector(".feedback-transcript").textContent,
+    /"blocks"|"role"/,
+  );
   assert.equal(app.sent.length, 0);
   await app.user.click(dialog.getByRole("button", { name: "Send report" }));
   await waitFor(() => assert.equal(app.sent.length, 1));
   assert.equal(screen.queryByRole("alertdialog"), null);
   assert.equal(app.sent[0].description, "Failed twice");
-  assert.equal(app.sent[0].transcript, transcript);
+  assert.deepEqual(JSON.parse(app.sent[0].transcript), {
+    role: "user",
+    blocks: [{ type: "text", text: transcript }],
+  });
 });
 
-test("a historical error preview stops at the selected Run but sends the full conversation", async (ctx) => {
+test("the last five turns expand to a hundred without changing the report", async (ctx) => {
+  hostSettings.automaticErrorReports = false;
+  const app = await renderApp(ctx, undefined, 100);
+  await app.open("Failed task");
+  await app.user.click(
+    screen.getByRole("button", { name: "Report a problem" }),
+  );
+  const popup = await screen.findByRole("dialog");
+  const dialog = within(popup);
+  await app.user.click(dialog.getByRole("button", { name: "Preview report" }));
+  await dialog.findByText(/Showing the last 5 of 100 turns/);
+  await app.user.click(dialog.getByText("Show conversation"));
+  const visible = () =>
+    popup.querySelector("details[open] .feedback-transcript").textContent;
+  assert.equal(visible().match(/prompt \d+/g).length, 5);
+  assert.match(visible(), /prompt 96.*prompt 100/s);
+  await app.user.click(dialog.getByRole("button", { name: "Show more" }));
+  const all = visible();
+  assert.equal(all.match(/prompt \d+/g).length, 100);
+  assert.equal(dialog.queryByText(/Showing the last 5/), null);
+  assert.equal(app.sent.length, 0);
+  await app.user.click(dialog.getByText("Show conversation"));
+  await dialog.findByText(/Showing the last 5 of 100 turns/);
+  await app.user.click(dialog.getByRole("button", { name: "Send report" }));
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  const messages = app.sent[0].transcript.trim().split("\n").map(JSON.parse);
+  assert.deepEqual(
+    messages.map((message) => message.blocks[0].text),
+    all.match(/prompt \d+/g),
+  );
+});
+
+test("oversized conversations page in both directions without losing text or splitting emoji", async () => {
+  const { TranscriptPreview } = await vite.ssrLoadModule(
+    "/src/features/feedback/FeedbackReports.tsx",
+  );
+  const user = userEvent.setup({ document: dom.window.document });
+  const transcript = "x".repeat(199_999) + "😀end\n";
+  const { container } = render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(TranscriptPreview, {
+        excerpt: {
+          turns: [[{ role: "assistant", text: transcript }]],
+          first: 1,
+          last: 1,
+        },
+      }),
+    ),
+  );
+  await user.click(screen.getByText("Show conversation"));
+  const visible = () =>
+    container.querySelector('[data-speaker="assistant"] p').textContent;
+  const first = visible();
+  assert.equal(first.length, 199_999);
+  await user.click(screen.getByRole("button", { name: "Show more" }));
+  assert.ok(screen.getByText(/Page 2 of 2/));
+  assert.equal(first + visible(), transcript);
+  const next = screen.getByRole("button", { name: "Next page" });
+  assert.ok(next.disabled);
+  await user.click(screen.getByRole("button", { name: "Previous page" }));
+  assert.equal(visible(), first);
+  await user.click(next);
+  assert.equal(visible(), "😀end\n");
+});
+
+test("a historical error preview starts at the selected Run and can show later turns", async (ctx) => {
   hostSettings.automaticErrorReports = false;
   const app = await renderApp(ctx, undefined, 3);
   await app.open("Failed task");
@@ -526,6 +608,8 @@ test("a historical error preview stops at the selected Run but sends the full co
   await app.user.click(dialog.getByText("Show conversation"));
   assert.ok(dialog.getByText(/prompt 2/));
   assert.equal(dialog.queryByText(/prompt 3/), null);
+  await app.user.click(dialog.getByRole("button", { name: "Show more" }));
+  assert.ok(dialog.getByText(/prompt 3/));
   assert.equal(app.sent.length, 0);
   await app.user.click(dialog.getByRole("button", { name: "Send report" }));
   await waitFor(() => assert.equal(app.sent.length, 1));

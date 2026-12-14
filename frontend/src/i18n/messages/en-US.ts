@@ -429,6 +429,16 @@ export const enUS = {
     "Showing turns {range} of {total}. The full conversation will be sent.",
   "report.preview_truncated":
     "Showing the first {shown} characters of turn {turn} of {total}. The full conversation will be sent.",
+  "report.preview_more": "Show more",
+  "report.user": "You",
+  "report.assistant": "Assistant",
+  "report.tool_input": "{name} · Tool input",
+  "report.tool_output": "{name} · Tool output",
+  "report.tool_error": "{name} · Tool error",
+  "report.preview_page":
+    "Page {page} of {pages}. The full conversation will be sent.",
+  "report.preview_previous_page": "Previous page",
+  "report.preview_next_page": "Next page",
   "report.preview_transcript": "Show conversation",
   "report.back": "Back",
   "report.upload_session": "Upload",

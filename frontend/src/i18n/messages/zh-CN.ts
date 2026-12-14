@@ -371,13 +371,23 @@ export const zhCN: Record<MessageId, string> = {
   "report.preview_description":
     "以下文件将上传到 support.metask-ai.com。对话内容与 MetaWork 中显示的一致，已隐藏 MetaWork 保存的账号和模型凭据；文件内容和命令输出里的其他密钥无法识别，发送前请检查。不会发送原始会话检查点。",
   "report.preview_recent":
-    "仅预览最近 {shown} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
+    "当前显示最近 {shown} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
   "report.preview_single":
-    "仅预览第 {turn} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
+    "当前显示第 {turn} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
   "report.preview_range":
-    "仅预览第 {range} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
+    "当前显示第 {range} 轮对话，共 {total} 轮。发送报告时将附上完整会话。",
   "report.preview_truncated":
-    "仅预览第 {turn} 轮的前 {shown} 个字符，共 {total} 轮。发送报告时将附上完整会话。",
+    "当前显示第 {turn} 轮的前 {shown} 个字符，共 {total} 轮。发送报告时将附上完整会话。",
+  "report.preview_more": "查看更多",
+  "report.user": "你",
+  "report.assistant": "助手",
+  "report.tool_input": "{name} · 工具输入",
+  "report.tool_output": "{name} · 工具输出",
+  "report.tool_error": "{name} · 调用失败",
+  "report.preview_page":
+    "第 {page} 页，共 {pages} 页。发送报告时将附上完整会话。",
+  "report.preview_previous_page": "上一页",
+  "report.preview_next_page": "下一页",
   "report.preview_transcript": "查看对话内容",
   "report.back": "返回",
   "report.upload_session": "上传",

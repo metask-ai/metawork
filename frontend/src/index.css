@@ -10409,12 +10409,41 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   color: var(--ui-content-muted);
 }
 .feedback-transcript {
+  display: grid;
+  gap: 10px;
   max-height: 240px;
   overflow: auto;
   margin: 8px 0 0;
-  font-size: 12px;
-  white-space: pre-wrap;
+  padding-right: 8px;
+  font-size: 14px;
   user-select: text;
+}
+.feedback-transcript [data-speaker] > span,
+.feedback-tool summary {
+  color: var(--ui-content-muted);
+  font-size: 12px;
+}
+.feedback-transcript [data-speaker="user"] {
+  justify-self: end;
+  max-width: 90%;
+}
+.feedback-transcript [data-speaker="user"] > span {
+  display: block;
+  text-align: right;
+}
+.feedback-transcript p,
+.feedback-tool pre {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.feedback-transcript [data-speaker="user"] p {
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: var(--ui-surface-panel-2);
+}
+.feedback-tool pre {
+  font-size: 12px;
 }
 .task-facts {
   display: grid;
