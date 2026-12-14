@@ -65,6 +65,9 @@ const { decodeAppSnapshot, decodeOfficeComponent } = await vite.ssrLoadModule(
   "/src/contracts/decode-contracts.ts",
 );
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+const { appReducer, initialAppState } = await vite.ssrLoadModule(
+  "/src/stores/store.ts",
+);
 
 test.afterEach(() => cleanup());
 test.after(async () => {
@@ -492,6 +495,44 @@ test("the fixtures Product Control wrote carry a real Office request and compone
   );
   assert.equal(decoded.officeComponent.phase, "not_installed");
   assert.deepEqual(decoded.officeComponent.actions, ["install"]);
+});
+
+test("the store keeps an unchanged card, so its slot keeps its callback", () => {
+  const view = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const accept = (state, revision, officeRequest) =>
+    appReducer(state, {
+      type: "snapshot.accepted",
+      snapshot: decodeAppSnapshot({
+        ...view,
+        revision,
+        taskPage: {
+          ...view.taskPage,
+          officeRequest: officeRequest ?? view.taskPage.officeRequest,
+        },
+      }),
+      receivedAt: Number(revision),
+    });
+  const first = accept(initialAppState, "1");
+  const card = first.snapshot.taskPage.officeRequest;
+  assert.ok(card !== null);
+  // A later snapshot that decodes the same card keeps the object.
+  const second = accept(first, "2");
+  assert.ok(second.snapshot.taskPage.officeRequest === card);
+  // A changed card is the new one.
+  const declined = accept(second, "3", {
+    ...view.taskPage.officeRequest,
+    canDecline: false,
+  });
+  assert.ok(declined.snapshot.taskPage.officeRequest !== card);
+  assert.equal(declined.snapshot.taskPage.officeRequest.canDecline, false);
 });
 
 test("the client sends the payload the Host's dispatcher test decodes", async () => {

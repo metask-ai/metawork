@@ -11170,6 +11170,45 @@ test "an Office request reaches its Task through the handoff, and its card's com
     try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .@"continue", null));
 }
 
+test "a refused Office answer is logged with its reason, a refused continuation as a refused message, and the card says why first" {
+    var refused: TestRunLog = .{ .only = .@"office.request_refused" };
+    {
+        var control = try testRuntimeWith(.{ .log_sink = refused.sink() });
+        defer control.deinit();
+        try fixtureOfficeRequest(&control);
+        // Not ready: the Task refuses the continuation and says why.
+        try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "continue"));
+        try std.testing.expectEqual(@as(usize, 1), refused.count);
+        try refused.expect(0, .@"office.request_refused", .info, .{ .task_id = 3, .run_id = 7, .action = "continue", .reason = "component_not_ready", .origin = "user" });
+    }
+    var rejected: TestRunLog = .{ .only = .@"input.rejected" };
+    var control = try testRuntimeWith(.{ .log_sink = rejected.sink() });
+    defer control.deinit();
+    try fixtureOfficeRequest(&control);
+    const recovery = control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 41943040, .installed_bytes = 167772160 });
+    try std.testing.expect(control.office_python.report(recovery.recover, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }));
+    // The Run that asked completed.
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_publication.store(.published, .release);
+    run.terminal_observed = true;
+    run.event_stream_finalized = true;
+    var snapshot: [256 * 1024]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":true,\"continueBlocker\":null}") != null);
+    // While the Task would refuse the sentence, the card says why with the
+    // Composer's reason instead of offering to continue.
+    control.shutting_down = true;
+    control.bumpRevision();
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":false,\"continueBlocker\":\"shutting_down\"}") != null);
+    control.shutting_down = false;
+    control.bumpRevision();
+    // Ready, and the Task would take it, but not this sentence: the
+    // message the Task refuses is logged as a refused message.
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "   "));
+    try std.testing.expectEqual(@as(usize, 1), rejected.count);
+    try rejected.expect(0, .@"input.rejected", .info, .{ .task_id = 3, .action = "office_continue", .reason = "missing_instruction", .origin = "user" });
+}
+
 test "Office component state lives in Control and is logged as it changes" {
     var records: TestRunLog = .{ .only = .@"component.state_changed" };
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });

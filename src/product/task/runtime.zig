@@ -9577,6 +9577,13 @@ test "an Office request goes for good when the user sends a message, archives or
     try std.testing.expect(try runtime.setArchived(1, true));
     try std.testing.expect(try runtime.setArchived(1, false));
     try std.testing.expect(!runtime.officeRequestStands(1, 4));
+    // Nor does a deletion that fails: the request is withdrawn when it
+    // begins, not hidden while it runs.
+    runtime.find(1).?.office_request = .{ .run_id = 4 };
+    try std.testing.expect(try runtime.requestDeletion(1));
+    try std.testing.expectEqual(office_request.State.withdrawn, runtime.find(1).?.office_request.?.state);
+    runtime.find(1).?.deletion = .idle;
+    try std.testing.expect(!runtime.officeRequestStands(1, 4));
     // Declining is refused for a component that is not asking to download.
     runtime.find(1).?.office_request = .{ .run_id = 4 };
     try std.testing.expectEqual(OfficeAnswerResult.refused, try runtime.answerOfficeRequest(1, 4, .decline, .{ .ready = true }, effects));
