@@ -46,9 +46,9 @@ function Resolve-InstallRoot($Value) {
 function Test-LegacyRunning($Root, $Profile) {
     $prefix = $Root.TrimEnd('\') + '\'
     foreach ($process in Get-CimInstance Win32_Process -ErrorAction Stop) {
-        if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith($prefix, 'OrdinalIgnoreCase')) { return $true }
+        if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
         if ($process.Name -eq 'msedgewebview2.exe' -and $process.CommandLine -and
-            $process.CommandLine.IndexOf($Profile, 'OrdinalIgnoreCase') -ge 0) { return $true }
+            $process.CommandLine.IndexOf($Profile, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
         if ($process.Name -eq 'metawork.exe' -and -not $process.ExecutablePath) {
             throw 'Cannot inspect a running MetaWork process'
         }
