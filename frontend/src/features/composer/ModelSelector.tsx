@@ -27,6 +27,7 @@ type Placement = "left" | "right" | "inline";
 
 function useDetailPlacement(positioner: HTMLDivElement | null) {
   const [placement, setPlacement] = useState<Placement>("inline");
+  const [anchorHidden, setAnchorHidden] = useState(false);
   useLayoutEffect(() => {
     if (!positioner) return;
     const viewport = window.visualViewport;
@@ -36,6 +37,7 @@ function useDetailPlacement(positioner: HTMLDivElement | null) {
       if (!rect.width) return;
       const left = viewport?.offsetLeft ?? 0;
       const width = viewport?.width ?? document.documentElement.clientWidth;
+      setAnchorHidden(positioner.hasAttribute("data-anchor-hidden"));
       const required = detailWidth + detailGap + edgePadding;
       if (left + width - rect.right >= required) setPlacement("right");
       else if (rect.left - left >= required) setPlacement("left");
@@ -44,7 +46,9 @@ function useDetailPlacement(positioner: HTMLDivElement | null) {
     measure();
     // Changing the sidebar can move the anchor without changing its size.
     const movement = new MutationObserver(measure);
-    movement.observe(positioner, { attributeFilter: ["style"] });
+    movement.observe(positioner, {
+      attributeFilter: ["style", "data-anchor-hidden"],
+    });
     const size =
       typeof ResizeObserver === "undefined"
         ? null
@@ -61,7 +65,7 @@ function useDetailPlacement(positioner: HTMLDivElement | null) {
       viewport?.removeEventListener("scroll", measure);
     };
   }, [positioner]);
-  return placement;
+  return { placement, anchorHidden };
 }
 
 export type ModelSelectorOption = {
@@ -107,7 +111,7 @@ export function ModelSelector({
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [positioner, setPositioner] = useState<HTMLDivElement | null>(null);
-  const placement = useDetailPlacement(positioner);
+  const { placement, anchorHidden } = useDetailPlacement(positioner);
   const sideDetails = placement !== "inline";
   const hasLoad = options.some((model) => model.presentation?.load != null);
   const hasMultiplier = options.some(
@@ -194,6 +198,7 @@ export function ModelSelector({
           className="model-picker-positioner"
           side="top"
           align="end"
+          sticky={anchorHidden}
           collisionAvoidance={{
             side: "flip",
             align: "shift",
