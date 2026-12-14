@@ -113,6 +113,7 @@ export function OfficeRequestCard({
       <p aria-live="polite">{t(phaseMessage(component), sizes)}</p>
       {component.phase === "downloading" && (
         <p
+          className="office-request-progress"
           role="progressbar"
           aria-label={t("office.request.progress_label")}
           aria-valuemin={0}
@@ -130,13 +131,17 @@ export function OfficeRequestCard({
         </p>
       )}
       {component.reason && (
-        <p>{t(`office.request.reason.${component.reason}` as MessageId)}</p>
+        <p className="office-request-note">
+          {t(`office.request.reason.${component.reason}` as MessageId)}
+        </p>
       )}
       {request.continueBlocker && (
-        <p>{t(`mutation.reason.${request.continueBlocker}` as MessageId)}</p>
+        <p className="office-request-note">
+          {t(`mutation.reason.${request.continueBlocker}` as MessageId)}
+        </p>
       )}
       {outcome && (
-        <p role="alert">
+        <p className="office-request-alert" role="alert">
           {t(
             outcome === "refused"
               ? "office.request.refused"
