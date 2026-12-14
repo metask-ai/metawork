@@ -267,7 +267,7 @@ Permission occurrence 在 `uiHistory` 中额外携带 `agentRequestId` 与 nulla
 
 Task detail 的 `permissionReviewExplanation` 精确为 `null | { cause, reason }`，只在当前请求的 `permissionReviewState=needs_user` 时发布对象；导航 summary 不携带理由。`cause` 只接受 `unavailable | reviewer_concern | rejection_limit | context_incomplete | timeout | call_failed | invalid_response | capacity | input_changed | state_changed | sensitive_location | unverifiable_target`；最后两个表示 MetaWork 自己的判断把请求直接交给人，没有询问审核。分类来自 Host 的实际退出路径，不从模型理由推断。`reason` 仅在 `reviewer_concern | rejection_limit` 时可以是非空、无控制字符、最多 512 UTF-8 字节的 Host 脱敏文本，其他 cause 必须为 null。对象绑定 Task 当前 pending request，不跨请求复用，也不进入持久化或 `uiHistory`。Renderer 将理由标明为审核模型说明，不将它用作 authority 或系统效果证明。
 
-Task detail 还精确发布 `permissionReviewStartedAtUnixMs`：正数 decimal string（Unix 毫秒）或 null。只有 `permissionReviewState=reviewing` 时可以非 null，表示当前审核开始的墙钟时刻；审核中没有时钟可读时也是 null。Renderer 只用它显示已用时间，不显示倒计时，不据此推断审核结果或超时。
+Task detail 还精确发布 `permissionReviewStartedAtUnixMs`：正数 decimal string（Unix 毫秒）或 null。只有 `permissionReviewState=reviewing` 时可以非 null，表示当前审核开始的墙钟时刻；审核中没有时钟可读时也是 null。Renderer 不得据此推断审核结果或超时。
 
 `uiHistory` 的 `state` 另有 `unanswered`：定时任务触发记录开出的 Run 里，没人在 2 小时或计划下一次到期之前回答，Host 以无人应答结束了这一步。它的 `answeredBy` 必为 null，可以带 outcome 为 `needs_user` 的 `review`；对话里显示为「没人确认，这一步已跳过」，不按用户拒绝显示。待答请求 `pendingUi` 另带必填可空的 `unattendedDeadlineUnixMs`（canonical decimal u64 毫秒）：只有这类 Run 在等人时非空，值是这一步会被跳过的时间（2 小时和计划下一次到期中较早的一个），卡片据此写明截止时间；用户发起的 Run 为 null。
 

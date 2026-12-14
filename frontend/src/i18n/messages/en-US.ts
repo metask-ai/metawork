@@ -1235,7 +1235,6 @@ export const enUS = {
   "task.phase.queued": "Queued",
   "task.phase.running": "Working",
   "task.phase.waiting_ui": "Needs attention",
-  "task.phase.reviewing": "Automatic review",
   "task.phase.stopping": "Stopping",
   "task.phase.completed": "Completed",
   "task.phase.stopped": "Stopped",
@@ -1886,10 +1885,6 @@ export const enUS = {
     "This task uses manual approval. Please confirm this operation.",
   "approval.confirm_request":
     "Please decide whether to proceed with this operation.",
-  "approval.reviewing":
-    "Automatic review in progress · {seconds}s. You can also decide now.",
-  "approval.reviewing_status":
-    "Automatic review in progress. You can also decide now.",
   "approval.tool_not_run": "{tool} did not run because you denied permission.",
   "approval.operation_not_run":
     "The operation did not run because you denied permission.",
@@ -1950,8 +1945,6 @@ export const enUS = {
   "approval.reviewer_note": "Reviewer’s note:",
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
-  "approval.partial_preview":
-    "Only part of this operation is shown. Open Request information to see it in full.",
   "approval.command_effects":
     "The system has not verified the command’s full effects.",
   "approval.command_unavailable":
@@ -1982,21 +1975,14 @@ export const enUS = {
   "approval.arguments": "Arguments",
   "approval.deny": "Deny",
   "approval.allow_once": "Allow once",
-  "approval.allow_session_file": "Allow further changes to this file",
-  "approval.deny_session_file": "Deny further changes to this file",
-  "approval.scope_file_session":
-    "Only {tool} changes to this file are covered. The changes may differ.",
-  "approval.allow_session": "Allow future identical operations",
-  "approval.deny_session": "Deny future identical operations",
-  "approval.more_allow_options": "More approval options",
-  "approval.scope_once": "Only this operation",
+  "approval.allow_session": "Always allow",
+  "approval.deny_session": "Always deny",
   "approval.scope_session_available":
-    "The full operation details must match this request exactly.",
+    "Only for identical operations in this task.",
   "approval.scope_command_session":
-    "The command and the Agent's description must both match this request exactly.",
-  "approval.scope_full_request":
-    "See Request information for the full content.",
-  "approval.session_expiry": "Applies only to this task, never to other tasks.",
+    "Only in this task, with the same command and Agent description.",
+  "approval.scope_file_session":
+    "Only for {tool} changes to this file in this task, even if the content differs.",
   "approval.handoff.sensitive_location":
     "This involves a sensitive location. Please confirm.",
   "approval.handoff.unverifiable_target":
@@ -2010,18 +1996,13 @@ export const enUS = {
     "MetaWork can't verify whether this path leads to a sensitive location.",
   "approval.note.unverifiable_url":
     "MetaWork can't verify which site this address actually reaches.",
-  "approval.allow_session_place": "Allow future reads of this location",
-  "approval.deny_session_place": "Deny future reads of this location",
-  "approval.allow_session_host": "Allow future visits to {host}",
-  "approval.deny_session_host": "Deny future visits to {host}",
-  "approval.scope_place_read":
-    "Only reading this file is covered, not other files in the same sensitive location.",
+  "approval.scope_place_read": "Only for reading this file in this task.",
   "approval.scope_place_list":
-    "Only listing file names in this location is covered, not reading their contents.",
+    "Only for listing file names here in this task, excluding file contents.",
   "approval.scope_place_search":
-    "Only searching file contents in this location is covered. Results show the matching content.",
+    "Only for searching file contents here and showing matches in this task.",
   "approval.scope_host_session":
-    "Only visits to {host} are covered. Allowing a site also allows the sites it redirects to.",
+    "Only for visits to {host} and sites it redirects to in this task.",
   "approval.place.ssh": "SSH keys (~/.ssh)",
   "approval.place.gnupg": "GPG keys (~/.gnupg)",
   "approval.place.aws": "AWS credentials (~/.aws)",

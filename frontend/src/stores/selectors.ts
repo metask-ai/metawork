@@ -74,7 +74,6 @@ export function orderedTasks<T extends TaskNavigation>(tasks: T[]): T[] {
 }
 
 export type TaskDisplayState =
-  | { kind: "permission_review" }
   | {
       kind: "phase";
       value: NonNullable<TaskView["currentRunPhase"]>;
@@ -98,7 +97,8 @@ export function lastTerminalRun(task: TaskView): RunView | null {
 }
 
 export function taskDisplayState(task: TaskNavigation): TaskDisplayState {
-  if (permissionReviewInProgress(task)) return { kind: "permission_review" };
+  if (permissionReviewInProgress(task))
+    return { kind: "phase", value: "running" };
   if (task.currentRunPhase)
     return { kind: "phase", value: task.currentRunPhase };
   const compact = activeCompact(task);
