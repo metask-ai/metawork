@@ -520,7 +520,7 @@ const ReviewScenario = struct {
             .worker_count = 1,
             .queue_capacity = 1,
             .max_sessions = 1,
-            .event_ready_notifier = if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else null,
+            .event_ready_notifier = if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else fixture.default_event_ready_notifier,
         });
         errdefer {
             shutdownTestComposition(runtime) catch unreachable;
