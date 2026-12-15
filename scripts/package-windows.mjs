@@ -493,8 +493,9 @@ async function packageWindows() {
       "build",
       `-Dtarget=${bundle.target}`,
       "-Doptimize=ReleaseSafe",
+      // The installed distribution is the release identity.
+      "-Dartifact=release",
       "-Dautomatic-update-check=true",
-      "-Ddistribution=true",
       "--prefix",
       distribution.releaseBuildPath,
     ],

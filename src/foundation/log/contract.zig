@@ -683,7 +683,7 @@ pub fn storageOpenFailed(sink: ?Sink, store: Store, err: anyerror) void {
     });
 }
 
-pub const IdentityMigrationStep = enum { data_root, record, paths, account, models, mcp };
+pub const IdentityMigrationStep = enum { data_root, record, paths, settings, account, models, mcp };
 pub const IdentityMigrationOutcome = enum {
     moved,
     moved_by_another,

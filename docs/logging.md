@@ -180,11 +180,12 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 | 平台或构建 | 目录 |
 |---|---|
-| Windows | `%LOCALAPPDATA%\MetaWork\Logs\` |
-| macOS | `~/Library/Logs/MetaWork Dev/` |
+| 正式版，Windows | `%LOCALAPPDATA%\MetaWork\Logs\` |
+| 正式版，macOS | `~/Library/Logs/MetaWork/` |
+| 开发构建 | Windows `%LOCALAPPDATA%\MetaWork Dev\Logs\`；macOS `~/Library/Logs/MetaWork Dev/` |
 | 自动化构建 | 与其数据目录同名的独立日志目录 |
 
-开发构建与正式构建共用同一目录，用启动头中的构建类型区分。
+每种构建的日志目录各自独立。正式版身份以前的 macOS 版本把日志写在 `~/Library/Logs/MetaWork Dev/`；迁移不移动这些文件，正式版也不清理那个目录（本地开发构建仍在用它）。
 
 ### 7.2 文件
 

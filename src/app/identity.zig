@@ -6,8 +6,8 @@
 //! One table gives every value for each artifact kind. The release identity
 //! is spelled out once; development derives from it and automation from
 //! development, so no other value is written as a literal (an architecture
-//! guard keeps it so). Until the release identity switch, `app.zon` names
-//! the development identity, which today's installers ship.
+//! guard keeps it so). `app.zon` names the release identity: the installed
+//! distribution is the release build, and only packaging reads the id there.
 const std = @import("std");
 const app_manifest = @import("app_manifest_zon");
 const artifact_options = @import("metawork_artifact_options");
@@ -36,28 +36,25 @@ const automation_data_directory_name = release_data_directory_name ++ " Automati
 /// What `app.zon` names: the Bundle ID of the app bundle, the installer's
 /// app_id and the signature. Packaging reads it there.
 pub const bundle_id = app_manifest.id;
-/// Whether `app.zon` already names the release identity. Changing `app.zon`
-/// is the switch; everything that must change with it follows this value.
-pub const switched_to_release_identity = std.mem.eql(u8, bundle_id, release_bundle_id);
 
 comptime {
-    if (!switched_to_release_identity and !std.mem.eql(u8, bundle_id, development_bundle_id))
-        @compileError("app.zon .id must be the release or the development Bundle ID");
+    // Installed MetaWork runs as this identity. Naming another one in
+    // app.zon would ship a package its installations do not recognize.
+    if (!std.mem.eql(u8, bundle_id, release_bundle_id))
+        @compileError("app.zon .id must be the release Bundle ID");
 }
 
 pub const version = app_manifest.version;
 pub const commit = artifact_options.commit;
-pub const build_kind: enum(u8) { development, distribution, automation } =
-    if (artifact_kind == .automation) .automation else if (artifact_options.distribution) .distribution else .development;
+/// The release build is the installed distribution: there is no
+/// distribution of another identity, and no release build that is not one.
+pub const build_kind: enum(u8) { development, distribution, automation } = switch (artifact_kind) {
+    .development => .development,
+    .release => .distribution,
+    .automation => .automation,
+};
 pub const automatic_update_checks = artifact_options.automatic_update_checks;
 pub const sdk_updates = @hasField(@TypeOf(app_manifest), "updates");
-
-comptime {
-    // An installed distribution runs as the identity its installer and its
-    // signature carry; a build whose runner id differs cannot be packaged.
-    if (artifact_options.distribution and !std.mem.eql(u8, runnerBundleIdFor(artifact_kind), bundle_id))
-        @compileError("an installed distribution must run as the Bundle ID app.zon gives its installer and signature");
-}
 
 pub fn runnerBundleIdFor(kind: ArtifactKind) []const u8 {
     return switch (kind) {
@@ -67,17 +64,13 @@ pub fn runnerBundleIdFor(kind: ArtifactKind) []const u8 {
     };
 }
 
-/// The directory under the platform's application data location. Windows
-/// development builds keep sharing the release directory until the switch:
-/// until then the installers are development builds, and moving their
-/// directory would move every user's data.
-pub fn dataDirectoryNameFor(kind: ArtifactKind, os_tag: std.Target.Os.Tag, switched: bool) []const u8 {
+/// The directory under the platform's application data location, the same
+/// on every platform. Development and automation builds never share the
+/// release build's data.
+pub fn dataDirectoryNameFor(kind: ArtifactKind) []const u8 {
     return switch (kind) {
         .release => release_data_directory_name,
-        .development => if (os_tag == .macos or switched)
-            development_data_directory_name
-        else
-            release_data_directory_name,
+        .development => development_data_directory_name,
         .automation => automation_data_directory_name,
     };
 }
@@ -114,8 +107,8 @@ pub fn runnerBundleId() []const u8 {
     return runnerBundleIdFor(artifact_kind);
 }
 
-pub fn dataDirectoryName(os_tag: std.Target.Os.Tag) []const u8 {
-    return dataDirectoryNameFor(artifact_kind, os_tag, switched_to_release_identity);
+pub fn dataDirectoryName() []const u8 {
+    return dataDirectoryNameFor(artifact_kind);
 }
 
 pub fn dataRootSubdirectory(os_tag: std.Target.Os.Tag) ?[]const u8 {
@@ -141,16 +134,13 @@ test "identity table: development and automation values are byte for byte the on
     try testing.expectEqualStrings("com.metask.metawork.dev.account", accountCredentialServiceFor(.development));
     try testing.expectEqualStrings("com.metask.metawork.dev.account.custom-providers", customProviderCredentialServiceFor(.development));
     try testing.expectEqualStrings("com.metask.metawork.dev.mcp", mcpCredentialServiceFor(.development));
-    try testing.expectEqualStrings("MetaWork Dev", dataDirectoryNameFor(.development, .macos, false));
-    try testing.expectEqualStrings("MetaWork", dataDirectoryNameFor(.development, .windows, false));
+    try testing.expectEqualStrings("MetaWork Dev", dataDirectoryNameFor(.development));
 
     try testing.expectEqualStrings("com.metask.metawork.dev.automation", runnerBundleIdFor(.automation));
     try testing.expectEqualStrings("com.metask.metawork.dev.automation.account", accountCredentialServiceFor(.automation));
     try testing.expectEqualStrings("com.metask.metawork.dev.automation.account.custom-providers", customProviderCredentialServiceFor(.automation));
     try testing.expectEqualStrings("com.metask.metawork.dev.automation.mcp", mcpCredentialServiceFor(.automation));
-    for ([_]std.Target.Os.Tag{ .macos, .windows }) |os| for ([_]bool{ false, true }) |switched| {
-        try testing.expectEqualStrings("MetaWork Automation", dataDirectoryNameFor(.automation, os, switched));
-    };
+    try testing.expectEqualStrings("MetaWork Automation", dataDirectoryNameFor(.automation));
     for ([_]ArtifactKind{ .development, .automation }) |kind| for ([_]std.Target.Os.Tag{ .macos, .windows }) |os| {
         try testing.expect(dataRootSubdirectoryFor(kind, os) == null);
     };
@@ -161,27 +151,17 @@ test "identity table: release values" {
     try testing.expectEqualStrings("com.metask.metawork.account", accountCredentialServiceFor(.release));
     try testing.expectEqualStrings("com.metask.metawork.models", customProviderCredentialServiceFor(.release));
     try testing.expectEqualStrings("com.metask.metawork.mcp", mcpCredentialServiceFor(.release));
-    for ([_]std.Target.Os.Tag{ .macos, .windows }) |os| for ([_]bool{ false, true }) |switched| {
-        try testing.expectEqualStrings("MetaWork", dataDirectoryNameFor(.release, os, switched));
-    };
+    try testing.expectEqualStrings("MetaWork", dataDirectoryNameFor(.release));
     try testing.expectEqualStrings("Data", dataRootSubdirectoryFor(.release, .macos).?);
     try testing.expect(dataRootSubdirectoryFor(.release, .windows) == null);
 }
 
-test "identity table: Windows development builds get their own data directory with the switch, not before" {
-    try testing.expectEqualStrings("MetaWork", dataDirectoryNameFor(.development, .windows, false));
-    try testing.expectEqualStrings("MetaWork Dev", dataDirectoryNameFor(.development, .windows, true));
-    try testing.expectEqualStrings("MetaWork Dev", dataDirectoryNameFor(.development, .macos, true));
-    // The release directory never moves with the switch.
-    try testing.expectEqualStrings("MetaWork", dataDirectoryNameFor(.release, .windows, true));
-}
-
-test "identity table: app.zon still names the development identity" {
-    try testing.expect(!switched_to_release_identity);
-    try testing.expectEqualStrings(development_bundle_id, bundle_id);
+test "identity table: app.zon names the release identity, and only the release build is installed" {
+    try testing.expectEqualStrings(release_bundle_id, bundle_id);
+    try testing.expectEqual(artifact_kind == .release, build_kind == .distribution);
     switch (artifact_kind) {
-        .development => try testing.expectEqualStrings(bundle_id, runnerBundleId()),
+        .development => try testing.expectEqualStrings(development_bundle_id, runnerBundleId()),
         .automation => try testing.expectEqualStrings(automation_bundle_id, runnerBundleId()),
-        .release => try testing.expectEqualStrings(release_bundle_id, runnerBundleId()),
+        .release => try testing.expectEqualStrings(bundle_id, runnerBundleId()),
     }
 }

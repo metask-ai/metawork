@@ -303,7 +303,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 ### 5.8 桌面能力
 
 - 提供窗口与应用生命周期管理；
-- 同一 canonical 产品数据目录最多有一个主实例。分发版与普通开发版共用数据根，自动化使用独立命名空间。只有取得 lease 的进程才初始化 Store；
+- 同一 canonical 产品数据目录最多有一个主实例。分发版、普通开发版与自动化各用独立的数据根，互不交接。只有取得 lease 的进程才初始化 Store；
 - 重复启动在打开 Store 之前把有界启动参数与工作目录交给主实例，主实例恢复并聚焦窗口；`metawork://` 链接同样交给主实例。同一数据目录上的再次启动不区分版本或构建，只激活已在运行的那个，不提供重启切换；
 - 开发入口要求本进程成为主实例：已有实例时它的窗口被激活，开发进程说明原因后以失败状态退出。主实例没有响应或较旧版本占着数据目录时给出可操作提示，并以失败状态退出；只有交给主实例的启动成功退出；
 - 一体化标题栏由 Renderer 绘制窗口按钮并提交固定语义意图，Bridge 校验 transport authority 后交由 Application 通过 Native SDK Runtime API 或已登记 Native Compat seam 执行；Windows 用户双击有效标题栏候选区时切换最大化/还原，普通按下仍进入系统拖动语义，macOS 保留 Native SDK 与系统偏好定义的标题栏双击行为；Renderer 不持有原生窗口 identity、handle 或执行权；

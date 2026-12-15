@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseBuildArguments, buildNative } from "./build.mjs";
+import {
+  parseBuildArguments,
+  buildNative,
+  nativeBuildArguments,
+} from "./build.mjs";
 
 test("ordinary debug and release builds do not imply an update channel", () => {
   for (const mode of ["debug", "release"]) {
@@ -41,4 +45,24 @@ test("automation cannot accidentally launch an official update-enabled build", a
     }),
     /automation artifacts must not enable official update checks/,
   );
+});
+
+test("only the installed distribution builds the release identity", () => {
+  const artifact = (options) =>
+    nativeBuildArguments({
+      target: "aarch64-macos.13.0",
+      optimize: "ReleaseSafe",
+      ...options,
+    }).filter(
+      (value) =>
+        value.startsWith("-Dartifact=") ||
+        value.startsWith("-Dautomatic-update-check") ||
+        value.startsWith("-Ddistribution"),
+    );
+  assert.deepEqual(artifact({ automaticUpdateCheck: true }), [
+    "-Dartifact=release",
+    "-Dautomatic-update-check=true",
+  ]);
+  assert.deepEqual(artifact({}), ["-Dartifact=development"]);
+  assert.deepEqual(artifact({ automation: true }), ["-Dartifact=automation"]);
 });

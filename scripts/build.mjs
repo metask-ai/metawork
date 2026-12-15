@@ -46,6 +46,45 @@ export async function buildFrontend(
   await verifyFrontendBuild(root, { outDir });
 }
 
+/**
+ * The Native SDK build arguments. The installed distribution is the only
+ * build with official update checks, and it is the release identity; every
+ * other build is development or automation.
+ */
+export function nativeBuildArguments({
+  optimize,
+  target,
+  automation = false,
+  automaticUpdateCheck = false,
+  installPrefix,
+  frontendDir,
+} = {}) {
+  if (!target) throw new Error("Native build requires a verified target");
+  if (automation && automaticUpdateCheck)
+    throw new Error(
+      "automation artifacts must not enable official update checks",
+    );
+  const artifact = automation
+    ? "automation"
+    : automaticUpdateCheck
+      ? "release"
+      : "development";
+  const args = [
+    nativeCli,
+    "build",
+    ".",
+    "--yes",
+    `-Dtarget=${target}`,
+    `-Doptimize=${optimize}`,
+    `-Dartifact=${artifact}`,
+  ];
+  if (automation) args.push("-Dautomation=true");
+  if (automaticUpdateCheck) args.push("-Dautomatic-update-check=true");
+  if (installPrefix) args.push(`-Dinstall-prefix=${installPrefix}`);
+  if (frontendDir) args.push(`-Dfrontend-dist=${frontendDir}`);
+  return args;
+}
+
 export async function buildNative(
   root = repositoryRoot,
   {
@@ -58,25 +97,14 @@ export async function buildNative(
     signal,
   } = {},
 ) {
-  if (!target) throw new Error("Native build requires a verified target");
-  if (automation && automaticUpdateCheck)
-    throw new Error(
-      "automation artifacts must not enable official update checks",
-    );
-  const args = [
-    nativeCli,
-    "build",
-    ".",
-    "--yes",
-    `-Dtarget=${target}`,
-    `-Doptimize=${optimize}`,
-    `-Dartifact=${automation ? "automation" : "development"}`,
-  ];
-  if (automation) args.push("-Dautomation=true");
-  if (automaticUpdateCheck)
-    args.push("-Dautomatic-update-check=true", "-Ddistribution=true");
-  if (installPrefix) args.push(`-Dinstall-prefix=${installPrefix}`);
-  if (frontendDir) args.push(`-Dfrontend-dist=${frontendDir}`);
+  const args = nativeBuildArguments({
+    optimize,
+    target,
+    automation,
+    automaticUpdateCheck,
+    installPrefix,
+    frontendDir,
+  });
   await runChild(process.execPath, args, {
     cwd: root,
     label: `Native ${optimize}${automation ? " automation" : ""} build`,

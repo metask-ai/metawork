@@ -1,5 +1,5 @@
 .{
-    .id = "com.metask.metawork.dev",
+    .id = "com.metask.metawork",
     .name = "metawork",
     .display_name = "MetaWork",
     .description = "A native workbench for structured agent sessions.",

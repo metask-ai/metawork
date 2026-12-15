@@ -110,6 +110,23 @@ pub const Store = struct {
         self.values = candidate;
     }
 
+    /// Records what `values` decides wherever the user has not decided
+    /// yet; a decision already held is never replaced. For values carried
+    /// over from somewhere the user decided before (an older release's
+    /// storage). Unavailable when nothing can be recorded.
+    pub fn fillUndecided(self: *Store, values: Values) CommitError!void {
+        if (self.dir == null) return error.Unavailable;
+        var candidate = self.values;
+        var changed = false;
+        inline for (.{ "display_language", "automatic_error_reports", "model_setup_introduced" }) |field| {
+            if (@field(candidate, field) == null) if (@field(values, field)) |value| {
+                @field(candidate, field) = value;
+                changed = true;
+            };
+        }
+        if (changed) try self.commit(candidate);
+    }
+
     fn load(self: *Store, data_root: std.Io.Dir) !void {
         const created = try self.files.ensureDir(self.io, data_root, directory_name, null);
         created.close(self.io);
@@ -324,4 +341,34 @@ test "settings: an unavailable store refuses changes and sends no automatic repo
     try testing.expect(!store.view().available);
     try testing.expect(!store.automaticReportsAllowed());
     try testing.expectError(error.Unavailable, store.commit(.{ .model_setup_introduced = true }));
+}
+
+test "settings: values carried over fill only what the user has not decided" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    var store = fixture.open();
+    defer store.deinit();
+    try store.commit(.{ .display_language = .@"en-US" });
+    try store.fillUndecided(.{ .display_language = .@"zh-CN", .automatic_error_reports = false, .model_setup_introduced = true });
+    try testing.expectEqual(Language.@"en-US", store.values.display_language.?);
+    try testing.expect(!store.automaticReportsAllowed());
+    try testing.expect(store.view().model_setup_introduced);
+    // Nothing left undecided: a second fill writes nothing and changes nothing.
+    try store.commit(.{ .display_language = .@"en-US", .automatic_error_reports = true, .model_setup_introduced = true });
+    try store.fillUndecided(.{ .automatic_error_reports = false });
+    try testing.expect(store.automaticReportsAllowed());
+    var reopened = fixture.open();
+    defer reopened.deinit();
+    try testing.expect(reopened.automaticReportsAllowed());
+}
+
+test "settings: values carried over are refused while nothing can be recorded" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name, .data = "" });
+    var store = fixture.open();
+    defer store.deinit();
+    try testing.expectError(error.Unavailable, store.fillUndecided(.{ .automatic_error_reports = false }));
 }

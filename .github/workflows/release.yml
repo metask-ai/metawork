@@ -335,6 +335,14 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/windows-migration.ps1
 
+      # Transition T2 (packaging/windows/identity-retire.nsh): while 0.3.x
+      # installations are retired, the way most users upgrade is checked on
+      # the tag too. Remove with T2.
+      - name: Verify Windows x64 retirement of the 0.3.x installation
+        if: matrix.architecture == 'x64'
+        shell: pwsh
+        run: ./scripts/ci/windows-identity-retire.ps1
+
       # The size delta only reports; it never fails a build. Putting it in the
       # run summary is what makes a drifting main package visible without
       # anyone opening a log, which is how it stayed red for five releases.

@@ -34,10 +34,6 @@ $links = New-Object -ComObject WScript.Shell
 $shell = New-Object -ComObject Shell.Application
 $data = Join-Path $env:LOCALAPPDATA 'MetaWork\Data'
 $old = Join-Path $env:RUNNER_TEMP 'metawork-0.3.4-legacy.exe'
-# The last NSIS release before this one: the installation most users upgrade.
-$released = Join-Path $env:RUNNER_TEMP 'metawork-0.3.7-released.exe'
-# The code signing certificate's organization (packaging/windows/migration.nsh).
-$publisher = 'Hangzhou Yuan Renwu Technology Co., Ltd.'
 $stage = (Get-Item 'zig-out/package/windows-runtime-x64').FullName
 $new = @(Get-Item 'zig-out/package/metawork-*-windows-x64.exe')
 Check ($new.Count -eq 1) 'Expected one built Windows x64 installer'
@@ -165,9 +161,6 @@ function Stop-StandIn($Process) {
 curl.exe --fail --silent --show-error --location --retry 3 --output $old https://downloads.metask-ai.com/metawork/v0.3.4/metawork-0.3.4-windows-x64.exe
 Check ($LASTEXITCODE -eq 0 -and (Get-Item $old).Length -eq 12363840 -and
     (Get-FileHash $old).Hash -eq '3309f31613a53947abd970a955b1e5c257a534e831940cca8badb9ccd41a761d') 'Legacy installer failed verification'
-curl.exe --fail --silent --show-error --location --retry 3 --output $released https://downloads.metask-ai.com/metawork/v0.3.7/metawork-0.3.7-windows-x64.exe
-Check ($LASTEXITCODE -eq 0 -and (Get-Item $released).Length -eq 11423320 -and
-    (Get-FileHash $released).Hash -eq '57e33bd19b2ee1b18f6033b9e8e0a162de02aa3139e33c90943cfa76cbeeb567') 'Released 0.3.7 installer failed verification'
 
 Write-Host 'Fresh install and NSIS overwrite'
 Run-Setup $new '/S'
@@ -179,31 +172,6 @@ Remove-Item -LiteralPath $manifest
 Run-Setup $new "/S /D=$defaultRoot"
 Check (Test-Path -LiteralPath $manifest -PathType Leaf) 'Repair did not restore the SDK manifest'
 Check-Installed $defaultRoot $false
-Uninstall-New $defaultRoot
-
-Write-Host 'Upgrade the released 0.3.7 installation in place'
-# The release's own signed package, as users have it. A silent install can
-# replace it in its folder only while both carry the same app_id; once this
-# package carries another one, the old installation is retired first
-# (packaging/windows/identity-retire.nsh), which a silent install into the
-# same folder cannot do, and this scenario moves to that path.
-Run-Setup $released '/S'
-$releasedId = (Get-Content "$defaultRoot\app\native-install.json" -Raw | ConvertFrom-Json).bundle_id
-Check ($releasedId -ceq $id) "0.3.7 installed as $releasedId and this package is ${id}: cover the upgrade through the retirement instead"
-Check ((Get-ItemProperty -LiteralPath $sdk).DisplayVersion -eq '0.3.7') 'The released installer did not register 0.3.7'
-Wait-ProfilesReleased $defaultRoot @()
-$upgraded = @('bin\metawork.exe', 'resources\frontend\dist\asset-manifest.zon')
-foreach ($file in $upgraded) {
-    Check ((Get-FileHash "$stage\$file").Hash -ne (Get-FileHash "$defaultRoot\app\$file").Hash) "0.3.7 already holds this build's $file"
-}
-Run-Setup $new '/S'
-Check-Installed $defaultRoot $false
-foreach ($file in $upgraded) {
-    Check ((Get-FileHash "$stage\$file").Hash -eq (Get-FileHash "$defaultRoot\app\$file").Hash) "The upgrade left 0.3.7's $file"
-}
-$apps = @(Get-ChildItem -LiteralPath $uninstall | Get-ItemProperty -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'MetaWork' })
-Check ($apps.Count -eq 1) "Expected one MetaWork in Apps, found $($apps.Count)"
-Check ((Get-ItemProperty -LiteralPath $sdk).Publisher -ceq $publisher) 'The upgrade did not name the Publisher'
 Uninstall-New $defaultRoot
 
 Write-Host 'Default-directory migration while another app runs WebView2'
