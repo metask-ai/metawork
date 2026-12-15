@@ -3768,11 +3768,11 @@ pub const Runtime = struct {
         /// A scheduled occurrence's Run, which nobody may be watching.
         unattended: bool,
     ) std.mem.Allocator.Error!product_instructions.Preparation {
-        const project_root: ?[]const u8 = if (workspace.kind == .manual and workspace.trust == .explicitly_trusted)
-            workspace.canonical_root
-        else
-            null;
-        var paths = try product_instructions.resolvePaths(self.allocator, self.canonical_user_home, project_root);
+        var paths = try product_instructions.resolveTaskPaths(self.allocator, self.canonical_user_home, .{
+            .root = workspace.canonical_root,
+            .manual = workspace.kind == .manual,
+            .explicitly_trusted = workspace.trust == .explicitly_trusted,
+        });
         defer paths.deinit(self.allocator);
         const installed = if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
         return product_instructions.prepare(self.io, self.allocator, paths, installed, unattended);
