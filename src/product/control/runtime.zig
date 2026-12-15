@@ -11,6 +11,7 @@ const history_writer = @import("history_writer.zig");
 const task_driver = @import("task_driver.zig");
 const lifecycle_sync = @import("lifecycle.zig");
 const snapshot_view = @import("snapshot.zig");
+const schedule_bridge = @import("schedule_bridge.zig");
 pub const HandoffAction = handoff.Action;
 pub const HandoffSource = struct { binding: u64, account: []const u8, referenced: []const u8, canonical: []const u8 };
 const lifecycle = @import("metawork_agent_contract");
@@ -1121,7 +1122,7 @@ const ui_record_snapshot_overhead: usize = 1024;
 const tool_route_digest_bytes = if (builtin.is_test) task_test_state.tool_route_digest_bytes else 0;
 const ToolState = if (builtin.is_test) task_test_state.ToolState else void;
 const RunPhase = if (builtin.is_test) task_test_state.RunPhase else void;
-const RunOutcome = product_task.RunOutcome;
+pub const RunOutcome = product_task.RunOutcome;
 const CompactPhase = if (builtin.is_test) task_test_state.CompactPhase else void;
 const CompactCause = if (builtin.is_test) task_test_state.CompactCause else void;
 const ActiveOperation = if (builtin.is_test) task_test_state.ActiveOperation else void;
@@ -1144,21 +1145,21 @@ pub const TaskWorkspaceOrderContext = struct {
     preparation: *product_workspace.OrderPreparation,
 };
 
-const PreparedTaskCreate = struct {
+pub const PreparedTaskCreate = struct {
     task: task_runtime.PreparedCreate,
     order: product_workspace.OrderPreparation,
 
-    fn id(self: *const PreparedTaskCreate) u64 {
+    pub fn id(self: *const PreparedTaskCreate) u64 {
         return self.task.id();
     }
 
-    fn complete(self: *PreparedTaskCreate, control: *Runtime) u64 {
+    pub fn complete(self: *PreparedTaskCreate, control: *Runtime) u64 {
         const task_id = self.task.complete();
         if (self.order.isActive()) control.workspace.commitOrder(&self.order);
         return task_id;
     }
 
-    fn rollback(self: *PreparedTaskCreate, control: *Runtime) void {
+    pub fn rollback(self: *PreparedTaskCreate, control: *Runtime) void {
         const task_id = self.id();
         self.task.rollback();
         if (control.mcp) |*mcp| mcp.releaseTaskReference(task_id);
@@ -1172,22 +1173,22 @@ pub const HandoffTransaction = struct {
     workspace: ?u64 = null,
 };
 
-const PreparedAutomaticBinding = struct {
+pub const PreparedAutomaticBinding = struct {
     workspace: product_workspace.PreparedAutomaticWorkspace,
 
-    fn id(self: *const PreparedAutomaticBinding) u64 {
+    pub fn id(self: *const PreparedAutomaticBinding) u64 {
         return self.workspace.id();
     }
 
-    fn facts(self: *const PreparedAutomaticBinding, control: *const Runtime) product_workspace.Facts {
+    pub fn facts(self: *const PreparedAutomaticBinding, control: *const Runtime) product_workspace.Facts {
         return control.workspace.preparedAutomaticFacts(&self.workspace);
     }
 
-    fn complete(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn complete(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.workspace.completeAutomatic(&self.workspace);
     }
 
-    fn rollback(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn rollback(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.unregisterPreparedAutomaticSkillNoFail(self.id());
         _ = control.workspace.rollbackPreparedAutomatic(
             &self.workspace,
@@ -1195,51 +1196,12 @@ const PreparedAutomaticBinding = struct {
         );
     }
 
-    fn abandon(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn abandon(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.unregisterPreparedAutomaticSkillNoFail(self.id());
         control.workspace.abandonPreparedAutomatic(
             &self.workspace,
             control.workspaceStorage(),
         );
-    }
-};
-
-const PreparedScheduledAdmission = struct {
-    control: *Runtime,
-    workspace: PreparedAutomaticBinding,
-    task: PreparedTaskCreate,
-    run: task_runtime.PreparedRun,
-    active: bool = true,
-
-    fn taskId(self: *const PreparedScheduledAdmission) u64 {
-        return self.task.id();
-    }
-
-    fn rollback(self: *PreparedScheduledAdmission) void {
-        std.debug.assert(self.active);
-        self.run.rollback();
-        self.task.rollback(self.control);
-        self.workspace.rollback(self.control);
-        self.active = false;
-    }
-
-    fn abandon(self: *PreparedScheduledAdmission) void {
-        std.debug.assert(self.active);
-        self.run.rollback();
-        self.task.rollback(self.control);
-        self.workspace.abandon(self.control);
-        self.active = false;
-    }
-
-    fn submit(
-        self: *PreparedScheduledAdmission,
-    ) error{ ExecutorShuttingDown, QueueFull }!u64 {
-        std.debug.assert(self.active);
-        const task_id = self.task.complete(self.control);
-        self.workspace.complete(self.control);
-        self.active = false;
-        _ = try self.run.submit();
-        return task_id;
     }
 };
 
@@ -4854,7 +4816,7 @@ pub const Runtime = struct {
     /// A working directory on an unreachable network share therefore holds
     /// this call until the file system answers; see
     /// `product-architecture.md` 2.9.
-    fn prepareRunInstructions(
+    pub fn prepareRunInstructions(
         self: *Runtime,
         task_id: u64,
         workspace: product_workspace.TaskAuthority,
@@ -5272,7 +5234,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn prepareTaskInWorkspaceInternal(
+    pub fn prepareTaskInWorkspaceInternal(
         self: *Runtime,
         workspace_id: u64,
         expected_workspace_epoch: u64,
@@ -5440,74 +5402,6 @@ pub const Runtime = struct {
         automatic.complete(self);
         _ = self.syncInitialAutomaticCatalogsNoFail();
         return task_id;
-    }
-
-    fn prepareScheduledAdmission(
-        self: *Runtime,
-        input: product_schedule.TaskLaunch,
-    ) Error!PreparedScheduledAdmission {
-        if (!self.task_runtime.hasCapacity()) return error.TaskCapacity;
-        if (!self.workspace.automaticCapacityAvailable())
-            return error.WorkspaceCapacity;
-        var automatic = try self.prepareAutomaticWorkspace();
-        var automatic_live = true;
-        errdefer if (automatic_live) automatic.rollback(self);
-        const workspace = automatic.facts(self);
-        // The catalog generation the due-time judgment admitted, under the
-        // Task's own admission.
-        const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true, .schedule);
-        var task_live = true;
-        errdefer if (task_live) task.rollback(self);
-        self.workspace.setAutomaticOwner(workspace.id, task.id());
-        const binding_epoch = self.task_runtime.taskBindingEpoch(task.id()) orelse
-            unreachable;
-        var binding = try self.prepareTaskBinding(task.id());
-        defer binding.deinit();
-        var run_effects = self.taskRuntimeOperationEffects();
-        const image_workspace = try self.workspace.taskRunAuthority(workspace.id, workspace.epoch);
-        var image = self.prepareRunImage(image_workspace);
-        defer if (image) |*value| value.deinit();
-        var delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(image_workspace) else null;
-        defer if (delivery) |*value| value.deinit();
-        run_effects.image_execution = &image;
-        run_effects.file_delivery = &delivery;
-        run_effects.file_readers = self.taskFileReaders(image_workspace.canonical_root);
-        run_effects.model_target = binding.modelTarget();
-        run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
-        // A scheduled Task always runs in its own Automatic Workspace, so only
-        // the global file applies. The occurrence's Run is unattended.
-        var instructions = try self.prepareRunInstructions(task.id(), image_workspace, true);
-        defer instructions.deinit();
-        run_effects.instructions = &instructions;
-        var run = try self.task_runtime.startOccurrence(
-            task.id(),
-            binding_epoch,
-            input.title,
-            self.limits.max_task_title_bytes,
-            .{ .text = input.input },
-            switch (input.source) {
-                .manual => .user,
-                .timer => .timer,
-            },
-            .{
-                .context = self,
-                .manual = false,
-                .recent_order = 0,
-                .apply_fn = ignoreTaskWorkspaceOrder,
-                .rollback_fn = ignoreTaskWorkspaceOrder,
-            },
-            run_effects,
-        );
-        errdefer run.rollback();
-        task_live = false;
-        automatic_live = false;
-        return .{
-            .control = self,
-            .workspace = automatic,
-            .task = task,
-            .run = run,
-        };
     }
 
     /// The Task whose failed Session close blocks capacity, for the Bridge
@@ -6114,7 +6008,7 @@ pub const Runtime = struct {
     }
 
     /// The effort Models remembers for the model a Task's next Run uses.
-    fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
+    pub fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
         return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
     }
@@ -8263,16 +8157,16 @@ pub const Runtime = struct {
         plan: task_runtime.Runtime.BindingPlan,
         candidate: ?models_contract.OwnedSourceCandidate = null,
 
-        fn deinit(self: *PreparedBinding) void {
+        pub fn deinit(self: *PreparedBinding) void {
             if (self.candidate) |*value| value.deinit();
         }
 
-        fn modelTarget(self: *const PreparedBinding) ?models_contract.SourceCandidateInput {
+        pub fn modelTarget(self: *const PreparedBinding) ?models_contract.SourceCandidateInput {
             return if (self.candidate) |*value| value.input() else null;
         }
     };
 
-    fn prepareTaskBinding(self: *Runtime, task_id: u64) Error!PreparedBinding {
+    pub fn prepareTaskBinding(self: *Runtime, task_id: u64) Error!PreparedBinding {
         const plan = self.taskBindingPlan(task_id, self.metaskUse());
         switch (plan) {
             .blocked => |reason| return switch (reason) {
@@ -8364,7 +8258,7 @@ pub const Runtime = struct {
 
     /// A submitted choice exactly as Models has it now; the generations are
     /// Models' to judge, the shape of the request is Control's.
-    fn exactSelection(self: *Runtime, selection: NewTaskModelSelectionInput) ?models_aggregate.Present {
+    pub fn exactSelection(self: *Runtime, selection: NewTaskModelSelectionInput) ?models_aggregate.Present {
         if (!selection.target.valid()) return null;
         return self.custom_providers.exact(selection.target, selection.expected_source_generation, selection.expected_catalog_generation);
     }
@@ -8379,270 +8273,26 @@ pub const Runtime = struct {
             return error.ExecutionUnavailable;
     }
 
-    /// One Account sample for one Schedule call: every definition it judges,
-    /// the timer it arms and the projection it writes see the same
-    /// authorization. A run then meets the Task's own admission, which reads
-    /// the Account again.
-    pub const ScheduleAuthority = struct {
-        control: *Runtime,
-        use: ?account_contract.Authorization.Use,
-
-        pub fn binding(self: *const ScheduleAuthority) product_schedule.ExecutionBinding {
-            return .{
-                .available = !self.control.shutting_down and self.control.skill.identitySourceTrusted(),
-                .automatic_workspace_available = self.control.automaticWorkspacesAvailable(),
-                .context = self,
-                .admit_fn = admit,
-            };
-        }
-
-        fn admit(context: ?*const anyopaque, binding_value: product_schedule.ModelBinding) product_schedule.Admission {
-            const self: *const ScheduleAuthority = @ptrCast(@alignCast(context.?));
-            return self.control.scheduleAdmission(self.use, binding_value);
-        }
-    };
+    pub const ScheduleAuthority = schedule_bridge.ScheduleAuthority;
 
     pub fn scheduleAuthority(self: *Runtime) ScheduleAuthority {
-        return .{ .control = self, .use = self.metaskUse() };
+        return schedule_bridge.scheduleAuthority(self);
     }
 
-    /// What one Scheduled Task binding allows now. Reads only `Use`, so the
-    /// Account states behind it are mapped in one place, `Authorization.use`.
-    fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Use, binding: product_schedule.ModelBinding) product_schedule.Admission {
-        // The one composition of the Account sample and the Models answer for
-        // the account it follows; what it means for a plan is Schedule's.
-        if (std.mem.eql(u8, binding.model_ref.source_id, models_contract.metask_source_id)) {
-            if (self.metaskGate(use)) |gate| switch (gate) {
-                .stop => return .{ .hold = .signed_out },
-                .account_wait => return .wait,
-                // Without a catalog for this account its content says
-                // nothing yet; a renewal leaves the catalog as it is.
-                .catalog_loading, .catalog_failed, .absent => return .catalog_loading,
-                .ready => {},
-            };
-            if (self.shutting_down) return .catalog_loading;
-        }
-        return switch (self.custom_providers.lookup(binding.model_ref, .{ .route = .{ .source_generation = binding.source_generation, .protocol = binding.protocol } })) {
-            .not_ready => .catalog_loading,
-            // Models says whether the source's new identity lasts: then the
-            // plan stops; otherwise it holds for the bound one to return.
-            .source_changed => if (models_aggregate.Runtime.sourceChangeLasts(binding.model_ref)) .stop else .{ .hold = .other_account },
-            // Gone, or now on another wire dialect.
-            .missing => .skip,
-            .present => |found| .{ .run = found.catalog_generation },
-        };
-    }
-
-    /// The launch resolves what the due-time judgment admitted, without
-    /// judging again.
-    fn validateScheduledLaunch(self: *Runtime, input: product_schedule.TaskLaunch) Error!void {
-        var candidate = (self.custom_providers.resolveRoute(input.model_ref, .{ .source_generation = input.source_generation, .protocol = input.protocol }, input.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ProtocolChanged => return error.ExecutionGenerationMismatch,
-            error.InvalidProvider, error.CredentialStoreUnavailable => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
-        defer candidate.deinit();
+    pub fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Use, binding: product_schedule.ModelBinding) product_schedule.Admission {
+        return schedule_bridge.scheduleAdmission(self, use, binding);
     }
 
     pub fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
-        return .{
-            .context = self,
-            .has_active_fn = scheduleTaskHasActive,
-            .preflight_fn = scheduleTaskPreflight,
-            .launch_fn = scheduleTaskLaunch,
-            .observe_fn = scheduleTaskObservation,
-            .unattended_run_fn = scheduleTaskUnattendedRun,
-            .awaiting_approval_fn = scheduleTaskAwaitingApproval,
-            .waiting_on_user_fn = scheduleTaskWaitingOnUser,
-            .successor_due_fn = scheduleTaskSuccessorDue,
-        };
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskUnattendedRun(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.unattendedRunActive(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskAwaitingApproval(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.awaitingUnattendedApproval(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskWaitingOnUser(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.unattendedWaitingOnUser(task_id);
-    }
-
-    /// Called inside Schedule's trigger transaction: it registers the fact
-    /// and wakes the composition, and never changes the Task here. Task
-    /// takes it in the next lifecycle pass. A registration lost to memory
-    /// pressure comes again with Schedule's next retry.
-    // guard: owner-callback
-    fn scheduleTaskSuccessorDue(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (std.mem.indexOfScalar(u64, self.successor_due_tasks.items, task_id) == null)
-            self.successor_due_tasks.append(self.allocator, task_id) catch return;
-        _ = self.change_notifier.notify();
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskHasActive(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.taskHasActiveOperation(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskPreflight(context: *anyopaque, input: product_schedule.TaskLaunch) product_schedule.TaskPreflight {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.history_writer.requiredBlocked()) return .wait;
-        if (self.shutting_down or !self.skill.identitySourceTrusted()) return .{ .retry = error.ExecutionUnavailable };
-        self.validateScheduledLaunch(input) catch |err| return switch (err) {
-            error.ExecutionUnavailable, error.ExecutionInUse, error.ExecutionGenerationMismatch => .{ .retry = err },
-            else => .{ .rejected = err },
-        };
-        return .ready;
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskLaunch(
-        context: *anyopaque,
-        input: product_schedule.TaskLaunch,
-    ) product_schedule.TaskLaunchOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        // The same main-thread occurrence already resolved its exact Models
-        // authority in preflight, before Schedule committed its claim.
-        var prepared = self.prepareScheduledAdmission(input) catch |err| return .{ .rejected = .{
-            .cause = err,
-            .reason = scheduledFailure(err),
-            .task_id = 0,
-        } };
-        const task_id = prepared.taskId();
-        switch (self.commitPreparedScheduleCandidate()) {
-            .committed => {},
-            .failed => {
-                prepared.rollback();
-                return .{ .rejected = .{
-                    .cause = error.TaskPersistenceFailed,
-                    .reason = .task_start_failed,
-                    .task_id = 0,
-                } };
-            },
-            .outcome_unknown => {
-                // The canonical replace may already reference this automatic
-                // directory. Roll back only the in-memory candidate and
-                // preserve the physical root until recovery proves its fate.
-                prepared.abandon();
-                return .{ .rejected = .{
-                    .cause = error.TaskPersistenceOutcomeUnknown,
-                    .reason = .task_start_failed,
-                    .task_id = 0,
-                } };
-            },
-        }
-        _ = prepared.submit() catch |err| {
-            self.history_writer.commitProjection();
-            self.bumpRevision();
-            return .{ .rejected = .{
-                .cause = err,
-                .reason = scheduledFailure(err),
-                .task_id = task_id,
-            } };
-        };
-        self.bumpRevision();
-        return .{ .submitted = task_id };
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskObservation(
-        context: *anyopaque,
-        task_id: u64,
-    ) product_schedule.TaskObservation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (!self.task_runtime.taskExists(task_id)) return .unavailable;
-        const terminal = self.task_runtime.initialRunTerminalSummary(task_id) orelse
-            return .pending;
-        return .{ .terminal = .{
-            .outcome = scheduledTaskOutcome(terminal.outcome),
-            .cause = if (terminal.cause) |cause| scheduledTaskCause(cause) else null,
-            .unapproved_steps = terminal.unapproved_steps,
-        } };
+        return schedule_bridge.scheduleTaskEffects(self);
     }
 
     pub fn scheduleRedaction(self: *Runtime) product_schedule.Redaction {
-        return .{
-            .context = self,
-            .redact_fn = redactScheduleProjection,
-            .contains_fn = scheduleProjectionContainsCredential,
-        };
+        return schedule_bridge.scheduleRedaction(self);
     }
 
-    fn redactScheduleProjection(
-        context: *anyopaque,
-        projection: product_schedule.MutableProjection,
-        additional_credential: []const u8,
-    ) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        var changed = false;
-        const title_changed = self.redactWithKnownCredentialsNoFail(projection.title);
-        const model_changed = self.redactWithKnownCredentialsNoFail(projection.binding_model);
-        const input_changed = self.redactWithKnownCredentialsNoFail(projection.input);
-        projection.title_redacted.* = projection.title_redacted.* or title_changed;
-        projection.input_redacted.* = projection.input_redacted.* or input_changed;
-        changed = changed or title_changed or model_changed or input_changed;
-        if (additional_credential.len != 0) {
-            const additional_title_changed = redactFixedWidthNoFail(
-                projection.title,
-                additional_credential,
-            );
-            const additional_model_changed = redactFixedWidthNoFail(
-                projection.binding_model,
-                additional_credential,
-            );
-            const additional_input_changed = redactFixedWidthNoFail(
-                projection.input,
-                additional_credential,
-            );
-            projection.title_redacted.* = projection.title_redacted.* or
-                additional_title_changed;
-            projection.input_redacted.* = projection.input_redacted.* or
-                additional_input_changed;
-            changed = changed or additional_title_changed or
-                additional_model_changed or additional_input_changed;
-        }
-        return changed;
-    }
-
-    fn scheduleProjectionContainsCredential(
-        context: *anyopaque,
-        bytes: []const u8,
-    ) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.containsKnownCredential(bytes);
-    }
-
-    fn scheduledTaskDefinition(
-        self: *Runtime,
-        input: ScheduledTaskDefinitionInput,
-        retained: ?ScheduledTaskBindingInput,
-        id: ?u64,
-    ) Error!product_schedule.Definition {
-        const binding: ScheduledTaskBindingInput = if (input.model_selection) |selection| selected: {
-            const found = self.exactSelection(selection) orelse return error.ModelSelectionChanged;
-            try self.checkMetaskAuthorization(selection.target.source_id);
-            break :selected .{ .model_ref = selection.target, .source_generation = selection.expected_source_generation, .protocol = found.target.protocol };
-        } else retained orelse return error.InvalidScheduledTaskInput;
-        const title = try product_schedule.Definition.normalizedTitle(input.title, self.limits.max_task_title_bytes);
-        if (!self.workspace.automaticRootAvailable()) return error.WorkspaceUnavailable;
-        const recurrence = if (input.local_recurrence) |local| resolved: {
-            if (input.recurrence != null) return error.InvalidSchedule;
-            break :resolved try self.schedule.resolveLocalRecurrence(local, id);
-        } else input.recurrence orelse return error.InvalidSchedule;
-        try recurrence.validate();
-        const instruction = try product_schedule.Definition.normalizedInstruction(input.input, self.limits.max_user_message_bytes);
-        return .{ .title = title, .binding = binding, .permission_profile = scheduledPermissionProfile(input.approval_mode), .input = instruction, .recurrence = recurrence, .timezone = input.timezone };
+    fn scheduledTaskDefinition(self: *Runtime, input: ScheduledTaskDefinitionInput, retained: ?ScheduledTaskBindingInput, id: ?u64) Error!product_schedule.Definition {
+        return schedule_bridge.scheduledTaskDefinition(self, input, retained, id);
     }
 
     pub fn taskPersistenceLimits(self: *const Runtime) task_persistence.Limits {
@@ -9024,14 +8674,6 @@ pub const Runtime = struct {
         };
     }
 
-    fn commitPreparedScheduleCandidate(self: *Runtime) task_runtime.DurableCommit {
-        self.history_writer.commitWith(null, .required) catch |err| return switch (err) {
-            error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
-            else => .failed,
-        };
-        return .committed;
-    }
-
     fn commitTaskRuntimeCheckpoint(
         context: *anyopaque,
         checkpoint_override: ?task_persistence.CheckpointPersistenceOverride,
@@ -9154,7 +8796,7 @@ pub const Runtime = struct {
     }
 
     // guard: owner-callback
-    fn ignoreTaskWorkspaceOrder(_: *anyopaque, _: u64) void {}
+    pub fn ignoreTaskWorkspaceOrder(_: *anyopaque, _: u64) void {}
 
     pub fn ignoredWorkspaceOrder(self: *Runtime) task_runtime.WorkspaceOrderEffect {
         return .{ .context = self, .manual = false, .recent_order = 0, .apply_fn = ignoreTaskWorkspaceOrder, .rollback_fn = ignoreTaskWorkspaceOrder };
@@ -9346,7 +8988,7 @@ pub const Runtime = struct {
 
     const HistoryWritePurpose = history_writer.HistoryWritePurpose;
 
-    fn prepareAutomaticWorkspace(self: *Runtime) Error!PreparedAutomaticBinding {
+    pub fn prepareAutomaticWorkspace(self: *Runtime) Error!PreparedAutomaticBinding {
         const had_root = self.workspace.automaticRootAvailable();
         var preparation = self.workspace.prepareAutomatic(
             "",
@@ -10262,7 +9904,7 @@ pub const Runtime = struct {
         return self.knownCredentialEndAtCodepoint(value, start);
     }
 
-    fn containsKnownCredential(self: *const Runtime, value: []const u8) bool {
+    pub fn containsKnownCredential(self: *const Runtime, value: []const u8) bool {
         if (builtin.is_test and self.assembling_snapshot) @panic("snapshot assembly used live text projection");
         if (self.ownerCredentialQuery(.{ .value = value, .kind = .contains }).matched != 0) return true;
         return self.task_runtime.containsExecutionCredential(value);
@@ -10280,7 +9922,7 @@ pub const Runtime = struct {
         return false;
     }
 
-    fn redactWithKnownCredentialsNoFail(
+    pub fn redactWithKnownCredentialsNoFail(
         self: *const Runtime,
         value: []u8,
     ) bool {
@@ -10575,7 +10217,7 @@ pub const Runtime = struct {
     const MetaskGate = product_task.protocol.MetaskGate;
 
     /// Null only when no Account governs the use.
-    fn metaskGate(self: *Runtime, use: ?account_contract.Authorization.Use) ?MetaskGate {
+    pub fn metaskGate(self: *Runtime, use: ?account_contract.Authorization.Use) ?MetaskGate {
         return switch (use orelse return null) {
             .wait => |epoch| .{ .account_wait = epoch },
             .stop => .stop,
@@ -10588,7 +10230,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn checkMetaskAuthorization(self: *Runtime, provider_id: []const u8) Error!void {
+    pub fn checkMetaskAuthorization(self: *Runtime, provider_id: []const u8) Error!void {
         if (!std.mem.eql(u8, provider_id, models_contract.metask_source_id)) return;
         _ = self.admittedMetaskGeneration(self.metaskUse()) orelse return error.ExecutionUnavailable;
     }
@@ -10634,7 +10276,7 @@ pub const Runtime = struct {
         self.file_delivery_preparation = preparation;
     }
 
-    fn prepareRunImage(self: *Runtime, workspace: product_workspace.TaskAuthority) ?product_task.OwnedImageExecution {
+    pub fn prepareRunImage(self: *Runtime, workspace: product_workspace.TaskAuthority) ?product_task.OwnedImageExecution {
         const preparation = self.image_run_preparation orelse return null;
         var image = preparation.prepare(workspace) orelse return null;
         // Scrub facts written before this newly acquired credential was known.
@@ -11700,66 +11342,6 @@ fn noChangeNotification(_: ?*anyopaque) bool {
     return true;
 }
 
-fn scheduledPermissionProfile(
-    mode: ApprovalMode,
-) product_schedule.PermissionProfile {
-    return switch (mode) {
-        .manual => .approval_required,
-        .auto_review => .auto_review,
-        .full_access => .full_access,
-    };
-}
-
-fn taskModeFromSchedule(
-    profile: product_schedule.PermissionProfile,
-) ApprovalMode {
-    return switch (profile) {
-        .approval_required => .manual,
-        .auto_review => .auto_review,
-        .full_access => .full_access,
-    };
-}
-
-fn scheduledTaskOutcome(
-    outcome: RunOutcome,
-) product_schedule.TaskOutcome {
-    return switch (outcome) {
-        .completed => .completed,
-        .stopped => .stopped,
-        .cancelled => .cancelled,
-        .interrupted => .interrupted,
-        .failed => .failed,
-        .dependency_contract_failure => .dependency_contract_failure,
-    };
-}
-
-/// Schedule keeps its own copy of the Task causes; each maps by name, so a
-/// Task cause Schedule does not name fails to compile.
-fn scheduledTaskCause(cause: product_task.RunCause) product_schedule.TaskCause {
-    return switch (cause) {
-        inline else => |tag| @field(product_schedule.TaskCause, @tagName(tag)),
-    };
-}
-
-fn scheduledFailure(err: anyerror) product_schedule.FailureReason {
-    return switch (err) {
-        error.ExecutionGenerationMismatch,
-        => .execution_changed,
-        error.UnknownWorkspace,
-        error.WorkspaceUnavailable,
-        error.WorkspaceRemovalInProgress,
-        => .workspace_unavailable,
-        error.TaskCapacity,
-        error.WorkspaceCapacity,
-        error.RunCapacity,
-        error.CompactCapacity,
-        error.ExecutorShuttingDown,
-        error.QueueFull,
-        => .capacity_reached,
-        else => .task_start_failed,
-    };
-}
-
 fn sameModelRef(
     left: models_contract.ModelRef,
     right: models_contract.ModelRef,
@@ -11974,7 +11556,7 @@ fn redactWorkspaceBytesNoFail(
 }
 
 // guard: owner-callback
-fn redactFixedWidthNoFail(storage: []u8, credential: []const u8) bool {
+pub fn redactFixedWidthNoFail(storage: []u8, credential: []const u8) bool {
     if (credential.len == 0 or storage.len < credential.len) return false;
     var cursor: usize = 0;
     var redacted = false;
