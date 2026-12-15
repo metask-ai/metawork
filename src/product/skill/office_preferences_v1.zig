@@ -6,7 +6,7 @@
 //! from <O> the Skill state writes the carried-over store back in schema 2
 //! at startup (src/product/skill/state.zig), so each store is carried over
 //! once. <O> is filled in when its release is cut; until then a guard keeps
-//! app.zon at 0.3.7.
+//! app.zon at 0.3.8, the release main carried when this landed.
 //! Remove when: 待定, suggested two public releases after <O>.
 //! Upgrading after removal: install a release from <O> up to the removal and
 //! open it once. A schema 1 store read after removal is undecodable: it loses

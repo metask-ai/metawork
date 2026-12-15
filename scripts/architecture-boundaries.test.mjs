@@ -5692,15 +5692,15 @@ test("the Office Skill preference carry-over stays in its transition module", ()
 /**
  * `<O>` stands for the first release that carries the Office Skill preference
  * carry-over. Its number is known only when that release is cut, so while the
- * placeholder stands app.zon must still name 0.3.7: the commit that moves the
- * version fills it in.
+ * placeholder stands app.zon must still name 0.3.8, the release main carried
+ * when this landed: the commit that moves the version fills it in.
  */
 const officePreferencesPlaceholderFiles = [
   officePreferencesV1,
   "docs/transition-compatibility.md",
 ];
 function officePreferencesPlaceholderViolations(version, texts) {
-  if (version === "0.3.7") return [];
+  if (version === "0.3.8") return [];
   return texts
     .filter(([, text]) => text.includes("<O>"))
     .map(([file]) => `${file} still names <O> at ${version}`);
@@ -5716,14 +5716,14 @@ test("the Office Skill preference carry-over names its first release before one 
     [],
   );
   assert.notDeepEqual(
-    officePreferencesPlaceholderViolations("0.3.8", [
+    officePreferencesPlaceholderViolations("0.3.9", [
       ["docs/transition-compatibility.md", "`<O>` 在升版本时填入"],
     ]),
     [],
   );
   assert.deepEqual(
-    officePreferencesPlaceholderViolations("0.3.8", [
-      ["docs/transition-compatibility.md", "0.3.8 起只有一个 `office`"],
+    officePreferencesPlaceholderViolations("0.3.9", [
+      ["docs/transition-compatibility.md", "0.3.9 起只有一个 `office`"],
     ]),
     [],
   );
