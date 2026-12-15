@@ -9375,14 +9375,14 @@ pub const Runtime = struct {
     }
     fn updateNextCheck(context: *anyopaque) ?u64 {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        return if (self.shutting_down) null else self.updates.next_check_ms;
+        return if (self.shutting_down) null else self.updates.nextCheckMs();
     }
     fn updateBeginCheck(context: *anyopaque) ?update.CheckPreparation {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down) return null;
         const id = self.updates.beginCheck() orelse return null;
         self.updateChanged();
-        return .{ .id = id, .target = self.updates.target };
+        return .{ .id = id, .target = self.updates.checkTarget() };
     }
     fn updateCompleteCheck(context: *anyopaque, now_ms: u64, id: u64, completion: update.CheckCompletion) void {
         const self: *Runtime = @ptrCast(@alignCast(context));

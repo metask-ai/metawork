@@ -331,6 +331,16 @@ pub const Runtime = struct {
         self.check_failures = 0;
     }
 
+    /// When the next automatic check is due; null when none is scheduled.
+    pub fn nextCheckMs(self: *const Runtime) ?u64 {
+        return self.next_check_ms;
+    }
+
+    /// The platform a check asks for a build of.
+    pub fn checkTarget(self: *const Runtime) Target {
+        return self.target;
+    }
+
     pub fn due(self: *const Runtime, now_ms: u64) bool {
         return self.available and self.check_id == null and if (self.next_check_ms) |at| now_ms >= at else false;
     }
