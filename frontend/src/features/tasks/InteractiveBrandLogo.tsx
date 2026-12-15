@@ -2,6 +2,11 @@ import { useEffect, useId, useRef } from "react";
 import logoMarkUrl from "../../../../assets/brand/logo-ui-symbol.svg?url";
 import { useI18n } from "../../i18n/context.ts";
 
+// WebKit draws nothing for a filter whose feImage has no source, so the map
+// starts neutral (1x1 rgba(128,128,128,255), stretched) before any contact.
+const NEUTRAL_MAP =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNoaGj4DwAFhAKAU5N0NgAAAABJRU5ErkJggg==";
+
 /** The stationary button keeps pointer tracking stable as its body moves. */
 export function InteractiveBrandLogo() {
   const { t } = useI18n();
@@ -281,6 +286,7 @@ export function InteractiveBrandLogo() {
           >
             <feImage
               ref={map}
+              href={NEUTRAL_MAP}
               x="-16"
               y="-16"
               width="88"
