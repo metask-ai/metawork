@@ -134,6 +134,11 @@ export const enUS = {
     "This response reached the model's output limit.",
   "run.model_error.category.unknown":
     "The model service could not complete this request.",
+  "run.recharge_prompt.title": "Insufficient U credit balance",
+  "run.recharge_prompt.description":
+    "Your balance is insufficient to continue this task. After topping up, return to this conversation to retry.",
+  "run.recharge_prompt.later": "Not now",
+  "run.recharge_prompt.open": "Top up",
   "run.model_error.reason.metask_insufficient_balance":
     "Your Metask balance and plan quota are insufficient.",
   "run.model_error.reason.metask_account_suspended":

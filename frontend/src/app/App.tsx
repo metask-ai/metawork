@@ -28,6 +28,7 @@ import {
   documentHasAttention,
   subscribeDocumentAttention,
 } from "./document-attention.ts";
+import { conversationCovered } from "./conversation-cover.ts";
 import { useCompletionReceipt } from "../features/tasks/hooks/completion-receipt.ts";
 import {
   TaskListProvider,
@@ -576,6 +577,19 @@ function AppContent() {
   useEffect(() => {
     if (!showQuickModel) setQuickModelOwner(null);
   }, [showQuickModel]);
+  // Whether anything the App holds is over the shown Task's conversation
+  // (app/conversation-cover.ts): the Run opens nothing unasked under it.
+  const conversationCover = conversationCovered({
+    place: { route, settingsOpen, searchOpen },
+    stageExposed: taskStageExposed,
+    dialogs: {
+      rename: taskList.rename.editor !== null,
+      deletion: taskList.deletion.open,
+      feedback: feedbackDialog !== null,
+      quickModel: showQuickModel,
+      mediaViewer: attachmentViewer !== null,
+    },
+  });
   function manageModels() {
     setQuickModelOwner(null);
     navigation.openSettings("models", composerModelTrigger.current);
@@ -1475,6 +1489,8 @@ function AppContent() {
                 task={activeTask}
                 snapshot={snapshot}
                 activeTaskId={appState.activeTaskId}
+                covered={conversationCover}
+                composer={composer}
                 onReport={feedback.open}
                 onRunError={feedback.reportRunError}
                 renderRunSupplement={renderRunSupplement}

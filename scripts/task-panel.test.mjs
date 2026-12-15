@@ -9526,6 +9526,296 @@ async function publishAppFixture(fixture) {
   await act(async () => fixture.publish());
 }
 
+test("The balance prompt requires the current live run, the first-party reason and the recharge guidance", async () => {
+  const { BalanceRechargePrompt } = await vite.ssrLoadModule(
+    "/src/features/tasks/BalanceRechargePrompt.tsx",
+  );
+  const { modelError, feedback } = await metaskBalanceSample();
+  const prompt = (...runs) =>
+    localizedView(
+      createElement(BalanceRechargePrompt, {
+        task: { currentRunId: runs.at(-1).id, runs },
+        covered: false,
+        busy: false,
+        returnFocus: { current: null },
+        onOpenRecharge: () => assert.fail("No checkout without a click"),
+      }),
+      "zh-CN",
+    );
+  const live = (id) => run({ id, phase: "running", terminal: null });
+  const failed = (id, extra) =>
+    failedRunWithError(id, modelError, { ...feedback, ...extra });
+  const view = render(prompt(live("1")));
+  view.rerender(prompt(failed("1", { reason: null })));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  view.rerender(prompt(live("2")));
+  view.rerender(prompt(failed("2", { guidance: "account_settings" })));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  view.rerender(prompt(live("3")));
+  view.rerender(prompt(failed("3"), live("4")));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  view.rerender(prompt(failed("4")));
+  const dialog = await screen.findByRole("dialog", { name: "U 币余额不足" });
+  assert.ok(within(dialog).getByRole("button", { name: "去充值" }));
+  fireEvent.click(
+    within(dialog).getByRole("button", {
+      name: translate("zh-CN", "common.close"),
+    }),
+  );
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
+  view.rerender(prompt(failed("4")));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+});
+
+async function publishBalanceFailure(fixture, index = 0) {
+  const source = fixture.snapshot.tasks[index];
+  const { modelError, feedback } = await metaskBalanceSample();
+  Object.assign(source.runs[0], {
+    phase: "failed",
+    activity: null,
+    terminal: {
+      ...terminal("failed", "provider_failure"),
+      modelError,
+      feedback,
+    },
+  });
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  await publishAppFixture(fixture);
+}
+
+test("App balance prompt opens the account checkout once and leaves the original draft in place", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  const { AccountRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/account.ts",
+  );
+  const requests = ctx.mock.method(
+    AccountRequests.prototype,
+    "openRecharge",
+    async () => ({
+      accepted: true,
+      errorCode: "none",
+      attemptId: null,
+    }),
+  );
+  const user = userEvent.setup({ document });
+  await selectRecentTask(/First task/);
+  const composer = screen.getByRole("combobox", { name: "" });
+  await user.click(composer);
+  fireEvent.change(composer, { target: { value: "Keep my unsent draft" } });
+  await publishBalanceFailure(fixture);
+  const dialog = await screen.findByRole("dialog", {
+    name: "Insufficient U credit balance",
+  });
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        within(dialog).getByRole("button", { name: "Not now" }),
+    ),
+  );
+  assert.equal(requests.mock.callCount(), 0);
+  await user.click(within(dialog).getByRole("button", { name: "Top up" }));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
+  assert.equal(requests.mock.callCount(), 1);
+  assert.deepEqual(requests.mock.calls[0].arguments, []);
+  fireEvent(window, new window.Event("blur"));
+  fireEvent(window, new window.Event("focus"));
+  await publishAppFixture(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  assert.ok(screen.getByRole("combobox", { name: "" }) === composer);
+  await waitFor(() => assert.ok(document.activeElement === composer));
+  assert.equal(composer.value, "Keep my unsent draft");
+  assert.match(
+    document.querySelector(".commandbar-task").textContent,
+    /First task/,
+  );
+  assert.ok(screen.getByRole("button", { name: "Recharge" }));
+  assert.equal(requests.mock.callCount(), 1);
+});
+
+test("App balance prompt never replays a historical failure and respects an in-flight account request", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  const { AccountRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/account.ts",
+  );
+  const pending = Promise.withResolvers();
+  const requests = ctx.mock.method(
+    AccountRequests.prototype,
+    "openRecharge",
+    () => pending.promise,
+  );
+  await publishBalanceFailure(fixture);
+  await selectRecentTask(/First task/);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  fireEvent.click(screen.getByRole("button", { name: "Recharge" }));
+  assert.equal(requests.mock.callCount(), 1);
+  await selectRecentTask(/Second task/);
+  await publishBalanceFailure(fixture, 1);
+  const dialog = await screen.findByRole("dialog", {
+    name: "Insufficient U credit balance",
+  });
+  const topUp = within(dialog).getByRole("button", { name: "Top up" });
+  assert.equal(topUp.disabled, true);
+  fireEvent.click(topUp);
+  assert.equal(requests.mock.callCount(), 1);
+  await act(async () => pending.reject(new Error("Checkout unavailable")));
+  await waitFor(() => assert.equal(topUp.disabled, false));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Not now" }));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
+  await publishAppFixture(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  assert.ok(screen.getByRole("button", { name: "Recharge" }));
+  assert.match(
+    document.querySelector(".commandbar-alert").textContent,
+    /View account operation result/,
+  );
+  assert.equal(requests.mock.callCount(), 1);
+});
+
+test("App balance prompt stays closed when the task failed behind another page", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Plugins" }));
+  await publishBalanceFailure(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  fireEvent.click(screen.getByRole("button", { name: "Workbench" }));
+  assert.ok(await screen.findByRole("button", { name: "Recharge" }));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+});
+
+test("The balance prompt waits under a cover and asks nothing about an end it did not see", async (ctx) => {
+  const { BalanceRechargePrompt } = await vite.ssrLoadModule(
+    "/src/features/tasks/BalanceRechargePrompt.tsx",
+  );
+  const { modelError, feedback } = await metaskBalanceSample();
+  const composer = document.createElement("textarea");
+  document.body.append(composer);
+  ctx.after(() => composer.remove());
+  const prompt = (covered, ...runs) =>
+    localizedView(
+      createElement(BalanceRechargePrompt, {
+        task: { currentRunId: runs.at(-1).id, runs },
+        covered,
+        busy: false,
+        returnFocus: { current: composer },
+        onOpenRecharge: () => assert.fail("No checkout without a click"),
+      }),
+      "en-US",
+    );
+  const live = (id) => run({ id, phase: "running", terminal: null });
+  const failed = (id) => failedRunWithError(id, modelError, feedback);
+  const title = { name: "Insufficient U credit balance" };
+  // A Run that ends while something covers the conversation never asks.
+  const view = render(prompt(false, live("1")));
+  view.rerender(prompt(true, failed("1")));
+  view.rerender(prompt(false, failed("1")));
+  assert.ok(
+    screen.queryByRole("dialog", title) === null,
+    "the dialog is shown",
+  );
+  // A prompt already asking waits under a cover and shows again after it.
+  view.rerender(prompt(false, failed("1"), live("2")));
+  view.rerender(prompt(false, failed("1"), failed("2")));
+  assert.ok(await screen.findByRole("dialog", title));
+  view.rerender(prompt(true, failed("1"), failed("2")));
+  await waitFor(() =>
+    assert.ok(
+      screen.queryByRole("dialog", title) === null,
+      "the dialog is shown",
+    ),
+  );
+  // Hidden under a cover, it leaves focus to what covers it.
+  assert.ok(document.activeElement !== composer, "focus went to the Composer");
+  view.rerender(prompt(false, failed("1"), failed("2")));
+  assert.ok(await screen.findByRole("dialog", title));
+  // A newer Run becoming current closes it unanswered.
+  view.rerender(prompt(false, failed("1"), failed("2"), live("3")));
+  await waitFor(() =>
+    assert.ok(
+      screen.queryByRole("dialog", title) === null,
+      "the dialog is shown",
+    ),
+  );
+  // Closed in front of the person, it gives focus back to the Composer.
+  await waitFor(() =>
+    assert.ok(document.activeElement === composer, "focus is not back"),
+  );
+});
+
+test("App balance prompt asks about a Run the view first lists already failed", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  const source = fixture.snapshot.tasks[0];
+  Object.assign(source.runs[0], {
+    phase: "completed",
+    activity: null,
+    terminal: terminal(),
+  });
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  await publishAppFixture(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  // The next Run started and failed between two snapshots: the view never
+  // saw it in flight, and it still ended in front of the person.
+  const { modelError, feedback } = await metaskBalanceSample();
+  const next = structuredClone(source.runs[0]);
+  Object.assign(next, {
+    id: String(Number(source.runs[0].id) + 1),
+    phase: "failed",
+    terminal: {
+      ...terminal("failed", "provider_failure"),
+      modelError,
+      feedback,
+    },
+  });
+  source.runs.push(next);
+  source.currentRunId = next.id;
+  await publishAppFixture(fixture);
+  assert.ok(
+    await screen.findByRole("dialog", {
+      name: "Insufficient U credit balance",
+    }),
+  );
+});
+
+test("App balance prompt stays closed when a dialog the App composes covers the conversation", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  const user = userEvent.setup({ document });
+  await selectRecentTask(/First task/);
+  fireEvent.contextMenu(recentTaskButton(/First task/));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Rename", exact: true }),
+  );
+  const rename = await screen.findByRole("dialog", { name: "Rename task" });
+  await publishBalanceFailure(fixture);
+  // The failure is in the view, behind the rename.
+  await waitFor(() =>
+    assert.ok(
+      screen.queryAllByRole("button", { name: "Recharge", hidden: true })
+        .length === 1,
+      "the failure is not shown yet",
+    ),
+  );
+  assert.ok(
+    screen.queryByRole("dialog", { name: "Insufficient U credit balance" }) ===
+      null,
+    "the dialog is shown",
+  );
+  fireEvent.click(within(rename).getByRole("button", { name: "Cancel" }));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
+  await publishAppFixture(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  assert.ok(screen.getByRole("button", { name: "Recharge" }));
+});
+
 test("App switches the current Task only after Host commits and preserves its draft and history", async (ctx) => {
   const fixture = await renderAppFixture(ctx);
   const source = fixture.snapshot.tasks[0];

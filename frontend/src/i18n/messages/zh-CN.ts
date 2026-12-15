@@ -106,6 +106,11 @@ export const zhCN: Record<MessageId, string> = {
   "run.model_error.category.stream_interrupted": "接收模型回复时传输中断。",
   "run.model_error.category.output_limit": "这次回复达到了模型的输出限制。",
   "run.model_error.category.unknown": "模型服务未能完成这次请求。",
+  "run.recharge_prompt.title": "U 币余额不足",
+  "run.recharge_prompt.description":
+    "当前余额不足以继续任务。充值后可返回当前对话重试。",
+  "run.recharge_prompt.later": "稍后再说",
+  "run.recharge_prompt.open": "去充值",
   "run.model_error.reason.metask_insufficient_balance":
     "Metask 账户余额和套餐额度不足。",
   "run.model_error.reason.metask_account_suspended":
