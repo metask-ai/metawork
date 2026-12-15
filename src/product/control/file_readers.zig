@@ -258,7 +258,14 @@ const Files = struct {
         if (cancel.load(.acquire)) return .{ .failed = .cancelled };
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
-        const file = self.open(scratch.allocator(), args.path) catch |err| return .{ .failed = if (err == error.OutOfMemory) .capacity else .path_denied };
+        const file = self.open(scratch.allocator(), args.path) catch |err| return .{
+            .failed = switch (err) {
+                error.OutOfMemory => .out_of_memory,
+                // Only a path the Run may read gets this far: nothing is there.
+                error.FileNotFound, error.NotDir => .missing,
+                else => .path_denied,
+            },
+        };
         defer file.close(self.io);
         return self.office_reader(self.io, allocator, file, args, self.cursor_key, cancel);
     }
@@ -473,6 +480,41 @@ pub fn testWorkspaceRead(open: Open) !void {
     try std.testing.expectEqual(.user, too_large.origin());
     cancel.request();
     try std.testing.expectEqual(Vision.Failure.cancelled, Files.read(&files, a, "screenshot.bin", &cancel).failed);
+}
+
+/// ReadOffice tells a file that is not there from a path the Run may not
+/// read, and says nothing of what lies outside the paths it may.
+pub fn testOfficeOpen(open: Open) !void {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.createDir(io, "workspace", .default_dir);
+    try dir.dir.writeFile(io, .{ .sub_path = "workspace/report.docx", .data = "x" });
+    try dir.dir.writeFile(io, .{ .sub_path = "outside.docx", .data = "x" });
+    const root = try dir.dir.realPathFileAlloc(io, "workspace", a);
+    defer a.free(root);
+    if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, root, '\\', '/');
+    const Opened = struct {
+        fn read(_: std.Io, _: Allocator, _: std.Io.File, _: Office.Arguments, _: [32]u8, _: *const std.atomic.Value(bool)) Office.Outcome {
+            return .{ .page = "opened" };
+        }
+    };
+    var files: Files = .{ .open_file = open, .io = io, .arena = .init(a), .workspace = root, .store = null, .limit = 8192, .decoder = undefined, .credential = null, .office_reader = Opened.read, .cursor_key = undefined };
+    defer files.arena.deinit();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    try std.testing.expectEqualStrings("opened", Files.readOffice(&files, a, .{ .path = "report.docx" }, &cancel).page);
+    for ([_][]const u8{ "absent.docx", "absent/report.docx" }) |path|
+        try std.testing.expectEqual(Office.Failure.missing, Files.readOffice(&files, a, .{ .path = path }, &cancel).failed);
+    const outside = try dir.dir.realPathFileAlloc(io, "outside.docx", a);
+    defer a.free(outside);
+    const outside_absent = try std.fs.path.join(a, &.{ std.fs.path.dirname(outside).?, "absent.docx" });
+    defer a.free(outside_absent);
+    for ([_][]const u8{ outside, outside_absent, "../outside.docx", "../absent.docx" }) |path|
+        try std.testing.expectEqual(Office.Failure.path_denied, Files.readOffice(&files, a, .{ .path = path }, &cancel).failed);
+    // Memory short while resolving the path is not a busy reader.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectEqual(Office.Failure.out_of_memory, Files.readOffice(&files, failing.allocator(), .{ .path = "report.docx" }, &cancel).failed);
 }
 
 /// T5 on disk: old attachment and Workspace paths read through the recorded

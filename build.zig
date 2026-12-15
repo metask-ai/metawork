@@ -3324,6 +3324,15 @@ fn wireAgentCore(
     });
     office_reader.addImport("app_output_file", output_file);
     office_reader.addImport("metawork_agent_contract", agent_contract);
+    // GB18030 text is decoded by the system's converter (delimited.zig).
+    // The module carries the SDK's framework path itself, as the system
+    // alert module does, so its own test artifact links without the app.
+    if (target.result.os.tag == .macos) {
+        if (b.sysroot) |sysroot| office_reader.addSystemFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+        office_reader.linkFramework("CoreFoundation", .{});
+    }
     const expat = b.dependency("expat", .{});
     office_reader.addIncludePath(b.path("build_support/expat"));
     office_reader.addCSourceFiles(.{

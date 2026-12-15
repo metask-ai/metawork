@@ -1450,6 +1450,10 @@ test "ViewImage reads old attachment and Workspace paths through the recorded da
     try image_product.control_api.TestSupport.visionRelocatedRead(@import("app_output_file").openImageSource);
 }
 
+test "ReadOffice reports a missing workspace file apart from a path outside the task" {
+    try image_product.control_api.TestSupport.officeOpen(@import("app_output_file").openImageSource);
+}
+
 test "ViewImage first restore invalidates a legacy Write grant, matching policy preserves it" {
     try checkpointTools(4, true, .current);
     try checkpointTools(5, true, .current);

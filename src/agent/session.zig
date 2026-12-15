@@ -2984,8 +2984,8 @@ pub const Session = struct {
         };
         const origin: log.Origin = switch (T) {
             read_office.Failure => switch (reason) {
-                .invalid_arguments, .path_denied, .unsupported_format, .encrypted, .invalid_document, .size_limit, .not_found, .invalid_cursor, .cancelled => .user,
-                .source_changed, .read_failed => .environment,
+                .invalid_arguments, .path_denied, .missing, .unsupported_format, .encrypted, .invalid_document, .size_limit, .not_found, .invalid_cursor, .cancelled => .user,
+                .source_changed, .read_failed, .out_of_memory => .environment,
                 .unavailable => .unknown,
                 .capacity => .internal,
             },
@@ -3342,7 +3342,7 @@ pub const Session = struct {
     fn performOffice(self: *Session, raw: []const u8) read_office.Outcome {
         if (raw.len > 32 * 1024) return .{ .failed = .invalid_arguments };
         const allocator = self.agent_runtime.allocator;
-        const args = std.json.parseFromSlice(read_office.Arguments, allocator, raw, .{}) catch return .{ .failed = .invalid_arguments };
+        const args = std.json.parseFromSlice(read_office.Arguments, allocator, raw, .{}) catch |err| return .{ .failed = if (err == error.OutOfMemory) .out_of_memory else .invalid_arguments };
         defer args.deinit();
         if (!args.value.valid()) return .{ .failed = .invalid_arguments };
         self.lock();
