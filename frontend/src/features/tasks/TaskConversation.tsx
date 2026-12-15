@@ -118,10 +118,11 @@ export function TaskConversation({
         onRespond={given.onRespond}
         renderPendingUi={given.renderPendingUi}
       />
-      {task && recharge?.available && !unavailable && !covered && (
+      {task && recharge?.available && !unavailable && (
         <BalanceRechargePrompt
-          key={`${generation}:${snapshot.securityEpoch}:${snapshot.account.accountId}:${task.id}`}
+          key={`${generation}:${snapshot.securityEpoch}:${snapshot.historyEpoch}:${snapshot.account.accountId}:${task.id}`}
           task={task}
+          covered={covered}
           busy={recharge.busy}
           returnFocus={composer}
           onOpenRecharge={recharge.onOpen}
