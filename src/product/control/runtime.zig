@@ -4110,13 +4110,12 @@ pub const Runtime = struct {
     }
 
     fn checkHandoffAccount(self: *Runtime, binding: u64, account: []const u8) Error!void {
-        if (!self.inbox.accepts(binding) or self.inbox.state() == .reauthorize or self.inbox.account_scope == null or
-            !std.mem.eql(u8, &self.inbox.account_scope.?, account)) return error.HandoffConflict;
+        if (!self.inbox.handoffAccount(binding, account)) return error.HandoffConflict;
     }
 
     fn checkHandoffSource(self: *Runtime, source: HandoffSource) Error!void {
         try self.checkHandoffAccount(source.binding, source.account);
-        const detail = self.inbox.verified_task orelse return error.HandoffConflict;
+        const detail = self.inbox.verifiedTask() orelse return error.HandoffConflict;
         if (!detail.requested.eql(source.referenced) or !detail.canonical.eql(source.canonical) or
             self.containsKnownCredential(source.referenced) or self.containsKnownCredential(source.canonical)) return error.HandoffConflict;
     }
@@ -9530,24 +9529,19 @@ pub const Runtime = struct {
         return @ptrCast(@alignCast(context));
     }
     /// One inbox call. Nothing runs while shutting down: every answer stays
-    /// as the caller set it. A projection that cannot be rebuilt for lack of
-    /// memory is cleared rather than left describing an older binding.
+    /// as the caller set it.
     fn inboxCall(context: *anyopaque, call: inbox.Call) void {
         const self = inboxOwner(context);
         if (self.shutting_down and call != .stop) return;
-        const changed = self.inbox.dispatch(call) catch blk: {
-            self.inbox.stop();
-            break :blk true;
-        };
-        if (changed) self.updateChanged();
+        if (self.inbox.dispatchOrStop(call)) self.updateChanged();
     }
     fn inboxRecordDetail(context: *anyopaque, binding: u64, requested: inbox.Id, canonical: ?inbox.Id) bool {
         const self = inboxOwner(context);
         if (self.shutting_down or !self.inbox.recordDetail(binding, requested, canonical)) return false;
-        const scope = self.inbox.account_scope.?;
+        const scope = self.inbox.boundAccountScope().?;
         const source: HandoffSource = .{ .binding = binding, .account = &scope, .referenced = requested.slice(), .canonical = canonical.?.slice() };
         self.changeHandoff(source, .observe, null) catch {
-            self.inbox.verified_task = null;
+            self.inbox.forgetVerifiedTask();
             return false;
         };
         return true;

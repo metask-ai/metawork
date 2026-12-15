@@ -63,8 +63,10 @@ const RATCHET = {
   // PR 6 (S12): file readers ask Attachment for its file limit and store
   // directory instead of reading its fields (42 -> 40). S13: Control
   // counts Workspace slots through `slotCount` (40 -> 39); Update answers
-  // its next check and target as queries (39 -> 37).
-  controlInternalReads: 37,
+  // its next check and target as queries (39 -> 37); Inbox answers whether
+  // a handoff may act for an account and owns its verified detail and its
+  // stop when memory runs out (37 -> 32).
+  controlInternalReads: 32,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
   // (a component: its reentry tripwire and end-of-pass publication); PR 4
