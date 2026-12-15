@@ -1425,6 +1425,7 @@ test("a handled step arriving under a live group keeps the group mounted and its
   const view = render(taskContentElement(value([]), "1"));
   const header = document.querySelector(".run-process-header");
   assert.ok(header, "the live group has a header");
+  assert.equal(header.closest(".run-reading-flow").dataset.active, "true");
   header.focus();
   view.rerender(taskContentElement(value([handled]), "2"));
   assert.ok(
@@ -3058,6 +3059,7 @@ test("completed mixed groups summarize successful calls and keep the failure rea
   assert.equal(view.container.querySelector(".run-process-group"), null);
   fireEvent.click(screen.getByRole("button", { name: /^Completed/ }));
   const group = view.container.querySelector(".run-process-group");
+  assert.equal(group.closest(".run-reading-flow").dataset.active, "false");
   assert.ok(within(group).getByText("2 calls · 1 failed"));
   assert.ok(within(group).getByText("Could not access build output"));
   assert.equal(group.querySelectorAll(".run-process-tools > li").length, 1);

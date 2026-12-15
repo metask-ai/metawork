@@ -4637,6 +4637,33 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   transition: none;
 }
 
+.task-stage-title {
+  flex: none;
+  min-width: 0;
+  margin: 0;
+  padding: 14px 24px 10px;
+  overflow: hidden;
+  color: var(--ui-content-primary);
+  font-size: var(--text-title);
+  font-weight: 700;
+  line-height: 24px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-stage-title:where([data-size="compact"]) {
+  padding: 16px 8px;
+  font-size: var(--text-reading);
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.task-stage-title[data-size="large"]
+  + .workbench-view
+  .ai-conversation-content {
+  padding-block-start: 14px;
+}
+
 .task-stage:focus-visible {
   outline: 2px solid var(--ui-control-focus-border);
   outline-offset: -2px;
@@ -8271,6 +8298,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   line-height: 1.7;
 }
 
+.workbench-view[data-view="new-task"] {
+  container-type: inline-size;
+}
+
 .new-task-scroll {
   width: 100%;
   min-height: 0;
@@ -8282,10 +8313,11 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .new-task-view {
   display: flex;
   flex-direction: column;
-  width: 100%;
+  /* Match the docked composer even when the scroller reserves a gutter. */
+  width: 100cqw;
   min-height: 100%;
   margin: 0 auto;
-  padding: clamp(16px, 3vh, 32px) 24px clamp(20px, 3.5vh, 32px);
+  padding-block: clamp(16px, 3vh, 32px) clamp(20px, 3.5vh, 32px);
 }
 
 .new-task-hero {
@@ -8349,7 +8381,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  width: min(100%, 734px);
+  width: min(100%, var(--content-measure));
   margin: 0 auto;
   text-align: left;
   container-type: inline-size;
@@ -8582,8 +8614,13 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   height: 14px;
 }
 
+.new-task-view,
 .composer-bar {
-  padding: 10px 24px 18px;
+  padding-inline: 24px;
+}
+
+.composer-bar {
+  padding-block: 10px 18px;
   background: var(--app-content-surface);
 }
 
@@ -11301,12 +11338,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   }
 
   .ai-conversation-content,
+  .task-stage-title,
+  .new-task-view,
   .composer-bar {
     padding-inline: 16px;
-  }
-
-  .new-task-view {
-    padding-inline: 28px;
   }
 }
 
@@ -11366,7 +11401,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   }
 
   .new-task-view {
-    padding: 16px 16px 20px;
+    padding-block: 16px 20px;
   }
 }
 
@@ -11434,6 +11469,29 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 12px;
   min-width: 0;
 }
+
+.run-reading-flow[data-active="true"] {
+  row-gap: 6px;
+}
+
+.run-reading-flow[data-active="true"] > :is(.run-process-group, .run-stage) {
+  margin-top: 0;
+}
+
+.run-reading-flow > .run-stage > .run-process-header {
+  min-height: 24px;
+  padding-block: 2px;
+}
+
+@media (pointer: fine) {
+  .run-reading-flow[data-active="true"]
+    > .run-process-group
+    > button.run-process-header {
+    min-height: 32px;
+    padding-block: 4px;
+  }
+}
+
 .run-reading-flow > .ai-message[data-role="assistant"] {
   margin-top: 0;
 }
