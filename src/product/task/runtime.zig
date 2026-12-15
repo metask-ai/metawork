@@ -9527,6 +9527,57 @@ test "Product ownership: a Metask message's reason by gate is pinned (S6 table)"
     try std.testing.expectEqual(@as(?SendInputReason, null), metaskInput(&custom, authority).blocker);
 }
 
+test "Task Run admission takes the catalog its continuation just prepared at the same binding epoch (S12)" {
+    // PR 2a record item 1: a continuation's Skill preparation installed the
+    // catalog, and the Run admitted right after it prepared it once more.
+    const Ignore = struct {
+        fn order(_: *anyopaque, _: u64) void {}
+        fn redact(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn bytes(_: *anyopaque, _: usize) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    var context: u8 = 0;
+    const leaves: Leaves = .{
+        .operation = projection.effects(),
+        .redaction = .{ .context = &context, .redact_fn = Ignore.redact, .release_projection_bytes_fn = Ignore.bytes },
+        .workspace_order = .{ .context = &context, .manual = false, .recent_order = 0, .apply_fn = Ignore.order, .rollback_fn = Ignore.order },
+    };
+    const facts: protocol.TaskFacts = .{
+        .shutting_down = false,
+        .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+        .binding = .{ .installed_available = true },
+        .workspace = .available,
+        .history_blocked = false,
+        .checkpoint_detach_open = true,
+        .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+    };
+    const epoch = task_fixture.durable.binding_epoch;
+    const Row = struct { prepared: ?u64, asks: std.meta.Tag(protocol.Work) };
+    for ([_]Row{
+        // No continuation before it: the Run prepares its own catalog.
+        .{ .prepared = null, .asks = .prepare_skills },
+        // Its continuation prepared one at another binding: again.
+        .{ .prepared = epoch +% 1, .asks = .prepare_skills },
+        // At the same binding: on to MCP with that catalog.
+        .{ .prepared = epoch, .asks = .prepare_mcp_reference },
+    }) |row| {
+        errdefer std.debug.print("continuation prepared at {any}\n", .{row.prepared});
+        var admission: run_admission.Admission = .{ .task_id = 1, .origin = .command, .binding_epoch = epoch, .stage = .skills, .continuation_skills_epoch = row.prepared };
+        var out: run_admission.Out = .{};
+        const step = run_admission.admissionStep(&runtime, &admission, &facts, leaves, &out) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(row.asks, std.meta.activeTag(step.need.work));
+        // The Run's own scope releases the preparation's ticket either way.
+        try std.testing.expectEqual(row.asks == .prepare_mcp_reference, admission.skill_scope);
+    }
+}
+
 test "Task queue logs a message's waits as they change and nothing after its Run starts" {
     // Drives the queue through the protocol as Control's driver does, with
     // scripted outcomes in place of the other owners.

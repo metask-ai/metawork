@@ -1222,6 +1222,10 @@ pub const Admission = struct {
     resources_lent: bool = false,
     /// The Skill step the last outcome asked for, taken by the next step.
     skill_action: ?Runtime.SkillPreparationAction = null,
+    /// The binding epoch the continuation's own Skill preparation finished
+    /// at. The Run admitted right after it, at the same epoch, takes the
+    /// catalog that preparation installed instead of preparing it again.
+    continuation_skills_epoch: ?u64 = null,
     /// A continuation's merged batch, owned.
     text: ?[]u8 = null,
     /// The Skill an explicit command names, borrowed for the command, and
@@ -1425,6 +1429,10 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
             }
         },
         .continuation_skills, .skills => {
+            if (admission.stage == .skills and admission.continuation_skills_epoch == admission.binding_epoch) {
+                finishSkills(admission);
+                continue;
+            }
             const action = admission.skill_action orelse self.advanceSkillPreparation(task_id, admission.binding_epoch, .inspect) catch |err| {
                 refuse(self, admission, err, out);
                 return null;
@@ -1532,7 +1540,10 @@ fn finishSkills(admission: *Admission) void {
     if (admission.stage == .skills) {
         admission.skill_scope = true;
         admission.stage = .mcp;
-    } else admission.stage = .continuation_mcp;
+    } else {
+        admission.continuation_skills_epoch = admission.binding_epoch;
+        admission.stage = .continuation_mcp;
+    }
 }
 
 /// Takes what Control did for the admission's need.
