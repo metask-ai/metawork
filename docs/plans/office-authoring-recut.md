@@ -113,7 +113,7 @@
 
 #### 3.1.4 禁用偏好怎么迁移
 
-> 12-15 撤回：用户定不做这段迁移。`skill-enablement.json` 回到 schema 1，`office_preferences_v1.zig`、它的守卫和过渡登记都已删除；旧的 `docx`、`pptx`、`xlsx` 记录原样留在文件里，`office` 按默认启用。下面是当时的方案，留作记录。
+> 12-15 撤回：用户定不做这段迁移。`skill-enablement.json` 回到 schema 1，`office_preferences_v1.zig`、`state.zig` 的启动写回和 `storage.rewrite_failed` 事件、守卫和过渡登记都已删除；旧的 `docx`、`pptx`、`xlsx` 记录原样留在文件里，`office` 按默认启用。下面是当时的方案，留作记录。
 
 - `skill-enablement.json` 升到 schema 2。schema 1 用**原来的严格规则**解码（字段、版本号、重复、重叠检查都不放宽，`enablement.zig:454-512`），然后一次性映射；Skill 状态在同次启动把结果写回 schema 2（实现时改的：只等下一次提交的话，从不改偏好的用户的文件会一直停在 schema 1，过渡代码删掉后就丢光偏好）。写回按「重新编码后与读到的字节不同」判断，不认识 schema 1，删过渡代码时保留。schema 3 及其他值仍判损坏。
 - 映射规则（12-14 审查后改为按实际生效状态算，取代 #413 只看显式设置的规则）：

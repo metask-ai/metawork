@@ -62,7 +62,6 @@ pub const Event = enum {
     @"storage.open_failed",
     @"storage.health_changed",
     @"storage.recovery_failed",
-    @"storage.rewrite_failed",
     @"settings.operation_failed",
     @"skill.builtin_unavailable",
     @"skill.operation_failed",

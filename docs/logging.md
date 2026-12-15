@@ -309,7 +309,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 收件箱记录连接状态变化、请求拒绝、丢弃含凭据的事件及运行中缓存失败。请求在本机就失败、没有到达服务端时（编码发送内容、启动请求线程、系统打不开下载的文件）记 `inbox.request_failed`：字段 `request`、`stage`、`error`、`origin`；用户在等的请求记 error，后台的转发、列表、同步和长连接记 warn；未绑定时没有可启动的请求，不记。发送请求的客户端关联键限于收件箱生成的 UUIDv4。
 - 更新只记 SDK 明确给出的事实。Application 挂在 SDK 更新引擎上的只读观察者在状态的 `state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，另带 `installed` 和 `channel`；`state = error` 记 warn，其余记 info。`authorization` 是 SDK 的 `required`/`pending`，表示 macOS 安装需要管理员授权，不是凭据。换版后的第一次启动，状态带 `last updated` 时记一次 `update.installed`，字段 `from_version`、`to_version`。不记下载进度、耗时、地址，也不推导观察者挂上之前发生的事：启动检查在 runner 配置引擎时就已发起，挂上时 SDK 给出的当前状态就是第一条记录。经「重启以更新」退出时，`app.exited` 的原因是 `unknown`。
 - 每次反馈提交按交付方式记录一条上传或另存结果。上传另记 HTTP 执行编号、响应状态和读取的响应字节数。限流及服务端不可用记 warn，传输失败记 `origin=unknown`，通过执行编号关联 HTTP 明细。另存记录保存、取消或失败的原因，省略文件路径和反馈内容。
-- 启动时记录故障捕获不可用、上次未正常退出及内置 Office Skill 资源不可用（`app.office_skill_unavailable`）；运行中内置 Skill 根打不开时，每个根记一次 `skill.builtin_unavailable`。Skill 启用偏好在启动时写回编码后的形式失败时记 `storage.rewrite_failed`，存储照常可用。
+- 启动时记录故障捕获不可用、上次未正常退出及内置 Office Skill 资源不可用（`app.office_skill_unavailable`）；运行中内置 Skill 根打不开时，每个根记一次 `skill.builtin_unavailable`。
 - Product Control 的文件操作在界面上显示失败时，记一次 `file.operation_failed`。
   - 字段：`operation`、`stage`、界面得到的 `state`、`error`、`origin`、`completion_id`，以及能拿到的 Task、Run、Workspace 编号和路径特征（§5.2）。
   - 另存为区分五个阶段：对话框、写临时副本、等待主线程决定、替换目标、清理副本。

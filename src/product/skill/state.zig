@@ -589,7 +589,6 @@ pub const State = struct {
                 .unavailable;
         if (configuration.enablement.restore_failed)
             enablement_health = .read_failed;
-        var enablement_abandoned = false;
         var enablement_store = if (enablement_health == .ready and
             configuration.enablement.restored_bytes != null)
             enablement.decode(
@@ -599,7 +598,6 @@ pub const State = struct {
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => abandoned: {
-                    enablement_abandoned = true;
                     if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
                     var empty = try enablement.Store.init(
                         allocator,
@@ -624,24 +622,6 @@ pub const State = struct {
         else
             try enablement.Store.init(allocator, enablement_limits);
         errdefer enablement_store.deinit();
-        // A store whose bytes are not what it encodes to is written back
-        // once in its encoded form. The read bytes still decode to the same
-        // store, so a write that fails only logs, the store stays ready and
-        // the next start tries again.
-        if (enablement_health == .ready and !enablement_abandoned and configuration.enablement.restored_bytes != null) rewrite: {
-            const restored = configuration.enablement.restored_bytes.?;
-            const output = allocator.alloc(u8, enablement.max_store_bytes) catch |err| {
-                noteRewriteFailed(configuration.log_sink, err);
-                break :rewrite;
-            };
-            defer allocator.free(output);
-            const bytes = enablement.encode(output, &enablement_store) catch |err| {
-                noteRewriteFailed(configuration.log_sink, err);
-                break :rewrite;
-            };
-            if (std.mem.eql(u8, bytes, restored)) break :rewrite;
-            configuration.enablement.file_store.?.commit(bytes) catch |err| noteRewriteFailed(configuration.log_sink, err);
-        }
         return .{
             .inventory = if (transactions == null) inventory else null,
             .transactions = transactions,
@@ -652,10 +632,6 @@ pub const State = struct {
             .enablement_health = enablement_health,
             .staging_root = staging_root,
         };
-    }
-
-    fn noteRewriteFailed(sink: ?log.Sink, err: anyerror) void {
-        if (sink) |observer| observer.record(.warn, .@"storage.rewrite_failed", .{ .store = log.Store.skills, .kind = .enablement, .reason = err, .origin = log.storageFailureOrigin(err) });
     }
 
     pub fn deinit(
@@ -816,74 +792,6 @@ test "an enablement store in schema 2 is abandoned without blocking startup" {
         "{\"schema\":1,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[]}",
         bytes,
     );
-}
-
-test "an enablement store not in its encoded form is written back once" {
-    const Fixture = struct {
-        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
-    };
-    var storage = std.testing.tmpDir(.{});
-    defer storage.cleanup();
-    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    // Decoding sorts the keys; the encoder writes them sorted.
-    const unsorted = "{\"schema\":1,\"last_revision\":3,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"review\",\"alpha\"]},\"workspaces\":[]}";
-    const encoded = "{\"schema\":1,\"last_revision\":3,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"alpha\",\"review\"]},\"workspaces\":[]}";
-    try file_store.commit(unsorted);
-    var records: log.testing.Records = .{};
-    for ([_][]const u8{ unsorted, encoded }) |restored| {
-        var value = try State.init(std.testing.io, std.testing.allocator, .{
-            .log_sink = records.sink(),
-            .enablement = .{ .file_store = &file_store, .restored_bytes = restored },
-        }, .{
-            .max_assets = 4,
-            .max_policy_key_bytes = 64,
-        });
-        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-        try std.testing.expect(!value.enablement_store.isUserEnabled("review"));
-        const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
-        defer std.testing.allocator.free(bytes);
-        try std.testing.expectEqualStrings(encoded, bytes);
-    }
-    try std.testing.expectEqual(0, records.count);
-}
-
-test "an enablement store that cannot be written back stays ready and is written at the next start" {
-    const Fixture = struct {
-        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
-    };
-    var storage = std.testing.tmpDir(.{});
-    defer storage.cleanup();
-    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    const unsorted = "{\"schema\":1,\"last_revision\":3,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"review\",\"alpha\"]},\"workspaces\":[]}";
-    const encoded = "{\"schema\":1,\"last_revision\":3,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"alpha\",\"review\"]},\"workspaces\":[]}";
-    // A directory in the file's place refuses the write.
-    try storage.dir.createDir(std.testing.io, enablement.file_name, .default_dir);
-    var records: log.testing.Records = .{};
-    {
-        var value = try State.init(std.testing.io, std.testing.allocator, .{
-            .log_sink = records.sink(),
-            .enablement = .{ .file_store = &file_store, .restored_bytes = unsorted },
-        }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
-        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-        try std.testing.expect(!value.enablement_store.isUserEnabled("review"));
-    }
-    try std.testing.expectEqual(1, records.count);
-    try std.testing.expectEqual(log.Event.@"storage.rewrite_failed", records.entries[0].event);
-    try storage.dir.deleteDir(std.testing.io, enablement.file_name);
-    {
-        var value = try State.init(std.testing.io, std.testing.allocator, .{
-            .log_sink = records.sink(),
-            .enablement = .{ .file_store = &file_store, .restored_bytes = unsorted },
-        }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
-        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-    }
-    try std.testing.expectEqual(1, records.count);
-    const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(bytes);
-    try std.testing.expectEqualStrings(encoded, bytes);
 }
 
 test "failed abandoned management replacement remains corrupt" {
