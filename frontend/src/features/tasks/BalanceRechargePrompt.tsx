@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import type { TaskView } from "../contracts/contracts.ts";
-import { Button } from "../components/ui/button.tsx";
-import { Dialog } from "../components/ui/dialog.tsx";
-import { Icon } from "../components/ui/Icon.tsx";
-import { useI18n } from "../i18n/context.ts";
+import type { TaskView } from "../../contracts/contracts.ts";
+import { Button } from "../../components/ui/button.tsx";
+import { Dialog } from "../../components/ui/dialog.tsx";
+import { Icon } from "../../components/ui/Icon.tsx";
+import { useI18n } from "../../i18n/context.ts";
 
-// Mounted only for the visible, authenticated conversation. A terminal
-// snapshot alone (for example when loading history) never opens the dialog.
+/**
+ * Asks once to top up when the current Run of the conversation in view
+ * fails for the Metask balance. The conversation mounts it for a signed-in,
+ * synchronized view with nothing over it only, and keys it so that another
+ * Task, account or connection begins again: a terminal snapshot alone (for
+ * example when loading history) never opens the dialog. Top up is the
+ * account's own recharge, handed in; the Run's card keeps its own button
+ * after the prompt is answered.
+ */
 export function BalanceRechargePrompt({
   task,
   busy,
@@ -15,7 +22,7 @@ export function BalanceRechargePrompt({
 }: {
   task: Pick<TaskView, "currentRunId" | "runs">;
   busy: boolean;
-  returnFocus: RefObject<HTMLTextAreaElement | null>;
+  returnFocus: RefObject<HTMLElement | null>;
   onOpenRecharge: () => void;
 }) {
   const { t } = useI18n();

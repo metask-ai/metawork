@@ -9528,7 +9528,7 @@ async function publishAppFixture(fixture) {
 
 test("The balance prompt requires the current live run, the first-party reason and the recharge guidance", async () => {
   const { BalanceRechargePrompt } = await vite.ssrLoadModule(
-    "/src/app/BalanceRechargePrompt.tsx",
+    "/src/features/tasks/BalanceRechargePrompt.tsx",
   );
   const { modelError, feedback } = await metaskBalanceSample();
   const prompt = (...runs) =>
