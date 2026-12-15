@@ -9,11 +9,15 @@ import {
   placeholderUpdatePublicKeys,
   releaseArchive,
   releaseFeedUrl,
+  isUpdateTestArtifact,
   requireReleaseUpdateKeys,
+  requireUpdateTestKey,
   trustedUpdateKeys,
+  updateTestArtifactName,
   updatesBlock,
   updatesCloseLine,
   updatesOpenLine,
+  withUpdateTestKey,
 } from "./update-config.mjs";
 
 const read = (file) =>
@@ -148,4 +152,83 @@ test("tags refuse the placeholder keys and every Windows package is checked", ()
       workflow,
       /node scripts\/sign-update\.mjs check "\$\{archives\[0\]\}" "\$target"/u,
     );
+});
+
+test("an acceptance build trusts one test key, never one app.zon trusts, and names its files *-updatetest", () => {
+  const manifest = read("app.zon");
+  const config = parseUpdateConfig(manifest);
+  const key = Buffer.alloc(32, 9).toString("base64");
+  const derivedText = withUpdateTestKey(manifest, key);
+  const derived = parseUpdateConfig(derivedText);
+  assert.equal(derived.publicKey, key);
+  assert.deepEqual(derived.publicKeys, []);
+  for (const field of ["feedUrl", "channels", "checkOnStart", "mode"])
+    assert.deepEqual(derived[field], config[field], field);
+  // Only the two key lines change.
+  const before = manifest.split(/\r?\n/u);
+  const after = derivedText.split(/\r?\n/u);
+  assert.equal(after.length, before.length);
+  assert.deepEqual(
+    after.flatMap((line, index) => (line === before[index] ? [] : [index])),
+    [
+      before.findIndex((line) => line.startsWith("        .public_key = ")),
+      before.findIndex((line) => line.startsWith("        .public_keys = ")),
+    ],
+  );
+
+  assert.equal(requireUpdateTestKey(key, config), key);
+  for (const trusted of trustedUpdateKeys(config))
+    assert.throws(
+      () => requireUpdateTestKey(trusted, config),
+      /must not be a key app\.zon trusts/u,
+    );
+  for (const malformed of [
+    "",
+    "not a key",
+    Buffer.alloc(31, 1).toString("base64"),
+    Buffer.alloc(33, 1).toString("base64"),
+    `${key.slice(0, 42)}?=`,
+  ])
+    assert.throws(
+      () => requireUpdateTestKey(malformed, config),
+      /base64 Ed25519 public key/u,
+    );
+
+  assert.equal(
+    updateTestArtifactName("metawork-1.2.3-windows-x64.exe"),
+    "metawork-1.2.3-windows-x64-updatetest.exe",
+  );
+  assert.equal(
+    updateTestArtifactName("metawork-1.2.3-macos-arm64.dmg"),
+    "metawork-1.2.3-macos-arm64-updatetest.dmg",
+  );
+  assert.equal(
+    isUpdateTestArtifact("out/metawork-1.2.3-windows-x64-updatetest.zip"),
+    true,
+  );
+  assert.equal(
+    isUpdateTestArtifact("out/metawork-1.2.3-windows-x64.zip"),
+    false,
+  );
+
+  // build.zig replaces the same two lines for the runner, and only for the
+  // release build that opts into official checks.
+  const build = read("build.zig");
+  assert.ok(build.includes('"\\n        .public_key = \\""'));
+  assert.ok(build.includes('"\\n        .public_keys = .{},"'));
+  assert.match(
+    build,
+    /\} else if \(update_test_key\) \|key\| \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withUpdateTestKey\(b, @embedFile\("app\.zon"\), key\)\);/u,
+  );
+  assert.match(
+    build,
+    /if \(!\(distribution and automatic_update_checks\)\)\s*@panic\("-Dupdate-test-key needs/u,
+  );
+});
+
+test("no release workflow builds with an update test key", () => {
+  assert.doesNotMatch(
+    read(".github/workflows/release.yml"),
+    /update-test-key/u,
+  );
 });

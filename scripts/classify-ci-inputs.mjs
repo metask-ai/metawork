@@ -61,6 +61,34 @@ export function selectsWindowsMigration(file) {
   );
 }
 
+// The Windows update acceptance builds two acceptance packages and updates
+// one installation to the other on a loopback feed: it follows the update
+// path end to end, the installer and the SDK (package.json, app.zon).
+const updateInputs = new Set([
+  "scripts/ci/prepare-update-acceptance.mjs",
+  "scripts/ci/windows-update-acceptance.ps1",
+  "scripts/ci/install-nsis.ps1",
+  "scripts/test-support/update-feed-server.mjs",
+  "scripts/update-config.mjs",
+  "scripts/sign-update.mjs",
+  "scripts/package-windows.mjs",
+  "scripts/build.mjs",
+  "src/app/update_log.zig",
+  "src/bridge/policy.zig",
+  "frontend/src/services/requests/updates.ts",
+  "frontend/src/contracts/update-status.ts",
+  "frontend/src/features/account/update-model.ts",
+  "frontend/src/features/account/hooks.ts",
+]);
+
+export function selectsUpdateAcceptance(file) {
+  return (
+    sharedInputs.has(file) ||
+    updateInputs.has(file) ||
+    file.startsWith("packaging/windows/")
+  );
+}
+
 export function classifyChangedPaths(paths) {
   const native = [];
   const packaging = [];
@@ -147,6 +175,8 @@ if (
       (checks.packaging.length > 0) +
       "\nmigration=" +
       paths.some(selectsWindowsMigration) +
+      "\nupdates=" +
+      paths.some(selectsUpdateAcceptance) +
       "\n",
   );
 }

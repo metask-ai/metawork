@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { readNativePackageManifest } from "./package-metadata.mjs";
 
 import {
+  buildWindowsInstaller,
   defaultWindowsTimestampUrl,
   parseWindowsPackageArguments,
   readPortableExecutableMachine,
@@ -24,8 +25,10 @@ import {
   resolveWindowsSignTool,
   stageWindowsTrayIcon,
   stageWindowsWindowIcon,
+  updateTestManifestName,
   verifyWindowsInstaller,
   verifyWindowsRuntimeStage,
+  verifyWindowsUpdateKeys,
   windowsDistributionForArchitecture,
   windowsSignArguments,
   windowsSigningConfiguration,
@@ -282,18 +285,21 @@ test("signed packaging is explicit and fail closed", () => {
   assert.deepEqual(parseWindowsPackageArguments([]), {
     architecture: "x64",
     signing: "none",
+    updateTestKey: null,
   });
   assert.deepEqual(parseWindowsPackageArguments(["arm64"]), {
     architecture: "arm64",
     signing: "none",
+    updateTestKey: null,
   });
   assert.deepEqual(parseWindowsPackageArguments(["--signing", "required"]), {
     architecture: "x64",
     signing: "required",
+    updateTestKey: null,
   });
   assert.deepEqual(
     parseWindowsPackageArguments(["arm64", "--signing=required"]),
-    { architecture: "arm64", signing: "required" },
+    { architecture: "arm64", signing: "required", updateTestKey: null },
   );
   assert.throws(
     () => parseWindowsPackageArguments(["--signing", "auto"]),
@@ -516,4 +522,91 @@ test("standalone installer gate requires a nontrivial PE artifact", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("an acceptance package names its files *-updatetest, packages from the derived manifest and checks its keys", async (t) => {
+  const key = Buffer.alloc(32, 9).toString("base64");
+  assert.equal(
+    parseWindowsPackageArguments(["--update-test-key", key]).updateTestKey,
+    key,
+  );
+  // Signing stays allowed: the names keep the files out of any release.
+  assert.deepEqual(
+    parseWindowsPackageArguments([
+      "arm64",
+      `--update-test-key=${key}`,
+      "--signing=required",
+    ]),
+    { architecture: "arm64", signing: "required", updateTestKey: key },
+  );
+  assert.throws(
+    () =>
+      parseWindowsPackageArguments([
+        "--update-test-key",
+        key,
+        "--update-test-key",
+        key,
+      ]),
+    /only be specified once/u,
+  );
+
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const manifest = readNativePackageManifest(root);
+  const release = windowsDistributionForArchitecture("x64", root, manifest);
+  const acceptance = windowsDistributionForArchitecture("x64", root, manifest, {
+    updateTest: true,
+  });
+  const stem = `${manifest.identity.executableName}-${manifest.metadata.version}-windows-x64`;
+  assert.equal(release.installerArtifactName, `${stem}.exe`);
+  assert.equal(release.updateArchiveName, `${stem}.zip`);
+  assert.equal(acceptance.installerArtifactName, `${stem}-updatetest.exe`);
+  assert.equal(acceptance.updateArchiveName, `${stem}-updatetest.zip`);
+  assert.equal(
+    path.basename(acceptance.updateArchivePath),
+    `${stem}-updatetest.zip`,
+  );
+  // The SDK's own output names do not change.
+  assert.equal(acceptance.sdkInstallerName, release.sdkInstallerName);
+
+  const calls = [];
+  const capture = (command, args) => calls.push(args);
+  await buildWindowsInstaller(
+    root,
+    {
+      signing: "none",
+      runtimeStagePath: "stage",
+      releaseExecutablePath: "exe",
+    },
+    capture,
+  );
+  await buildWindowsInstaller(
+    root,
+    {
+      signing: "none",
+      runtimeStagePath: "stage",
+      releaseExecutablePath: "exe",
+      manifestPath: path.join(root, updateTestManifestName),
+    },
+    capture,
+  );
+  const manifestArgument = (args) => args[args.indexOf("--manifest") + 1];
+  assert.equal(manifestArgument(calls[0]), path.join(root, "app.zon"));
+  // Beside app.zon, so the SDK resolves its paths the same way.
+  assert.equal(
+    path.dirname(manifestArgument(calls[1])),
+    path.dirname(path.join(root, "app.zon")),
+  );
+
+  const stage = mkdtempSync(path.join(tmpdir(), "metawork-update-keys-"));
+  t.after(() => rmSync(stage, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(stage, "native-install.json"),
+    JSON.stringify({ update_public_keys: `${key},other` }),
+  );
+  verifyWindowsUpdateKeys(stage, [key, "other"]);
+  for (const keys of [[key], ["other", key], []])
+    assert.throws(
+      () => verifyWindowsUpdateKeys(stage, keys),
+      /does not trust exactly this package's update keys/u,
+    );
 });

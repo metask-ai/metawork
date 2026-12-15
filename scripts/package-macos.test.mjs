@@ -28,6 +28,7 @@ import {
   macosPackageTargetIds,
   parseDeveloperIdCertificateReport,
   parseMacosPackageArguments,
+  updateTestManifestName,
   parseNativePackageMetadata,
   parseTeamIdentifier,
   requireSingleMacosExecutableArchitecture,
@@ -64,6 +65,7 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
       ),
     ),
     targetId: "aarch64-macos",
+    updateTestKey: null,
   });
   assert.equal(
     macosDistributionForAgentCoreTarget("x86_64-macos").diskImageName,
@@ -110,11 +112,13 @@ test("macOS packaging signs unless asked not to", () => {
   assert.deepEqual(parseMacosPackageArguments([]), {
     architecture: "all",
     signing: "required",
+    updateTestKey: null,
   });
   for (const architecture of ["arm64", "x64", "all"]) {
     assert.deepEqual(parseMacosPackageArguments([architecture]), {
       architecture,
       signing: "required",
+      updateTestKey: null,
     });
   }
   // Unsigned has to be asked for: this entry only ever produces a release
@@ -124,11 +128,13 @@ test("macOS packaging signs unless asked not to", () => {
     assert.deepEqual(parseMacosPackageArguments(args), {
       architecture: "all",
       signing: "none",
+      updateTestKey: null,
     });
   }
   assert.deepEqual(parseMacosPackageArguments(["arm64", "--signing=none"]), {
     architecture: "arm64",
     signing: "none",
+    updateTestKey: null,
   });
   for (const [args, message] of [
     [["--signing"], /--signing must be none or required/u],
@@ -452,5 +458,30 @@ test("Developer ID verification policy binds identifier, Apple anchor, Team, and
         `Apple Distribution: Developer Name (${teamId})`,
       ),
     /invalid identity metadata/u,
+  );
+});
+
+test("an acceptance macOS package names its files *-updatetest and packages from the derived manifest", () => {
+  const key = Buffer.alloc(32, 9).toString("base64");
+  assert.deepEqual(
+    parseMacosPackageArguments(["arm64", "--update-test-key", key]),
+    { architecture: "arm64", signing: "required", updateTestKey: key },
+  );
+  const release = macosDistributionForAgentCoreTarget("aarch64-macos");
+  const acceptance = macosDistributionForAgentCoreTarget("aarch64-macos", {
+    updateTestKey: key,
+  });
+  assert.equal(
+    acceptance.diskImageName,
+    release.diskImageName.replace(/\.dmg$/u, "-updatetest.dmg"),
+  );
+  assert.match(acceptance.updateArchivePath, /-macos-arm64-updatetest\.zip$/u);
+  assert.equal(acceptance.updateTestKey, key);
+  assert.equal(acceptance.sdkDiskImageName, release.sdkDiskImageName);
+  const manifest = (args) => args[args.indexOf("--manifest") + 1];
+  assert.equal(manifest(nativePackageArgs(null)), "app.zon");
+  assert.equal(
+    manifest(nativePackageArgs(null, updateTestManifestName)),
+    ".app-updatetest.zon",
   );
 });

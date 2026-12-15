@@ -12,6 +12,7 @@ import {
   readlinkSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -24,7 +25,10 @@ import {
 import {
   readUpdateConfig,
   requireReleaseUpdateKeys,
+  requireUpdateTestKey,
   trustedUpdateKeys,
+  updateTestArtifactName,
+  withUpdateTestKey,
 } from "./update-config.mjs";
 import { preflightMacosIcon } from "./macos-icon-preflight.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
@@ -104,7 +108,14 @@ function combinedOutput(result) {
   return `${result.stdout ?? ""}${result.stderr ?? ""}`;
 }
 
-export function macosDistributionForAgentCoreTarget(targetId) {
+// The manifest an acceptance build packages from, written beside app.zon
+// for the packager and removed after it (ignored by git).
+export const updateTestManifestName = ".app-updatetest.zon";
+
+export function macosDistributionForAgentCoreTarget(
+  targetId,
+  { updateTestKey = null } = {},
+) {
   const architecture =
     targetId === "aarch64-macos"
       ? { artifact: "arm64", executable: "arm64" }
@@ -115,7 +126,10 @@ export function macosDistributionForAgentCoreTarget(targetId) {
     throw new Error(`unsupported macOS package target: ${targetId}`);
   }
   const stem = `${localProductIdentity.executableName}-${localPackageMetadata.version}-macos`;
-  const diskImageName = `${stem}-${architecture.artifact}.dmg`;
+  // An acceptance build (--update-test-key) names both files *-updatetest.
+  const releaseName = `${stem}-${architecture.artifact}.dmg`;
+  const diskImageName =
+    updateTestKey === null ? releaseName : updateTestArtifactName(releaseName);
   const updateArchiveName = diskImageName.replace(/\.dmg$/u, ".zip");
   return Object.freeze({
     ...architecture,
@@ -134,6 +148,7 @@ export function macosDistributionForAgentCoreTarget(targetId) {
       updateArchiveName,
     ),
     targetId,
+    updateTestKey,
   });
 }
 
@@ -553,11 +568,13 @@ function verifyDeveloperIdDiskImageSignature(targetPath, identity) {
   return { authorities, report, teamId };
 }
 
-export function nativePackageArgs(identity) {
+export function nativePackageArgs(identity, manifest = "app.zon") {
   const args = [
     "package",
+    // The SDK resolves the manifest's paths from its folder, so an
+    // acceptance build's derived manifest sits beside app.zon.
     "--manifest",
-    "app.zon",
+    manifest,
     "--target",
     "macos",
     "--optimize",
@@ -657,11 +674,15 @@ function verifyApp(check, app, identity, distribution, sections) {
       path.join(app, "Contents/Resources/native-update.keys"),
       "utf8",
     );
-    const expected = trustedUpdateKeys(readUpdateConfig(repositoryRoot)).join(
-      ",",
-    );
+    const expected = (
+      distribution.updateTestKey === null
+        ? trustedUpdateKeys(readUpdateConfig(repositoryRoot))
+        : [distribution.updateTestKey]
+    ).join(",");
     if (keys !== expected)
-      throw new Error("packaged native-update.keys differs from app.zon");
+      throw new Error(
+        "packaged native-update.keys differs from the keys this package trusts",
+      );
   });
   check("update helper architecture and signature", () => {
     const helper = path.join(app, "Contents/Helpers/native-update");
@@ -810,8 +831,21 @@ export function parseMacosPackageArguments(arguments_) {
   let architectureSeen = false;
   let signing = "required";
   let signingSeen = false;
+  let updateTestKey = null;
   for (let index = 0; index < arguments_.length; index += 1) {
     const argument = arguments_[index];
+    if (
+      argument === "--update-test-key" ||
+      argument.startsWith("--update-test-key=")
+    ) {
+      if (updateTestKey !== null)
+        throw new Error("--update-test-key may only be specified once");
+      updateTestKey =
+        argument === "--update-test-key"
+          ? (arguments_[++index] ?? "")
+          : argument.slice("--update-test-key=".length);
+      continue;
+    }
     if (!argument.startsWith("--")) {
       if (architectureSeen) {
         throw new Error(
@@ -840,7 +874,7 @@ export function parseMacosPackageArguments(arguments_) {
     }
     signing = value;
   }
-  return Object.freeze({ architecture, signing });
+  return Object.freeze({ architecture, signing, updateTestKey });
 }
 
 export function prepareArchives(sdkDmg, dmg, app, zip) {
@@ -862,6 +896,9 @@ async function packageArchitecture(distribution, bundle, identity) {
     "release",
     distribution.targetId,
     "--automatic-update-check",
+    ...(distribution.updateTestKey === null
+      ? []
+      : [`--update-test-key=${distribution.updateTestKey}`]),
   ]);
   const main = path.join(
     repositoryRoot,
@@ -875,7 +912,28 @@ async function packageArchitecture(distribution, bundle, identity) {
   const sdkDmg = path.join(packageDir, distribution.sdkDiskImageName);
   rmSync(packagedAppPath, { recursive: true, force: true });
   rmSync(sdkDmg, { force: true });
-  runNative(nativePackageArgs(identity));
+  const testManifest = path.join(repositoryRoot, updateTestManifestName);
+  rmSync(testManifest, { force: true });
+  if (distribution.updateTestKey !== null)
+    writeFileSync(
+      testManifest,
+      withUpdateTestKey(
+        readFileSync(path.join(repositoryRoot, "app.zon"), "utf8"),
+        distribution.updateTestKey,
+      ),
+    );
+  try {
+    runNative(
+      nativePackageArgs(
+        identity,
+        distribution.updateTestKey === null
+          ? "app.zon"
+          : updateTestManifestName,
+      ),
+    );
+  } finally {
+    rmSync(testManifest, { force: true });
+  }
 
   const failures = [];
   function check(label, verify) {
@@ -925,10 +983,12 @@ async function packageArchitecture(distribution, bundle, identity) {
   }
 }
 
-async function packageMacos(selection, signing) {
+async function packageMacos(selection, signing, updateTestKey = null) {
   requireMacos();
-  const distributions = macosPackageTargetIds(selection).map(
-    macosDistributionForAgentCoreTarget,
+  const updateConfig = readUpdateConfig(repositoryRoot);
+  if (updateTestKey !== null) requireUpdateTestKey(updateTestKey, updateConfig);
+  const distributions = macosPackageTargetIds(selection).map((targetId) =>
+    macosDistributionForAgentCoreTarget(targetId, { updateTestKey }),
   );
   const bundles = new Map();
   for (const distribution of distributions) {
@@ -940,11 +1000,10 @@ async function packageMacos(selection, signing) {
     );
   }
   preflightMacosIcon(macosIconComposerSourcePath, appIconPngSourcePath);
-  if (signing === "required")
-    requireReleaseUpdateKeys(
-      readUpdateConfig(repositoryRoot),
-      "A signed macOS package",
-    );
+  // An acceptance build may be signed: it trusts its test key, not app.zon's
+  // placeholders, and its *-updatetest files are never published.
+  if (signing === "required" && updateTestKey === null)
+    requireReleaseUpdateKeys(updateConfig, "A signed macOS package");
   const identity =
     signing === "required" ? resolveDistributionIdentity() : null;
   if (identity) run(layoutPython, [layoutVerifier, "--check-dependencies"]);
@@ -969,10 +1028,10 @@ async function packageMacos(selection, signing) {
 }
 
 async function main() {
-  const { architecture, signing } = parseMacosPackageArguments(
+  const { architecture, signing, updateTestKey } = parseMacosPackageArguments(
     process.argv.slice(2),
   );
-  await packageMacos(architecture, signing);
+  await packageMacos(architecture, signing, updateTestKey);
 }
 
 const invokedPath = process.argv[1]

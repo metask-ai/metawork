@@ -10,8 +10,11 @@ import {
   checkArchive,
   ephemeralKey,
   expectedRelease,
+  publicKeyFromSeed,
   releaseContext,
+  requireReleaseArchive,
   signFeed,
+  testRelease,
   verifyFeed,
 } from "./sign-update.mjs";
 
@@ -21,7 +24,12 @@ const python = process.platform === "win32" ? "python" : "python3";
 // Small archives with the fields `native update sign` reads: a macOS .app
 // with its plist and a thin Mach-O header, and a Windows install image with
 // its install configuration, launcher and executable.
-function writeArchive(file, target, { identity, metadata }) {
+function writeArchive(
+  file,
+  target,
+  { identity, metadata, config },
+  keys = [config.publicKey, ...config.publicKeys],
+) {
   const cpu = { "macos-aarch64": "0x0100000c", "macos-x86_64": "0x01000007" };
   const machine = { "windows-x86_64": "0x8664", "windows-aarch64": "0xaa64" };
   execFileSync(python, [
@@ -29,17 +37,19 @@ function writeArchive(file, target, { identity, metadata }) {
     "-c",
     `
 import json, plistlib, struct, sys, zipfile
-archive, target, bundle, name, version, kind = sys.argv[1:]
+archive, target, bundle, name, version, kind, keys = sys.argv[1:]
 with zipfile.ZipFile(archive, "w") as z:
     if target.startswith("macos-"):
         z.writestr("MetaWork.app/Contents/Info.plist", plistlib.dumps(dict(
             CFBundleIdentifier=bundle, CFBundleVersion=version,
             CFBundleExecutable=name, CFBundlePackageType="APPL")))
         z.writestr("MetaWork.app/Contents/MacOS/" + name, struct.pack("<II", 0xfeedfacf, int(kind, 16)))
+        z.writestr("MetaWork.app/Contents/Resources/native-update.keys", keys)
     else:
         z.writestr("native-install.json", json.dumps(dict(
             format=1, bundle_id=bundle, name=name, display_name="MetaWork",
-            version=version, executable=name + ".exe")))
+            version=version, executable=name + ".exe",
+            update_public_keys=keys)))
         z.writestr("native-launcher.exe", b"MZ")
         header = bytearray(0x200)
         header[0:2] = b"MZ"
@@ -54,6 +64,7 @@ with zipfile.ZipFile(archive, "w") as z:
     identity.executableName,
     metadata.version,
     cpu[target] ?? machine[target],
+    keys.join(","),
   ]);
 }
 
@@ -193,12 +204,19 @@ test("release feeds refuse the placeholder keys app.zon names until the release 
   const dir = mkdtempSync(path.join(tmpdir(), "metawork-update-refuse-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const key = ephemeralKey(dir);
+  // A release-named archive whose app trusts what app.zon names: the
+  // placeholders themselves are what stops it.
+  const archive = path.join(
+    dir,
+    `metawork-${context.metadata.version}-windows-x64.zip`,
+  );
+  writeArchive(archive, "windows-x86_64", context);
   const result = spawnSync(
     process.execPath,
     [
       path.join(root, "scripts/sign-update.mjs"),
       "sign",
-      path.join(dir, "missing.zip"),
+      archive,
       "windows-x86_64",
       "--private-key",
       key.seed,
@@ -214,7 +232,15 @@ test("the signer takes no URL, no channel and no downgrade from its caller", () 
     new URL("./sign-update.mjs", import.meta.url),
     "utf8",
   );
-  assert.doesNotMatch(source, /--allow-downgrade|--allow-loopback-http/u);
+  assert.doesNotMatch(source, /--allow-downgrade/u);
+  // Loopback http only for an acceptance feed: the one archive URL that is
+  // not the download host's comes from testRelease, which takes only an
+  // *-updatetest archive and a loopback address (tested below).
+  assert.equal(source.match(/--allow-loopback-http/gu).length, 1);
+  assert.match(
+    source,
+    /const loopback = !release\.url\.startsWith\("https:\/\/"\);/u,
+  );
   for (const flag of ["--url", "--channel"])
     assert.match(source, new RegExp(`"${flag}",\\n\\s+release\\.`, "u"));
   const usage = spawnSync(
@@ -231,4 +257,181 @@ test("the signer takes no URL, no channel and no downgrade from its caller", () 
   );
   assert.equal(usage.status, 1);
   assert.match(usage.stderr, /usage:/u);
+});
+
+const signer = path.join(root, "scripts/sign-update.mjs");
+const runSigner = (args) =>
+  spawnSync(process.execPath, [signer, ...args], {
+    cwd: root,
+    encoding: "utf8",
+  });
+
+test("the release step refuses an acceptance build's *-updatetest archive", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "metawork-update-test-refuse-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const context = releaseContext(root);
+  const archive = path.join(
+    dir,
+    `metawork-${context.metadata.version}-windows-x64-updatetest.zip`,
+  );
+  writeArchive(archive, "windows-x86_64", context);
+  const key = ephemeralKey(dir);
+  const result = runSigner([
+    "sign",
+    archive,
+    "windows-x86_64",
+    "--private-key",
+    key.seed,
+  ]);
+  assert.notEqual(result.status, 0);
+  assert.match(
+    result.stderr,
+    /never signs an acceptance build's -updatetest archive/u,
+  );
+});
+
+test("an acceptance feed signs only *-updatetest archives, at a loopback address, with its test key", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "metawork-update-test-feed-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const context = releaseContext(root);
+  const target = "windows-x86_64";
+  const next = "9.9.9";
+  const nextContext = {
+    ...context,
+    metadata: { ...context.metadata, version: next },
+  };
+  const archive = path.join(dir, `metawork-${next}-windows-x64-updatetest.zip`);
+  writeArchive(archive, target, nextContext);
+  const url = `http://127.0.0.1:8123/metawork-${next}-windows-x64-updatetest.zip`;
+
+  // test-key writes a seed and prints its public key.
+  const seed = path.join(dir, "test.key");
+  const generated = runSigner(["test-key", seed]);
+  assert.equal(generated.status, 0, generated.stderr);
+  const publicKey = generated.stdout.trim();
+  assert.equal(publicKeyFromSeed(readFileSync(seed)), publicKey);
+
+  const output = path.join(dir, "native-update.json");
+  const signed = runSigner([
+    "test-feed",
+    archive,
+    target,
+    "--private-key",
+    seed,
+    "--url",
+    url,
+    "--version",
+    next,
+    "--output",
+    output,
+  ]);
+  assert.equal(signed.status, 0, signed.stderr);
+  const release = testRelease(archive, target, { url, version: next }, context);
+  await verifyFeed(
+    archive,
+    target,
+    readFileSync(output),
+    context,
+    [publicKey],
+    release,
+  );
+  // A build trusting app.zon's keys, not the test key, rejects it.
+  await assert.rejects(
+    verifyFeed(
+      archive,
+      target,
+      readFileSync(output),
+      context,
+      [context.config.publicKey],
+      release,
+    ),
+    /Invalid update signature/u,
+  );
+
+  // Not an acceptance archive, or not a loopback address: nothing is signed.
+  assert.throws(
+    () =>
+      testRelease(
+        path.join(dir, "metawork-9.9.9-windows-x64.zip"),
+        target,
+        {
+          url,
+        },
+        context,
+      ),
+    /signs only -updatetest archives/u,
+  );
+  for (const elsewhere of [
+    "https://downloads.metask-ai.com/metawork/v9.9.9/x.zip",
+    "http://downloads.metask-ai.com/x.zip",
+    "http://10.0.0.1/x.zip",
+  ])
+    assert.throws(
+      () => testRelease(archive, target, { url: elsewhere }, context),
+      /loopback http/u,
+    );
+});
+
+test("a release feed is signed only for an archive whose app trusts exactly app.zon's keys", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "metawork-update-archive-keys-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const real = releaseContext(root);
+  const primary = ephemeralKey(mkdtempSync(path.join(dir, "primary-")));
+  const backup = ephemeralKey(mkdtempSync(path.join(dir, "backup-")));
+  const test_ = ephemeralKey(mkdtempSync(path.join(dir, "test-")));
+  const context = {
+    ...real,
+    config: {
+      ...real.config,
+      publicKey: primary.publicKey,
+      publicKeys: [backup.publicKey],
+    },
+  };
+  for (const target of ["windows-x86_64", "macos-aarch64"]) {
+    const os = target.startsWith("windows") ? "windows-x64" : "macos-arm64";
+    const releaseName = path.join(
+      dir,
+      `metawork-${real.metadata.version}-${os}.zip`,
+    );
+    writeArchive(releaseName, target, context);
+    requireReleaseArchive(releaseName, target, context.config);
+    // An acceptance build renamed to the release name still trusts its test
+    // key: the check reads the archive, not its name.
+    for (const keys of [
+      [test_.publicKey],
+      [backup.publicKey, primary.publicKey],
+      [primary.publicKey],
+      [primary.publicKey, backup.publicKey, test_.publicKey],
+    ]) {
+      writeArchive(releaseName, target, context, keys);
+      assert.throws(
+        () => requireReleaseArchive(releaseName, target, context.config),
+        /does not trust exactly app\.zon's update keys/u,
+        `${target} ${keys.length}`,
+      );
+    }
+  }
+});
+
+test("the release step refuses a renamed acceptance build", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "metawork-update-renamed-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const context = releaseContext(root);
+  const archive = path.join(
+    dir,
+    `metawork-${context.metadata.version}-windows-x64.zip`,
+  );
+  const testKey = ephemeralKey(dir);
+  writeArchive(archive, "windows-x86_64", context, [testKey.publicKey]);
+  for (const command of [
+    ["sign", archive, "windows-x86_64", "--private-key", testKey.seed],
+    ["verify", archive, "windows-x86_64", path.join(dir, "feed.json")],
+  ]) {
+    const result = runSigner(command);
+    assert.notEqual(result.status, 0);
+    assert.match(
+      result.stderr,
+      /does not trust exactly app\.zon's update keys/u,
+    );
+  }
 });

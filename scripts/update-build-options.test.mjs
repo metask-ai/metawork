@@ -66,3 +66,44 @@ test("only the installed distribution builds the release identity", () => {
   assert.deepEqual(artifact({}), ["-Dartifact=development"]);
   assert.deepEqual(artifact({ automation: true }), ["-Dartifact=automation"]);
 });
+
+test("an update test key reaches only a build with official update checks", () => {
+  const key = Buffer.alloc(32, 9).toString("base64");
+  assert.equal(
+    parseBuildArguments([
+      "release",
+      "aarch64-macos",
+      "--automatic-update-check",
+      `--update-test-key=${key}`,
+    ]).updateTestKey,
+    key,
+  );
+  assert.equal(parseBuildArguments(["release"]).updateTestKey, null);
+  for (const args of [
+    ["release", `--update-test-key=${key}`],
+    ["debug", `--update-test-key=${key}`],
+    [
+      "release",
+      "--automatic-update-check",
+      `--update-test-key=${key}`,
+      `--update-test-key=${key}`,
+    ],
+  ])
+    assert.throws(() => parseBuildArguments(args), /usage:/u);
+  const args = nativeBuildArguments({
+    target: "aarch64-macos.13.0",
+    optimize: "ReleaseSafe",
+    automaticUpdateCheck: true,
+    updateTestKey: key,
+  });
+  assert.ok(args.includes(`-Dupdate-test-key=${key}`));
+  assert.throws(
+    () =>
+      nativeBuildArguments({
+        target: "aarch64-macos.13.0",
+        optimize: "ReleaseSafe",
+        updateTestKey: key,
+      }),
+    /needs official update checks/u,
+  );
+});

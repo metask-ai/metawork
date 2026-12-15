@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   classifyChangedPaths,
   readMergePaths,
+  selectsUpdateAcceptance,
   selectsWindowsMigration,
 } from "./classify-ci-inputs.mjs";
 
@@ -144,7 +145,7 @@ test("the CI entry compares the PR merge candidate with its target parent", (t) 
   });
   assert.equal(
     readFileSync(output, "utf8"),
-    "native=false\npackaging=true\nmigration=true\n",
+    "native=false\npackaging=true\nmigration=true\nupdates=true\n",
   );
   assert.ok(readFileSync(summary, "utf8").includes(installer));
 
@@ -162,4 +163,38 @@ test("the CI entry compares the PR merge candidate with its target parent", (t) 
     () => readMergePaths(shallow, candidate),
     /complete PR merge candidate diff/u,
   );
+});
+
+test("the Windows update acceptance follows the update path, the installer and the SDK", () => {
+  for (const input of [
+    "scripts/ci/windows-update-acceptance.ps1",
+    "scripts/ci/prepare-update-acceptance.mjs",
+    "scripts/test-support/update-feed-server.mjs",
+    "scripts/sign-update.mjs",
+    "scripts/package-windows.mjs",
+    "src/app/update_log.zig",
+    "frontend/src/features/account/update-model.ts",
+    "packaging/windows/migration.nsh",
+    "package-lock.json",
+    "app.zon",
+    ".github/workflows/ci.yml",
+  ])
+    assert.ok(selectsUpdateAcceptance(input), input);
+  for (const input of [
+    "build.zig",
+    "src/app.zig",
+    "scripts/package-macos.mjs",
+    "frontend/src/app.css",
+    "docs/release.md",
+  ])
+    assert.ok(!selectsUpdateAcceptance(input), input);
+  const workflow = readFileSync(
+    new URL("../.github/workflows/ci.yml", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    workflow,
+    /updates: \$\{\{ steps\.select\.outputs\.updates \}\}/u,
+  );
+  assert.match(workflow, /needs\.pr-check-plan\.outputs\.updates == 'true'/u);
 });
