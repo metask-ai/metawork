@@ -6,7 +6,7 @@
 
 开发和打包签名彼此独立：跨平台 `scripts/dev.mjs` 独占 Apple Development 本地签名策略，setup 只复用该 owner；`scripts/package-macos.mjs` 选择 Developer ID、准备打包输入并验证 SDK 产物。正式分发不能在 identity 缺失或歧义时回退到开发证书、自签名或 ad-hoc 签名。
 
-打包读取 `app.zon` 中的 Bundle ID 与 executable name，当前分别是 `com.metask.metawork.dev` 和 `metawork`；本地开发签名使用身份表派生的开发 id（正式版 id `com.metask.metawork` 加 `.dev`，见[高层架构](architecture.md#7-release-与合同-identity)），切换到正式版身份之前两者相同。`app.zon` 是跨平台产品 identity 与 release version 的唯一真源，Application 通过 `src/app/identity.zig` 消费同一个 Native SDK manifest module。Account 在所有平台使用同一 persistence 合同：`com.metask.metawork.dev.account` secure service 只保存 refresh token；模型选择由 Models 的 `models.json` 独立持久化。开发构建不迁移旧开发命名空间与 retired Models 文件，也不 fallback；正式版构建第一次启动时把切换以前的正式版留下的数据根和凭据迁到正式版身份，见[过渡兼容](transition-compatibility.md#正式版身份迁移)。
+打包读取 `app.zon` 中的 Bundle ID 与 executable name，分别是正式版的 `com.metask.metawork` 和 `metawork`，打包构建的是 release 种类；本地开发签名使用身份表派生的开发 id `com.metask.metawork.dev`（见[高层架构](architecture.md#7-release-与合同-identity)），不随 `app.zon`。`app.zon` 是跨平台产品 identity 与 release version 的唯一真源，Application 通过 `src/app/identity.zig` 消费同一个 Native SDK manifest module。Account 在所有平台使用同一 persistence 合同：正式版的 `com.metask.metawork.account`（开发构建 `com.metask.metawork.dev.account`）secure service 只保存 refresh token；模型选择由 Models 的 `models.json` 独立持久化。开发构建不迁移旧开发命名空间与 retired Models 文件，也不 fallback；正式版构建第一次启动时把切换以前的正式版留下的数据根和凭据迁到正式版身份，见[过渡兼容](transition-compatibility.md#正式版身份迁移)。
 
 ## 本地签名（非分发）
 
@@ -145,7 +145,7 @@ SDK 从 `app.zon` 读取 Icon Composer 源和仅供 macOS 打包的 rg、许可�
 
 **全部校验通过后才能上传和发布。** 成功时输出带架构名的 DMG、ZIP 和各自的 SHA-256，然后才开始下一个架构。失败时整个命令返回非零；已经完成的前序架构独立有效。SDK 的 notarytool 等待没有脚本设置的两小时上限。失败后记录阶段及已有 submission ID，用原 ID 查询结果以便诊断。可恢复的网络或时间戳故障仅重新运行失败架构的完整 `npm run package:macos -- arm64` 或 `-- x64`；凭据、输入、公证拒绝或验证失败先处理原因。签名机锁屏后若找不到 `metawork-notary`，在本机恢复钥匙串访问再重试。
 
-现有 development Bundle ID `com.metask.metawork.dev` 及其数据和 credential namespace 保持不变；DMG 是只读拖拽分发容器，不是带安装逻辑的 PKG，不执行自动替换或安装。打包入口显式开启 `automatic-update-check`，并在签名、公证前将同一份 feed 公钥写入应用的 `Contents/Resources/native-update.keys`。本版暂时关闭 SDK 更新引擎。重新启用后，SDK runner 才会从分发配置取得 stable/beta HTTPS feed 和公钥；届时测试同事退出主实例后，可用 `METAWORK_UPDATE_CHANNEL=beta /path/to/MetaWork.app/Contents/MacOS/metawork` 启动，切回时指定 `stable`。隔离演练可设置 SDK 的 `NATIVE_SDK_UPDATES_FEED_URL` 指向回环服务，并用临时测试公钥构建测试应用。应用内版本提醒与浏览器下载遵循[Product 架构](product-architecture.md#28-版本提醒与下载交接)，不构成 DMG 安装事务。`.dev` identity 仍是当前产品 Bundle ID，不因产物改为 DMG 而自动升级成独立 production channel。
+DMG 里的应用是正式版身份 `com.metask.metawork`，数据在 `~/Library/Application Support/MetaWork/Data`，日志在 `~/Library/Logs/MetaWork`；本地开发构建仍是 `com.metask.metawork.dev` 和 `MetaWork Dev`，两者不共用数据和凭据。从 0.3.x 换成正式版身份时 bundle id 不同，SDK 更新器不能原地替换，只能由用户从 DMG 拖入覆盖。DMG 是只读拖拽分发容器，不是带安装逻辑的 PKG，不执行自动替换或安装。打包入口显式开启 `automatic-update-check`，并在签名、公证前将同一份 feed 公钥写入应用的 `Contents/Resources/native-update.keys`。本版暂时关闭 SDK 更新引擎。重新启用后，SDK runner 才会从分发配置取得 stable/beta HTTPS feed 和公钥；届时测试同事退出主实例后，可用 `METAWORK_UPDATE_CHANNEL=beta /path/to/MetaWork.app/Contents/MacOS/metawork` 启动，切回时指定 `stable`。隔离演练可设置 SDK 的 `NATIVE_SDK_UPDATES_FEED_URL` 指向回环服务，并用临时测试公钥构建测试应用。应用内版本提醒与浏览器下载遵循[Product 架构](product-architecture.md#28-版本提醒与下载交接)，不构成 DMG 安装事务。`.dev` identity 仍是当前产品 Bundle ID，不因产物改为 DMG 而自动升级成独立 production channel。
 
 普通 `check`、`test`、Debug/Release build、Windows baseline 和 automation 不依赖 Apple Development、Developer ID 或 notary credential，也不访问真实 Keychain。
 

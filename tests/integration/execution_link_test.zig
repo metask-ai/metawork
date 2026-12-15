@@ -1294,9 +1294,8 @@ test "a Task idle when its process dies is given up, and its next message starts
     }
     const script = try std.process.Environ.getAlloc(std.testing.environ, allocator, "METAWORK_LOG_SCAN");
     defer allocator.free(script);
-    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
     const scan = try std.process.run(allocator, io, .{
-        .argv = &.{ "node", script, directory, logging.systemLanguage(&language_buffer).bytes() },
+        .argv = &.{ "node", script, directory },
         .timeout = .{ .deadline = logging.deadline(io, 30_000) },
     });
     defer allocator.free(scan.stdout);

@@ -14,6 +14,7 @@ const fs = @import("metawork_fs_contract");
 const instance_lease = @import("../instance_lease.zig");
 const record_api = @import("record.zig");
 const faults_api = @import("faults.zig");
+const settings_directory_name = @import("../settings.zig").directory_name;
 
 pub const Layout = struct {
     /// The absolute directory both roots live in:
@@ -212,6 +213,13 @@ fn moveHeld(
         if (record.old_root == null) {
             record.old_root = canonical_legacy;
             record.paths = .pending;
+            // Every release that keeps the user settings in the Host makes
+            // this directory at launch; only here is the root still as the
+            // old release left it. A directory that cannot be examined does
+            // not hold up the move: only what the user has not decided gets
+            // filled in.
+            const kept = isDirectory(io, legacy_dir, settings_directory_name) catch false;
+            record.settings = if (kept) .not_needed else .pending;
             record.completed = false;
             try record_api.write(allocator, io, files, legacy_dir, record, faults);
         }

@@ -305,7 +305,6 @@ const foundationEngines = [
   "metawork_oauth_loopback_transport",
   "metawork_select_start",
   "metawork_storage_sqlite",
-  "metawork_system_alert",
 ];
 
 /**
@@ -447,17 +446,6 @@ const foundationSystemSymbols = new Map([
     },
   ],
   ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
-  [
-    "src/foundation/system_alert.zig",
-    {
-      CoreFoundation: [
-        "CFRelease",
-        "CFStringCreateWithBytes",
-        "CFUserNotificationDisplayNotice",
-      ],
-      user32: ["MessageBoxW"],
-    },
-  ],
 ]);
 
 /** `extern "<library>" fn <name>` declarations, grouped and sorted. */
@@ -982,7 +970,7 @@ test("artifact identities preserve development and isolate automation namespaces
     /comptime accountCredentialServiceFor\(tag\) \+\+ "\.custom-providers"/,
   );
   assert.match(app, /\.bundle_id = app_identity\.runnerBundleId\(\)/);
-  assert.match(paths, /app_identity\.dataDirectoryName\(os_tag\)/);
+  assert.match(paths, /app_identity\.dataDirectoryName\(\)/);
   assert.match(paths, /app_identity\.dataRootSubdirectory\(builtin\.os\.tag\)/);
   assert.doesNotMatch(paths, /@import\("build_options"\)/);
   assert.match(
@@ -994,8 +982,32 @@ test("artifact identities preserve development and isolate automation namespaces
     build,
     /const ArtifactOption = enum \{[\s\S]*development,[\s\S]*release,[\s\S]*automation/,
   );
-  // -Dartifact=release compiles; nothing packages it before the switch.
-  assert.doesNotMatch(build, /release identity is not configured/);
+  // app.zon names the release identity, and nothing can name another one.
+  assert.match(read("app.zon"), /^ {4}\.id = "com\.metask\.metawork",$/mu);
+  assert.match(
+    identity,
+    /if \(!std\.mem\.eql\(u8, bundle_id, release_bundle_id\)\)\s*@compileError\("app\.zon \.id must be the release Bundle ID"\);/,
+  );
+  // The release build is the installed distribution: no separate switch
+  // can make a distribution of another identity.
+  assert.match(build, /const distribution = artifact == \.release;/);
+  for (const file of [
+    "build.zig",
+    "scripts/build.mjs",
+    "scripts/package-windows.mjs",
+    "scripts/run-tests.mjs",
+  ])
+    assert.doesNotMatch(
+      read(file),
+      /-Ddistribution|"distribution", "Build/,
+      file,
+    );
+  assert.match(read("scripts/package-windows.mjs"), /"-Dartifact=release",/);
+  assert.match(
+    read("scripts/build.mjs"),
+    /automaticUpdateCheck\s*\?\s*"release"/,
+  );
+  assert.match(read("scripts/run-tests.mjs"), /"-Dartifact=release",/);
 });
 
 test("the root test entry discovers Node tests and reaches the Native graph", () => {
@@ -4132,47 +4144,28 @@ test("only the typed logging contract submits fields to the sink", () => {
   );
 });
 
-test("Native compatibility seams have exact owners and symbol allowlists", () => {
-  const compatFiles = zigFiles("src/native_sdk_compat/");
-  const compatSource = compatFiles.map(read).join("\n");
-  assert.doesNotMatch(
-    compatSource + read("src/app/window.zig"),
-    /system_webview_drag_region|startWindowDrag/,
-  );
+test("Native SDK use needs no compatibility seam", () => {
+  // Every former seam became a Native SDK path or moved to the owner that
+  // needs it: the compatibility directory and its build wiring are gone.
+  assert.ok(!existsSync(new URL("src/native_sdk_compat/", root)));
+  assert.doesNotMatch(read("build.zig"), /native_sdk_compat|_compat"/);
   const window = read("src/app/window.zig");
-  for (const path of [
-    "src/native_sdk_compat/system_webview_resize.zig",
-    "src/native_sdk_compat/system_webview_resize/windows.zig",
-    "src/native_sdk_compat/system_webview_startup_window.zig",
-    "src/native_sdk_compat/system_webview_startup_window/windows.zig",
-  ])
-    assert.ok(!existsSync(new URL(path, root)), `retired window seam: ${path}`);
+  assert.doesNotMatch(window, /system_webview_drag_region|startWindowDrag/);
   assert.doesNotMatch(
-    compatSource + window + read("src/app/platform.zig"),
+    window + read("src/app/platform.zig"),
     /system_webview_resize|system_webview_startup_window|SetWindowsHookEx|SetWindowSubclass/,
   );
   // Single instance is the Native SDK's ownership, scoped to the data root,
-  // with Application's own lease and texts; the platform seam and MetaWork's
-  // own launch protocol are gone.
+  // with Application's own lease and texts; MetaWork's own launch protocol is
+  // gone.
   for (const path of [
-    "src/native_sdk_compat/app_single_instance.zig",
-    "src/native_sdk_compat/app_single_instance/windows.zig",
-    "src/native_sdk_compat/app_single_instance/macos.zig",
     "src/app/single_instance.zig",
     "src/app/single_instance_coordinator.zig",
   ])
-    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
-  assert.doesNotMatch(
-    read("build.zig"),
-    /metawork_app_single_instance_compat|test-installed-host/,
-  );
+    assert.ok(!existsSync(new URL(path, root)), `retired: ${path}`);
+  assert.doesNotMatch(read("build.zig"), /test-installed-host/);
   // HTML outputs go to the default browser through Runtime.defaultApp and
-  // Runtime.openPath; the platform code that did it is gone.
-  assert.ok(
-    !existsSync(
-      new URL("src/native_sdk_compat/output_browser_handoff.zig", root),
-    ),
-  );
+  // Runtime.openPath.
   const platformAdapter = read("src/app/platform.zig");
   assert.doesNotMatch(
     platformAdapter,
@@ -4187,48 +4180,37 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /runtime\.defaultApp\("https", &browser\)[\s\S]*runtime\.openPath\(path, app\)/,
   );
   assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
-  const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
-  assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
-    "CoTaskMemFree",
-    "FreeLibrary",
-    "GetProcAddress",
-    "GetUserPreferredUILanguages",
-    "LoadLibraryExW",
-  ]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("windows_logging")'),
-    ),
-    ["src/app/logging.zig"],
+  // The WebView engine comes from the SDK, no process reads the system
+  // language, and ⌘Q is an ordinary shutdown.
+  assert.doesNotMatch(
+    zigFiles("src/").map(read).join("\n"),
+    /windows_logging|GetUserPreferredUILanguages|preferredLanguages|WebView2Loader|MenuQuit|menu_quit/,
   );
-  const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
-  assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [
+  assert.match(read("src/app.zig"), /native_runtime\.webEngine\(&buffer\)/);
+  // The MCP process tree's Windows Job is part of Application's MCP
+  // platform, beside the POSIX process group: four Job calls, and spawn and
+  // pipes stay with std.
+  const mcpPlatform = read("src/app/mcp_platform.zig");
+  const windowsJob = mcpPlatform.match(
+    /\nconst WindowsJob = struct \{[\s\S]*?\n\};\n/,
+  )?.[0];
+  assert.ok(windowsJob, "the MCP Windows Job lives in mcp_platform.zig");
+  assert.deepEqual(externSymbols(windowsJob, ["kernel32"]), [
     "AssignProcessToJobObject",
     "CreateJobObjectW",
     "ResumeThread",
     "SetInformationJobObject",
   ]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_mcp_process_compat")'),
-    ),
-    ["src/app/mcp_platform.zig"],
-  );
   assert.doesNotMatch(
-    read(mcpProcess),
-    /CreateProcess|CreatePipe|ReadFile|WriteFile/,
+    mcpPlatform,
+    /extern "kernel32" fn (?:CreateProcess|CreatePipe|ReadFile|WriteFile)/,
   );
   // MCP quarantine is an exclusive rename through Application's Foundation
-  // fs engine, not a compatibility seam. Office resource publication is gone:
-  // the built-in Office Skill ships with the application.
-  for (const path of [
-    "src/native_sdk_compat/office_resource_publish.zig",
-    "src/native_sdk_compat/mcp_quarantine.zig",
-  ])
-    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
+  // fs engine. Office resource publication is gone: the built-in Office
+  // Skill ships with the application.
   assert.ok(!existsSync(new URL("src/app/office_skills.zig", root)));
   assert.doesNotMatch(
-    read("src/app/mcp_platform.zig"),
+    mcpPlatform,
     /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
   );
   assert.doesNotMatch(
@@ -4236,7 +4218,7 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /renameatx_np|renamePreserve\(/,
   );
   assert.match(
-    read("src/app/mcp_platform.zig"),
+    mcpPlatform,
     /files\.move\(io, source, request\.sourceName\(\), target, request\.targetName\(&storage\), \.exclusive, null\)/,
   );
   assert.match(
@@ -4244,20 +4226,8 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /store\.quarantine_move = mcp_platform\.quarantineMove\(&self\.mcp_quarantine_files\)/,
   );
 
-  assert.doesNotMatch(compatSource + window, /system_webview_window_controls/);
-  assert.ok(
-    !existsSync(
-      new URL("src/native_sdk_compat/system_webview_window_controls.zig", root),
-    ),
-  );
-  assert.ok(
-    !existsSync(
-      new URL(
-        "src/native_sdk_compat/system_webview_window_controls/windows.zig",
-        root,
-      ),
-    ),
-  );
+  // Window controls are Runtime calls.
+  assert.doesNotMatch(window, /system_webview_window_controls/);
   assert.doesNotMatch(window, /\b(?:ShowWindow|IsZoomed|PostMessageW)\b/);
   for (const method of [
     "maximizeWindow",
@@ -4267,20 +4237,8 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     assert.match(window, new RegExp(`runtime\\.${method}\\(window_id\\)`));
   }
   assert.doesNotMatch(
-    compatSource,
-    /@import\("(?:bridge|workbench|account|agent)(?:\.zig|\/)|\.context\b/,
-  );
-  assert.doesNotMatch(
     zigFiles("src/").map(read).join("\n"),
     /(?:services|platform_services)\.context\b|native_sdk\.platform\.windows/,
-  );
-  assert.deepEqual(
-    compatFiles
-      .filter((file) =>
-        read(file).includes("native_sdk.platform.PlatformServices"),
-      )
-      .sort(),
-    [],
   );
 
   assert.doesNotMatch(
@@ -4353,6 +4311,11 @@ test("Application arbitrates single-instance ownership before business owners", 
   const launches = app.indexOf("instance.Launches.open(");
   const frontend = app.indexOf("frontend.resolveAssetRoot(");
   const stores = app.indexOf("stores_state.initRelocating(");
+  // A startup migration that moves the data root (the macOS identity
+  // migration) finishes before Paths creates it and the SDK claims it.
+  const moveRoot = app.indexOf("migration.before_data_root");
+  const pathsInit = app.indexOf("paths_state.init(");
+  assert.ok(moveRoot >= 0 && pathsInit > moveRoot && claim > pathsInit);
   assert.ok(claim >= 0 && lease > claim && launches > lease);
   assert.ok(frontend > launches);
   assert.ok(stores > launches);
@@ -4370,6 +4333,27 @@ test("Application arbitrates single-instance ownership before business owners", 
   assert.match(
     instance,
     /native_sdk\.single_instance\.claim\(io, gpa, args, \.\{ \.root = canonical_data_root \}\)/u,
+  );
+  // The startup boxes are Application's own: one file beside instance.zig
+  // with the four system calls they need, imported by instance.zig alone.
+  assert.ok(!existsSync(new URL("src/foundation/system_alert.zig", root)));
+  assert.deepEqual(
+    externSymbols(read("src/app/instance_alert.zig"), [
+      "user32",
+      "CoreFoundation",
+    ]),
+    [
+      "CFRelease",
+      "CFStringCreateWithBytes",
+      "CFUserNotificationDisplayNotice",
+      "MessageBoxW",
+    ],
+  );
+  assert.deepEqual(
+    zigFiles("src/").filter((file) =>
+      read(file).includes('@import("instance_alert.zig")'),
+    ),
+    ["src/app/instance.zig"],
   );
   assert.doesNotMatch(instance, /\.app = /u);
   // The runner never claims a second, bundle-scoped ownership.
@@ -5110,9 +5094,6 @@ const legacyIdentityModules = new Set([
   identityRetireModule,
   identityRetireScenario,
 ]);
-const legacyIdentityTemporary = new Map([
-  ["app.zon", "the release identity switch"],
-]);
 // The retired Bundle ID with what is made from it, but not the automation
 // identity derived from today's development one, and the retired macOS data
 // directory name.
@@ -5159,8 +5140,7 @@ function zigLiteralText(source) {
 }
 
 function legacyIdentityViolations(file, source) {
-  if (legacyIdentityModules.has(file) || legacyIdentityTemporary.has(file))
-    return [];
+  if (legacyIdentityModules.has(file)) return [];
   const text = file.endsWith(".zig") ? zigLiteralText(source) : source;
   return [...text.matchAll(legacyIdentityValue())].map(
     ([value]) => `${file}: ${value}`,
@@ -5176,13 +5156,6 @@ test("transition T3 spells the retired identity only in its legacy module", () =
   for (const file of legacyIdentityScanFiles())
     assert.deepEqual(legacyIdentityViolations(file, read(file)), [], file);
   assert.match(read(legacyIdentityModule), /"com\.metask\.metawork\.dev"/u);
-  // A temporary entry goes with the change that stops it spelling the value.
-  for (const [file, until] of legacyIdentityTemporary)
-    assert.match(
-      read(file),
-      legacyIdentityValue(),
-      `${file} no longer spells the retired identity: remove its entry (${until})`,
-    );
   for (const [file, source] of [
     [
       "src/product/account/credential_store.zig",
@@ -5215,6 +5188,7 @@ test("transition T3 spells the retired identity only in its legacy module", () =
     ],
     [identityRetireWorker, "$legacyKey = 'Uninstall\\com.metask.metawork.dev'"],
     ["scripts/ci/windows-migration.ps1", "$id = 'com.metask.metawork.dev'"],
+    ["app.zon", '.{\n    .id = "com.metask.metawork.dev",\n}\n'],
   ])
     assert.notDeepEqual(
       legacyIdentityViolations(file, source),
@@ -5238,7 +5212,6 @@ test("transition T3 spells the retired identity only in its legacy module", () =
     [identityRetireModule, '!define MW_LEGACY_ID "com.metask.metawork.dev"'],
     [identityRetireScenario, "$legacyId = 'com.metask.metawork.dev'"],
     ["scripts/dev.mjs", 'const name = "MetaWork Devices";'],
-    ["app.zon", '.id = "com.metask.metawork.dev",'],
     // A join through a name is out of the rule's reach (zigLiteralText).
     [
       "src/app/identity.zig",
@@ -5267,11 +5240,11 @@ test("transition T3 is reached only from one row of Application's startup migrat
   );
   assert.match(
     startup,
-    /const startup_migrations = startupMigrationsFor\(app_identity\.artifact_kind, app_identity\.switched_to_release_identity\);/u,
+    /const startup_migrations = startupMigrationsFor\(app_identity\.artifact_kind\);/u,
   );
   assert.match(
     startup,
-    /return if \(kind == \.release and switched\) &\.\{\s*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
+    /return if \(kind == \.release\) &\.\{\s*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
   );
 
   assert.doesNotMatch(read("build.zig"), /identity_migration\//u);
@@ -5366,8 +5339,8 @@ test("transition T2 is reached only from the installer hooks' four places", () =
           ),
         ].length,
     ),
-    [1, 0],
-    "one CI step runs the T2 scenario",
+    [1, 1],
+    "one step in each workflow runs the T2 scenario",
   );
   for (const [file, source] of [
     [
@@ -5448,7 +5421,7 @@ test("transition T4's import of what was left for the user has one command and o
   );
   assert.match(
     app,
-    /const legacy_credentials_enabled = builtin\.os\.tag == \.macos and app_identity\.artifact_kind == \.release and app_identity\.switched_to_release_identity;/u,
+    /const legacy_credentials_enabled = builtin\.os\.tag == \.macos and app_identity\.artifact_kind == \.release;/u,
   );
   assert.match(
     app,
@@ -5614,15 +5587,18 @@ test("development and automation identities are derived, never spelled", () => {
 test("an installed distribution runs as the Bundle ID its installer and signature carry", () => {
   const identity = read("src/app/identity.zig");
   const build = read("build.zig");
-  // Runtime: a distribution's runner id must equal app.zon's id.
+  // Runtime: the installed distribution is the release build, whose
+  // runner id is the release id, which app.zon must name.
+  assert.match(identity, /\.release => \.distribution,/);
+  assert.match(identity, /\.release => release_bundle_id,/);
   assert.match(
     identity,
-    /if \(artifact_options\.distribution and !std\.mem\.eql\(u8, runnerBundleIdFor\(artifact_kind\), bundle_id\)\)\s*@compileError\("an installed distribution must run as the Bundle ID app\.zon gives its installer and signature"\)/,
+    /if \(!std\.mem\.eql\(u8, bundle_id, release_bundle_id\)\)\s*@compileError\("app\.zon \.id must be the release Bundle ID"\);/,
   );
-  // That refusal is proven: a release distribution before the switch.
+  // That refusal is proven: a manifest naming another identity.
   assert.match(
     build,
-    /unswitched_release_options\.addOption\(\[\]const u8, "kind", "release"\);[\s\S]*unswitched_release_options\.addOption\(bool, "distribution", true\);[\s\S]*unswitched_release_check\.expect_errors = \.\{ \.contains = "an installed distribution must run as the Bundle ID app\.zon gives its installer and signature" \};/,
+    /other_manifest_identity\.addImport\("app_manifest_zon", b\.createModule\(\.\{ \.root_source_file = other_manifest \}\)\);[\s\S]*other_manifest_check\.expect_errors = \.\{ \.contains = "app\.zon \.id must be the release Bundle ID" \};/,
   );
   // Signature and installer: both carry app.zon's id, checked at packaging.
   assert.match(

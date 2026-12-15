@@ -110,6 +110,7 @@ pub const Event = enum {
     @"app.webview_manual_reload",
     @"app.window_created",
     @"app.window_closed",
+    @"app.webview_engine",
     @"execution.catalog_release_failed",
     @"execution.lost",
     @"execution.started",
@@ -683,7 +684,7 @@ pub fn storageOpenFailed(sink: ?Sink, store: Store, err: anyerror) void {
     });
 }
 
-pub const IdentityMigrationStep = enum { data_root, record, paths, account, models, mcp };
+pub const IdentityMigrationStep = enum { data_root, record, paths, settings, account, models, mcp };
 pub const IdentityMigrationOutcome = enum {
     moved,
     moved_by_another,

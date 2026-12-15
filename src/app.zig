@@ -42,14 +42,13 @@ const startup_migration = @import("app/startup_migration.zig");
 /// One-time startup migrations, in the order they run at each point of
 /// startup (app/startup_migration.zig). The storage layout migration joins
 /// this list.
-const startup_migrations = startupMigrationsFor(app_identity.artifact_kind, app_identity.switched_to_release_identity);
+const startup_migrations = startupMigrationsFor(app_identity.artifact_kind);
 
-fn startupMigrationsFor(comptime kind: app_identity.ArtifactKind, comptime switched: bool) []const startup_migration.Migration {
-    // Transition T3 (docs/transition-compatibility.md): only a release build
-    // of the switched identity migrates. Before the switch a release build
-    // compiles and runs its tests, but a local run must not move the data
-    // and credentials of the installed 0.3.x or mark them migrated.
-    return if (kind == .release and switched) &.{
+fn startupMigrationsFor(comptime kind: app_identity.ArtifactKind) []const startup_migration.Migration {
+    // Transition T3 (docs/transition-compatibility.md): only the release
+    // build migrates. Development and automation builds keep their own
+    // identities and never take over what 0.3.x left.
+    return if (kind == .release) &.{
         @import("app/identity_migration/root.zig").migration,
     } else &.{};
 }
@@ -82,10 +81,10 @@ const app_settings = @import("app/settings.zig");
 const legacy_preferences_import = @import("app/legacy_preferences_import.zig");
 const fs_clients = @import("app/fs_clients.zig");
 /// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
-/// credentials the identity migration left for the user. Only a release
-/// build of the release identity on macOS can have any.
+/// credentials the identity migration left for the user. Only the release
+/// build on macOS can have any.
 const legacy_credentials = @import("app/identity_migration/legacy_import.zig");
-const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release and app_identity.switched_to_release_identity;
+const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release;
 const drafts_coordinator = @import("app/drafts_coordinator.zig");
 const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
@@ -363,6 +362,7 @@ const App = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         errdefer self.exit_reason = .startup_failed;
         try self.platform.start(native_runtime);
+        logWebEngine(native_runtime);
         if (self.launches) |launches| {
             // Launches made while this process started wait in the channel.
             launches.bind(&native_runtime.options.platform.services);
@@ -925,8 +925,9 @@ const App = struct {
         self.recovery_pending = false;
         self.log_deadline = logging.deadline(self.io, execution_host.stop_grace_ms);
         // The SDK can terminate the process as soon as this callback returns.
-        // It delivers a generic shutdown for both session end and normal quit.
-        if (logging.nativeMenuQuit()) self.exit_reason = .user_quit;
+        // It delivers a generic shutdown for both session end and normal quit,
+        // macOS's Quit menu item (⌘Q) among them; only MetaWork's own quit
+        // entries record user_quit.
         logging.record(.@"app.shutdown_received", .{ .source = self.exit_reason });
         defer {
             logging.record(.@"app.exited", .{ .reason = self.exit_reason });
@@ -1147,7 +1148,9 @@ const App = struct {
 
     fn requestRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) !void {
         try runtime.focusWindow(app_window.main_window_id);
-        const zh = systemChinese();
+        // The Renderer is gone; its last display language picks the words,
+        // and Chinese stands until it has reported one.
+        const zh = (self.platform.display_language orelse .@"zh-CN") == .@"zh-CN";
         self.recovery_dialog = try runtime.requestMessageDialog(.{
             .title = "MetaWork",
             .style = .warning,
@@ -1576,10 +1579,20 @@ fn reportPreviousExit(io: std.Io, root: []const u8, previous: fault.PreviousRun,
     return summary;
 }
 
-fn systemChinese() bool {
-    var language: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
-    const tag = logging.systemLanguage(&language).bytes();
-    return std.ascii.eqlIgnoreCase(tag, "zh") or std.ascii.startsWithIgnoreCase(tag, "zh-");
+/// One record per launch: the engine behind the WebViews and its dotted
+/// version, which bug reports need. A WebView2 preview channel appends its
+/// name to the version; the log keeps the version alone.
+fn logWebEngine(native_runtime: *native_sdk.Runtime) void {
+    var buffer: [native_sdk.max_web_engine_version_bytes]u8 = undefined;
+    const info = native_runtime.webEngine(&buffer) catch |err| {
+        logging.warn(.@"app.webview_engine", .{ .@"error" = err, .origin = .environment });
+        return;
+    };
+    var tokens = std.mem.tokenizeScalar(u8, info.version, ' ');
+    logging.record(.@"app.webview_engine", .{
+        .engine = info.name,
+        .version = logging.Version.init(tokens.next() orelse ""),
+    });
 }
 
 fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const instance.LaunchReport, failure: ?anyerror) void {
@@ -1605,7 +1618,7 @@ pub fn run(init: std.process.Init) !void {
     // runner has a window, and this one must never have one.
     if (execution_host.requested(init.minimal.args, init.gpa)) runExecutionHalf(init);
     var log_path: [4096]u8 = undefined;
-    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
+    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName() }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
     const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
     var launch_report: instance.LaunchReport = .{};
     var log_arbitration_failure = true;
@@ -1669,7 +1682,7 @@ pub fn run(init: std.process.Init) !void {
         .stop => |stop| {
             // Logging is not installed yet; the launch line records why.
             launch_report.stopBeforeClaim(stop.failure, stop.detail);
-            if (interactive) instance.showFailure(launch_report.failure.?, systemChinese());
+            if (interactive) instance.showFailure(launch_report.failure.?);
             return error.StartupMigrationDeferred;
         },
     };
@@ -1715,7 +1728,7 @@ pub fn run(init: std.process.Init) !void {
             launch_report.result = .not_delivered;
             launch_report.failure = .primary_unresponsive;
             logSecondary(init.io, launch, &launch_report, null);
-            if (interactive) instance.showFailure(.primary_unresponsive, systemChinese());
+            if (interactive) instance.showFailure(.primary_unresponsive);
             // The SDK's code for the result, so a launching script can tell
             // the outcomes apart.
             std.process.exit(result.exitCode());
@@ -1726,11 +1739,11 @@ pub fn run(init: std.process.Init) !void {
     var lease = (instance_lease.acquireWithin(init.io, paths_state.dataDir(), instance_lease.wait_ms) catch |err| {
         launch_report.failure = .startup_failed;
         launch_report.detail = err;
-        if (interactive) instance.showFailure(.startup_failed, systemChinese());
+        if (interactive) instance.showFailure(.startup_failed);
         return error.DataRootLeaseUnavailable;
     }) orelse {
         launch_report.failure = .older_version_running;
-        if (interactive) instance.showFailure(.older_version_running, systemChinese());
+        if (interactive) instance.showFailure(.older_version_running);
         return error.DataRootLeaseHeld;
     };
     defer lease.deinit();
@@ -1744,8 +1757,6 @@ pub fn run(init: std.process.Init) !void {
 
     if (launch) |config| logging.install(.ui, config);
     app.log_launch = launch;
-    const quit_observer = logging.observeMenuQuit();
-    defer logging.endMenuObservation(quit_observer);
     if (claim == .standalone or !launches.started)
         logging.warn(.@"app.instance_handoff", .{ .decision = .unavailable, .stage = @as(enum { claim, source }, if (claim == .standalone) .claim else .source), .origin = .environment });
     defer {
@@ -2125,21 +2136,18 @@ test "identity migration Application test roots" {
     _ = @import("app/identity_migration/root.zig");
 }
 
-test "identity migration offers its import only in a release build of the switched identity on macOS" {
-    try std.testing.expectEqual(builtin.os.tag == .macos and app_identity.artifact_kind == .release and app_identity.switched_to_release_identity, legacy_credentials_enabled);
+test "identity migration offers its import only in the release build on macOS" {
+    try std.testing.expectEqual(builtin.os.tag == .macos and app_identity.artifact_kind == .release, legacy_credentials_enabled);
     // The host compiles on every target, though only that build installs it.
     _ = &App.runLegacyCredentials;
 }
 
-test "identity migration runs only in a release build of the switched identity" {
-    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.release, false).len);
-    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.development, true).len);
-    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.automation, true).len);
-    try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release, true).len);
-    // This build's own list follows the same rule; until app.zon switches,
-    // every build's list is empty.
-    try std.testing.expectEqual(app_identity.artifact_kind == .release and app_identity.switched_to_release_identity, startup_migrations.len == 1);
-    if (!app_identity.switched_to_release_identity) try std.testing.expectEqual(@as(usize, 0), startup_migrations.len);
+test "identity migration runs only in the release build" {
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.development).len);
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.automation).len);
+    try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release).len);
+    // This build's own list follows the same rule.
+    try std.testing.expectEqual(app_identity.artifact_kind == .release, startup_migrations.len == 1);
 }
 
 test "Windows window chrome Application test roots" {
@@ -2733,9 +2741,6 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
 
 test "SDK consumption writes both startup logs before a Renderer or peer exists" {
     const io = std.testing.io;
-    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
-    const expected = logging.systemLanguage(&language_buffer).bytes();
-    try std.testing.expect(!std.mem.eql(u8, expected, "invalid"));
     inline for (.{ .ui, .execution }) |role| {
         var filename: [32]u8 = undefined;
         const name = try logging.testing.currentFilename(role, &filename);
@@ -2758,7 +2763,7 @@ test "SDK consumption writes both startup logs before a Renderer or peer exists"
                     const header = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, first, .{});
                     defer header.deinit();
                     try std.testing.expectEqualStrings("log.header", header.value.object.get("event").?.string);
-                    try std.testing.expectEqualStrings(expected, header.value.object.get("fields").?.object.get("ui_language").?.string);
+                    try std.testing.expect(header.value.object.get("fields").?.object.get("ui_language") == null);
                     try std.testing.expect(std.mem.indexOf(u8, second, "\"app.started\"") != null);
                     break;
                 }
@@ -2932,9 +2937,8 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
 
 fn scanBridgeLogs(path: []const u8, mode: []const u8) !void {
     const io = std.testing.io;
-    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
     const scan = try std.process.run(std.testing.allocator, io, .{
-        .argv = &.{ "node", "tests/fixtures/scan_runtime_logs.mjs", path, logging.systemLanguage(&language_buffer).bytes(), mode },
+        .argv = &.{ "node", "tests/fixtures/scan_runtime_logs.mjs", path, mode },
         .timeout = .{ .deadline = logging.deadline(io, 30_000) },
     });
     defer std.testing.allocator.free(scan.stdout);

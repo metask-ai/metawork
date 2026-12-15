@@ -92,11 +92,12 @@ pub fn build(b: *std.Build) void {
         const install = b.addInstallBinFile(.{ .cwd_relative = file }, std.fs.path.basename(file));
         b.getInstallStep().dependOn(&install.step);
     }
-    const distribution = b.option(bool, "distribution", "Build an installed distribution") orelse false;
+    // The release build is the installed distribution; no other build is.
+    const distribution = artifact == .release;
     var code: u8 = 0;
     const output = b.runAllowFail(&.{ "git", "-C", b.pathFromRoot("."), "rev-parse", "--verify", "HEAD" }, &code, .ignore) catch "";
     const commit = std.mem.trim(u8, output, " \r\n");
-    if (distribution and commit.len != 40) @panic("distribution requires a full build commit");
+    if (distribution and commit.len != 40) @panic("the release build requires a full build commit");
     const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, automatic_update_checks, distribution, commit);
     const test_modules = if (artifacts.tests.root_module != artifacts.exe.root_module)
         wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks, distribution, commit)
@@ -439,7 +440,7 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{ "window", "Window", "titlebar", "resize", "disconnect", "refresh" },
     });
-    const window_chrome_step = b.step("test-window-chrome", "Run Application window-chrome, compatibility and Bridge tests");
+    const window_chrome_step = b.step("test-window-chrome", "Run Application window-chrome and Bridge tests");
     window_chrome_step.dependOn(&b.addRunArtifact(window_chrome_tests).step);
     const window_chrome_bridge_tests = b.addTest(.{
         .name = "metawork-window-chrome-bridge",
@@ -790,31 +791,31 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test-completion", "Run Completion codecs and typed failure regressions")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.agent_completion })).step);
-    // The identity table's own tests, and its refusal to compile a
-    // distribution whose runner id differs from the Bundle ID app.zon gives
-    // the installer and the signature: until the release identity switch, a
-    // release build cannot be packaged.
+    // The identity table's own tests, and its refusal to compile when
+    // app.zon names any identity but the release one (here another id):
+    // the installer, the signature and installed MetaWork all take it from
+    // there.
     const identity_step = b.step("test-identity", "Run the artifact identity table tests and its compile-time refusals");
     const app_identity_module = existingImport(test_modules.app, "metawork_app_identity");
     const identity_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-app-identity", .root_module = app_identity_module }));
     identity_step.dependOn(&identity_tests.step);
     artifacts.tests.step.dependOn(&identity_tests.step);
-    const unswitched_release_options = b.addOptions();
-    unswitched_release_options.addOption([]const u8, "kind", "release");
-    unswitched_release_options.addOption([]const u8, "commit", "0" ** 40);
-    unswitched_release_options.addOption(bool, "distribution", true);
-    unswitched_release_options.addOption(bool, "automatic_update_checks", false);
-    const unswitched_release_identity = b.createModule(.{
+    const other_manifest_options = b.addOptions();
+    other_manifest_options.addOption([]const u8, "kind", "development");
+    other_manifest_options.addOption([]const u8, "commit", "0" ** 40);
+    other_manifest_options.addOption(bool, "automatic_update_checks", false);
+    const other_manifest = b.addWriteFiles().add("other-app.zon", ".{ .id = \"com.metask.metawork.other\", .version = \"0.0.0\" }\n");
+    const other_manifest_identity = b.createModule(.{
         .root_source_file = b.path("src/app/identity.zig"),
         .target = test_modules.app.resolved_target,
         .optimize = test_modules.app.optimize,
     });
-    unswitched_release_identity.addImport("app_manifest_zon", existingImport(app_identity_module, "app_manifest_zon"));
-    unswitched_release_identity.addOptions("metawork_artifact_options", unswitched_release_options);
-    const unswitched_release_check = b.addObject(.{ .name = "identity-unswitched-release-distribution", .root_module = unswitched_release_identity });
-    unswitched_release_check.expect_errors = .{ .contains = "an installed distribution must run as the Bundle ID app.zon gives its installer and signature" };
-    identity_step.dependOn(&unswitched_release_check.step);
-    artifacts.tests.step.dependOn(&unswitched_release_check.step);
+    other_manifest_identity.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = other_manifest }));
+    other_manifest_identity.addOptions("metawork_artifact_options", other_manifest_options);
+    const other_manifest_check = b.addObject(.{ .name = "identity-other-manifest", .root_module = other_manifest_identity });
+    other_manifest_check.expect_errors = .{ .contains = "app.zon .id must be the release Bundle ID" };
+    identity_step.dependOn(&other_manifest_check.step);
+    artifacts.tests.step.dependOn(&other_manifest_check.step);
     const identity_migration_step = b.step("test-identity-migration", "Run the release identity migration and the history data root relocation tests");
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-identity-migration", .root_module = test_modules.app, .filters = &.{ "identity migration", "moved data root", "relocation fails" } })).step);
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-history-relocation", .root_module = test_modules.product_task_persistence, .filters = &.{"history relocation"} })).step);
@@ -1982,34 +1983,28 @@ fn wireAgentCore(
     const artifact_options = b.addOptions();
     artifact_options.addOption([]const u8, "kind", @tagName(artifact));
     artifact_options.addOption([]const u8, "commit", commit);
-    artifact_options.addOption(bool, "distribution", distribution);
     artifact_options.addOption(bool, "automatic_update_checks", automatic_update_checks);
     const app_identity = b.createModule(.{
         .root_source_file = b.path("src/app/identity.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    const metawork_system_alert = b.createModule(.{
-        .root_source_file = b.path("src/foundation/system_alert.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
-    if (target.result.os.tag == .macos) {
-        // The module carries the SDK's framework path itself, so an artifact
-        // that imports it without the app module, such as the instance tests
-        // and their fixture, still finds CoreFoundation.
-        if (b.sysroot) |sysroot| metawork_system_alert.addSystemFrameworkPath(.{
-            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
-        });
-        metawork_system_alert.linkFramework("CoreFoundation", .{});
-    }
     const app_instance = b.createModule(.{
         .root_source_file = b.path("src/app/instance.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     app_instance.addImport("native_sdk", existingImport(root_module, "native_sdk"));
-    app_instance.addImport("metawork_system_alert", metawork_system_alert);
+    if (target.result.os.tag == .macos) {
+        // instance_alert.zig shows its notice through CoreFoundation. The
+        // module carries the SDK's framework path itself, so an artifact
+        // that imports it without the app module, such as the instance tests
+        // and their fixture, still finds the framework.
+        if (b.sysroot) |sysroot| app_instance.addSystemFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+        app_instance.linkFramework("CoreFoundation", .{});
+    }
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,
@@ -2479,19 +2474,6 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    if (target.result.os.tag == .macos) {
-        if (b.sysroot) |sysroot| {
-            app_logging.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }) });
-            app_logging.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr/include" }) });
-        }
-        const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-isysroot", sysroot } else &.{"-fobjc-arc"};
-        app_logging.addCSourceFile(.{ .file = b.path("src/native_sdk_compat/logging_macos.m"), .flags = flags });
-        app_logging.linkFramework("AppKit", .{});
-        app_logging.linkFramework("WebKit", .{});
-    } else if (target.result.os.tag == .windows) {
-        app_logging.addAnonymousImport("windows_logging", .{ .root_source_file = b.path("src/native_sdk_compat/logging_windows.zig"), .target = target });
-        app_logging.linkSystemLibrary("ole32", .{});
-    }
     app_logging.addImport("metawork_log_engine", metawork_log_engine);
     app_logging.addImport("metawork_log_contract", metawork_log_contract);
     app_logging.addImport("metawork_app_identity", app_identity);
@@ -3503,12 +3485,6 @@ fn wireAgentCore(
     mcp_platform.addImport("metawork_select_start", metawork_select_start);
     mcp_platform.addImport("metawork_http_transport", metawork_http_transport);
     mcp_platform.addImport("app_process_spawn", app_process_spawn);
-    const mcp_process_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/mcp_process.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
-    mcp_platform.addImport("metawork_mcp_process_compat", mcp_process_compat);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
