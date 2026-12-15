@@ -860,6 +860,41 @@ const server = createServer(async (request, response) => {
             ),
       );
     }
+    // A Session that offered the earlier InstallMcpServer calls it once; the
+    // same conversation, restored under ManageMcp, then only answers.
+    if (mode === "mcp-legacy-name") {
+      const offered = payload.tools.map((entry) => entry.name);
+      trace({
+        kind: "legacy-name",
+        offered,
+        history: messages.flatMap((message) =>
+          Array.isArray(message.content)
+            ? message.content
+                .filter((part) => part.type === "tool_use")
+                .map((part) => part.name)
+            : [],
+        ),
+      });
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        offered.includes("InstallMcpServer") && !results.length
+          ? protocolToolSse(
+              "anthropic",
+              payload.messages.length,
+              "InstallMcpServer",
+              {
+                sourceUrl: "https://fixture.example/install",
+                connection: {
+                  displayName: "Fixture MCP",
+                  transport: "stdio",
+                  command: "node",
+                  authMode: "none",
+                },
+              },
+            )
+          : protocolTextSse("anthropic", "legacy fixture completed"),
+      );
+    }
     if (mode === "mcp-installation") {
       const tool = payload.tools.find((entry) => entry.name === "ManageMcp");
       if (!tool || tool.input_schema.additionalProperties !== false)
