@@ -6866,6 +6866,257 @@ fn expectProjectedWithout(allocator: std.mem.Allocator, projection: std.json.Val
     }
 }
 
+/// How far a cross-process ManageMcp case goes: each step needs the one
+/// before it, and each asserts its own action.
+const ManageMcpLinkStep = enum { add, list, remove };
+
+/// The coordinator's Host for the cross-process cases: its wakes are the
+/// test's Control wakes, and no case may open a native dialog.
+const ManageMcpLinkHost = struct {
+    wakes: *@import("lifecycle_fixture").ControlWakes,
+    fn request(_: *anyopaque, _: u64, _: product_control.NativeDialog.Message, _: *const product_control.NativeDialog.Completion) !u64 {
+        return error.UnexpectedDialog;
+    }
+    fn open(_: *anyopaque, _: []const u8) bool {
+        return false;
+    }
+    fn now(_: *anyopaque) ?u64 {
+        return 1000;
+    }
+    fn notify(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        _ = @import("lifecycle_fixture").ControlWakes.changed(self.wakes);
+    }
+};
+
+/// ManageMcp across the execution link: the Run's tool call runs in the
+/// execution process, crosses the link to this (UI) process, where Product
+/// takes it, the coordinator carries it out over the same link, and the
+/// card is read from Product's projection.
+fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
+    const fixture_support = @import("lifecycle_fixture");
+    const a = std.testing.allocator;
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(a, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(home);
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace_root = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", a);
+    defer a.free(workspace_root);
+    const trace = try std.fmt.allocPrint(a, "{s}/manage.jsonl", .{home});
+    defer a.free(trace);
+    const request_file = try std.fmt.allocPrint(a, "{s}/install-request.json", .{home});
+    defer a.free(request_file);
+    const empty_catalog_file = try std.fmt.allocPrint(a, "{s}/catalog.empty", .{home});
+    defer a.free(empty_catalog_file);
+    var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", "", 0, "", "", plain_http_path_key, request_file, empty_catalog_file);
+    defer fixture.deinit();
+    const key_path_endpoint = try std.fmt.allocPrint(a, "{s}/k/{s}", .{ fixture.endpoint, plain_http_path_key });
+    defer a.free(key_path_endpoint);
+    const name = "Linked HTTP";
+    const add = try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = name, .url = key_path_endpoint }, .{});
+    defer a.free(add);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = add });
+
+    const native = @import("native_sdk");
+    const native_runtime = try a.create(native.Runtime);
+    defer a.destroy(native_runtime);
+    var credential_vault: InstallationVault = .{ .values = std.StringHashMap([]u8).init(a) };
+    defer credential_vault.deinit();
+    native_runtime.options.platform.services = .{ .context = &credential_vault, .set_credential_fn = InstallationVault.set, .get_credential_fn = InstallationVault.get, .delete_credential_fn = InstallationVault.delete };
+    var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = native_runtime, .main_thread_id = std.Thread.getCurrentId() };
+    var preparation = try mcp_configuration.prepare(a, null, true, false, credentials.resolver(), product_mcp_limits);
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    var manifest = (try mcp_configuration.RuntimeManifest.candidate(a, &preparation)).?;
+    var manifest_owned = true;
+    defer if (manifest_owned) manifest.deinit();
+    const bytes = try a.alloc(u8, mcp_configuration.max_store_bytes);
+    defer a.free(bytes);
+    var durable: DurableRegistry = .{ .storage = bytes };
+
+    var wakes: fixture_support.ControlWakes = .{};
+    var execution: @import("app_execution_client").Owner = undefined;
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core" };
+    try execution.init(std.testing.io, a, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &child },
+        .wake = .{ .context = &wakes, .notify_fn = fixture_support.ControlWakes.eventReady },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    const budget = try mcp_platform.CatalogBudget.init(a, std.testing.io, port);
+    defer budget.release();
+    var configuration = managementConfiguration(&durable, &manifest);
+    configuration.credentials = credentials.effects();
+    configuration.locator_generator = credentials.locatorGenerator();
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history = try product_task.history.FileStore.init(std.testing.io, home);
+    defer history.deinit();
+    var typed_history: TaskSwitchHistory = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement.deinit();
+    var control = try product_control.Runtime.init(a, std.testing.io, port, .{ .worker_count = 1, .queue_capacity = 4 }, .{
+        .directories = .{ .canonical_user_home = home },
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .skill_enablement = .{ .file_store = &enablement },
+        .change_notifier = .{ .context = &wakes, .wake = fixture_support.ControlWakes.changed },
+        .mcp = .{ .preparation = &preparation, .management = configuration },
+    });
+    preparation_owned = false;
+    manifest_owned = false;
+    defer {
+        control.shutdownExecutor();
+        control.syncLifecycle();
+        control.deinit();
+    }
+    var model_vault: TaskSwitchVault = .{};
+    defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
+    try control.startCustomProviders(home, model_vault.port());
+    defer control.stopCustomProviders();
+    const install_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "install-model", .anthropic_messages);
+    const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
+    _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } })).?.available;
+    var catalog_wait = wakes.begin();
+    const catalog = while (true) : (try catalog_wait.next()) {
+        try control.drainAgentEvents();
+        const value = try control.workspaceCatalog(workspace);
+        if (value.availability == .ready or value.availability == .degraded) break value;
+    };
+    const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), install_model, catalog.revision, catalog.selection_revision, .{ .interactive = .manual });
+    var authorizations: mcp_platform.HttpAuthorizations = .{ .allocator = a };
+    defer authorizations.deinit();
+    var host: ManageMcpLinkHost = .{ .wakes = &wakes };
+    var coordinator = management_coordinator.Coordinator.init(a, std.testing.io, control.mcpManagementPort(), port, &credentials, &authorizations, .{ .context = &host, .confirmation_available = true, .capture_available = true, .oauth_available = true, .request_dialog_fn = ManageMcpLinkHost.request, .open_url_fn = ManageMcpLinkHost.open, .now_unix_ms_fn = ManageMcpLinkHost.now, .notify_fn = ManageMcpLinkHost.notify }, .{ .http_engine = &http_engine, .catalog_budget = budget, .executable_search_path = std.fs.path.dirname(options.node_path), .windows_system_root = options.windows_system_root });
+    defer coordinator.deinit();
+    const snapshot_memory = try a.alloc(u8, 512 * 1024);
+    defer a.free(snapshot_memory);
+
+    // add: the Host tool's card is answered once; the window installs the
+    // server over the link.
+    var added: McpDeclarationRun = .{};
+    try added.run(&control, &wakes, task_id, "Add the linked server.");
+    try std.testing.expectEqual(@as(usize, 1), added.asks);
+    var ready_wait = wakes.begin();
+    const server_id = while (true) : (try ready_wait.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        _ = coordinator.drain();
+        const registry = control.mcp.?.state.management.?.desiredRegistry() orelse continue;
+        if (registry.servers.len != 1) continue;
+        const server = registry.servers[0];
+        if (server.installation.?.phase == .failed) return error.InstallationFailed;
+        if (control.mcp.?.installationReady(server.id)) break server.id[0..mcp_configuration.created_identity_bytes].*;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, durable.storage[0..durable.len], plain_http_path_key) == null);
+    {
+        const snapshot = try control.writeAggregateFixture(snapshot_memory);
+        var projected = try std.json.parseFromSlice(std.json.Value, a, snapshot, .{});
+        defer projected.deinit();
+        const operations = (projected.value.object.get("mcpInstallation") orelse return error.TestUnexpectedResult).object.get("operations").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), operations.len);
+        const operation = operations[0].object;
+        try std.testing.expectEqualStrings("ready", operation.get("phase").?.string);
+        try std.testing.expectEqualStrings(name, operation.get("displayName").?.string);
+        const origin = operation.get("targetOrigin") orelse return error.TestUnexpectedResult;
+        if (origin != .string) return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.startsWith(u8, fixture.endpoint, origin.string));
+        // The card and the MCP page never show the key. The Run's own tool
+        // call and its approval card do, as the user's request did.
+        try expectProjectedWithout(a, projected.value, &.{ "mcpInstallation", "mcp" }, plain_http_path_key);
+    }
+    // A new Task, over the link too, calls the added server's tool.
+    const call_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "call-model", .anthropic_messages);
+    const caller = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), call_model, null, null, .{ .interactive = .full_access });
+    try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(caller));
+    _ = try executeTaskSwitchRun(&control, caller, .{ .text = "Call the selected echo tool." }, .allow_once);
+    {
+        const calls = try tmp.dir.readFileAlloc(std.testing.io, "manage.jsonl", a, .limited(4 * 1024 * 1024));
+        defer a.free(calls);
+        try std.testing.expect(std.mem.indexOf(u8, calls, "tools/call") != null);
+    }
+    if (until == .add) return;
+
+    // list: no card in a manual Task, and a list without the key.
+    const list = try std.json.Stringify.valueAlloc(a, .{ .action = "list" }, .{});
+    defer a.free(list);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = list });
+    var listed: McpDeclarationRun = .{};
+    try listed.run(&control, &wakes, task_id, "List the servers.");
+    try std.testing.expectEqual(@as(usize, 0), listed.asks);
+    {
+        const lines = try tmp.dir.readFileAlloc(std.testing.io, "manage.jsonl", a, .limited(4 * 1024 * 1024));
+        defer a.free(lines);
+        var latest: ?[]const u8 = null;
+        var iterator = std.mem.splitScalar(u8, lines, '\n');
+        while (iterator.next()) |line| if (std.mem.indexOf(u8, line, "\"manage-result\"") != null) {
+            latest = line;
+        };
+        var result = try std.json.parseFromSlice(std.json.Value, a, latest orelse return error.TestUnexpectedResult, .{});
+        defer result.deinit();
+        const content = result.value.object.get("content").?.string;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, content, .{});
+        defer parsed.deinit();
+        const servers = (parsed.value.object.get("servers") orelse return error.TestUnexpectedResult).array.items;
+        try std.testing.expectEqual(@as(usize, 1), servers.len);
+        try std.testing.expectEqualStrings(name, servers[0].object.get("name").?.string);
+        try std.testing.expectEqualStrings("ready", servers[0].object.get("status").?.string);
+        try std.testing.expect(servers[0].object.get("tools").?.object.get("allowed").?.integer >= 1);
+        try std.testing.expect(std.mem.indexOf(u8, content, plain_http_path_key) == null);
+        try std.testing.expect(std.mem.indexOf(u8, content, "/k/") == null);
+    }
+    if (until == .list) return;
+
+    // remove: one card that offers nothing to remember; the server and the
+    // credentials its address held leave.
+    const remove = try std.json.Stringify.valueAlloc(a, .{ .action = "remove", .name = name }, .{});
+    defer a.free(remove);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = remove });
+    try std.testing.expect(credential_vault.values.count() != 0);
+    var removed: McpDeclarationRun = .{};
+    try removed.run(&control, &wakes, task_id, "Remove the linked server.");
+    try std.testing.expectEqual(@as(usize, 1), removed.asks);
+    try std.testing.expectEqual(false, removed.remembers.?);
+    var removed_wait = wakes.begin();
+    while (true) : (try removed_wait.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        _ = coordinator.drain();
+        const registry = control.mcp.?.state.management.?.desiredRegistry() orelse continue;
+        if (registry.servers.len == 0 and coordinator.configuration_apply_job == null and credential_vault.values.count() == 0) break;
+    }
+    const snapshot = try control.writeAggregateFixture(snapshot_memory);
+    if (std.mem.indexOf(u8, snapshot, "\"notice\":null") == null) {
+        const at = std.mem.indexOf(u8, snapshot, "\"mcpInstallation\"") orelse 0;
+        std.debug.print("unexpected notice: {s}\n", .{snapshot[at..@min(snapshot.len, at + 600)]});
+        return error.TestUnexpectedResult;
+    }
+    // A Task created now gets none of the removed server's tools.
+    switch (control.mcp.?.state.admission) {
+        .ready => |ready| if (ready.selection) |selection| for (selection.selectedTools()) |tool|
+            try std.testing.expect(!std.mem.eql(u8, tool.server_id, &server_id)),
+        .blocked => {},
+    }
+}
+
+test "automatic installation over the execution link adds a server a new Task calls" {
+    try expectManageMcpOverLink(.add);
+}
+test "automatic installation over the execution link lists without a card and without the key" {
+    try expectManageMcpOverLink(.list);
+}
+test "automatic installation over the execution link removes a server through a card that remembers nothing" {
+    try expectManageMcpOverLink(.remove);
+}
+
 test "automatic installation public HTTP gives a new Task a real callable tool" {
     try expectAutomaticInstallation(.public_http);
 }
