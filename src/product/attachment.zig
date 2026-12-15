@@ -198,6 +198,17 @@ pub const Runtime = struct {
         const store_backend = self.file_store orelse return;
         store_backend.cleanupOrphanTasks(self.allocator, owned_floor, referenced) catch {};
     }
+    /// The largest file an attachment may hold.
+    pub fn maxFileBytes(self: *const Runtime) usize {
+        return self.limits.max_file_bytes;
+    }
+
+    /// The directory the originals are kept in, when they are kept.
+    pub fn storeDirectory(self: *const Runtime) ?[]const u8 {
+        const kept = self.file_store orelse return null;
+        return kept.directory;
+    }
+
     pub fn init(allocator: std.mem.Allocator, limits: Limits, file_store: ?*FileStore, images: ImagePreparation, archive_tool: ?ArchiveTool) Error!Runtime {
         if (limits.max_files == 0 or limits.max_records < limits.max_files or limits.max_records > record_capacity or limits.max_display_name_bytes == 0 or limits.max_file_bytes == 0 or limits.max_staged_bytes == 0) return error.InvalidLimits;
         const archive_description = if (archive_tool) |tool| try tool.describe(allocator) else null;

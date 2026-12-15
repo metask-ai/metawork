@@ -8532,7 +8532,28 @@ pub const Runtime = struct {
 
     /// A Run's file readers under `root`, lent to Task with its leaves.
     pub fn taskFileReaders(self: *Runtime, root: []const u8) task_runtime.FileReaderPreparation {
-        return .{ .context = self, .workspace_root = root, .prepare_fn = @import("file_readers.zig").prepare };
+        return .{ .context = self, .workspace_root = root, .prepare_fn = prepareTaskFileReaders };
+    }
+
+    /// A Run's file readers, prepared from what Control gathers for them
+    /// (S12): the readers never hold Control.
+    // guard: owner-callback
+    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, interaction: task_runtime.PermissionInteraction) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        const effects = self.file_readers orelse return null;
+        return @import("file_readers.zig").prepare(.{
+            .allocator = self.allocator,
+            .io = self.io,
+            .effects = effects,
+            .vision = self.custom_providers.visionTarget(execution.input().target),
+            .attachments = &self.attachments,
+            .cursor_secret = &self.office_cursor_secret,
+            .relocations = self.data_root_relocations.items,
+            .office_python = &self.office_python,
+            .office_jobs = self.office_jobs,
+            .office_handoff = &self.office_handoff,
+            .notifier = .{ .context = self.change_notifier.context, .wake = self.change_notifier.wake },
+        }, root, record, execution, input, interaction);
     }
 
     pub fn taskRedactionEffects(self: *Runtime) task_runtime.RedactionEffects {
