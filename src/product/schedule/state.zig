@@ -468,7 +468,7 @@ pub const Store = struct {
             restored.occurrences.len > max_occurrence_history or
             self.find(restored.id) != null)
             return error.InvalidScheduledTaskRestore;
-        if (!validDefinition(restored.definition))
+        if (!validDefinition(restored.definition) or !self.keeps(restored.definition))
             return error.InvalidScheduledTaskRestore;
         try restored.definition.recurrence.validate();
         if (!validRestoredState(restored))
@@ -531,6 +531,15 @@ pub const Store = struct {
                 return error.ScheduledTaskIdentityExhausted;
             self.next_id = restored.id + 1;
         }
+    }
+
+    /// Whether a restored definition is one the Store's rule admits: its
+    /// title and instruction pass `normalized` within this store's limits.
+    /// White space around them is left as it was written.
+    fn keeps(self: *const Store, definition: Definition) bool {
+        _ = Definition.normalizedTitle(definition.title, self.max_title_bytes) catch return false;
+        _ = Definition.normalizedInstruction(definition.input, self.max_input_bytes) catch return false;
+        return true;
     }
 
     /// A definition as this store keeps it: the title and the instruction

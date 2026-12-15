@@ -1370,18 +1370,23 @@ test "Schedule decoder rejects cursors outside the saved recurrence" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Decode.check, .{bytes});
 }
 
-// What a definition on disk that Product Control never writes comes back as:
-// a title over Control's 512-byte limit, one with a control character or
-// surrounding white space, an instruction with surrounding white space.
-// Pinned before PR 5 (S10) moves the definition rule into Schedule's Store.
+// What a definition on disk that Product Control never writes comes back as
+// (PR 5, S10): restore applies the Store's rule within Control's limits, so
+// an overlong title or instruction, or a title with a control character,
+// leaves the whole store for the explicit recovery any other invalid entry
+// takes. White space around the text is left as it was written.
 test "Product ownership: a restored definition Control never writes (S10 table)" {
     const long_title = "t" ** 600;
-    const rows = [_]struct { title: []const u8, input: []const u8 }{
-        .{ .title = long_title, .input = "inspect" },
-        .{ .title = "Bell\x07", .input = "inspect" },
-        .{ .title = "  padded  ", .input = "inspect" },
-        .{ .title = "trimmed", .input = "  inspect\n" },
+    const long_input = "i" ** 100;
+    const rows = [_]struct { title: []const u8, input: []const u8, restored: bool, wire_title: ?[]const u8 = null }{
+        .{ .title = long_title, .input = "inspect", .restored = false },
+        // Written with a stand-in, then the file says what the stand-in hid.
+        .{ .title = "Bell?", .input = "inspect", .restored = false, .wire_title = "Bell\\u0007" },
+        .{ .title = "trimmed", .input = long_input, .restored = false },
+        .{ .title = "  padded  ", .input = "inspect", .restored = true },
+        .{ .title = "trimmed", .input = "  inspect\n", .restored = true },
     };
+    const limits: scheduled.Limits = .{ .max_items = 1, .max_projection_bytes = 8192, .max_title_bytes = 512, .max_input_bytes = 64 };
     for (rows) |row| {
         var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 });
         defer store.deinit();
@@ -1404,7 +1409,14 @@ test "Product ownership: a restored definition Control never writes (S10 table)"
             .occurrences = &.{},
         });
         var output: [max_store_bytes]u8 = undefined;
-        var restored = try decode(std.testing.allocator, try encode(&output, &store), .{ .max_items = 1, .max_projection_bytes = 8192 });
+        const encoded = try encode(&output, &store);
+        const bytes = if (row.wire_title) |wire| try std.mem.replaceOwned(u8, std.testing.allocator, encoded, row.title, wire) else try std.testing.allocator.dupe(u8, encoded);
+        defer std.testing.allocator.free(bytes);
+        if (!row.restored) {
+            try std.testing.expectError(error.ScheduledTaskStoreCorrupt, decode(std.testing.allocator, bytes, limits));
+            continue;
+        }
+        var restored = try decode(std.testing.allocator, bytes, limits);
         defer restored.deinit();
         try std.testing.expectEqualStrings(row.title, restored.find(id).?.title);
         try std.testing.expectEqualStrings(row.input, restored.find(id).?.input.borrowed());
