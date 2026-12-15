@@ -5,9 +5,12 @@ import type {
   TaskView,
 } from "../../../contracts/contracts.ts";
 import { useI18n } from "../../../i18n/context.ts";
-import { unscopedNewTaskDraftId } from "../drafts.ts";
+import { handoffDraftKey } from "../../../stores/handoff-drafts.ts";
+import { newTaskDraftStorageId, unscopedNewTaskDraftId } from "../drafts.ts";
 import type { HostDraftStore } from "../host-drafts.ts";
 import { useNewTaskDrafts, useTaskDrafts } from "../useTaskDrafts.ts";
+import { useHandoffDraft } from "./handoff.ts";
+import { useSubmissionSessions } from "./submission.ts";
 
 export type ComposerDraftsInput = {
   /** The drafts the Host keeps for this page (app/host-drafts.ts). */
@@ -21,26 +24,16 @@ export type ComposerDraftsInput = {
   newTaskDraftActive: boolean;
   /** The project the new task's draft was opened for, if any. */
   draftProjectId: string | null;
-  /**
-   * The new task's draft slot: the handoff's while one shows, else the
-   * project's. The App names it until the handoff moves here (PR 15).
-   */
-  newTaskDraftId: string | null;
-  /** A handoff's directory while its creation's outcome is unknown. */
-  pendingWorkspace: string | null;
-  /**
-   * The instance of a new task draft's submission scope: it grows when a
-   * creation is let go, so the next send starts a new scope. The submission
-   * counts it, in the App until it moves here (PR 15).
-   */
-  submissionInstance(draftId: string): number;
 };
 
 /**
  * Which Composer draft shows, the scope its actions belong to, and the
- * directory it is in (plan §10.19). The Composer's Skill catalog is read for
- * that directory, so the App calls this before the catalog and `useComposer`
- * after it.
+ * directory it is in (plan §10.19). An inbox handoff shown in the new task's
+ * draft has its own slot and directory, and a new task's submission scope
+ * starts over when its creation is let go, so the handoff's selection and
+ * the submission sessions are held here. The Composer's Skill catalog is
+ * read for the draft's directory, so the App calls this before the catalog
+ * and `useComposer` after it.
  */
 export function useComposerDrafts(input: ComposerDraftsInput) {
   const {
@@ -51,10 +44,22 @@ export function useComposerDrafts(input: ComposerDraftsInput) {
     selectedTaskSummary,
     newTaskDraftActive,
     draftProjectId,
-    newTaskDraftId,
-    pendingWorkspace,
   } = input;
   const { t } = useI18n();
+  const handoffDraft = useHandoffDraft({
+    draftStore,
+    accountScope: snapshot.inbox.accountScope,
+    newTaskDraftActive,
+  });
+  const submissionSessions = useSubmissionSessions();
+  const { handoff } = handoffDraft;
+  // The new task's draft slot: the handoff's while one shows, else the
+  // project's.
+  const newTaskDraftId = handoff
+    ? handoffDraftKey(handoff.operationId)
+    : newTaskDraftStorageId(newTaskDraftActive, draftProjectId);
+  // A handoff's directory while its creation's outcome is unknown.
+  const pendingWorkspace = handoff?.pendingWorkspace ?? null;
   const taskDrafts = useTaskDrafts(draftStore, activeTaskId);
   const newTaskDrafts = useNewTaskDrafts(draftStore, newTaskDraftId);
   const composerDraft = newTaskDraftActive
@@ -66,7 +71,7 @@ export function useComposerDrafts(input: ComposerDraftsInput) {
   const composerDraftRef = useRef(composerDraft);
   composerDraftRef.current = composerDraft;
   const composerDraftScope = newTaskDraftActive
-    ? `new-task:${newTaskDraftId ?? unscopedNewTaskDraftId}:${input.submissionInstance(newTaskDraftId ?? unscopedNewTaskDraftId)}`
+    ? `new-task:${newTaskDraftId ?? unscopedNewTaskDraftId}:${submissionSessions.instance(newTaskDraftId ?? unscopedNewTaskDraftId)}`
     : `task:${activeTaskId ?? "missing"}`;
   const composerDraftScopeRef = useRef(composerDraftScope);
   composerDraftScopeRef.current = composerDraftScope;
@@ -89,6 +94,8 @@ export function useComposerDrafts(input: ComposerDraftsInput) {
   const personalComposerCatalog =
     newTaskDraftActive && draftDirectoryId === null;
   return {
+    handoffDraft,
+    submissionSessions,
     taskDrafts,
     newTaskDrafts,
     newTaskDraftId,

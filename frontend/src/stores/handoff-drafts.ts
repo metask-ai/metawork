@@ -2,11 +2,11 @@ import type {
   HandoffCreate,
   InboxMessage,
   ModelRef,
-} from "../../contracts/contracts.ts";
+} from "../contracts/contracts.ts";
 import type {
   WireHandoffRecord,
   WireOriginalMessage,
-} from "../../contracts/drafts.ts";
+} from "../contracts/drafts.ts";
 
 /**
  * An inbox handoff that has not created its Task yet. Product Control keeps

@@ -4,20 +4,28 @@ import { commands } from "../../contracts/commands.ts";
 import { RendererBridgeContractError } from "../../contracts/contract-error.ts";
 import type {
   ApprovalMode,
+  HandoffCreate,
+  HandoffSource,
+  NewTaskModelSelectionIntent,
   RunProcessPage,
   TaskRunInput,
+  TaskWorkspaceIntent,
   UiResponsePayload,
 } from "../../contracts/contracts.ts";
 import {
+  assertHandoffSaved,
   assertTaskArchived,
   assertTaskFlag,
   assertUiResponseAccepted,
+  decodeHandoffReceipt,
+  decodeHandoffSessions,
   decodePersistenceRecoveryResult,
   decodeTaskApprovalModeResult,
   decodeTaskCompletionSeenResult,
   decodeRunProcessPage,
   decodeSendInputResult,
   decodeTaskCompactResult,
+  decodeTaskCreateResult,
   decodeTaskModelSelectionResult,
   decodeTaskPinnedResult,
   decodeTaskProjectResult,
@@ -40,11 +48,12 @@ type ProcessRequestIdentity = () => { generation: string; requestId: string };
  * exposes them as `client.tasks`; a feature takes the ones it sends as
  * `{ tasks: Pick<TaskRequests, …> }`.
  *
- * The namespace moves here in parts, with the features that send its
+ * The namespace moved here in parts, with the features that send its
  * commands: the approvals' two first, then the completion receipt's, then
- * the Task list's six, then the Run's six, then the Composer's model choice.
- * The submission brings the rest from client.ts as it moves (plan §10.19). The Task panel sends none of them:
- * its requests are `metawork.files` and `metawork.outputs` (files.ts,
+ * the Task list's six, then the Run's six, then the Composer's model choice,
+ * then the submission's: the creation, the input, the stop and the inbox
+ * handoff's three (plan §10.19). The Task panel sends none of them: its
+ * requests are `metawork.files` and `metawork.outputs` (files.ts,
  * outputs.ts).
  */
 export class TaskRequests {
@@ -258,6 +267,89 @@ export class TaskRequests {
         expectedCatalogGeneration,
       }),
       taskId,
+    );
+  }
+  /**
+   * Creates a Task for the new task's draft; an inbox handoff's creation
+   * carries its source and the record it was kept under.
+   */
+  async create(
+    workspace: TaskWorkspaceIntent,
+    modelSelection: NewTaskModelSelectionIntent,
+    expectedSkillCatalogRevision: string | null,
+    expectedSkillSelectionRevision: string | null,
+    approvalMode: ApprovalMode,
+    projectId: string | null,
+    handoff?: HandoffCreate,
+  ) {
+    return decodeTaskCreateResult(
+      await this.#invoke(commands.createTask, {
+        ...(handoff ? { handoff } : {}),
+        workspace,
+        projectId,
+        modelSelection,
+        expectedSkillCatalogRevision,
+        expectedSkillSelectionRevision,
+        approvalMode,
+      }),
+    );
+  }
+  async sendInput(operationId: string, taskId: string, input: TaskRunInput) {
+    return decodeSendInputResult(
+      await this.#invoke(commands.sendInput, { operationId, taskId, input }),
+      taskId,
+      operationId,
+    );
+  }
+  async stop(taskId: string) {
+    const item = object(await this.#invoke(commands.stop, { taskId }), "$", [
+      "taskId",
+      "stopRequested",
+    ]);
+    if (item.taskId !== taskId || item.stopRequested !== true)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Invalid task stop result",
+      );
+  }
+  /** The work sessions an inbox Task is linked to. */
+  async handoffSessions(binding: string, account: string, referenced: string) {
+    return decodeHandoffSessions(
+      await this.#invoke(commands.taskHandoff, {
+        action: "list",
+        binding,
+        account,
+        referenced,
+      }),
+    );
+  }
+  /** The Task a handoff's creation made, if the Host made one. */
+  async reconcileHandoff({ source, operationId, storeId }: HandoffCreate) {
+    const { binding, account, referenced } = source;
+    return decodeHandoffReceipt(
+      await this.#invoke(commands.taskHandoff, {
+        action: "reconcile",
+        binding,
+        account,
+        referenced,
+        operationId,
+        storeId,
+      }),
+    );
+  }
+  async changeHandoff(
+    source: HandoffSource,
+    storeId: string,
+    action: "link" | "prefer" | "unlink",
+    taskId: string,
+  ) {
+    assertHandoffSaved(
+      await this.#invoke(commands.taskHandoff, {
+        ...source,
+        storeId,
+        action,
+        taskId,
+      }),
     );
   }
 }

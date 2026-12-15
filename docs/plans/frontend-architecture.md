@@ -413,7 +413,7 @@ components/  components/ai/  components/ui/  i18n/  platform/  styles/
 | `product-identity.ts` | `features/account/` | 3 个使用方都在 account |
 | `new-task-model-selection.ts`、`task-model-selection.ts` | 模型选项的派生移到 `stores/`（selector，因为定时任务和 app 都用）；只给输入框用的部分进 `features/composer/` | 消掉 features → app 的导入 |
 | `edit-custom-model.ts` | `features/models/hooks.ts` | 模型命令的编排 |
-| `task-stop-feedback.ts`、`completion-receipt.ts` | `features/tasks/` | Run 的停止反馈和完成回执 |
+| `task-stop-feedback.ts`、`completion-receipt.ts` | `features/composer/`、`features/tasks/` | 停止反馈归提交引擎（§10.19.2 更正，PR 15 已搬）；完成回执归 Run |
 | `attachment-removal.ts` | `features/composer/` | 附件 |
 | `conversation-files.ts` | 留在 `app/` | 它跨了 tasks 和 composer：把 Run 里引用的文件给到输入框，属于跨功能协调 |
 | `document-attention.ts`、`side-panel-interaction.ts` | 留在 `app/` | 窗口级协调（PR 11 更正：`side-panel-interaction.ts` 里关面板后焦点回哪的 `sidePanelFocusReturnTarget` 只有任务面板用，随面板搬到 `features/task-panel/focus-return.ts`；外壳的 Esc 规则留下，见 §10.18） |
@@ -723,16 +723,16 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | R4 | 下层和旁支（`stores/`、`services/**`、`contracts/`、`components/**`、`i18n/`、`platform/`）不得导入 `features/` 和 `app/`（对应 Cherry 的共享区域、Bulletproof 的共享区域） | `stores/s.ts` 导入 `../features/x/y.ts` |
 | R5 | 下层之间的顺序按 §3.1；`contracts/` 不导入任何其他层；`components/**` 只能取 `contracts/` 的类型（仿 Cherry 的 `allowTypeImports`） | `services/client.ts` 导入 `../stores/…`；`contracts/x.ts` 导入 `../services/…`；`components/FileMenu.tsx` 值导入 `../contracts/…` |
 | R6 | `services/`（不含 `services/react/`）不得导入 `react`；`stores/` 不得有 `.tsx` | `services/x.ts` 含 `from "react"` |
-| R7 | **Host 访问点**：`useHostClient` 和 `services/client.ts` 的值导入，只允许出现在 `features/*/hooks.ts`、`features/*/hooks/**` 和 `app/provider.tsx`。`services/react/**` 自己是实现，不受此限 | `features/mcp/McpPage.tsx` 导入 `useHostClient`；`app/App.tsx` 出现 `client.renameMcpServer` |
+| R7 | **Host 访问点**：`useHostClient` 和 `services/client.ts` 的值导入，只允许出现在 `features/*/hooks.ts`、`features/*/hooks/**` 和 `app/provider.tsx`。`services/react/**` 自己是实现，不受此限。R10 上限表里的 `app/` 文件也是登记过的访问点（12-14 定为最终形态，PR 15 改）：`App.tsx` 管外壳自己的 Host 访问，其余是 provider 级资源和登记过的过渡导入 | `features/mcp/McpPage.tsx` 导入 `useHostClient`；`app/App.tsx` 出现 `client.renameMcpServer` |
 | R8 | 快照和导航 store 的写入口（`stores/*-writer.ts`）只允许 `app/` 导入 | `features/x/y.ts` 导入 `../../stores/snapshot-writer.ts` |
 | R9 | `window.zero` 只能出现在 `services/`（已有，改路径） | 沿用 |
-| R10 | **迁移期棘轮**：`app/` 下每个文件里不同的 `client.<member>` 数（按语法树数）不得超过表中的上限，表外的 `app/` 文件上限是 0。真实源码树上每个上限必须等于当前值，所以删掉调用的迁移 PR 要同时调低上限。迁完删掉这条，由 R7 接管 | 上限设为 N-1 时，checker 报错 |
+| R10 | **`app/` 的 client 成员上限**：`app/` 下每个文件里不同的 `client.<member>` 数（按语法树数）不得超过表中的上限，表外的 `app/` 文件上限是 0。真实源码树上每个上限必须等于当前值，所以删掉调用的 PR 要同时调低上限。迁移期间它是棘轮；PR 15 之后是最终规则（12-14 主会话定，§10.19.6）：`App.tsx` 6 个（原生事件、通知文案、外链、文件菜单），`host-settings.ts` 2 个，两份 legacy 导入到期删文件时去掉各自那一项 | 上限设为 N-1 时，checker 报错 |
 | R11 | **`services/` 只放 Host/SDK 通道**：顶层条目是登记清单——`client.ts`、`requests/`、`react/`、`connection.ts`、`snapshot/`、`file-preview.ts`、`preview-image-pool.ts`、`preview-slots.ts`、`attachment-receive.ts`、`window-chrome.ts`、`renderer-errors.ts`。新增条目要改清单并写明它走哪条 `window.zero` 通道（12-12 新增） | 合成树里多一个 `services/theme.ts` 或 `services/format-date.ts` |
 | R12 | **Native SDK 包只进 `services/`**：`@native-sdk/cli` 只允许 `services/` 导入，类型导入也算；根目录的 `native-sdk.d.ts` 引入 `window.zero` 的全局类型，是唯一的例外（12-12 用户定，PR B 加） | `features/x/y.ts` 里 `import type { NativeSdkJson } from "@native-sdk/cli"` |
 
 **防止 App.tsx 再长大**：
-- 根因是只有 App 能调 Host。所以主规则是 R7：迁完以后，`app/` 除 `provider.tsx` 外根本拿不到 client，新功能想调 Host 只能写在 `features/x/hooks`。
-- 迁移期间用 R10 的棘轮，保证只减不增。
+- 根因是只有 App 能调 Host。所以主规则是 R7：新功能想调 Host 只能写在 `features/x/hooks`。`app/` 里只有 R10 表里的文件能碰 client，各有上限；迁完以后 `App.tsx` 只剩外壳自己的 6 个成员（PR 15 更正：原来写的是迁完后 `app/` 除 `provider.tsx` 外都拿不到 client）。
+- 迁移期间 R10 是棘轮，保证只减不增；迁完以后它管住上限，表外的 `app/` 文件一个也不能碰。
 - **不设行数上限**：`AGENTS.md` 明确「不以行数为理由」拆分，行数门槛也拦不住「换个地方再长大」。
 - 另有两条可选的辅助规则，列在待决 D10：
   - `app/` 不得持有某个功能的 `useState`（难以机械判断，不建议）；
@@ -764,7 +764,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 12 | **12-14 已做，形状提议见 §10.19。** 形状提议（只写文档） | 输入框、提交引擎、Run、收件箱交接四者的边界。清点显示：`submitRun`、`localSubmissions`、对账、`cancelRun` 被输入框和 Run 共用；`ComposerFooter` 有 70 个 props；交接要经过 4 个功能。先定 owner 再搬。结论：两个 owner，Run 归 tasks，其余三块归 composer | 0 |
 | 13 | **12-14 已做，实施记录见 §10.20。** Run 和任务内容 → `features/tasks` | §10.19 | −450（实际 −437：4,576 → 4,139） |
 | 14 | **12-15 已做，实施记录见 §10.21。** 输入框 → `features/composer` | §10.19；13–15 按 PR 12 的结论改了顺序（原为收件箱交接 → Run 和任务内容 → 输入框和提交），共 3 个 PR | −1,400（实际 −1,257：4,139 → 2,882） |
-| 15 | 提交、停止和收件箱交接 → `features/composer` | 交接归 composer，所以放在提交引擎那一步 | −1,050（§10.19 重估；13–15 原估 −420 / −1,000 / −1,300） |
+| 15 | **12-15 已做，实施记录见 §10.22。** 提交、停止和收件箱交接 → `features/composer` | 交接归 composer，所以放在提交引擎那一步 | −1,050（实际 −1,285：2,882 → 1,597，合入 Office PR 1 后 1,610；§10.19 重估；13–15 原估 −420 / −1,000 / −1,300） |
 
 合计约 −6,200 ~ −6,900 行，另有新增的接线和组合。App.tsx 最后预计在 1k–1.5k 行。剩下的是：provider 组装、外壳的 slot 组装、页面切换、覆盖层、视图范围，以及快照接纳中枢里跨功能的部分。
 
@@ -3197,6 +3197,126 @@ App.tsx 4,139 → 2,882（−1,257，方案估 −1,400）：提交 4 −933，�
 - 上面 20 项过渡输入，以及 `useComposerDrafts` 的三项。
 - 交接写回模型失败的用例（见「变异核对」）。
 - `TaskConversation` 的本地记录和「重新编辑」（§10.20）。
+
+### 10.22 功能迁移 15 实施记录：提交、停止和收件箱交接（12-15，基于 main `2b69d1b2`）
+
+> 按 §10.19 的第 15 步做。§10.19 的行号以 `6db69462` 为准，下面只写搬到哪里。
+
+**提交**（每个提交单独通过 `tsc` 和边界测试；测试批次见「检查」）：
+1. `test(renderer): pin what a handoff does when its record cannot take the new model`：§10.21 留下的那条。交接的草稿换模型时先写交接记录，写失败就不换模型，并提示「草稿没存上」。原来没有用例经过它。1 个用例，在 main 的前端上通过。
+2. `refactor(renderer): move the submission's requests into services/requests`：D13。`metawork.tasks.create`、`.sendInput`、`.stop` 和 `metawork.tasks.handoff` 的三个请求（`handoffSessions`、`reconcileHandoff`、`changeHandoff`）从 `client.ts` 搬进 `TaskRequests`，分别是 `client.tasks.create`、`.sendInput`、`.stop` 和交接的三个原名。收件箱的端口从 `Pick<BridgeClient, …>` 改成 `{ tasks: Pick<TaskRequests, …> }`。App、`InboxHandoff` 和 7 个测试只改调用名，`client.ts` 去掉随之没用的导入。R10：12 → 9（去掉 4 个名字，`client.tasks` 回到 App）。PR 13、14 的 R10 样例暂时改成旧的平铺名。
+3. `refactor(renderer): move the stop feedback to features/composer and the handoff records to stores`：`git mv app/task-stop-feedback.ts` → `features/composer/`（更正 §3.3）；`git mv features/inbox/handoff-drafts.ts` → `stores/handoff-drafts.ts`。
+4. `refactor(renderer): move the submission, the stop and the inbox handoff out of App`：两个新 hook，见「结构」；PR 14 的过渡输入全部删掉。规则原样搬。R10：9 → 6，PR 13、14 的样例改回 `client.tasks.*`。
+5. `test(renderer): show R10 keeps the submission's requests out of App, and make R7 and R10 final`：R10 的违规样例；R7、R10 的注释、报错文字和 `project-structure.md` 改成最终形态（§10.19.6）。
+6. `test(renderer): pin what the mutation check found untested in the submission and the handoff`：变异核对发现没有用例经过的 7 处，6 个用例，都在 main 的前端上通过（见「变异核对」）。
+7. 本节、§3.3、§9 的 R7 和 R10、§10.1 第 15 行。
+
+App.tsx 2,882 → 1,597（−1,285，方案估 −1,050）：全在提交 4；提交 2 只改调用名，行数不变。合入 main（Office PR 1）后是 1,610：Run 下方补充卡片那段多组合了 Office 卡片（+13）。
+
+**结构**：
+
+| 位置 | 归属 | 内容 |
+|---|---|---|
+| `features/composer/hooks/submission.ts` | composer | `useSubmissionSessions()`：按 `代次:scope` 存的提交会话、新任务草稿 scope 的实例号、`release`。`useComposerSubmission(input)`：本地记录和它的对账、`send`（原 `submitRun` 建会话之后的部分）、停止 `cancelRun`、停止反馈和每个 Task 的停止锁存、待转交的草稿和保留集合、显示用的记录、视图范围的 `receipts`、「重新编辑」；中枢的几步（`startGeneration`、`securityInvalidated`、`acceptSnapshot`、`retainedTaskIds`、`snapshotListed`、`takeDraftFor`）；三个 effect（建好的 Task 列出来后打开、记录变了重新对账、打开建好的 Task 时退掉会话）和停止反馈观察快照的 effect |
+| `features/composer/hooks/handoff.ts` | composer | `useHandoffDraft(input)`：新任务草稿显示哪个交接、它的提示、在途、记录列表、锁。`useComposerHandoff(input)`：写记录、核对别名、显示（Composer 的一半）、起草、带来源建 Task（原 `submitRun` 的交接分支，`create`）、断线后核对、建好后转交草稿、换模型时写回记录、离开、引文开关 |
+| `features/composer/hooks/drafts.ts` | composer | 多持有 `useHandoffDraft` 和 `useSubmissionSessions`：交接决定显示哪份草稿（它有自己的槽位和目录），会话的实例号决定 scope，所以由它持有 |
+| `features/composer/hooks/composer.ts` | composer | 调提交引擎和交接；`submitRun`（准入、引文、引用文件的检查，然后交给交接的 `create` 和引擎的 `send`）；`prepareNewTaskDraft`；中枢的 `acceptListed`（裁剪草稿，再交给引擎） |
+| `features/composer/TaskComposer.tsx` | composer | 停止那一行、交接的来源头和状态行，原来由 App 经 slot 给，现在自己渲染，JSX 原样 |
+| `features/composer/task-stop-feedback.ts`、`stores/handoff-drafts.ts` | composer、stores | 提交 3 的 `git mv` |
+| App | 组合 | 中枢在原位置调引擎的几步；视图范围读 `receipts`；`InboxHandoffProvider` 的四个事件接到交接；`showHandoffDraft` 按原顺序调导航、交接、`inboxPage.closeTask()`、`dispatch`；把引擎的记录映射成 `LocalSubmissionMessage` 交给 Run；头部诊断读引擎的停止反馈 |
+
+- App 给 composer 的新输入只有别的功能的：Run 的 `readingAnchor`（tasks 的 `localReadingAnchor`）、`retainHistory`；导航的 `selectTaskWhenListed`、`taskPending`、`showPage("workbench")`。`useComposer` 是在 App 自己的渲染里调的，导航在它下面，所以和 `slash.newTask` 一样经输入、在事件时调用。
+- App 里还剩 6 个 `client.` 成员：`available`、`onTaskOpen`、`onShortcut`、`registerNotificationText`、`openExternalLink`、`files`，都是外壳的（§10.19.6）。
+
+**过渡输入**：PR 14 留下的 20 项和 `useComposerDrafts` 的 3 项全部删掉（`useComposer` 的 `submission`、`handoff`，`TaskComposer` 的 `submit`、`stop`、`handoff`，`useComposerDrafts` 的 `newTaskDraftId`、`pendingWorkspace`、`submissionInstance`）。`useComposerAttachments` 的 `submissions` 留着，但它是 composer 内部的接线，由引擎给。
+
+**代次语义差异**：没有。
+- 提交会话、`cancelRun`、交接里的 `current()` 和对账的代次判断都原样搬，不套 `useHostCommand`（§10.19.3「提交、停止和改写的代次」）。§10.19.4 本来就预计没有 D9。
+
+核对过的结构变化，都不改用户看到的行为：
+1. **中枢**：
+   - `onSnapshot`：引擎的 `acceptSnapshot`（记录的投影和回执、对账）、Run 的 `acceptSnapshot`、composer 的 `acceptListed`（裁剪草稿，再放开列出的 Task 的保留、退掉选不中的 Task 的会话），顺序和原来一样。Run 那一步夹在中间，保留两次调用。
+   - `onGeneration`：原来的 `resetFeedbackContext` 依次是停止反馈、`taskList.startGeneration()`、会话、记录标成未知、停止锁存、反馈 store。现在引擎的四步合成 `startGeneration()`，排在 `taskList.startGeneration()` 之前。`taskList.startGeneration()` 只改任务列表自己的状态（归档报错、归档提示、改名、删除对话框），和这几步互不读写。
+   - 转交草稿仍是 `navigation.openListedTask(next, composerState.submission.takeDraftFor)`，在 `dispatch` 之后；`pendingTaskDraftSource` 随引擎搬进 composer，没改成 store 的监听（§10.16：store 的监听在 `accept` 时执行，那时 reducer 还没拿到新快照，新建的 Task 会被拒掉）。
+   - 中枢的 effect 只在 `hostConnection`、`approvals.startGeneration`、`pruneDrafts` 变时重订阅，和原来一样；它拿到的引擎函数只用 ref 和 setter。
+2. **effect 的先后**：
+   - 停止反馈观察快照的 effect 原来排在 App 最前面，现在在 `useComposer` 里，排到任务列表、Run、任务面板、草稿的 effect 之后。它只写停止反馈，和那些 effect 互不读写。
+   - 「建好的 Task 列出来后打开」原来就在 `useComposer` 之前，现在是 `useComposer` 里引擎的第二个 effect，仍在输入框自己的 effect 之前。
+   - 「记录变了重新对账」「打开建好的 Task 时退掉会话」原来排在中枢和视图范围的 effect 之后，现在在它们之前。逐个看过：对账只读 `snapshotStore` 和记录、发自己的 `fetchSnapshot`，视图范围的 effect 只调 `setScope`，两个请求互不依赖；退掉会话只改会话表，中枢和视图范围都不读它。
+   - 附件的几个 effect 只碰附件、错误提示和原生拖放，不碰记录和会话。
+3. **`showHandoffDraft`**：原来依次是 `forgetPendingTask`、清待转交草稿、`inboxPage.closeTask()`、交接的四个 setter、`dispatch`、`showPage`。现在交接的 `show` 一次做完清待转交草稿和四个 setter，`inboxPage.closeTask()` 排到它们之后。`closeTask` 只是收件箱自己的 `setTask(null)`；都在同一个事件里，同一批渲染。
+4. **起草**：`start` 照旧在 `try` 里调显示，显示出错仍落到「草稿没存上」。
+5. **`submitRun` 分三段**：交接分支（`create`）和建会话之后（`send`）各成一个 async 函数，`submitRun` 依次 `await`。各段同步执行的部分不变，只在段与段之间多几个微任务；这中间能插进来的只有别的微任务，Host 的答复和 React 的渲染都是宏任务，插不进来。交接三条用例（fresh、lost、not-created）照样通过。
+6. **「打开建好的 Task 时退掉会话」的依赖**：原来是 `[activeTaskId, draftOpen]`，条件 `!activeTaskId || draftOpen`；现在是 `[activeTaskId, newTaskDraftActive]`，条件 `!activeTaskId || newTaskDraftActive`。`activeTaskId` 有值时两者相同；为空时都直接返回。
+7. **视图范围的 `receipts`**：原来在 effect 里由记录现算，依赖是记录本身；现在是引擎里按记录 `useMemo` 的数组，记录变它才变，effect 重跑的时机一样。
+8. **`handoffInput`**：App 和 `composer.ts` 各有一份，现在只留 `hooks/handoff.ts` 那一份。
+
+**和方案的差异**：
+
+| 项 | §10.19 | 实际 | 原因 |
+|---|---|---|---|
+| App.tsx 减少 | −1,050 | −1,285 | 交接的来源头、状态行和停止那一行在 PR 14 还是 App 的 slot（约 120 行），这一步随 `TaskComposer` 一起走了；§10.19 的估算按 6db69462 的行段算，没算 PR 14 留下的过渡接线 |
+| `submitRun` | 除交接分支外进 `submission.ts`，交接分支进 `handoff.ts` | 准入、引文、引用文件的检查留在 `composer.ts` 的 `submitRun`；交接分支是 `handoff.ts` 的 `create`；建会话之后是 `submission.ts` 的 `send` | 前一段读的全是输入框的状态（准入、附件忙闲、引用检查、Skill 目录），放进引擎就要把它们都传进去；后两段各归其主 |
+| `prepareNewTaskDraft` | `submission.ts` | `composer.ts` | 它清交接、清草稿字段、按会话移草稿、记待转交草稿，跨了输入框、交接和引擎三处，放在组装它们的 `useComposer` 里，引擎只给 `keepDraftFor` |
+| 交接的选中状态、提交会话 | `handoff.ts`、`submission.ts` | 定义在这两个文件，由 `useComposerDrafts` 持有 | 交接决定显示哪份草稿和它的目录，会话的实例号决定 scope；`useComposerDrafts` 在 Skill 目录之前调用，要先知道这两样 |
+| Run → 输入框的接口 | `history`、`retainHistory`、`compact`、`retrySessionClose` | 多一项 `readingAnchor` | 本地消息在 Run 里的位置（锚点）是发送那一刻按 Run 的阅读顺序算的，算法在 tasks（`localReadingAnchor`，用到 Run 输出的切分）。输入框不能导入 tasks（R3），由 App 传入，先例是 PR 14 的 `conversationFileReferable` |
+| 中枢转交草稿 | `navigation.openListedTask(next, composer.takeDraftFor)` | `navigation.openListedTask(next, composerState.submission.takeDraftFor)` | 只是名字 |
+| 要改的测试 | `composer-submission`、`task-stop-feedback`（路径）、`inbox` | 另有 `bridge-client`、`model-setup`、`skill-import-interaction`、`task-archive-visibility`、`task-panel`；§10.19.4 列的 `host-drafts`、`attachment-removal` 照跑，不用改 | 它们打桩或调用了搬走的请求 |
+
+**测试改动**（§10.2 允许的两类）。描述用户可见行为的断言一行没改。
+- 调用名（D13，提交 2）：
+  - `composer-submission`：桩的键 `"tasks.create"`、`"tasks.stop"`、`"tasks.sendInput"`、`"tasks.handoffSessions"`、`"tasks.reconcileHandoff"`，打到 `TaskRequests.prototype`；两处 `TaskRequests.prototype.create.mock.calls`。
+  - `bridge-client`：`client.tasks.create`、`client.tasks.sendInput`。
+  - `inbox`：收件箱端口的假对象包一层 `tasks`。
+  - `model-setup`：桩的键 `"tasks.create"`、`"tasks.sendInput"`。
+  - `skill-import-interaction`：加载 `TaskRequests`，在它上面打桩 `create`。
+  - `task-archive-visibility`：`TaskRequests.prototype` 的 `create`、`sendInput`、`stop`。
+  - `task-panel`：`TaskRequests.prototype` 的 `stop`（5 处）；「不重放输入」那条的循环把 `create` 打到 `TaskRequests.prototype`。
+- 路径（提交 3）：`task-stop-feedback`、`inbox` 改从新位置加载；`frontend-boundaries` 交接旧键规则的违规样例路径改成 `stores/handoff-drafts.ts`。
+- 边界测试：R10 的 `App.tsx` 上限 12 → 9 → 6。PR 13、14 的 R10 样例在提交 2 临时改成旧的平铺名（那时 App 又有 `client.tasks`），提交 4 改回；提交 5 加一个样例：真实的 App.tsx 在上限下不报，加回 `client.tasks.create`、`client.tasks.stop`、`client.fetchSnapshot`、`client.readInboxTask` 任一个就报 R10。R7、R10 的注释和报错文字、`project-structure.md` 改成最终形态。
+- §10.3 没有标给本 PR 的源码断言；跑过的源码断言（`frontend-boundaries`、`new-task-model-selection`）都照样成立。
+- 新测试 8 个：`composer-submission` 6 个（提交 1 的 1 个、提交 6 的 5 个），`composer-host` 1 个（提交 6），`frontend-boundaries` 1 个（提交 5）。没有删测试。
+- 提交 6 把收件箱交接的测试 helper 拆成几个（打开收件箱卡片、起草、让交接记录写不进去），提交 1 那条只换成调 helper，断言不变；`composer-host` 的桥在命令到达时唤醒等待（`sent`），新用例的等待只看布尔值，不在 `waitFor` 里对元素做 `assert`。
+- 钉住 main 的 7 个（提交 1 的 1 个、提交 6 的 6 个）都在 main 的前端上跑过：把 `frontend/src` 临时换成 `2b69d1b2` 的，测试里的请求名换回 main 的，7/7。
+
+**变异核对**：每处只跑相关的套件，每个进程堆上限 2 GB、每个测试限时 60 秒，一处一处跑。
+- 搬动和改接线的地方 36 处：中枢的几步、App 给输入框的接线、三个 hook 的 effect 和续体、`TaskComposer` 的停止那一行和交接两行。第一轮只跑最相关的套件（`composer-submission`、`task-panel` 等），拦住 19 处：
+  - 中枢：不移除已投影的记录、不裁剪草稿和会话、不转交草稿；
+  - 视图范围不带回执；Run 不知道正在请求停止；「重新编辑」不放回；
+  - 交接：显示时不进输入框、收件箱的 Task 不关、建好后不转交草稿、换模型写回失败照样改、状态行和「检查」按钮和引文开关不工作、发送时不带来源、草稿没有自己的槽位；
+  - 停止：停止那一行丢掉、停止反馈不观察快照、停止按钮只看 Task 自己的操作；
+  - 打开建好的 Task 时不退掉会话。
+- 没拦住的 17 处换 9 个整页套件再跑一遍（`task-list-host`、`composer-host`、`navigation-host`、`task-run-host`、`task-archive-visibility`、`approvals-host`、`task-panel-host`、`model-setup`、`inbox`），又拦住 2 处：换代时不重置提交的状态（`task-list-host`「a stop left unanswered by an older generation does not hold the Task's stop in a new one」）、停止按钮不看每个 Task 的锁存（`composer-host` 停止那一条）。
+- 补了用例的 7 处（提交 6），补完重跑都失败：失败停止的诊断不进头部、安全代次失效时不清停止诊断、收件箱核对别名不生效、交接草稿里照样显示起步卡片、打开 Task 时不离开交接、收件箱页不显示交接的提示、本地消息不按 Run 的阅读顺序放。
+- 拦不住的 8 处：
+  - `prepareNewTaskDraft` 不记待转交草稿、「建好的 Task 列出来后打开」那个 effect 不选中它：两者和发送时 `onCreated` 的同样两步互为备份，去掉一处，另一处照样做。
+  - 记录变了重新对账的 effect：每个快照到达时中枢也对账，每次发送结束后又会读一次视图；只有记录变成未知之后 Host 再没有发快照才看得出。
+  - 建好 Task 后清新任务草稿的审批模式和模型：回到新任务草稿时 `prepareNewTaskDraft` 也清这两项；只有不经它回到新任务草稿（建好的 Task 被删掉、App 自己打开新任务草稿）时才看得出，main 上也没有用例。
+  - 对账找到记录后让 Run 保留历史：只有记录落在当前历史页之外的 Run 上才看得出，要整页翻历史，main 上也没有用例。
+  - 交接待建时用记录里的目录：同一页里它总等于草稿自己选的目录（待建时目录选择锁住），只有重启后从 Host 读回记录才可能不同。
+  - 交接建好后保留新 Task 的草稿：中枢裁剪的只是内存里的缓存，草稿本身 Host 留着，Task 打开时读回来；保留只对只在内存里的东西有用（超过 Host 上限的草稿、草稿里的附件）。提交 6 的「a lost handoff creation the Host made moves its draft to the Task, even when the Task is listed later」走的就是这条路，但区分不出。
+  - 显示交接时清待转交草稿：同一个处理函数里导航先 `forgetPendingTask`，等着打开的 Task 不会再打开，旧的待转交草稿也就不会被取用。
+- R10（提交 5）：上限改回 9，新样例、PR 13 和 PR 14 的样例、真实源码树的检查都失败。
+
+**检查**（HEAD 为本节所在提交）：
+- `tsc` 和两个边界套件：提交 2–6 各自跑过，都通过。每次跑测试前都确认过机器上没有别的 Zig 或测试在跑（其间等过其他会话的完整 native、Windows 打包和 lifecycle 测试结束），批量运行都设了每进程堆上限。
+- 提交 1：用例在 main 的前端上 1/1。
+- 提交 6：`composer-submission`、`composer-host` 整个文件 112/112；钉住 main 的 7 个在 `2b69d1b2` 的前端上 7/7。
+- 完整 `npm run test:node`：提交 5 的代码 2,245 个，2,235 通过、10 跳过、0 失败，用时 172 秒；提交 6 的代码 2,251 个，2,241 通过、10 跳过、0 失败，用时 113 秒。
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。第一次 SDK 检查生成的 `.zig-cache`、`zig-pkg/` 用完删了，删前确认过里面没有 junction；12-15 起照新规矩，`.zig-cache` 留到分支推送之后再删。
+- `git diff --stat 2b69d1b2..ac35ebe3`（合入 main 之前）和 `git diff --stat 40eb2ed7..HEAD`（之后）：都没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件、`CHANGELOG.md` 的改动。
+- **合入 main**（12-15 主会话定）：`40eb2ed7`（Office PR 1 #581、#584）merge 进来，合并提交 `1d4e752c`，没有冲突，不 rebase。#581 在前端加的东西逐个核对过，都在该在的层，不用搬：
+  - `features/office/`：卡片和 `hooks.ts`，Host 访问在 hook 里（R7）；
+  - `services/requests/office.ts`：`client.office`（D13 的写法）；
+  - `stores/store.ts`：reducer 复用 `officeComponent` 和 `taskPage.officeRequest`；
+  - App：只在 Run 下方补充卡片那段 `useMemo` 里多组合一张卡片，这段按 §10.19.5 归 app；没有新的 `client.` 成员，R10 仍是 6，R7 不变。
+  - Office 卡片的禁用读 `TaskContent` 的 `requestingStop`（`!synchronized || requestingStop`），这个值现在来自提交引擎，值不变。
+- 合并后：渲染整个 App 的套件加 `task-panel`、`inbox` 和 Office 的两个套件，21 个文件 780/780，用时 137 秒；完整 `npm run test:node` 2,267 个，2,257 通过、10 跳过、0 失败，用时 125 秒（开跑时另有会话在跑 Zig，`test:node` 不在 native 锁的约束里）；`npm run check`、`npm run format:check` 通过；`tsc` 和两个边界套件 97/97。
+- 推送前再合入 `785a8554`（#587，Product PR 5），没有冲突：它在前端只改 MCP 页面、合同和 i18n，不碰 App、`services/`、composer、inbox、stores。合完跑了 `mcp-page`、`mcp-host`（70/70）、`tsc`、`npm run format:check`，都通过（主会话定只跑这三样）。
+
+**留给后面的**：
+- 任务对话一簇（13–15）搬完。App.tsx 剩下外壳、设置、插件页、收件箱页、头部的组合和快照接纳中枢、视图范围。
+- 中枢里还直接碰输入框的两处（`inputHistoryReader.clear()`、换代时取消在途的附件添加）是 PR 14 就留在 App 的，本 PR 没动。
 
 ## 11. 长期文档要改的地方（问题 9）
 

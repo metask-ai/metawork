@@ -1548,8 +1548,8 @@ for (const emptyProject of [false, true])
     let hostCalls = 0;
     for (const [requests, command] of [
       [WorkspaceRequests.prototype, "choose"],
-      [BridgeClient.prototype, "createTask"],
-      [BridgeClient.prototype, "sendInput"],
+      [TaskRequests.prototype, "create"],
+      [TaskRequests.prototype, "sendInput"],
     ])
       ctx.mock.method(requests, command, async () => {
         hostCalls++;
@@ -1822,7 +1822,7 @@ for (const emptyProject of [false, true])
     ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
-    ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
+    ctx.mock.method(TaskRequests.prototype, "stop", async () =>
       calls.push("stop"),
     );
     await confirmProjectRemoval(user);
@@ -1860,7 +1860,7 @@ for (const phase of ["queued", "running", "waiting_ui", "stopping"])
     ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
-    ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
+    ctx.mock.method(TaskRequests.prototype, "stop", async () =>
       calls.push("stop"),
     );
     await confirmProjectRemoval(user);

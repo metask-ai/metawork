@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import type {
   AppSnapshot,
-  ModelRef,
   ReasoningEffort,
   TaskModelSelectionAvailability,
   TaskView,
@@ -53,8 +52,7 @@ function modelInputBlockerMessageId(
  * other features give it comes from the App: the approval mode menu, the
  * model setup notice and menu actions, the Skill catalog's read failure,
  * the reasoning effort, the media viewer, the conversation files, the Run's
- * earlier history and Session close retry. The submission, the stop and the
- * handoff come from the App too until they move here (PR 15).
+ * earlier history and Session close retry.
  */
 export function TaskComposer({
   composer: state,
@@ -74,9 +72,6 @@ export function TaskComposer({
   onRetryModelsCatalog,
   onOpenAttachment,
   onDismissFeedback,
-  submit,
-  stop,
-  handoff,
 }: {
   composer: Composer;
   drafts: ComposerDrafts;
@@ -109,23 +104,6 @@ export function TaskComposer({
     opener: HTMLButtonElement,
   ): void;
   onDismissFeedback(key: string, cycle: number): void;
-  /** Sends the draft (the submission, in the App until PR 15). */
-  submit(): void;
-  /** The stop (in the App until PR 15). */
-  stop: {
-    action: "run" | null;
-    disabled: boolean;
-    onStop(): void;
-    notice: ReactNode;
-  };
-  /** The inbox handoff shown in the draft (in the App until PR 15). */
-  handoff: {
-    shown: boolean;
-    header: ReactNode;
-    row: ReactNode;
-    /** Writes a model into the handoff's record; false if it failed. */
-    rememberModel(model: ModelRef): boolean;
-  };
 }) {
   const { t } = useI18n();
   const navigation = useNavigationActions();
@@ -187,7 +165,24 @@ export function TaskComposer({
     slashCommands,
     composerInputHistory,
     composerLocked,
+    outgoingDraft,
+    submitRun,
+    submission,
+    handoff: handoffState,
   } = state;
+  const handoff = handoffState.current;
+  const originalMessage = handoffState.originalMessage;
+  const currentStopFeedback = submission.stopFeedback;
+  const stopRequestPending = submission.stopRequestPending;
+  const handoffStatus =
+    handoffState.notice ??
+    (handoff?.pendingWorkspace
+      ? "handoff.pending"
+      : !outgoingDraft
+        ? "handoff.quote_failed"
+        : handoff && !composerWorkspace
+          ? "handoff.workdir"
+          : null);
   const workspaceSelectionFeedback =
     statuses.entries[`workspace:selection:${composerDraftScope}`];
   const taskOperationFeedback = Object.values(statuses.entries).filter(
@@ -256,15 +251,82 @@ export function TaskComposer({
           />
         ) : null,
       )}
-      {stop.notice}
+      {currentStopFeedback &&
+        !(
+          stopRequestPending &&
+          currentStopFeedback.runId === activeTask?.currentRunId &&
+          activeTask?.currentRunPhase
+        ) && (
+          <p className="projection-note task-stop-feedback" role="status">
+            {t(
+              currentStopFeedback.phase === "requesting" ||
+                currentStopFeedback.phase === "awaiting"
+                ? "run.activity.requesting_stop"
+                : currentStopFeedback.phase === "failed"
+                  ? "run.stop_failed"
+                  : "run.stop_unconfirmed",
+            )}
+          </p>
+        )}
       {activeTask && (
         <ConversationContext key={activeTask.id} context={activeTask.context} />
       )}
-      {handoff.row}
+      {handoffStatus && (
+        <div className="inbox-handoff-row" role="status">
+          {t(handoffStatus)}
+          {handoff?.pendingWorkspace && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={handoffState.busy || bridgeUnavailable}
+              onClick={() => void handoffState.reconcile()}
+            >
+              {t("handoff.check")}
+            </Button>
+          )}
+        </div>
+      )}
       {skillReadFailure}
       <ComposerFooter
         onOpenConnectors={() => navigation.openAppPage("mcp")}
-        contextHeader={handoff.header}
+        contextHeader={
+          handoff && (
+            <>
+              <div className="composer-task-source">
+                <span>{t("handoff.source_task")}</span>
+                {handoff.title && (
+                  <span
+                    className="composer-task-source-title"
+                    title={handoff.title}
+                  >
+                    {handoff.title}
+                  </span>
+                )}
+                <span>
+                  {t("inbox.item_number", { id: handoff.source.canonical })}
+                </span>
+                {originalMessage && (
+                  <label className="composer-source-quote">
+                    <input
+                      type="checkbox"
+                      checked={originalMessage.included}
+                      disabled={handoffLocked || !taskCanCompose}
+                      onChange={(event) =>
+                        handoffState.includeQuote(event.currentTarget.checked)
+                      }
+                    />
+                    {t("handoff.quote")}
+                  </label>
+                )}
+              </div>
+              {originalMessage?.included && (
+                <blockquote className="composer-source-preview">
+                  {originalMessage.quote}
+                </blockquote>
+              )}
+            </>
+          )
+        }
         modelTriggerRef={composerModelTrigger}
         modelMenuActions={modelMenuActions}
         textareaRef={composer}
@@ -350,7 +412,7 @@ export function TaskComposer({
             triggerLabel: t("workspace.select"),
             authorization: "available" as const,
             disabled:
-              handoff.shown || !snapshot.capabilities.automaticWorkspaces,
+              Boolean(handoff) || !snapshot.capabilities.automaticWorkspaces,
           },
           ...projects.map((workspace) => ({
             path: workspace.redacted ? undefined : workspace.canonicalRoot,
@@ -415,8 +477,12 @@ export function TaskComposer({
         }
         modelNotice={modelNotice}
         actionDisabled={appMutationDisabled || workspaceChoosing}
-        stopAction={stop.action}
-        stopDisabled={stop.disabled}
+        stopAction={
+          taskOperationInFlight || submission.localSubmissionCount > 0
+            ? "run"
+            : null
+        }
+        stopDisabled={submission.stopDisabled}
         onDraftChange={updateComposerDraft}
         onChooseAttachments={() => void addAttachments()}
         onDropFiles={(files) => {
@@ -446,8 +512,8 @@ export function TaskComposer({
         loadAttachmentThumbnail={loadAttachmentThumbnail}
         securityEpoch={snapshot.securityEpoch}
         onOpenAttachment={onOpenAttachment}
-        onSubmit={submit}
-        onStop={stop.onStop}
+        onSubmit={() => void submitRun()}
+        onStop={() => void submission.cancelRun()}
         onSlashCommand={runSlashCommand}
         onRefreshSkillCatalog={() => void refreshComposerSkillCatalog()}
         onConfirmAccess={() => void chooseWorkspaceForDraft()}
@@ -459,7 +525,7 @@ export function TaskComposer({
             );
             if (option && beginDraftContextChange()) {
               retireUnknownDraftSubmission();
-              if (!handoff.rememberModel(option.modelRef)) return;
+              if (!handoffState.rememberModel(option.modelRef)) return;
               setNewTaskRequestedModel(option.modelRef);
             }
             return;

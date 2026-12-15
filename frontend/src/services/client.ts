@@ -6,7 +6,6 @@ import {
   type LegacyCredentialsAction,
 } from "../contracts/legacy-credentials.ts";
 import { FilePreviewLoader } from "./file-preview.ts";
-import { object } from "../contracts/wire-codec.ts";
 import {
   decodeFeedbackDescription,
   decodeFeedbackResult,
@@ -39,7 +38,6 @@ import {
 import {
   decodeFileActionResult,
   decodeFileActionCancel,
-  decodeSendInputResult,
 } from "../contracts/decode-contracts.ts";
 import {
   commands,
@@ -53,15 +51,10 @@ import type {
   FileAction,
   FileActionState,
   ViewScope,
-  ApprovalMode,
-  NewTaskModelSelectionIntent,
   TaskRunInput,
-  TaskWorkspaceIntent,
   NotificationTextRegistration,
   InboxConversationPage,
   InboxTaskDetail,
-  HandoffSource,
-  HandoffCreate,
   InboxFileOpen,
   InboxSendResult,
   InboxPeople,
@@ -74,9 +67,6 @@ import {
   decodeInboxCommandResult,
   decodeInboxConversationPage,
   decodeInboxTaskDetail,
-  decodeHandoffSessions,
-  decodeHandoffReceipt,
-  assertHandoffSaved,
   decodeInboxFileOpen,
   decodeInboxSendResult,
   decodeInboxPeople,
@@ -86,7 +76,6 @@ import {
   decodePingResponse,
   decodeRendererBridgeConnect,
   decodeRevisionNotification,
-  decodeTaskCreateResult,
   decodeTaskRestoreResult,
   decodeTaskRunResult,
   decodeExternalLinkOpenResult,
@@ -835,89 +824,11 @@ export class BridgeClient {
       sequence,
     );
   }
-  async handoffSessions(binding: string, account: string, referenced: string) {
-    return decodeHandoffSessions(
-      await this.invoke(commands.taskHandoff, {
-        action: "list",
-        binding,
-        account,
-        referenced,
-      }),
-    );
-  }
-  async reconcileHandoff({ source, operationId, storeId }: HandoffCreate) {
-    const { binding, account, referenced } = source;
-    return decodeHandoffReceipt(
-      await this.invoke(commands.taskHandoff, {
-        action: "reconcile",
-        binding,
-        account,
-        referenced,
-        operationId,
-        storeId,
-      }),
-    );
-  }
-  async changeHandoff(
-    source: HandoffSource,
-    storeId: string,
-    action: "link" | "prefer" | "unlink",
-    taskId: string,
-  ) {
-    assertHandoffSaved(
-      await this.invoke(commands.taskHandoff, {
-        ...source,
-        storeId,
-        action,
-        taskId,
-      }),
-    );
-  }
-
-  async createTask(
-    workspace: TaskWorkspaceIntent,
-    modelSelection: NewTaskModelSelectionIntent,
-    expectedSkillCatalogRevision: string | null,
-    expectedSkillSelectionRevision: string | null,
-    approvalMode: ApprovalMode,
-    projectId: string | null,
-    handoff?: HandoffCreate,
-  ) {
-    return decodeTaskCreateResult(
-      await this.invoke(commands.createTask, {
-        ...(handoff ? { handoff } : {}),
-        workspace,
-        projectId,
-        modelSelection,
-        expectedSkillCatalogRevision,
-        expectedSkillSelectionRevision,
-        approvalMode,
-      }),
-    );
-  }
   async run(taskId: string, expectedBindingEpoch: string, input: TaskRunInput) {
     return decodeTaskRunResult(
       await this.invoke(commands.run, { taskId, expectedBindingEpoch, input }),
       taskId,
     );
-  }
-  async sendInput(operationId: string, taskId: string, input: TaskRunInput) {
-    return decodeSendInputResult(
-      await this.invoke(commands.sendInput, { operationId, taskId, input }),
-      taskId,
-      operationId,
-    );
-  }
-  async stopTask(taskId: string) {
-    const item = object(await this.invoke(commands.stop, { taskId }), "$", [
-      "taskId",
-      "stopRequested",
-    ]);
-    if (item.taskId !== taskId || item.stopRequested !== true)
-      throw new RendererBridgeContractError(
-        "invalid_response",
-        "Invalid task stop result",
-      );
   }
   async restoreTask(taskId: string, expectedBindingEpoch: string) {
     return decodeTaskRestoreResult(

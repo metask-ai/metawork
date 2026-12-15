@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppSnapshot,
   ApprovalMode,
@@ -16,9 +16,7 @@ import type {
   FileTarget,
   WorkspaceView,
 } from "../../../contracts/contracts.ts";
-import type { WireOriginalMessage } from "../../../contracts/drafts.ts";
 import type { BridgeClient } from "../../../services/client.ts";
-import type { TaskSubmissionSession } from "../submitTaskInstruction.ts";
 import {
   useHostCommand,
   useHostCommandPending,
@@ -42,6 +40,7 @@ import {
   modelDisplayLabel,
   newTaskModelSelectionState,
 } from "../../../stores/new-task-model-selection.ts";
+import { handoffDraftKey } from "../../../stores/handoff-drafts.ts";
 import { useStore } from "../../../stores/react/use-store.ts";
 import {
   orderedProjects,
@@ -53,7 +52,7 @@ import {
   type ConversationFile,
 } from "../conversation-files.ts";
 import {
-  appendHandoffQuote,
+  newComposerOperationId,
   prepareRetryDraft,
   unscopedNewTaskDraftId,
 } from "../drafts.ts";
@@ -78,12 +77,14 @@ import {
 import { maxLocalTaskSubmissions } from "../submitTaskInstruction.ts";
 import { taskModelSelectionState } from "../task-model-selection.ts";
 import { automaticWorkspaceOptionId } from "../WorkspaceContextSelector.tsx";
-import {
-  useComposerAttachments,
-  type DraftAudience,
-  type LocalDraftRecord,
-} from "./attachments.ts";
+import { useComposerAttachments, type DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
+import { handoffInput, useComposerHandoff } from "./handoff.ts";
+import {
+  useComposerSubmission,
+  type ComposerNavigation,
+  type LocalSubmissionAnchor,
+} from "./submission.ts";
 
 /** What starting a new task with a Skill came to (skills' `SkillUseResult`). */
 export type SkillStartResult =
@@ -91,13 +92,15 @@ export type SkillStartResult =
 
 /**
  * The Host requests the Composer sends itself (D13): the shown Task's model
- * choice, the refresh of its Skill catalog, and the reads of the Task's
- * earlier messages for the input history.
+ * choice, the refresh of its Skill catalog, the reads of the Task's earlier
+ * messages for the input history, and the check of a referenced file before
+ * it is sent. The submission and the handoff send their own.
  */
 type ComposerHost = {
   tasks: Pick<BridgeClient["tasks"], "selectModel">;
   workspaces: Pick<BridgeClient["workspaces"], "refreshSkillCatalog">;
   skills: Pick<BridgeClient["skills"], "refreshCatalog">;
+  files: Pick<BridgeClient["files"], "action">;
 } & Pick<BridgeClient, "fetchSnapshot">;
 
 function errorText(error: unknown) {
@@ -108,16 +111,6 @@ type MutationReason =
   TaskCreateReason | SendInputReason | TaskModelSelectionReason;
 function mutationReasonMessageId(reason: MutationReason): MessageId {
   return `mutation.reason.${reason}`;
-}
-
-/** The text a draft sends, with a handoff's quote when the person keeps it. */
-function handoffInput(
-  draft: ComposerDraft,
-  originalMessage?: WireOriginalMessage,
-) {
-  if (!originalMessage?.included) return draft;
-  const result = appendHandoffQuote(draft, originalMessage.quote);
-  return result.kind === "prepared" ? result.draft : null;
 }
 
 /** What a file menu's reference into the draft came to. */
@@ -174,37 +167,12 @@ export type ComposerInput = {
   slash: { newTask(): void; compact(): void };
   /** Opens the unscoped new task's draft (App's navigation). */
   openNewTaskDraft(): void;
-  /**
-   * What the submission knows, in the App until it moves here (PR 15): the
-   * local records, whether this scope is creating its Task, and its
-   * sessions.
-   */
-  submission: {
-    localSubmissionCount: number;
-    taskIdentityPending: boolean;
-    session(key: string): TaskSubmissionSession | undefined;
-    /** Lets go of a new task's creation whose outcome is unknown. */
-    release(key: string): void;
-    instance(draftId: string): number;
-    records: {
-      current(): readonly LocalDraftRecord[];
-      stripAttachments(operationIds: ReadonlySet<string>): void;
-    };
-  };
-  /**
-   * The inbox handoff shown in the new task's draft, in the App until it
-   * moves here (PR 15).
-   */
-  handoff: {
-    /** Its draft slot, whose quote the send adds, while one shows. */
-    draftId: string | null;
-    /** The model the handoff's record keeps. */
-    model: ModelRef | null;
-    /** A creation is in flight or its outcome is unknown. */
-    locked: boolean;
-    /** The draft cannot be sent until the handoff is settled. */
-    blocksSubmission: boolean;
-  };
+  /** Where the submission and the handoff take the person (navigation). */
+  navigation: ComposerNavigation;
+  /** The Run's: where a message sent now reads in `task` (features/tasks). */
+  readingAnchor(task: TaskView | null, sequence: number): LocalSubmissionAnchor;
+  /** The Run's: keeps a Task's history back to `runId` (features/tasks). */
+  retainHistory(taskId: string, runId: string): void;
 };
 
 /**
@@ -212,8 +180,9 @@ export type ComposerInput = {
  * approval mode it goes with, the files it holds, whether it can be sent,
  * and the commands it runs itself — the shown Task's model choice, its
  * directory, its Skill catalog refresh, the input history and a Run's input
- * put back into it. The App holds the one instance; the submission, the
- * stop and the handoff still live in the App and meet it through `input`.
+ * put back into it — with its submission and stop (hooks/submission.ts)
+ * and the inbox handoff in the new task's draft (hooks/handoff.ts). The App
+ * holds the one instance.
  */
 export function useComposer(input: ComposerInput) {
   const {
@@ -224,8 +193,6 @@ export function useComposer(input: ComposerInput) {
     newTaskDraftActive,
     skillCatalog,
     taskMutationDisabled,
-    submission,
-    handoff,
   } = input;
   const {
     taskDrafts,
@@ -240,10 +207,14 @@ export function useComposer(input: ComposerInput) {
     composerWorkspace,
     newTaskWorkspaceReady,
     personalComposerCatalog,
+    submissionSessions: {
+      sessions: submissionSessions,
+      release: releaseNewTaskSubmission,
+      instance: submissionInstance,
+    },
   } = input.drafts;
-  const { localSubmissionCount, taskIdentityPending } = submission;
-  const handoffLocked = handoff.locked;
-  const handoffBlocksSubmission = handoff.blocksSubmission;
+  const { handoff, handoffId, handoffLocked, setHandoffId, setHandoffNotice } =
+    input.drafts.handoffDraft;
   const workspaceChoices = input.workspaceChoices;
   const { t } = useI18n();
   const client: ComposerHost = useHostClient();
@@ -302,6 +273,37 @@ export function useComposer(input: ComposerInput) {
       settingsOpen,
       searchOpen,
     };
+  // The submission and the stop (hooks/submission.ts).
+  const submission = useComposerSubmission({
+    snapshot,
+    activeTask,
+    activeTaskId,
+    newTaskDraftActive,
+    drafts: input.drafts,
+    generationNow: input.generationNow,
+    textarea: composer,
+    audience: attachmentAudience,
+    clearNewTaskChoices: () => {
+      setNewTaskApprovalOverride(null);
+      setNewTaskRequestedModel(null);
+    },
+    navigation: input.navigation,
+    readingAnchor: input.readingAnchor,
+    retainHistory: input.retainHistory,
+  });
+  const { localSubmissionCount, taskIdentityPending } = submission;
+  // The inbox handoff in the new task's draft (hooks/handoff.ts).
+  const handoffState = useComposerHandoff({
+    snapshot,
+    newTaskDraftActive,
+    drafts: input.drafts,
+    generationNow: input.generationNow,
+    audience: attachmentAudience,
+    submission,
+    setNewTaskApprovalOverride,
+    setNewTaskRequestedModel,
+    navigation: input.navigation,
+  });
   const inputContinuation = pendingInputContinuation(activeTask);
   const taskCanCompose =
     newTaskDraftActive || Boolean(activeTask?.inputAcceptance.available);
@@ -351,6 +353,11 @@ export function useComposer(input: ComposerInput) {
     taskMutationDisabled,
     submissions: submission.records,
   });
+  const handoffBlocksSubmission =
+    newTaskDraftActive &&
+    handoffId !== null &&
+    !taskIdentityPending &&
+    (!handoff || !composerWorkspace || handoffLocked);
   const currentComposerDraft = reconcileSkillDraft(composerDraft, skillCatalog);
   useEffect(() => {
     inputHistoryReader.clear();
@@ -374,15 +381,15 @@ export function useComposer(input: ComposerInput) {
     isSkillDraftCurrent(composerDraft, skillCatalog);
   const outgoingDraft = handoffInput(
     currentComposerDraft,
-    handoff.draftId
-      ? newTaskDrafts.originalMessage(handoff.draftId)
+    handoff
+      ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
       : undefined,
   );
   const composerRunInput =
     outgoingDraft && composerDraftToRunInput(outgoingDraft);
   const newTaskModelState = newTaskModelSelectionState(
     snapshot.models,
-    handoff.model ?? newTaskRequestedModel,
+    handoff?.model ?? newTaskRequestedModel,
   );
   const composerContentReady =
     outgoingDraft !== null &&
@@ -450,7 +457,7 @@ export function useComposer(input: ComposerInput) {
     );
     if (!task || !option || bridgeUnavailable) return;
     // Held under the Task's key; what the choice does after its answer is
-    // as it was, until the Composer's model props move (PR 15).
+    // as main had it, a late answer included (plan §10.21).
     await taskOperation.run(() => sendTaskModelChoice(task, option), {
       key: `task:${task.id}`,
     });
@@ -504,7 +511,7 @@ export function useComposer(input: ComposerInput) {
     }
   }
   function beginDraftContextChange() {
-    const session = submission.session(
+    const session = submissionSessions.current.get(
       `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
     );
     return (
@@ -515,7 +522,7 @@ export function useComposer(input: ComposerInput) {
     );
   }
   function reportDraftPreserved(targetId: string) {
-    const targetScope = `new-task:${targetId}:${submission.instance(targetId)}`;
+    const targetScope = `new-task:${targetId}:${submissionInstance(targetId)}`;
     const audience = { scope: "workspace" as const, workspaceId: null };
     const token = beginOperationFeedback(
       `workspace:selection:${targetScope}`,
@@ -528,9 +535,9 @@ export function useComposer(input: ComposerInput) {
   }
   function retireUnknownDraftSubmission() {
     const key = `${bridgeGenerationRef.current}:${composerDraftScope}`;
-    const session = submission.session(key);
+    const session = submissionSessions.current.get(key);
     if (session?.creationUnknown && newTaskDraftId) {
-      submission.release(key);
+      releaseNewTaskSubmission(key);
     }
   }
   async function chooseWorkspaceForDraft() {
@@ -704,7 +711,7 @@ export function useComposer(input: ComposerInput) {
     const blocked =
       composerLocked ||
       !newTaskDraftActive ||
-      handoff.draftId !== null ||
+      Boolean(handoff) ||
       current.kind === "skill";
     if (blocked) {
       return false;
@@ -919,6 +926,142 @@ export function useComposer(input: ComposerInput) {
     }
     focusPreparedInput();
   }
+  async function submitRun() {
+    if (
+      !canSubmit ||
+      attachmentBusyRef.current ||
+      attachmentRemoval.current.busy
+    )
+      return;
+    const drafted = composerDraftRef.current;
+    const submitted = handoffInput(
+      reconcileSkillDraft(drafted, skillCatalog),
+      handoff
+        ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
+        : undefined,
+    );
+    if (!submitted) return;
+    const runInput = composerDraftToRunInput(submitted);
+    if (!runInput || referenceCheck.current) return;
+    if (submitted.kind === "multimodal") {
+      const targets = submitted.attachments.flatMap((a) =>
+        a.reference?.target ? [a.reference.target] : [],
+      );
+      if (targets.length) {
+        const controller = new AbortController();
+        const audience = attachmentAudience.current;
+        const current = () =>
+          !controller.signal.aborted &&
+          audience === attachmentAudience.current &&
+          taskDraftActionContext.current.allowed &&
+          composerDraftRef.current === drafted &&
+          !attachmentBusyRef.current &&
+          !attachmentRemoval.current.busy;
+        referenceCheck.current = controller;
+        setCheckingReferences(true);
+        try {
+          for (const target of targets) {
+            const result = await client.files.action(
+              target,
+              "check_current",
+              controller.signal,
+            );
+            if (!current()) return;
+            if (result !== "ready") {
+              setAttachmentError(
+                result === "changed" ? "file_changed" : "reference_unavailable",
+              );
+              return;
+            }
+          }
+        } catch {
+          if (current()) setAttachmentError("reference_unavailable");
+          return;
+        } finally {
+          referenceCheck.current = null;
+          setCheckingReferences(false);
+        }
+      }
+    }
+    const scope = composerDraftScope;
+    const generation = bridgeGenerationRef.current;
+    const operationId = newComposerOperationId();
+    const draftId = newTaskDraftId;
+    let taskId = !newTaskDraftActive ? (activeTask?.id ?? null) : null;
+    if (handoff) {
+      const created = await handoffState.create({
+        input: runInput,
+        scope,
+        generation,
+        workspace: composerWorkspace,
+        intent: newTaskModelState.intent,
+        approvalMode: newTaskApprovalMode,
+      });
+      if (created === null) return;
+      taskId = created;
+    }
+    await submission.send({
+      scope,
+      generation,
+      operationId,
+      draftId,
+      taskId,
+      submitted,
+      input: runInput,
+      workspace: composerWorkspace,
+      intent: newTaskModelState.intent,
+      approvalMode: newTaskApprovalMode,
+      releaseRejectedDraftAttachments,
+    });
+  }
+  // Readies the new task's draft of a project before it shows: what the
+  // handoff, the draft's choices and its submission keep (navigation opens
+  // it, app/navigation.ts).
+  const prepareNewTaskDraft = useCallback(
+    (projectId: string | null) => {
+      setHandoffId(null);
+      setHandoffNotice(null);
+      setNewTaskApprovalOverride(null);
+      setNewTaskRequestedModel(null);
+      const projectKey = projectId ?? unscopedNewTaskDraftId;
+      const instance = submissionInstance(projectKey);
+      const key = `${bridgeGenerationRef.current}:new-task:${projectKey}:${instance}`;
+      const session = submissionSessions.current.get(key);
+      if (session?.creationUnknown) {
+        releaseNewTaskSubmission(key);
+      }
+      if (
+        (!session || session.creationUnknown) &&
+        projectId !== null &&
+        newTaskDraftId === unscopedNewTaskDraftId &&
+        !submissionSessions.current.has(
+          `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
+        )
+      ) {
+        if (
+          newTaskDrafts.moveDraft(newTaskDraftId, projectKey) ===
+          "preserve_both"
+        )
+          reportDraftPreserved(projectKey);
+      }
+      if (!session?.targetTaskId) return null;
+      submission.keepDraftFor(session.targetTaskId, projectKey);
+      return session.targetTaskId;
+    },
+    // The draft store's move stays the same for a store.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [newTaskDrafts.moveDraft, newTaskDraftId],
+  );
+  /**
+   * The acceptance hub's step once the reducer is about to take `next`: the
+   * drafts of Tasks it no longer lists go, except those a creation keeps,
+   * then the submission lets go of what `next` settles.
+   */
+  function acceptListed(next: AppSnapshot) {
+    const projectedTaskIds = next.taskIndex.map((task) => task.id);
+    pruneDrafts([...projectedTaskIds, ...submission.retainedTaskIds()]);
+    submission.snapshotListed(next, projectedTaskIds);
+  }
   const slashCommands: SlashCommandState[] = resolveSlashCommandStates({
     newTaskDraftActive,
     bridgeUnavailable,
@@ -1044,6 +1187,13 @@ export function useComposer(input: ComposerInput) {
     slashCommands,
     composerInputHistory,
     composerLocked,
+    submitRun,
+    prepareNewTaskDraft,
+    /** Leaves the handoff's draft for another (navigation). */
+    leaveHandoff: handoffState.leave,
+    acceptListed,
+    submission,
+    handoff: handoffState,
   };
 }
 

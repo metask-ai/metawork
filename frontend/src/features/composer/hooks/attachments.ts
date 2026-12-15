@@ -75,8 +75,8 @@ export type ComposerAttachmentsInput = {
   taskMutationDisabled: boolean;
   /**
    * The sent messages' records: a rejected one keeps its draft's attachments
-   * until new files are added. The submission holds them, in the App until
-   * it moves here (PR 15).
+   * until new files are added. The submission holds them
+   * (hooks/submission.ts).
    */
   submissions: {
     current(): readonly LocalDraftRecord[];
