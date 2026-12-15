@@ -348,7 +348,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 
 #### 添加、编辑与工具授权
 
-用户模型只有两层：连接服务、选择工具。手动添加沿 `继续 → 检测连接 → 确认添加 → 保存并加载服务 → 选择允许的工具 → 新 Task 可用`；Agent 安装沿来源 Task 的安装卡自动完成配置和首次精确工具授权，不要求重复 Add/Choose tools。每次工具调用仍沿既有权限。手动发现工具但 allowlist 为空时，详情提供 Choose tools；已自动授权则呈现当前可用状态。连接测试是详情内的次级诊断，不作为常规成功步骤。
+用户模型只有两层：连接服务、选择工具。手动添加沿 `继续 → 检测连接 → 确认添加 → 保存并加载服务 → 选择允许的工具 → 新 Task 可用`；Agent 在对话里添加时沿来源 Task 的安装卡自动完成配置和首次精确工具授权，不要求重复 Add/Choose tools。每次工具调用仍沿既有权限。手动发现工具但 allowlist 为空时，详情提供 Choose tools；已自动授权则呈现当前可用状态。连接测试是详情内的次级诊断，不作为常规成功步骤。
 
 手动添加的 Streamable HTTP 表单仅要求填写显示名称和服务地址，名称在上。输入无效地址时在字段下方说明格式要求。地址按普通连接配置保存，使用默认协议策略和请求超时。点击「继续」在弹窗内检测连接，检测期间可取消。若服务返回可保留请求方法的同源重定向，则按服务指定的地址重新检测一次，进入第二步时展示实际检测的地址。失败保留名称和地址并显示提示。
 
@@ -362,7 +362,7 @@ STDIO 服务由 Agent 接入，已有服务可在详情中管理。Edit 的 comm
 
 Add/Edit 的提交按钮分别使用 `Add server` / `Save connection`，其显式提交授权对应的完整 typed connection。首次手动添加在检测通过并点击「添加服务」后保存 connection fingerprint，编辑直接随替换事务保存；按钮不声称默认关闭的工具已经向 Task 开放，也不再让用户重复 `Review connection`。Add 默认 enabled 且 tool allowlist 为空，Edit 在底层仍提交完整 replacement，并对新目标重新生成 approval；提交前不产生 child/network/credential/browser effect。schema 1 迁移留下的 unapproved 配置才显示一次 `Connect and enable` legacy action，Renderer 不自行比较 fingerprint。
 
-Agent 安装以 Host 操作状态卡显示在来源 Task 和连接器页面，普通进度不要求点击，也不自动导航或抢占已打开表单。缺少凭据时只显示专用 password 输入；只有凭据计划跨 origin 传递凭据时使用 Host 确认，OAuth 使用现有授权流。进行中可按精确身份取消；凭据在提交、目标/revision/generation 变化或离页时清除，不回填或重放。安装完成保留完成历史；后续启停与目录有效性由正常服务状态呈现，不显示成仍在连接。
+Agent 添加以 Host 操作状态卡显示在来源 Task 和连接器页面，普通进度不要求点击，也不自动导航或抢占已打开表单。卡片显示服务名、阶段和目标：HTTP 服务显示 origin，STDIO 服务显示可执行文件。缺少请求头或环境变量的值时只显示专用 password 输入，每次一个槽；用户已在对话里给出的值不再询问。没有 Host 确认对话框，OAuth 使用现有授权流。进行中可按精确身份取消；凭据在提交、目标/revision/generation 变化或离页时清除，不回填或重放。安装完成保留完成历史；后续启停与目录有效性由正常服务状态呈现，不显示成仍在连接。列出没有卡片。Agent 删除在过程区显示服务名，结果以连接器页面为准；没有执行的删除在该 Run 下显示一行说明。
 
 #### 登录、刷新与故障反馈
 
