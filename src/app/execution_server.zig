@@ -1434,7 +1434,7 @@ const RunEffects = struct {
         defer answer.deinit();
         return switch (answer.value) {
             .failed => answer.value,
-            .page => |page| if (page.len <= 32768) .{ .page = allocator.dupe(u8, page) catch return .{ .failed = .capacity } } else .{ .failed = .size_limit },
+            .page => |page| if (page.len <= 32768) .{ .page = allocator.dupe(u8, page) catch return .{ .failed = .out_of_memory } } else .{ .failed = .size_limit },
         };
     }
 

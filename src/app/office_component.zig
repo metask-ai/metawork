@@ -354,6 +354,8 @@ pub const Installer = struct {
             if (err == error.Cancelled) return err;
             return .{ .repair = .checksum };
         };
+        // Left by an installation that stopped right after publishing.
+        self.root.deleteTree(self.io, downloads_name) catch {};
         return .{ .ready = gen };
     }
 
@@ -478,6 +480,85 @@ pub const Installer = struct {
         if (id.len == 0) return false;
         for (id) |c| if (!std.ascii.isDigit(c)) return false;
         return true;
+    }
+
+    /// What the runtime archive holds that the component leaves out: pip,
+    /// with which a script could install into the verified tree and so make
+    /// it fail verification, and ensurepip, which would bring pip back.
+    /// `omitted` in scripts/office-component/stage_inputs.py keeps the
+    /// locked inventory in step.
+    fn omitted(path: []const u8) bool {
+        for ([_][]const u8{ "python/bin/", "python/Scripts/" }) |launchers| if (std.mem.startsWith(u8, path, launchers)) {
+            const name = path[launchers.len..];
+            return std.mem.indexOfScalar(u8, name, '/') == null and std.mem.startsWith(u8, name, "pip");
+        };
+        var parts = std.mem.splitScalar(u8, path, '/');
+        var parent: []const u8 = "";
+        while (parts.next()) |part| {
+            if (parts.peek() == null) break; // the file's own name
+            if (std.mem.eql(u8, parent, "site-packages") and (std.mem.eql(u8, part, "pip") or
+                (std.mem.startsWith(u8, part, "pip-") and std.mem.endsWith(u8, part, ".dist-info")))) return true;
+            if (std.mem.eql(u8, part, "ensurepip") and (std.mem.eql(u8, parent, "Lib") or std.mem.startsWith(u8, parent, "python3"))) return true;
+            parent = part;
+        }
+        return false;
+    }
+
+    /// Verified inputs, named by their SHA-256, kept from a download until
+    /// a generation is published, so that a retry after a failure or a
+    /// cancellation downloads only what it does not have. A file being
+    /// downloaded is `<sha256>.partial` and is never resumed. Anything else
+    /// here, and everything once a generation is current, is removed.
+    const downloads_name = "downloads";
+    const partial_suffix = ".partial";
+
+    /// Whether the verified input is already here; a file of that name with
+    /// other bytes is removed.
+    fn downloaded(self: *Installer, downloads: Dir, input: *const model.Input) !bool {
+        // As in `verifyGeneration`: std 0.16 panics on the first read of a
+        // Windows file opened without following links.
+        const file = downloads.openFile(self.io, input.sha256, .{ .follow_symlinks = builtin.os.tag == .windows }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        if ((try file.stat(self.io)).kind != .file) {
+            file.close(self.io);
+            return error.BadArchive;
+        }
+        const matches = matches: {
+            defer file.close(self.io);
+            if ((try file.stat(self.io)).size != input.bytes) break :matches false;
+            var hash = Sha256.init(.{});
+            var buf: [65536]u8 = undefined;
+            var offset: u64 = 0;
+            while (true) {
+                try self.checkCancel();
+                const n = try file.readPositionalAll(self.io, &buf, offset);
+                if (n == 0) break;
+                hash.update(buf[0..n]);
+                offset += n;
+            }
+            break :matches std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), input.sha256);
+        };
+        if (!matches) try downloads.deleteFile(self.io, input.sha256);
+        return matches;
+    }
+
+    /// Removes what the current lock does not name, and partial downloads.
+    fn pruneDownloads(self: *Installer, downloads: Dir) !void {
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (stale.items) |name| self.arena.child_allocator.free(name);
+            stale.deinit(self.arena.child_allocator);
+        }
+        var it = downloads.iterate();
+        while (try it.next(self.io)) |entry| {
+            const locked = for (self.spec.inputs) |input| {
+                if (std.mem.eql(u8, entry.name, input.sha256)) break entry.kind == .file;
+            } else false;
+            if (!locked) try stale.append(self.arena.child_allocator, try self.arena.child_allocator.dupe(u8, entry.name));
+        }
+        for (stale.items) |name| try downloads.deleteTree(self.io, name);
     }
 
     /// Written beside the inventory right after full verification: the size
@@ -632,7 +713,7 @@ pub const Installer = struct {
         const a = self.arena.child_allocator;
         const exe = try std.fs.path.join(a, &.{ self.root_path, directory, self.spec.executable });
         defer a.free(exe);
-        const term = try self.runStep(&.{ exe, "-I", "-B", "-c", "import docx, pptx, openpyxl, lxml.etree, PIL._imaging" });
+        const term = try self.runStep(&.{ exe, "-I", "-B", "-c", "import docx, pptx, openpyxl, xlsxwriter, lxml.etree, PIL._imaging" });
         if (term != .exited or term.exited != 0) return error.ImportFailed;
     }
 
@@ -694,6 +775,7 @@ pub const Installer = struct {
                     } else false;
                     if (matches) if (self.verifyGeneration(&gen)) |_| {
                         try self.recordSizes(&gen);
+                        self.root.deleteTree(self.io, downloads_name) catch {};
                         return .{ .ready = gen };
                     } else |err| if (err == error.Cancelled) return err;
                 }
@@ -705,31 +787,47 @@ pub const Installer = struct {
         var dir = try self.root.openDir(self.io, "staging", .{ .follow_symlinks = false });
         defer dir.close(self.io);
         try dir.createDir(self.io, "payload", .default_dir);
+        try self.root.createDirPath(self.io, downloads_name);
+        var downloads = try self.root.openDir(self.io, downloads_name, .{ .iterate = true, .follow_symlinks = false });
+        defer downloads.close(self.io);
+        try self.pruneDownloads(downloads);
         const a = self.arena.child_allocator;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
         const payload_path = try dir.realPathFileAlloc(self.io, "payload", tmp);
-        const staging_path = try dir.realPathFileAlloc(self.io, ".", tmp);
+        const downloads_path = try downloads.realPathFileAlloc(self.io, ".", tmp);
         const runtime_path = try std.fs.path.join(tmp, &.{ payload_path, self.spec.executable });
         var payload = try dir.openDir(self.io, "payload", .{ .follow_symlinks = false });
         defer payload.close(self.io);
         var completed: u64 = 0;
         for (self.spec.inputs) |*input| {
-            const file = try dir.createFile(self.io, input.name, .{ .exclusive = true, .read = true });
-            defer file.close(self.io);
-            try self.fetchInput(input, file, completed);
+            if (!try self.downloaded(downloads, input)) {
+                const partial = try std.mem.concat(tmp, u8, &.{ input.sha256, partial_suffix });
+                const fetched = fetched: {
+                    const file = try downloads.createFile(self.io, partial, .{ .exclusive = true, .read = true });
+                    defer file.close(self.io);
+                    break :fetched self.fetchInput(input, file, completed);
+                };
+                // Nothing resumes a partial file.
+                fetched catch |err| {
+                    downloads.deleteFile(self.io, partial) catch {};
+                    return err;
+                };
+                try downloads.rename(partial, downloads, input.sha256, self.io);
+            }
             completed += input.bytes;
+            self.noteProgress(completed);
         }
         try self.stage(.installing);
         const runtime_bytes = unpacked: {
-            const runtime = try dir.openFile(self.io, self.spec.inputs[0].name, .{});
+            const runtime = try downloads.openFile(self.io, self.spec.inputs[0].sha256, .{});
             defer runtime.close(self.io);
             break :unpacked try self.unpack(runtime, payload);
         };
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(tmp, &.{ runtime_path, "-I", "-B", "-S", "-c", @embedFile("office_wheels.py"), payload_path, self.spec.site, try std.fmt.allocPrint(tmp, "{d}", .{self.spec.installedBytes - runtime_bytes}) });
-        for (self.spec.inputs[1..]) |wheel| try argv.append(tmp, try std.fs.path.join(tmp, &.{ staging_path, wheel.name }));
+        for (self.spec.inputs[1..]) |wheel| try argv.append(tmp, try std.fs.path.join(tmp, &.{ downloads_path, wheel.sha256 }));
         // office_wheels.py names what went wrong. Any other end means the
         // interpreter itself could not run the step.
         switch (try self.runStep(argv.items)) {
@@ -748,7 +846,10 @@ pub const Installer = struct {
         try self.checkCancel();
         try self.probe("staging/payload");
         try payload.writeFile(self.io, .{ .sub_path = "owner.sha256", .data = self.spec.sha256 });
-        return .{ .ready = try self.publish(dir) };
+        const gen = try self.publish(dir);
+        // The current generation holds all the inputs gave it.
+        self.root.deleteTree(self.io, downloads_name) catch {};
+        return .{ .ready = gen };
     }
 
     /// Moves the verified payload to a new generation, then makes it current.
@@ -857,7 +958,7 @@ pub const Installer = struct {
             // Bytecode an archive ships is stale once unpacked: its header
             // holds the build machine's source times, so Python would rewrite
             // it in place. Python derives its own; see `bytecodeCache`.
-            if (bytecodeCache(path)) continue;
+            if (bytecodeCache(path) or omitted(path)) continue;
             if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(self.io, parent);
             const out = try dir.createFile(self.io, path, .{ .exclusive = true });
             defer out.close(self.io);
@@ -920,6 +1021,8 @@ pub const TestFetcher = struct {
     reject: bool = false,
     pause: bool = false,
     full: bool = false,
+    /// Every request after this many fails, as a connection that drops.
+    fail_after: ?usize = null,
     mirror_calls: usize = 0,
     upstream_calls: usize = 0,
 
@@ -938,6 +1041,7 @@ pub const TestFetcher = struct {
             .mirror => self.mirror_calls += 1,
             .upstream => self.upstream_calls += 1,
         }
+        if (self.fail_after) |allowed| if (self.calls() > allowed) return error.Network;
         if (self.pause) {
             while (!cancel.isSet()) Io.sleep(io, .fromMilliseconds(1), .awake) catch return error.Cancelled;
             return error.Cancelled;
@@ -1508,6 +1612,85 @@ fn gzipTar(a: Allocator, build: *const fn (*std.tar.Writer) anyerror!void) ![]u8
     return out.toOwnedSlice();
 }
 
+test "Office component leaves pip, ensurepip and the pip launchers out of either runtime layout" {
+    for ([_][]const u8{
+        "python/Lib/site-packages/pip/__init__.py",
+        "python/Lib/site-packages/pip-26.3.1.dist-info/METADATA",
+        "python/Lib/ensurepip/_bundled/pip-26.3.1-py3-none-any.whl",
+        "python/Scripts/pip.exe",
+        "python/lib/python3.14/site-packages/pip/_internal/main.py",
+        "python/lib/python3.14/site-packages/pip-26.3.1.dist-info/RECORD",
+        "python/lib/python3.14/ensurepip/__main__.py",
+        "python/bin/pip3",
+        "python/bin/pip3.14",
+    }) |path| try std.testing.expect(Installer.omitted(path));
+    for ([_][]const u8{
+        "python/python.exe",
+        "python/bin/python3.14",
+        "python/Lib/site-packages/pipeline.py",
+        "python/Lib/site-packages/pipx/__init__.py",
+        "python/Lib/site-packages/docx/pip/notes.txt",
+        "python/Lib/test/test_ensurepip.py",
+        "python/Lib/venv/__init__.py",
+        "python/lib/python3.14/site-packages/lxml/etree.so",
+        "python/Scripts/sub/pip.exe",
+    }) |path| try std.testing.expect(!Installer.omitted(path));
+}
+
+test "Office component keeps verified downloads for a retry and drops what the lock does not name" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var fetcher: TestFetcher = .{};
+    var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+    defer installer.deinit();
+    const Data = struct {
+        bytes: []const u8,
+        hex: [64]u8,
+        fn of(bytes: []const u8) @This() {
+            var digest: [32]u8 = undefined;
+            Sha256.hash(bytes, &digest, .{});
+            return .{ .bytes = bytes, .hex = std.fmt.bytesToHex(digest, .lower) };
+        }
+    };
+    const kept = Data.of("a verified runtime");
+    const damaged = Data.of("a wheel whose copy changed");
+    const absent = Data.of("a wheel not downloaded yet");
+    const inputs = [_]model.Input{
+        .{ .name = "kept.tar.gz", .bytes = kept.bytes.len, .sha256 = &kept.hex, .mirror = "", .upstream = "" },
+        .{ .name = "damaged.whl", .bytes = damaged.bytes.len, .sha256 = &damaged.hex, .mirror = "", .upstream = "" },
+        .{ .name = "absent.whl", .bytes = absent.bytes.len, .sha256 = &absent.hex, .mirror = "", .upstream = "" },
+    };
+    installer.spec.inputs = &inputs;
+    try installer.root.createDirPath(io, Installer.downloads_name);
+    const downloads = try installer.root.openDir(io, Installer.downloads_name, .{ .iterate = true });
+    defer downloads.close(io);
+    try downloads.writeFile(io, .{ .sub_path = &kept.hex, .data = kept.bytes });
+    var changed: [64]u8 = undefined;
+    @memcpy(changed[0..damaged.bytes.len], damaged.bytes);
+    changed[0] ^= 1;
+    try downloads.writeFile(io, .{ .sub_path = &damaged.hex, .data = changed[0..damaged.bytes.len] });
+    const partial = try std.mem.concat(a, u8, &.{ &absent.hex, Installer.partial_suffix });
+    defer a.free(partial);
+    try downloads.writeFile(io, .{ .sub_path = partial, .data = "half" });
+    try downloads.writeFile(io, .{ .sub_path = "b" ** 64, .data = "an input of an earlier lock" });
+    try downloads.createDir(io, "unexpected", .default_dir);
+    try installer.pruneDownloads(downloads);
+    var it = downloads.iterate();
+    var names: usize = 0;
+    while (try it.next(io)) |_| names += 1;
+    try std.testing.expectEqual(@as(usize, 2), names);
+    try std.testing.expect(try installer.downloaded(downloads, &inputs[0]));
+    // Same length, other bytes: not used, and removed.
+    try std.testing.expect(!try installer.downloaded(downloads, &inputs[1]));
+    try std.testing.expectError(error.FileNotFound, downloads.access(io, &damaged.hex, .{}));
+    try std.testing.expect(!try installer.downloaded(downloads, &inputs[2]));
+    try downloads.access(io, &kept.hex, .{});
+}
+
 test "Office component unpacks only regular files below the interpreter root, without their bytecode" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -1542,14 +1725,22 @@ test "Office component unpacks only regular files below the interpreter root, wi
         }.f },
         // A link is never materialized, so nothing can be written through it.
         // Shipped bytecode is left out, and its bytes are not counted.
-        .{ .accepted = true, .build = struct {
-            fn f(w: *std.tar.Writer) anyerror!void {
-                try w.writeLink("python/link", "../../outside", .{});
-                try w.writeFileBytes("python/Lib/__pycache__/ok.cpython-314.pyc", "bytecode", .{});
-                try w.writeFileBytes("python/ok.txt", "x", .{});
-                try w.writeFileBytes("python/Lib/__pycache__/notes.txt", "y", .{});
-            }
-        }.f },
+        .{
+            .accepted = true,
+            .build = struct {
+                fn f(w: *std.tar.Writer) anyerror!void {
+                    try w.writeLink("python/link", "../../outside", .{});
+                    try w.writeFileBytes("python/Lib/__pycache__/ok.cpython-314.pyc", "bytecode", .{});
+                    try w.writeFileBytes("python/ok.txt", "x", .{});
+                    try w.writeFileBytes("python/Lib/__pycache__/notes.txt", "y", .{});
+                    // pip and what would bring it back are left out too.
+                    try w.writeFileBytes("python/Lib/site-packages/pip/__init__.py", "pip", .{});
+                    try w.writeFileBytes("python/Lib/site-packages/pip-26.3.1.dist-info/RECORD", "pip", .{});
+                    try w.writeFileBytes("python/Lib/ensurepip/__init__.py", "pip", .{});
+                    try w.writeFileBytes("python/bin/pip3.14", "pip", .{});
+                }
+            }.f,
+        },
     };
     for (cases, 0..) |case, i| {
         const bytes = try gzipTar(a, case.build);
@@ -1568,6 +1759,8 @@ test "Office component unpacks only regular files below the interpreter root, wi
             try payload.access(io, "python/Lib/__pycache__/notes.txt", .{});
             try std.testing.expectError(error.FileNotFound, payload.access(io, "python/link", .{}));
             try std.testing.expectError(error.FileNotFound, payload.access(io, "python/Lib/__pycache__/ok.cpython-314.pyc", .{}));
+            for ([_][]const u8{ "python/Lib/site-packages/pip", "python/Lib/site-packages/pip-26.3.1.dist-info", "python/Lib/ensurepip", "python/bin/pip3.14" }) |left_out|
+                try std.testing.expectError(error.FileNotFound, payload.access(io, left_out, .{}));
         } else try std.testing.expectError(error.BadArchive, installer.unpack(archive, payload));
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "escape.txt", .{}));
@@ -1617,6 +1810,49 @@ test "Office component names a refused, a missing, a slow and a cancelled local 
     try std.testing.expectEqual(model.Failure.blocked, Installer.failure(error.Blocked));
     try std.testing.expectEqual(model.Failure.imports, Installer.failure(error.ImportFailed));
     try std.testing.expectEqual(model.Failure.storage, Installer.failure(error.StorageFailed));
+}
+
+test "Office component retries a failed installation with the inputs it already verified" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const input_dir = std.process.Environ.getAlloc(std.testing.environ, a, "METAWORK_OFFICE_INPUT_DIR") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    defer a.free(input_dir);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    // The fifth input fails on the site and upstream alike.
+    var fetcher: TestFetcher = .{ .input_dir = input_dir, .fail_after = 4 };
+    const c = try testComponent(path, &fetcher, null);
+    defer c.destroy();
+    c.start();
+    try awaitTest(c);
+    try std.testing.expect(c.request(c.snapshot().revision, .install));
+    try awaitTest(c);
+    try std.testing.expectEqual(model.Phase.failed, c.snapshot().phase);
+    try std.testing.expectEqual(model.Failure.network, c.snapshot().reason.?);
+    const root = c.coordinator.installer.root;
+    {
+        const downloads = try root.openDir(io, Installer.downloads_name, .{ .iterate = true });
+        defer downloads.close(io);
+        var it = downloads.iterate();
+        var kept: usize = 0;
+        while (try it.next(io)) |entry| {
+            try std.testing.expectEqual(@as(usize, 64), entry.name.len);
+            kept += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 4), kept);
+    }
+    try std.testing.expectError(error.FileNotFound, root.access(io, "staging", .{}));
+    fetcher = .{ .input_dir = input_dir };
+    try std.testing.expect(c.request(c.snapshot().revision, .install));
+    try awaitTest(c);
+    try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
+    try std.testing.expectEqual(c.coordinator.installer.spec.inputs.len - 4, fetcher.calls());
+    try std.testing.expectError(error.FileNotFound, root.access(io, Installer.downloads_name, .{}));
 }
 
 test "Office component installs and repairs the real pinned runtime and collects retired generations" {

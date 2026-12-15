@@ -5,7 +5,7 @@
 const std = @import("std");
 
 pub const name = "LoadOfficeDependencies";
-pub const description = "Get the product-managed Python for Office creation, editing and calculation. This query never starts a download. Only ready returns an executable. Otherwise report the status and stop; the user continues from the product card.";
+pub const description = "Get the product-managed Python for Office creation, editing and calculation. This query never starts a download. Only ready returns an executable. Any other status means stop and tell the user: awaiting_confirmation, downloading, verifying, installing, failed, repair_required and cancelled are handled on the download card in this conversation, and the user continues from there; declined means the user chose not to download it for this request, so do what you can without it; unattended means no one can answer in this run, so the component must first be installed from a conversation.";
 pub const schema =
     \\{"type":"object","properties":{},"additionalProperties":false}
 ;
