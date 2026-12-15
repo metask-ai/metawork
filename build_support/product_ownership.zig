@@ -54,7 +54,7 @@
 //!       of `<holders>` (the execution table's state).
 //!   history --store <file:Type> --modules <names> --methods <names>
 //!           --fields <names> --writers <file,...>
-//!       Only the history writer writes or reads back history (§4.2, PR 1).
+//!       Only the history writer writes or reads back history.
 //!       Calls of the store port's write and readback methods on a value of
 //!       the port type, however it is held, and any use of the port's
 //!       function fields: in `writers` they are reported as writes, anywhere

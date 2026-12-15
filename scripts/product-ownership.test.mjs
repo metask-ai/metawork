@@ -9,12 +9,15 @@
 //
 // Every guard is proven twice: on a synthetic file under
 // build_support/product_ownership/ that writes the violation the ways a name
-// pattern misses, and on the repository with a ratchet.
+// pattern misses, and on the repository against its registry.
 //
-// Ratchets: each constant is today's count. A change that lowers a count
-// lowers its constant in the same commit; none may rise. A new Bridge command
-// or a new Control component that needs one more Task method or field raises
-// its constant only with the reason in the PR (G8).
+// The registries are allowlists: the Task Port (`task_port` in
+// src/product/control/ownership.zig, G1), the capabilities and the listed
+// callbacks Task and Schedule may declare (G3), the paths G4 excuses, and the
+// Control field registry (G6, in ownership.zig). Each is exact: a new entry
+// fails until review adds it, and one that goes must leave the list. Only
+// G5, the lines where Control reads another owner's fields, is still a
+// count: it may fall and never rise.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -28,85 +31,14 @@ const tool = "build_support/product_ownership.zig";
 const fixtures = "build_support/product_ownership";
 
 const RATCHET = {
-  // G3: function types in Task code outside registered capabilities. PR 2a
-  // removed the input queue's seven callback fields and its four parameter
-  // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30); PR 4
-  // the deletion effects' seven, the Session release effect and the
-  // retirement's review callback, and the release effects' two leaves,
-  // registered by field (30 -> 19).
-  taskCallbacks: 19,
-  // G3 for Schedule (PR 5, S10): function types in Schedule code outside
-  // its registered capabilities. The trigger's launch callback is gone:
-  // Product Control launches a claimed occurrence once Schedule returns.
-  scheduleCallbacks: 0,
-  // G1, G8: distinct Task methods Control production code calls.
-  // PR 4 (S7): the new-Task default approval mode is Task's, so Control asks
-  // it (`defaultApprovalMode`) and restores it (`restoreApprovalDefault`);
-  // Task answers Session pressure in its own create (`releaseIdleSession`)
-  // (187 -> 188). S8: deletion, Session release, credential retirement and
-  // the preserved-history scrub are no Control calls of Task any more
-  // (188 -> 184). The Office request PR added raising a Task's request from
-  // the Runs' handoff, the user's answer to it and whether it still stands
-  // for the component's own actions (184 -> 187).
-  // PR 6 (S12): an Automatic Task's first catalog is a unit of Task's
-  // protocol, so Control no longer marks it (`markInitialCatalog`)
-  // (187 -> 186). S13: Control reports why it could not prepare a review
-  // and Task decides what that means (`failPermissionReviewPreparation`)
-  // (186 -> 187).
-  taskMethodsCalledByControl: 187,
   // G5: lines where Control production code reads an aggregate's own field
-  // or a record nested in what a Task query returned. PR 3: Task's model
-  // facts are Models' own terms and Models answers the route, so the
-  // binding's fields and the four protocol comparisons are gone (61 -> 43).
-  // PR 5 (S11): MCP decides whether a released installation was rejected,
-  // so Control no longer reads its desired registry (43 -> 42).
-  // PR 6 (S12): file readers ask Attachment for its file limit and store
-  // directory instead of reading its fields (42 -> 40). S13: Control
-  // counts Workspace slots through `slotCount` (40 -> 39); Update answers
-  // its next check and target as queries (39 -> 37); Inbox answers whether
-  // a handoff may act for an account and owns its verified detail and its
-  // stop when memory runs out (37 -> 32).
+  // or a record nested in what a Task query returned. PR 3: 61 -> 43; PR 5:
+  // 43 -> 42; PR 6: file readers ask Attachment (42 -> 40), Workspace slots
+  // are counted through `slotCount` (40 -> 39), Update answers its next
+  // check and target (39 -> 37), and Inbox answers for a handoff's account
+  // and owns its verified detail and its stop (37 -> 32). What is left is
+  // listed with its owner in the PR 6 record.
   controlInternalReads: 32,
-  // G8: fields of the Control Runtime. Each is registered with its category
-  // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
-  // (a component: its reentry tripwire and end-of-pass publication); PR 4
-  // moved the new-Task default approval mode into the Task collection
-  // (78 -> 77). The Office request PR added Application's port to the
-  // component's jobs (a component) and the handoff of the requests Runs
-  // raise on their tool callback's thread (a lane) (77 -> 79). PR 6 (S12)
-  // moved the reference side table into Attachment's drafts (79 -> 78);
-  // S13 moved the Office component's install start into it (78 -> 77).
-  controlFields: 77,
-  // G1: the Task Port by category: every Task method Control calls is
-  // registered in `task_port` (src/product/control/ownership.zig) as a
-  // command, a query, a protocol entry or the migration remainder `other`.
-  // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
-  // allowlist.
-  // The Office request PR added two commands, `answerOfficeRequest` (the
-  // user's answer) and `raiseOfficeRequest` (from the Runs' handoff)
-  // (26 -> 28), and the query `officeRequestStands`; with PR 4's query
-  // `defaultApprovalMode`, queries 88 -> 90. PR 6 (S13): the review
-  // preparation failure (28 -> 29).
-  portCommands: 29,
-  portQueries: 90,
-  portProtocol: 9,
-  portOther: 59,
-  // G4: paths from the execution table, an owner callback or any function
-  // Control lends as a value that change Task's state, each through a
-  // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; PR 3 removed the approval
-  // callbacks (21 -> 14). The scheduled launch's renewal and its failure
-  // accounting became one Task method, so their two paths became one
-  // (14 -> 13): the launch still changes Task inside Schedule's transaction,
-  // under `schedule_launch`, until PR 5. PR 4 (S7): Task answers Session
-  // pressure inside its own create and drops a refused MCP selection there,
-  // so the launch's release of an idle Session and its second open are gone
-  // (13 -> 11). PR 4 (S8) removed the release and credential callbacks'
-  // five paths; the history-scrub path is now Task's own function Control
-  // lends the store, which the guard counts where it is taken (11 -> 6).
-  // PR 5 (S10): Schedule's trigger only claims and registers; Control
-  // launches the occurrence once Schedule has returned, so no owner
-  // callback opens a Task or starts its Run any more (6 -> 1).
-  g4ExceptionPaths: 1,
 };
 
 // G4: functions through which the execution table or an owner callback may
@@ -552,16 +484,54 @@ test("Schedule declares function types only in registered capabilities (G3, S10)
     { capabilities: SCHEDULE_CAPABILITIES.join(",") },
     zigTree("src/product/schedule"),
   );
-  assertRatchet("scheduleCallbacks", violations.length, describe(violations));
+  assert.deepEqual(violations, [], describe(violations));
 });
 
-test("Task declares function types only in registered capabilities (G3)", () => {
+// G3: the function types Task still declares outside its registered
+// capabilities, by file and place, with how many. Leaf answers and
+// validators only read or check a value and reach no transaction of
+// Control's; the write callbacks reach Control's history writer and
+// credential set, and stay until those writes become needs.
+const TASK_CALLBACKS = {
+  // The job body Task hands the executor.
+  "src/product/task/runtime.zig parameter or local of ExecutorPort.enqueue": 2,
+  // The projection's authority query and its output path validator.
+  "src/product/task/runtime.zig function type in ProjectionEffects": 2,
+  "src/product/task/view.zig parameter or local of (file).writeFileChanges": 1,
+  "src/product/task/view.zig parameter or local of (file).writeRun": 1,
+  // A Session's process number, for the Run's log.
+  "src/product/task/runtime.zig function type in Runtime": 1,
+  "src/product/task/run_logging.zig parameter or local of (file).finished": 1,
+  // Whether Schedule owns a Run's terminal; redaction of published data.
+  "src/product/task/runtime.zig parameter or local of Runtime.notifyRunAttention": 1,
+  "src/product/task/runtime.zig parameter or local of Runtime.scrubPublishedTerminalData": 1,
+  "src/product/task/runtime.zig parameter or local of Runtime.visitExecutionCredentials": 1,
+  "src/product/task/runtime.zig parameter or local of Runtime.redactWithExecutionCredentialsNoFail": 1,
+  // Write callbacks: the reviewer's answer committed by the history writer,
+  // the credential release outside Task, the checkpoint commit and delete,
+  // and a terminal output failure's publication and event invalidation.
+  "src/product/task/permission.zig function type in PermissionReviewEffects": 1,
+  "src/product/task/runtime.zig function type in ReleaseEffects": 2,
+  "src/product/task/runtime.zig function type in CheckpointEffects": 2,
+  "src/product/task/runtime.zig function type in TerminalOutputEffects": 2,
+};
+
+function assertListed(violations, listed) {
+  const found = {};
+  for (const v of violations) {
+    const key = `${v.file} ${v.detail}`;
+    found[key] = (found[key] ?? 0) + 1;
+  }
+  assert.deepEqual(found, listed, describe(violations));
+}
+
+test("Task declares function types only in registered capabilities and listed callbacks (G3)", () => {
   const { violations } = guard(
     "functions",
     { capabilities: TASK_CAPABILITIES.join(",") },
     zigTree("src/product/task"),
   );
-  assertRatchet("taskCallbacks", violations.length, describe(violations));
+  assertListed(violations, TASK_CALLBACKS);
 });
 
 test("G1 rejects an export the Task facade did not register", () => {
@@ -617,19 +587,9 @@ test("G5 rejects internal reads through aliases, captures and helpers", () => {
   );
 });
 
-test("Control keeps to its counted Task methods, fields and reads (G1, G5, G8)", () => {
+test("Control's reads of other owners' fields do not grow (G5)", () => {
   const runtime = "src/product/control/runtime.zig";
-  const { reads, taskCalls, fields } = controlGuard();
-  assertRatchet(
-    "taskMethodsCalledByControl",
-    Object.keys(taskCalls).length,
-    Object.keys(taskCalls).sort().join("\n"),
-  );
-  assertRatchet(
-    "controlFields",
-    fields.length,
-    fields.map((f) => f.name).join("\n"),
-  );
+  const { reads } = controlGuard();
   assertRatchet("controlInternalReads", reads.length, describe(reads));
   // The bypass the old name-based guard missed (CR:8853 at 9ec33f29): Control
   // compared an installed binding's protocol. PR 3 took the binding's fields
@@ -659,20 +619,12 @@ test("every Task method Control calls is registered in the Task Port by category
     [],
     "remove the methods Control no longer calls from task_port",
   );
-  const counts = { command: 0, query: 0, protocol: 0, other: 0 };
-  for (const category of port.values()) {
-    assert.ok(category in counts, `unknown Port category ${category}`);
-    counts[category] += 1;
+  for (const [name, category] of port) {
+    assert.ok(
+      ["command", "query", "protocol", "other"].includes(category),
+      `unknown Port category ${category} of ${name}`,
+    );
   }
-  const list = (category) =>
-    [...port]
-      .filter(([, c]) => c === category)
-      .map(([name]) => name)
-      .join("\n");
-  assertRatchet("portCommands", counts.command, list("command"));
-  assertRatchet("portQueries", counts.query, list("query"));
-  assertRatchet("portProtocol", counts.protocol, list("protocol"));
-  assertRatchet("portOther", counts.other, list("other"));
 });
 
 test("G1 rejects a protocol method called outside the driver", () => {
@@ -845,7 +797,6 @@ test("the execution table and owner callbacks reach no reentry root and change T
       `G4_EXCEPTIONS.${name} no longer excuses a path; remove it`,
     );
   }
-  assertRatchet("g4ExceptionPaths", violations.length, describe(violations));
 });
 
 test("G4 rejects Control stored in the execution table's state", () => {

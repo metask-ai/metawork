@@ -47,58 +47,14 @@ test("Schedule consumes classified admission without external error policy", () 
   assert.doesNotMatch(source, /preflight_fn:[^\n]*anyerror!void/);
 });
 
-test("Task binding comparisons stay behind its runtime boundary", () => {
-  const control = read("src/product/control/runtime.zig");
-  const task = read("src/product/task/runtime.zig");
-  const facts = task.slice(
-    task.indexOf("pub const ModelFacts ="),
-    task.indexOf("pub fn modelFacts("),
-  );
-  assert.doesNotMatch(
-    facts,
-    /intent_revision|base_url|credential_update_failed/,
-  );
-  assert.doesNotMatch(
-    control,
-    /installed\.(?:intent_revision|base_url)|installed\.protocol\s*!=/,
-  );
-});
-
-test("Task owns Skill preparation and Control owns its restore allocation", () => {
-  const task = read("src/product/task/runtime.zig");
-  const control = read("src/product/control/runtime.zig");
-  assert.doesNotMatch(
-    task,
-    /pub fn (?:setSkillPreparation|clearSkillPreparation|skillPreparationGeneration)\(/,
-  );
-  assert.doesNotMatch(
-    control,
-    /task_runtime\.(?:setSkillPreparation|clearSkillPreparation|skillPreparationGeneration)\(|self\.skill\.allocator/,
-  );
-});
-
-test("Task owns deletion start and rejects lifecycle reentry in release builds", () => {
-  const task = read("src/product/task/runtime.zig");
-  const control = read("src/product/control/runtime.zig");
-  assert.doesNotMatch(
-    task,
-    /pub fn (?:requestDeletion|markDeletionStopFailed)\(/,
-  );
-  assert.doesNotMatch(
-    control,
-    /task_runtime\.(?:requestDeletion|markDeletionStopFailed)\(/,
-  );
-  // Task's input advance has no reentry flag of its own: Control's driver is
-  // the one caller of `step` and `settle`, and its entry keeps the tripwire
-  // (docs/product-architecture.md §1.1).
-  for (const file of zigFiles("src/product/task/")) {
-    assert.doesNotMatch(
-      read(file),
-      /\badvancing_inputs\b|isAdvancingInputs/,
-      file,
-    );
-  }
-  assert.doesNotMatch(control, /isAdvancingInputs|advancing_inputs/);
+// What the regex guards here once checked of Task and Control (binding
+// comparisons, Skill preparation and deletion entry points, the input
+// advance's reentry flag) is now the syntax-tree guards' in
+// scripts/product-ownership.test.mjs: Control calls only the Task Port it
+// registers (G1), and its reads of fields nested in a Task answer are
+// counted and cannot grow (G5). What they do not check is that the
+// driver's entries keep their tripwire.
+test("Control's Task driver keeps its reentry tripwire", () => {
   const driver = read("src/product/control/task_driver.zig");
   for (const entry of ["drive", "driveCommand"]) {
     assert.match(

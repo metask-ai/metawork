@@ -132,8 +132,9 @@ const control_fields = [_]Field{
     .{ .name = "mcp", .type_name = "?runtime.Runtime", .category = .facade },
 };
 
-/// Control fields in the categories that must reach 0. Ratchet: it only
-/// falls, and each PR lowers it by what it moves out.
+/// Control fields in the categories that must reach 0: the one left is
+/// `unattended_wait_armed_at`, the unattended wait timer's arming time,
+/// which Control still holds loose. It only falls.
 const misplaced_control_fields = 1;
 
 /// What a Task method Control calls is (G1, G8). Control holds Task's
@@ -148,8 +149,8 @@ pub const PortCategory = enum {
     query,
     /// The protocol: Task's step and settle, and the driver's questions.
     protocol,
-    /// Migration (§4.3 stage table): a mutation Control still makes for
-    /// a unit no PR has moved to the protocol yet. Goes to 0.
+    /// The migration remainder: a mutation Control still makes for a unit
+    /// not yet on the protocol, each listed by name. Goes to 0.
     other,
 };
 
@@ -612,7 +613,7 @@ test "Product ownership: every Control field is registered with its category (G6
     const stale = comptime staleEntries(Runtime, &control_fields);
     for (stale) |name| std.debug.print("registered Control field {s} is gone\n", .{name});
     try std.testing.expectEqual(@as(usize, 0), stale.len);
-    // Ratchet: lower it when a change moves one of these out.
+    // It only falls: lower it when a change moves one of these out.
     try std.testing.expectEqual(@as(usize, misplaced_control_fields), comptime misplacedCount(&control_fields));
 }
 
