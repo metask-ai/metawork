@@ -38,6 +38,7 @@
   --metask-text-label: 12px;
   --metask-text-control: 13px;
   --metask-text-body: 13px;
+  --metask-text-reading: 14px;
   --metask-text-lead: 15px;
   --metask-text-title: 17px;
   --metask-text-title-lg: 19px;
@@ -231,7 +232,7 @@
   --font-weight-normal: 400;
   --font-weight-medium: 500;
   --font-weight-semibold: 500;
-  --font-weight-bold: 600;
+  --font-weight-bold: 500;
   --font-sans: var(--metask-font-sans);
   --font-mono: var(--metask-font-mono);
   --font-display: var(--metask-font-sans);
@@ -239,6 +240,7 @@
   --text-label: var(--metask-text-label);
   --text-control: var(--metask-text-control);
   --text-body: var(--metask-text-body);
+  --text-reading: var(--metask-text-reading);
   --text-lead: var(--metask-text-lead);
   --text-title: var(--metask-text-title);
   --text-title-lg: var(--metask-text-title-lg);

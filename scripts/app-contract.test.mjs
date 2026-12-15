@@ -17,6 +17,7 @@ import {
   assertDisconnected,
   decodeAccountCommandResult,
   decodeExecutionCommandResult,
+  decodeProviderCreateResult,
   assertSignalAcknowledged,
   assertTaskArchived,
   assertTaskFlag,
@@ -324,6 +325,7 @@ test("review audit only describes once-only reviewer decisions and keeps legal o
     detailTruncated: false,
     redacted: false,
     answeredBy: "reviewer",
+    policyBasis: null,
     review: null,
     reviewReason: "Matches the user request",
     agentRequestId: "",
@@ -361,6 +363,7 @@ test("a policy answer is one allow or denial, with no reviewer reason or authori
     detailTruncated: false,
     redacted: false,
     answeredBy: "policy",
+    policyBasis: "grant",
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -2875,6 +2878,75 @@ test("Execution command acknowledgements stay outside the Account error domain",
   );
 });
 
+test("a provider create's receipt names the committed source only when accepted, and always its epoch", () => {
+  const wire = readFileSync(
+    new URL("../src/bridge/provider_create.fixture", import.meta.url),
+    "utf8",
+  );
+  const accepted = JSON.parse(wire);
+  assert.deepEqual(decodeProviderCreateResult(accepted), {
+    accepted: true,
+    errorCode: "none",
+    attemptId: null,
+    provider: {
+      id: "custom-provider-0123456789abcdef0123456789abcdef",
+      providerRevision: "7",
+      sourceGeneration: "11",
+      catalogGeneration: "13",
+    },
+    securityEpoch: "2",
+  });
+  const refused = {
+    accepted: false,
+    errorCode: "credential_store_write_failed",
+    attemptId: null,
+    provider: null,
+    securityEpoch: "3",
+  };
+  assert.deepEqual(decodeProviderCreateResult(refused), refused);
+  const rejects = (value, pattern) =>
+    assert.throws(() => decodeProviderCreateResult(value), pattern);
+  // Accepted names its source; refused names none.
+  rejects({ ...accepted, provider: null }, /expected object/);
+  rejects(
+    { ...refused, provider: accepted.provider },
+    /a refused create names no source/,
+  );
+  // Every key, always: the epoch too, refused or not.
+  const { provider: _provider, ...withoutProvider } = accepted;
+  rejects(withoutProvider, /expected keys mismatch/);
+  const { securityEpoch: _epoch, ...withoutEpoch } = refused;
+  rejects(withoutEpoch, /expected keys mismatch/);
+  rejects({ ...accepted, extra: true }, /expected keys mismatch/);
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, displayName: "x" } },
+    /expected keys mismatch/,
+  );
+  // The epoch and the generations are positive u64 wire integers, as in a snapshot.
+  rejects({ ...accepted, securityEpoch: "0" }, /positive/);
+  rejects({ ...refused, securityEpoch: 3 }, /expected string/);
+  for (const key of [
+    "providerRevision",
+    "sourceGeneration",
+    "catalogGeneration",
+  ])
+    rejects(
+      { ...accepted, provider: { ...accepted.provider, [key]: "0" } },
+      /positive/,
+    );
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, id: "" } },
+    /invalid source identity/,
+  );
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, id: "x".repeat(129) } },
+    /invalid source identity/,
+  );
+  // The Execution result's own rules still hold.
+  rejects({ ...accepted, errorCode: "custom_provider_invalid" }, /must agree/);
+  rejects({ ...refused, attemptId: "4" }, /expected null/);
+});
+
 test("Task metadata mutation acknowledgements are identity-checked and exact", () => {
   assert.deepEqual(
     decodeTaskCreateResult({
@@ -3886,6 +3958,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -3908,6 +3981,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4010,6 +4084,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4037,6 +4112,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4064,6 +4140,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "agent-request-11",
@@ -4456,6 +4533,7 @@ test("approval mode changes preserve historical Run permissions and reviewer pro
     detailTruncated: false,
     redacted: false,
     answeredBy: "reviewer",
+    policyBasis: null,
     review: null,
     reviewReason: "Matches the user request",
     agentRequestId: "",
@@ -5044,6 +5122,7 @@ test("handoff history keeps model advice separate from user and cancellation att
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     reviewReason: null,
     agentRequestId: "",
     permission: null,
@@ -5094,6 +5173,7 @@ test("a review audit carries its time and usage, and refuses spending no review 
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     reviewReason: null,
     agentRequestId: "",
     permission: null,
@@ -5220,7 +5300,54 @@ test("a review audit carries its time and usage, and refuses spending no review 
   assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.state = "allowed_once";
   record.answeredBy = "policy";
+  record.policyBasis = "grant";
   assert.throws(() => decodeAppSnapshot(value), /superseded|review/);
+});
+
+test("a policy answer names why MetaWork's rules answered, and no other answer names a basis", () => {
+  // Product writes these exact records (task/view.zig pins them).
+  const records = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/permission-policy-records.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const value = clone(fixture);
+  value.tasks[0].uiHistory.push(...records);
+  assert.deepEqual(
+    decodeAppSnapshot(value)
+      .tasks[0].uiHistory.slice(-records.length)
+      .map((record) => [record.answeredBy, record.policyBasis]),
+    [
+      ["policy", "grant"],
+      ["policy", "hard_limit"],
+      ["policy", "user_named_host"],
+      ["reviewer", null],
+      ["user", null],
+    ],
+  );
+  const rejects = (index, change) => {
+    const broken = clone(value);
+    const tail = broken.tasks[0].uiHistory.length - records.length;
+    Object.assign(broken.tasks[0].uiHistory[tail + index], change);
+    assert.throws(() => decodeAppSnapshot(broken), /policy|basis/);
+  };
+  // A policy answer without its basis, or with one Product never writes.
+  rejects(0, { policyBasis: null });
+  rejects(0, { policyBasis: "whim" });
+  // Nobody else names one.
+  rejects(3, { policyBasis: "grant" });
+  rejects(4, { policyBasis: "hard_limit" });
+  // A hard limit only denies; a host the user wrote only allows.
+  rejects(1, { state: "allowed_once" });
+  rejects(2, { state: "denied" });
+  // A remembered choice does either.
+  const denied = clone(value);
+  denied.tasks[0].uiHistory.at(-records.length).state = "denied";
+  assert.doesNotThrow(() => decodeAppSnapshot(denied));
 });
 
 test("every review audit Product writes decodes, for each way a request ends at each review phase", () => {
@@ -5256,6 +5383,7 @@ test("every review audit Product writes decodes, for each way a request ends at 
       detailTruncated: false,
       redacted: false,
       answeredBy: shape.answeredBy,
+      policyBasis: shape.policyBasis,
       reviewReason: shape.answeredBy === "reviewer" ? reason : null,
       agentRequestId: "",
       permission: null,

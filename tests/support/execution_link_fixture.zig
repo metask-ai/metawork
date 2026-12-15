@@ -280,6 +280,7 @@ const FakeRuntime = struct {
     var stashed_image: ?agent.ImageGenerationRunInput = null;
     var stashed_delivery: ?agent.FileDeliveryInput = null;
     var stashed_vision: ?agent.view_image.Input = null;
+    var stashed_office: ?agent.read_office.Input = null;
     var stashed_video: ?agent.VideoGenerationRunInput = null;
 
     const CreateFn = @FieldType(agent.RuntimePort.VTable, "create_session_route");
@@ -333,6 +334,7 @@ const FakeRuntime = struct {
         stashed_delivery = delivery;
         stashed_video = video;
         stashed_vision = vision;
+        stashed_office = office;
         var observed_video = video;
         if (observed_video) |*value| value.transport.perform_fn = observeVideoResponse;
         return original_prepare(context, input, image, delivery, mcp, observed_video, vision, office);
@@ -357,6 +359,12 @@ const FakeRuntime = struct {
     fn cancelExercised(context: ?*anyopaque, run_id: u64) agent.Error!void {
         var summary_storage: [1024]u8 = undefined;
         var summary = std.Io.Writer.fixed(&summary_storage);
+        if (stashed_office) |office| if (office.dependencies_fn) |load| {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            if (load(office.context, arena.allocator(), run_id)) |answer|
+                summary.print("office={s}:{s}:{s};", .{ @tagName(answer.status), answer.python orelse "", answer.version orelse "" }) catch {};
+        };
         if (stashed_vision) |vision| {
             var cancel: agent.CompletionCancellation = .{};
             const result = vision.read_fn(vision.context, std.heap.page_allocator, "shot.png", &cancel);

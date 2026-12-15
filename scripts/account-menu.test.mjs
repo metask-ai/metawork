@@ -203,6 +203,22 @@ function renderAboutSettings(
   );
 }
 
+// Check the rendered classes: a text color can otherwise displace a custom
+// font size when the component merges its Tailwind utilities.
+function assertDialogTypography(dialog) {
+  const heading = within(dialog).getByRole("heading");
+  const description = document.getElementById(
+    dialog.getAttribute("aria-describedby"),
+  );
+  assert.ok(heading.classList.contains("text-[length:var(--text-title)]"));
+  assert.ok(heading.classList.contains("font-medium"));
+  assert.ok(description.classList.contains("text-[length:var(--text-label)]"));
+  assert.ok(description.classList.contains("text-(--ui-content-muted)"));
+  for (const action of within(dialog).getAllByRole("button")) {
+    assert.ok(action.classList.contains("text-[length:var(--text-control)]"));
+  }
+}
+
 test("authenticated account identity shows a compact person avatar without an icon picker", async () => {
   window.localStorage.removeItem("metawork.account.avatar");
   const user = userEvent.setup({ document: dom.window.document });
@@ -221,7 +237,11 @@ test("authenticated account identity shows a compact person avatar without an ic
   assert.equal(trigger.getAttribute("aria-description"), "Metask User");
   await user.click(trigger);
   const menu = await screen.findByRole("menu");
-  assert.match(menu.textContent, /Metask User/);
+  assert.ok(menu.classList.contains("text-[length:var(--text-control)]"));
+  assert.ok(menu.classList.contains("text-(--ui-content-primary)"));
+  const heading = menu.querySelector(".account-menu-heading");
+  assert.ok(heading.querySelector('.account-avatar[aria-hidden="true"]'));
+  assert.match(heading.textContent, /Metask User/);
   assert.doesNotMatch(menu.textContent, /Metask connected/);
 
   assert.equal(within(menu).queryByRole("radiogroup"), null);
@@ -367,6 +387,7 @@ test("account-menu sign out confirms in place without opening settings", async (
   await user.click(signOutItem);
 
   const confirmation = await screen.findByRole("alertdialog");
+  assertDialogTypography(confirmation);
   assert.match(
     confirmation.textContent,
     /local tasks and history, and workspace files will remain/i,
@@ -417,6 +438,7 @@ test("checking for updates closes the menu and reports progress, retry and the r
   await user.click(item);
   await screen.findByText("正在检查更新…");
   const dialog = screen.getByRole("dialog", { name: "检查更新" });
+  assertDialogTypography(dialog);
   assert.equal(screen.queryByRole("menu"), null);
   assert.equal(dialog.querySelector("dl"), null);
   assert.equal(requests.length, 1);
@@ -603,7 +625,7 @@ test("About follows Archived tasks in settings and shows offline metadata in the
     true,
   );
   assert.equal(
-    within(section).queryByRole("button", { name: "反馈建议" }),
+    within(section).queryByRole("button", { name: "反馈意见" }),
     null,
   );
   await user.click(screen.getByRole("link", { name: "通用" }));

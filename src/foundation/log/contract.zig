@@ -37,6 +37,7 @@ pub const Event = enum {
     @"component.retired",
     @"component.requested",
     @"component.unavailable",
+    @"office.request_refused",
     @"feedback.upload_finished",
     @"feedback.archive_finished",
     @"account.state_changed",
@@ -305,6 +306,42 @@ pub const RendererLocation = struct {
     column: u32,
 };
 
+/// Only the Host-projected model error, never an HTTP body. Keep the
+/// explanatory prefix before interpolated arguments, links or credentials.
+pub const ModelErrorMessage = struct {
+    value: CheckedText,
+    redacted: bool,
+    truncated: bool,
+
+    pub fn init(message: []const u8) ?ModelErrorMessage {
+        if (!std.unicode.utf8ValidateSlice(message)) return null;
+        const text = std.mem.trim(u8, message, " \t\r\n");
+        const end = std.mem.indexOfAny(u8, text, ":\r\n=\"'({[") orelse text.len;
+        var prefix = std.mem.trimEnd(u8, text[0..end], " ");
+        if (std.mem.indexOf(u8, prefix, ". ")) |stop| prefix = prefix[0 .. stop + 1];
+        if (std.mem.indexOf(u8, prefix, "：")) |stop| prefix = prefix[0..stop];
+        if (prefix.len == 0) return null;
+        var words = std.mem.tokenizeAny(u8, prefix, " ,");
+        var digits: usize = 0;
+        while (words.next()) |word| {
+            const part = std.mem.trimEnd(u8, word, ".");
+            if (part.len == 0 or std.mem.indexOfAny(u8, part, "/\\@._-+*?&%#<>") != null) return null;
+            for ([_][]const u8{ "bearer", "authorization", "password", "secret", "apikey", "cookie", "credential", "eyJ", "AKIA", "localhost", "http", "prompt", "username", "密码", "密钥", "令牌" }) |marker| {
+                if (std.ascii.startsWithIgnoreCase(part, marker)) return null;
+            }
+            if (std.ascii.eqlIgnoreCase(part, "token") or std.ascii.eqlIgnoreCase(part, "key")) break;
+            for (part) |c| {
+                if (std.ascii.isDigit(c)) digits += 1;
+                if (digits > 6) return null;
+            }
+            if (part.len >= 24 and std.ascii.isAscii(part[0]) and std.ascii.isAscii(part[part.len - 1])) return null;
+        }
+        prefix = prefix[0..words.index];
+        const bounded = RendererText.init(prefix) orelse return null;
+        return .{ .value = bounded.value, .redacted = prefix.len != text.len, .truncated = bounded.truncated };
+    }
+};
+
 pub const RendererText = struct {
     value: CheckedText,
     truncated: bool,
@@ -344,6 +381,35 @@ pub const RequestId = struct {
         var id: RequestId = .{ .encoded = undefined, .len = @intCast(value.len) };
         @memcpy(id.encoded[0..value.len], @as([]const CheckedText.Byte, @ptrCast(value)));
         return id;
+    }
+};
+
+/// Provider codes and types are untrusted strings, even when the provider
+/// calls them identifiers. Accept symbolic names and short numeric codes.
+pub const ModelErrorTag = struct {
+    value: CheckedText,
+
+    pub fn init(text: ?[]const u8) ?ModelErrorTag {
+        const value = text orelse return null;
+        if (value.len == 0 or value.len > 128) return null;
+        if (std.ascii.isDigit(value[0])) {
+            if (value.len > 6) return null;
+            for (value) |c| if (!std.ascii.isDigit(c)) return null;
+        } else {
+            if (!std.ascii.isAlphabetic(value[0])) return null;
+            var digits: usize = 0;
+            for (value, 0..) |c, i| {
+                if (!std.ascii.isAlphanumeric(c) and c != '_') return null;
+                digits = if (std.ascii.isDigit(c)) digits + 1 else 0;
+                if (digits > 6) return null;
+                if (i == 0 or value[i - 1] == '_') {
+                    for ([_][]const u8{ "sk_", "ghp_", "github_pat_", "xoxb_", "AKIA", "eyJ" }) |prefix| {
+                        if (std.ascii.startsWithIgnoreCase(value[i..], prefix)) return null;
+                    }
+                }
+            }
+        }
+        return .{ .value = .init(value) };
     }
 };
 
@@ -485,13 +551,13 @@ pub const Fields = struct {
             .error_set => try writeText(stream, @errorName(value), cap),
             .optional => if (value) |present| try writeValue(stream, present, cap, truncated) else try stream.write(null),
             .@"struct" => {
-                if (T == RendererText) {
+                if (T == RendererText or T == ModelErrorMessage) {
                     truncated.* = truncated.* or value.truncated;
                     return writeText(stream, value.value.bytes(), cap);
                 }
                 if (T == InboxRequestId) return writeText(stream, &value.text(), cap);
                 if (T == RequestId) return writeText(stream, value.bytes(), cap);
-                if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit) return writeText(stream, value.value.bytes(), cap);
+                if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit or T == ModelErrorTag) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
                 if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == HttpLatency or T == HttpProbeCounts or T == Model) {
                     try stream.beginObject();
@@ -817,6 +883,32 @@ test "model identifiers reject local service endpoints" {
 
 test "model identifiers reject file URLs with a single slash" {
     try std.testing.expect(Model.init("file:/logs/sample.log", .responses) == null);
+}
+
+test "model error messages omit sensitive details before applying the UTF-8 limit" {
+    const denied = ModelErrorMessage.init("Access denied, please make sure your account is in good standing. For details, see: https://example.com/private").?;
+    try std.testing.expectEqualStrings("Access denied, please make sure your account is in good standing.", denied.value.bytes());
+    try std.testing.expect(denied.redacted and !denied.truncated);
+    const key = ModelErrorMessage.init("Invalid API key abcd").?;
+    try std.testing.expectEqualStrings("Invalid API key", key.value.bytes());
+    try std.testing.expect(key.redacted);
+    const prefix = "错" ** 170;
+    const long = ModelErrorMessage.init(prefix ++ "误").?;
+    try std.testing.expectEqualStrings(prefix, long.value.bytes());
+    try std.testing.expect(long.truncated);
+    for ([_][]const u8{ "", "***", "private-log-sentinel", "Bearer abc", "Invalid sk-abc", "user@example.com", "Error in /home/private", "138 0000 0000", "host.invalid", "127.0.0.1", "invalid\x00data", "\xff", prefix ++ " sk-secret" }) |bad| {
+        try std.testing.expect(ModelErrorMessage.init(bad) == null);
+    }
+}
+
+test "model error tags keep provider identifiers but not free text, locations or credentials" {
+    try std.testing.expectEqualStrings(
+        \\{"code":"Arrearage","type":"invalid_request_error","numeric":"429"}
+    , Fields.init(.{ .code = ModelErrorTag.init("Arrearage"), .type = ModelErrorTag.init("invalid_request_error"), .numeric = ModelErrorTag.init("429") }).json());
+    try std.testing.expect(ModelErrorTag.init(null) == null);
+    for ([_][]const u8{ "", "a" ** 129, "Access denied", "a\nb", "private-log-sentinel", "a@example.com", "https://example.com", "C:\\file", "sk-abc", "err_GhP_secret", "github_pat_abc", "sk_live_abc", "13800000000", "account_13800000000", "***" }) |bad| {
+        try std.testing.expect(ModelErrorTag.init(bad) == null);
+    }
 }
 
 test "renderer text validates the whole message and marks truncation at a UTF-8 boundary" {

@@ -79,7 +79,25 @@ pub fn captureRecoveryBinding(h: Handle) protocol.PersistResult {
 }
 
 // guard: exec-table
+pub fn captureApprovalConfirmation(h: Handle) protocol.PersistResult {
+    const self = controlOf(h);
+    return self.history_writer.captureApproval();
+}
+
+// guard: exec-table
 pub fn gatherRestoreInputs(h: Handle, task_id: u64, candidate: models_contract.OwnedSourceCandidate, captured: ?agent.SessionRestoreInputs, scope: Runtime.RestoreScope, slot: *task_driver.RunSlot) Error!protocol.RestoreInputs {
     const self = controlOf(h);
     return self.gatherTaskRestoreInputs(task_id, candidate, captured, scope, slot);
+}
+
+// guard: exec-table
+pub fn commitRemoval(h: Handle, workspace_id: u64) protocol.RemovalResult {
+    const self = controlOf(h);
+    return self.commitTaskRemoval(workspace_id);
+}
+
+// guard: exec-table
+pub fn retireCredentialOutside(h: Handle, credential: []const u8) protocol.RetirementResult {
+    const self = controlOf(h);
+    return self.retireTaskCredentialOutside(credential);
 }

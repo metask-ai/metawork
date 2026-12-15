@@ -13,6 +13,7 @@ const task_execution = @import("product_task_execution");
 const task_agent_session = @import("product_task_agent_session");
 const owned_task_execution = @import("product_task_execution_binding");
 const input_queue = @import("input_queue.zig");
+const model_binding = @import("model_binding.zig");
 const recovery_runtime = @import("recovery_runtime.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -197,7 +198,7 @@ pub fn prepareRun(
     errdefer if (rewound) if (task.runtime.attached()) |attached| {
         attached.health = .session_poisoned;
     };
-    var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input) else null;
+    var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
     const run_id = try access.prepareRunWithReaders(agent_input, image, delivery, mcp_installation, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null);
     var prepared = true;
@@ -1609,25 +1610,9 @@ fn finishRestore(self: *Runtime, admission: *Admission, end: recovery_runtime.Re
 
 fn settleBinding(self: *Runtime, admission: *Admission, leaves: Leaves, out: *Out) void {
     const task_id = admission.task_id;
-    const renew = switch (admission.plan) {
-        .renew => true,
-        .set_model => |change| change.renew,
-        .rebind, .restore => false,
-        .keep, .blocked => unreachable,
-    };
-    if (renew) {
-        const input = admission.candidate.?.input();
-        const renewal = self.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
-            self.failMetaskCredentialUpdate(task_id, input.credential_generation, err, leaves.operation);
-            return refuse(self, admission, if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable, out);
-        };
-        switch (renewal) {
-            .unrelated => return refuse(self, admission, error.ExecutionUnavailable, out),
-            .deferred => return refuse(self, admission, error.TaskBusy, out),
-            .updated, .unchanged => {},
-        }
-    }
-    if (admission.plan == .renew) {
+    const adoption = model_binding.adoptCandidate(self, task_id, admission.plan, admission.candidate.?.input(), leaves.operation) catch |err|
+        return refuse(self, admission, err, out);
+    if (adoption == .keep) {
         admission.candidate.?.deinit();
         admission.candidate = null;
         admission.plan = .keep;
@@ -1822,6 +1807,7 @@ pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: 
         .run_resources => |result| if (result == .ready) out.effect(.release_run_resources),
         .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
         .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
-        .skills => {},
+        // Neither holds anything to release.
+        .skills, .removal, .retirement => {},
     }
 }

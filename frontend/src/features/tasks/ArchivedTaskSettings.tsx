@@ -1,29 +1,38 @@
+import type { TaskSummary } from "../../contracts/contracts.ts";
+import { useHostCommandsPending } from "../../services/react/host-command.ts";
 import { useHostSession } from "../../services/react/host.tsx";
 import { feedbackStore } from "../../stores/feedback.ts";
 import { useStore } from "../../stores/react/use-store.ts";
-import { ArchivedTasks, type ArchivedTasksProps } from "./ArchivedTasks.tsx";
-
-/** What the app gives the archived tasks section. */
-export type ArchivedTaskSettingsProps = Omit<
-  ArchivedTasksProps,
-  "diagnostics" | "synchronized"
->;
+import { ArchivedTasks } from "./ArchivedTasks.tsx";
+import { useTaskListContext } from "./hooks/task-list.ts";
 
 /**
  * The Settings page's archived tasks section, as the app composes it. The
- * task list's state and commands (what is pending, the errors, restore and
- * delete) are still the app's and come in; each task shows the diagnostics
- * of its own local feedback, and its actions wait for a synchronized
- * session.
+ * Task list's state and commands come from the TaskListProvider above: the
+ * search, the errors of each archive or restore, restore and delete; a Task
+ * is busy while it holds `task:<id>`. Each Task shows the diagnostics of
+ * its own local feedback, and its actions wait for a synchronized session.
  */
-export function ArchivedTaskSettings(props: ArchivedTaskSettingsProps) {
+export function ArchivedTaskSettings({ tasks }: { tasks: TaskSummary[] }) {
   const { unavailable } = useHostSession();
   const statuses = useStore(feedbackStore);
+  const pending = useHostCommandsPending();
+  const { archive, setArchived, requestDeletion } = useTaskListContext();
   return (
     <ArchivedTasks
-      {...props}
+      tasks={tasks}
+      query={archive.query}
+      pending={Object.fromEntries(
+        tasks
+          .filter((task) => pending(`task:${task.id}`))
+          .map((task) => [`task:${task.id}`, "pending"]),
+      )}
+      errors={archive.errors}
+      onQuery={archive.setQuery}
+      onRestore={(task) => void setArchived(false, task)}
+      onDelete={requestDeletion}
       diagnostics={Object.fromEntries(
-        props.tasks
+        tasks
           .map((task) => [
             task.id,
             Object.values(statuses.entries)

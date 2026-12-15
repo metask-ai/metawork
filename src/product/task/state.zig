@@ -1829,6 +1829,15 @@ pub const ApprovalResult = struct {
     reason: ?ApprovalFailureReason = null,
 };
 
+/// A Run's LoadOfficeDependencies found the managed Office Python not ready
+/// while someone could answer. The user's answer ends the request, and so
+/// does what the user did instead (`withdrawn`): a message, an archive, a
+/// deletion.
+pub const OfficeRequest = struct {
+    run_id: u64,
+    state: enum { open, declined, continued, withdrawn } = .open,
+};
+
 pub const Task = struct {
     durable: DurableTaskRecord,
     runtime: RuntimeAttachment,
@@ -1877,6 +1886,9 @@ pub const Task = struct {
     /// Original history frame of a Task restored by ignoring unknown fields.
     /// Such a Task is read-only and commits write this frame back unchanged.
     read_only_history: ?ReadOnlyHistory = null,
+    /// The Office request a Run of this Task raised. Runtime-only: after a
+    /// restart the user asks again (office_request.zig).
+    office_request: ?OfficeRequest = null,
 
     pub const NotificationMarks = struct {
         /// Highest Run id already announced as having reached a terminal phase.

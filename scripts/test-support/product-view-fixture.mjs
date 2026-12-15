@@ -156,9 +156,22 @@ export function productViewFixture(
     revision: ignoredRevision,
     blockVersions: ignoredVersions,
     reusedBlocks: ignoredReused,
+    // The selected Task's Office request, published on its page.
+    officeRequest = null,
     ...context
   } = structuredClone(state);
   context.mcpInstallation ??= { proposal: null, notice: null };
+  context.officeComponent ??= {
+    phase: "not_installed",
+    reason: null,
+    revision: 1,
+    version: "2026.12.12",
+    python: "3.14.11",
+    bytes: "40000000",
+    installedBytes: "160000000",
+    received: "0",
+    actions: ["install"],
+  };
   const selected = tasks.find((task) => task.id === scope.taskId);
   const taskPage = selected
     ? {
@@ -193,6 +206,7 @@ export function productViewFixture(
             .slice(-scope.runLimit)
             .map(wireRunWithToolSummary),
         },
+        officeRequest,
       }
     : null;
   return {

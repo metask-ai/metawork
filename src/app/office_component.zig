@@ -53,10 +53,26 @@ pub const Coordinator = struct {
         return answer.accepted;
     }
 
+    /// How Product Control runs the commands its Runtime starts, and finds
+    /// the interpreter of the generation it reports ready. Valid while the
+    /// Coordinator is neither moved nor deinitialized.
+    pub fn jobs(self: *Coordinator) model.Jobs {
+        return .{ .context = self, .run_fn = runCommand, .interpreter_fn = interpreterOf };
+    }
+    fn runCommand(context: *anyopaque, command: model.Command) void {
+        const self: *Coordinator = @ptrCast(@alignCast(context));
+        self.installer.run(command);
+    }
+    fn interpreterOf(context: *anyopaque, gen: model.Generation, buffer: []u8) ?[]const u8 {
+        const self: *Coordinator = @ptrCast(@alignCast(context));
+        return self.installer.interpreter(gen, buffer);
+    }
+
     /// After a wake: hand each report to Product.
     pub fn drain(self: *Coordinator) void {
         var buffer: [Installer.mailbox_capacity + 1]Installer.Posted = undefined;
         for (self.installer.take(&buffer)) |posted| {
+            if (posted.event == .finished) self.installer.collect(posted.event.finished);
             self.management.report_fn(self.management.context, self.nowMs(), posted.job, posted.event);
             if (posted.event == .finished) self.installer.settle(posted.job);
         }
@@ -106,6 +122,8 @@ pub const Installer = struct {
     thread: ?std.Thread = null,
     job: ?model.Job = null,
     reported: u64 = 0,
+    /// The generation the last collected job verified.
+    verified: ?Gen = null,
     /// Test seams: publication renames refused as if a scanner held a handle,
     /// how long such refusals are retried, and the longest a local step runs.
     rename_faults: u8 = 0,
@@ -188,6 +206,23 @@ pub const Installer = struct {
         count += self.mailbox_len;
         self.mailbox_len = 0;
         return out[0..count];
+    }
+
+    /// Notes what a job that ended verified, before Product hears of it.
+    pub fn collect(self: *Installer, result: model.Result) void {
+        self.verified = if (result == .ready) result.ready else null;
+    }
+
+    /// The absolute path of `gen`'s interpreter, only while it is the
+    /// generation the last collected job verified.
+    pub fn interpreter(self: *const Installer, gen: Gen, buffer: []u8) ?[]const u8 {
+        const verified = self.verified orelse return null;
+        if (!std.mem.eql(u8, &verified, &gen) or !std.fs.path.isAbsolute(self.root_path)) return null;
+        var writer = Io.Writer.fixed(buffer);
+        writer.print("{s}/{s}/{s}", .{ std.mem.trimEnd(u8, self.root_path, "/\\"), &gen, self.spec.executable }) catch return null;
+        const path = writer.buffered();
+        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, path, '/', '\\');
+        return path;
     }
 
     /// Joins the job whose end was collected.
@@ -278,7 +313,10 @@ pub const Installer = struct {
 
     const prefix = "generation-";
     const retired_prefix = "retired-";
-    const Gen = [prefix.len + 32]u8;
+    const Gen = model.Generation;
+    comptime {
+        std.debug.assert(@sizeOf(Gen) == prefix.len + 32);
+    }
     fn generation(raw: []const u8) ?Gen {
         if (raw.len != @sizeOf(Gen) or !std.mem.startsWith(u8, raw, prefix)) return null;
         var bytes: [16]u8 = undefined;
@@ -316,7 +354,7 @@ pub const Installer = struct {
             if (err == error.Cancelled) return err;
             return .{ .repair = .checksum };
         };
-        return .ready;
+        return .{ .ready = gen };
     }
 
     /// What `current` names, after removing interrupted staging and retiring
@@ -656,7 +694,7 @@ pub const Installer = struct {
                     } else false;
                     if (matches) if (self.verifyGeneration(&gen)) |_| {
                         try self.recordSizes(&gen);
-                        return .ready;
+                        return .{ .ready = gen };
                     } else |err| if (err == error.Cancelled) return err;
                 }
             } else |err| if (err != error.FileNotFound) return err;
@@ -710,14 +748,13 @@ pub const Installer = struct {
         try self.checkCancel();
         try self.probe("staging/payload");
         try payload.writeFile(self.io, .{ .sub_path = "owner.sha256", .data = self.spec.sha256 });
-        try self.publish(dir);
-        return .ready;
+        return .{ .ready = try self.publish(dir) };
     }
 
     /// Moves the verified payload to a new generation, then makes it current.
     /// Only replacing `current` commits, and it is ordered with cancellation;
     /// the commit reports the job's end itself.
-    fn publish(self: *Installer, staging: Dir) !void {
+    fn publish(self: *Installer, staging: Dir) !Gen {
         var nonce: [16]u8 = undefined;
         self.io.random(&nonce);
         var gen: Gen = undefined;
@@ -735,9 +772,10 @@ pub const Installer = struct {
             try pointer.file.sync(self.io);
             try pointer.replace(self.io);
             self.committed = true;
-            self.postLocked(self.working, .{ .finished = .ready });
+            self.postLocked(self.working, .{ .finished = .{ .ready = gen } });
         }
         self.wake.signal();
+        return gen;
     }
 
     /// On Windows a scanner or the indexer may still hold a handle in the
@@ -1163,6 +1201,48 @@ const SmallGeneration = struct {
     }
 };
 
+test "Office component names the interpreter of the generation it verified, and no other" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var small: SmallGeneration = .{};
+    {
+        var fetcher: TestFetcher = .{};
+        var installer = try Installer.init(a, io, path, @embedFile("office_input_lock"), fetcher.fetcher(), .{}, null);
+        defer installer.deinit();
+        try small.publish(&installer);
+    }
+    var fetcher: TestFetcher = .{};
+    const c = try testComponent(path, &fetcher, null);
+    defer c.destroy();
+    small.narrow(&c.coordinator.installer);
+    const jobs = c.coordinator.jobs();
+    var buffer: [4096]u8 = undefined;
+    const gen: model.Generation = SmallGeneration.name.*;
+    // Nothing is named before recovery has verified it.
+    try std.testing.expect(jobs.interpreter_fn(jobs.context, gen, &buffer) == null);
+    c.start();
+    try awaitTest(c);
+    try std.testing.expectEqual(model.Phase.ready, c.snapshot().phase);
+    try std.testing.expectEqualStrings(SmallGeneration.name, &c.runtime.ready().?);
+    const interpreter = jobs.interpreter_fn(jobs.context, c.runtime.ready().?, &buffer).?;
+    try std.testing.expect(std.fs.path.isAbsolute(interpreter));
+    const expected = try std.fs.path.join(a, &.{ path, directory_name, "office-python", SmallGeneration.name, SmallGeneration.module });
+    defer a.free(expected);
+    if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, expected, '/', '\\');
+    try std.testing.expectEqualStrings(expected, interpreter);
+    try Dir.cwd().access(io, interpreter, .{});
+    // Another generation, or a buffer too small for the path, names nothing.
+    try std.testing.expect(jobs.interpreter_fn(jobs.context, ("generation-" ++ "f" ** 32).*, &buffer) == null);
+    try std.testing.expect(jobs.interpreter_fn(jobs.context, gen, buffer[0..8]) == null);
+    // A job that ends without a verified generation withdraws it.
+    c.coordinator.installer.collect(.absent);
+    try std.testing.expect(jobs.interpreter_fn(jobs.context, gen, &buffer) == null);
+}
+
 test "Office component stays ready after Python writes bytecode beside the modules it ran" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -1354,7 +1434,7 @@ test "Office component publication retries a rename refused for a moment, within
     defer staging.close(io);
     installer.working = 3;
     installer.rename_faults = 2;
-    try installer.publish(staging);
+    const published = try installer.publish(staging);
     try std.testing.expectEqual(@as(u8, 0), installer.rename_faults);
     try std.testing.expect(installer.committed);
     // The commit itself reports the job's end.
@@ -1362,9 +1442,10 @@ test "Office component publication retries a rename refused for a moment, within
     const posted = installer.take(&buffer);
     try std.testing.expectEqual(@as(usize, 1), posted.len);
     try std.testing.expectEqual(@as(model.Job, 3), posted[0].job);
-    try std.testing.expectEqual(model.Result.ready, posted[0].event.finished);
+    try std.testing.expectEqualStrings(&published, &posted[0].event.finished.ready);
     var pointer: [128]u8 = undefined;
     const first = Installer.generation(try installer.root.readFile(io, "current", &pointer)).?;
+    try std.testing.expectEqualStrings(&published, &first);
     const marker = try std.fs.path.join(a, &.{ &first, "marker" });
     defer a.free(marker);
     try installer.root.access(io, marker, .{});

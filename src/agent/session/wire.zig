@@ -150,6 +150,10 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .diag_continuation,
             .diag_run_end,
             .goal_updated,
+            // Opened only by the teamwork preview, which RuntimeConfigV1.preview
+            // leaves off.
+            .teamwork_snapshot,
+            .teamwork_event,
             => false,
             // Opened by `callback_flags` and discarded unread.
             .stream_begin,
@@ -360,10 +364,12 @@ test "AgentCore JSON callbacks reject invalid UTF-8 at the ownership boundary" {
     );
 }
 
-test "AgentCore unopened Goal and diagnostic callback events are refused" {
+test "AgentCore unopened Goal, teamwork and diagnostic callback events are refused" {
     for ([_][]const u8{
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
         "{\"diag_breaker_tripped\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"same_err_count\":3}}",
+        "{\"teamwork_snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}",
+        "{\"teamwork_event\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
     }) |encoded| try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(std.testing.allocator, encoded));
 }
 

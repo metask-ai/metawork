@@ -16,27 +16,11 @@ import {
   type ApprovalLayout,
 } from "./approval-layout.ts";
 
-// A literal excerpt of Host-projected request data, never a Shell summary.
-function requestPreview(value: string) {
-  const characters = Array.from(value);
-  const lines = value.split(/\r?\n/);
-  if (characters.length <= 240 && lines.length <= 3) return value;
-  const nonemptyLines = lines.filter((line) => line.trim().length > 0);
-  const head = Array.from(nonemptyLines[0] ?? lines[0])
-    .slice(0, 160)
-    .join("");
-  const tail = Array.from(nonemptyLines.at(-1) ?? lines.at(-1) ?? "")
-    .slice(-80)
-    .join("");
-  return `${head}\n…\n${tail}`;
-}
-
 type ApprovalPanelProps = {
   pending: PendingUi;
   task: Pick<
     TaskView,
     | "uiHistory"
-    | "restorePermission"
     | "permissionReviewState"
     | "permissionReviewExplanation"
     | "approvalMode"
@@ -46,12 +30,7 @@ type ApprovalPanelProps = {
   respond: (payload: UiResponsePayload) => void;
 };
 
-export function ApprovalPanel(props: ApprovalPanelProps) {
-  if (props.task.permissionReviewState === "reviewing") return null;
-  return <ApprovalPanelContent {...props} />;
-}
-
-function ApprovalPanelContent({
+export function ApprovalPanel({
   pending,
   task,
   busy,
@@ -69,42 +48,13 @@ function ApprovalPanelContent({
   // Older test objects may lack these; the Host always sends them.
   const remember = pending.remember ?? null;
   const reason = pending.reason ?? null;
-  const candidateAvailable =
-    !pending.previousPolicy &&
-    (remember !== null ||
-      pending.candidate?.scope === "exact_arguments" ||
-      pending.candidate?.scope === "file_target");
-  const choices = new Set(
-    pending.availableChoices.filter(
-      (choice) =>
-        candidateAvailable ||
-        (choice !== "allow_session" && choice !== "deny_session"),
-    ),
-  );
+  // The Host decides what may be remembered (it hides a remembered allow
+  // the card cannot state in full); the card shows exactly what it offers.
+  const choices = new Set(pending.availableChoices);
   const sessionChoiceAvailable =
     choices.has("allow_session") || choices.has("deny_session");
   const fileCandidate =
     pending.candidate?.scope === "file_target" ? pending.candidate : null;
-  const allowSessionLabel =
-    remember?.kind === "domain"
-      ? t("approval.allow_session_host", { host: remember.host })
-      : t(
-          remember?.kind === "sensitive_read"
-            ? "approval.allow_session_place"
-            : fileCandidate
-              ? "approval.allow_session_file"
-              : "approval.allow_session",
-        );
-  const denySessionLabel =
-    remember?.kind === "domain"
-      ? t("approval.deny_session_host", { host: remember.host })
-      : t(
-          remember?.kind === "sensitive_read"
-            ? "approval.deny_session_place"
-            : fileCandidate
-              ? "approval.deny_session_file"
-              : "approval.deny_session",
-        );
   const searchTool =
     pending.toolNamespace === "builtin" &&
     (pending.tool === "Grep" || pending.tool === "Glob");
@@ -152,22 +102,11 @@ function ApprovalPanelContent({
     explanation?.cause !== "reviewer_concern"
       ? (explanation?.cause ?? "unavailable")
       : null;
-  const showArguments = !presentation && !isCommand;
-  const operation = command || (showArguments ? pending.args : null);
-  const preview = operation === null ? null : requestPreview(operation);
-  const partialPreview = preview !== operation;
   const detailsOpen = expandedRequest === pending.requestId;
   const detailsId = `ui-request-${pending.requestId}-details`;
-
-  const hasExplanation = Boolean(
-    pending.previousPolicy ||
-    note ||
-    shownTarget ||
-    description?.trim() ||
-    concern ||
-    handoffCause ||
-    preview ||
-    sessionChoiceAvailable,
+  const scopeId = `ui-request-${pending.requestId}-scope`;
+  const detailsLabel = t(
+    detailsOpen ? "approval.hide_request" : "approval.full_request",
   );
   const primaryChoice = choices.has("allow_session")
     ? "allow_session"
@@ -176,13 +115,11 @@ function ApprovalPanelContent({
       : null;
   const labels: Record<PermissionChoice, string> = {
     allow_once: t("approval.allow_once"),
-    allow_session: allowSessionLabel,
+    allow_session: t("approval.allow_session"),
     deny_once: t("approval.deny"),
-    deny_session: denySessionLabel,
+    deny_session: t("approval.deny_session"),
   };
-  const [layout, setLayout] = useState<ApprovalLayout>(
-    hasExplanation ? "horizontal" : "compact",
-  );
+  const [layout, setLayout] = useState<ApprovalLayout>("compact");
   const [optionWidth, setOptionWidth] = useState(220);
   const frameRef = useRef<HTMLDivElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
@@ -201,7 +138,6 @@ function ApprovalPanelContent({
         (element) => element.getBoundingClientRect().width,
       );
       const next = resolveApprovalLayout({
-        hasExplanation,
         availableWidth: actions.clientWidth,
         optionWidths,
         gap: Number.parseFloat(getComputedStyle(actions).columnGap) || 0,
@@ -218,12 +154,7 @@ function ApprovalPanelContent({
     observer.observe(frame);
     observer.observe(measure);
     return () => observer.disconnect();
-  }, [
-    hasExplanation,
-    optionKey,
-    pending.requestId,
-    task.permissionReviewState,
-  ]);
+  }, [optionKey, pending.requestId]);
 
   const order: PermissionChoice[] =
     layout === "compact"
@@ -257,7 +188,6 @@ function ApprovalPanelContent({
       style={
         {
           "--approval-option-width": optionWidth + "px",
-          "--approval-action-count": orderedChoices.length,
         } as CSSProperties
       }
     >
@@ -279,6 +209,19 @@ function ApprovalPanelContent({
         }
         status={status}
       >
+        <button
+          type="button"
+          className="approval-details-toggle"
+          aria-label={detailsLabel}
+          title={detailsLabel}
+          aria-expanded={detailsOpen}
+          aria-controls={detailsId}
+          onClick={() =>
+            setExpandedRequest(detailsOpen ? null : pending.requestId)
+          }
+        >
+          <Icon name="info" aria-hidden="true" />
+        </button>
         {pending.previousPolicy && (
           <p role="status">{t("approval.previous_policy")}</p>
         )}
@@ -322,24 +265,8 @@ function ApprovalPanelContent({
             {t(`approval.handoff.${handoffCause}`)}
           </p>
         )}
-        {preview !== null && (
-          <div className="approval-operation">
-            <CodeBlock
-              className="approval-operation-preview"
-              aria-label={t(
-                command ? "approval.command" : "approval.arguments",
-              )}
-              value={preview}
-            />
-            {partialPreview && (
-              <p className="approval-preview-note">
-                {t("approval.partial_preview")}
-              </p>
-            )}
-          </div>
-        )}
         {sessionChoiceAvailable && (
-          <div className="approval-session-scope">
+          <div className="approval-session-scope" id={scopeId}>
             <p>
               {remember?.kind === "domain"
                 ? t("approval.scope_host_session", { host: remember.host })
@@ -347,7 +274,9 @@ function ApprovalPanelContent({
                   ? t(`approval.scope_place_${remember.access}`)
                   : fileCandidate
                     ? t("approval.scope_file_session", { tool: pending.tool })
-                    : t("approval.scope_session_available")}
+                    : isCommand
+                      ? t("approval.scope_command_session")
+                      : t("approval.scope_session_available")}
             </p>
             {remember?.kind === "sensitive_read" &&
               remember.target !== null &&
@@ -357,7 +286,6 @@ function ApprovalPanelContent({
               fileCandidate.target !== shownTarget && (
                 <p>{fileCandidate.target}</p>
               )}
-            <p>{t("approval.session_expiry")}</p>
           </div>
         )}
         <div className="approval-actions" ref={actionsRef}>
@@ -373,25 +301,16 @@ function ApprovalPanelContent({
               size="lg"
               disabled={actionDisabled}
               title={labels[choice]}
+              aria-describedby={
+                choice === "allow_session" || choice === "deny_session"
+                  ? scopeId
+                  : undefined
+              }
               onClick={() => respondPermission(choice)}
             >
               <span className="approval-choice-label">{labels[choice]}</span>
             </Button>
           ))}
-        </div>
-        <div className="approval-information">
-          <button
-            type="button"
-            className="approval-details-toggle"
-            aria-expanded={detailsOpen}
-            aria-controls={detailsId}
-            onClick={() =>
-              setExpandedRequest(detailsOpen ? null : pending.requestId)
-            }
-          >
-            {t(detailsOpen ? "approval.hide_request" : "approval.full_request")}
-            <Icon name="chevron" aria-hidden="true" />
-          </button>
         </div>
         {detailsOpen && (
           <div
@@ -418,23 +337,19 @@ function ApprovalPanelContent({
               </p>
             )}
             {isCommand && <p>{t("approval.command_effects")}</p>}
-            {command && partialPreview && (
+            {command && (
               <CodeBlock aria-label={t("approval.command")} value={command} />
             )}
-            {(!showArguments || partialPreview) && (
+            {pending.args && pending.args !== command && (
               <CodeBlock
                 aria-label={t("approval.arguments")}
                 value={pending.args}
               />
             )}
-            <p>{t("approval.scope_once")}</p>
             {diagnostic && (
               <aside className="approval-diagnostic" role="note">
                 <strong>{t("approval.why_again")}</strong>
                 <span>{t(`approval.reason_${diagnostic.reason}`)}</span>
-                {diagnostic.restoreRulesInvalidated && (
-                  <span>{t("approval.restore_rules_invalidated")}</span>
-                )}
               </aside>
             )}
           </div>

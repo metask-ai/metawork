@@ -1113,7 +1113,7 @@ test("Product maps admitted protocols to Agent at one exhaustive boundary", () =
     "src/app/models_coordinator.zig",
     "src/product/task/execution.zig",
     "src/product/task/recovery_job.zig",
-    "src/product/task/runtime.zig",
+    "src/product/task/create.zig",
   ];
 
   assert.match(build, /src\/product\/agent_protocol_adapter\.zig/);
@@ -2303,6 +2303,7 @@ test("Product Schedule owns its aggregate state and persistence", () => {
   const build = read("build.zig");
   const control = read("src/product/control.zig");
   const runtime = read("src/product/control/runtime.zig");
+  const lifecycle = read("src/product/control/lifecycle.zig");
   const executionState = read("src/product/control/execution_state.zig");
   const scheduleRoot = read("src/product/schedule.zig");
   const scheduleRuntime = read("src/product/schedule/runtime.zig");
@@ -2377,8 +2378,8 @@ test("Product Schedule owns its aggregate state and persistence", () => {
   );
   assert.match(runtime, /schedule\.prepareCredentialRedaction/);
   assert.match(runtime, /schedule\.runNow/);
-  assert.match(runtime, /schedule\.onTimer/);
-  assert.match(runtime, /schedule\.reconcileNoFail/);
+  assert.match(lifecycle, /schedule\.onTimer/);
+  assert.match(lifecycle, /schedule\.reconcileNoFail/);
   assert.match(runtime, /product_schedule\.TaskEffects/);
   assert.match(runtime, /schedule\.writeProjection/);
   assert.match(runtime, /prepareTaskCredential/);
@@ -2987,7 +2988,7 @@ test("Control review jobs own their data without holding Task lifecycle leases",
     /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
   );
   assert.match(job, /thread\.join\(\)/);
-  const task = read("src/product/task/runtime.zig");
+  const task = read("src/product/task/permission.zig");
   const preparation = task
     .split("pub const PreparedPermissionReview = struct {")[1]
     ?.split("pub fn deinit")[0];

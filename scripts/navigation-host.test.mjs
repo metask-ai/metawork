@@ -95,7 +95,7 @@ globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 document.hasFocus = () => true;
 window.innerWidth = 1600;
 
-const { act, cleanup, fireEvent, render, screen, waitFor } =
+const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -762,6 +762,86 @@ test("the request that needs attention gets focus from the Task's locator", asyn
   );
 });
 
+test("the Workbench item counts the Tasks waiting for approval, on every page, and none under review", async (ctx) => {
+  const request = (requestId) => ({
+    requestId,
+    runId: "7",
+    order: "90",
+    redacted: false,
+    kind: "permission",
+    toolNamespace: "builtin",
+    tool: "Bash",
+    toolBinding: "builtin:Bash",
+    args: "npm test",
+    presentation: null,
+    availableChoices: ["deny_once", "allow_once"],
+    policyGeneration: "1",
+    canonicalArgumentsDigest: "digest",
+    candidate: null,
+    remember: null,
+    reason: null,
+    unattendedDeadlineUnixMs: null,
+  });
+  const app = await renderApp(ctx);
+  const workbench = () =>
+    screen.getByRole("button", {
+      name: (name) =>
+        name === t("app.workbench") ||
+        name.startsWith(t("app.workbench") + ","),
+    });
+  const badge = () =>
+    workbench().querySelector('[data-badge="approval"]')?.textContent ?? null;
+  assert.equal(badge(), null);
+  const wait = (task, permissionReviewState) =>
+    Object.assign(task, {
+      currentRunPhase: "waiting_ui",
+      pendingUi: request(`request-${task.id}`),
+      permissionReviewState,
+    });
+  // Under automatic review a request calls for nobody yet. The revision
+  // has rendered once its Task shows as working.
+  wait(app.snapshot.tasks[1], "reviewing");
+  await app.publish();
+  await waitFor(() =>
+    assert.ok(
+      taskRow("5")?.querySelector('.task-signal[data-signal="running"]'),
+      "the reviewing Task shows as working",
+    ),
+  );
+  assert.equal(badge(), null);
+  wait(app.snapshot.tasks[1], "needs_user");
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), "1"));
+  assert.equal(
+    workbench().getAttribute("aria-label"),
+    t("navigation.workbench_waiting", { count: 1 }),
+  );
+  // Seen from a page without the Task list.
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: t("plugins.title") })),
+  );
+  await waitFor(() =>
+    assert.equal(workbench().getAttribute("aria-current"), null),
+  );
+  wait(app.snapshot.tasks[0], "idle");
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), "2"));
+  // While the session cannot show Host state, it shows none.
+  await app.raise("onReady", false);
+  await waitFor(() => assert.equal(badge(), null));
+  await app.raise("onReady", true);
+  await waitFor(() => assert.equal(badge(), "2"));
+  // Answered, the requests leave and so does the count.
+  for (const task of app.snapshot.tasks)
+    Object.assign(task, {
+      currentRunPhase: null,
+      pendingUi: null,
+      permissionReviewState: "idle",
+    });
+  await app.publish();
+  await waitFor(() => assert.equal(badge(), null));
+});
+
 const completedTask = (runId) =>
   idleTask("3", "First task", { unreadCompletionRunId: runId });
 /** The Task list's reminder of a completion not yet seen. */
@@ -851,6 +931,31 @@ test("a completion is not marked while Settings or search covers it, or the new 
   await app.publish();
   await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
   assert.equal(app.sent.length, 2);
+});
+
+test("a completion is not marked while a Task's delete confirmation covers it", async (ctx) => {
+  const app = await renderApp(ctx, {
+    tasks: [idleTask("3", "First task"), idleTask("5", "Second task")],
+  });
+  await openTask(app, "3");
+  fireEvent.contextMenu(taskButton("5"));
+  fireEvent.click(
+    await screen.findByRole("menuitem", {
+      name: t("task.delete"),
+      exact: true,
+    }),
+  );
+  const confirmation = await screen.findByRole("alertdialog");
+  app.snapshot.tasks[0] = completedTask("7");
+  await app.publish();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.deepEqual(app.sent, []);
+  fireEvent.click(
+    within(confirmation).getByRole("button", { name: t("common.cancel") }),
+  );
+  await waitFor(() =>
+    assert.deepEqual(app.sent, [{ taskId: "3", runId: "7" }]),
+  );
 });
 
 test("a page reads where the person is in the very render that shows it", async (ctx) => {

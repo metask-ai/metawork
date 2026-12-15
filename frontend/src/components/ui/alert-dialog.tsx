@@ -40,7 +40,10 @@ export const AlertDialog = {
     ...props
   }: ComponentProps<typeof BaseAlertDialog.Title>) => (
     <BaseAlertDialog.Title
-      className={cn("text-base font-semibold", className)}
+      className={cn(
+        "text-[length:var(--text-title)] font-medium leading-6",
+        className,
+      )}
       {...props}
     />
   ),
@@ -49,7 +52,10 @@ export const AlertDialog = {
     ...props
   }: ComponentProps<typeof BaseAlertDialog.Description>) => (
     <BaseAlertDialog.Description
-      className={cn("text-sm text-(--ui-content-muted)", className)}
+      className={cn(
+        "text-[length:var(--text-label)] font-normal leading-5 text-(--ui-content-muted)",
+        className,
+      )}
       {...props}
     />
   ),
