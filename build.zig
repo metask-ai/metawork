@@ -326,6 +326,20 @@ pub fn build(b: *std.Build) void {
     const instructions_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-instructions-pipeline", .root_module = instructions_cases }));
     b.step("test-instructions-pipeline", "Run canonical Core and Product user instruction delivery against a local provider").dependOn(&instructions_tests.step);
     artifacts.tests.step.dependOn(&instructions_tests.step);
+    const review_handoff_options = b.addOptions();
+    review_handoff_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the review handoff provider fixture"));
+    review_handoff_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/review_handoff_provider.mjs"));
+    const review_handoff_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/review_handoff_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    review_handoff_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    review_handoff_cases.addOptions("review_handoff_options", review_handoff_options);
+    const review_handoff_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-review-handoff", .root_module = review_handoff_cases }));
+    b.step("test-review-handoff", "Run canonical Core and Product automatic review handing a denied step to a person against a local provider").dependOn(&review_handoff_tests.step);
+    artifacts.tests.step.dependOn(&review_handoff_tests.step);
     const office_skill_shell = b.addExecutable(.{ .name = "office-skill-shell", .root_module = b.createModule(.{
         .root_source_file = b.path("tests/office_skill_shell.zig"),
         .target = test_modules.app.resolved_target,

@@ -256,7 +256,7 @@ test("attachment release carries only its opaque grant", async () => {
       return { released: true };
     }),
   });
-  assert.deepEqual(await client.releaseAttachment(token), { released: true });
+  assert.deepEqual(await client.attachments.release(token), { released: true });
   assert.deepEqual(calls, [
     { command: "metawork.attachments.release", payload: { token } },
   ]);
@@ -277,7 +277,7 @@ test("Task model selection carries source-qualified authority", async () => {
   });
 
   assert.deepEqual(
-    await client.selectTaskModel(
+    await client.tasks.selectModel(
       "11",
       "17",
       { sourceId: "metask", modelId: "model-2" },
@@ -932,7 +932,7 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
       reason: null,
     },
   );
-  assert.deepEqual(await client.compact("11", "13"), {
+  assert.deepEqual(await client.tasks.compact("11", "13"), {
     accepted: true,
     taskId: "11",
     operationId: "19",
@@ -1169,7 +1169,7 @@ test("editInput decodes a busy Task refusal without sending Stop", async () => {
   const input = { kind: "text", text: "edited message" };
   const { operationId, taskId } = result;
   assert.deepEqual(
-    await client.editInput(operationId, taskId, "2", input),
+    await client.tasks.editInput(operationId, taskId, "2", input),
     result,
   );
   assert.deepEqual(calls, [

@@ -761,11 +761,7 @@ pub const TaskCreateInput = struct {
     approval_mode: ?ApprovalMode = null,
 };
 
-pub const TaskPermissionRequest = union(enum) {
-    interactive: ?ApprovalMode,
-    /// A Task a schedule creates, in the plan's approval mode.
-    noninteractive: ApprovalMode,
-};
+pub const TaskPermissionRequest = product_task.ApprovalRequest;
 
 pub const TaskWorkspaceRequest = union(enum) {
     manual: struct {
@@ -2051,7 +2047,6 @@ pub const Runtime = struct {
     assembling_snapshot: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     projection_history_epoch: u64 = 1,
     account_credentials: ?account_contract.AccessTokenProjection = null,
-    default_approval_mode: ApprovalMode = .auto_review,
     account_projection: account_projection.Projection,
     execution_generations: execution_state.Generations = .{},
     custom_providers: models_aggregate.Runtime,
@@ -4759,11 +4754,7 @@ pub const Runtime = struct {
         };
         var granted_skill_ids: std.ArrayList([]const u8) = .empty;
         errdefer granted_skill_ids.deinit(self.allocator);
-        for (authority.snapshot.skills) |skill|
-            if (skill.enabled) try granted_skill_ids.append(
-                self.allocator,
-                skill.skill_id,
-            );
+        try catalog_snapshot.grantsFor(authority.snapshot, self.allocator, &granted_skill_ids);
         return .{
             .snapshot = authority.snapshot,
             .lease = authority.lease,
@@ -5044,10 +5035,7 @@ pub const Runtime = struct {
         self.updateBoundSkillWorkspace(workspace);
         self.bumpRevision();
         defer self.reapTaskInputResources();
-        if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, .{
-            .context = self,
-            .release_fn = releaseTaskRuntimeSession,
-        })) {
+        if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, self.taskRuntimeOperationEffects())) {
             self.workspace.failRemovalStart(workspace_id);
             const restored = self.workspace.facts(workspace_id) orelse unreachable;
             self.updateBoundSkillWorkspace(restored);
@@ -5143,12 +5131,7 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        const remembered_mode: ?ApprovalMode = switch (permission) {
-            .interactive => |mode| mode orelse self.default_approval_mode,
-            .noninteractive => null,
-        };
-        const previous_default_mode = self.default_approval_mode;
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
         errdefer prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
@@ -5159,8 +5142,6 @@ pub const Runtime = struct {
             .workspace => workspace_id,
         };
         _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
-        if (remembered_mode) |mode| self.default_approval_mode = mode;
-        errdefer self.default_approval_mode = previous_default_mode;
         try self.history_writer.commitBestEffort();
         const task_id = prepared.complete(self);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
@@ -5275,7 +5256,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false, .handoff);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -5308,6 +5289,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
+        entry: task_runtime.CreateEntry,
     ) Error!PreparedTaskCreate {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -5323,19 +5305,26 @@ pub const Runtime = struct {
         };
         var catalog_lease: ?*lifecycle.CatalogLease = null;
         const authority = if (self.skill.hasWorkspace(workspace_view.id)) try self.skill.workspaceCatalogAuthority(workspace_view.id, workspace_view.epoch) else .uninitialized;
+        const current: ?*const CatalogSnapshot = switch (authority) {
+            .ready, .degraded => |binding| binding.snapshot,
+            .loading, .uninitialized, .unavailable => null,
+        };
+        try catalog_snapshot.expectCatalog(
+            switch (authority) {
+                .ready => .ready,
+                .degraded => .degraded,
+                .loading => .loading,
+                .uninitialized => .uninitialized,
+                .unavailable => .unavailable,
+            },
+            if (current) |snapshot| snapshot.revision else "",
+            if (current) |snapshot| snapshot.selection_revision else null,
+            expected_skill_catalog_revision,
+            expected_skill_selection_revision,
+        );
         switch (authority) {
             .ready, .degraded => |binding| {
-                const current = binding.snapshot;
-                if (expected_skill_catalog_revision) |expected|
-                    if (!std.mem.eql(u8, expected, current.revision))
-                        return error.StaleCatalog;
-                if ((expected_skill_catalog_revision == null) !=
-                    (expected_skill_selection_revision == null))
-                    return error.StaleCatalog;
-                if (expected_skill_selection_revision) |expected|
-                    if (expected != current.selection_revision)
-                        return error.StaleCatalog;
-                pinned_catalog = try current.clone(
+                pinned_catalog = try binding.snapshot.clone(
                     self.allocator,
                     catalogSnapshotLimits(self.limits),
                     self.historyByteLimit() - self.projection_bytes,
@@ -5343,21 +5332,11 @@ pub const Runtime = struct {
                 self.projection_bytes += pinned_catalog.?.projected_bytes;
                 catalog_lease = binding.lease;
             },
-            .loading => if (expected_skill_catalog_revision != null)
-                return error.CatalogLoading,
-            .uninitialized, .unavailable => if (expected_skill_catalog_revision != null)
-                return error.CatalogUnavailable,
+            .loading, .uninitialized, .unavailable => {},
         }
-        if (expected_skill_catalog_revision == null and
-            expected_skill_selection_revision != null)
-            return error.StaleCatalog;
         var granted_skill_ids: std.ArrayList([]const u8) = .empty;
         defer granted_skill_ids.deinit(self.allocator);
-        if (pinned_catalog) |*snapshot| for (snapshot.skills) |skill|
-            if (skill.enabled) try granted_skill_ids.append(
-                self.allocator,
-                skill.skill_id,
-            );
+        if (pinned_catalog) |*snapshot| try catalog_snapshot.grantsFor(snapshot, self.allocator, &granted_skill_ids);
         var source = (try resolveError(self.custom_providers.resolveModel(model_selection.target, model_selection.expected_source_generation, model_selection.expected_catalog_generation))) orelse return error.ExecutionUnavailable;
         defer source.deinit();
         const credential_generation = source.input().credential_generation;
@@ -5366,14 +5345,6 @@ pub const Runtime = struct {
         defer execution.deinit();
         const execution_input = execution.input();
         try self.prepareTaskCredential(execution_input.projectedKey());
-        const permission_profile: PermissionProfile = switch (permission) {
-            .interactive => |mode| (mode orelse self.default_approval_mode).profile(),
-            .noninteractive => |mode| mode.profile(),
-        };
-        const permission_interaction: PermissionInteraction = switch (permission) {
-            .interactive => .interactive,
-            .noninteractive => .noninteractive,
-        };
         var order_preparation = if (workspace_view.kind == .manual)
             try self.workspace.prepareOrder(workspace_view.id)
         else
@@ -5385,9 +5356,8 @@ pub const Runtime = struct {
             .preparation = &order_preparation,
         };
         const mcp_admission = try self.taskMcpTarget();
-        var mcp_authority = taskMcpAuthorityFor(mcp_admission);
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
-        var task_input: task_runtime.CreateTaskInput = .{
+        const task_input: task_runtime.CreateTaskInput = .{
             .agent_runtime = self.agent_runtime.*,
             .durable_budget = durable_budget,
             .execution = execution_input,
@@ -5396,12 +5366,8 @@ pub const Runtime = struct {
             .model_ref = model_selection.target,
             .source_generation = model_selection.expected_source_generation,
             .credential_generation = credential_generation,
-            .permission_profile = permission_profile,
-            .permission_review_delegated = switch (permission) {
-                .interactive => |mode| (mode orelse self.default_approval_mode) == .auto_review,
-                .noninteractive => |mode| mode == .auto_review,
-            },
-            .permission_interaction = permission_interaction,
+            .approval = permission,
+            .entry = entry,
             .workspace_id = workspace_id,
             .workspace_epoch = workspace_view.epoch,
             .workspace_root = workspace_view.canonical_root,
@@ -5413,8 +5379,12 @@ pub const Runtime = struct {
             .skill_catalog = catalog_lease,
             .granted_skill_ids = granted_skill_ids.items,
             .mcp_selection = mcp_admission.selection,
-            .mcp_authority = mcp_authority,
+            .mcp_authority = taskMcpAuthorityFor(mcp_admission),
             .mcp_digest = mcp_admission.digest,
+            .empty_mcp_digest = mcp_runtime.emptyMembershipDigest(),
+            .idle_release_open = self.history_writer.gate(.checkpoint_detach) == .open and self.checkpoint_store != null and
+                self.checkpoint_store_health.load(.acquire) == .ready,
+            .close_notifier = self.taskRuntimeOperationEffects().worker.notifier,
             .pinned_catalog = &pinned_catalog,
             .max_workspace_bytes = self.limits.max_workspace_bytes,
             .max_title_bytes = self.limits.max_task_title_bytes,
@@ -5435,26 +5405,16 @@ pub const Runtime = struct {
         const task_id = self.task_runtime.next_task_id;
         if (self.mcp) |*mcp| try mcp.retainTaskReference(task_id, task_input.mcp_selection);
         errdefer if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
-        const prepared = self.task_runtime.openTask(task_input) catch |err| switch (err) {
-            error.SessionCapacity => return self.sessionPressureError(null),
-            error.McpNotRefreshed, error.InvalidMcpSelection, error.StaleMcpSelection => retry: {
-                // Only an MCP-bearing candidate may lose its optional
-                // authority. A malformed null create is not recoverable here.
-                if (task_input.mcp_selection == null) return err;
-                self.recoverExpiredMcpCatalogNoFail();
-                if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
-                mcp_authority = .unavailable;
-                task_input.mcp_selection = null;
-                task_input.mcp_authority = mcp_authority;
-                task_input.mcp_digest = mcp_runtime.emptyMembershipDigest();
-                break :retry self.task_runtime.openTask(task_input) catch |retry_err| switch (retry_err) {
-                    error.SessionCapacity => return self.sessionPressureError(null),
-                    else => return retry_err,
-                };
-            },
-            else => return err,
-        };
-        return .{ .task = prepared, .order = order_preparation };
+        // Task decides what the create admits; Control executes what it
+        // reports, whether the create succeeded or not.
+        var report: task_runtime.CreateReport = .{};
+        const opened = self.task_runtime.openTask(task_input, &report);
+        if (report.mcp_dropped) {
+            self.recoverExpiredMcpCatalogNoFail();
+            if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
+        }
+        if (report.session_release_started) self.bumpRevision();
+        return .{ .task = try opened, .order = order_preparation };
     }
 
     fn createAutomaticTask(
@@ -5469,15 +5429,9 @@ pub const Runtime = struct {
         try self.validateNewTaskModelAdmission(model_selection);
         if ((expected_skill_catalog_revision == null) != (expected_skill_selection_revision == null))
             return error.StaleCatalog;
-        const personal_revision = if (expected_skill_catalog_revision) |expected| blk: {
+        const personal_revision = if (expected_skill_catalog_revision != null) blk: {
             const personal = self.skill.personalCatalogProjection();
-            switch (personal.availability) {
-                .ready, .degraded => {},
-                .loading => return error.CatalogLoading,
-                .uninitialized, .unavailable => return error.CatalogUnavailable,
-            }
-            if (!std.mem.eql(u8, personal.revision, expected) or personal.selection_revision != expected_skill_selection_revision)
-                return error.StaleCatalog;
+            try catalog_snapshot.expectCatalog(personal.availability, personal.revision, personal.selection_revision, expected_skill_catalog_revision, expected_skill_selection_revision);
             break :blk try self.allocator.dupe(u8, personal.revision);
         } else null;
         errdefer if (personal_revision) |revision| self.allocator.free(revision);
@@ -5510,7 +5464,7 @@ pub const Runtime = struct {
         // The catalog generation the due-time judgment admitted, under the
         // Task's own admission.
         const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true);
+        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true, .schedule);
         var task_live = true;
         errdefer if (task_live) task.rollback(self);
         self.workspace.setAutomaticOwner(workspace.id, task.id());
@@ -5564,27 +5518,10 @@ pub const Runtime = struct {
         };
     }
 
-    fn releaseIdleTaskSession(self: *Runtime, except_task_id: ?u64) Error!bool {
-        if (self.history_writer.gate(.checkpoint_detach) != .open or self.checkpoint_store == null or
-            self.checkpoint_store_health.load(.acquire) != .ready) return false;
-        return self.task_runtime.releaseIdleSession(except_task_id, self.taskRuntimeOperationEffects().worker.notifier);
-    }
-
-    /// Only a Task still owning a live/closing Session can block capacity.
+    /// The Task whose failed Session close blocks capacity, for the Bridge
+    /// to name with `SessionReleaseFailed`.
     pub fn sessionReleaseFailureTaskId(self: *const Runtime) ?u64 {
         return self.task_runtime.sessionCloseBlockers().close_failed;
-    }
-
-    fn sessionPressureError(self: *Runtime, except_task_id: ?u64) Error {
-        const started = self.releaseIdleTaskSession(except_task_id) catch |err| return err;
-        if (started) {
-            self.bumpRevision();
-            return error.SessionReleasing;
-        }
-        const blockers = self.task_runtime.sessionCloseBlockers();
-        if (blockers.closing != null) return error.SessionReleasing;
-        if (blockers.close_failed != null) return error.SessionReleaseFailed;
-        return error.SessionCapacity;
     }
 
     /// The capability filters a restore takes from what its Session
@@ -6823,16 +6760,13 @@ pub const Runtime = struct {
             }
         }
 
-        const deletion = self.task_runtime.syncDeletions(
-            self.checkpoint_store_health.load(.acquire) != .unavailable,
-            self.taskRuntimeDeletionEffects(),
-        );
+        const deletion = task_driver.driveDeletions(self);
         if (requested or deletion.changed) self.bumpRevision();
-        if (deletion.failed_task_id == task_id) {
-            if (deletion.failed_commit == .outcome_unknown)
+        if (deletion.failed) |failure| if (failure.task_id == task_id) {
+            if (failure.write == .outcome_unknown)
                 return error.TaskPersistenceOutcomeUnknown;
             return error.TaskPersistenceFailed;
-        }
+        };
     }
 
     pub fn currentRevision(self: *const Runtime) u64 {
@@ -6877,11 +6811,11 @@ pub const Runtime = struct {
     }
 
     pub fn defaultPermissionProfile(self: *const Runtime) PermissionProfile {
-        return self.default_approval_mode.profile();
+        return self.defaultApprovalMode().profile();
     }
 
     pub fn defaultApprovalMode(self: *const Runtime) ApprovalMode {
-        return self.default_approval_mode;
+        return self.task_runtime.defaultApprovalMode();
     }
 
     pub fn taskApprovalMode(self: *Runtime, task_id: u64) Error!ApprovalMode {
@@ -8012,8 +7946,8 @@ pub const Runtime = struct {
         else
             writer.writeAll("[]") catch return error.SnapshotTooLarge;
         writer.print(",\"defaultProfile\":\"{s}\",\"availableModes\":[\"manual\",\"auto_review\",\"full_access\"],\"defaultMode\":\"{s}\"}},\"account\":", .{
-            @tagName(self.default_approval_mode.profile()),
-            @tagName(self.default_approval_mode),
+            @tagName(self.defaultApprovalMode().profile()),
+            @tagName(self.defaultApprovalMode()),
         }) catch return error.SnapshotTooLarge;
         try self.writeAccount(writer, text);
         writer.writeAll(",\"updates\":") catch return error.SnapshotTooLarge;
@@ -8881,7 +8815,7 @@ pub const Runtime = struct {
         // Defaults are a preference, not history; an unreadable value falls
         // back instead of discarding every restorable record.
         const defaults = task_persistence.recoveredDefaults(recovered.value);
-        self.default_approval_mode = defaults.mode;
+        self.task_runtime.restoreApprovalDefault(defaults.mode);
         recovered.degraded = recovered.degraded or defaults.degraded;
         for (recovered.value.failures) |failure|
             try self.recordTaskFailure(failure.task_id, failure.recent_order, failure.reason);
@@ -9090,8 +9024,8 @@ pub const Runtime = struct {
                 .retained = task_frames.retained,
             },
             .state = .{
-                .default_permission_profile = @tagName(self.default_approval_mode.profile()),
-                .default_approval_mode = @tagName(self.default_approval_mode),
+                .default_permission_profile = @tagName(ApprovalMode.profile(task_frames.default_approval_mode)),
+                .default_approval_mode = @tagName(task_frames.default_approval_mode),
                 .next_workspace_id = identity.next_id,
                 .next_workspace_recent_order = identity.next_recent_order,
                 .next_task_id = task_frames.next_task_id,
@@ -9224,29 +9158,16 @@ pub const Runtime = struct {
         };
     }
 
-    fn releaseTaskRuntimeSession(
-        context: *anyopaque,
-        task_id: u64,
-    ) task_runtime.SessionReleaseOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const started = self.task_runtime.beginDetach(
-            task_id,
-            self.taskRuntimeOperationEffects(),
-        ) catch return .failed;
-        return if (started) .started else .unchanged;
-    }
-
-    fn commitTaskRuntimeWithoutTask(
-        context: *anyopaque,
-        workspace_id: u64,
-    ) error{TaskBusy}!task_runtime.DurableCommit {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// `commit_removal`, for the execution table: the required history
+    /// write without a deleting Task's record, with its Automatic Workspace
+    /// and that Workspace's Skill registration when the write committed.
+    pub fn commitTaskRemoval(self: *Runtime, workspace_id: u64) task_runtime.protocol.RemovalResult {
         var removed_workspace = self.workspace.takeAutomatic(workspace_id);
-        const outcome: task_runtime.DurableCommit = outcome: {
+        const outcome: task_runtime.protocol.RemovalResult = outcome: {
             self.history_writer.commitIfConfigured(.required) catch |err| break :outcome switch (err) {
                 error.TaskBusy => {
                     if (removed_workspace) |*removed| self.workspace.rollbackAutomatic(removed);
-                    return error.TaskBusy;
+                    return .writer_busy;
                 },
                 error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
                 else => .failed,
@@ -9268,51 +9189,31 @@ pub const Runtime = struct {
                 if (removed_workspace) |*removed|
                     self.workspace.rollbackAutomatic(removed);
             },
+            .writer_busy => unreachable,
         }
         return outcome;
     }
 
-    fn deleteTaskRuntimeCheckpointTask(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.checkpoint_store) |store| store.deleteTask(task_id);
-    }
-
-    fn deleteTaskRuntimeFileChanges(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.file_change_store) |store| store.deleteTask(task_id);
-    }
-
-    fn deleteTaskRuntimeAttachments(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.attachments.deleteTaskFiles(task_id);
-    }
-
-    fn taskResourcesQuiescent(context: *anyopaque, task_id: u64, workspace_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const workspace = self.workspace.facts(workspace_id) orelse return false;
-        return (workspace.kind != .automatic or !self.skill.hasWorkspaceJob(workspace_id)) and
-            (if (self.file_change_lane) |lane| !lane.hasTaskJob(task_id) else true);
-    }
-
-    fn taskRecordDeleted(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// Leaf effect `task_removed`: what other owners held for a deleted Task.
+    pub fn releaseRemovedTask(self: *Runtime, task_id: u64) void {
         if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
         // The history no longer has the Task, so nothing reaches its draft.
         if (self.drafts_port) |port| port.remove_task_fn(port.context, task_id);
     }
 
-    pub fn taskRuntimeDeletionEffects(self: *Runtime) task_runtime.DeletionEffects {
-        return .{
-            .context = self,
-            .release_session_fn = releaseTaskRuntimeSession,
-            .commit_without_task_fn = commitTaskRuntimeWithoutTask,
-            .resources_quiescent_fn = taskResourcesQuiescent,
-            .task_deleted_fn = taskRecordDeleted,
-            .delete_checkpoint_task_fn = deleteTaskRuntimeCheckpointTask,
-            .delete_file_change_task_fn = deleteTaskRuntimeFileChanges,
-            .delete_attachment_task_fn = deleteTaskRuntimeAttachments,
-            .release = self.taskRuntimeReleaseEffects(),
-        };
+    /// Leaf effect `delete_task_storage`: the deleted Task's blobs.
+    pub fn deleteRemovedTaskStorage(self: *Runtime, task_id: u64) void {
+        if (self.checkpoint_store) |store| store.deleteTask(task_id);
+        if (self.file_change_store) |store| store.deleteTask(task_id);
+        self.attachments.deleteTaskFiles(task_id);
+    }
+
+    /// What a deletion waits on outside Task: the catalog job of its
+    /// Automatic Workspace and the file change lane's jobs for it.
+    pub fn taskRemovalQuiescent(self: *const Runtime, task_id: u64, workspace_id: u64) bool {
+        const workspace = self.workspace.facts(workspace_id) orelse return false;
+        return (workspace.kind != .automatic or !self.skill.hasWorkspaceJob(workspace_id)) and
+            (if (self.file_change_lane) |lane| !lane.hasTaskJob(task_id) else true);
     }
 
     fn cancelTaskRuntimeExecutor(context: *anyopaque, identity: *anyopaque) bool {
@@ -9510,9 +9411,10 @@ pub const Runtime = struct {
         };
     }
 
-    fn redactTaskRuntimeProducts(context: *anyopaque, credential: []const u8) void {
+    // guard: owner-callback
+    fn retireTaskRuntimeCredentialOutside(context: *anyopaque, credential: []const u8, scrubbed: task_runtime.protocol.CredentialsScrubbed) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        self.retireProjectionCredential(credential);
+        self.retireCredentialOutsideTask(credential, scrubbed);
     }
 
     // guard: owner-callback
@@ -9526,15 +9428,17 @@ pub const Runtime = struct {
         return .{
             .context = self,
             .prepare_credential_release_fn = prepareTaskRuntimeCredentialRelease,
-            .redact_all_fn = redactTaskRuntimeProducts,
+            .retire_outside_task_fn = retireTaskRuntimeCredentialOutside,
             .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
             .discard_retry_attachment_fn = discardRetryAttachment,
+            .redaction = self.taskRedactionEffects(),
         };
     }
 
+    // guard: owner-callback
     fn prepareTaskRuntimeCredentialRelease(context: *anyopaque, credential: []const u8) bool {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        defer self.publishScheduleChangesNoFail();
+        defer self.publishScheduleChangesOutsideTask();
         return self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
     }
 
@@ -9727,18 +9631,23 @@ pub const Runtime = struct {
         self.syncHistoryCredentials(&.{}, null);
     }
 
+    /// Every projection is scrubbed of Account's tokens: outside Task as
+    /// Account's walk visits each one, then every Task scrubs itself on its
+    /// own walk over the same tokens.
     fn scrubAccountTokens(self: *Runtime, source: account_contract.AccessTokenProjection) bool {
         const Scrub = struct {
             control: *Runtime,
             rewrote: bool = false,
-            fn scrubAccountToken(context: *anyopaque, token: []const u8) std.mem.Allocator.Error!void {
+            fn scrubOutsideTask(context: *anyopaque, token: []const u8) std.mem.Allocator.Error!void {
                 const scrub: *@This() = @ptrCast(@alignCast(context));
-                scrub.rewrote = scrub.control.redactAllProductProjectionsNoFail(token) or scrub.rewrote;
+                scrub.rewrote = scrub.control.redactProductProjectionsOutsideTaskNoFail(token) or scrub.rewrote;
             }
         };
         var scrub: Scrub = .{ .control = self };
-        source.visit(&scrub, Scrub.scrubAccountToken) catch unreachable;
-        return scrub.rewrote;
+        source.visit(&scrub, Scrub.scrubOutsideTask) catch unreachable;
+        const tasks = self.task_runtime.noteCredentialsLearned(.{ .source = .{ .context = source.context, .visit_fn = source.visit_fn } }, self.taskRedactionEffects());
+        if (tasks.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        return scrub.rewrote or tasks.rewrote;
     }
 
     /// The credentials Host owners hold, which the projection masks and
@@ -9763,33 +9672,85 @@ pub const Runtime = struct {
             control: *Runtime,
             admitted: bool = false,
             unknown: bool = false,
+            /// Whether retiring a key rewrote a projection outside Task.
+            retired_rewrote: bool = false,
+            /// Copies of the keys the walk admitted and retired: Models lends
+            /// each only for its callback, and every Task scrubs itself of
+            /// them once the walk is over, on Control's own stack.
+            learned: std.ArrayList([]u8) = .empty,
+            retired: std.ArrayList([]u8) = .empty,
+
+            /// False when no copy can be made: the key is refused or held
+            /// for now, as when Schedule cannot scrub it.
+            fn keep(batch: *@This(), list: *std.ArrayList([]u8), value: []const u8) bool {
+                const allocator = batch.control.allocator;
+                const copy = allocator.dupe(u8, value) catch return false;
+                list.append(allocator, copy) catch {
+                    std.crypto.secureZero(u8, copy);
+                    allocator.free(copy);
+                    return false;
+                };
+                return true;
+            }
+
+            fn forgetLast(batch: *@This(), list: *std.ArrayList([]u8)) void {
+                const copy = list.pop().?;
+                std.crypto.secureZero(u8, copy);
+                batch.control.allocator.free(copy);
+            }
+
+            fn deinit(batch: *@This()) void {
+                for ([_]*std.ArrayList([]u8){ &batch.learned, &batch.retired }) |list| {
+                    for (list.items) |copy| {
+                        std.crypto.secureZero(u8, copy);
+                        batch.control.allocator.free(copy);
+                    }
+                    list.deinit(batch.control.allocator);
+                }
+            }
 
             // The same steps as any credential learned
-            // (`registerProjectionCredential`), with what was shown revoked
-            // and the history store told once for the batch.
+            // (`registerProjectionCredential`); every Task scrubs itself
+            // after the walk, what was shown is revoked and the history
+            // store told once for the batch.
             fn admitProviderKey(context: *anyopaque, value: []const u8) bool {
                 const batch: *@This() = @ptrCast(@alignCast(context));
                 const control = batch.control;
-                _ = control.schedule.prepareCredentialRedaction(value, control.scheduleRedaction()) catch return false;
+                if (!batch.keep(&batch.learned, value)) return false;
+                _ = control.schedule.prepareCredentialRedaction(value, control.scheduleRedaction()) catch {
+                    batch.forgetLast(&batch.learned);
+                    return false;
+                };
                 if (control.registerProjectionCredential(value)) batch.unknown = true;
-                _ = control.scrubTasksOfCredentials(&.{value});
                 batch.admitted = true;
                 return true;
             }
 
-            fn retire(context: *anyopaque, value: []const u8) bool {
-                const control = @as(*@This(), @ptrCast(@alignCast(context))).control;
+            fn retireProviderKey(context: *anyopaque, value: []const u8) bool {
+                const batch: *@This() = @ptrCast(@alignCast(context));
+                const control = batch.control;
                 // Nothing is shown after shutdown; a Task's copy is released
                 // with the Task.
                 if (control.shutting_down or control.task_runtime.retainsCredential(value)) return true;
-                if (!control.schedule.prepareCredentialRelease(value, control.scheduleRedaction())) return false;
-                control.retireProjectionCredential(value);
+                if (!batch.keep(&batch.retired, value)) return false;
+                if (!control.schedule.prepareCredentialRelease(value, control.scheduleRedaction())) {
+                    batch.forgetLast(&batch.retired);
+                    return false;
+                }
+                if (value.len != 0) batch.retired_rewrote = control.redactProductProjectionsOutsideTaskNoFail(value) or batch.retired_rewrote;
                 return true;
             }
         };
         var batch: Batch = .{ .control = self };
-        self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admitProviderKey, .retire_fn = Batch.retire });
+        defer batch.deinit();
+        self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admitProviderKey, .retire_fn = Batch.retireProviderKey });
+        if (batch.retired.items.len != 0) {
+            const tasks = self.scrubTasksOfCredentials(batch.retired.items);
+            if (tasks or batch.retired_rewrote) self.invalidateProjectionSecurity();
+            self.syncHistoryCredentials(&.{}, null);
+        }
         if (!batch.admitted) return;
+        _ = self.scrubTasksOfCredentials(batch.learned.items);
         if (batch.unknown) self.invalidateProjectionSecurity();
         self.syncHistoryCredentials(&.{}, null);
     }
@@ -9867,7 +9828,7 @@ pub const Runtime = struct {
 
     /// Step 2: every Task. True when a projection was rewritten.
     fn scrubTasksOfCredentials(self: *Runtime, credentials: []const []const u8) bool {
-        const scrubbed = self.task_runtime.noteCredentialsLearned(credentials, self.taskRedactionEffects());
+        const scrubbed = self.task_runtime.noteCredentialsLearned(.{ .values = credentials }, self.taskRedactionEffects());
         if (scrubbed.history_write_failed) self.history_writer.markWriteFailed(.unknown);
         return scrubbed.rewrote;
     }
@@ -9899,6 +9860,32 @@ pub const Runtime = struct {
         if (credentials.len == 0) return;
         self.task_driver.schedule_changed = true;
         if (self.finishLearningCredentials(credentials)) self.bumpRevision();
+    }
+
+    /// A credential Task let go, scrubbed from every Task by Task itself:
+    /// the rest of the retirement, outside Task.
+    fn retireCredentialOutsideTask(self: *Runtime, credential: []const u8, scrubbed: task_runtime.protocol.CredentialsScrubbed) void {
+        if (credential.len == 0) return;
+        if (scrubbed.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        if (self.redactProductProjectionsOutsideTaskNoFail(credential) or scrubbed.rewrote) self.invalidateProjectionSecurity();
+        self.syncHistoryCredentials(&.{}, credential.ptr);
+    }
+
+    /// `retire_credential`, for the execution table: Schedule prepares to
+    /// let the credential go, then every projection outside Task is
+    /// scrubbed. A Schedule change is published when the driver's pass ends.
+    pub fn retireTaskCredentialOutside(self: *Runtime, credential: []const u8) task_runtime.protocol.RetirementResult {
+        const prepared = self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
+        self.task_driver.schedule_changed = true;
+        if (!prepared) return .deferred;
+        return .{ .scrubbed_outside_task = .{ .rewrote = credential.len != 0 and self.redactProductProjectionsOutsideTaskNoFail(credential) } };
+    }
+
+    /// Leaf effect `credential_retired`: Task scrubbed and released it.
+    pub fn finishCredentialRetirement(self: *Runtime, retired: task_runtime.protocol.CredentialRetired) void {
+        if (retired.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        if (retired.rewrote) self.invalidateProjectionSecurity();
+        self.syncHistoryCredentials(&.{}, null);
     }
 
     /// What was shown was masked by more than will be known from here on, so
@@ -9934,7 +9921,7 @@ pub const Runtime = struct {
         self.task_runtime.visitExecutionCredentials(&collected, Collection.visit) catch {
             complete = false;
         };
-        const status = self.task_persistence.credentials(collected.values.items, complete, .{ .context = self, .apply_fn = scrubPreservedHistory });
+        const status = self.task_persistence.credentials(collected.values.items, complete, .{ .context = &self.task_runtime, .apply_fn = task_runtime.scrubPreservedHistory });
         self.task_persistence.security_epoch = status.epoch;
         // A write or readback holds the store: it runs this maintenance
         // before it releases, and the next sync reads what it found.
@@ -10379,12 +10366,6 @@ pub const Runtime = struct {
         return self.task_runtime.containsExecutionCredential(value);
     }
 
-    fn scrubPreservedHistory(context: ?*anyopaque, credential: []const u8) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context.?));
-        self.task_runtime.redactPreservedHistory(credential) catch return false;
-        return true;
-    }
-
     pub fn containsKnownHistoryCredential(self: *Runtime, state: task_persistence.StateWire, preserved: task_persistence.PreservedFrames) bool {
         var credentials: ProjectionCredentials = .{ .allocator = self.allocator };
         defer credentials.deinit();
@@ -10675,11 +10656,12 @@ pub const Runtime = struct {
     }
 
     pub fn retireQuiescentCredentials(self: *Runtime) void {
-        self.task_runtime.retireQuiescentCredentials(self.taskRuntimeReleaseEffects(), taskHasPendingReview);
+        task_driver.driveRetirements(self);
     }
 
-    fn taskHasPendingReview(context: *anyopaque, task_id: u64) bool {
-        const self: *const Runtime = @ptrCast(@alignCast(context));
+    /// A permission review of the Task is in the job pool: what it borrows
+    /// stays held.
+    pub fn taskPermissionReviewPending(self: *const Runtime, task_id: u64) bool {
         for (self.permission_jobs) |entry| if (entry) |job| {
             if (job.prepared.identity.task_id == task_id) return true;
         };
@@ -10852,6 +10834,20 @@ pub const Runtime = struct {
             .context = self,
             .set_background_available_fn = controlSetScheduleBackgroundAvailable,
         };
+    }
+
+    /// A Schedule change from inside another owner's transition (a release
+    /// leaf Task is lent): published now, and Task's plan dues refreshed
+    /// when the driver's pass ends.
+    fn publishScheduleChangesOutsideTask(self: *Runtime) void {
+        if (!self.schedule.takeChanged()) return;
+        self.task_driver.plan_dues_stale = true;
+        self.bumpRevision();
+    }
+
+    /// Task's waiting cards take the plan due times Schedule answers now.
+    pub fn refreshTaskPlanDues(self: *Runtime) void {
+        _ = self.task_runtime.notePlanDues(self.collectPlanDues(self.scheduleAuthority().binding()));
     }
 
     pub fn publishScheduleChangesNoFail(self: *Runtime) void {
@@ -18157,6 +18153,47 @@ test "a configured Custom Provider key is known from the moment it is stored" {
     try std.testing.expect(control.submitCustomProviderCommand(.{ .remove = .{ .source_id = removed.id, .expected_provider_revision = removed.provider_revision } }).accepted);
     try std.testing.expect(!control.containsKnownCredential("first-configured-key-0001"));
     try std.testing.expect(control.containsKnownCredential("second-configured-key-02"));
+}
+
+test "Product ownership: a quiescent Task's retired credential leaves the Workspace and Schedule projections before its release (S8)" {
+    // Schedule's refusal to let it go is pinned in Task's own test: here the
+    // credential is known, so Schedule's reconcile has already masked its
+    // in-memory store and its release preparation has nothing to refuse.
+    var fixture: MetaskScheduleFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.loadCatalog("token-a");
+    const control = &fixture.control;
+    const retiring = "rotated-key-01";
+    // Shown in a Schedule definition before anyone knew it.
+    const id = try control.createScheduledTask(.{
+        .title = "Review current work",
+        .model_selection = try TestSupport.fixtureModelSelection(control),
+        .approval_mode = .manual,
+        .input = "Use rotated-key-01 here",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    // The Task takes it, then retires it for the next one.
+    try TestSupport.installFixtureCredential(control, retiring);
+    try TestSupport.installFixtureCredential(control, "rotated-key-02");
+    // Shown in the Workspace projection too.
+    product_workspace.testing.overwriteProjectedRoot(&control.workspace, 1, retiring);
+    try std.testing.expect(control.containsKnownCredential(retiring));
+    // The Task's Run ends and its events drain: nothing borrows the retired
+    // credentials, and the lifecycle pass retires them.
+    const task = control.testTaskSlots()[0].?;
+    const run = &task.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    task.runtime.active_operation = .none;
+    task.runtime.active_run_id = 0;
+    finalizeTestTerminalEvents(control);
+    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.retired_credentials.items.len);
+    try std.testing.expect(!control.containsKnownCredential(retiring));
+    try std.testing.expect(control.containsKnownCredential("rotated-key-02"));
+    const workspace_projection = product_workspace.testing.projectedRoot(&control.workspace, 1);
+    try std.testing.expect(workspace_projection.redacted);
+    try std.testing.expect(std.mem.indexOf(u8, workspace_projection.value, retiring) == null);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.stored(id).input, retiring) == null);
 }
 
 test "a configured key joining scrubs the durable Schedule store" {

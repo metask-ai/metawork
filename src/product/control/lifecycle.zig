@@ -103,10 +103,7 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
         changed = self.task_runtime.settleScheduledContinuation(task_id, scheduleContinuationConfirmation(&self.schedule, task_id)) or changed;
     }
     if (durable_changed) self.history_writer.noteDurableChange();
-    if (self.task_runtime.syncDeletions(
-        self.checkpoint_store_health.load(.acquire) != .unavailable,
-        self.taskRuntimeDeletionEffects(),
-    ).changed) changed = true;
+    if (task_driver.driveDeletions(self).changed) changed = true;
     const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
         !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
     if (!self.shutting_down and (timer_elapsed or schedule_was_waiting)) {

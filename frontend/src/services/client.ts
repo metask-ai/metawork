@@ -37,7 +37,6 @@ import {
   type WireNewDraft,
 } from "../contracts/drafts.ts";
 import {
-  decodeRunProcessPage,
   decodeFileActionResult,
   decodeFileActionCancel,
   decodeSendInputResult,
@@ -53,16 +52,11 @@ import type {
   HostSignal,
   FileAction,
   FileActionState,
-  RunProcessPage,
   ViewScope,
   ApprovalMode,
   NewTaskModelSelectionIntent,
   TaskRunInput,
   TaskWorkspaceIntent,
-  AttachmentThumbnailResult,
-  FilePreview,
-  FilePreviewLoadOptions,
-  MediaTarget,
   NotificationTextRegistration,
   InboxConversationPage,
   InboxTaskDetail,
@@ -93,27 +87,21 @@ import {
   decodeRendererBridgeConnect,
   decodeRevisionNotification,
   decodeTaskCreateResult,
-  decodeTaskCompactResult,
   decodeTaskRestoreResult,
   decodeTaskRunResult,
-  decodeTaskModelSelectionResult,
-  decodeAttachmentReleaseResult,
-  decodeAttachmentAddBegin,
-  decodeAttachmentAddAcceptance,
-  decodeAttachmentAddResult,
-  decodeAttachmentCancelResult,
   decodeExternalLinkOpenResult,
 } from "../contracts/decode-contracts.ts";
 import { RendererBridgeContractError } from "../contracts/contract-error.ts";
 import { ViewCache } from "./snapshot/view-cache.ts";
 import { fetchAppSnapshot } from "./snapshot/snapshot-client.ts";
-import { AttachmentAddOperation } from "./attachment-receive.ts";
 import { BridgeCommandTimeoutError } from "./command-timeout.ts";
 import { AccountRequests } from "./requests/account.ts";
+import { AttachmentRequests } from "./requests/attachments.ts";
 import { FileRequests } from "./requests/files.ts";
 import { OutputRequests } from "./requests/outputs.ts";
 import { InstructionRequests } from "./requests/instructions.ts";
 import { McpRequests } from "./requests/mcp.ts";
+import { MediaRequests } from "./requests/media.ts";
 import { ModelRequests } from "./requests/models.ts";
 import { OfficeRequests } from "./requests/office.ts";
 import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
@@ -205,6 +193,18 @@ export class BridgeClient {
   readonly outputs = new OutputRequests((command, request, operation, signal) =>
     this.fileOperation(command, request, operation, signal),
   );
+  /**
+   * The `metawork.attachments` requests: adds on this connection's attachment
+   * input and its batch identities, which the client counts.
+   */
+  readonly attachments = new AttachmentRequests({
+    invoke: (command, payload) => this.invoke(command, payload),
+    invokeUntimed: (command, payload) => this.bridge().invoke(command, payload),
+    connection: () => this.attachmentConnection,
+    nextBatchId: () => this.nextAttachmentBatchId(),
+  });
+  /** The `metawork.media` requests, through the same preview resources. */
+  readonly media = new MediaRequests(this.previews);
   /** The `metawork.account` requests. */
   readonly account = new AccountRequests((command, payload) =>
     this.invoke(command, payload),
@@ -233,9 +233,13 @@ export class BridgeClient {
   readonly instructions = new InstructionRequests((command, payload) =>
     this.invoke(command, payload),
   );
-  /** The `metawork.tasks` requests that have moved out of client.ts. */
-  readonly tasks = new TaskRequests((command, payload) =>
-    this.invoke(command, payload),
+  /**
+   * The `metawork.tasks` requests that have moved out of client.ts. A Run
+   * process page takes this connection's identity and request count.
+   */
+  readonly tasks = new TaskRequests(
+    (command, payload) => this.invoke(command, payload),
+    () => this.nextRunProcessIdentity(),
   );
   /** The `metawork.workspaces` requests. */
   readonly workspaces = new WorkspaceRequests((command, payload, timeoutMs) =>
@@ -246,6 +250,23 @@ export class BridgeClient {
     (command, payload, timeoutMs) => this.invoke(command, payload, timeoutMs),
     () => this.attachmentConnection?.generation,
   );
+  /** The next attachment batch identity on this connection. */
+  private nextAttachmentBatchId() {
+    if (this.nextReceiveBatch > 18446744073709551615n)
+      throw new Error("Attachment batch identity exhausted");
+    return String(this.nextReceiveBatch++);
+  }
+  /** The identity of the next Run process page request on this connection. */
+  private nextRunProcessIdentity() {
+    const connection = this.attachmentConnection;
+    if (!connection) throw new Error("Host connection is unavailable");
+    if (this.nextRunProcessRequest > 18446744073709551615n)
+      throw new Error("Tool page request identity exhausted");
+    return {
+      generation: connection.generation,
+      requestId: String(this.nextRunProcessRequest++),
+    };
+  }
   constructor(options: BridgeClientOptions = {}) {
     this.bridgeOverride = options.bridge;
     this.commandTimeoutMs = options.commandTimeoutMs ?? defaultCommandTimeoutMs;
@@ -282,9 +303,6 @@ export class BridgeClient {
   onFileDrop(consume: (paths: string[]) => void) {
     if (this.attachmentConnection?.mode !== "native_paths") return () => {};
     return this.bridge().on("drop:files", ({ paths }) => consume(paths));
-  }
-  get attachmentInputMode() {
-    return this.attachmentConnection?.mode;
   }
   onAppRevision(
     consume: (revision: string, securityEpoch: string) => void,
@@ -804,56 +822,6 @@ export class BridgeClient {
       signal.removeEventListener("abort", cancel);
     }
   }
-  /**
-   * One page of a Run's Tool records after `afterOrder`, ending at
-   * `throughOrder` when given. The response must answer this connection and
-   * request; the caller compares its security epoch.
-   */
-  async readRunProcess(
-    taskId: string,
-    runId: string,
-    afterOrder: string,
-    throughOrder?: string,
-  ): Promise<RunProcessPage> {
-    const connection = this.attachmentConnection;
-    if (!connection) throw new Error("Host connection is unavailable");
-    if (this.nextRunProcessRequest > 18446744073709551615n)
-      throw new Error("Tool page request identity exhausted");
-    const key = {
-      generation: connection.generation,
-      requestId: String(this.nextRunProcessRequest++),
-    };
-    const page = decodeRunProcessPage(
-      await this.invoke(commands.readRunProcess, {
-        ...key,
-        taskId,
-        runId,
-        afterOrder,
-        ...(throughOrder === undefined ? {} : { throughOrder }),
-      }),
-      afterOrder,
-    );
-    if (page.generation !== key.generation || page.requestId !== key.requestId)
-      throw new RendererBridgeContractError(
-        "invalid_response",
-        "Tool page identity mismatch",
-      );
-    return page;
-  }
-  /// The viewer tier for a registered image, draft or sent.
-  previewAttachment(
-    target: MediaTarget,
-    options?: FilePreviewLoadOptions,
-  ): Promise<FilePreview> {
-    return this.previews.loadAttachment(target, options);
-  }
-  /// The thumbnail tier for a registered image, draft or sent.
-  attachmentThumbnail(
-    target: MediaTarget,
-    options?: FilePreviewLoadOptions,
-  ): Promise<AttachmentThumbnailResult> {
-    return this.previews.loadThumbnail(target, options);
-  }
   async ping() {
     return decodePingResponse(
       await this.invoke(commands.ping, {
@@ -940,76 +908,6 @@ export class BridgeClient {
       operationId,
     );
   }
-  /**
-   * Replaces one earlier message and reruns the conversation from it. The
-   * text is Product's own record of that input as the user edited it: Core
-   * stores a user message wrapped in the Host context block, so the message
-   * at a conversation position is not what MetaWork sent, and the Renderer
-   * never reads it back.
-   */
-  async editInput(
-    operationId: string,
-    taskId: string,
-    runId: string,
-    input: TaskRunInput,
-  ) {
-    return decodeSendInputResult(
-      await this.invoke(commands.editInput, {
-        operationId,
-        taskId,
-        runId,
-        input,
-      }),
-      taskId,
-      operationId,
-    );
-  }
-  async retryInput(
-    taskId: string,
-    originalOperationId: string,
-    operationId: string,
-  ) {
-    return decodeSendInputResult(
-      await this.invoke(commands.retryInput, {
-        taskId,
-        originalOperationId,
-        operationId,
-      }),
-      taskId,
-    );
-  }
-  async discardInputRetry(taskId: string, originalOperationId: string) {
-    const item = object(
-      await this.invoke(commands.discardInputRetry, {
-        taskId,
-        originalOperationId,
-      }),
-      "$",
-      ["discarded"],
-    );
-    if (typeof item.discarded !== "boolean")
-      throw new RendererBridgeContractError(
-        "invalid_response",
-        "Invalid input discard result",
-      );
-    return item.discarded;
-  }
-  async retrySessionClose(taskId: string, expectedBindingEpoch: string) {
-    const item = object(
-      await this.invoke(commands.retrySessionClose, {
-        taskId,
-        expectedBindingEpoch,
-      }),
-      "$",
-      ["accepted"],
-    );
-    if (typeof item.accepted !== "boolean")
-      throw new RendererBridgeContractError(
-        "invalid_response",
-        "Invalid Session close retry result",
-      );
-    return item.accepted;
-  }
   async stopTask(taskId: string) {
     const item = object(await this.invoke(commands.stop, { taskId }), "$", [
       "taskId",
@@ -1020,85 +918,6 @@ export class BridgeClient {
         "invalid_response",
         "Invalid task stop result",
       );
-  }
-  createAttachmentAdd(recover: () => Promise<void>, remainingFiles?: number) {
-    const connection = this.attachmentConnection;
-    if (!connection) throw new Error("Attachment input is unavailable");
-    if (this.nextReceiveBatch > 18446744073709551615n)
-      throw new Error("Attachment batch identity exhausted");
-    const key = {
-      generation: connection.generation,
-      batchId: String(this.nextReceiveBatch++),
-    };
-    return new AttachmentAddOperation(
-      {
-        begin: async (source) => {
-          if (
-            source.kind === "native_paths" &&
-            connection.mode !== "native_paths"
-          )
-            throw new Error("Attachment source does not match the connection");
-          return decodeAttachmentAddBegin(
-            await this.bridge().invoke(commands.beginAttachmentAdd, {
-              ...key,
-              ...(remainingFiles === undefined ? {} : { remainingFiles }),
-              source,
-            }),
-          );
-        },
-        append: async (fileIndex, offset, dataBase64) =>
-          decodeAttachmentAddAcceptance(
-            await this.invoke(commands.appendAttachmentAdd, {
-              ...key,
-              fileIndex,
-              offset,
-              dataBase64,
-            }),
-          ),
-        finish: async () =>
-          decodeAttachmentAddResult(
-            await this.bridge().invoke(commands.finishAttachmentAdd, key),
-          ),
-        cancel: async () =>
-          decodeAttachmentCancelResult(
-            await this.invoke(commands.cancelAttachmentAdd, key),
-          ),
-        recover,
-      },
-      connection.maxChunkBytes,
-    );
-  }
-  async releaseAttachment(token: string) {
-    return decodeAttachmentReleaseResult(
-      await this.invoke(commands.releaseAttachment, { token }),
-    );
-  }
-  async selectTaskModel(
-    taskId: string,
-    expectedSelectionRevision: string,
-    targetModelRef: {
-      sourceId: string;
-      modelId: string;
-    },
-    expectedSourceGeneration: string,
-    expectedCatalogGeneration: string,
-  ) {
-    return decodeTaskModelSelectionResult(
-      await this.invoke(commands.selectTaskModel, {
-        taskId,
-        expectedSelectionRevision,
-        targetModelRef,
-        expectedSourceGeneration,
-        expectedCatalogGeneration,
-      }),
-      taskId,
-    );
-  }
-  async compact(taskId: string, expectedBindingEpoch: string) {
-    return decodeTaskCompactResult(
-      await this.invoke(commands.compact, { taskId, expectedBindingEpoch }),
-      taskId,
-    );
   }
   async restoreTask(taskId: string, expectedBindingEpoch: string) {
     return decodeTaskRestoreResult(

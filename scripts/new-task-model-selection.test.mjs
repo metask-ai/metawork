@@ -9,8 +9,11 @@ import {
   newTaskModelSelectionState,
 } from "../frontend/src/stores/new-task-model-selection.ts";
 
-const appSource = readFileSync(
-  new URL("../frontend/src/app/App.tsx", import.meta.url),
+const composerSource = readFileSync(
+  new URL(
+    "../frontend/src/features/composer/TaskComposer.tsx",
+    import.meta.url,
+  ),
   "utf8",
 );
 
@@ -271,15 +274,15 @@ test("custom endpoints never infer brands from model ids and builtin presets kee
 
 test("the New task Composer consumes editable draft model state", () => {
   assert.match(
-    appSource,
+    composerSource,
     /modelEditable=\{\s*newTaskDraftActive\s*\?\s*newTaskModelState\.editable/,
   );
   assert.match(
-    appSource,
+    composerSource,
     /if \(newTaskDraftActive\) \{[\s\S]*setNewTaskRequestedModel\(option\.modelRef\)/,
   );
   assert.doesNotMatch(
-    appSource,
+    composerSource,
     /modelEditable=\{!newTaskDraftActive && taskModelPolicy\.showsSelector\}/,
   );
 });

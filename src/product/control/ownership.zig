@@ -111,7 +111,6 @@ const control_fields = [_]Field{
     .{ .name = "assembling_snapshot", .type_name = "bool", .category = .publication },
     .{ .name = "projection_history_epoch", .type_name = "u64", .category = .publication },
     .{ .name = "account_credentials", .type_name = "?contract.AccessTokenProjection", .category = .cross_aggregate },
-    .{ .name = "default_approval_mode", .type_name = "state.ApprovalMode", .category = .aggregate_state },
     .{ .name = "account_projection", .type_name = "account_projection.Projection", .category = .publication },
     .{ .name = "execution_generations", .type_name = "execution_state.Generations", .category = .cross_aggregate },
     .{ .name = "custom_providers", .type_name = "runtime.Runtime", .category = .facade },
@@ -137,7 +136,7 @@ const control_fields = [_]Field{
 
 /// Control fields in the categories that must reach 0. Ratchet: it only
 /// falls, and each PR lowers it by what it moves out.
-const misplaced_control_fields = 4;
+const misplaced_control_fields = 3;
 
 /// What a Task method Control calls is (G1, G8). Control holds Task's
 /// `Runtime`; its public methods are the Port. Execution-time mutations of
@@ -217,6 +216,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "checkInputTarget", .category = .query },
     .{ .name = "checkStopInputs", .category = .query },
     .{ .name = "committedModelRef", .category = .query },
+    .{ .name = "defaultApprovalMode", .category = .query },
     .{ .name = "containsExecutionCredential", .category = .query },
     .{ .name = "continuationAvailable", .category = .query },
     .{ .name = "earliestUnattendedExpiry", .category = .query },
@@ -299,7 +299,6 @@ pub const task_port = [_]PortMethod{
     .{ .name = "adoptBindingCandidate", .category = .other },
     .{ .name = "acceptPermissionReview", .category = .other },
     .{ .name = "applyEvent", .category = .other },
-    .{ .name = "beginDetach", .category = .other },
     .{ .name = "beginSendInputOperation", .category = .other },
     .{ .name = "cancelPreparedPermissionReview", .category = .other },
     .{ .name = "cancelWaitingInputsForShutdown", .category = .other },
@@ -332,17 +331,15 @@ pub const task_port = [_]PortMethod{
     .{ .name = "recordEventProjectionFailure", .category = .other },
     .{ .name = "recordFailure", .category = .other },
     .{ .name = "recordLoadInterruptions", .category = .other },
-    .{ .name = "redactPreservedHistory", .category = .other },
-    .{ .name = "releaseIdleSession", .category = .other },
     .{ .name = "releaseWorkspaceSessions", .category = .other },
     .{ .name = "relinquishSessionsAfterRuntimeShutdown", .category = .other },
     .{ .name = "renewMetaskExecutions", .category = .other },
     .{ .name = "reserveTaskNumbers", .category = .other },
     .{ .name = "resetIdentity", .category = .other },
+    .{ .name = "restoreApprovalDefault", .category = .other },
     .{ .name = "restoreIdentityState", .category = .other },
     .{ .name = "restoreTasks", .category = .other },
     .{ .name = "retainRecord", .category = .other },
-    .{ .name = "retireQuiescentCredentials", .category = .other },
     .{ .name = "scrubPublishedTerminalData", .category = .other },
     .{ .name = "settleCheckpointTransactionsForShutdown", .category = .other },
     .{ .name = "settleScheduledContinuation", .category = .other },
@@ -351,7 +348,6 @@ pub const task_port = [_]PortMethod{
     .{ .name = "startUnattendedWaits", .category = .other },
     .{ .name = "stopEventDelivery", .category = .other },
     .{ .name = "submitInput", .category = .other },
-    .{ .name = "syncDeletions", .category = .other },
     .{ .name = "takeEventRejectionDiagnostic", .category = .other },
     .{ .name = "takeInputResourceSettlement", .category = .other },
     .{ .name = "takeShutdownRestoreWitness", .category = .other },
@@ -384,7 +380,6 @@ const task_capabilities = [_]type{
     product_task.RunNotifier,
     product_task.EventEffects,
     product_task.CheckpointEffects,
-    product_task.DeletionEffects,
     product_task.LifecycleEffects,
     product_task.PermissionReviewEffects,
     product_task.ApprovalExecutor,

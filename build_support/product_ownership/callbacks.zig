@@ -36,6 +36,14 @@ pub const RunNotifier = struct {
     notify_fn: *const fn (?*anyopaque) bool,
 };
 
+/// 5. A container one of whose fields is registered: the others still
+/// count.
+pub const Release = struct {
+    context: *anyopaque,
+    release_bytes_fn: *const fn (*anyopaque, usize) void,
+    retire_fn: *const fn (*anyopaque, []const u8) void, // G3 violation
+};
+
 /// Allowed: test support written behind `builtin.is_test`.
 const Observer = if (@import("builtin").is_test) struct { observe_fn: *const fn () void } else struct {};
 
