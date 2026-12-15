@@ -62,7 +62,7 @@ const control_fields = [_]Field{
     .{ .name = "allocator", .type_name = "mem.Allocator", .category = .component },
     .{ .name = "io", .type_name = "Io", .category = .component },
     .{ .name = "agent_runtime", .type_name = "*session.port.RuntimePort", .category = .component },
-    .{ .name = "limits", .type_name = "runtime.Limits", .category = .component },
+    .{ .name = "limits", .type_name = "limits.Limits", .category = .component },
     .{ .name = "workspace", .type_name = "runtime.Runtime", .category = .facade },
     .{ .name = "attachments", .type_name = "attachment.Runtime", .category = .facade },
     .{ .name = "task_runtime", .type_name = "runtime.Runtime", .category = .facade },
