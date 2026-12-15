@@ -3,6 +3,7 @@
     .name = "metawork",
     .display_name = "MetaWork",
     .description = "A native workbench for structured agent sessions.",
+    .publisher = "Hangzhou Yuan Renwu Technology Co., Ltd.",
     .version = "0.3.8",
     .minimum_os_version = .{ .macos = "13.0" },
     .external_bin = .{

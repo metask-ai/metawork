@@ -442,7 +442,7 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{ "window", "Window", "titlebar", "resize", "disconnect", "refresh" },
     });
-    const window_chrome_step = b.step("test-window-chrome", "Run Application window-chrome, compatibility and Bridge tests");
+    const window_chrome_step = b.step("test-window-chrome", "Run Application window-chrome and Bridge tests");
     window_chrome_step.dependOn(&b.addRunArtifact(window_chrome_tests).step);
     const window_chrome_bridge_tests = b.addTest(.{
         .name = "metawork-window-chrome-bridge",
@@ -2000,27 +2000,22 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    const metawork_system_alert = b.createModule(.{
-        .root_source_file = b.path("src/foundation/system_alert.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
-    if (target.result.os.tag == .macos) {
-        // The module carries the SDK's framework path itself, so an artifact
-        // that imports it without the app module, such as the instance tests
-        // and their fixture, still finds CoreFoundation.
-        if (b.sysroot) |sysroot| metawork_system_alert.addSystemFrameworkPath(.{
-            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
-        });
-        metawork_system_alert.linkFramework("CoreFoundation", .{});
-    }
     const app_instance = b.createModule(.{
         .root_source_file = b.path("src/app/instance.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     app_instance.addImport("native_sdk", existingImport(root_module, "native_sdk"));
-    app_instance.addImport("metawork_system_alert", metawork_system_alert);
+    if (target.result.os.tag == .macos) {
+        // instance_alert.zig shows its notice through CoreFoundation. The
+        // module carries the SDK's framework path itself, so an artifact
+        // that imports it without the app module, such as the instance tests
+        // and their fixture, still finds the framework.
+        if (b.sysroot) |sysroot| app_instance.addSystemFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+        app_instance.linkFramework("CoreFoundation", .{});
+    }
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,
@@ -2490,19 +2485,6 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    if (target.result.os.tag == .macos) {
-        if (b.sysroot) |sysroot| {
-            app_logging.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }) });
-            app_logging.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr/include" }) });
-        }
-        const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-isysroot", sysroot } else &.{"-fobjc-arc"};
-        app_logging.addCSourceFile(.{ .file = b.path("src/native_sdk_compat/logging_macos.m"), .flags = flags });
-        app_logging.linkFramework("AppKit", .{});
-        app_logging.linkFramework("WebKit", .{});
-    } else if (target.result.os.tag == .windows) {
-        app_logging.addAnonymousImport("windows_logging", .{ .root_source_file = b.path("src/native_sdk_compat/logging_windows.zig"), .target = target });
-        app_logging.linkSystemLibrary("ole32", .{});
-    }
     app_logging.addImport("metawork_log_engine", metawork_log_engine);
     app_logging.addImport("metawork_log_contract", metawork_log_contract);
     app_logging.addImport("metawork_app_identity", app_identity);
@@ -3514,12 +3496,6 @@ fn wireAgentCore(
     mcp_platform.addImport("metawork_select_start", metawork_select_start);
     mcp_platform.addImport("metawork_http_transport", metawork_http_transport);
     mcp_platform.addImport("app_process_spawn", app_process_spawn);
-    const mcp_process_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/mcp_process.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
-    mcp_platform.addImport("metawork_mcp_process_compat", mcp_process_compat);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
