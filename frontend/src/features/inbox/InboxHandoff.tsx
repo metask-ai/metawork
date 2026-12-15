@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { BridgeClient } from "../../services/client.ts";
+import type { TaskRequests } from "../../services/requests/tasks.ts";
 import type {
   HandoffSource,
   HandoffSessions,
@@ -24,7 +24,7 @@ import { HandoffSessionPicker } from "./HandoffSessionPicker.tsx";
 import { matchingDrafts, type HandoffDraft } from "./handoff-drafts.ts";
 
 type Actions = {
-  client: Pick<BridgeClient, "handoffSessions" | "changeHandoff">;
+  client: { tasks: Pick<TaskRequests, "handoffSessions" | "changeHandoff"> };
   account: string | null;
   binding: string;
   tasks: TaskSummary[];
@@ -216,7 +216,7 @@ export function InboxHandoffProvider({
       const lists: Record<string, HandoffSessions | null> = Object.create(null);
       for (const id of ids) {
         if (!current) return;
-        lists[id] = await client
+        lists[id] = await client.tasks
           .handoffSessions(binding, account, id)
           .catch(() => null);
       }
@@ -348,7 +348,7 @@ function HandoffView({
       setBusy(true);
       setFailed(false);
       try {
-        await api.client.changeHandoff(source, list.storeId, action, id);
+        await api.client.tasks.changeHandoff(source, list.storeId, action, id);
         api.refresh();
         if (action === "link" && mounted.current) api.onOpen(id);
       } catch {

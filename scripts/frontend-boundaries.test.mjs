@@ -848,7 +848,7 @@ test("R10 keeps the Run's requests out of App once the Run has moved", async () 
   // Migration 13 took these to features/tasks: naming one in App again is
   // one member over App.tsx's cap.
   for (const call of [
-    "client.tasks.compact(taskId, bindingEpoch);",
+    "client.compact(taskId, bindingEpoch);",
     "client.readRunProcess(taskId, runId, afterOrder);",
   ])
     assert.deepEqual(
@@ -867,7 +867,7 @@ test("R10 keeps the Composer's requests out of App once the Composer has moved",
   for (const call of [
     "client.attachments.add(recover);",
     "client.media.thumbnail(target);",
-    "client.tasks.selectModel(taskId, intent);",
+    "client.selectTaskModel(taskId, intent);",
     "client.workspaces.refreshSkillCatalog(workspaceId);",
     "client.onFileDrop(drop);",
   ])

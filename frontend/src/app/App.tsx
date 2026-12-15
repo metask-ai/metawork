@@ -1534,7 +1534,7 @@ function AppContent() {
     handoffRequest.current = draft.operationId;
     setHandoffBusy(true);
     try {
-      const id = await client.reconcileHandoff({
+      const id = await client.tasks.reconcileHandoff({
         operationId: draft.operationId,
         storeId: draft.storeId,
         source: { ...draft.source, binding },
@@ -1676,7 +1676,7 @@ function AppContent() {
           return;
         }
         issued = true;
-        const created = await client.createTask(
+        const created = await client.tasks.create(
           {
             kind: "manual",
             workspaceId: composerWorkspace.id,
@@ -1720,10 +1720,10 @@ function AppContent() {
       session = new TaskSubmissionSession({
         taskId,
         current: () => bridgeGenerationRef.current === generation,
-        send: (id, target, value) => client.sendInput(id, target, value),
-        stop: (target) => client.stopTask(target),
+        send: (id, target, value) => client.tasks.sendInput(id, target, value),
+        stop: (target) => client.tasks.stop(target),
         create: () =>
-          client.createTask(
+          client.tasks.create(
             composerWorkspace
               ? {
                   kind: "manual",
@@ -1897,7 +1897,7 @@ function AppContent() {
       try {
         if (session) ({ localOnly } = await session.stop(target));
         else if (taskId) {
-          await client.stopTask(taskId);
+          await client.tasks.stop(taskId);
         }
       } catch (error) {
         if (!current()) return;

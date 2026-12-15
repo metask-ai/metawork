@@ -9306,7 +9306,7 @@ test("App stop request remains bound to its Task and never fabricates a terminal
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let resolveStop, rejectStop;
   const calls = [];
-  ctx.mock.method(BridgeClient.prototype, "stopTask", (...ids) => {
+  ctx.mock.method(TaskRequests.prototype, "stop", (...ids) => {
     calls.push(ids);
     return new Promise((resolve, reject) => {
       resolveStop = resolve;
@@ -9360,8 +9360,8 @@ test("security refresh retains the in-flight stop and its accepted awaiting stat
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const stops = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "stopTask",
+    TaskRequests.prototype,
+    "stop",
     () => new Promise((resolve) => stops.push(resolve)),
   );
   await selectRecentTask(/First task/);
@@ -9394,7 +9394,7 @@ test("App stop uncertainty survives successful reads and a new Run until its tar
     "/src/services/client.ts",
   );
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "stopTask", async () => {
+  ctx.mock.method(TaskRequests.prototype, "stop", async () => {
     calls++;
     throw new BridgeCommandTimeoutError("metawork.tasks.stop", 10000);
   });
@@ -9547,8 +9547,13 @@ test("App switches the current Task only after Host commits and preserves its dr
       };
     },
   );
-  for (const method of ["createTask", "cancel", "restoreTask", "run"])
-    ctx.mock.method(BridgeClient.prototype, method, () => {
+  for (const [requests, method] of [
+    [TaskRequests.prototype, "create"],
+    [BridgeClient.prototype, "cancel"],
+    [BridgeClient.prototype, "restoreTask"],
+    [BridgeClient.prototype, "run"],
+  ])
+    ctx.mock.method(requests, method, () => {
       assert.fail(
         "Renderer must let Host own switching and must not replay an input",
       );
@@ -12035,7 +12040,7 @@ for (const outcome of ["committed", "timeout"]) {
       rejectStop,
       calls = 0,
       reads = 0;
-    ctx.mock.method(BridgeClient.prototype, "stopTask", () => {
+    ctx.mock.method(TaskRequests.prototype, "stop", () => {
       calls++;
       return new Promise((resolve, reject) => {
         resolveStop = resolve;
@@ -13167,8 +13172,8 @@ for (const preparation of ["restore", "waiting-only"]) {
     );
     const stops = [];
     ctx.mock.method(
-      BridgeClient.prototype,
-      "stopTask",
+      TaskRequests.prototype,
+      "stop",
       () => new Promise((resolve) => stops.push(resolve)),
     );
     await selectRecentTask(/First task/);

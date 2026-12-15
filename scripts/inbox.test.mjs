@@ -1403,21 +1403,23 @@ test("task controls keep draft choice separate from default session and verified
   let saveLink;
   let preferred = true;
   const client = {
-    handoffSessions: async (_binding, _account, id) => ({
-      storeId,
-      sessions:
-        id === "other"
-          ? [{ taskId: "5", preferred: true }]
-          : [
-              { taskId: "1", preferred },
-              { taskId: "2", preferred: false },
-            ],
-    }),
-    changeHandoff: async (...args) => {
-      operations.push(args);
-      await new Promise((resolve, reject) => {
-        saveLink = { resolve, reject };
-      });
+    tasks: {
+      handoffSessions: async (_binding, _account, id) => ({
+        storeId,
+        sessions:
+          id === "other"
+            ? [{ taskId: "5", preferred: true }]
+            : [
+                { taskId: "1", preferred },
+                { taskId: "2", preferred: false },
+              ],
+      }),
+      changeHandoff: async (...args) => {
+        operations.push(args);
+        await new Promise((resolve, reject) => {
+          saveLink = { resolve, reject };
+        });
+      },
     },
   };
   const tasks = ["1", "2", "3", "4", "5"].map((id) => ({

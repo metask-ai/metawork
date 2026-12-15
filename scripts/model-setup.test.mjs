@@ -289,11 +289,11 @@ async function renderApp(
       calls.refresh++;
       return { accepted: true, errorCode: "none", attemptId: null };
     },
-    createTask: async () => {
+    "tasks.create": async () => {
       calls.create++;
       throw new Error("Unexpected create");
     },
-    sendInput: async () => {
+    "tasks.sendInput": async () => {
       calls.input++;
       throw new Error("Unexpected send");
     },

@@ -91,6 +91,9 @@ const { WorkspaceRequests } = await vite.ssrLoadModule(
 );
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 test.afterEach(cleanup);
@@ -512,13 +515,9 @@ test("Using a skill opens an unsent new draft with the selected skill", async (c
       "utf8",
     ),
   );
-  const start = ctx.mock.method(
-    BridgeClient.prototype,
-    "createTask",
-    async () => {
-      throw new Error("Must not send");
-    },
-  );
+  const start = ctx.mock.method(TaskRequests.prototype, "create", async () => {
+    throw new Error("Must not send");
+  });
   await fixture(ctx, (snapshot) => {
     snapshot.skillManagement.assets = [asset];
     snapshot.skillCatalog = {

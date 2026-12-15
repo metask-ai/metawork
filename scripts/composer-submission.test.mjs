@@ -282,7 +282,7 @@ async function renderSubmissionApp(
             management: null,
           }
         : null,
-    createTask: (...args) => {
+    "tasks.create": (...args) => {
       creations += 1;
       createRequests.push(args);
       return new Promise((resolve, reject) => {
@@ -294,10 +294,10 @@ async function renderSubmissionApp(
       cancellations.push([taskId, runId]);
       return { taskId, runId, cancelRequested: true };
     },
-    stopTask: async (taskId) => {
+    "tasks.stop": async (taskId) => {
       cancellations.push([taskId]);
     },
-    sendInput: (operationId, taskId, input) => {
+    "tasks.sendInput": (operationId, taskId, input) => {
       inputs.push([taskId, null, input]);
       targets.push({ taskId });
       operationIds.push(operationId);
@@ -319,6 +319,8 @@ async function renderSubmissionApp(
         name.slice("skills.".length),
         fn,
       );
+    else if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
@@ -2099,14 +2101,11 @@ test("App new Task and existing Tasks list every source while existing Tasks kee
   await user.type(fixture.textarea, "How can we forecast the weather?{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 1));
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
-  assert.deepEqual(
-    BridgeClient.prototype.createTask.mock.calls[0].arguments[1],
-    {
-      targetModelRef: { sourceId: "metask", modelId: "glm-5.3-flash" },
-      expectedSourceGeneration: provider.sourceGeneration,
-      expectedCatalogGeneration: provider.catalogGeneration,
-    },
-  );
+  assert.deepEqual(TaskRequests.prototype.create.mock.calls[0].arguments[1], {
+    targetModelRef: { sourceId: "metask", modelId: "glm-5.3-flash" },
+    expectedSourceGeneration: provider.sourceGeneration,
+    expectedCatalogGeneration: provider.catalogGeneration,
+  });
   fixture.task.binding.model = "glm-5.3-flash";
   fixture.task.modelIntent = {
     modelRef: { sourceId: "metask", modelId: "glm-5.3-flash" },
@@ -2227,14 +2226,11 @@ test("App new Task and existing Tasks list every source while existing Tasks kee
   );
   await user.type(fixture.textarea, "Use my custom Provider{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 2));
-  assert.deepEqual(
-    BridgeClient.prototype.createTask.mock.calls[1].arguments[1],
-    {
-      targetModelRef: { sourceId: "cc", modelId: "gpt-5.6-sol" },
-      expectedSourceGeneration: "23",
-      expectedCatalogGeneration: "29",
-    },
-  );
+  assert.deepEqual(TaskRequests.prototype.create.mock.calls[1].arguments[1], {
+    targetModelRef: { sourceId: "cc", modelId: "gpt-5.6-sol" },
+    expectedSourceGeneration: "23",
+    expectedCatalogGeneration: "29",
+  });
   assert.deepEqual(fixture.snapshot.models.defaultSelection, {
     sourceId: "cc",
     modelId: "gpt-5.6-sol",
@@ -3934,18 +3930,24 @@ for (const path of ["fresh", "lost", "not-created"]) {
           file: null,
           project: null,
         }),
-        handoffSessions: async () => ({
+        "tasks.handoffSessions": async () => ({
           storeId,
           sessions: fixture.creations()
             ? [{ taskId: fixture.task.id, preferred: true }]
             : [],
         }),
-        reconcileHandoff: async (draft) => {
+        "tasks.reconcileHandoff": async (draft) => {
           calls.push(draft);
           return path === "not-created" ? null : fixture.task.id;
         },
       }))
-        ctx.mock.method(BridgeClient.prototype, name, fn);
+        if (name.startsWith("tasks."))
+          ctx.mock.method(
+            TaskRequests.prototype,
+            name.slice("tasks.".length),
+            fn,
+          );
+        else ctx.mock.method(BridgeClient.prototype, name, fn);
       Object.assign(fixture.snapshot.inbox, {
         state: "ready",
         binding: "1",
@@ -4248,12 +4250,14 @@ async function openInboxHandoff(ctx, fixture) {
       file: null,
       project: null,
     }),
-    handoffSessions: async () => ({
+    "tasks.handoffSessions": async () => ({
       storeId: "c".repeat(32),
       sessions: [],
     }),
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   Object.assign(fixture.snapshot.inbox, {
     state: "ready",
     binding: "1",

@@ -892,7 +892,7 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
   });
 
   assert.deepEqual(
-    await client.createTask(
+    await client.tasks.create(
       {
         kind: "manual",
         workspaceId: "7",
@@ -1132,7 +1132,10 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
     }),
   });
   const input = { kind: "text", text: "follow up" };
-  assert.deepEqual(await client.sendInput("input-1", "1", input), receipt);
+  assert.deepEqual(
+    await client.tasks.sendInput("input-1", "1", input),
+    receipt,
+  );
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.sendInput",
@@ -1147,7 +1150,7 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
   ]) {
     const original = { ...receipt };
     Object.assign(receipt, change);
-    await assert.rejects(client.sendInput("input-1", "1", input));
+    await assert.rejects(client.tasks.sendInput("input-1", "1", input));
     Object.assign(receipt, original);
   }
 });
@@ -1193,7 +1196,7 @@ test("input timeout and late response never resend or retarget", async () => {
     }),
   });
   await assert.rejects(
-    client.sendInput("lost", "1", { kind: "text", text: "next" }),
+    client.tasks.sendInput("lost", "1", { kind: "text", text: "next" }),
     BridgeCommandTimeoutError,
   );
   assert.equal(calls, 1);
@@ -1368,7 +1371,7 @@ test("Task creation can request a project for the chosen directory with the shar
     }),
   });
   const create = () =>
-    client.createTask(
+    client.tasks.create(
       fixture.workspace,
       fixture.modelSelection,
       fixture.expectedSkillCatalogRevision,
