@@ -11,7 +11,6 @@ const agent = @import("metawork_agent");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_oauth = @import("metawork_mcp_oauth");
 const app_identity = @import("metawork_app_identity");
-const process_compat = @import("metawork_mcp_process_compat");
 const fs = @import("metawork_fs_contract");
 const catalog_budget = @import("mcp_catalog_budget.zig");
 const process_observation = @import("mcp_process_observation.zig");
@@ -1241,6 +1240,69 @@ fn containsSecret(values: []const []const u8, candidate: []const u8) bool {
     return false;
 }
 
+/// A stdio server's process tree ends with its connection. On POSIX the child
+/// leads its own process group (`pgid = 0`), and terminating the connection
+/// kills the group. On Windows the child starts suspended, joins this
+/// non-inheritable kill-on-close Job and only then runs; closing the Job's
+/// only handle ends the tree, descendants holding pipe ends included. Spawn
+/// and pipe I/O stay with std.process and std.Io.
+const WindowsJob = struct {
+    handle: ?windows.HANDLE,
+
+    const windows = std.os.windows;
+    const BasicLimits = extern struct {
+        process_time: i64 = 0,
+        job_time: i64 = 0,
+        flags: u32 = 0,
+        min_working_set: usize = 0,
+        max_working_set: usize = 0,
+        active_processes: u32 = 0,
+        affinity: usize = 0,
+        priority: u32 = 0,
+        scheduling: u32 = 0,
+    };
+    const ExtendedLimits = extern struct {
+        basic: BasicLimits = .{},
+        io_counters: [6]u64 = @splat(0),
+        process_memory: usize = 0,
+        job_memory: usize = 0,
+        peak_process_memory: usize = 0,
+        peak_job_memory: usize = 0,
+    };
+    const kill_on_job_close: u32 = 0x00002000;
+    const extended_limit_information: u32 = 9;
+
+    extern "kernel32" fn CreateJobObjectW(?*const anyopaque, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
+    extern "kernel32" fn SetInformationJobObject(windows.HANDLE, u32, *const anyopaque, u32) callconv(.winapi) i32;
+    extern "kernel32" fn AssignProcessToJobObject(windows.HANDLE, windows.HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn ResumeThread(windows.HANDLE) callconv(.winapi) u32;
+
+    fn init() error{JobUnavailable}!WindowsJob {
+        const handle = CreateJobObjectW(null, null) orelse return error.JobUnavailable;
+        errdefer windows.CloseHandle(handle);
+        const limits: ExtendedLimits = .{ .basic = .{ .flags = kill_on_job_close } };
+        if (SetInformationJobObject(handle, extended_limit_information, &limits, @sizeOf(ExtendedLimits)) == 0)
+            return error.JobUnavailable;
+        return .{ .handle = handle };
+    }
+
+    /// The caller cleans up the still-suspended child on either failure.
+    fn attachAndResume(self: *WindowsJob, child: *std.process.Child) error{JobUnavailable}!void {
+        const process = child.id orelse return error.JobUnavailable;
+        if (AssignProcessToJobObject(self.handle.?, process) == 0)
+            return error.JobUnavailable;
+        if (ResumeThread(child.thread_handle) == std.math.maxInt(u32))
+            return error.JobUnavailable;
+    }
+
+    /// No other component receives this handle. Closing its only reference
+    /// terminates the assigned tree, including descendants holding pipe ends.
+    fn deinit(self: *WindowsJob) void {
+        if (self.handle) |handle| windows.CloseHandle(handle);
+        self.handle = null;
+    }
+};
+
 const StdioContext = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1288,7 +1350,7 @@ const StdioContext = struct {
         stdout_buffer: []u8,
         stdout_reader: std.Io.File.Reader,
         stderr_task: std.Io.Future(void),
-        job: if (builtin.os.tag == .windows) process_compat.Job else void,
+        job: if (builtin.os.tag == .windows) WindowsJob else void,
         dead: std.atomic.Value(bool) = .init(false),
 
         fn terminate(self: *Connection) void {
@@ -1332,7 +1394,7 @@ const StdioContext = struct {
 
     fn openConnection(self: *StdioContext) OpenError!*Connection {
         var job = if (builtin.os.tag == .windows)
-            process_compat.Job.init() catch return error.ResourceUnavailable
+            WindowsJob.init() catch return error.ResourceUnavailable
         else {};
         errdefer if (builtin.os.tag == .windows) job.deinit();
         // std closes temporary child-side handles before spawn returns, and

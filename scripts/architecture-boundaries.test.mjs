@@ -4157,7 +4157,9 @@ test("only the typed logging contract submits fields to the sink", () => {
 });
 
 test("Native compatibility seams have exact owners and symbol allowlists", () => {
-  const compatFiles = zigFiles("src/native_sdk_compat/");
+  const compatFiles = existsSync(new URL("src/native_sdk_compat/", root))
+    ? zigFiles("src/native_sdk_compat/")
+    : [];
   const compatSource = compatFiles.map(read).join("\n");
   assert.doesNotMatch(
     compatSource + read("src/app/window.zig"),
@@ -4222,22 +4224,27 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     zigFiles("src/").map(read).join("\n") + read("build.zig"),
     /windows_logging|GetUserPreferredUILanguages|logging_macos|MenuQuit|menu_quit/,
   );
-  const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
-  assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [
+  // The MCP process tree's Windows Job is part of Application's MCP
+  // platform, beside the POSIX process group: four Job calls, and spawn and
+  // pipes stay with std.
+  assert.ok(
+    !existsSync(new URL("src/native_sdk_compat/mcp_process.zig", root)),
+  );
+  assert.doesNotMatch(read("build.zig"), /metawork_mcp_process_compat/);
+  const mcpPlatform = read("src/app/mcp_platform.zig");
+  const windowsJob = mcpPlatform.match(
+    /\nconst WindowsJob = struct \{[\s\S]*?\n\};\n/,
+  )?.[0];
+  assert.ok(windowsJob, "the MCP Windows Job lives in mcp_platform.zig");
+  assert.deepEqual(externSymbols(windowsJob, ["kernel32"]), [
     "AssignProcessToJobObject",
     "CreateJobObjectW",
     "ResumeThread",
     "SetInformationJobObject",
   ]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_mcp_process_compat")'),
-    ),
-    ["src/app/mcp_platform.zig"],
-  );
   assert.doesNotMatch(
-    read(mcpProcess),
-    /CreateProcess|CreatePipe|ReadFile|WriteFile/,
+    mcpPlatform,
+    /extern "kernel32" fn (?:CreateProcess|CreatePipe|ReadFile|WriteFile)/,
   );
   // MCP quarantine is an exclusive rename through Application's Foundation
   // fs engine, not a compatibility seam. Office resource publication is gone:

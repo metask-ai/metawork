@@ -3490,12 +3490,6 @@ fn wireAgentCore(
     mcp_platform.addImport("metawork_select_start", metawork_select_start);
     mcp_platform.addImport("metawork_http_transport", metawork_http_transport);
     mcp_platform.addImport("app_process_spawn", app_process_spawn);
-    const mcp_process_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/mcp_process.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
-    mcp_platform.addImport("metawork_mcp_process_compat", mcp_process_compat);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
