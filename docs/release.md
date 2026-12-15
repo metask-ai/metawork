@@ -90,7 +90,7 @@ done
 
 组件按锁定的上游输入独立维护。四个目标分别选择一份 python-build-standalone `install_only_stripped` 归档及配套 wheel，通用 wheel 共用同一对象。桌面应用直接读取仓库中的[构建锁](../build_support/office-python.lock.json)。
 
-锁的 `version` 是锁定日期，写作 `YYYY.MM.DD`，组件对外报告这个值。组件身份只由各目标输入的文件名和 SHA-256 决定，与 `version` 无关：输入不变时，改日期不会让用户重新下载。
+锁的 `version` 是锁定日期，写作 `YYYY.MM.DD`，组件对外报告这个值。组件身份由各目标输入的文件名和 SHA-256 以及该目标安装清单的摘要决定，与 `version` 无关：输入和装出的文件都不变时，改日期不会让用户重新下载；同样的输入装出不同的文件（例如组装时去掉 pip）就是另一个组件，已安装的用户要重新下载一次，不会被当成损坏。
 
 ### 版本规则
 
@@ -115,7 +115,7 @@ done
 
 ### 更新锁和站点缓存
 
-更换 Python 或文档库时，先核对发布方提供的文件名、上游 HTTPS 地址、字节数和 SHA-256，更新锁内的输入及目标选择，并把 `version` 改成当天日期。用 `python3 -I scripts/office-component/stage_inputs.py site --refresh-inventory` 从锁定输入计算各目标安装清单的摘要和文件总大小，审阅锁的差异。Windows 上用 `py -3 -I` 代替 `python3 -I`；`site` 应是新建的空目录。
+更换 Python 或文档库时，先核对发布方提供的文件名、上游 HTTPS 地址、字节数和 SHA-256，更新锁内的输入及目标选择，并把 `version` 改成当天日期。用 `python3 -I scripts/office-component/stage_inputs.py site --refresh-inventory` 从锁定输入计算各目标安装清单的摘要和文件总大小，审阅锁的差异。安装器改了从运行时归档里留下哪些文件（`omitted`、字节码规则，两处与安装器一致）时，同样重算清单并改 `version`。Windows 上用 `py -3 -I` 代替 `python3 -I`；`site` 应是新建的空目录。
 
 发布负责人在锁变更时执行以下命令。它从上游下载原文件，逐个校验长度和摘要，已有文件也会复核，并核对四个安装清单。成功后将 `site/python/cpython/` 中的 Python 归档按原名上传至 `https://downloads.metask-ai.com/python/cpython/`，`site/python/wheels/` 中的 wheel 按原名上传至 `https://downloads.metask-ai.com/python/wheels/`，已发布的文件保持不可变。路径不带应用或组件名，其他产品钉住同一份原文件时可以共用。地址中的文件名按 URL 规则做百分号编码，`+` 写作 `%2B`，与上游写法一致。
 
