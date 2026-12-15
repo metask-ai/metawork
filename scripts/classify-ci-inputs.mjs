@@ -44,8 +44,6 @@ const windowsInputs = new Set([
   "scripts/ci/install-nsis.ps1",
   "scripts/package-windows.mjs",
   "scripts/sign-windows-file.mjs",
-  "src/app/single_instance_coordinator.zig",
-  "src/native_sdk_compat/app_single_instance/windows.zig",
 ]);
 
 export function selectsWindowsMigration(file) {

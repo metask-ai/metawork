@@ -305,6 +305,7 @@ const foundationEngines = [
   "metawork_oauth_loopback_transport",
   "metawork_select_start",
   "metawork_storage_sqlite",
+  "metawork_system_alert",
 ];
 
 /**
@@ -446,6 +447,17 @@ const foundationSystemSymbols = new Map([
     },
   ],
   ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
+  [
+    "src/foundation/system_alert.zig",
+    {
+      CoreFoundation: [
+        "CFRelease",
+        "CFStringCreateWithBytes",
+        "CFUserNotificationDisplayNotice",
+      ],
+      user32: ["MessageBoxW"],
+    },
+  ],
 ]);
 
 /** `extern "<library>" fn <name>` declarations, grouped and sorted. */
@@ -4139,11 +4151,21 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     compatSource + window + read("src/app/platform.zig"),
     /system_webview_resize|system_webview_startup_window|SetWindowsHookEx|SetWindowSubclass/,
   );
-  const instancePath = "src/native_sdk_compat/app_single_instance.zig";
-  const instanceWindowsPath =
-    "src/native_sdk_compat/app_single_instance/windows.zig";
-  const instanceMacosPath =
-    "src/native_sdk_compat/app_single_instance/macos.zig";
+  // Single instance is the Native SDK's ownership, scoped to the data root,
+  // with Application's own lease and texts; the platform seam and MetaWork's
+  // own launch protocol are gone.
+  for (const path of [
+    "src/native_sdk_compat/app_single_instance.zig",
+    "src/native_sdk_compat/app_single_instance/windows.zig",
+    "src/native_sdk_compat/app_single_instance/macos.zig",
+    "src/app/single_instance.zig",
+    "src/app/single_instance_coordinator.zig",
+  ])
+    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
+  assert.doesNotMatch(
+    read("build.zig"),
+    /metawork_app_single_instance_compat|test-installed-host/,
+  );
   // HTML outputs go to the default browser through Runtime.defaultApp and
   // Runtime.openPath; the platform code that did it is gone.
   assert.ok(
@@ -4244,16 +4266,6 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
   ]) {
     assert.match(window, new RegExp(`runtime\\.${method}\\(window_id\\)`));
   }
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("metawork_app_single_instance_compat")'),
-    ),
-    ["src/app/single_instance_coordinator.zig"],
-  );
-  assert.match(
-    read("build.zig"),
-    new RegExp(instancePath.replaceAll("/", "\\/")),
-  );
   assert.doesNotMatch(
     compatSource,
     /@import\("(?:bridge|workbench|account|agent)(?:\.zig|\/)|\.context\b/,
@@ -4276,67 +4288,6 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /window-chrome-probe|window_chrome_probe/,
   );
   assert.doesNotMatch(read("src/app.zig"), /runWindowChromeProbe/);
-  assert.deepEqual(
-    externSymbols(read(instanceWindowsPath), [
-      "advapi32",
-      "kernel32",
-      "user32",
-    ]),
-    [
-      "AllowSetForegroundWindow",
-      "CancelSynchronousIo",
-      "CloseHandle",
-      "ConnectNamedPipe",
-      "ConvertSidToStringSidW",
-      "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-      "CreateFileW",
-      "CreateNamedPipeW",
-      "DisconnectNamedPipe",
-      "FlushFileBuffers",
-      "GetCurrentProcess",
-      "GetLastError",
-      "GetLengthSid",
-      "GetNamedPipeServerProcessId",
-      "GetTokenInformation",
-      "LocalFree",
-      "MessageBoxW",
-      "OpenProcess",
-      "OpenProcessToken",
-      "RegGetValueW",
-      "WaitForSingleObject",
-      "ReadFile",
-      "SetNamedPipeHandleState",
-      "Sleep",
-      "WriteFile",
-    ].sort(),
-  );
-  assert.deepEqual(
-    externSymbols(read(instanceMacosPath), ["c", "CoreFoundation"]),
-    [
-      "CFRelease",
-      "CFStringCreateWithCString",
-      "CFUserNotificationDisplayNotice",
-      "CFURLCreateFromFileSystemRepresentation",
-      "CFBundleCopyInfoDictionaryForURL",
-      "CFDictionaryGetValue",
-      "CFEqual",
-      "accept",
-      "bind",
-      "chmod",
-      "close",
-      "confstr",
-      "connect",
-      "getpeereid",
-      "getuid",
-      "listen",
-      "read",
-      "setsockopt",
-      "shutdown",
-      "socket",
-      "unlink",
-      "write",
-    ].sort(),
-  );
 });
 
 test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
@@ -4397,45 +4348,63 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
 test("Application arbitrates single-instance ownership before business owners", () => {
   const app = read("src/app.zig");
   const platform = read("src/app/platform.zig");
-  const arbitration = app.indexOf("single_instance_state.init(");
+  const claim = app.indexOf("instance.claim(init.io");
+  const lease = app.indexOf("instance_lease.acquireWithin(");
+  const launches = app.indexOf("instance.Launches.open(");
   const frontend = app.indexOf("frontend.resolveAssetRoot(");
   const stores = app.indexOf("stores_state.initRelocating(");
-  assert.ok(arbitration >= 0);
-  assert.ok(frontend > arbitration);
-  assert.ok(stores > arbitration);
+  assert.ok(claim >= 0 && lease > claim && launches > lease);
+  assert.ok(frontend > launches);
+  assert.ok(stores > launches);
+  // A secondary leaves before the lease, the stores and the Runtime.
+  const secondary = app.slice(claim, lease);
+  assert.match(secondary, /\.secondary => \|result\| \{/u);
   assert.match(
-    app.slice(arbitration, frontend),
-    /if \(disposition == \.secondary\) return;/u,
+    secondary,
+    /if \(result == \.delivered\) \{[\s\S]*?return;\s*\}/u,
   );
-  assert.doesNotMatch(app.slice(arbitration, frontend), /notify_fn/u);
+  assert.match(secondary, /std\.process\.exit\(result\.exitCode\(\)\);/u);
+  // The claim's scope is the canonical data root, never the bundle id: a
+  // test's temporary data root must never reach a person's running MetaWork.
+  const instance = read("src/app/instance.zig");
+  assert.match(
+    instance,
+    /native_sdk\.single_instance\.claim\(io, gpa, args, \.\{ \.root = canonical_data_root \}\)/u,
+  );
+  assert.doesNotMatch(instance, /\.app = /u);
+  // The runner never claims a second, bundle-scoped ownership.
+  assert.doesNotMatch(read("app.zon"), /\.single_instance\s*=/u);
+
   const start = app.match(/fn start\([\s\S]*?fn stop\(/u)?.[0];
   assert.ok(start, "Application startup must remain explicit");
-  assert.ok(start.indexOf("platform.start(native_runtime)") >= 0);
-  assert.ok(start.indexOf("coordinator.bindWakeAndDrain(") >= 0);
-  assert.ok(
-    start.indexOf("platform.start(native_runtime)") <
-      start.indexOf("coordinator.bindWakeAndDrain("),
+  const bind = start.indexOf(
+    "launches.bind(&native_runtime.options.platform.services);",
   );
+  assert.ok(bind > start.indexOf("platform.start(native_runtime)"));
+  assert.ok(start.indexOf("self.drainLaunches();") > bind);
 
   const stop = app.match(/fn stop\([\s\S]*?fn event\(/u)?.[0];
   assert.ok(stop, "Application stop lifecycle must remain explicit");
-  assert.ok(stop.indexOf("coordinator.stopIngress();") >= 0);
-  assert.ok(
-    stop.indexOf("coordinator.stopIngress();") <
-      stop.indexOf("dispatcher.stopIngress();"),
+  const close = stop.indexOf("launches.close();");
+  assert.ok(close >= 0);
+  assert.ok(close < stop.indexOf("platform.stop(native_runtime);"));
+  assert.match(app, /\.effects_wake => \{[\s\S]*?self\.drainLaunches\(\);/u);
+  assert.match(
+    app,
+    /fn drainLaunches\([\s\S]*?launches\.drain\(null\)[\s\S]*?self\.instanceHandoff\(\)/u,
   );
-  assert.ok(stop.indexOf("platform.stop(native_runtime);") >= 0);
-  assert.ok(
-    stop.indexOf("coordinator.stopIngress();") <
-      stop.indexOf("platform.stop(native_runtime);"),
+  // Ownership of a write is the lease's, and the exit marker rides on it.
+  assert.match(
+    app,
+    /fault\.adoptInstanceMarker\(lease\.file, fault_options\)/u,
   );
   assert.match(
     app,
-    /\.effects_wake => \{[\s\S]*?coordinator\.drain\(\)[\s\S]*?platform\.activateMainWindow\(\)/u,
+    /if \(self\.instance_lease\) \|lease\| fault\.markShutdownComplete\(lease\.file\);/u,
   );
   assert.match(
-    platform,
-    /pub fn activateMainWindow\([\s\S]*?window\.showMainWindow\(runtime_value\);/u,
+    read("src/app/instance_lease.zig"),
+    /pub const lock_file_name = "\.metawork-instance\.lock";/u,
   );
 
   assert.match(
@@ -4444,12 +4413,7 @@ test("Application arbitrates single-instance ownership before business owners", 
   );
   const explicitQuit = app.match(/fn quitFromWindow\([\s\S]*?\n    \}/u)?.[0];
   assert.ok(explicitQuit, "explicit quit lifecycle must remain explicit");
-  assert.ok(explicitQuit.indexOf("coordinator.stopIngress();") >= 0);
   assert.ok(explicitQuit.indexOf("platform.requestExplicitQuit();") >= 0);
-  assert.ok(
-    explicitQuit.indexOf("coordinator.stopIngress();") <
-      explicitQuit.indexOf("platform.requestExplicitQuit();"),
-  );
   assert.match(
     platform,
     /app_window\.tray_quit_id => \.quit_requested,[\s\S]*?pub fn requestExplicitQuit/u,
@@ -4604,6 +4568,54 @@ function sdkEffectsUses(source) {
   return uses;
 }
 
+/**
+ * SDK Effects deliver the Native SDK's later launches and nothing else:
+ * only src/app/instance.zig uses them, it opens the one channel source
+ * `native-sdk.app.launches` with no arguments, and every reach into the
+ * Effects value is one of the calls that source needs. Effects requests,
+ * files, processes, network and the file_access binding stay closed.
+ */
+const instanceEffectsFile = "src/app/instance.zig";
+const instanceEffectsMembers = [
+  "bindServices",
+  "channelMsg",
+  "deinit",
+  "drainBoundary",
+  "init",
+  "openChannel",
+  "startChannelSource",
+  "takeMsgWithin",
+];
+
+function instanceEffectsViolations(source) {
+  const code = source.replace(/\/\/[^\n]*/g, "");
+  const violations = [];
+  for (const use of sdkEffectsUses(code))
+    if (
+      ![
+        "native_sdk.Effects",
+        "native_sdk.EffectChannelEvent",
+        ".startChannelSource(",
+      ].includes(use.replace(/\s+/g, ""))
+    )
+      violations.push(use);
+  for (const [, member] of code.matchAll(/\b[Ee]ffects\.(\w+)/g))
+    if (!instanceEffectsMembers.includes(member))
+      violations.push(`effects.${member}`);
+  for (const [alias] of code.matchAll(
+    /(?<!\.effects )=\s*&?(?:self\.)?effects\s*;/g,
+  ))
+    violations.push(alias);
+  const sources = [...code.matchAll(/\.startChannelSource\(([^)]*)\)/g)];
+  if (sources.length !== 1)
+    violations.push(`${sources.length} channel sources`);
+  for (const [call, args] of sources)
+    if (!/,\s*launch_source,\s*""\s*$/.test(args)) violations.push(call);
+  if (!/const launch_source = "native-sdk\.app\.launches";/.test(code))
+    violations.push("launch_source");
+  return violations;
+}
+
 /** The runtime permissions Application passes to the runner, or null. */
 function runnerPermissions(source) {
   const match = source
@@ -4635,7 +4647,23 @@ test("the Runtime filesystem grant reaches only openPath", () => {
     /\.enabled = base\.enabled,/,
   );
   for (const file of zigFiles("src/"))
-    assert.deepEqual(sdkEffectsUses(read(file)), [], file);
+    if (file !== instanceEffectsFile)
+      assert.deepEqual(sdkEffectsUses(read(file)), [], file);
+  assert.deepEqual(instanceEffectsViolations(read(instanceEffectsFile)), []);
+  const instanceSource = read(instanceEffectsFile);
+  for (const sample of [
+    instanceSource +
+      '\nfn more(effects: *Effects) void { _ = effects.startChannelSource(2, null, "native-sdk.updates", ""); }',
+    instanceSource.replace('launch_source, "")', 'launch_source, "confirm")'),
+    instanceSource +
+      "\nfn read(effects: *Effects) void { effects.readFile(.{}); }",
+    instanceSource +
+      '\nfn ask(self: *Launches) void { self.effects.hostRequest(.{ .key = 3, .name = "native-sdk.app.launchReply" }); }',
+    instanceSource +
+      "\nfn alias(self: *Launches) void { const fx = self.effects; fx.spawn(.{}); }",
+    instanceSource + "\nconst Handle = native_sdk.ChannelHandle;",
+  ])
+    assert.notDeepEqual(instanceEffectsViolations(sample), [], sample);
   // The checks bite.
   for (const sample of [
     'const sdk = @import("native_sdk");\nconst Effects = sdk.Effects(Msg);',
@@ -5558,7 +5586,7 @@ test("development and automation identities are derived, never spelled", () => {
     ["src/app/identity.zig", 'const name = "MetaWork Dev";'],
     ["src/app/paths.zig", 'const name = "MetaWork Automation";'],
     [
-      "src/native_sdk_compat/app_single_instance/windows.zig",
+      "src/app/instance_lease.zig",
       'const key = literal("Software\\\\Uninstall\\\\com.metask.metawork.dev");',
     ],
     [
@@ -5604,11 +5632,6 @@ test("an installed distribution runs as the Bundle ID its installer and signatur
   assert.match(
     read("scripts/package-windows.mjs"),
     /`\.app_id = "\$\{manifest\.identity\.bundleId\}"`/,
-  );
-  // The installed-Host lookup reads the uninstall key of that same app_id.
-  assert.match(
-    read("src/app/single_instance_coordinator.zig"),
-    /installRoot\(product\.bundle_id, &root_buf\)/,
   );
   // Local development signs as the development identity.
   assert.match(

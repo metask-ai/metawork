@@ -11,7 +11,7 @@
 //! resolves the data root as it always does.
 const std = @import("std");
 const fs = @import("metawork_fs_contract");
-const single_instance = @import("../single_instance_coordinator.zig");
+const instance_lease = @import("../instance_lease.zig");
 const record_api = @import("record.zig");
 const faults_api = @import("faults.zig");
 
@@ -80,7 +80,7 @@ pub const Leases = struct {
 };
 
 pub const SystemLeases = struct {
-    held: ?single_instance.DirectoryLease = null,
+    held: ?instance_lease.Lease = null,
 
     pub fn leases(self: *SystemLeases) Leases {
         return .{ .context = self, .acquire_fn = acquire, .release_fn = release };
@@ -88,13 +88,13 @@ pub const SystemLeases = struct {
 
     fn acquire(context: *anyopaque, io: std.Io, root: []const u8) anyerror!bool {
         const self: *SystemLeases = @ptrCast(@alignCast(context));
-        self.held = (try single_instance.tryLeaseDirectory(io, root)) orelse return false;
+        self.held = (try instance_lease.tryAcquire(io, root)) orelse return false;
         return true;
     }
 
     fn release(context: *anyopaque) void {
         const self: *SystemLeases = @ptrCast(@alignCast(context));
-        if (self.held) |*lease| lease.release();
+        if (self.held) |*lease| lease.deinit();
         self.held = null;
     }
 };

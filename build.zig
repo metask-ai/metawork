@@ -192,14 +192,6 @@ pub fn build(b: *std.Build) void {
     fs_process_tests.setEnvironmentVariable("METAWORK_FS_FIXTURE", b.getInstallPath(.bin, fs_fixture_name));
     fs_step.dependOn(&fs_process_tests.step);
     artifacts.tests.step.dependOn(&fs_process_tests.step);
-    const installed_host = b.addRunArtifact(b.addTest(.{
-        .name = "metawork-installed-host",
-        .root_module = test_modules.app,
-        .filters = &.{"single-instance registry resolves"},
-    }));
-    installed_host.has_side_effects = true; // Reads the current user's real installation.
-    const installed_host_step = b.step("test-installed-host", "Verify the installed Windows Host through its registry entry");
-    installed_host_step.dependOn(&installed_host.step);
 
     const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
     const run_update_tests = b.addRunArtifact(update_tests);
@@ -240,7 +232,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app.optimize,
         .link_libc = true,
     });
-    for ([_][]const u8{ "metawork_app_single_instance_compat", "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_app_identity", "metawork_http_transport", "office_input_lock" }) |name|
+    for ([_][]const u8{ "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_app_identity", "metawork_http_transport", "office_input_lock" }) |name|
         office_host_module.addImport(name, existingImport(test_modules.app, name));
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| office_host_module.addFrameworkPath(.{
@@ -1231,15 +1223,54 @@ pub fn build(b: *std.Build) void {
     const history_schema_tests_run = b.addRunArtifact(history_schema_tests);
     artifacts.tests.step.dependOn(&history_schema_tests_run.step);
     b.step("test-product-history-schema", "Run Product history schema and real Storage persistence tests").dependOn(&history_schema_tests_run.step);
-    const single_instance_tests = b.addTest(.{
+    const single_instance_step = b.step(
+        "test-single-instance",
+        "Run Application single-instance, data-root lease and real second-launch tests",
+    );
+    single_instance_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "metawork-app-single-instance",
         .root_module = test_modules.app,
-        .filters = &.{ "single-instance", "activation request", "activation response", "activation queue", "main-loop wake" },
+        .filters = &.{ "single-instance", "instance lease", "main-loop wake" },
+    })).step);
+    const app_instance = existingImport(test_modules.app, "metawork_app_instance");
+    const app_instance_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-app-instance", .root_module = app_instance }));
+    single_instance_step.dependOn(&app_instance_tests.step);
+    artifacts.tests.step.dependOn(&app_instance_tests.step);
+    // A later launch is a real second process: the SDK's ownership is
+    // process-wide, and a process claims only once. The test process is the
+    // primary; each launch is the fixture. A missing fixture fails the run.
+    const instance_launch_fixture_module = b.createModule(.{
+        .root_source_file = b.path("tests/support/instance_launch_fixture.zig"),
+        .target = app_instance.resolved_target,
+        .optimize = app_instance.optimize,
     });
-    b.step(
-        "test-single-instance",
-        "Run Application single-instance lifecycle race tests",
-    ).dependOn(&b.addRunArtifact(single_instance_tests).step);
+    instance_launch_fixture_module.addImport("metawork_app_instance", app_instance);
+    const instance_launch_fixture = b.addExecutable(.{
+        .name = "metawork-instance-launch-fixture",
+        .root_module = instance_launch_fixture_module,
+    });
+    const install_instance_launch_fixture = b.addInstallArtifact(instance_launch_fixture, .{});
+    const instance_launch_module = b.createModule(.{
+        .root_source_file = b.path("tests/integration/instance_launch_test.zig"),
+        .target = app_instance.resolved_target,
+        .optimize = app_instance.optimize,
+    });
+    instance_launch_module.addImport("metawork_app_instance", app_instance);
+    instance_launch_module.addImport("instance_launch_fixture", instance_launch_fixture_module);
+    const instance_launch_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-instance-launch",
+        .root_module = instance_launch_module,
+    }));
+    instance_launch_tests.step.dependOn(&install_instance_launch_fixture.step);
+    instance_launch_tests.setEnvironmentVariable("METAWORK_INSTANCE_LAUNCH_FIXTURE", b.getInstallPath(
+        .bin,
+        if (app_instance.resolved_target.?.result.os.tag == .windows)
+            "metawork-instance-launch-fixture.exe"
+        else
+            "metawork-instance-launch-fixture",
+    ));
+    single_instance_step.dependOn(&instance_launch_tests.step);
+    artifacts.tests.step.dependOn(&instance_launch_tests.step);
     if (app_target.os.tag == .windows)
         agentcore_bundle.useBundledUbsan(b, &.{ modules.agent_session, test_modules.agent_session });
 }
@@ -1958,13 +1989,20 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    const app_single_instance_compat = b.createModule(.{
-        .root_source_file = b.path("src/native_sdk_compat/app_single_instance.zig"),
+    const metawork_system_alert = b.createModule(.{
+        .root_source_file = b.path("src/foundation/system_alert.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     if (target.result.os.tag == .macos)
-        app_single_instance_compat.linkFramework("CoreFoundation", .{});
+        metawork_system_alert.linkFramework("CoreFoundation", .{});
+    const app_instance = b.createModule(.{
+        .root_source_file = b.path("src/app/instance.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app_instance.addImport("native_sdk", existingImport(root_module, "native_sdk"));
+    app_instance.addImport("metawork_system_alert", metawork_system_alert);
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,
@@ -3615,10 +3653,7 @@ fn wireAgentCore(
     app.addImport("account_credential_store", account_credential_store);
     app.addImport("metask_client", metask_client);
     app.addImport("metawork_app_identity", app_identity);
-    app.addImport(
-        "metawork_app_single_instance_compat",
-        app_single_instance_compat,
-    );
+    app.addImport("metawork_app_instance", app_instance);
 
     app.addImport("metawork_image_pixels", metawork_image_pixels);
     app.addImport("metawork_image_metadata", metawork_image_metadata);

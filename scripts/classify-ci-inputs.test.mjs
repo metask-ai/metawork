@@ -58,14 +58,13 @@ test("Native test and distribution changes select their respective jobs", () => 
   });
 });
 
-test("Windows migration follows installer inputs and the single-instance layout", () => {
+test("Windows migration follows installer inputs", () => {
   for (const input of [
     "packaging/windows/migration.nsh",
     "packaging/windows/identity-retire.nsh",
     "scripts/ci/windows-migration.ps1",
     "scripts/ci/windows-identity-retire.ps1",
     "scripts/packager-owned-files.mjs",
-    "src/app/single_instance_coordinator.zig",
     "app.zon",
     "src/product/skill/builtin/office/SKILL.md",
   ]) {
@@ -75,6 +74,7 @@ test("Windows migration follows installer inputs and the single-instance layout"
     "scripts/package-macos.mjs",
     "frontend/src/app.css",
     "src/agent/session.zig",
+    "src/app/instance.zig",
   ]) {
     assert.equal(selectsWindowsMigration(input), false, input);
   }

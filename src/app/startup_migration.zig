@@ -8,7 +8,7 @@ const fs = @import("metawork_fs_contract");
 const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
 const product_control = @import("metawork_product_control");
-const single_instance = @import("single_instance_coordinator.zig");
+const instance = @import("metawork_app_instance");
 const fs_clients = @import("fs_clients.zig");
 
 pub const Migration = struct {
@@ -33,7 +33,7 @@ pub const Decision = union(enum) {
 };
 
 pub const Stop = struct {
-    failure: single_instance.EarlyFailure,
+    failure: instance.EarlyFailure,
     detail: ?anyerror = null,
 };
 
