@@ -199,6 +199,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "settleModelIntent", .category = .command },
     .{ .name = "stopInputs", .category = .command },
     .{ .name = "stopOperation", .category = .command },
+    .{ .name = "failPermissionReviewPreparation", .category = .command },
     .{ .name = "installedInstructions", .category = .query },
     .{ .name = "projectHistory", .category = .query },
     .{ .name = "acceptedAttachment", .category = .query },

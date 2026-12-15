@@ -2370,6 +2370,10 @@ pub const Runtime = struct {
         return task_permission.finishPermissionReview(self, identity, explanation);
     }
 
+    pub fn failPermissionReviewPreparation(self: *Runtime, identity: PermissionReviewIdentity, failure: permission_review.PreparationFailure) bool {
+        return task_permission.failPermissionReviewPreparation(self, identity, failure);
+    }
+
     pub fn acceptPermissionReview(
         self: *Runtime,
         identity: PermissionReviewIdentity,

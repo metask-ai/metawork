@@ -50,8 +50,10 @@ const RATCHET = {
   // for the component's own actions (184 -> 187).
   // PR 6 (S12): an Automatic Task's first catalog is a unit of Task's
   // protocol, so Control no longer marks it (`markInitialCatalog`)
-  // (187 -> 186).
-  taskMethodsCalledByControl: 186,
+  // (187 -> 186). S13: Control reports why it could not prepare a review
+  // and Task decides what that means (`failPermissionReviewPreparation`)
+  // (186 -> 187).
+  taskMethodsCalledByControl: 187,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -79,8 +81,9 @@ const RATCHET = {
   // The Office request PR added two commands, `answerOfficeRequest` (the
   // user's answer) and `raiseOfficeRequest` (from the Runs' handoff)
   // (26 -> 28), and the query `officeRequestStands`; with PR 4's query
-  // `defaultApprovalMode`, queries 88 -> 90.
-  portCommands: 28,
+  // `defaultApprovalMode`, queries 88 -> 90. PR 6 (S13): the review
+  // preparation failure (28 -> 29).
+  portCommands: 29,
   portQueries: 90,
   portProtocol: 9,
   portOther: 59,

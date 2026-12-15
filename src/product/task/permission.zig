@@ -517,6 +517,17 @@ pub fn cancelPreparedPermissionReview(self: *Runtime, prepared: *const PreparedP
         recordReview(self, prepared.identity.task_id, prepared.identity.run_id, prepared.observation, .{ .outcome = .abandoned, .cause = .state_changed });
 }
 
+/// Control could not prepare the review it was handed (it sanitizes, since
+/// it holds the credentials); what that means for the request is Task's.
+/// It never answers or expires the Agent request.
+pub fn failPermissionReviewPreparation(self: *Runtime, identity: PermissionReviewIdentity, failure: permission_review.PreparationFailure) bool {
+    return finishPermissionReview(self, identity, .{ .cause = switch (failure) {
+        .capacity => .capacity,
+        .input_limit => .context_incomplete,
+        .sensitive_arguments, .unavailable => .unavailable,
+    } });
+}
+
 /// For capacity rejection/cancellation before a worker was started as well
 /// as reviewer failure. It never answers or expires the Agent request.
 pub fn finishPermissionReview(self: *Runtime, identity: PermissionReviewIdentity, explanation: task_attachment.PermissionReviewState.Explanation) bool {
@@ -547,12 +558,15 @@ pub fn settleReview(self: *Runtime, identity: PermissionReviewIdentity, explanat
 }
 
 /// Called on the main thread. No LLM invocation or worker scheduling here.
+/// Whether the reviewer's answer was taken; every way it was not is
+/// settled and logged here (its sub-reason), so there is no error left for
+/// the caller to decide on.
 pub fn acceptPermissionReview(
     self: *Runtime,
     identity: PermissionReviewIdentity,
     outcome: permission_review.Outcome,
     effects: PermissionReviewEffects,
-) !bool {
+) bool {
     const task = find(self, identity.task_id) orelse return false;
     if (self.permission_reviews_closed) return false;
     if (!reviewTaskEligible(task) or !task.runtime.permission_review.matches(identity)) return false;
@@ -619,9 +633,9 @@ pub fn acceptPermissionReview(
         pending.deinit();
     }
     if (pending.run_id != identity.run_id or pending.request_id != identity.request_id) return false;
-    var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch |err| {
+    var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch {
         sub_reason = .invalid_request;
-        return err;
+        return false;
     };
     defer {
         std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
@@ -637,9 +651,9 @@ pub fn acceptPermissionReview(
         sub_reason = .invalid_reason;
         return false;
     }
-    const projected = effects.text.project(suggestion.reason.text(), task_state.ui_record_detail_capacity, run.redactionSecrets(), 0) catch |err| {
+    const projected = effects.text.project(suggestion.reason.text(), task_state.ui_record_detail_capacity, run.redactionSecrets(), 0) catch {
         sub_reason = .projection_failed;
-        return err;
+        return false;
     };
     defer {
         std.crypto.secureZero(u8, projected.value);
@@ -669,7 +683,7 @@ pub fn acceptPermissionReview(
             error.StaleUiResponse, error.NoPendingUiRequest => .stale_request,
             else => .response_failed,
         };
-        return err;
+        return false;
     };
     if (!prepared.history_inserted) {
         prepared.rollback();
@@ -697,7 +711,7 @@ pub fn acceptPermissionReview(
         };
         // Delivery rolls back its candidate; persist that new observation.
         _ = effects.commit_fn(effects.context);
-        return err;
+        return false;
     };
     run.permission_auto_allowed +|= 1;
     recordReview(self, identity.task_id, run.id, observation, .{ .outcome = .allow_once });

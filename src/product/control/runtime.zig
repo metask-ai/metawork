@@ -31,6 +31,7 @@ const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
 const permission_job = @import("permission_job.zig");
+const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
 const file_change_io = @import("product_control_file_change_io");
@@ -5683,7 +5684,7 @@ pub const Runtime = struct {
                     .context = self,
                     .commit_fn = commitPermissionReviewCandidate,
                     .text = self.taskRuntimeTextProjection(),
-                }) catch false;
+                });
             } else self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
             job.deinit();
             slot.* = null;
@@ -5710,14 +5711,21 @@ pub const Runtime = struct {
                 continue;
             }
             self.startPermissionReview(prepared, deadline, vacant.?) catch |err| {
-                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = switch (err) {
-                    error.OutOfMemory => .capacity,
-                    error.ReviewInputLimit, error.WriteFailed => .context_incomplete,
-                    else => .unavailable,
-                } });
+                _ = self.task_runtime.failPermissionReviewPreparation(prepared.identity, permissionReviewPreparationFailure(err));
                 self.bumpRevision();
             };
         }
+    }
+
+    /// What sanitizing a request for review came to, in the review
+    /// module's reasons.
+    fn permissionReviewPreparationFailure(err: anyerror) permission_review.PreparationFailure {
+        return switch (err) {
+            error.OutOfMemory => .capacity,
+            error.ReviewInputLimit, error.WriteFailed => .input_limit,
+            error.SensitiveArgumentKey, error.SensitiveArgumentNumber => .sensitive_arguments,
+            else => .unavailable,
+        };
     }
 
     fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp, slot: *?*permission_job.Job) !void {
@@ -5727,19 +5735,19 @@ pub const Runtime = struct {
             _ = self.redactWithKnownCredentialsNoFail(@constCast(field));
         var scanner = std.json.Scanner.initCompleteInput(self.allocator, prepared.input.request.arguments_json);
         defer scanner.deinit();
-        while (try scanner.next() != .end_of_document) if (scanner.stackHeight() > 64) return error.ReviewInputLimit;
+        while (try scanner.next() != .end_of_document) if (scanner.stackHeight() > permission_review.max_arguments_depth) return error.ReviewInputLimit;
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, prepared.input.request.arguments_json, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false });
         defer {
             clearPermissionArguments(&parsed.value);
             parsed.deinit();
         }
         try self.scrubPermissionArguments(&parsed.value);
-        const arguments = try self.allocator.alloc(u8, 32 * 1024);
+        const arguments = try self.allocator.alloc(u8, permission_review.max_input_bytes);
         errdefer {
             std.crypto.secureZero(u8, arguments);
             self.allocator.free(arguments);
         }
-        var writer = std.Io.Writer.fixed(arguments[0 .. 16 * 1024]);
+        var writer = std.Io.Writer.fixed(arguments[0..permission_review.max_arguments_bytes]);
         try std.json.Stringify.value(parsed.value, .{}, &writer);
         prepared.input.request.arguments_json = writer.buffered();
         if (prepared.input.user_history_json.len > 0) {

@@ -1607,7 +1607,7 @@ test "Task permission review prepares detached owned data using the Run model an
     try std.testing.expect(try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, false));
     try std.testing.expect(std.mem.indexOf(u8, preparation.input.user_intent, "bounded operation") != null);
     var commit = ReviewCommit{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
     try std.testing.expectEqual(@as(usize, 0), commit.calls);
 }
 
@@ -1641,7 +1641,7 @@ test "Task permission review submits only a once-only allow and sanitizes review
     var preparation = try scenario.prepare();
     defer preparation.deinit();
     var commit = ReviewCommit{};
-    try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "bounded fixture-secret operation"), commit.effects(scenario)));
+    try std.testing.expect(scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "bounded fixture-secret operation"), commit.effects(scenario)));
     try std.testing.expectEqual(@as(usize, 1), commit.calls);
     const task = scenario.control.testTask(scenario.task_id).?;
     const record = &task.durable.ui_history[0].?;
@@ -1650,7 +1650,7 @@ test "Task permission review submits only a once-only allow and sanitizes review
     try std.testing.expectEqualStrings("bounded *** operation", record.reviewReason().?);
     try std.testing.expect(record.redacted);
     try records.expect(0, .@"permission.answered", .info, .{ .task_id = scenario.task_id, .run_id = preparation.identity.run_id, .answered_by = "reviewer", .choice = "allow_once", .tool_namespace = "builtin" });
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
     try std.testing.expectEqual(@as(usize, 1), commit.calls);
 }
 
@@ -1677,7 +1677,7 @@ test "the reviewer never denies: a step it would refuse goes to a person with it
         var preparation = try scenario.prepare();
         defer preparation.deinit();
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.deny, "Sends fixture-secret data out."), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.deny, "Sends fixture-secret data out."), commit.effects(scenario)));
         try std.testing.expectEqual(@as(usize, 0), commit.calls);
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
@@ -1748,7 +1748,7 @@ test "Task permission review failures and needs-user retain the original manual 
         var preparation = try scenario.prepare();
         defer preparation.deinit();
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario)));
         try std.testing.expectEqual(@as(usize, 0), commit.calls);
         try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
         const task = scenario.control.testTask(scenario.task_id).?;
@@ -1843,7 +1843,7 @@ test "automatic review keeps how long each decision took and what its model repo
             .late_timeout => .{ .failure = .{ .timeout = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } } },
         };
         var commit = ReviewCommit{};
-        const answered = try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario));
+        const answered = scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario));
         try std.testing.expectEqual(case == .allow_once, answered);
         const task = scenario.control.testTask(scenario.task_id).?;
         if (!answered) {
@@ -1892,7 +1892,7 @@ test "a person answering while the reviewer holds the request supersedes the rev
         try std.testing.expectEqual(@as(?u64, 1_500), review.duration_ms);
         // The reviewer's result arrives after the answer and changes nothing.
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Too late."), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Too late."), commit.effects(scenario)));
         try std.testing.expectEqual(@as(usize, 0), commit.calls);
         try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
         try std.testing.expectEqualStrings("superseded", @tagName(task.durable.ui_history[0].?.review.?.outcome));
@@ -2023,11 +2023,11 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
             clock.ms += 1_500;
             const accepted = switch (phase) {
                 .reviewing => false,
-                .handed_concern => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)),
+                .handed_concern => scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)),
                 // The reviewer's deny goes to a person, like its concern.
-                .handed_deny => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Sends data out."), commit.effects(scenario)),
-                .handed_failure => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, .{ .failure = .{ .timeout = null } }, commit.effects(scenario)),
-                .decided_allow => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.allow_once, "Matches the request."), commit.effects(scenario)),
+                .handed_deny => scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Sends data out."), commit.effects(scenario)),
+                .handed_failure => scenario.control.task_runtime.acceptPermissionReview(preparation.identity, .{ .failure = .{ .timeout = null } }, commit.effects(scenario)),
+                .decided_allow => scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.allow_once, "Matches the request."), commit.effects(scenario)),
                 .never, .not_started => unreachable,
             };
             try std.testing.expectEqual(phase == .decided_allow, accepted);
@@ -2249,7 +2249,7 @@ test "a request handed straight to a person never shows an earlier request's rev
         defer preparation.deinit();
         clock.ms += 3_000;
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)));
     }
     // The second asks to read a sensitive place: no review, straight to a person.
     fake_core.lock();
@@ -2332,7 +2332,7 @@ test "Task permission review rejects persistence failure before delivering and p
         var preparation = try scenario.prepare();
         defer preparation.deinit();
         var commit = ReviewCommit{ .outcome = failure };
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
         try std.testing.expectEqual(1, records.count);
         try records.expect(0, .@"permission.review_finished", .@"error", .{ .outcome = "failed", .cause = "unavailable", .origin = "internal", .sub_reason = if (failure == .failed) @as([]const u8, "commit_failed") else "commit_outcome_unknown", .tool_namespace = "builtin" });
         const task = scenario.control.testTask(scenario.task_id).?;
@@ -2352,7 +2352,7 @@ test "Task permission review preserves the first Host-accepted decision" {
         defer preparation.deinit();
         var commit = ReviewCommit{};
         if (automatic_first) {
-            try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
+            try std.testing.expect(scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
             if (scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .deny_once })) |_| {
                 return error.TestUnexpectedResult;
             } else |err| {
@@ -2360,7 +2360,7 @@ test "Task permission review preserves the first Host-accepted decision" {
             }
         } else {
             try scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .deny_session });
-            try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
+            try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
         }
         const task = scenario.control.testTask(scenario.task_id).?;
         try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
@@ -2622,8 +2622,8 @@ test "Task permission review redelegation never reuses an earlier result" {
     defer current.deinit();
     try std.testing.expect(current.identity.delegation_generation > previous.identity.delegation_generation);
     var commit = ReviewCommit{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(previous.identity, reviewSuggestion(.allow_once, "old"), commit.effects(scenario)));
-    try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(current.identity, reviewSuggestion(.allow_once, "new"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(previous.identity, reviewSuggestion(.allow_once, "old"), commit.effects(scenario)));
+    try std.testing.expect(scenario.control.task_runtime.acceptPermissionReview(current.identity, reviewSuggestion(.allow_once, "new"), commit.effects(scenario)));
     try std.testing.expectEqual(@as(usize, 1), commit.calls);
 }
 
@@ -2636,10 +2636,10 @@ test "Task permission review rejects every mismatched identity field without dis
     inline for (std.meta.fields(product_task.PermissionReviewIdentity)) |field| {
         var stale = preparation.identity;
         @field(stale, field.name) += 1;
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(stale, reviewSuggestion(.allow_once, "stale"), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(stale, reviewSuggestion(.allow_once, "stale"), commit.effects(scenario)));
     }
     try std.testing.expectEqual(@as(usize, 0), commit.calls);
-    try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "current"), commit.effects(scenario)));
+    try std.testing.expect(scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "current"), commit.effects(scenario)));
 }
 
 test "Task permission review capacity rejection and invalid reasons leave a manual wait" {
@@ -2653,7 +2653,7 @@ test "Task permission review capacity rejection and invalid reasons leave a manu
         defer preparation.deinit();
         var commit = ReviewCommit{};
         if (reason) |value| {
-            try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, value), commit.effects(scenario)));
+            try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, value), commit.effects(scenario)));
             try records.expect(0, .@"permission.review_finished", .@"error", .{ .outcome = "failed", .cause = "unavailable", .origin = "internal", .sub_reason = "invalid_reason", .tool_namespace = "builtin" });
         } else {
             try std.testing.expect(scenario.control.task_runtime.finishPermissionReview(preparation.identity, .{}));
@@ -2682,7 +2682,7 @@ test "Task permission review logs an expired SDK request once with its elapsed t
     try std.testing.expect(access.pendingUiObservation() == null);
     ms += 37;
     var commit: ReviewCommit = .{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(prepared.identity, reviewSuggestion(.allow_once, "private-log-sentinel"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(prepared.identity, reviewSuggestion(.allow_once, "private-log-sentinel"), commit.effects(scenario)));
     try std.testing.expectEqual(0, commit.calls);
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"permission.review_finished", .@"error", .{ .task_id = scenario.task_id, .run_id = prepared.identity.run_id, .outcome = "failed", .cause = "unavailable", .origin = "internal", .sub_reason = "stale_request", .tool_namespace = "builtin", .duration_ms = 37 });
@@ -2707,7 +2707,7 @@ test "Task permission review prepared data survives cancellation deletion and sh
         try std.testing.expectEqualStrings("fixture-secret", preparation.execution.secret);
         try std.testing.expect(std.mem.indexOf(u8, preparation.input.user_intent, "bounded operation") != null);
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
         try std.testing.expectEqual(@as(usize, 0), commit.calls);
     }
 }
@@ -14761,7 +14761,7 @@ test "active input accepted during review prevents automatic allow but not manua
     const result = try scenario.control.testSendInput("review-interjection", scenario.task_id, task.durable.binding_epoch, .{ .run = task.runtime.active_run_id }, .{ .text = "do not delete that directory" });
     try std.testing.expectEqual(.submitted, result.outcome);
     var commit: ReviewCommit = .{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(review.identity, reviewSuggestion(.allow_once, "bounded operation"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(review.identity, reviewSuggestion(.allow_once, "bounded operation"), commit.effects(scenario)));
     try std.testing.expectEqual(@as(usize, 0), commit.calls);
     try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
     _ = try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, review.identity.request_id, .{ .permission = .deny_once });
@@ -14793,7 +14793,7 @@ test "active input before review preparation stays manual, and a reviewer's deny
         _ = try scenario.control.testSendInput("constraint", scenario.task_id, task.durable.binding_epoch, .{ .run = task.runtime.active_run_id }, .{ .text = "do not delete" });
         if (prepared) |review| {
             var commit: ReviewCommit = .{};
-            try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(review.identity, reviewSuggestion(.deny, "forbidden operation"), commit.effects(scenario)));
+            try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(review.identity, reviewSuggestion(.deny, "forbidden operation"), commit.effects(scenario)));
             try std.testing.expectEqual(@as(usize, 0), commit.calls);
             try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
             try std.testing.expectEqual(.deny, task.runtime.permission_review.audit.?.outcome);
@@ -17394,7 +17394,7 @@ test "Task permission handoff reason is copied before cancellation invalidates t
     var preparation = try scenario.prepare();
     defer preparation.deinit();
     var commit = ReviewCommit{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.needs_user, "Confirm this publication."), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.needs_user, "Confirm this publication."), commit.effects(scenario)));
     const task = scenario.control.testTask(scenario.task_id).?;
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
     try scenario.control.cancel(scenario.task_id, preparation.identity.run_id);

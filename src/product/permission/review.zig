@@ -6,6 +6,9 @@ const std = @import("std");
 const completion = @import("agent_completion");
 
 pub const max_input_bytes: usize = 32 * 1024;
+/// The sanitized arguments' share of the input; the user history takes the
+/// rest.
+pub const max_arguments_bytes: usize = max_input_bytes / 2;
 pub const max_arguments_depth: usize = 64;
 pub const max_result_bytes: usize = 2048;
 pub const max_reason_characters: usize = 120;
@@ -17,6 +20,23 @@ pub const max_output_tokens: u64 = 4096;
 pub const timeout_ms: u64 = 60_000;
 /// DNS, TCP and TLS share at most 15 s of the review budget.
 const connect_timeout_ms: u32 = @min(timeout_ms, 15_000);
+
+/// Why the caller could not prepare a request for review. The caller
+/// sanitizes, since it holds the credentials; what a failure means for the
+/// request is Task's.
+pub const PreparationFailure = enum {
+    /// Memory for the sanitized copy ran out.
+    capacity,
+    /// The arguments or the history went past `max_arguments_depth`,
+    /// `max_arguments_bytes` or `max_input_bytes`.
+    input_limit,
+    /// A known credential is an argument's key or a number, which cannot be
+    /// redacted in place: the request is not sent.
+    sensitive_arguments,
+    /// The arguments did not decode, or the reviewer's call could not be
+    /// set up or started.
+    unavailable,
+};
 
 /// Borrowed until review returns. The caller must remove credentials and other
 /// prohibited secrets before admission; this module is not a DLP classifier.
