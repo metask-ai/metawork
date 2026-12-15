@@ -124,8 +124,8 @@
 - **做什么**：把 schema 3 的 `mcp/registry.json` 单向迁移为 schema 4：去掉每个服务的安装记录（Agent 安装留下的原始请求、来源和中间凭据槽），服务本身原样保留；记录里 Stop 尚未停用的服务改为停用。只被这些记录引用的凭据（请求副本与中间凭据）在迁移提交时经凭据 journal 退休，提交失败时按 journal 的现有恢复收尾。
 - **代码**：`src/product/mcp/configuration.zig` 的 `migrateSchemaThree`、`schemaThreeRetiredLocators`、`planSchemaThreeRetirement` 与 schema 3 的旧类型；入口是 `src/app/mcp_startup.zig` 的配置读取。测试在 `configuration.zig` 与 `mcp_startup.zig`。没有 guard。
 - **owner**：Product Control 持有的 MCP aggregate。
-- **为什么需要**：0.2.11 到 `<M>` 的前一个版本写 schema 3，`<M>` 起写 schema 4（`ManageMcp` 取代 `InstallMcpServer`）。`<M>` 在升版本时填入。
-- **删除条件**：版本由用户定，写法同 schema 2 迁移：某个后续 minor 版本删除，前一个 minor 的最后一个版本作为中间版本。
+- **为什么需要**：0.2.11 到 `<M>` 的前一个版本写 schema 3，`<M>` 起写 schema 4（`ManageMcp` 取代 `InstallMcpServer`）。
+- **删除条件**：`<M>` 发出满 90 天，并且之后至少又发出两个对外版本。`<M>` 是带 `ManageMcp` 的对外版本，在它发布时填入。
 - **删除后旧版本用户怎么升级**：先安装 `<M>` 到删除前的任一版本并启动一次。直接升级时 schema 3 配置按无法解码处理：原字节隔离、装入空配置，用户需要重新添加连接器；系统凭据库里的旧凭据留在原处。
 
 ### Models 退役格式识别
