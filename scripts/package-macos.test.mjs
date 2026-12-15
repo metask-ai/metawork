@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  rmSync,
+  mkdirSync,
+  writeFileSync,
+} from "node:fs";
 import { execFileSync } from "node:child_process";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -280,12 +286,10 @@ test("macOS package architecture gate rejects mislabeled and universal executabl
   );
 });
 
-test("stage each target from its installed bundle and preserve the trimmed key", async (t) => {
+test("stage each target from its installed bundle", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "macos-stage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const key = path.join(root, "key");
   const stage = path.join(root, "stage");
-  writeFileSync(key, "  public-key\r\n");
   for (const arch of ["arm64", "x64"]) {
     const bundle = {
       root: path.join(root, arch),
@@ -294,18 +298,17 @@ test("stage each target from its installed bundle and preserve the trimmed key",
     mkdirSync(path.join(bundle.root, "bin"), { recursive: true });
     for (const name of ["rg", "ripgrep-LICENSE-MIT"])
       writeFileSync(path.join(bundle.root, "bin", name), arch + name);
-    await stageMacosInputs(bundle, stage, key);
+    await stageMacosInputs(bundle, stage);
     assert.equal(readFileSync(path.join(stage, "rg"), "utf8"), arch + "rg");
     assert.equal(
       readFileSync(path.join(stage, "ripgrep-LICENSE-MIT"), "utf8"),
       arch + "ripgrep-LICENSE-MIT",
     );
-    assert.equal(
-      readFileSync(path.join(stage, "native-update.keys"), "utf8"),
-      "public-key",
-    );
+    // The SDK writes the update keys from app.zon's .updates; nothing
+    // stages a copy of its own any more.
+    assert.equal(existsSync(path.join(stage, "native-update.keys")), false);
     rmSync(path.join(bundle.root, "bin/rg"));
-    await assert.rejects(stageMacosInputs(bundle, stage, key), /ENOENT/);
+    await assert.rejects(stageMacosInputs(bundle, stage), /ENOENT/);
   }
 });
 test("ZIP and DMG comparison rejects different bytes under identical names", async (t) => {

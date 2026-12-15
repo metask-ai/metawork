@@ -19,8 +19,10 @@ const ArtifactOption = enum {
     automation,
 };
 
-// Enable when macOS distributions publish a signed feed again.
-const enable_macos_sdk_updates = false;
+// Whether the release build's runner gets app.zon's `.updates`, which hands
+// update checks to the Native SDK updater. Until then, and in every other
+// build, the runner sees app.zon without that block.
+const enable_sdk_updates = false;
 
 pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag == .windows)
@@ -1952,6 +1954,19 @@ fn addMcpInteropTests(
     return &run.step;
 }
 
+/// app.zon without its `.updates` block, found by the same opening and
+/// closing lines scripts/update-config.mjs reads it by.
+fn withoutUpdates(b: *std.Build, manifest: []const u8) []const u8 {
+    const open = "\n    .updates = .{";
+    const start = std.mem.indexOf(u8, manifest, open) orelse return manifest;
+    if (std.mem.indexOfPos(u8, manifest, start + open.len, open) != null)
+        @panic("app.zon declares .updates more than once");
+    const close = std.mem.indexOfPos(u8, manifest, start + open.len, "\n    },") orelse
+        @panic("app.zon .updates has no closing line");
+    const line_end = std.mem.indexOfScalarPos(u8, manifest, close + 1, '\n') orelse manifest.len - 1;
+    return b.fmt("{s}{s}", .{ manifest[0 .. start + 1], manifest[line_end + 1 ..] });
+}
+
 fn wireAgentCore(
     b: *std.Build,
     root_module: *std.Build.Module,
@@ -1968,16 +1983,12 @@ fn wireAgentCore(
     root_module.resolved_target = target;
 
     const runner = existingImport(root_module, "runner");
-    // The SDK runner configures the engine before App.start. Only the macOS
-    // distribution gets installation authority, including when a test feed is selected.
-    if (enable_macos_sdk_updates and target.result.os.tag == .macos and artifact != .automation and distribution and automatic_update_checks) {
-        const fields = std.mem.cutPrefix(u8, std.mem.trimStart(u8, @embedFile("app.zon"), " \r\n"), ".{") orelse @panic("expected app.zon struct");
-        const public_key = std.mem.trim(u8, @embedFile("src/product/update_public_key.txt"), " \r\n");
-        const updates = b.fmt(
-            ".updates = .{{ .mode = \"app\", .channels = .{{ \"stable\", \"beta\" }}, .feed_url = \"https://metawork.metask-ai.com/updates/{{channel}}/{{target}}/native-update.json\", .public_key = \"{s}\" }},",
-            .{public_key},
-        );
-        const manifest = b.addWriteFiles().add("macos-app.zon", b.fmt(".{{{s}{s}", .{ updates, fields }));
+    // The SDK runner configures its updater from the manifest before
+    // App.start. Only the released build that opts into official checks
+    // keeps `.updates`; development, automation and test builds must never
+    // reach the release feed, so their runner reads app.zon without it.
+    if (!(enable_sdk_updates and distribution and automatic_update_checks)) {
+        const manifest = b.addWriteFiles().add("app.zon", withoutUpdates(b, @embedFile("app.zon")));
         runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
     }
     const artifact_options = b.addOptions();

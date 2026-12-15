@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import {
   renameSync,
   rmdirSync,
-  writeFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -22,6 +21,11 @@ import {
   parseNativeProductIdentity,
   readNativePackageManifest,
 } from "./package-metadata.mjs";
+import {
+  readUpdateConfig,
+  requireReleaseUpdateKeys,
+  trustedUpdateKeys,
+} from "./update-config.mjs";
 import { preflightMacosIcon } from "./macos-icon-preflight.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import {
@@ -576,13 +580,9 @@ export function nativePackageArgs(identity) {
     : [...args, "--signing", "adhoc"];
 }
 
-export async function stageMacosInputs(bundle, destination, keySource) {
+export async function stageMacosInputs(bundle, destination) {
   rmSync(destination, { recursive: true, force: true });
   await stageAgentCoreRuntimeAssets(bundle, destination);
-  writeFileSync(
-    path.join(destination, "native-update.keys"),
-    readFileSync(keySource, "utf8").trim(),
-  );
 }
 
 function verifyBundleSignature(target, identity, identifier, deep = false) {
@@ -650,7 +650,29 @@ function verifyApp(check, app, identity, distribution, sections) {
   check("built-in office Skill", () =>
     verifyOfficeSkill(path.join(app, "Contents/Resources")),
   );
-  for (const target of ["native-update.keys", "licenses/ripgrep-LICENSE-MIT"]) {
+  // app.zon declares `.updates`, so the SDK writes the keys the update
+  // helper trusts and builds the helper itself, signed inside the app.
+  check("update keys", () => {
+    const keys = readFileSync(
+      path.join(app, "Contents/Resources/native-update.keys"),
+      "utf8",
+    );
+    const expected = trustedUpdateKeys(readUpdateConfig(repositoryRoot)).join(
+      ",",
+    );
+    if (keys !== expected)
+      throw new Error("packaged native-update.keys differs from app.zon");
+  });
+  check("update helper architecture and signature", () => {
+    const helper = path.join(app, "Contents/Helpers/native-update");
+    verifyArchitecture(helper, distribution.executable);
+    verifyBundleSignature(
+      helper,
+      identity,
+      `${localProductIdentity.bundleId}.native-update`,
+    );
+  });
+  for (const target of ["licenses/ripgrep-LICENSE-MIT"]) {
     check(target, () => {
       if (
         !readFileSync(path.join(app, "Contents/Resources", target)).equals(
@@ -834,11 +856,7 @@ export function prepareArchives(sdkDmg, dmg, app, zip) {
 }
 
 async function packageArchitecture(distribution, bundle, identity) {
-  await stageMacosInputs(
-    bundle,
-    inputsPath,
-    path.join(repositoryRoot, "src/product/update_public_key.txt"),
-  );
+  await stageMacosInputs(bundle, inputsPath);
   verifyArchitecture(path.join(inputsPath, "rg"), distribution.executable);
   runNode("scripts/build.mjs", [
     "release",
@@ -922,6 +940,11 @@ async function packageMacos(selection, signing) {
     );
   }
   preflightMacosIcon(macosIconComposerSourcePath, appIconPngSourcePath);
+  if (signing === "required")
+    requireReleaseUpdateKeys(
+      readUpdateConfig(repositoryRoot),
+      "A signed macOS package",
+    );
   const identity =
     signing === "required" ? resolveDistributionIdentity() : null;
   if (identity) run(layoutPython, [layoutVerifier, "--check-dependencies"]);

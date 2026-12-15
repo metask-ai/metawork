@@ -5,7 +5,7 @@
 1. 更新 `app.zon` 中的产品版本及各包的版本镜像，在 `CHANGELOG.md` 写入该版本的发布说明。通过 PR 将 `chore: release` 提交合入 `main`。
 2. 在合入的确切提交上推送 `v<major>.<minor>.<patch>` 标签。[Release workflow](../.github/workflows/release.yml) 核对标签属于 `main` 的历史、版本与 `app.zon` 一致，并从 CHANGELOG 对应版本段创建或更新 Release 草稿。
 3. 草稿作业通过后，CI 从该标签为 Windows 和 macOS 的 x64、ARM64 分别运行打包脚本。Windows 验证未签名安装器，macOS 验证 ad hoc 签名的 `.app`。正式分发使用**同一标签的提交**和对应 target 的锁定 AgentCore bundle，在持有签名身份的机器上按[Windows 分发](windows-distribution.md)生成并验证签名安装器，按[macOS 分发](macos-distribution.md)签名、公证并验证 DMG。
-4. 将两份 macOS DMG 和两份 Windows NSIS EXE 上传到本版本的下载目录，逐一读回验证。在同一发布窗口公开 GitHub Release、更新浏览器清单，并从公开的 `manifest.json` 核对四个下载地址。本版不发布 macOS 签名 feed，也不上传打包流程生成的 macOS 更新 ZIP。GitHub Release 只刊载版本说明，安装包由下载主机分发。已发布版本的修正使用新的 patch 版本和标签。
+4. 将两份 macOS DMG、两份 Windows NSIS EXE 和打包同时产出的四份更新 ZIP 上传到本版本的下载目录，逐一读回验证；再按[更新包与签名 feed](#更新包与签名-feed)签名并最后上传四份 feed。在同一发布窗口公开 GitHub Release、更新浏览器清单，并从公开的 `manifest.json` 核对四个下载地址。GitHub Release 只刊载版本说明，安装包由下载主机分发。已发布版本的修正使用新的 patch 版本和标签。
 
 ## 浏览器下载清单
 
@@ -29,62 +29,66 @@
 }
 ```
 
-继续发布上述四个下载目标。Windows x64 和 arm64 指向已验签、已读回校验的 NSIS EXE，地址位于 `https://downloads.metask-ai.com/` 下。发布下载页及清单时省略 `installers` 字段，使 Windows 用户通过浏览器下载安装包；现有应用内 Inno 安装路径只适用于提供了相应清单条目的旧分发。
+继续发布上述四个下载目标。Windows x64 和 arm64 指向已验签、已读回校验的 NSIS EXE，地址位于 `https://downloads.metask-ai.com/` 下。**清单永远不带 `installers` 字段。** 0.3.5–0.3.8 的 Windows 客户端仍会读取它：带上本架构的条目，这些已发布的客户端就会以 Inno 参数静默运行签过名的 EXE，而它们信任的公钥已经停用。
 
-<a name="macos-应用内更新"></a>
+## 更新包与签名 feed
 
-## macOS 签名 feed
+应用内更新由 Native SDK 负责：客户端按 `app.zon` 的 `.updates` 读取 `https://downloads.metask-ai.com/metawork/updates/{channel}/{target}/native-update.json`，用其中信任的公钥验签后下载、校验并安装更新 ZIP。渠道只有 `stable`。feed 的地址固定，与版本无关：已安装的客户端只会请求这一个地址。
 
-以下步骤仅供重新启用 macOS 应用内更新后使用。本版跳过本节全部步骤。
+`npm run package:windows` 用同一个已签名镜像同时产出安装器和 `metawork-<版本>-windows-<x64|arm64>.zip`；`npm run package:macos` 在 Developer ID 签名、公证之后产出与 DMG 内应用逐字节相同的 `metawork-<版本>-macos-<arm64|x64>.zip`，以及 SDK 放入应用包的 `Contents/Helpers/native-update` 和 `native-update.keys`。签名打包在 `app.zon` 仍是占位公钥时拒绝运行。
 
-每个渠道、每个 SDK target 有一份独立的 Ed25519 envelope。客户端地址为 `https://metawork.metask-ai.com/updates/{channel}/{target}/native-update.json`。默认渠道是 `stable`，测试同事手动选择 `beta`。渠道写入签名 payload；把 beta 升为 stable 时，对已验证的同一版本 ZIP 用 `--channel stable` 重新签名。
+从第一个打开 SDK 更新的版本起，每次发版依次：
 
-1. 从版本标签运行正式 `npm run package:macos`。每个架构使用命令校验通过的最终 DMG/ZIP 对；ZIP 和只读 DMG 中的应用已 staple 且内容逐字节相同。先上传 ZIP，再签最终的 HTTPS 下载地址；地址可经 HTTPS 重定向。feed 的大小与 SHA-256 对应实际上传的 ZIP 字节。
-2. 在持有密钥的发布机用下列命令生成所选渠道的两个 feed。设置 `VERSION` 为标签版本号，`CHANNEL` 为 `beta` 或 `stable`，`UPDATE_KEY` 为创建者持有的原 Ed25519 seed 文件路径。`npm ci` 安装 lockfile 固定的 SDK。签名脚本从 `app.zon` 读取应用标识与版本，交给 `native update sign` 检查包内的标识、版本和 Mach-O 架构，签名并验签。正式发布使用 #376 的公钥，客户端公钥文件仍为空的标签可按下例从 Git 历史取出同一把公钥。临时演练时传入测试公钥及对应的临时私钥。
+1. 把四份 ZIP 与安装包一起上传到 `https://downloads.metask-ai.com/metawork/v<版本>/`，逐一取回，核对字节数和 SHA-256。
+2. 在发布机上用主钥（或[换钥](#换钥)规程指定的那把钥）签四份 feed。脚本按版本和 target 推出归档地址，只用 `app.zon` 声明的渠道，不提供降级，签完立即自验：
 
 ```bash
 set -eu
-stage=$(mktemp -d)
-if [ -s src/product/update_public_key.txt ]; then
-  cp src/product/update_public_key.txt "$stage/trusted.pub"
-else
-  git show 85c0b33c:src/product/update_public_key.txt > "$stage/trusted.pub"
-fi
-for arch in arm64 x64; do
-  case "$arch" in
-    arm64) target=macos-aarch64 ;;
-    x64)   target=macos-x86_64 ;;
+for target in macos-aarch64 macos-x86_64 windows-x86_64 windows-aarch64; do
+  case "$target" in
+    macos-aarch64)   zip="metawork-${VERSION}-macos-arm64.zip" ;;
+    macos-x86_64)    zip="metawork-${VERSION}-macos-x64.zip" ;;
+    windows-x86_64)  zip="metawork-${VERSION}-windows-x64.zip" ;;
+    windows-aarch64) zip="metawork-${VERSION}-windows-arm64.zip" ;;
   esac
-  zip="metawork-${VERSION}-macos-${arch}.zip"
-  url="https://downloads.metask-ai.com/metawork/v${VERSION}/${zip}"
-  slot="updates/${CHANNEL}/${target}"
-  mkdir -p "$stage/$slot"
-  node scripts/sign-macos-update.mjs "zig-out/package/$zip" "$url" "$target" \
-    --channel "$CHANNEL" --private-key "$UPDATE_KEY" --public-key "$stage/trusted.pub" \
-    > "$stage/$slot/native-update.json"
+  mkdir -p "feeds/updates/stable/$target"
+  node scripts/sign-update.mjs sign "zig-out/package/$zip" "$target" \
+    --private-key "$UPDATE_KEY" --output "feeds/updates/stable/$target/native-update.json"
 done
 ```
 
-3. 将本地 `$stage/updates/$CHANNEL/` 的两个 JSON 按原目录名上传至 CloudBase。单个 feed 是一次完整对象替换。正式渠道在公开前先用暂存地址读回，发布后从客户端的公开地址重复验证。在下面的循环中 `FEED_ROOT` 取对应的 HTTPS 托管根地址，正式环境为 `https://metawork.metask-ai.com`。校验仅需要可信公钥和同一标签的工作树。
+3. **最后**把 `feeds/updates/stable/` 下的四份 feed 按原目录名上传到 `https://downloads.metask-ai.com/metawork/updates/stable/`，再以客户端请求的地址取回 feed 和 ZIP，逐一核对：`node scripts/sign-update.mjs verify <取回的 ZIP> <target> <取回的 feed>`。下载主机对不存在的路径返回 200 的兜底页，CDN 会缓存它，所以 feed 上传之前任何人都不请求 feed 的地址；第一个打开 SDK 更新的版本必须在它公开之前上传自己的四份 feed。
+4. 保留本次四份 feed 的副本。撤回坏版本时把上一版的副本原样重新上传；已装上的用户由新的 patch 版本修复，不签降级。下载主机返回 `Cache-Control: public, max-age=300, s-maxage=600`（2026-12-15 实测），撤回或更新后的 feed 最长约 10 分钟才到达全部客户端；读回仍是旧内容时等待或在 CloudBase 刷新该路径。
+
+CI 的 Windows 打包作业用一次性生成的密钥对本次 ZIP 运行 `node scripts/sign-update.mjs check`，确认它能通过 SDK 的签名检查；发布密钥从不进入 CI。
+
+### 发布更新密钥
+
+客户端信任 `app.zon` `.updates` 中的 `public_key`（主钥 A）和 `public_keys`（离线备用钥 B）。两把私钥都只由发布负责人在发布机上生成和保管，不进入仓库、构建产物、下载主机或 CI。仓库现在填的是两把**占位公钥**（固定标签的 SHA-256，没有人持有对应私钥）：签名打包、`sign-update.mjs sign` 和推送的版本标签都会拒绝它们。
+
+首次填写，在第一个打开 SDK 更新的版本之前：
+
+1. 在发布机上分别生成两把钥，命令各打印一行 base64 公钥：
 
 ```bash
-for arch in arm64 x64; do
-  case "$arch" in
-    arm64) target=macos-aarch64 ;;
-    x64)   target=macos-x86_64 ;;
-  esac
-  zip="metawork-${VERSION}-macos-${arch}.zip"
-  url="https://downloads.metask-ai.com/metawork/v${VERSION}/${zip}"
-  slot="updates/${CHANNEL}/${target}/native-update.json"
-  curl -fsSL --proto '=https' --proto-redir '=https' "$FEED_ROOT/$slot" -o "$stage/readback.json"
-  curl -fsSL --proto '=https' --proto-redir '=https' "$url" -o "$stage/readback.zip"
-  cmp "$stage/$slot" "$stage/readback.json"
-  node scripts/sign-macos-update.mjs "$stage/readback.zip" "$url" "$target" \
-    --channel "$CHANNEL" --verify "$stage/readback.json" --public-key "$stage/trusted.pub"
-done
+native update keygen --private-key <主钥 A 的保管路径>
+native update keygen --private-key <备用钥 B 的保管路径>
 ```
 
-4. stable 发布后也读回 `manifest.json`，逐项核对两份 DMG 和两份 NSIS EXE 的地址及可下载性。遇到旧缓存按响应的 `Cache-Control` 等待后再核对（现有浏览器清单为 `max-age=300, s-maxage=600`）。保留本次两个 feed 与旧清单的发布副本，任一对象上传失败时以同一批已验产物重试。发布私钥由创建者保管，CI 只验证构建和测试用签名。
+2. 把 A 的公钥填入 `app.zon` 的 `.public_key = "…"`，把 B 的公钥填入 `.public_keys = .{"…"}`，两处都替换掉占位值，其余字段不动。
+3. A 存放在发布机的加密位置并另存一份离线副本；B 只存离线副本，平时不放在发布机上。任何一把丢失都无法补回。
+
+#### 换钥
+
+所有版本的客户端读同一份 feed，只认自己信任的钥。规则：
+
+- **R1** 签 feed 的钥必须被每个仍支持的版本信任。
+- **R2** 仍支持的版本：90 天内发布的版本，加上最近两个公开版本。更早的版本验不过新 feed 时，界面提示并提供官网下载，用户手动安装一次。
+- **R3** 任何时候都至少有一把离线备用钥被所有仍支持的版本信任。
+
+计划内把主钥 A 换成 C：版本 Vn 信任 `{C, A, B}`，feed 仍用 A 签；Vn 满足 R2（满 90 天且之后又发了两个公开版本）后改用 C 签；之后的版本去掉 A，信任 `{C, B}`。换备用钥 B 为 D 时，先发信任 `{A, B, D}` 的版本，满足 R2 后再去掉 B。信任列表最多四把。
+
+主钥丢失或泄露：立即发出信任 `{C, B, D}`（新主钥 C、旧备用钥 B、新备用钥 D）的版本 Vn，用 B 签它的 feed；Vn 满足 R2 后改用 C 签，再去掉 B。过渡期内旧版本只信任 B，而 B 正在使用，R3 暂不成立。泄露的限制：已安装、尚未升级的客户端仍信任 A，SDK 没有撤销名单，feed 也没有有效期；在它们升级之前，同时掌握 A 和 feed 托管位置的人可以向它们推送签名的更新，包括签名的降级。两把钥都丢失后，只能由用户从官网手动重装。
 
 ## Office Python 组件
 

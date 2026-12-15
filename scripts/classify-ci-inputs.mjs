@@ -28,6 +28,10 @@ const packagingInputs = new Set([
   "scripts/verify-frontend-build.mjs",
   "scripts/generate-renderer-wire.mjs",
   "scripts/agentcore-runtime-assets.mjs",
+  // The packagers read app.zon's update keys through it, and the packaging
+  // job signs each Windows update archive with the signer.
+  "scripts/update-config.mjs",
+  "scripts/sign-update.mjs",
   "frontend/vite.config.ts",
   "frontend/index.html",
   "frontend/package.json",

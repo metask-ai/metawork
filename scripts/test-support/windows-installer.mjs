@@ -19,6 +19,9 @@ for (const [argv, skipSigning] of [
       path.join(root, "app.zon"),
     );
     assert.equal(args.includes("--no-sign"), skipSigning);
+    // The installer and the update archive come from the same signed image.
+    assert.ok(args.includes("--installer"));
+    assert.ok(args.includes("--update-archive"));
   });
   await buildWindowsInstaller(
     root,

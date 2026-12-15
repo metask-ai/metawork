@@ -143,6 +143,13 @@ jobs:
           fi
           echo "app.zon declares $VERSION"
 
+      # Until the release update keys replace the placeholders in app.zon, a
+      # released build would trust keys nobody can sign with and never update
+      # in the app. A tag is the last point to stop that.
+      - name: Require the release update keys
+        shell: bash
+        run: node scripts/update-config.mjs --require-release-keys
+
       - name: Take the release notes from the changelog
         shell: bash
         run: |
@@ -330,6 +337,25 @@ jobs:
         run: |
           npm run package:windows -- "$ARCHITECTURE" 2>&1 | tee package.log
 
+      # The archive the SDK updater installs from must pass the SDK's own
+      # signing checks before a release depends on it. A key made for this
+      # check signs it and is thrown away; no release key is ever here.
+      - name: Check the update archive against the SDK signer
+        shell: bash
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          case "$ARCHITECTURE" in
+            x64) target=windows-x86_64 ;;
+            arm64) target=windows-aarch64 ;;
+          esac
+          archives=(zig-out/package/metawork-*-windows-"$ARCHITECTURE".zip)
+          if [[ ${#archives[@]} -ne 1 || ! -f "${archives[0]}" ]]; then
+            echo "::error::Expected one Windows $ARCHITECTURE update archive, found ${archives[*]}"
+            exit 1
+          fi
+          node scripts/sign-update.mjs check "${archives[0]}" "$target"
+
       - name: Verify Windows x64 installation and migration
         if: matrix.architecture == 'x64'
         shell: pwsh
@@ -354,9 +380,9 @@ jobs:
         run: |
           {
             printf '### Windows %s\n\n' "$ARCHITECTURE"
-            line=$(grep -E '^built (unsigned|signed) Windows ' package.log 2>/dev/null | tail -1 || true)
-            if [[ -n "$line" ]]; then
-              printf -- '- %s\n' "${line#built }"
+            lines=$(grep -E '^built (unsigned|signed) Windows ' package.log 2>/dev/null || true)
+            if [[ -n "$lines" ]]; then
+              while IFS= read -r line; do printf -- '- %s\n' "${line#built }"; done <<< "$lines"
               printf -- '- Unsigned and unnotarized: a verification artifact, never a release artifact.\n'
             else
               printf -- '- No installer measurement was produced; the packaging run did not reach the end.\n'

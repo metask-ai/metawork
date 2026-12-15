@@ -50,6 +50,8 @@ test("Native test and distribution changes select their respective jobs", () => 
     "scripts/macos-icon-preflight.mjs",
     "scripts/main-package-contents.mjs",
     "scripts/office-skill-assets.mjs",
+    "scripts/update-config.mjs",
+    "scripts/sign-update.mjs",
     "src/product/skill/builtin/office/SKILL.md",
   ];
   assert.deepEqual(classifyChangedPaths([...native, ...packaging]), {

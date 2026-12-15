@@ -11,7 +11,6 @@
     .resources = .{
         .{ .path = "src/product/skill/builtin", .target = "skills" },
         .{ .path = "zig-out/macos-package-inputs/ripgrep-LICENSE-MIT", .target = "licenses/ripgrep-LICENSE-MIT", .platforms = .{"macos"} },
-        .{ .path = "zig-out/macos-package-inputs/native-update.keys", .target = "native-update.keys", .platforms = .{"macos"} },
         .{ .path = "assets/icons/tray-icon.png", .target = "assets/icons/tray-icon.png", .platforms = .{"macos"} },
     },
     .icons = .{
@@ -27,6 +26,16 @@
         .languages = .{ "en-US", "zh-CN" },
         .sign_command = "node scripts/sign-windows-file.mjs %1",
         .hooks = "packaging/windows/migration.nsh",
+    },
+    // The two keys are placeholders nobody can sign for until the release
+    // keys replace them (see the update key section of docs/release.md).
+    .updates = .{
+        .feed_url = "https://downloads.metask-ai.com/metawork/updates/{channel}/{target}/native-update.json",
+        .public_key = "XziiGGCmH5nZmJNwb/+3MOhruPUvkmB1PgM1UO7uczk=",
+        .public_keys = .{"Ygwp+wQM9WDEWWCLAkIYfnx7hj/oITUZAh8oR0egYcw="},
+        .channels = .{"stable"},
+        .check_on_start = true,
+        .mode = "app",
     },
     .permissions = .{ "window", "notifications" },
     .capabilities = .{ "webview", "js_bridge", "file_drops", "tray", "notifications" },
