@@ -80,7 +80,7 @@ pub fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Us
 
 /// The launch resolves what the due-time judgment admitted, without
 /// judging again.
-pub fn validateScheduledLaunch(self: *Runtime, input: product_schedule.TaskLaunch) Error!void {
+pub fn validateScheduledLaunch(self: *Runtime, input: product_schedule.TaskLaunch) error{ OutOfMemory, ExecutionUnavailable, ExecutionGenerationMismatch }!void {
     var candidate = (self.custom_providers.resolveRoute(input.model_ref, .{ .source_generation = input.source_generation, .protocol = input.protocol }, input.catalog_generation) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ProtocolChanged => return error.ExecutionGenerationMismatch,
@@ -94,7 +94,6 @@ pub fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
         .context = self,
         .has_active_fn = scheduleTaskHasActive,
         .preflight_fn = scheduleTaskPreflight,
-        .launch_fn = scheduleTaskLaunch,
         .observe_fn = scheduleTaskObservation,
         .unattended_run_fn = scheduleTaskUnattendedRun,
         .awaiting_approval_fn = scheduleTaskAwaitingApproval,
@@ -143,61 +142,65 @@ fn scheduleTaskHasActive(context: *anyopaque, task_id: u64) bool {
 fn scheduleTaskPreflight(context: *anyopaque, input: product_schedule.TaskLaunch) product_schedule.TaskPreflight {
     const self: *Runtime = @ptrCast(@alignCast(context));
     if (self.history_writer.requiredBlocked()) return .wait;
-    if (self.shutting_down or !self.skill.identitySourceTrusted()) return .{ .retry = error.ExecutionUnavailable };
+    if (self.shutting_down or !self.skill.identitySourceTrusted()) return .{ .retry = .unavailable };
     validateScheduledLaunch(self, input) catch |err| return switch (err) {
-        error.ExecutionUnavailable, error.ExecutionInUse, error.ExecutionGenerationMismatch => .{ .retry = err },
-        else => .{ .rejected = err },
+        error.ExecutionUnavailable => .{ .retry = .unavailable },
+        error.ExecutionGenerationMismatch => .{ .retry = .execution_changed },
+        error.OutOfMemory => .out_of_memory,
     };
     return .ready;
 }
 
-// guard: owner-callback
-fn scheduleTaskLaunch(
-    context: *anyopaque,
-    input: product_schedule.TaskLaunch,
-) product_schedule.TaskLaunchOutcome {
-    const self: *Runtime = @ptrCast(@alignCast(context));
+/// The occurrence Schedule claimed and registered, launched once
+/// Schedule's call has returned, outside its transaction, and settled
+/// back: the Task it submitted, or why it started no Run. The caller saw
+/// Schedule's trigger register it.
+pub fn launchPendingOccurrence(self: *Runtime, authority: *const ScheduleAuthority) Error!u64 {
+    const input = self.schedule.pendingLaunch().?;
+    const launched = launchOccurrence(self, input);
+    self.schedule.settleLaunch(launched.outcome, authority.binding(), self.scheduleRedaction());
+    return switch (launched.outcome) {
+        .submitted => |task_id| task_id,
+        .rejected => launched.cause.?,
+    };
+}
+
+const Launched = struct {
+    outcome: product_schedule.TaskLaunchOutcome,
+    /// Why nothing started, in Control's terms, for a manual run's answer.
+    cause: ?Error = null,
+};
+
+fn launchOccurrence(self: *Runtime, input: product_schedule.TaskLaunch) Launched {
     // The same main-thread occurrence already resolved its exact Models
     // authority in preflight, before Schedule committed its claim.
-    var prepared = prepareScheduledAdmission(self, input) catch |err| return .{ .rejected = .{
-        .cause = err,
-        .reason = scheduledFailure(err),
-        .task_id = 0,
-    } };
+    var prepared = prepareScheduledAdmission(self, input) catch |err| return rejected(err, 0);
     const task_id = prepared.taskId();
     switch (commitPreparedScheduleCandidate(self)) {
         .committed => {},
         .failed => {
             prepared.rollback();
-            return .{ .rejected = .{
-                .cause = error.TaskPersistenceFailed,
-                .reason = .task_start_failed,
-                .task_id = 0,
-            } };
+            return .{ .outcome = .{ .rejected = .{ .reason = .task_start_failed, .task_id = 0 } }, .cause = error.TaskPersistenceFailed };
         },
         .outcome_unknown => {
             // The canonical replace may already reference this automatic
             // directory. Roll back only the in-memory candidate and
             // preserve the physical root until recovery proves its fate.
             prepared.abandon();
-            return .{ .rejected = .{
-                .cause = error.TaskPersistenceOutcomeUnknown,
-                .reason = .task_start_failed,
-                .task_id = 0,
-            } };
+            return .{ .outcome = .{ .rejected = .{ .reason = .task_start_failed, .task_id = 0 } }, .cause = error.TaskPersistenceOutcomeUnknown };
         },
     }
     _ = prepared.submit() catch |err| {
         self.history_writer.commitProjection();
         self.bumpRevision();
-        return .{ .rejected = .{
-            .cause = err,
-            .reason = scheduledFailure(err),
-            .task_id = task_id,
-        } };
+        return rejected(err, task_id);
     };
     self.bumpRevision();
-    return .{ .submitted = task_id };
+    return .{ .outcome = .{ .submitted = task_id } };
+}
+
+fn rejected(err: Error, task_id: u64) Launched {
+    return .{ .outcome = .{ .rejected = .{ .reason = scheduledFailure(err), .task_id = task_id } }, .cause = err };
 }
 
 // guard: owner-callback
@@ -279,14 +282,17 @@ pub fn scheduledTaskDefinition(
         try self.checkMetaskAuthorization(selection.target.source_id);
         break :selected .{ .model_ref = selection.target, .source_generation = selection.expected_source_generation, .protocol = found.target.protocol };
     } else retained orelse return error.InvalidScheduledTaskInput;
-    const title = try product_schedule.Definition.normalizedTitle(input.title, self.limits.max_task_title_bytes);
+    // Schedule's rule and limits; called here, in this order, only so a
+    // request with several faults reports the same one. The Store applies
+    // the rule again on create and update.
+    const title = try self.schedule.normalizedTitle(input.title);
     if (!self.workspace.automaticRootAvailable()) return error.WorkspaceUnavailable;
     const recurrence = if (input.local_recurrence) |local| resolved: {
         if (input.recurrence != null) return error.InvalidSchedule;
         break :resolved try self.schedule.resolveLocalRecurrence(local, id);
     } else input.recurrence orelse return error.InvalidSchedule;
     try recurrence.validate();
-    const instruction = try product_schedule.Definition.normalizedInstruction(input.input, self.limits.max_user_message_bytes);
+    const instruction = try self.schedule.normalizedInstruction(input.input);
     return .{ .title = title, .binding = binding, .permission_profile = scheduledPermissionProfile(input.approval_mode), .input = instruction, .recurrence = recurrence, .timezone = input.timezone };
 }
 
@@ -310,7 +316,7 @@ pub fn prepareScheduledAdmission(
     self.workspace.setAutomaticOwner(workspace.id, task.id());
     const binding_epoch = self.task_runtime.taskBindingEpoch(task.id()) orelse
         unreachable;
-    var binding = try self.prepareTaskBinding(task.id());
+    var binding = try gatherOccurrenceBinding(self, task.id());
     defer binding.deinit();
     var run_effects = self.taskRuntimeOperationEffects();
     const image_workspace = try self.workspace.taskRunAuthority(workspace.id, workspace.epoch);
@@ -321,7 +327,6 @@ pub fn prepareScheduledAdmission(
     run_effects.image_execution = &image;
     run_effects.file_delivery = &delivery;
     run_effects.file_readers = self.taskFileReaders(image_workspace.canonical_root);
-    run_effects.model_target = binding.modelTarget();
     run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
     // A scheduled Task always runs in its own Automatic Workspace, so only
     // the global file applies. The occurrence's Run is unattended.
@@ -338,6 +343,7 @@ pub fn prepareScheduledAdmission(
             .manual => .user,
             .timer => .timer,
         },
+        binding.forTask(),
         .{
             .context = self,
             .manual = false,
@@ -356,6 +362,42 @@ pub fn prepareScheduledAdmission(
         .task = task,
         .run = run,
     };
+}
+
+/// What a new occurrence Task's binding starts from: Models' and the
+/// Account's facts, and the candidate Control resolved when the Task's plan
+/// installs one. The plan and any renewal are Task's, in its occurrence
+/// start.
+pub const OccurrenceBinding = struct {
+    facts: task_runtime.Runtime.BindingFacts,
+    candidate: ?models_contract.OwnedSourceCandidate = null,
+
+    pub fn deinit(self: *OccurrenceBinding) void {
+        if (self.candidate) |*value| value.deinit();
+    }
+
+    pub fn forTask(self: *const OccurrenceBinding) task_runtime.Runtime.OccurrenceBinding {
+        return .{ .facts = self.facts, .candidate = if (self.candidate) |*value| value.input() else null };
+    }
+};
+
+pub fn gatherOccurrenceBinding(self: *Runtime, task_id: u64) Error!OccurrenceBinding {
+    const facts = self.taskBindingFacts(task_id, self.metaskUse()) orelse return error.UnknownTask;
+    return .{ .facts = facts, .candidate = switch (self.task_runtime.bindingPlan(task_id, facts)) {
+        .blocked, .keep => null,
+        .renew, .set_model, .rebind, .restore => try resolveOccurrenceCandidate(self, task_id),
+    } };
+}
+
+/// The candidate for a new occurrence Task's committed intent, its
+/// credential learned: Control's half of the Task's binding plan.
+fn resolveOccurrenceCandidate(self: *Runtime, task_id: u64) Error!models_contract.OwnedSourceCandidate {
+    const intent = self.task_runtime.modelFacts(task_id).?.intent orelse return error.ExecutionUnavailable;
+    const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
+    var candidate = (try Runtime.resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
+    errdefer candidate.deinit();
+    try self.prepareTaskCredential(candidate.input().projectedKey());
+    return candidate;
 }
 
 pub fn commitPreparedScheduleCandidate(self: *Runtime) task_runtime.DurableCommit {
@@ -446,7 +488,7 @@ pub fn scheduledTaskCause(cause: product_task.RunCause) product_schedule.TaskCau
     };
 }
 
-pub fn scheduledFailure(err: anyerror) product_schedule.FailureReason {
+pub fn scheduledFailure(err: Error) product_schedule.FailureReason {
     return switch (err) {
         error.ExecutionGenerationMismatch,
         => .execution_changed,

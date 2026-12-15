@@ -9,6 +9,7 @@ const std = @import("std");
 const control = @import("runtime.zig");
 const Runtime = control.Runtime;
 const task_driver = @import("task_driver.zig");
+const schedule_bridge = @import("schedule_bridge.zig");
 const product_task = @import("metawork_product_task");
 const task_runtime = product_task;
 const product_schedule = @import("metawork_product_schedule");
@@ -105,11 +106,13 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
         !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
     if (!self.shutting_down and (timer_elapsed or schedule_was_waiting)) {
-        self.schedule.onTimer(
+        // A claimed occurrence is launched once Schedule's call has
+        // returned; on the timer its failure is recorded, not reported.
+        if (self.schedule.onTimer(
             schedule_authority.binding(),
             self.scheduleRedaction(),
             self.scheduleTaskEffects(),
-        );
+        )) _ = schedule_bridge.launchPendingOccurrence(self, &schedule_authority) catch {};
     }
     if (self.schedule.takeChanged()) changed = true;
     // Every owner's facts have settled by here, so each observation is of

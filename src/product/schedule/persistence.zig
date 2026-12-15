@@ -1385,13 +1385,24 @@ test "Product ownership: a restored definition Control never writes (S10 table)"
     for (rows) |row| {
         var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 });
         defer store.deinit();
-        const id = try store.create(.{
-            .title = row.title,
-            .binding = .{ .model_ref = .{ .source_id = "metask:test", .model_id = "model" }, .source_generation = 1, .protocol = .anthropic_messages },
-            .permission_profile = .approval_required,
-            .input = row.input,
-            .recurrence = .{ .once = .{ .at_unix_seconds = 200 } },
-        }, 100);
+        // As a hand-edited file would hold it: restored, not created.
+        const id: u64 = 1;
+        try store.restoreItem(.{
+            .id = id,
+            .epoch = 1,
+            .definition = .{
+                .title = row.title,
+                .binding = .{ .model_ref = .{ .source_id = "metask:test", .model_id = "model" }, .source_generation = 1, .protocol = .anthropic_messages },
+                .permission_profile = .approval_required,
+                .input = row.input,
+                .recurrence = .{ .once = .{ .at_unix_seconds = 200 } },
+            },
+            .enabled = true,
+            .health = .ready,
+            .failure_reason = null,
+            .next_run_at_unix_seconds = 200,
+            .occurrences = &.{},
+        });
         var output: [max_store_bytes]u8 = undefined;
         var restored = try decode(std.testing.allocator, try encode(&output, &store), .{ .max_items = 1, .max_projection_bytes = 8192 });
         defer restored.deinit();

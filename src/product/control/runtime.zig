@@ -535,6 +535,69 @@ test "Product ownership: a Task's binding plan by Models and renewal facts is pi
     }
 }
 
+// The same rows for a scheduled occurrence's start (PR 5, S10): Control
+// resolves only the candidate the plan asks for, and Task's
+// `startOccurrence` decides the plan and the renewal as `prepareTaskBinding`
+// does for a compaction. The fixture Task is interactive, so a start whose
+// binding goes through ends at the occurrence's own check (`InvalidInput`).
+test "Product ownership: a scheduled occurrence's start takes the binding plan as a compaction does (S10)" {
+    for (binding_plan_dispositions.rows) |row| {
+        errdefer std.debug.print("binding plan row {s}\n", .{@tagName(row.situation)});
+        var control = try testRuntime();
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        _ = try control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model"));
+        task.runtime.execution().?.model_intent_revision = task.durable.model_intent.?.revision;
+        var account: TestAccount = .{ .value = TestAccount.available(17) };
+        switch (row.situation) {
+            .unchanged => {},
+            .renewal_refused, .renewal_deferred, .renewal_unrelated => control.setAccountAuthorization(account.query()),
+            .protocol_changed => {
+                const principal = control.modelsView().providers[0].principal_ref;
+                const owned = try std.testing.allocator.dupe(u8, principal);
+                defer std.testing.allocator.free(owned);
+                try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, owned, binding_plan_dispositions.responses_catalog));
+            },
+            .model_removed => try TestSupport.replaceMetaskCatalog(&control, &.{.{ .id = "fixture-model-2", .display_name = "Second" }}, "fixture-model-2"),
+        }
+        switch (row.situation) {
+            .renewal_deferred => task.runtime.active_operation = .{ .compact = 1 },
+            .renewal_unrelated => task.runtime.close_requested = true,
+            else => {},
+        }
+        defer {
+            task.runtime.active_operation = .none;
+            task.runtime.close_requested = false;
+        }
+        const started = startFixtureOccurrence(&control);
+        switch (row.prepared) {
+            .plan => try std.testing.expectError(error.InvalidInput, started),
+            .refused => |err| try std.testing.expectError(err, started),
+        }
+        try std.testing.expectEqual(row.situation == .renewal_refused, task.runtime.credential_update_failed);
+        try std.testing.expectEqual(row.situation == .renewal_deferred, task.runtime.credential_renewal_deferred);
+    }
+}
+
+/// The fixture Task 3's occurrence start as the scheduled launch makes it,
+/// from the binding on: the candidate Control resolves, then Task's command.
+fn startFixtureOccurrence(control: *Runtime) Error!void {
+    var binding = try schedule_bridge.gatherOccurrenceBinding(control, 3);
+    defer binding.deinit();
+    var run = try control.task_runtime.startOccurrence(
+        3,
+        control.task_runtime.taskBindingEpoch(3).?,
+        "Occurrence",
+        control.limits.max_task_title_bytes,
+        .{ .text = "Check status" },
+        .timer,
+        binding.forTask(),
+        .{ .context = control, .manual = false, .recent_order = 0, .apply_fn = Runtime.ignoreTaskWorkspaceOrder, .rollback_fn = Runtime.ignoreTaskWorkspaceOrder },
+        control.taskRuntimeOperationEffects(),
+    );
+    run.rollback();
+}
+
 // What a Scheduled Task's binding is admitted to as Models' facts about its
 // source change: whether a change Models reports lasts (a Custom Provider's
 // new endpoint or removal: the plan stops) or may give way again (another
@@ -2139,6 +2202,8 @@ pub const Runtime = struct {
         var schedule = try product_schedule.Runtime.init(allocator, .{
             .max_items = limits.max_scheduled_tasks,
             .max_projection_bytes = limits.max_scheduled_task_projection_bytes,
+            .max_title_bytes = limits.max_task_title_bytes,
+            .max_input_bytes = limits.max_user_message_bytes,
         }, .{
             .log_sink = configuration.log_sink,
             .timer = configuration.schedule_timer,
@@ -3794,7 +3859,7 @@ pub const Runtime = struct {
 
     /// A credential Product Control acquires outside the Task protocol:
     /// both halves at once, then a Schedule change is published.
-    fn prepareTaskCredential(self: *Runtime, credential: []const u8) Error!void {
+    pub fn prepareTaskCredential(self: *Runtime, credential: []const u8) Error!void {
         defer self.publishScheduleChangesNoFail();
         try self.registerTaskCredential(credential);
         _ = self.finishLearningCredentials(&.{credential});
@@ -6453,18 +6518,21 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         const authority = self.scheduleAuthority();
-        return self.schedule.runNow(
+        self.schedule.runNow(
             id,
             expected_epoch,
             authority.binding(),
             self.scheduleRedaction(),
             self.scheduleTaskEffects(),
-        ) catch |err| switch (err) {
+        ) catch |err| return switch (err) {
             error.PreviousTaskActive, error.ScheduleAdmissionWaiting => error.TaskBusy,
-            error.ScheduledTaskBindingWaiting => error.ExecutionUnavailable,
-            error.ScheduledTaskBindingGone => error.ExecutionGenerationMismatch,
-            else => return @errorCast(err),
+            error.ScheduledTaskBindingWaiting, error.ScheduledTaskPreflightUnavailable => error.ExecutionUnavailable,
+            error.ScheduledTaskBindingGone, error.ScheduledTaskExecutionChanged => error.ExecutionGenerationMismatch,
+            else => |other| other,
         };
+        // Claimed and registered: launched now that Schedule's call has
+        // returned.
+        return schedule_bridge.launchPendingOccurrence(self, &authority);
     }
 
     pub fn onScheduledTaskTimer(self: *Runtime) void {
@@ -7714,8 +7782,7 @@ pub const Runtime = struct {
             self.task_runtime.retainedTaskCount(),
             permission_profiles_available,
             self.automaticWorkspacesAvailable(),
-            self.schedule.timerEnabled() and schedule_persistence_ready and
-                background_schedule_wake,
+            self.schedule.canRun(),
             schedule_persistence_ready,
             @tagName(self.schedule.persistenceHealth()),
             self.scheduledTaskRecoveryAvailable(),
@@ -8124,14 +8191,14 @@ pub const Runtime = struct {
 
     /// What resolving a model reports: an allocation failure, or the model
     /// is not available now. Every Models error is named.
-    fn resolveError(result: models_aggregate.ResolveError!?models_contract.OwnedSourceCandidate) Error!?models_contract.OwnedSourceCandidate {
+    pub fn resolveError(result: models_aggregate.ResolveError!?models_contract.OwnedSourceCandidate) Error!?models_contract.OwnedSourceCandidate {
         return result catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidProvider, error.CredentialStoreUnavailable, error.ProtocolChanged => error.ExecutionUnavailable,
         };
     }
 
-    fn taskModelIntentAuthority(self: *Runtime, task_id: u64) ?task_runtime.ModelIntentAuthority {
+    pub fn taskModelIntentAuthority(self: *Runtime, task_id: u64) ?task_runtime.ModelIntentAuthority {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
         const intent = facts.intent orelse return null;
         // Metask use requires a current Account authorization.

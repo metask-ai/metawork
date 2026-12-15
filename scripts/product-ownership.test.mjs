@@ -35,6 +35,10 @@ const RATCHET = {
   // retirement's review callback, and the release effects' two leaves,
   // registered by field (30 -> 19).
   taskCallbacks: 19,
+  // G3 for Schedule (PR 5, S10): function types in Schedule code outside
+  // its registered capabilities. The trigger's launch callback is gone:
+  // Product Control launches a claimed occurrence once Schedule returns.
+  scheduleCallbacks: 0,
   // G1, G8: distinct Task methods Control production code calls.
   // PR 4 (S7): the new-Task default approval mode is Task's, so Control asks
   // it (`defaultApprovalMode`) and restores it (`restoreApprovalDefault`);
@@ -74,17 +78,16 @@ const RATCHET = {
   // (13 -> 11). PR 4 (S8) removed the release and credential callbacks'
   // five paths; the history-scrub path is now Task's own function Control
   // lends the store, which the guard counts where it is taken (11 -> 6).
-  g4ExceptionPaths: 6,
+  // PR 5 (S10): Schedule's trigger only claims and registers; Control
+  // launches the occurrence once Schedule has returned, so no owner
+  // callback opens a Task or starts its Run any more (6 -> 1).
+  g4ExceptionPaths: 1,
 };
 
 // G4: functions through which the execution table or an owner callback may
 // still change Task's state, and the change that removes each. They never
 // excuse a path to a reentry root (the driver, lifecycle sync, a command).
 const G4_EXCEPTIONS = {
-  // Schedule's launch callback opens a Task and starts its occurrence. S7
-  // moves occurrence creation into the protocol; PR 5 makes the launch two
-  // steps.
-  scheduleTaskLaunch: "schedule_launch",
   // The history store's credential maintenance before every write and every
   // credential sync scrubs Task's preserved history: Control lends the store
   // Task's own write function. Every Task already scrubbed itself of each
@@ -485,6 +488,40 @@ test("G3 rejects a callback however it is written", () => {
     expectedLines(file, "G3"),
     describe(violations),
   );
+});
+
+// G3 for Schedule (S10): what Schedule's own transitions may call into
+// Product Control. Each is a leaf capability (the store's commit, the timer,
+// a notifier, a redaction buffer, a projection writer), the one Account
+// sample a call takes, or a Task callback that only answers or registers.
+// None opens a Task or starts a Run inside Schedule's transaction: the
+// launch is Control's, once the trigger has returned. TaskEffects is
+// registered by field, so a new callback is counted until review adds it.
+const SCHEDULE_CAPABILITIES = [
+  "schedule/runtime.zig:Persistence",
+  "schedule/runtime.zig:Timer",
+  "schedule/runtime.zig:Notifier",
+  "schedule/runtime.zig:Redaction",
+  "schedule/runtime.zig:ExecutionBinding",
+  "schedule/runtime.zig:TaskEffects.has_active_fn",
+  "schedule/runtime.zig:TaskEffects.preflight_fn",
+  "schedule/runtime.zig:TaskEffects.observe_fn",
+  "schedule/runtime.zig:TaskEffects.unattended_run_fn",
+  "schedule/runtime.zig:TaskEffects.awaiting_approval_fn",
+  "schedule/runtime.zig:TaskEffects.waiting_on_user_fn",
+  "schedule/runtime.zig:TaskEffects.successor_due_fn",
+  "schedule/view.zig:TextProjection",
+  "schedule/view.zig:AdmissionProjection",
+  "schedule/view.zig:TaskFactsProjection",
+];
+
+test("Schedule declares function types only in registered capabilities (G3, S10)", () => {
+  const { violations } = guard(
+    "functions",
+    { capabilities: SCHEDULE_CAPABILITIES.join(",") },
+    zigTree("src/product/schedule"),
+  );
+  assertRatchet("scheduleCallbacks", violations.length, describe(violations));
 });
 
 test("Task declares function types only in registered capabilities (G3)", () => {
