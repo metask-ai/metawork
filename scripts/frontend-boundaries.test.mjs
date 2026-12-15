@@ -82,9 +82,9 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   for (const directory of registeredDirectories)
     assert.ok(layers[layerOf(`${directory}/x.ts`)?.layer], directory);
 
-  // The ratchet only goes down: a PR that moves client calls out of an app/
-  // file lowers its cap in the same change, and drops the cap of a file it
-  // removes.
+  // Each cap is what its file names now: a change that moves client calls
+  // out of an app/ file lowers its cap with them, and drops the cap of a
+  // file it removes.
   const counts = clientMemberCounts(tree);
   for (const [path, cap] of Object.entries(clientMemberCaps))
     assert.equal(
@@ -749,7 +749,7 @@ test("the boundary check reads real imports, not text", () => {
         'import { HostProvider } from "../services/react/host.tsx";',
         'import { snapshotWriter } from "../stores/snapshot-writer.ts";',
       ].join("\n"),
-      // Capped by R10 while it migrates.
+      // A registered access point, capped by R10.
       "app/App.tsx":
         'import { useHostClient } from "../services/react/host.tsx";',
       // The command timeout has a module of its own.
@@ -837,7 +837,7 @@ test("R10 caps the distinct client members each app/ file names", () => {
   );
   // An app/ file without a cap may name none.
   assert.deepEqual(rulesBroken({ "app/new.ts": "client.foo();" }), ["R10"]);
-  // Features are not ratcheted: R7 decides which of their files get the client.
+  // Features are not capped: R7 decides which of their files get the client.
   assert.deepEqual(rulesBroken({ "features/x/hooks.ts": "client.foo();" }), []);
 });
 
@@ -870,6 +870,25 @@ test("R10 keeps the Composer's requests out of App once the Composer has moved",
     "client.tasks.selectModel(taskId, intent);",
     "client.workspaces.refreshSkillCatalog(workspaceId);",
     "client.onFileDrop(drop);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
+});
+
+test("R10 keeps the submission's requests out of App once it has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 15 took these to features/composer: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.tasks.create(workspace, intent);",
+    "client.tasks.stop(taskId);",
+    "client.fetchSnapshot(scope);",
+    "client.readInboxTask(binding, taskId);",
   ])
     assert.deepEqual(
       rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
