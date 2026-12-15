@@ -92,7 +92,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 | owner | 必须记录 |
 |---|---|
-| Application | 启动，包括未成为主实例时的结果、阶段、尝试次数和主实例的回复（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败）；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；同构建激活、切换提示、稍后、确认和失败决定，记录来方构建身份；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
+| Application | 启动，包括未成为主实例时的结果、阶段和 Native SDK 的交接结果（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败）；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；后来的启动交到时激活主窗口及其失败，收不到后来的启动（SDK 未取得 ownership 或启动通道没有打开）时记一条警告；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
 | 执行进程管理 | 启动、就绪、心跳超时、重启及退避、退出码 |
 | Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识） |
 | Models | 目录刷新结果、来源变更、解析失败 |
@@ -195,7 +195,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 | `execution.<pid>.log` | 每个执行进程实例一份，文件名带该进程的进程号 |
 | `ui.detail.log`、`execution.<pid>.detail.log` | 详细诊断模式（§6） |
 
-未成为主实例时，`log.header` 后只写一条 `app.launch_result`。结果区分已激活、已提示切换、旧版协议、无响应及失败，记录阶段、尝试次数、双方已知的版本、提交号、构建类型和已收到的回复。合法 v1 拒绝记 `peer_protocol=1`、`peer_reply=incompatible`，对方的版本、提交号和构建类型均为 null。无回复时协议号和回复也为 null。主实例用 `app.instance_handoff` 记录激活，用 `app.instance_switch` 记录切换决定。日志省略可执行路径、argv、cwd 和切换凭据。
+未成为主实例时，`log.header` 后只写一条 `app.launch_result`。结果区分已交给主实例（`handed_over`）、未交付（`not_delivered`）及失败，记录阶段、原因、错误和 Native SDK 的交接结果（`notify`，如 `not_responding`、`closing`）。主实例用 `app.instance_handoff` 记录激活。日志省略可执行路径、argv 和 cwd。
 
 每个日志文件同一时刻只有一个写入进程。系统复用 PID 时先归档已有的同名启动日志。
 

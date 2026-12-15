@@ -35,7 +35,8 @@ const sensitive_places = @import("app/sensitive_places.zig");
 const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const attachment_images = @import("app/attachment_images.zig");
-const app_single_instance = @import("app/single_instance_coordinator.zig");
+const instance = @import("metawork_app_instance");
+const instance_lease = @import("app/instance_lease.zig");
 const startup_migration = @import("app/startup_migration.zig");
 
 /// One-time startup migrations, in the order they run at each point of
@@ -264,10 +265,10 @@ const App = struct {
     recovery_deferred: ?enum { hidden, busy, unsupported } = null,
     window_logged: bool = false,
     exit_logged: bool = false,
-    single_instance: ?*app_single_instance.Coordinator = null,
-    switch_target: ?app_single_instance.Target = null,
-    switch_quitting: bool = false,
-    interactive_launch: bool = true,
+    /// The data-root lease, held from before the Runtime until run() ends.
+    instance_lease: ?*instance_lease.Lease = null,
+    /// Later launches the SDK hands to this primary.
+    launches: ?*instance.Launches = null,
     update_transport: ?update_http.Adapter = null,
     updates: ?update_coordinator.Coordinator = null,
     office_component: ?office_component.Coordinator = null,
@@ -320,137 +321,22 @@ const App = struct {
         };
     }
 
-    fn handleInstanceRequest(self: *App, request: app_single_instance.Request) app_single_instance.Status {
-        const build = request.launch.build;
-        if (self.switch_quitting) return .stopping;
-        if (build.eql(.{})) {
-            self.instanceHandoff() catch return .rejected;
-            return .accepted;
-        }
-        const status = self.offerSwitch(request);
-        if (logging.sink()) |sink| sink.record(if (status == .switch_prompted) .info else .warn, .@"app.instance_switch", .{
-            .decision = status,
-            .peer_version = log.Version.init(build.version),
-            .peer_commit = log.BuildCommit.init(build.commit),
-            .peer_build_type = build.kind,
-            .origin = @as(?log.Origin, if (status == .switch_prompted) null else .environment),
-        });
-        return status;
-    }
-
-    fn offerSwitch(self: *App, request: app_single_instance.Request) app_single_instance.Status {
-        if (!self.interactive_launch or !request.launch.interactive) return .interaction_required;
-        const target = app_single_instance.Target.init(self.io, request.launch) catch return .invalid_target;
-        return self.presentSwitch(target);
-    }
-
-    fn presentSwitch(self: *App, target: app_single_instance.Target) app_single_instance.Status {
-        if (self.switch_target) |*pending| return if (pending.matches(&target)) .switch_prompted else .busy;
-        const runtime = self.platform.native_runtime orelse return .rejected;
-        if (!self.platform.supportsAsyncDialogs()) return .rejected;
-        if (runtime.pendingDialogCount() != 0) return .busy;
-        runtime.showWindow(app_window.main_window_id) catch return .rejected;
-        runtime.focusWindow(app_window.main_window_id) catch return .rejected;
-        const zh = systemChinese();
-        var buffer: [512]u8 = undefined;
-        const current = app_identity.commit;
-        const kind: []const u8 = switch (app_identity.build_kind) {
-            .development => if (zh) "开发版" else "development",
-            .distribution => if (zh) "安装版" else "installed",
-            .automation => if (zh) "自动化版" else "automation",
-        };
-        const sha = if (current.len == 0) "?" else current[0..@min(8, current.len)];
-        const args = .{ target.version(), target.commit[0..8], app_identity.version, kind, sha };
-        const message = (if (zh) std.fmt.bufPrint(&buffer, "你刚打开的是安装版 {s} ({s})，当前运行的是 {s} {s} ({s})。要重启切换吗？", args) else std.fmt.bufPrint(&buffer, "You opened installed MetaWork {s} ({s}). MetaWork {s} {s} ({s}) is running. Restart to switch?", args)) catch return .rejected;
-        self.switch_target = target;
-        self.askSwitch(runtime, message, "switch", zh) catch {
-            self.switch_target = null;
-            return .rejected;
-        };
-        return .switch_prompted;
-    }
-
-    fn askSwitch(self: *App, runtime: *native_sdk.Runtime, message: []const u8, tag: []const u8, zh: bool) !void {
-        _ = try runtime.requestMessageDialog(.{ .title = "MetaWork", .message = message, .style = .warning, .primary_button = if (zh) "立即重启" else "Restart now", .secondary_button = if (zh) "稍后" else "Later" }, app_window.main_window_id, .{ .context = self, .tag = tag, .on_result = switchChoice });
-    }
-
-    fn switchChoice(context: *anyopaque, runtime: *native_sdk.Runtime, tag: []const u8, result: native_sdk.platform.DialogResult) anyerror!void {
-        const self: *App = @ptrCast(@alignCast(context));
-        if (self.switch_target == null) return;
-        if (result.outcome == .failed) return self.switchFailed(runtime, error.DialogUnavailable);
-        if (result.outcome != .selected or result.button != .primary) {
-            self.recordSwitch(.later);
-            self.switch_target = null;
-            return;
-        }
-        const count = if (self.control) |control| control.runningTaskCount() else 0;
-        self.confirmSwitch(runtime, std.mem.eql(u8, tag, "confirm_tasks"), count);
-    }
-
-    fn confirmSwitch(self: *App, runtime: *native_sdk.Runtime, tasks_confirmed: bool, count: usize) void {
-        const target = if (self.switch_target) |*value| value else return;
-        if (count != 0 and !tasks_confirmed) {
-            const zh = systemChinese();
-            var buf: [192]u8 = undefined;
-            const message = (if (zh) std.fmt.bufPrint(&buf, "重启将中断 {d} 个运行中的任务。继续吗？", .{count}) else std.fmt.bufPrint(&buf, "Restarting will interrupt {d} running tasks. Continue?", .{count})) catch unreachable;
-            self.askSwitch(runtime, message, "confirm_tasks", zh) catch |err| self.switchFailed(runtime, err);
-            return;
-        }
-        self.restartTo(target) catch |err| self.switchFailed(runtime, err);
-    }
-
-    fn recordSwitch(self: *App, decision: enum { later, confirmed }) void {
-        const target = &(self.switch_target orelse return);
-        logging.record(.@"app.instance_switch", .{ .decision = decision, .peer_version = log.Version.init(target.version()), .peer_commit = log.BuildCommit.init(&target.commit), .peer_build_type = .distribution });
-    }
-
-    fn switchFailed(self: *App, runtime: *native_sdk.Runtime, failure: anyerror) void {
-        if (self.switch_target) |*target| if (logging.sink()) |sink| sink.record(.@"error", .@"app.instance_switch", .{ .decision = .failed, .@"error" = failure, .origin = .environment, .peer_version = log.Version.init(target.version()), .peer_commit = log.BuildCommit.init(&target.commit), .peer_build_type = .distribution });
-        self.switch_target = null;
-        _ = runtime.requestMessageDialog(.{ .title = "MetaWork", .style = .critical, .message = if (systemChinese()) "切换失败。当前版本仍在运行，请稍后重试。" else "Could not switch versions. MetaWork is still running. Try again." }, app_window.main_window_id, .{ .context = self, .on_result = dismissSwitchError }) catch {};
-    }
-
-    fn dismissSwitchError(_: *anyopaque, _: *native_sdk.Runtime, _: []const u8, _: native_sdk.platform.DialogResult) anyerror!void {}
-
-    fn restartTo(self: *App, target: *const app_single_instance.Target) !void {
-        const coordinator = self.single_instance orelse return error.Unavailable;
-        const dir = coordinator.lease.dir;
-        const ticket = try app_single_instance.prepareTicket(self.io, dir);
-        errdefer app_single_instance.clearTicket(self.io, dir);
-        var pid_buf: [16]u8 = undefined;
-        const pid_text = try std.fmt.bufPrint(&pid_buf, "{d}", .{app_single_instance.currentPid()});
-        const token = std.fmt.bytesToHex(ticket, .lower);
-        const argv: []const []const u8 = switch (builtin.os.tag) {
-            .windows => &.{ target.path(), "--after-exit", pid_text, "--switch-ticket", &token },
-            .macos => &.{ "/usr/bin/open", "-n", try app_single_instance.Target.bundlePath(target.path()), "--args", "--after-exit", pid_text, "--switch-ticket", &token },
-            else => return error.Unsupported,
-        };
-        // A development primary may carry a Vite URL, HMR and require-primary
-        // in its environment. An installed Host starts with production inputs.
-        var env = try self.env_map.clone(std.heap.c_allocator);
-        defer env.deinit();
-        for ([_][]const u8{ "NATIVE_SDK_FRONTEND_URL", "NATIVE_SDK_HMR", "NATIVE_SDK_MODE", "METAWORK_DEV_REQUIRE_PRIMARY", "METAWORK_LOCAL_ARCHIVE_PYTHON", "METAWORK_LOCAL_ARCHIVE_HELPER" }) |key| _ = env.swapRemove(key);
-        try target.recheck(self.io);
-        var child = try process_spawn.spawn(self.io, .{ .argv = argv, .environ_map = &env, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
-        if (builtin.os.tag == .macos) {
-            const term = try child.wait(self.io);
-            if (term != .exited or term.exited != 0) return error.LaunchFailed;
-        } else if (builtin.os.tag == .windows) {
-            if (child.id) |handle| std.os.windows.CloseHandle(handle);
-            std.os.windows.CloseHandle(child.thread_handle);
-        }
-        self.switch_quitting = true;
-        errdefer self.switch_quitting = false;
-        self.recordSwitch(.confirmed);
-        try quitForUpdate(self);
-    }
-
     fn instanceHandoff(self: *App) !void {
         const runtime = self.platform.native_runtime orelse return error.RuntimeUnavailable;
         try runtime.showWindow(app_window.main_window_id);
         try runtime.focusWindow(app_window.main_window_id);
         self.promptRecovery(runtime);
-        logging.record(.@"app.instance_handoff", .{ .secondary_exit_reason = .single_instance_handoff, .decision = .activated, .peer_version = log.Version.init(app_identity.version), .peer_commit = log.BuildCommit.init(app_identity.commit), .peer_build_type = app_identity.build_kind });
+        logging.record(.@"app.instance_handoff", .{ .decision = .activated });
+    }
+
+    /// Activates the main window once for any number of later launches. The
+    /// launches' arguments are not read: a `metawork://` link only asks for
+    /// MetaWork to come forward.
+    fn drainLaunches(self: *App) void {
+        const launches = self.launches orelse return;
+        if (launches.drain(null) == 0) return;
+        self.instanceHandoff() catch |err|
+            logging.warn(.@"app.instance_handoff", .{ .decision = .failed, .@"error" = err, .origin = .environment });
     }
 
     fn source(context: *anyopaque) anyerror!native_sdk.WebViewSource {
@@ -477,11 +363,11 @@ const App = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         errdefer self.exit_reason = .startup_failed;
         try self.platform.start(native_runtime);
-        if (self.single_instance) |coordinator|
-            if (coordinator.bindWakeAndDrain(.{
-                .context = &self.platform,
-                .notify_fn = app_platform.Adapter.notifyMainLoop,
-            })) coordinator.queue.dispatch(self, handleInstanceRequest);
+        if (self.launches) |launches| {
+            // Launches made while this process started wait in the channel.
+            launches.bind(&native_runtime.options.platform.services);
+            self.drainLaunches();
+        }
         if (self.platform.services() != null) self.runCredentialMigrations(native_runtime);
         self.mcp_credential_store = .{
             .io = self.io,
@@ -885,7 +771,6 @@ const App = struct {
     }
     fn quitFromWindow(self: *App) !void {
         self.exit_reason = .user_quit;
-        if (self.single_instance) |coordinator| coordinator.stopIngress();
         try self.platform.requestExplicitQuit();
     }
 
@@ -895,7 +780,6 @@ const App = struct {
         self.exit_reason = .user_quit;
         errdefer self.exit_reason = previous;
         try self.platform.requestExplicitQuit();
-        if (self.single_instance) |coordinator| coordinator.stopIngress();
     }
     fn openUpdateWebsite(context: *anyopaque) bool {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1047,12 +931,13 @@ const App = struct {
         defer {
             logging.record(.@"app.exited", .{ .reason = self.exit_reason });
             self.exit_logged = true;
-            if (self.single_instance) |coordinator| fault.markShutdownComplete(coordinator.leaseFile());
+            if (self.instance_lease) |lease| fault.markShutdownComplete(lease.file);
             _ = logging.flush(self.log_deadline.?);
         }
-        if (self.switch_quitting) if (self.single_instance) |coordinator| {
-            app_single_instance.commitTicket(self.io, coordinator.lease.dir) catch |err| logging.warn(.@"app.instance_switch", .{ .decision = .failed, .@"error" = err, .origin = .environment });
-        };
+        // The SDK answers launches from here on as closing; the launch
+        // channel closes while the platform services it is bound to live.
+        if (self.launches) |launches| launches.close();
+        self.launches = null;
         self.closeMainWindowLog();
         // Account starts nothing more from here; what it gives up it gives up
         // now, and it closes last, after the execution process.
@@ -1072,7 +957,6 @@ const App = struct {
         // before the Bridge proves quiescence.
         if (self.control) |control| control.setDraftsPort(null);
         if (self.drafts) |*coordinator| coordinator.shutdown(drafts_coordinator.shutdown_ms);
-        if (self.single_instance) |coordinator| coordinator.stopIngress();
         if (self.dispatcher) |dispatcher| dispatcher.stopIngress();
         if (self.control) |control| {
             control.shutdownAttachmentStagingExecutor();
@@ -1338,8 +1222,7 @@ const App = struct {
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
                 if (self.drafts) |*coordinator| coordinator.drain();
-                if (self.single_instance) |coordinator|
-                    coordinator.queue.dispatch(self, handleInstanceRequest);
+                self.drainLaunches();
                 if (self.account_coordinator) |coordinator|
                     coordinator.drain();
                 if (self.models_coordinator) |coordinator|
@@ -1699,26 +1582,20 @@ fn systemChinese() bool {
     return std.ascii.eqlIgnoreCase(tag, "zh") or std.ascii.startsWithIgnoreCase(tag, "zh-");
 }
 
-fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const app_single_instance.LaunchReport, failure: ?anyerror) void {
+fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const instance.LaunchReport, failure: ?anyerror) void {
     logging.install(.launch, launch orelse return);
     defer logging.close(logging.deadline(io, 250));
-    const peer = report.peer();
-    const build = if (peer) |reply| reply.build else null;
-    if (logging.sink()) |sink| sink.record(if (failure == null) .info else .@"error", .@"app.launch_result", .{
+    const handed_over = report.result == .handed_over;
+    if (logging.sink()) |sink| sink.record(if (handed_over) .info else .@"error", .@"app.launch_result", .{
         .result = report.result,
         .stage = report.stage,
-        .attempts = report.attempts,
+        .notify = report.notify,
         .product_version = log.Version.init(app_identity.version),
         .build_commit = log.BuildCommit.init(app_identity.commit),
         .build_type = app_identity.build_kind,
-        .peer_protocol = if (peer) |p| @as(?u16, p.revision) else null,
-        .peer_reply = if (peer) |p| @as(?@TypeOf(p.status), p.status) else null,
-        .peer_version = if (build) |b| log.Version.init(b.version) else null,
-        .peer_commit = if (build) |b| log.BuildCommit.init(b.commit) else null,
-        .peer_build_type = if (build) |b| @as(?@TypeOf(b.kind), b.kind) else null,
         .reason = report.failure,
         .@"error" = if (report.detail != null) report.detail else failure,
-        .origin = @as(?log.Origin, if (failure != null) .environment else null),
+        .origin = @as(?log.Origin, if (handed_over) null else .environment),
     });
 }
 
@@ -1730,7 +1607,7 @@ pub fn run(init: std.process.Init) !void {
     var log_path: [4096]u8 = undefined;
     const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
     const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
-    var launch_report: app_single_instance.LaunchReport = .{};
+    var launch_report: instance.LaunchReport = .{};
     var log_arbitration_failure = true;
     errdefer |err| if (log_arbitration_failure) logSecondary(init.io, launch, &launch_report, err);
     // Closing may leave an Account request running that no cancel reaches.
@@ -1775,7 +1652,6 @@ pub fn run(init: std.process.Init) !void {
     };
     const interactive = app_identity.artifact_kind != .automation and
         !std.mem.eql(u8, init.environ_map.get("METAWORK_NONINTERACTIVE") orelse "", "1");
-    app.interactive_launch = interactive;
     // Application's one fs engine (docs/filesystem.md). Owners receive its
     // Files port under their client number (src/app/fs_clients.zig). It does
     // no I/O until a client uses it; a startup migration may, before the
@@ -1792,8 +1668,8 @@ pub fn run(init: std.process.Init) !void {
         .proceed => {},
         .stop => |stop| {
             // Logging is not installed yet; the launch line records why.
-            app_single_instance.stopBeforeArbitration(&launch_report, stop.failure, stop.detail);
-            if (interactive) launch_report.showFailure(systemChinese());
+            launch_report.stopBeforeClaim(stop.failure, stop.detail);
+            if (interactive) instance.showFailure(launch_report.failure.?, systemChinese());
             return error.StartupMigrationDeferred;
         },
     };
@@ -1814,46 +1690,64 @@ pub fn run(init: std.process.Init) !void {
     });
     defer sensitive_state.deinit(std.heap.c_allocator);
     app.account_path = paths_state.accountDir();
-    const switching = app_single_instance.awaitPrevious(init.io, init.gpa, init.minimal.args, paths_state.dataDir()) catch |err| {
-        launch_report.stage = .after_exit;
-        launch_report.failure = if (err == error.PreviousInstanceStillRunning) .after_exit_timeout else .startup_failed;
-        log_arbitration_failure = false;
-        logSecondary(init.io, launch, &launch_report, err);
-        if (interactive and err != error.SwitchCancelled) launch_report.showFailure(systemChinese());
-        return @as(anyerror!void, err);
-    };
-    var single_instance_state: app_single_instance.Coordinator = undefined;
-    const disposition = single_instance_state.init(
-        init.io,
-        std.heap.c_allocator,
-        init.minimal.args,
-        paths_state.dataDir(),
-        app_identity.runnerBundleId(),
-        interactive,
-        switching or (app_identity.artifact_kind == .development and
-            std.mem.eql(u8, init.environ_map.get("METAWORK_DEV_REQUIRE_PRIMARY") orelse "", "1")),
-        &launch_report,
-    ) catch |err| {
-        if (switching and err == error.DevelopmentInstanceAlreadyRunning) launch_report.failure = .rejected;
-        log_arbitration_failure = false;
-        logSecondary(init.io, launch, &launch_report, err);
-        if (interactive) launch_report.showFailure(systemChinese());
-        return @as(anyerror!void, err);
-    };
-    log_arbitration_failure = false;
-    if (disposition == .secondary) logSecondary(init.io, launch, &launch_report, null);
-    if (disposition == .secondary) return;
-    app_single_instance.clearTicket(init.io, single_instance_state.lease.dir);
-    app.single_instance = &single_instance_state;
-    defer {
-        app.single_instance = null;
-        single_instance_state.deinit();
+    // Ownership of the data root's launches comes first: a launch that hands
+    // itself over exits here, before it opens anything in the data root.
+    launch_report.stage = .claim;
+    const claim = instance.claim(init.io, init.gpa, init.minimal.args, paths_state.dataDir());
+    switch (claim) {
+        .primary, .standalone => {},
+        .secondary => |result| {
+            launch_report.notify = result;
+            log_arbitration_failure = false;
+            if (result == .delivered) {
+                launch_report.result = .handed_over;
+                logSecondary(init.io, launch, &launch_report, null);
+                // `npm run dev` must not mistake a running MetaWork for the
+                // build it started.
+                if (app_identity.artifact_kind == .development and
+                    std.mem.eql(u8, init.environ_map.get("METAWORK_DEV_REQUIRE_PRIMARY") orelse "", "1"))
+                {
+                    std.debug.print("MetaWork is already running on this data directory; its window was brought forward. Quit it before starting the development build.\n", .{});
+                    std.process.exit(1);
+                }
+                return;
+            }
+            launch_report.result = .not_delivered;
+            launch_report.failure = .primary_unresponsive;
+            logSecondary(init.io, launch, &launch_report, null);
+            if (interactive) instance.showFailure(.primary_unresponsive, systemChinese());
+            // The SDK's code for the result, so a launching script can tell
+            // the outcomes apart.
+            std.process.exit(result.exitCode());
+        },
     }
+    // The lease alone authorizes writing the data root.
+    launch_report.stage = .lease;
+    var lease = (instance_lease.acquireWithin(init.io, paths_state.dataDir(), instance_lease.wait_ms) catch |err| {
+        launch_report.failure = .startup_failed;
+        launch_report.detail = err;
+        if (interactive) instance.showFailure(.startup_failed, systemChinese());
+        return error.DataRootLeaseUnavailable;
+    }) orelse {
+        launch_report.failure = .older_version_running;
+        if (interactive) instance.showFailure(.older_version_running, systemChinese());
+        return error.DataRootLeaseHeld;
+    };
+    defer lease.deinit();
+    log_arbitration_failure = false;
+    app.instance_lease = &lease;
+    defer app.instance_lease = null;
+    var launches = try instance.Launches.open(std.heap.c_allocator);
+    defer launches.deinit();
+    app.launches = &launches;
+    defer app.launches = null;
 
     if (launch) |config| logging.install(.ui, config);
     app.log_launch = launch;
     const quit_observer = logging.observeMenuQuit();
     defer logging.endMenuObservation(quit_observer);
+    if (claim == .standalone or !launches.started)
+        logging.warn(.@"app.instance_handoff", .{ .decision = .unavailable, .stage = @as(enum { claim, source }, if (claim == .standalone) .claim else .source), .origin = .environment });
     defer {
         const until = app.log_deadline orelse logging.deadline(init.io, 50);
         if (app.exit_logged) logging.close(until) else logging.finish(app.exit_reason, until);
@@ -1883,12 +1777,12 @@ pub fn run(init: std.process.Init) !void {
     fault.install(init.io, fault_options) catch |failure|
         logging.warn(.@"app.fault_capture_unavailable", .{ .reason = failure, .origin = .environment });
     const previous_run: fault.PreviousRun = .{
-        .marker = fault.adoptInstanceMarker(single_instance_state.leaseFile(), fault_options),
+        .marker = fault.adoptInstanceMarker(lease.file, fault_options),
         .record = previous_record,
     };
-    // Registered after the marker is published and before the Coordinator's
-    // own teardown, so a clean exit always clears it with the lease still open.
-    defer fault.clearInstanceMarker(single_instance_state.leaseFile());
+    // Registered after the marker is published and before the lease's release,
+    // so a clean exit always clears it with the lease still open.
+    defer fault.clearInstanceMarker(lease.file);
     var summary_storage: [8 * 1024]u8 = undefined;
     app.crash_summary = reportPreviousExit(init.io, paths_state.dataDir(), previous_run, &summary_storage, logging.sink());
     app.crash_fault = previous_run.faultOfLastExit() != null;
@@ -2253,27 +2147,9 @@ test "Windows window chrome Application test roots" {
     _ = app_platform;
 }
 
-test "single-instance registry resolves the installed Windows Host" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-    const root = std.process.Environ.getAlloc(std.testing.environ, std.testing.allocator, "METAWORK_TEST_INSTALLED_ROOT") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => return error.SkipZigTest,
-        else => return err,
-    };
-    defer std.testing.allocator.free(root);
-    const host = try std.fs.path.join(std.testing.allocator, &.{ root, "app", "bin", "metawork.exe" });
-    defer std.testing.allocator.free(host);
-    const build: @import("app/single_instance.zig").Build = .{ .kind = .distribution, .commit = "a" ** 40 };
-    _ = try app_single_instance.Target.init(std.testing.io, .{ .build = build, .path = host });
-    for ([_][]const u8{ "metawork.exe", "bin\\metawork.exe" }) |relative| {
-        const other = try std.fs.path.join(std.testing.allocator, &.{ root, relative });
-        defer std.testing.allocator.free(other);
-        try std.testing.expectError(error.InvalidTarget, app_single_instance.Target.init(std.testing.io, .{ .build = build, .path = other }));
-    }
-}
-
 test "main-loop wake Application test roots" {
     std.testing.refAllDecls(app_platform);
-    std.testing.refAllDecls(app_single_instance);
+    std.testing.refAllDecls(instance_lease);
 }
 
 test "fault capture Application test roots" {
@@ -2544,7 +2420,10 @@ pub fn testDistributionBrowserDownload() !void {
 }
 
 test "every Host store kept in the data directory is closed to built-in Write and Edit" {
-    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name, office_component.directory_name }) |name| {
+    // The SDK keeps its single-instance lock for a data-root scope in this
+    // folder of the root (macOS and Linux).
+    const sdk_instance_lock = native_sdk.app_dirs.app_data.layout.data;
+    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name, office_component.directory_name, sdk_instance_lock }) |name| {
         var found = false;
         for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
         try std.testing.expect(found);
@@ -2897,12 +2776,10 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
     try tmp.dir.createDir(io, fault.directory_name, .default_dir);
-    var report: app_single_instance.LaunchReport = .{};
-    var coordinator: app_single_instance.Coordinator = undefined;
-    try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true, &report));
-    defer coordinator.deinit();
+    var lease = (try instance_lease.tryAcquire(io, path)) orelse return error.UnexpectedOccupiedLease;
+    defer lease.deinit();
     const options: fault.Options = .{ .role = .ui, .data_root = path, .identity = fault_identity };
-    try std.testing.expect(fault.adoptInstanceMarker(coordinator.leaseFile(), options) == null);
+    try std.testing.expect(fault.adoptInstanceMarker(lease.file, options) == null);
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
@@ -2913,7 +2790,7 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
         .main_thread_id = std.Thread.getCurrentId(),
         .automation = undefined,
         .platform = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = &harness.runtime },
-        .single_instance = &coordinator,
+        .instance_lease = &lease,
         .completion_transport = undefined,
     };
     // Model a slow final write. Reading immediately after stop distinguishes
@@ -2950,9 +2827,9 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
 
     // End the session before run() can clear the marker. The next owner
     // still needs its identity in case a teardown fault was captured.
-    coordinator.deinit();
-    try std.testing.expectEqual(.primary, try coordinator.init(io, std.testing.allocator, .{ .vector = &.{} }, path, "quit-test", false, true, &report));
-    const marker = fault.adoptInstanceMarker(coordinator.leaseFile(), options) orelse return error.MissingMarkerAfterStop;
+    lease.deinit();
+    lease = (try instance_lease.tryAcquire(io, path)) orelse return error.UnexpectedOccupiedLease;
+    const marker = fault.adoptInstanceMarker(lease.file, options) orelse return error.MissingMarkerAfterStop;
     var summary_storage: [4096]u8 = undefined;
     var records: log.testing.Records = .{};
     const summary = reportPreviousExit(io, path, .{ .marker = marker, .record = null }, &summary_storage, records.sink());
@@ -3252,55 +3129,14 @@ test "SDK consumption app activation restores the main window only on macOS" {
     try std.testing.expect(harness.null_platform.window_minimized[0]);
 }
 
-test "single-instance switch restores a hidden window and Later allows another prompt" {
-    const io = std.testing.io;
-    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
-    defer harness.destroy(std.testing.allocator);
-    const app: native_sdk.App = .{ .context = harness, .name = "switch", .source = native_sdk.WebViewSource.html("") };
-    try harness.runtime.dispatchPlatformEvent(app, .app_start);
-    harness.null_platform.useAsyncDialogs(&harness.runtime.options.platform.services);
-    var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = undefined, .frontend_asset_root = "", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
-    host.platform.native_runtime = &harness.runtime;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(io, "target", .{ .read = true });
-    defer file.close(io);
-    var target: app_single_instance.Target = .{ .path_len = 1, .version_len = 1, .commit = @splat('2'), .stat = try file.stat(io) };
-    target.version_bytes[0] = '2';
-    target.path_bytes[0] = 'x';
-    try harness.runtime.hideWindow(app_window.main_window_id);
-    try std.testing.expectEqual(.switch_prompted, host.presentSwitch(target));
-    var windows: [1]native_sdk.WindowInfo = undefined;
-    try std.testing.expect(!harness.runtime.listWindows(&windows)[0].hidden);
-    try std.testing.expectEqual(.switch_prompted, host.presentSwitch(target));
-    var other = target;
-    other.commit[0] = '3';
-    try std.testing.expectEqual(.busy, host.presentSwitch(other));
-    try std.testing.expectEqual(1, harness.runtime.pendingDialogCount());
-    try harness.null_platform.finishDialog(1, .selected, "", .secondary);
-    while (harness.null_platform.takeWake()) |event| try harness.runtime.dispatchPlatformEvent(app, event);
-    try std.testing.expect(host.switch_target == null);
-    host.switch_target = target;
-    host.confirmSwitch(&harness.runtime, false, 2);
-    try std.testing.expectEqual(1, harness.runtime.pendingDialogCount());
-    try harness.null_platform.finishDialog(2, .cancelled, "", .secondary);
-    while (harness.null_platform.takeWake()) |event| try harness.runtime.dispatchPlatformEvent(app, event);
-    try std.testing.expect(host.switch_target == null and !host.switch_quitting);
-    try std.testing.expectEqual(.switch_prompted, host.presentSwitch(other));
-    var request: app_single_instance.Request = undefined;
-    request.launch = .{ .path = "", .build = .{ .kind = .distribution, .commit = "3" ** 40 }, .interactive = false };
-    try std.testing.expectEqual(.interaction_required, host.handleInstanceRequest(request));
-}
-
-test "single-instance secondary file contains only header and legacy result" {
+test "single-instance secondary file contains only header and result" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    var report: app_single_instance.LaunchReport = .{ .result = .legacy_unsupported, .stage = .reply, .attempts = 1, .failure = .legacy, .reply_len = 12 };
-    @memcpy(report.reply_storage[0..12], "MWACK001\x01\x00\x03\x00");
-    logSecondary(io, .{ .directory = path, .session = @splat(1) }, &report, error.ActivationFailed);
+    var report: instance.LaunchReport = .{ .stage = .claim, .result = .not_delivered, .notify = .not_responding, .failure = .primary_unresponsive };
+    logSecondary(io, .{ .directory = path, .session = @splat(1) }, &report, null);
     var name_buffer: [32]u8 = undefined;
     const filename = try logging.testing.currentFilename(.launch, &name_buffer);
     const bytes = try tmp.dir.readFileAlloc(io, filename, std.testing.allocator, .limited(8192));
@@ -3310,8 +3146,9 @@ test "single-instance secondary file contains only header and legacy result" {
     try std.testing.expect(std.mem.indexOf(u8, header, "\"event\":\"log.header\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "\"build_commit\":") != null);
     const result = lines.next().?;
-    for ([_][]const u8{ "\"event\":\"app.launch_result\"", "\"peer_protocol\":1", "\"peer_reply\":\"incompatible\"", "\"peer_version\":null", "\"peer_commit\":null", "\"peer_build_type\":null" }) |field|
+    for ([_][]const u8{ "\"event\":\"app.launch_result\"", "\"result\":\"not_delivered\"", "\"stage\":\"claim\"", "\"notify\":\"not_responding\"", "\"reason\":\"primary_unresponsive\"", "\"origin\":\"environment\"" }) |field|
         try std.testing.expect(std.mem.indexOf(u8, result, field) != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "peer_") == null);
     try std.testing.expect(lines.next() == null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ui.log", .{}));
 }
@@ -3394,7 +3231,10 @@ test "SDK consumption WebView recovery owns the interval, delayed prompt and use
     try std.testing.expectEqual(6, Spy.loads);
     try std.testing.expect(host.recovery_pending);
     // Other native UI owns the parent. Opening while busy must not queue another dialog.
-    const other = try runtime.requestMessageDialog(.{ .title = "Other", .message = "Other" }, 1, .{ .context = &host, .on_result = App.dismissSwitchError });
+    const Ignore = struct {
+        fn result(_: *anyopaque, _: *native_sdk.Runtime, _: []const u8, _: native_sdk.platform.DialogResult) anyerror!void {}
+    };
+    const other = try runtime.requestMessageDialog(.{ .title = "Other", .message = "Other" }, 1, .{ .context = &host, .on_result = Ignore.result });
     try host.instanceHandoff();
     try std.testing.expect(host.recovery_dialog == null);
     try std.testing.expectEqual(1, runtime.pendingDialogCount());

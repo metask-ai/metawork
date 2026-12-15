@@ -57,7 +57,6 @@
 | 登记项 | 类型 | 服务的旧版本 |
 | --- | --- | --- |
 | [Inno 安装迁移](#inno-安装迁移) | 过渡 | Windows 0.1.2–0.3.4 |
-| [单实例旧协议对端](#单实例旧协议对端) | 过渡 | 0.1.5–0.3.2 |
 | [历史库一次性导入](#历史库一次性导入) | 过渡 | 0.1.0–0.2.7 |
 | [Metask 来源代次改写](#metask-来源代次改写) | 过渡 | 0.2.10–0.2.14 |
 | [MCP 配置 schema 2 迁移](#mcp-配置-schema-2-迁移) | 过渡 | 0.1.0–0.2.10 |
@@ -82,15 +81,6 @@
 - **为什么需要**：0.1.2–0.3.4 的 Windows 安装器是 Inno，0.3.5 起是 Native SDK 生成的 NSIS。
 - **删除条件**：待定。在 0.4.0 删除；原先还规定「正式版身份切换先于 0.4.0 发布时，在切换的那个版本删除」，理由是免得为新身份重写钩子和脚本里写死的 `com.metask.metawork.dev`。现在它们不再写死身份，切换以后照样能用，这条理由已不成立。建议只按 0.4.0 删除，让 Inno 时代的用户也能直接升级到切换的版本。
 - **删除后旧版本用户怎么升级**：先安装最后一个仍含迁移的版本，再升级。直接运行删除后的安装器不会识别 Inno 安装，会与它并存（推断）。旧目录下的 `bin\metawork.exe.WebView2` 备份和 `%LOCALAPPDATA%\<当时安装包的 app_id>\migration.log` 留在用户机器上；中断过的迁移留下的 `HKCU\Software\Metask\MetaWork\InnoMigration` 也不再被卸载程序清除。
-
-### 单实例旧协议对端
-
-- **做什么**：新版本作为第二个进程遇到 v1 主实例时，识别它的 v1 incompatible 回执，提示用户先从托盘退出旧版本；新版本作为主实例收到 v1 请求时，回复旧客户端读得懂的 v1 incompatible 回执。合同见[高层架构](architecture.md#35-native-sdk)的单实例条目。
-- **代码**：`src/app/single_instance.zig` 的 `isLegacyRequest`、`encodeResponse` 的 legacy 参数、`decodeResponse` 的 revision 1 分支和 `ActivationQueue.accept` 对旧请求的处理；`src/app/single_instance_coordinator.zig` 的 `legacy_unsupported` 结果及对 revision 1 的判断；`src/native_sdk_compat/app_single_instance.zig` 的 `Failure.legacy` 及其提示文字。测试是前两个文件里固定 v1 回执的用例。guard 只限制 compat 模块的导入方，不限制 revision 1 字面量。
-- **owner**：Application。
-- **为什么需要**：v1 协议在 0.1.5–0.3.2 中发布，0.3.3 起是 v2。升级时旧版本可能还在运行。
-- **删除条件**：0.3.3 之后再发出两个对外版本。已满足。
-- **删除后旧版本用户怎么升级**：先从托盘退出旧版本，再打开新版本，与现在相同。删除后新版本遇到旧主实例只显示通用的「另一个版本正在运行」提示，旧版本遇到新主实例显示它自己的启动失败提示（推断）。不在磁盘上留下任何东西。
 
 ### 历史库一次性导入
 
@@ -277,7 +267,6 @@
 [隔离](#隔离)和 guard 规则只约束新增的过渡兼容。现有条目不为隔离改造，按各自的删除条件到期删除。下面记录它们不满足隔离规则的事实，作为已知情况：
 
 - **Inno 安装迁移**：`migration.nsh` 同时承载长期钩子（安装日志、`close-running.nsh` 的 include）和迁移，没有独立模块；Inno 卸载键与 `InnoMigration` 字面量没有 guard；`scripts/ci/windows-migration.ps1` 把 NSIS 安装、修复、卸载测试和迁移场景混在一起；Inno 时代的身份借用安装器退役旧安装的 `MW_LEGACY_ID`，那一项删除时，如果这项还在，要把这个值写回 `migration.nsh`。
-- **单实例旧协议对端**：分散在协议、协调器和提示文字三个文件中，revision 1 字面量没有 guard。
 - **历史库一次性导入**：`Store.legacy` 的 `wire.FileStore` 同时持有数据根写锁和所有 SQL 文件操作的目录句柄；framed 编解码还被大量测试当作序列化工具。删除时要先把这两项移出。现有 guard 只管旧 store 的 commit 和 recover，不限制 `workbench-history.store` 字面量。
 - **其余过渡项**：都写在各自 store 的现行模块里，没有独立模块和 guard。
 - **所有登记项**：模块注释都没有写删除条件。

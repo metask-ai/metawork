@@ -104,7 +104,6 @@ pub const Event = enum {
     @"app.shutdown_received",
     @"app.instance_handoff",
     @"app.launch_result",
-    @"app.instance_switch",
     @"app.tray_command",
     @"app.webview_process_gone",
     @"app.webview_recovery_dialog",

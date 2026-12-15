@@ -206,7 +206,7 @@ Check ($apps.Count -eq 1) "Expected one MetaWork in Apps, found $($apps.Count)"
 Check ((Get-ItemProperty -LiteralPath $sdk).Publisher -ceq $publisher) 'The upgrade did not name the Publisher'
 Uninstall-New $defaultRoot
 
-Write-Host 'Default-directory migration while another app runs WebView2, then registry-to-Host switch validation'
+Write-Host 'Default-directory migration while another app runs WebView2'
 Install-Legacy $defaultRoot
 # Another app's WebView2, which the migration's running check meets and must
 # pass over: Windows PowerShell threw there before, so any WebView2 process
@@ -219,10 +219,6 @@ try {
     Stop-StandIn $otherWebView
 }
 Check-Installed $defaultRoot $true
-$env:METAWORK_TEST_INSTALLED_ROOT = $defaultRoot
-$report = zig build test-installed-host -Dtarget=x86_64-windows-msvc --summary all 2>&1 | Out-String
-Write-Host $report
-Check ($LASTEXITCODE -eq 0 -and $report -match 'Build Summary: [^\r\n]*; ([1-9][0-9]*)/\1 tests passed') 'Installed Host registry test failed'
 Uninstall-New $defaultRoot
 
 $local = Get-Volume -DriveLetter $env:LOCALAPPDATA.Substring(0,1)

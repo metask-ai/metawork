@@ -1009,63 +1009,6 @@ test "required wake coalesces requests while the host is busy" {
     try std.testing.expect(calls >= 1 and calls <= 2);
 }
 
-const WakePublicationTest = struct {
-    const activation = @import("single_instance.zig");
-    var calls: std.atomic.Value(usize) = .init(0);
-
-    fn wake(_: ?*anyopaque) anyerror!void {
-        _ = calls.fetchAdd(1, .monotonic);
-    }
-
-    const Worker = struct {
-        queue: *activation.ActivationQueue,
-        frame: []const u8,
-        entered: std.atomic.Value(bool) = .init(false),
-        failed: bool = false,
-
-        fn run(self: *@This()) void {
-            self.entered.store(true, .release);
-            if (self.queue.accept(self.frame) != .accepted) self.failed = true;
-        }
-    };
-};
-
-test "main-loop wake publishes Native startup to the live activation listener" {
-    const T = WakePublicationTest;
-    T.calls.store(0, .monotonic);
-    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
-    defer harness.destroy(std.testing.allocator);
-    harness.runtime.options.platform.services.wake_fn = T.wake;
-    var adapter = Adapter.init(std.testing.io, std.Thread.getCurrentId());
-    const identity = T.activation.Identity.init("wake-test", "/isolated");
-    var queue = T.activation.ActivationQueue.init(std.testing.io, identity);
-    var storage: [T.activation.max_frame_bytes]u8 = undefined;
-    const frame = try T.activation.encodeRequest(&storage, identity, "/", &.{"metawork"}, .{ .path = if (@import("builtin").os.tag == .windows) "C:/metawork.exe" else "/metawork" });
-    var worker: T.Worker = .{ .queue = &queue, .frame = frame };
-    var started = false;
-    defer {
-        queue.stop();
-        if (started) adapter.stop(&harness.runtime);
-    }
-    {
-        const thread = try std.Thread.spawn(.{}, T.Worker.run, .{&worker});
-        defer thread.join();
-        while (true) {
-            queue.mutex.lockUncancelable(std.testing.io);
-            const pending = queue.pending != null;
-            queue.mutex.unlock(std.testing.io);
-            if (pending) break;
-            std.Thread.yield() catch {};
-        }
-        try std.testing.expectEqual(@as(usize, 0), T.calls.load(.monotonic));
-        try adapter.start(&harness.runtime);
-        started = true;
-        try std.testing.expect(queue.bindWakeAndDrain(.{ .context = &adapter, .notify_fn = Adapter.notifyMainLoop }));
-        queue.dispatch({}, T.activation.TestConsumer.accept);
-    }
-    try std.testing.expect(!worker.failed);
-}
-
 const ExternalUrlTest = struct {
     var calls: usize = 0;
     var fail = false;

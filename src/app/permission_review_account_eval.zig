@@ -16,7 +16,7 @@ const Http = @import("metask_http_transport.zig").Adapter;
 const CompletionHttp = @import("completion_http_transport.zig").Backend;
 const Loopback = @import("metawork_oauth_loopback_transport").Adapter;
 const Paths = @import("paths.zig").Paths;
-const SingleInstance = @import("single_instance_coordinator.zig").Coordinator;
+const instance_lease = @import("instance_lease.zig");
 const ports = @import("metawork_product_control_ports");
 
 const poll_timer = 0x4d57_4556_414c_0001;
@@ -222,12 +222,10 @@ pub fn run(init: std.process.Init) !void {
     var paths: Paths = undefined;
     try paths.init(init.io, init.gpa, init.environ_map, null);
     defer paths.deinit();
-    var single_instance: SingleInstance = undefined;
-    // Same canonical root/lease as the desktop: never restore or rotate a
+    // Same canonical root and lease as the desktop: never restore or rotate a
     // production refresh token concurrently with another MetaWork Host.
-    var report: @import("single_instance_coordinator.zig").LaunchReport = .{};
-    _ = try single_instance.init(init.io, init.gpa, init.minimal.args, paths.dataDir(), identity.runnerBundleId(), false, true, &report);
-    defer single_instance.deinit();
+    var lease = (try instance_lease.tryAcquire(init.io, paths.dataDir())) orelse return error.DataRootLeaseHeld;
+    defer lease.deinit();
     try line(init, .{ .kind = "account_evaluation_stage", .stage = "primary_acquired" });
     var engine: @import("metawork_http_transport").Engine = undefined;
     engine.init(init.gpa, init.io);

@@ -616,7 +616,7 @@ test "identity migration defers a root it cannot rename and copies nothing" {
     }
     // The prompt says the data could not be moved and stayed where it was.
     switch (root.decide(report)) {
-        .stop => |stop| try testing.expectEqual(@import("../single_instance_coordinator.zig").EarlyFailure.data_move_failed, stop.failure),
+        .stop => |stop| try testing.expectEqual(@import("metawork_app_instance").EarlyFailure.data_move_failed, stop.failure),
         .proceed => return error.TestUnexpectedResult,
     }
     try testing.expect(Env.exists(env.seeded));

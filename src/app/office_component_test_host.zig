@@ -3,7 +3,7 @@ const std = @import("std");
 const component = @import("office_component.zig");
 const download = @import("office_component_download.zig");
 const model = @import("metawork_product_office_component");
-const instance = @import("single_instance_coordinator.zig");
+const instance_lease = @import("instance_lease.zig");
 const Engine = @import("metawork_http_transport").Engine;
 
 // Count outgoing file requests at the boundary of the real HTTPS downloads.
@@ -26,11 +26,9 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const io = init.io;
-    var primary: instance.Coordinator = undefined;
-    var report: instance.LaunchReport = .{};
-    if (try primary.init(io, a, init.minimal.args, args[1], "office-component-fixture", false, true, &report) != .primary)
-        return error.PrimaryRequired;
-    defer primary.deinit();
+    // The data root's lease, as a MetaWork that owned it would hold it.
+    var lease = (try instance_lease.tryAcquire(io, args[1])) orelse return error.PrimaryRequired;
+    defer lease.deinit();
     var engine: Engine = undefined;
     engine.init(init.gpa, io);
     defer engine.deinit();

@@ -186,13 +186,14 @@ pub const automatic_workspace_directory = "workspaces";
 /// history, the user's settings, Composer drafts, credentials, MCP
 /// configuration, AgentCore state, the Office Skills earlier releases
 /// published (`builtin-office`, left on disk), product components,
-/// downloaded installers and fault records. The Agent denies built-in Write and Edit
+/// downloaded installers, fault records and, on macOS, the Native SDK's
+/// single-instance lock under `data`. The Agent denies built-in Write and Edit
 /// into each of them, and into every file directly in the data directory.
 /// The automatic Workspace system root
 /// is not among them: Tasks write there. Product's own check covers the
 /// whole data directory less that root, so a directory missing here is still
 /// guarded wherever Product decides.
-pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "components", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
+pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "components", "data", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
 
 /// The directories inside the data directory a Task may not read without a
 /// person: every protected one. A Task's own attachments, kept under
