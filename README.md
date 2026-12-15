@@ -39,18 +39,15 @@ npm run dev
 
 安装器与 Authenticode 要求见 [Windows 分发](docs/windows-distribution.md)。
 
-### 本地开发 Office Skills
+### 本地开发 Office Skill
 
-主包提供完整 Word、Excel 和 PowerPoint Skills。私有 Python、Node 与文档库由 Agent 按任务需要说明预计下载量并取得同意后，通过固定入口准备；普通启动不下载，也不修改全局解释器或 Task 长期环境。macOS 首次准备 Node 前需先准备固定私有 Python；Windows 两套环境独立准备。
+主包带一个内置 `office` Skill（`src/product/skill/builtin/office/SKILL.md`），构建时装到可执行文件旁的 `resources/skills`（macOS 为 `Resources/skills`），安装包里的位置相同。读取 DOCX、XLSX、PPTX 用原生 `ReadOffice`，不需要 Skill 或 Python；新建、修改和整表计算由 `office` Skill 指导，用产品管理的 Office Python 组件运行脚本，组件见[发布流程](docs/release.md#office-python-组件)。当前能力限于读取、新建、针对性修改与回读检查，不提供重算、渲染或 PDF 导出；合同见 [Product Skill](docs/product-architecture.md#内置-office-skill)，验证见 [Office 验证](docs/validation.md#office-验证)。
 
 ```bash
-npm run office:check
 npm run dev
 ```
 
-发行输入按 Windows x64/ARM64 与 macOS arm64/x64 锁定，具体原生验证及分发验收范围见 [Office 验证记录](docs/validation.md#office-skill-与私有环境验证)。版本、身份、准备和故障恢复合同见 [Product Skill](docs/product-architecture.md#内置-office-skill)。损坏目录不会自动修复或删除；按固定入口输出的精确路径指引确认所有使用者停止后，再由用户明确决定单目录恢复。当前能力限于读取、新建、针对性修改与结构检查，不提供重算、渲染或 PDF 导出。
-
-创建普通 Task 后直接添加 Office 文件并输入处理要求，由 Agent 在普通 Run 中选择 `docx`、`xlsx` 或 `pptx`。首次发送会等待 Automatic Task 的初始 Skill 准备；也可在 Manual Workspace 中使用 Skill 选择器显式调用。附件保留本地原件，只向模型提供文件引用。ZIP 附件通过既有 Bash 调用归档 helper 查看目录并按需解压；本地开发启动自动提供 helper 位置和依赖说明，由 Agent 查找可用的 Python 并依据工具结果反馈失败，无需先配置解释器。需要固定开发解释器时，可选执行 `npm run archive:setup -- --python /absolute/path/to/python3.9-or-newer`，再通过 `npm run archive:check` 验证；它只需要 Python 标准库，无需安装 Office 依赖。安装包的归档资源交付尚未完成，解释器发现与调用合同见 [Product 附件合同](docs/product-architecture.md#26-文件-attachment-staging)，来源 authority 见 [Product 架构](docs/product-architecture.md#24-skill-authority-与本地资产)，验证边界见 [验证规范](docs/validation.md#标准入口)。
+创建普通 Task 后直接添加 Office 文件并输入处理要求，由 Agent 在普通 Run 中选择 `office`。首次发送会等待 Automatic Task 的初始 Skill 准备；也可在 Manual Workspace 中使用 Skill 选择器显式调用。附件保留本地原件，只向模型提供文件引用。ZIP 附件通过既有 Bash 调用归档 helper 查看目录并按需解压；本地开发启动自动提供 helper 位置和依赖说明，由 Agent 查找可用的 Python 并依据工具结果反馈失败，无需先配置解释器。需要固定开发解释器时，可选执行 `npm run archive:setup -- --python /absolute/path/to/python3.9-or-newer`，再通过 `npm run archive:check` 验证；它只需要 Python 标准库，无需安装 Office 依赖。安装包的归档资源交付尚未完成，解释器发现与调用合同见 [Product 附件合同](docs/product-architecture.md#26-文件-attachment-staging)，来源 authority 见 [Product 架构](docs/product-architecture.md#24-skill-authority-与本地资产)，验证边界见 [验证规范](docs/validation.md#标准入口)。
 
 ## 工程入口
 

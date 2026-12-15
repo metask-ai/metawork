@@ -330,6 +330,19 @@ export type ExecutionCommandResult = {
   errorCode: ExecutionCommandErrorCode;
   attemptId: null;
 };
+/** The source an accepted provider create committed, as `customProviders[]` publishes it. */
+export type CreatedProvider = Pick<
+  CustomProviderView,
+  "id" | "providerRevision" | "sourceGeneration" | "catalogGeneration"
+>;
+/**
+ * A provider create's receipt: the source an accepted create committed (null
+ * when refused), and the security epoch the Host answered in.
+ */
+export type ProviderCreateResult = ExecutionCommandResult & {
+  provider: CreatedProvider | null;
+  securityEpoch: string;
+};
 export type PresentationAnchor = {
   afterOutputCount: number;
   presentationOrder: string;
@@ -1409,6 +1422,12 @@ export type UiRecord = {
   afterOutputCount?: number;
   review: PermissionReview | null;
   answeredBy: "user" | "reviewer" | "policy" | null;
+  /**
+   * Why MetaWork's own rules answered: a remembered choice (`grant`), a hard
+   * limit, or a host the user wrote in the Task. Present exactly when
+   * `answeredBy` is `policy`.
+   */
+  policyBasis: "grant" | "hard_limit" | "user_named_host" | null;
   reviewAuthority?: { approvalRevision: string; policyGeneration: string };
   reviewReason: string | null;
   requestId: string;
@@ -1849,6 +1868,7 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runManifest: RunManifest[];
     task: TaskView;
+    officeRequest: OfficeRequestView | null;
   } | null;
   historyPage: {
     beforeRunId: string;
@@ -1944,6 +1964,7 @@ export type AppSnapshot = {
   skillManagement: SkillManagementSummary | null;
   mcp: McpManagementView | null;
   mcpInstallation: McpInstallation;
+  officeComponent: OfficeComponentView;
   workspaces: WorkspaceView[];
   scheduledTasks: ScheduledTaskView[] | null;
   tasks: TaskView[];
@@ -2177,6 +2198,33 @@ export const mcpRuntimeStatusValues = [
   "disconnected",
 ] as const;
 export const mcpConnectionRecoveryValues = ["reconnecting", "stopped"] as const;
+/**
+ * Why an MCP server's row needs the person, in Product's terms; the
+ * Renderer words each code (`mcp.diagnostic.<code>`). Product writes no
+ * sentence. `__fixtures__/mcp-diagnostics.fixture` lists every code Product
+ * writes; both ends test against it.
+ */
+export const mcpDiagnosticValues = [
+  "runtime_outcome_unknown",
+  "authorization_recovery_pending",
+  "connection_capacity_full",
+  "process_handshake_incomplete",
+  "executable_missing",
+  "executable_access_denied",
+  "executable_invalid",
+  "process_spawn_failed",
+  "host_resources_unavailable",
+  "process_stdio_closed",
+  "refresh_not_scheduled",
+  "refresh_paused",
+  "catalog_expired",
+  "configuration_not_applied",
+  "catalog_unavailable",
+  "catalog_not_observed",
+  "credential_unavailable",
+  "server_unavailable",
+  "configuration_or_catalog_invalid",
+] as const;
 export const mcpNewTaskAccessValues = [
   "available",
   "not_allowed",
@@ -2334,7 +2382,7 @@ export type McpManagementView = {
     /** Automatic reconnection of a `disconnected` server; null otherwise. */
     connectionRecovery: (typeof mcpConnectionRecoveryValues)[number] | null;
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
-    safeDiagnostic: string;
+    diagnostic: (typeof mcpDiagnosticValues)[number] | null;
     connectionTest: {
       status: "untested" | "testing" | "connected" | "failed";
       toolCount: number;
@@ -2363,6 +2411,60 @@ export type McpMutationResult = {
   desiredGeneration: string | null;
 };
 export type McpCreateResult = McpMutationResult & { serverId: string | null };
+export const officeComponentPhases = [
+  "not_installed",
+  "downloading",
+  "verifying",
+  "installing",
+  "ready",
+  "cancelled",
+  "failed",
+  "repair_required",
+] as const;
+export type OfficeComponentPhase = (typeof officeComponentPhases)[number];
+export const officeComponentFailures = [
+  "network",
+  "checksum",
+  "archive",
+  "no_space",
+  "storage",
+  "imports",
+  "blocked",
+  "timeout",
+] as const;
+export type OfficeComponentFailure = (typeof officeComponentFailures)[number];
+export const officeComponentActions = ["install", "repair", "cancel"] as const;
+export type OfficeComponentAction = (typeof officeComponentActions)[number];
+/**
+ * The managed Office Python component, `context.officeComponent`. `actions`
+ * are what the Host offers a Task's card; the card shows nothing else.
+ */
+export type OfficeComponentView = {
+  phase: OfficeComponentPhase;
+  reason: OfficeComponentFailure | null;
+  revision: number;
+  version: string;
+  python: string;
+  bytes: string;
+  installedBytes: string;
+  received: string;
+  /** How far a cancelled job got; null in every other phase. */
+  cancelledStage: "downloading" | "verifying" | "installing" | null;
+  actions: OfficeComponentAction[];
+};
+/**
+ * A Task's Office request, `taskPage.officeRequest`: its card's Run and what
+ * it allows. `continueBlocker` is why the Task would refuse the continuation
+ * as a message now, in the Composer's reasons.
+ */
+export type OfficeRequestView = {
+  runId: string;
+  canDecline: boolean;
+  canContinue: boolean;
+  continueBlocker: SendInputReason | null;
+};
+export type OfficeAnswerAction = OfficeComponentAction | "decline" | "continue";
+export type OfficeAnswerResult = { accepted: boolean };
 export const mcpInstallationPhases = [
   "preparing",
   "needs_authorization",

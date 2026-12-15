@@ -73,6 +73,21 @@ pub const Facts = struct {
     project_entry: bool = false,
     /// The user pinned this project. Only a project entry can hold it.
     project_pinned: bool = false,
+
+    /// A Workspace whose directory the user manages here: a manual one
+    /// they can see, not being removed and not waiting for authorization.
+    /// Managing its Skills, serving its Skill catalog and opening its
+    /// directory ask this; each checks the epoch it was asked for in its
+    /// own order.
+    pub fn directoryManageable(fact: Facts) bool {
+        return fact.kind == .manual and fact.visible and fact.authorization == .available;
+    }
+
+    /// A Workspace a Task can be filed under: a manual one the user can
+    /// see that is a project entry.
+    pub fn projectAvailable(fact: Facts) bool {
+        return fact.kind == .manual and fact.visible and fact.project_entry;
+    }
 };
 
 pub const Binding = struct {
@@ -592,6 +607,24 @@ pub const Runtime = struct {
         return self.records.len;
     }
 
+    /// Whether a Workspace of this id is one a Task can be filed under.
+    pub fn projectAvailable(self: *const Runtime, id: u64) bool {
+        const fact = self.facts(id) orelse return false;
+        return fact.projectAvailable();
+    }
+
+    /// The Workspace in this slot while its removal waits on its Tasks:
+    /// the ones `applyRemovalState` takes.
+    pub fn removingAt(self: *const Runtime, index: usize) ?u64 {
+        if (index >= self.records.len) return null;
+        const record = &(self.records[index] orelse return null);
+        return if (removalPending(record)) record.id else null;
+    }
+
+    fn removalPending(record: *const Record) bool {
+        return record.visible and record.authorization == .removing;
+    }
+
     pub fn count(self: *const Runtime, kind: Kind) usize {
         var result: usize = 0;
         for (self.records) |entry| if (entry) |record|
@@ -1068,7 +1101,7 @@ pub const Runtime = struct {
     pub fn applyRemovalState(self: *Runtime, id: u64, state: RemovalState) bool {
         const index = self.findIndex(id) orelse return false;
         const record = &self.records[index].?;
-        if (!record.visible or record.authorization != .removing) return false;
+        if (!removalPending(record)) return false;
         switch (state) {
             .pending => return false,
             .close_failed => {

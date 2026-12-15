@@ -179,17 +179,22 @@ export function useNavigation(input: NavigationInput) {
     pendingTaskSelection.current = null;
     showPage(destination);
   }
-  function openSettings(target: SettingsFocusTarget = "title") {
+  function openSettings(
+    target: SettingsFocusTarget = "title",
+    returnFocus?: HTMLElement | null,
+  ) {
     if (modelSetup.open) {
       modelSetup.returnFocus.current = null;
       modelSetup.finish();
     }
     if (!settingsOpen) {
-      settingsRestoreFocus.current = modelSetup.open
-        ? composer.current
-        : document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
+      settingsRestoreFocus.current =
+        returnFocus ??
+        (modelSetup.open
+          ? composer.current
+          : document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null);
     }
     navigationWriter.openSettings(target);
   }

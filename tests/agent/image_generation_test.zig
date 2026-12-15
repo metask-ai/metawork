@@ -16,6 +16,10 @@ const test_binding_epoch: u64 = 1;
 // checkpoint or status is fabricated. Test-only inputs reproduce the previous
 // zero-Host-tool release, a changed GenerateImage schema and an earlier
 // ReadOffice declaration.
+/// The Host tools this release registers; a checkpoint with fewer is from
+/// an earlier one.
+const current_host_tools = 7;
+
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
     api: sdk.types.ApiV1,
@@ -54,8 +58,8 @@ const CoreProbe = struct {
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.office_description != null or active.office_schema != null) {
-            std.debug.assert(copy.host_tool_count == 6);
-            var tools = copy.host_tools.?[0..6].*;
+            std.debug.assert(copy.host_tool_count == current_host_tools);
+            var tools = copy.host_tools.?[0..current_host_tools].*;
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(tools[5].name) catch "", "ReadOffice"));
             if (active.office_description) |text| tools[5].description = sdk.bytesView(text);
             if (active.office_schema) |text| tools[5].input_schema_json = sdk.bytesView(text);
@@ -63,8 +67,8 @@ const CoreProbe = struct {
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.changed_schema) {
-            std.debug.assert(copy.host_tool_count == 6);
-            var tools = copy.host_tools.?[0..6].*;
+            std.debug.assert(copy.host_tool_count == current_host_tools);
+            var tools = copy.host_tools.?[0..current_host_tools].*;
             const tool = &tools[0];
             tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
             copy.host_tools = &tools;
@@ -75,8 +79,10 @@ const CoreProbe = struct {
     fn createSession(runtime: ?*sdk.types.RuntimeHandle, config: ?*const sdk.types.SessionCreateConfigV1, callbacks: ?*const sdk.types.SessionCallbacksV1, output: ?*?*sdk.types.SessionHandle, diagnostic: ?*sdk.types.OwnedBytesV1) callconv(.c) u32 {
         var copy = config.?.*;
         var host = copy.host.?.*;
+        // Outlives the Core call below.
+        var six_tool_rules: sdk.types.PermissionRuleSetV1 = undefined;
         if (active.legacy_tools) {
-            std.debug.assert(host.allowed_tool_count == 16);
+            std.debug.assert(host.allowed_tool_count == 10 + current_host_tools);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
             // The version with five Host tools allowed ViewImage alone.
             const legacy_allow = [_]sdk.types.BytesViewV1{sdk.bytesView("ViewImage")};
@@ -84,8 +90,16 @@ const CoreProbe = struct {
             previous_rules.struct_size = @sizeOf(sdk.types.PermissionRuleSetV1);
             previous_rules.allow = &legacy_allow;
             previous_rules.allow_count = legacy_allow.len;
-            host.permission_rules = if (active.legacy_host_count == 5) &previous_rules else null;
-            host.allowed_tool_count -= 6 - active.legacy_host_count;
+            // The version with six routed every read and allowed nothing.
+            six_tool_rules = host.permission_rules.?.*;
+            six_tool_rules.allow = null;
+            six_tool_rules.allow_count = 0;
+            host.permission_rules = switch (active.legacy_host_count) {
+                5 => &previous_rules,
+                6 => &six_tool_rules,
+                else => null,
+            };
+            host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
             copy.host = &host;
         }
         return active.original.session().create()(runtime, &copy, callbacks, output, diagnostic);
@@ -474,7 +488,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     try h.init("restore", .{});
     defer h.deinit();
     var legacy_probe: CoreProbe = undefined;
-    if (old_host_count < 6) {
+    if (old_host_count < current_host_tools) {
         try h.runtime.shutdown();
         h.runtime.deinit();
         try legacy_probe.init(false);
@@ -531,7 +545,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     defer described.deinit();
     // Changing only GenerateImage's schema does not invalidate an unrelated
     // built-in Write grant. Host tools cannot have persisted Session grants.
-    const changed = old_host_count < 6 and grant;
+    const changed = old_host_count < current_host_tools and grant;
     try std.testing.expectEqual(if (changed) agent.CheckpointRestoreHealth.degraded else .complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), restored.report.invalidated_permission_rules);
     try std.testing.expectEqual(@as(u32, if (grant and !changed) 1 else 0), restored.report.restored_permission_rules);
@@ -565,8 +579,8 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
 
 test "GenerateImage canonical checkpoint invalidates changed tool authority and preserves unchanged grants" {
     try checkpointTools(0, true, .current);
-    try checkpointTools(6, true, .current);
-    try checkpointTools(6, true, .changed_image_schema);
+    try checkpointTools(current_host_tools, true, .current);
+    try checkpointTools(current_host_tools, true, .changed_image_schema);
 }
 
 test "GenerateImage legacy checkpoint without grants restores complete and requires fresh approval" {
@@ -1440,6 +1454,13 @@ test "ViewImage first restore invalidates a legacy Write grant, matching policy 
     try checkpointTools(4, true, .current);
     try checkpointTools(5, true, .current);
     try checkpointTools(6, true, .current);
+    try checkpointTools(current_host_tools, true, .current);
+}
+
+test "LoadOfficeDependencies first restore invalidates a six-Host-tool Write grant once" {
+    // The release before it registered six Host tools and no allow rule.
+    try checkpointTools(6, true, .current);
+    try checkpointTools(6, false, .current);
 }
 
 test "ReadOffice reads three staged attachments offline with one item per page" {
@@ -1625,6 +1646,142 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     live = true;
     const restored = image_product.task_api.testing.state_module.findRun(control.testTask(task_id).?.durable.runs, run_id).?;
     try std.testing.expectEqual(expected_usage, restored.usage);
+}
+
+/// One canonical Product over canonical Core and the image fixture in
+/// `mode`, with one Task on a dialogue model that takes images directly.
+const ImageInputProduct = struct {
+    const control_api = image_product.control_api;
+    const attachment_images = control_api.TestSupport.attachment_images;
+    const DecodedSize = @typeInfo(@typeInfo(@TypeOf(attachment_images.decode)).@"fn".return_type.?).error_union.payload;
+
+    h: Harness,
+    store: control_api.AttachmentFileStore,
+    effects: image_product.Effects,
+    history: image_product.task_api.history.FileStore,
+    typed_history: image_product.History,
+    checkpoints: image_product.task_api.checkpoint_store.FileStore,
+    control: control_api.Runtime,
+    task_id: u64,
+
+    fn init(self: *ImageInputProduct, mode: []const u8) !void {
+        try self.h.init(mode, .{});
+        errdefer self.h.deinit();
+        self.store = try control_api.AttachmentFileStore.init(std.testing.io, std.testing.allocator, self.h.root);
+        errdefer self.store.deinit();
+        self.effects = .{ .network = &self.h.network, .endpoint = self.h.fixture.provider_endpoint, .trace_dir = self.h.tmp.dir };
+        self.history = try image_product.task_api.history.FileStore.init(std.testing.io, self.h.root);
+        errdefer self.history.deinit();
+        self.typed_history = .{ .file_store = &self.history };
+        errdefer self.typed_history.deinit();
+        self.checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, self.h.root);
+        errdefer self.checkpoints.deinit();
+        self.control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, self.h.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
+            .task_persistence = self.typed_history.capability(),
+            .checkpoint_store = .{ .file_store = &self.checkpoints },
+            .directories = .{ .canonical_user_home = self.h.root },
+            .file_readers = .{ .transport = self.h.network.transport(), .decoder = .{ .decode_fn = decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read },
+            .attachment_store = &self.store,
+            .attachment_images = .{ .decode_fn = decode },
+        });
+        errdefer self.control.deinit();
+        try self.control.startCustomProviders(self.h.root, self.effects.vault());
+        errdefer self.control.stopCustomProviders();
+        try image_product.configureDialogue(&self.control, self.h.fixture.provider_endpoint, true);
+        self.task_id = try self.control.createTask(.{ .workspace_root = self.h.root, .trust = .explicitly_trusted, .approval_mode = .manual }, try control_api.TestSupport.fixtureModelSelection(&self.control));
+    }
+
+    fn deinit(self: *ImageInputProduct) void {
+        self.control.stopCustomProviders();
+        self.control.shutdownExecutor();
+        self.control.drainAgentEvents() catch {};
+        self.control.deinit();
+        self.checkpoints.deinit();
+        self.typed_history.deinit();
+        self.history.deinit();
+        self.store.deinit();
+        self.h.deinit();
+    }
+
+    /// The fixture decoder, except that an original carrying the marker
+    /// `opaque-noise` decodes to an opaque, grainy 1200x900 photo, which
+    /// does not fit the model image budget as PNG.
+    fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!DecodedSize {
+        if (std.mem.indexOf(u8, bytes, "opaque-noise") == null)
+            return attachment_images.decode(context, bytes, buffer, budget);
+        const size: DecodedSize = .{ .width = 1200, .height = 900 };
+        if (@as(usize, size.width) * size.height > budget) return error.ImageTooLarge;
+        var seed: u32 = 0x9e3779b9;
+        for (0..size.height) |y| for (0..size.width) |x| {
+            seed = seed *% 1664525 +% 1013904223;
+            const grain: u8 = @truncate(seed >> 28);
+            buffer[(y * size.width + x) * 4 ..][0..4].* = .{ @truncate(x / 5 + grain), @truncate(y / 4 + grain), @truncate((x + y) / 9 + grain), 255 };
+        };
+        return size;
+    }
+};
+
+test "canonical Product image attachments reach Core with the media type of their own bytes" {
+    const attachment_images = ImageInputProduct.attachment_images;
+    var p: ImageInputProduct = undefined;
+    try p.init("attachment-formats");
+    defer p.deinit();
+    // A non-normal Exif orientation (6) makes Product decode and re-encode
+    // the original instead of sending it as stored.
+    const exif_rotated = "\xff\xe1\x00\x22Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00";
+    const jpeg_body = attachment_images.jpeg[2..];
+    // Animated WebP with a 3x2 VP8X canvas, sent as a PNG of its first frame.
+    const animated_webp = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x01\x00\x00";
+    var staged: [6]ImageInputProduct.control_api.AttachmentDescriptor = undefined;
+    const attachments = try p.control.stageAttachments(&.{
+        // Passed through byte for byte.
+        .{ .display_name = "plain.png", .bytes = attachment_images.png },
+        .{ .display_name = "photo.jpg", .bytes = attachment_images.jpeg },
+        .{ .display_name = "sticker.webp", .bytes = attachment_images.webp },
+        // Re-encoded by Product: as PNG, and as JPEG when an opaque photo
+        // does not fit as PNG.
+        .{ .display_name = "animated.webp", .bytes = animated_webp },
+        .{ .display_name = "rotated.jpg", .bytes = "\xff\xd8" ++ exif_rotated ++ jpeg_body },
+        .{ .display_name = "rotated-photo.jpg", .bytes = "\xff\xd8" ++ exif_rotated ++ "\xff\xfe\x00\x0eopaque-noise" ++ jpeg_body },
+    }, &staged);
+    var ids: [6]u64 = undefined;
+    for (attachments, &ids) |attachment, *id| id.* = attachment.id;
+    const run_id = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .multimodal = .{ .text = "Describe these images.", .attachment_ids = &ids } });
+    try expectVisionRun(&p.control, p.task_id, run_id, .completed);
+    const trace = try p.h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    try std.testing.expectEqual(@as(usize, 6), count(trace, "\"kind\":\"image_part\""));
+    try std.testing.expectEqual(@as(usize, 3), count(trace, "\"media_type\":\"image/png\",\"sniffed\":\"image/png\""));
+    try std.testing.expectEqual(@as(usize, 2), count(trace, "\"media_type\":\"image/jpeg\",\"sniffed\":\"image/jpeg\""));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"media_type\":\"image/webp\",\"sniffed\":\"image/webp\""));
+}
+
+test "canonical Product image the provider rejects fails only its own Run" {
+    const state = image_product.task_api.testing.state_module;
+    var p: ImageInputProduct = undefined;
+    try p.init("image-rejected");
+    defer p.deinit();
+    var staged: [1]ImageInputProduct.control_api.AttachmentDescriptor = undefined;
+    const attachments = try p.control.stageAttachments(&.{.{ .display_name = "page.png", .bytes = ImageInputProduct.attachment_images.png }}, &staged);
+    const rejected = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .multimodal = .{ .text = "Describe the image.", .attachment_ids = &.{attachments[0].id} } });
+    try expectVisionRun(&p.control, p.task_id, rejected, .failed);
+    const task = p.control.testTask(p.task_id).?;
+    const record = state.findRun(task.durable.runs, rejected).?;
+    try std.testing.expectEqual(@as(?image_product.task_api.RunCause, .provider_failure), state.productTerminalFacts(record).?.cause);
+    const model_error = state.productTerminalPayload(record).?.model_error.?.detail;
+    try std.testing.expectEqual(agent.ModelError.Category.invalid_request, model_error.category);
+    try std.testing.expectEqual(@as(?u16, 400), model_error.http_status);
+    // The next text Run in the same Task no longer carries the image Core
+    // could not deliver: Core sends a short notice in its place.
+    const next = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Continue without the image." });
+    try expectVisionRun(&p.control, p.task_id, next, .completed);
+    const trace = try p.h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_rejected\""));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_part\""));
+    try std.testing.expect(count(trace, "\"images\":0,\"removed_image_notes\":1") >= 1);
 }
 
 const VisionBudgetFixture = struct {

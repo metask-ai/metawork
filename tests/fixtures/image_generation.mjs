@@ -263,6 +263,71 @@ const server = createServer(async (request, response) => {
       return image(response);
     }
     if (request.url !== "/v1/messages") throw Error("unexpected target");
+    if (mode === "attachment-formats" || mode === "image-rejected") {
+      // Each image part's declared media type next to the format its own
+      // leading bytes show, the check AgentCore makes before sending it.
+      const sniff = (bytes) =>
+        bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+          ? "image/png"
+          : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+            ? "image/jpeg"
+            : bytes.subarray(0, 4).toString("latin1") === "RIFF" &&
+                bytes.subarray(8, 12).toString("latin1") === "WEBP"
+              ? "image/webp"
+              : /^GIF8[79]a/.test(bytes.subarray(0, 6).toString("latin1"))
+                ? "image/gif"
+                : "unknown";
+      const blocks = payload.messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      const images = blocks.filter((p) => p.type === "image");
+      const texts = blocks.filter((p) => p.type === "text").map((p) => p.text);
+      for (const image of images) {
+        const bytes = Buffer.from(image.source?.data ?? "", "base64");
+        trace({
+          kind: "image_part",
+          media_type: image.source?.media_type,
+          sniffed: sniff(bytes),
+          bytes: bytes.length,
+        });
+      }
+      if (mode === "image-rejected" && images.length !== 0) {
+        trace({ kind: "image_rejected" });
+        response.writeHead(400, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message:
+                "The request failed because the image format is not supported by the API.",
+            },
+          }),
+        );
+      }
+      trace({
+        kind: "dialogue_request",
+        images: images.length,
+        removed_image_notes: texts.filter((t) => t.startsWith("[image removed"))
+          .length,
+      });
+      if (payload.stream !== true) {
+        response.writeHead(200, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Fixture title" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        );
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(protocolTextSse("anthropic", "Images received."));
+    }
     if (mode === "read-office") {
       const blocks = payload.messages.flatMap((m) =>
         typeof m.content === "string"

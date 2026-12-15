@@ -106,6 +106,7 @@ pub const McpInstallationRequest = mcp_install.OwnedRequest;
 pub const McpInstallationResult = mcp_install.Result;
 pub const max_mcp_installation_bytes = mcp_install.max_bytes;
 pub const read_office = contract.read_office;
+pub const load_office_dependencies = contract.load_office_dependencies;
 pub const view_image = @import("agent_contract").view_image;
 pub const FileDeliveryInput = deliver_file.Input;
 pub const FileDeliveryInspection = deliver_file.Inspection;
@@ -620,6 +621,10 @@ pub const Session = struct {
     event_delivery_lost: std.atomic.Value(bool) = .init(false),
     shell_policy: ShellPolicy = .disabled,
     skill_restore_inputs: ?*SkillRestoreInputs = null,
+    /// The MCP tools this Session selected, each with its server and what the
+    /// server listed last. Replaced only while the Session is idle (the
+    /// Runtime applies a selection then), read by the permission callback.
+    mcp_tools: mcp_runtime.tool_observation.SessionTools = .{},
     core_session_identity: CoreSessionIdentity = .unbound,
     cancel_requested: bool = false,
     active_refs: usize = 0,
@@ -2876,6 +2881,7 @@ pub const Session = struct {
         std.debug.assert(self.skill_restore_inputs == null);
         std.debug.assert(self.run_image == null);
         if (self.image_fixture_binding) |*binding| binding.deinit(self.agent_runtime.allocator);
+        self.mcp_tools.deinit();
         self.control_block.deinit();
         self.agent_runtime.allocator.destroy(self.control_block);
         if (self.run_input) |*input|
@@ -2971,6 +2977,7 @@ pub const Session = struct {
             generate_video.Failure => generate_video.name,
             view_image.Failure, completion_failure => view_image.name,
             read_office.Failure => read_office.name,
+            load_office_dependencies.Failure => load_office_dependencies.name,
             deliver_file.Failure => deliver_file.name,
             std.meta.Tag(mcp_install.Result) => mcp_install.name,
             else => @compileError("unclassified host tool failure"),
@@ -2991,6 +2998,10 @@ pub const Session = struct {
             image_generation.OutputFailure.Code => switch (reason) {
                 .cancelled => .user,
                 .write_failed, .cleanup_incomplete => .environment,
+                .unavailable => .unknown,
+            },
+            load_office_dependencies.Failure => switch (reason) {
+                .cancelled => .user,
                 .unavailable => .unknown,
             },
             generate_video.Failure, view_image.Failure => reason.origin(),
@@ -3352,6 +3363,45 @@ pub const Session = struct {
             return .{ .failed = .cancelled };
         }
         return result;
+    }
+
+    /// LoadOfficeDependencies takes no argument: it answers what the Run's
+    /// Office effects froze when it started.
+    pub fn executeOfficeDependencies(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
+        const result = out orelse return wire.HOST_FATAL;
+        result.* = emptyOwnedBytes();
+        const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
+        defer self.releaseCoreCallback();
+        var arena = std.heap.ArenaAllocator.init(runtime.allocator);
+        defer arena.deinit();
+        const outcome = switch (self.performOfficeDependencies(arena.allocator())) {
+            .answer => |value| value,
+            .failed => |reason| return self.toolFailed(raw_run.?.run_id, reason),
+        };
+        const bytes = outcome.json(runtime.allocator) catch return wire.HOST_FATAL;
+        result.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+        return wire.HOST_OK;
+    }
+
+    fn performOfficeDependencies(self: *Session, arena: std.mem.Allocator) union(enum) { answer: load_office_dependencies.Outcome, failed: load_office_dependencies.Failure } {
+        self.lock();
+        if (self.state == .closed or self.state == .closing or self.termination_signal != null) {
+            self.unlock();
+            return .{ .failed = .cancelled };
+        }
+        const input = self.run_office orelse {
+            self.unlock();
+            return .{ .failed = .unavailable };
+        };
+        const load = input.dependencies_fn orelse {
+            self.unlock();
+            return .{ .failed = .unavailable };
+        };
+        // Only the Session supplies the Run's id.
+        const run_id = self.active_run_id;
+        self.unlock();
+        return if (load(input.context, arena, run_id)) |outcome| .{ .answer = outcome } else .{ .failed = .unavailable };
     }
 
     pub fn executeVision(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -3886,12 +3936,50 @@ pub const Session = struct {
         const namespace: surface.permission_facts.Namespace = switch (permission.tool.namespace) {
             .builtin => .builtin,
             .host => .host,
-            .mcp => .mcp,
+            .mcp => return self.mcpPermissionFacts(permission.tool.binding, permission.tool.name) catch .{},
         };
         return surface.permission_facts.establish(self.agent_runtime.allocator, namespace, permission.tool.name, permission.arguments_json, .{
             .workspace_root = self.workspace_root,
             .home = self.workspace_home,
         }) catch .{};
+    }
+
+    /// What the server last listed of the MCP tool a request asks for, by
+    /// the binding AgentCore names it with. A tool this Session did not
+    /// select, or one no complete listing described, is not observed.
+    fn mcpPermissionFacts(self: *Session, binding: []const u8, name: []const u8) std.mem.Allocator.Error!surface.PermissionFacts {
+        const allocator = self.agent_runtime.allocator;
+        self.lock();
+        defer self.unlock();
+        const found = self.mcp_tools.find(binding, name) orelse return .{ .target = .{ .mcp = .{} } };
+        const server = try allocator.dupe(u8, found.server_id);
+        errdefer allocator.free(server);
+        const definition = found.definition orelse
+            return .{ .target = .{ .mcp = .{ .server = server, .digest = try allocator.dupe(u8, "") } } };
+        const hex = definition.digestHex();
+        return .{ .target = .{ .mcp = .{
+            .server = server,
+            .observed = true,
+            .read_only = mcpHint(definition.read_only),
+            .destructive = mcpHint(definition.destructive),
+            .digest = try allocator.dupe(u8, &hex),
+        } } };
+    }
+
+    fn mcpHint(hint: mcp_runtime.tool_observation.Hint) surface.permission_facts.McpHint {
+        return switch (hint) {
+            .absent => .absent,
+            .yes => .yes,
+            .no => .no,
+            .invalid => .invalid,
+        };
+    }
+
+    /// Takes `tools` in place of the Session's own. The Runtime calls it
+    /// while the Session is idle and locked.
+    pub fn adoptMcpToolsLocked(self: *Session, tools: mcp_runtime.tool_observation.SessionTools) void {
+        self.mcp_tools.deinit();
+        self.mcp_tools = tools;
     }
 
     fn handleUiRequest(self: *Session, callback_run_id: u64, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) u32 {

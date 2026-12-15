@@ -49,6 +49,8 @@ test("Native test and distribution changes select their respective jobs", () => 
     "assets/icons/MetaWork.icon/icon.json",
     "scripts/macos-icon-preflight.mjs",
     "scripts/main-package-contents.mjs",
+    "scripts/office-skill-assets.mjs",
+    "src/product/skill/builtin/office/SKILL.md",
   ];
   assert.deepEqual(classifyChangedPaths([...native, ...packaging]), {
     native,
@@ -62,8 +64,10 @@ test("Windows migration follows installer inputs and the single-instance layout"
     "packaging/windows/identity-retire.nsh",
     "scripts/ci/windows-migration.ps1",
     "scripts/ci/windows-identity-retire.ps1",
+    "scripts/packager-owned-files.mjs",
     "src/app/single_instance_coordinator.zig",
     "app.zon",
+    "src/product/skill/builtin/office/SKILL.md",
   ]) {
     assert.ok(selectsWindowsMigration(input), input);
   }

@@ -104,9 +104,13 @@ pub const Discovery = struct {
         self.* = undefined;
     }
 
-    /// Refuse a partial usable list if any enabled/default root was blocked.
+    /// Refuse a partial usable list if a default root was blocked. A built-in
+    /// root that cannot be opened only leaves its own Skills out: it ships
+    /// beside the application, which a user can move or replace while it
+    /// runs, and that must not take every personal and project Skill with it
+    /// until the next start. Startup already treats a built-in root it cannot
+    /// find as none at all; `builtin` still records the check.
     pub fn additionalSources(self: *const Discovery) error{SourceUnavailable}![]const agent.CatalogSource {
-        if (self.builtin == .blocked) return error.SourceUnavailable;
         if (self.default_user == .blocked or self.default_workspace == .blocked) return error.SourceUnavailable;
         return self.owned_sources[0..self.count];
     }
@@ -130,7 +134,7 @@ pub fn discover(
     };
 }
 
-test "builtin root joins the canonical query and missing root rejects the entire source list" {
+test "builtin root joins the canonical query and a missing one leaves only itself out" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "home");
@@ -154,7 +158,8 @@ test "builtin root joins the canonical query and missing root rejects the entire
     const missing_path = try std.fs.path.join(std.testing.allocator, &.{ root, "missing" });
     defer std.testing.allocator.free(missing_path);
     try missing.appendBuiltin(std.testing.io, missing_path);
-    try std.testing.expectError(error.SourceUnavailable, missing.additionalSources());
+    try std.testing.expectEqual(@as(usize, 0), (try missing.additionalSources()).len);
+    try std.testing.expectEqualDeep(RootCheck{ .blocked = .unreadable }, missing.rootChecks().builtin);
 }
 
 test "only canonical agents roots participate in discovery" {

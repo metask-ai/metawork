@@ -21,6 +21,7 @@ const packagingInputs = new Set([
   "scripts/build.mjs",
   "scripts/package-metadata.mjs",
   "scripts/main-package-contents.mjs",
+  "scripts/office-skill-assets.mjs",
   "scripts/macos-executable-integrity.mjs",
   "scripts/macos-icon-preflight.mjs",
   "scripts/verify-native-automation-isolation.mjs",
@@ -32,10 +33,14 @@ const packagingInputs = new Set([
   "frontend/package.json",
 ]);
 
+// Installers carry this directory (app.zon) and check it file by file.
+const builtinSkillPrefix = "src/product/skill/builtin/";
+
 const windowsInputs = new Set([
   "scripts/ci/windows-migration.ps1",
   "scripts/ci/windows-migration-hooks.nsi",
   "scripts/ci/windows-identity-retire.ps1",
+  "scripts/packager-owned-files.mjs",
   "scripts/ci/install-nsis.ps1",
   "scripts/package-windows.mjs",
   "scripts/sign-windows-file.mjs",
@@ -49,6 +54,7 @@ export function selectsWindowsMigration(file) {
     windowsInputs.has(file) ||
     file.startsWith("packaging/windows/") ||
     file.startsWith("assets/icons/") ||
+    file.startsWith(builtinSkillPrefix) ||
     (packagingInputs.has(file) && !file.includes("macos"))
   );
 }
@@ -65,7 +71,8 @@ export function classifyChangedPaths(paths) {
       windowsInputs.has(file) ||
       packagingInputs.has(file) ||
       file.startsWith("packaging/") ||
-      file.startsWith("assets/icons/")
+      file.startsWith("assets/icons/") ||
+      file.startsWith(builtinSkillPrefix)
     ) {
       packaging.push(file);
     }

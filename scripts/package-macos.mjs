@@ -30,6 +30,7 @@ import {
   verifyMacosExecutableSections,
 } from "./macos-executable-integrity.mjs";
 import { stageAgentCoreRuntimeAssets } from "./agentcore-runtime-assets.mjs";
+import { verifyOfficeSkill } from "./office-skill-assets.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -646,6 +647,9 @@ function verifyApp(check, app, identity, distribution, sections) {
   check("compiled icons", () => verifyIconFiles(app));
   check("Renderer file set and digests", () => verifyRenderer(app));
   check("tray icon", () => verifyTrayIcon(app));
+  check("built-in office Skill", () =>
+    verifyOfficeSkill(path.join(app, "Contents/Resources")),
+  );
   for (const target of ["native-update.keys", "licenses/ripgrep-LICENSE-MIT"]) {
     check(target, () => {
       if (

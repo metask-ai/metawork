@@ -79,6 +79,7 @@ import {
   type AccountCommandResult,
   type BuiltinProviderId,
   type ExecutionCommandResult,
+  type ProviderCreateResult,
   type AccountView,
   type ModelsView,
   type CatalogModelView,
@@ -142,6 +143,12 @@ import {
   type McpInstallation,
   mcpInstallationPhases,
   mcpInstallationFailures,
+  type OfficeAnswerResult,
+  type OfficeComponentView,
+  type OfficeRequestView,
+  officeComponentActions,
+  officeComponentFailures,
+  officeComponentPhases,
   type McpAuthorizationResult,
   type McpAuthorizationCancelResult,
   type McpRefreshResult,
@@ -156,6 +163,7 @@ import {
   mcpRuntimeAlignmentValues,
   mcpRuntimeStatusValues,
   mcpConnectionRecoveryValues,
+  mcpDiagnosticValues,
   mcpNewTaskAccessValues,
   mcpAuthorizationStatusValues,
   mcpAuthorizationPhaseValues,
@@ -4152,6 +4160,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     "detailTruncated",
     "redacted",
     "answeredBy",
+    "policyBasis",
     "reviewReason",
     "review",
   ]);
@@ -4172,6 +4181,23 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     "reviewer",
     "policy",
   ] as const);
+  const policyBasis = nullableEnum(item.policyBasis, `${path}.policyBasis`, [
+    "grant",
+    "hard_limit",
+    "user_named_host",
+  ] as const);
+  // A policy answer always says why MetaWork's rules answered, and nothing
+  // else names a basis. A hard limit only denies; a host the user wrote
+  // only allows; a remembered choice does either.
+  if (
+    (answeredBy === "policy") !== (policyBasis !== null) ||
+    (policyBasis === "hard_limit" && state !== "denied") ||
+    (policyBasis === "user_named_host" && state !== "allowed_once")
+  )
+    fail(
+      path,
+      "a policy answer names its basis, and only a policy answer does",
+    );
   let reviewAuthority: UiRecord["reviewAuthority"];
   if ("reviewAuthority" in item) {
     const authority = object(item.reviewAuthority, path + ".reviewAuthority", [
@@ -4249,6 +4275,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     kind,
     state,
     answeredBy,
+    policyBasis,
     ...(reviewAuthority ? { reviewAuthority } : {}),
     reviewReason,
     agentRequestId,
@@ -5870,7 +5897,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
         "runtimeStatus",
         "connectionRecovery",
         "newTaskAccess",
-        "safeDiagnostic",
+        "diagnostic",
         "connectionTest",
         "authorizationFailure",
         "tools",
@@ -6166,9 +6193,10 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
           `${serverPath}.newTaskAccess`,
           mcpNewTaskAccessValues,
         ),
-        safeDiagnostic: stringValue(
-          server.safeDiagnostic,
-          `${serverPath}.safeDiagnostic`,
+        diagnostic: nullableEnum(
+          server.diagnostic,
+          `${serverPath}.diagnostic`,
+          mcpDiagnosticValues,
         ),
         connectionTest,
         authorizationFailure: decodeMcpAuthorizationFailure(
@@ -6822,6 +6850,7 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     "metaskStopTargets",
     "automaticWorkspaceRoot",
     "mcpInstallation",
+    "officeComponent",
   ]);
   const metaskStopTargets = root.metaskStopTargets;
   if (
@@ -7255,6 +7284,7 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
       "nextBeforeRunId",
       "runManifest",
       "task",
+      "officeRequest",
     ]);
     const beforeRunId =
       page.beforeRunId === null
@@ -7298,7 +7328,20 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
         !runManifest.some((run) => BigInt(run.id) < BigInt(nextBeforeRunId)))
     )
       fail("$.taskPage", "invalid next cursor");
-    taskPage = { beforeRunId, nextBeforeRunId, runManifest, task };
+    const officeRequest =
+      page.officeRequest === null
+        ? null
+        : decodeOfficeRequest(page.officeRequest, "$.taskPage.officeRequest");
+    // The card's Run is the Task's latest.
+    if (officeRequest && runManifest.at(-1)?.id !== officeRequest.runId)
+      fail("$.taskPage.officeRequest", "not the Task's latest Run");
+    taskPage = {
+      beforeRunId,
+      nextBeforeRunId,
+      runManifest,
+      task,
+      officeRequest,
+    };
   }
   if (scope.taskId === null && taskPage !== null)
     fail("$.taskPage", "unsolicited Task page");
@@ -7581,6 +7624,10 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
       root.mcpInstallation,
       "$.context.mcpInstallation",
     ),
+    officeComponent: decodeOfficeComponent(
+      root.officeComponent,
+      "$.context.officeComponent",
+    ),
     skillManagement,
     mcp,
     workspaces,
@@ -7632,6 +7679,59 @@ export function decodeExecutionCommandResult(
   if (accepted !== (errorCode === "none"))
     fail("$", "accepted and errorCode must agree");
   return { accepted, errorCode, attemptId: null };
+}
+export function decodeProviderCreateResult(
+  value: unknown,
+): ProviderCreateResult {
+  const item = object(value, "$", [
+    "accepted",
+    "errorCode",
+    "attemptId",
+    "provider",
+    "securityEpoch",
+  ]);
+  const result = decodeExecutionCommandResult({
+    accepted: item.accepted,
+    errorCode: item.errorCode,
+    attemptId: item.attemptId,
+  });
+  const securityEpoch = positiveU64WireId(
+    item.securityEpoch,
+    "$.securityEpoch",
+  );
+  if (!result.accepted) {
+    if (item.provider !== null)
+      fail("$.provider", "a refused create names no source");
+    return { ...result, provider: null, securityEpoch };
+  }
+  const provider = object(item.provider, "$.provider", [
+    "id",
+    "providerRevision",
+    "sourceGeneration",
+    "catalogGeneration",
+  ]);
+  const id = stringValue(provider.id, "$.provider.id");
+  if (id.length === 0 || new TextEncoder().encode(id).length > 128)
+    fail("$.provider.id", "invalid source identity");
+  return {
+    ...result,
+    provider: {
+      id,
+      providerRevision: positiveU64WireId(
+        provider.providerRevision,
+        "$.provider.providerRevision",
+      ),
+      sourceGeneration: positiveU64WireId(
+        provider.sourceGeneration,
+        "$.provider.sourceGeneration",
+      ),
+      catalogGeneration: positiveU64WireId(
+        provider.catalogGeneration,
+        "$.provider.catalogGeneration",
+      ),
+    },
+    securityEpoch,
+  };
 }
 export function decodeRendererBridgeConnect(value: unknown) {
   const acceptedValue = booleanValue(
@@ -8057,6 +8157,100 @@ function decodeMcpAuthorizationFailure(
     ),
   };
 }
+export function decodeOfficeComponent(
+  value: unknown,
+  path = "$",
+): OfficeComponentView {
+  const item = object(value, path, [
+    "phase",
+    "reason",
+    "revision",
+    "version",
+    "python",
+    "bytes",
+    "installedBytes",
+    "received",
+    "cancelledStage",
+    "actions",
+  ]);
+  const phase = enumValue(item.phase, `${path}.phase`, officeComponentPhases);
+  const cancelledStage =
+    item.cancelledStage === null
+      ? null
+      : enumValue(item.cancelledStage, `${path}.cancelledStage`, [
+          "downloading",
+          "verifying",
+          "installing",
+        ] as const);
+  if (cancelledStage !== null && phase !== "cancelled")
+    fail(`${path}.cancelledStage`, "a stage without a cancellation");
+  const reason =
+    item.reason === null
+      ? null
+      : enumValue(item.reason, `${path}.reason`, officeComponentFailures);
+  if (reason !== null && phase !== "failed" && phase !== "repair_required")
+    fail(`${path}.reason`, "a reason without a failure");
+  const revision = item.revision;
+  if (
+    typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    revision > 0xffffffff
+  )
+    fail(`${path}.revision`, "must be a u32");
+  const actions = arrayValue(item.actions, `${path}.actions`, (entry, at) =>
+    enumValue(entry, at, officeComponentActions),
+  );
+  if (new Set(actions).size !== actions.length)
+    fail(`${path}.actions`, "duplicate action");
+  return {
+    phase,
+    reason,
+    revision,
+    version: stringValue(item.version, `${path}.version`),
+    python: stringValue(item.python, `${path}.python`),
+    bytes: decimalString(item.bytes, `${path}.bytes`),
+    installedBytes: decimalString(
+      item.installedBytes,
+      `${path}.installedBytes`,
+    ),
+    received: decimalString(item.received, `${path}.received`),
+    cancelledStage,
+    actions,
+  };
+}
+
+function decodeOfficeRequest(value: unknown, path: string): OfficeRequestView {
+  const item = object(value, path, [
+    "runId",
+    "canDecline",
+    "canContinue",
+    "continueBlocker",
+  ]);
+  const canContinue = booleanValue(item.canContinue, `${path}.canContinue`);
+  const continueBlocker =
+    item.continueBlocker === null
+      ? null
+      : enumValue(
+          item.continueBlocker,
+          `${path}.continueBlocker`,
+          sendInputReasons,
+        );
+  if (canContinue && continueBlocker !== null)
+    fail(path, "a blocked continuation offered");
+  return {
+    runId: positiveU64WireId(item.runId, `${path}.runId`),
+    canDecline: booleanValue(item.canDecline, `${path}.canDecline`),
+    canContinue,
+    continueBlocker,
+  };
+}
+
+export function decodeOfficeAnswerResult(value: unknown): OfficeAnswerResult {
+  const item = object(value, "$", ["accepted"]);
+  return { accepted: booleanValue(item.accepted, "$.accepted") };
+}
+
 export function decodeMcpInstallation(
   value: unknown,
   path = "$",

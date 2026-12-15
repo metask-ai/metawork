@@ -5,7 +5,7 @@ import {
   historyProgress,
   earlierHistoryGoal,
   narrowHistoryGoals,
-} from "../frontend/src/stores/history.ts";
+} from "../frontend/src/features/tasks/history.ts";
 import { initialAppState, appReducer } from "../frontend/src/stores/store.ts";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 const wire = JSON.parse(

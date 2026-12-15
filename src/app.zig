@@ -32,7 +32,7 @@ const mcp_oauth_coordinator = @import("app/mcp_oauth_coordinator.zig");
 const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig");
 const app_paths = @import("app/paths.zig");
 const sensitive_places = @import("app/sensitive_places.zig");
-const office_skills = @import("app/office_skills.zig");
+const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const app_single_instance = @import("app/single_instance_coordinator.zig");
@@ -713,7 +713,10 @@ const App = struct {
                     office_component.reportUnavailable(std.heap.c_allocator, component_management, @embedFile("office_input_lock"), @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds())));
                     break :unavailable null;
                 };
-                if (self.office_component) |*component| component.start();
+                if (self.office_component) |*component| {
+                    control_storage.attachOfficeComponentJobs(component.jobs());
+                    component.start();
+                }
             }
             self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .cancel_install_fn = cancelUpdateInstall, .restart_fn = requestUpdateRestart });
 
@@ -1058,6 +1061,7 @@ const App = struct {
         self.vision_decodes.drain(&self.platform, true);
         if (self.control) |control| control.beginShutdown();
         if (self.office_component) |*component| {
+            if (self.control) |control| control.attachOfficeComponentJobs(null);
             component.deinit();
             self.office_component = null;
         }
@@ -1455,10 +1459,10 @@ const App = struct {
             },
             // The inbox asks MetaTeam only while MetaWork is in front.
             .lifecycle => |phase| if (phase == .activate or phase == .deactivate) {
-                // OS URL opens activate the existing process on macOS. Restore
-                // its main window as well, including a tray-hidden window.
                 if (phase == .activate) {
-                    self.platform.activateMainWindow();
+                    // macOS URL handoffs need to restore a hidden window. On
+                    // Windows even opening the tray menu can activate the app.
+                    if (builtin.os.tag == .macos) self.platform.activateMainWindow();
                     self.promptRecovery(native_runtime);
                 }
                 if (self.inbox) |*coordinator| coordinator.setActive(phase == .activate);
@@ -1909,7 +1913,7 @@ pub fn run(init: std.process.Init) !void {
     app.execution = execution_owner;
 
     const builtin_skill_root: ?[:0]u8 = if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos)
-        office_skills.prepare(std.heap.c_allocator, init.io, fs_engine_state.files(@intFromEnum(fs_clients.Client.office_resources)), paths_state.dataDir()) catch |failure| failed: {
+        office_skill_root.resolve(std.heap.c_allocator, init.io) catch |failure| failed: {
             logging.warn(.@"app.office_skill_unavailable", .{ .@"error" = failure, .origin = officeSkillFailureOrigin(failure) });
             break :failed null;
         }
@@ -2560,7 +2564,7 @@ test {
     std.testing.refAllDecls(legacy_preferences_import);
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);
-    std.testing.refAllDecls(office_skills);
+    std.testing.refAllDecls(office_skill_root);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
     std.testing.refAllDecls(update_http);
@@ -2690,21 +2694,21 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
             const self: *@This() = @ptrCast(@alignCast(raw));
             return .{ .server_id = "waiting-grant", .expires_at_unix_ms = 0, .runtime_loaded = self.loaded };
         }
-        fn begin(raw: *anyopaque, _: []const u8) anyerror!mcp.McpOauthRefreshBeginOutcome {
+        fn begin(raw: *anyopaque, _: []const u8) control_ports.McpManagementError!mcp.McpOauthRefreshBeginOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.maintenances += 1;
             // Reject before any effect. The next due grant still competes
             // with candidates after the ordinary retry floor.
             return .rejected;
         }
-        fn complete(_: *anyopaque, _: mcp_configuration.CompleteRefreshInput, _: mcp.McpOauthRuntimeCommit) anyerror!mcp_configuration.ManagementOutcome {
-            return error.UnexpectedCall;
+        fn complete(_: *anyopaque, _: mcp_configuration.CompleteRefreshInput, _: mcp.McpOauthRuntimeCommit) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
+            return error.InvalidMutation;
         }
-        fn reauth(_: *anyopaque, _: mcp.McpRuntimeAuthorizationFailure) anyerror!mcp.McpRuntimeAuthorizationFailureOutcome {
-            return error.UnexpectedCall;
+        fn reauth(_: *anyopaque, _: mcp.McpRuntimeAuthorizationFailure) control_ports.McpManagementError!mcp.McpRuntimeAuthorizationFailureOutcome {
+            return error.InvalidMutation;
         }
-        fn oauthClear(_: *anyopaque, _: []const u8) anyerror!mcp_configuration.ManagementOutcome {
-            return error.UnexpectedCall;
+        fn oauthClear(_: *anyopaque, _: []const u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
+            return error.InvalidMutation;
         }
         fn waitForApply(composition: *App) !void {
             const pending = composition.mcp_management.?.configuration_apply_job.?;
@@ -2717,7 +2721,7 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
         fn waiting(_: *anyopaque) ?mcp_configuration.ManagementInspection {
             return .{ .health = .ready, .desired_generation = 3, .runtime_alignment = .current, .server_count = 3, .authorization_recovery_pending = true };
         }
-        fn noStep(_: *anyopaque, _: u64, _: mcp_configuration.RuntimeApplyIntent) anyerror!?mcp_configuration.RuntimeApplyStep {
+        fn noStep(_: *anyopaque, _: u64, _: mcp_configuration.RuntimeApplyIntent) control_ports.McpManagementError!?mcp_configuration.RuntimeApplyStep {
             return null;
         }
     };
@@ -2957,15 +2961,16 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
 }
 
+/// The built-in Skill ships with the application, so a missing or damaged
+/// copy is the installation's state, not MetaWork's.
 fn officeSkillFailureOrigin(failure: anyerror) log.Origin {
-    return if (std.mem.startsWith(u8, @errorName(failure), "SkillArchive")) .internal else .unknown;
+    return if (failure == error.OutOfMemory) .internal else .environment;
 }
 
 test "startup classifies Office Skill failures" {
-    for ([_]anyerror{ error.SkillArchiveCorrupt, error.SkillArchiveBudget, error.SkillArchivePath }) |err|
-        try std.testing.expectEqual(log.Origin.internal, officeSkillFailureOrigin(err));
-    for ([_]anyerror{ error.AccessDenied, error.OutOfMemory }) |err|
-        try std.testing.expectEqual(log.Origin.unknown, officeSkillFailureOrigin(err));
+    try std.testing.expectEqual(log.Origin.internal, officeSkillFailureOrigin(error.OutOfMemory));
+    for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.InvalidSkillResource }) |err|
+        try std.testing.expectEqual(log.Origin.environment, officeSkillFailureOrigin(err));
 }
 
 test "startup reports an unclean previous exit without disclosing the report" {
@@ -3205,25 +3210,46 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
     try scanBridgeLogs(path, "--bridge");
 }
 
-test "OS activation restores the main window after a browser handoff" {
+test "SDK consumption app activation restores the main window only on macOS" {
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
-    _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
-    try harness.runtime.hideWindow(1);
+    const runtime = &harness.runtime;
+    const id = app_window.main_window_id;
+    _ = try runtime.createWindow(.{ .id = id, .label = "main", .source = .html("") });
     var composition: App = .{
         .env_map = undefined,
         .io = std.testing.io,
         .frontend_asset_root = "",
         .main_thread_id = std.Thread.getCurrentId(),
         .automation = undefined,
-        .platform = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = &harness.runtime },
+        .platform = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .native_runtime = runtime },
         .completion_transport = undefined,
     };
-    try App.event(&composition, &harness.runtime, .{ .lifecycle = .activate });
+    const app = composition.app();
+    try runtime.hideWindow(id);
+    try runtime.dispatchPlatformEvent(app, .app_deactivated);
+    try runtime.dispatchPlatformEvent(app, .app_activated);
     var windows: [1]native_sdk.WindowInfo = undefined;
-    const shown = harness.runtime.listWindows(&windows);
-    try std.testing.expectEqual(@as(usize, 1), shown.len);
-    try std.testing.expect(shown[0].open and !shown[0].hidden);
+    const current = runtime.listWindows(&windows);
+    try std.testing.expectEqual(@as(usize, 1), current.len);
+    try std.testing.expect(current[0].open);
+    if (builtin.os.tag == .macos) {
+        // A browser handoff activates the existing process on macOS.
+        try std.testing.expect(!current[0].hidden);
+        return;
+    }
+
+    // Opening the tray menu can activate the process before any item is chosen.
+    try std.testing.expect(current[0].hidden);
+    try runtime.dispatchCommand(app, .{ .source = .tray, .name = "metawork.tray.open", .tray_item_id = app_window.tray_open_id });
+    const opened = runtime.listWindows(&windows)[0];
+    try std.testing.expect(!opened.hidden and opened.focused);
+
+    // An activation during a taskbar transition must not undo minimize.
+    try runtime.minimizeWindow(id);
+    try runtime.dispatchPlatformEvent(app, .app_deactivated);
+    try runtime.dispatchPlatformEvent(app, .app_activated);
+    try std.testing.expect(harness.null_platform.window_minimized[0]);
 }
 
 test "single-instance switch restores a hidden window and Later allows another prompt" {

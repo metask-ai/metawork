@@ -9,7 +9,7 @@ pub const Client = enum(fs_engine.Client) {
     settings = 0,
     drafts = 1,
     identity_migration = 2,
-    office_resources = 3,
+    // 3 published the archived Office Skills; retired with them, not reused.
     mcp_quarantine = 4,
 };
 

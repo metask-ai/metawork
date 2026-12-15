@@ -62,7 +62,7 @@
   border-radius: 10px;
   background: var(--ui-surface-canvas);
   color: var(--ui-content-primary);
-  font-size: 12.5px;
+  font-size: var(--text-control);
   font-weight: 400;
 }
 
@@ -129,8 +129,9 @@
 }
 
 .inbox-row-copy strong {
-  font-size: 12.5px;
+  font-size: var(--text-reading);
   font-weight: 400;
+  line-height: 20px;
 }
 
 .inbox-member-username {
@@ -149,6 +150,11 @@
 .inbox-transcript-date {
   color: var(--ui-content-muted);
   font-size: var(--text-label);
+}
+
+.inbox-message-meta time,
+.inbox-transcript-date {
+  font-size: var(--text-micro);
 }
 
 .inbox-row-meta {
@@ -181,7 +187,7 @@
 .inbox-empty h1 {
   min-width: 0;
   overflow-wrap: anywhere;
-  font-size: var(--text-title-lg);
+  font-size: var(--text-display);
   font-weight: 500;
   line-height: 1.25;
 }
@@ -209,7 +215,7 @@
 
 .inbox-empty p {
   color: var(--ui-content-muted);
-  font-size: var(--text-body);
+  font-size: var(--text-label);
 }
 
 .inbox-transcript-scroll {
@@ -282,7 +288,7 @@
   border-radius: 12px;
   border-start-start-radius: 4px;
   background: var(--ui-surface-canvas);
-  font-size: var(--text-body);
+  font-size: var(--text-reading);
   line-height: 1.6;
 }
 
@@ -368,7 +374,7 @@
   max-width: 100%;
   min-height: 24px;
   color: var(--ui-content-primary);
-  font-size: var(--text-label);
+  font-size: var(--text-control);
   font-weight: 500;
   cursor: pointer;
 }
@@ -810,6 +816,7 @@
   font: inherit;
   font-weight: 500;
   cursor: pointer;
+  font-size: var(--text-control);
 }
 
 .inbox-composer-retry:disabled {
@@ -842,7 +849,7 @@
 .inbox-message-receipts {
   margin: 4px 2px 0;
   color: var(--ui-content-muted);
-  font-size: var(--text-label);
+  font-size: var(--text-micro);
 }
 
 .inbox-message[data-direction="outgoing"] .inbox-message-receipt,
@@ -874,15 +881,15 @@
 }
 
 .inbox-list .inbox-avatar {
-  font-size: 12.5px;
+  font-size: var(--text-control);
   font-weight: 400;
 }
 .inbox-row-copy > span {
-  font-size: 12px;
+  font-size: var(--text-label);
   font-weight: 400;
 }
 .inbox-row-meta time {
-  font-size: 11px;
+  font-size: var(--text-micro);
   font-weight: 400;
 }
 

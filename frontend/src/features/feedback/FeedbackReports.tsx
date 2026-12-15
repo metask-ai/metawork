@@ -14,7 +14,6 @@ import {
   type FeedbackReport,
   type FeedbackResult,
 } from "../../contracts/feedback.ts";
-import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
@@ -28,7 +27,12 @@ import {
   readLocalPreference,
   writeLocalPreference,
 } from "../../platform/local-preferences.ts";
-import { buildTranscript } from "./transcript.ts";
+import {
+  buildTranscript,
+  transcriptPreviewCharacters,
+  type TranscriptExcerpt,
+  type TranscriptRow,
+} from "./transcript.ts";
 
 /**
  * The one setting feedback depends on: whether Run errors go out without
@@ -196,7 +200,7 @@ export function useFeedbackReports(
 type Preview = {
   report: FeedbackReport;
   files: { name: string; bytes: string }[];
-  transcript: string | null;
+  excerpt?: TranscriptExcerpt;
 };
 
 type Step =
@@ -240,13 +244,15 @@ function FeedbackDialog({
   const { locale, t } = useI18n();
   const sessions = request.sessions ?? [];
   const [description, setDescription] = useState("");
-  // No session is attached unless the user chooses one.
-  const [session, setSession] = useState<string | null>(null);
+  const [session, setSession] = useState<string | null>(
+    request.taskId && sessions.includes(request.taskId) ? request.taskId : null,
+  );
   const [detailLogs, setDetailLogs] = useState(false);
   const [step, setStep] = useState<Step>({ kind: "compose" });
-  const [confirming, setConfirming] = useState(false);
   const key = useRef(newFeedbackKey());
   const descriptionRequired = request.kind !== "error";
+  const taskError = request.kind === "error" && sessions.length === 1;
+  const connectionError = request.diagnostics?.source === "connection";
   const ready = !descriptionRequired || description.trim().length > 0;
 
   useEffect(() => {
@@ -262,7 +268,7 @@ function FeedbackDialog({
     };
   }, [client]);
 
-  async function prepare() {
+  async function prepare(action: "preview" | "send") {
     setStep({ kind: "preparing" });
     try {
       const transcript =
@@ -271,7 +277,8 @@ function FeedbackDialog({
               session,
               (scope) => client.fetchSnapshot(scope),
               (taskId, runId, after) =>
-                client.readRunProcess(taskId, runId, after),
+                client.tasks.process(taskId, runId, after),
+              action === "preview" && taskError ? request.runId : undefined,
             )
           : null;
       const report: FeedbackReport = {
@@ -280,25 +287,25 @@ function FeedbackDialog({
         key: key.current,
         model: request.model,
         diagnostics: request.diagnostics,
-        transcript: transcript ?? undefined,
+        transcript: transcript?.text,
         taskId: request.taskId,
         runId: request.runId,
       };
       // The Host packs the logs when it sends, so their size is not known here.
       const files = [
-        ...(transcript !== null
+        ...(action === "preview" && transcript !== null
           ? [
               {
                 name: "transcript.jsonl",
-                bytes: String(utf8.encode(transcript).length),
+                bytes: String(utf8.encode(transcript.text).length),
               },
             ]
           : []),
         { name: "logs.zip", bytes: "" },
       ];
-      const preview = { report, files, transcript };
-      if (transcript === null) await send(preview, "upload");
-      else setStep({ kind: "preview", preview });
+      const preview = { report, files, excerpt: transcript?.excerpt };
+      if (action === "preview") setStep({ kind: "preview", preview });
+      else await send(preview, "upload");
     } catch {
       setStep({ kind: "failed", preview: null });
     }
@@ -315,7 +322,8 @@ function FeedbackDialog({
   }
 
   const busy = step.kind === "preparing" || step.kind === "sending";
-  const preview = "preview" in step ? step.preview : null;
+  const preview = step.kind === "preview" ? step.preview : null;
+  const composing = step.kind === "compose" || step.kind === "preparing";
 
   return (
     <Dialog.Root
@@ -328,7 +336,9 @@ function FeedbackDialog({
         <Dialog.Backdrop />
         <Dialog.Popup className="feedback-dialog">
           <div className="flex items-center justify-between gap-3">
-            <Dialog.Title>{t(titles[request.kind])}</Dialog.Title>
+            <Dialog.Title>
+              {t(preview ? "report.preview_title" : titles[request.kind])}
+            </Dialog.Title>
             <Dialog.Close
               className="icon-button"
               aria-label={t("common.close")}
@@ -337,18 +347,32 @@ function FeedbackDialog({
               <Icon name="close" />
             </Dialog.Close>
           </div>
-          {(step.kind === "compose" || step.kind === "preparing") && (
+          {(composing || preview) && (
             <>
               <Dialog.Description>
-                {t("report.privacy_note")}
+                {request.errorSummary && (
+                  <span className="mb-2 block text-(--ui-content-primary)">
+                    {request.errorSummary}
+                  </span>
+                )}
+                {t(
+                  connectionError
+                    ? "report.connection_privacy_note"
+                    : "report.privacy_note",
+                )}
               </Dialog.Description>
               {detailLogs && (
-                <p className="text-sm text-(--ui-content-muted)">
+                <p className="text-[length:var(--text-label)] text-(--ui-content-muted)">
                   {t("report.detail_logs_note")}
                 </p>
               )}
+            </>
+          )}
+          {composing && (
+            <>
               <Textarea
                 aria-label={t("report.description_label")}
+                required={descriptionRequired}
                 placeholder={t(
                   descriptionRequired
                     ? "report.description_placeholder"
@@ -360,7 +384,7 @@ function FeedbackDialog({
                 onChange={(event) => setDescription(event.target.value)}
               />
               {sessions.length === 1 && (
-                <label className="flex items-center gap-2 text-sm">
+                <label className="flex items-center gap-2 text-[length:var(--text-control)]">
                   <Checkbox.Root
                     checked={session !== null}
                     disabled={busy}
@@ -376,7 +400,7 @@ function FeedbackDialog({
                 </label>
               )}
               {sessions.length > 1 && (
-                <label className="flex flex-col gap-1 text-sm">
+                <label className="flex flex-col gap-1 text-[length:var(--text-control)]">
                   {t("report.attach_recent_session")}
                   <SelectField
                     aria-label={t("report.attach_recent_session")}
@@ -393,63 +417,86 @@ function FeedbackDialog({
                   />
                 </label>
               )}
-              <div className="flex justify-end gap-2">
+              <div className="flex flex-wrap justify-end gap-2">
+                {!connectionError && (
+                  <Button
+                    variant="secondary"
+                    className="mr-auto"
+                    disabled={busy}
+                    onClick={() => void prepare("preview")}
+                  >
+                    {t("report.preview_report")}
+                  </Button>
+                )}
                 <Button variant="secondary" disabled={busy} onClick={onClose}>
                   {t("common.cancel")}
                 </Button>
                 <Button
+                  className="disabled:opacity-50"
                   disabled={!ready || busy}
-                  onClick={() => void prepare()}
+                  onClick={() => void prepare("send")}
                 >
                   {t(
                     step.kind === "preparing"
                       ? "report.preparing"
-                      : session !== null
-                        ? "report.preview"
-                        : "report.send",
+                      : connectionError
+                        ? "report.send"
+                        : "report.send_report",
                   )}
                 </Button>
               </div>
             </>
           )}
-          {preview?.transcript != null &&
-            (step.kind === "preview" || step.kind === "sending") && (
-              <>
-                <Dialog.Description>
-                  {t("report.preview_description")}
-                </Dialog.Description>
-                <ul className="feedback-files">
-                  {preview.files.map((file) => (
-                    <li key={file.name}>
-                      <code>{file.name}</code>
-                      {file.bytes && (
-                        <span>{formatFileSize(locale, file.bytes)}</span>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-                {preview.transcript !== null && (
-                  <TranscriptPreview transcript={preview.transcript} />
-                )}
-                <div className="flex justify-end gap-2">
-                  <Button
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => setStep({ kind: "compose" })}
-                  >
-                    {t("report.back")}
-                  </Button>
-                  <Button disabled={busy} onClick={() => setConfirming(true)}>
-                    {t(
-                      step.kind === "sending"
-                        ? "report.sending"
-                        : "report.upload_session",
-                    )}
-                  </Button>
+          {preview && (
+            <>
+              {preview.report.model && (
+                <p className="text-sm">
+                  {t("report.preview_model", {
+                    model: preview.report.model,
+                  })}
+                </p>
+              )}
+              {preview.report.description.trim() && (
+                <div className="text-sm">
+                  <p className="text-(--ui-content-muted)">
+                    {t("report.description_label")}
+                  </p>
+                  <p className="max-h-32 overflow-auto whitespace-pre-wrap select-text">
+                    {preview.report.description}
+                  </p>
                 </div>
-              </>
-            )}
-          {step.kind === "sending" && !preview?.transcript && (
+              )}
+              <ul className="feedback-files">
+                {preview.files.map((file) => (
+                  <li key={file.name}>
+                    <code>{file.name}</code>
+                    {file.bytes && (
+                      <span>{formatFileSize(locale, file.bytes)}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              {preview.excerpt && (
+                <TranscriptPreview excerpt={preview.excerpt} />
+              )}
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="secondary"
+                  onClick={() => setStep({ kind: "compose" })}
+                >
+                  {t("report.back")}
+                </Button>
+                <Button
+                  className="disabled:opacity-50"
+                  disabled={!ready}
+                  onClick={() => void send(preview, "upload")}
+                >
+                  {t("report.send_report")}
+                </Button>
+              </div>
+            </>
+          )}
+          {step.kind === "sending" && (
             <Dialog.Description>{t("report.sending")}</Dialog.Description>
           )}
           {step.kind === "done" && (
@@ -487,56 +534,147 @@ function FeedbackDialog({
           )}
         </Dialog.Popup>
       </Dialog.Portal>
-      <AlertDialog.Root open={confirming} onOpenChange={setConfirming}>
-        <AlertDialog.Portal>
-          <AlertDialog.Backdrop />
-          <AlertDialog.Popup>
-            <AlertDialog.Title>{t("report.confirm_title")}</AlertDialog.Title>
-            <AlertDialog.Description>
-              {t("report.confirm_description")}
-            </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <AlertDialog.Close render={<Button variant="secondary" />}>
-                {t("common.cancel")}
-              </AlertDialog.Close>
-              <AlertDialog.Close
-                render={<Button />}
-                onClick={() => preview && void send(preview, "upload")}
-              >
-                {t("report.confirm_upload")}
-              </AlertDialog.Close>
-            </div>
-          </AlertDialog.Popup>
-        </AlertDialog.Portal>
-      </AlertDialog.Root>
     </Dialog.Root>
   );
 }
 
-/** How much of a session the preview shows; the upload carries all of it. */
-export const transcriptPreviewCharacters = 200_000;
+// Keep messages together when possible. Split oversized messages without losing the speaker.
+function transcriptPages(turns: TranscriptRow[][]) {
+  const pages: TranscriptRow[][] = [[]];
+  let used = 0;
+  for (const row of turns.flat()) {
+    let text = row.text;
+    if (used && used + text.length > transcriptPreviewCharacters) {
+      pages.push([]);
+      used = 0;
+    }
+    while (text.length > transcriptPreviewCharacters) {
+      const chunk = text
+        .slice(0, transcriptPreviewCharacters)
+        .replace(/[\uD800-\uDBFF]$/, "");
+      pages.at(-1)!.push({ ...row, text: chunk });
+      pages.push([]);
+      text = text.slice(chunk.length);
+    }
+    pages.at(-1)!.push(text === row.text ? row : { ...row, text });
+    used += text.length;
+  }
+  return pages;
+}
 
-/** The session as it will be uploaded, and, when the preview cuts it, how much it shows. */
-export function TranscriptPreview({ transcript }: { transcript: string }) {
+export function TranscriptPreview({ excerpt }: { excerpt: TranscriptExcerpt }) {
   const { locale, t } = useI18n();
-  const truncated = transcript.length > transcriptPreviewCharacters;
+  const [full, setFull] = useState<{
+    pages: TranscriptRow[][];
+    index: number;
+  } | null>(null);
+  const { first, last, turns } = excerpt;
+  const total = turns.length;
+  const count = last - first + 1;
+  const format = (n: number) => formatInteger(locale, n);
+  const initial = useMemo(
+    () => transcriptPages(turns.slice(first - 1, last)),
+    [turns, first, last],
+  );
+  const visible = full ? full.pages[full.index]! : initial[0]!;
+  function showMore() {
+    const pages = transcriptPages(turns);
+    const index =
+      first === 1 && pages.length > 1 && pages[0]!.length <= visible.length
+        ? 1
+        : 0;
+    setFull({ pages, index });
+  }
+
+  let note;
+  if (full) {
+    if (full.pages.length > 1)
+      note = t("report.preview_page", {
+        page: format(full.index + 1),
+        pages: format(full.pages.length),
+      });
+  } else if (initial.length > 1) {
+    note = t("report.preview_truncated", {
+      turn: format(last),
+      shown: format(visible.reduce((sum, row) => sum + row.text.length, 0)),
+      total: format(total),
+    });
+  } else if (count === 1 && total > 1) {
+    note = t("report.preview_single", {
+      turn: format(last),
+      total: format(total),
+    });
+  } else if (count < total) {
+    note =
+      last === total
+        ? t("report.preview_recent", {
+            shown: format(count),
+            total: format(total),
+          })
+        : t("report.preview_range", {
+            range: `${format(first)}–${format(last)}`,
+            total: format(total),
+          });
+  }
   return (
     <>
-      {truncated && (
-        <p className="text-sm text-(--ui-content-muted)">
-          {t("report.preview_truncated", {
-            shown: formatInteger(locale, transcriptPreviewCharacters),
-            total: formatInteger(locale, transcript.length),
-          })}
+      {note && (
+        <p className="text-[length:var(--text-label)] text-(--ui-content-muted)">
+          {note}
         </p>
       )}
-      <details>
+      <details
+        onToggle={(event) => {
+          if (!event.currentTarget.open) setFull(null);
+        }}
+      >
         <summary>{t("report.preview_transcript")}</summary>
-        <pre className="feedback-transcript">
-          {truncated
-            ? transcript.slice(0, transcriptPreviewCharacters)
-            : transcript}
-        </pre>
+        <div key={full?.index ?? "initial"} className="feedback-transcript">
+          {visible.map((row, index) =>
+            "name" in row ? (
+              <details key={index} className="feedback-tool">
+                <summary>{t(`report.${row.role}`, { name: row.name })}</summary>
+                <pre>{row.text}</pre>
+              </details>
+            ) : (
+              <div key={index} data-speaker={row.role}>
+                <span>{t(`report.${row.role}`)}</span>
+                <p>{row.text}</p>
+              </div>
+            ),
+          )}
+        </div>
+        {!full && (initial.length > 1 || count < total) && (
+          <Button
+            variant="secondary"
+            size="sm"
+            className="mt-2 w-full border-(--ui-action-primary-border) text-(--ui-action-primary)"
+            onClick={showMore}
+          >
+            {t("report.preview_more")}
+            <Icon name="chevron" />
+          </Button>
+        )}
+        {full && full.pages.length > 1 && (
+          <div className="flex justify-between">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={full.index === 0}
+              onClick={() => setFull({ ...full, index: full.index - 1 })}
+            >
+              {t("report.preview_previous_page")}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={full.index === full.pages.length - 1}
+              onClick={() => setFull({ ...full, index: full.index + 1 })}
+            >
+              {t("report.preview_next_page")}
+            </Button>
+          </div>
+        )}
       </details>
     </>
   );

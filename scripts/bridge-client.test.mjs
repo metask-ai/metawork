@@ -198,7 +198,7 @@ test("Product store recovery uses revision-bound typed commands", async () => {
     }),
   });
 
-  assert.deepEqual(await client.recoverTaskHistory("17"), {
+  assert.deepEqual(await client.tasks.recoverHistory("17"), {
     outcome: "recovered",
   });
   assert.deepEqual(await client.scheduledTasks.recoverStore("18"), {
@@ -256,7 +256,7 @@ test("attachment release carries only its opaque grant", async () => {
       return { released: true };
     }),
   });
-  assert.deepEqual(await client.releaseAttachment(token), { released: true });
+  assert.deepEqual(await client.attachments.release(token), { released: true });
   assert.deepEqual(calls, [
     { command: "metawork.attachments.release", payload: { token } },
   ]);
@@ -277,7 +277,7 @@ test("Task model selection carries source-qualified authority", async () => {
   });
 
   assert.deepEqual(
-    await client.selectTaskModel(
+    await client.tasks.selectModel(
       "11",
       "17",
       { sourceId: "metask", modelId: "model-2" },
@@ -303,12 +303,20 @@ test("Task model selection carries source-qualified authority", async () => {
   ]);
 });
 
+/** The receipt the Host answers a provider create with, as Bridge writes it. */
+const providerCreateReceipt = JSON.parse(
+  readFileSync(
+    new URL("../src/bridge/provider_create.fixture", import.meta.url),
+    "utf8",
+  ),
+);
+
 test("Provider creation can carry its first model without a second command", async () => {
   const calls = [];
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
       calls.push({ command, payload });
-      return { accepted: true, errorCode: "none", attemptId: null };
+      return providerCreateReceipt;
     }),
   });
   const vision = {
@@ -322,12 +330,20 @@ test("Provider creation can carry its first model without a second command", asy
     apiKey: "fixture-secret",
     model: vision,
   });
-  await client.models.createBuiltinProvider({
+  const created = await client.models.createBuiltinProvider({
     providerId: "deepseek",
     baseUrl: "https://api.deepseek.com",
     apiKey: "fixture-secret",
     model: { id: "deepseek-flash" },
   });
+  // The receipt names the committed source and the epoch the Host answered in.
+  assert.deepEqual(created.provider, {
+    id: "custom-provider-0123456789abcdef0123456789abcdef",
+    providerRevision: "7",
+    sourceGeneration: "11",
+    catalogGeneration: "13",
+  });
+  assert.equal(created.securityEpoch, "2");
   assert.equal(calls.length, 2);
   // The first model's declaration travels with the create, as Host reads it.
   assert.deepEqual(calls[0].payload.model, structuredClone(vision));
@@ -342,7 +358,9 @@ test("Custom Provider and model commands carry split source-qualified revisions"
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
       calls.push({ command, payload });
-      return { accepted: true, errorCode: "none", attemptId: null };
+      return command.endsWith("Providers.create")
+        ? providerCreateReceipt
+        : { accepted: true, errorCode: "none", attemptId: null };
     }),
   });
 
@@ -874,7 +892,7 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
   });
 
   assert.deepEqual(
-    await client.createTask(
+    await client.tasks.create(
       {
         kind: "manual",
         workspaceId: "7",
@@ -914,7 +932,7 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
       reason: null,
     },
   );
-  assert.deepEqual(await client.compact("11", "13"), {
+  assert.deepEqual(await client.tasks.compact("11", "13"), {
     accepted: true,
     taskId: "11",
     operationId: "19",
@@ -1114,7 +1132,10 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
     }),
   });
   const input = { kind: "text", text: "follow up" };
-  assert.deepEqual(await client.sendInput("input-1", "1", input), receipt);
+  assert.deepEqual(
+    await client.tasks.sendInput("input-1", "1", input),
+    receipt,
+  );
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.sendInput",
@@ -1129,7 +1150,7 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
   ]) {
     const original = { ...receipt };
     Object.assign(receipt, change);
-    await assert.rejects(client.sendInput("input-1", "1", input));
+    await assert.rejects(client.tasks.sendInput("input-1", "1", input));
     Object.assign(receipt, original);
   }
 });
@@ -1151,7 +1172,7 @@ test("editInput decodes a busy Task refusal without sending Stop", async () => {
   const input = { kind: "text", text: "edited message" };
   const { operationId, taskId } = result;
   assert.deepEqual(
-    await client.editInput(operationId, taskId, "2", input),
+    await client.tasks.editInput(operationId, taskId, "2", input),
     result,
   );
   assert.deepEqual(calls, [
@@ -1175,7 +1196,7 @@ test("input timeout and late response never resend or retarget", async () => {
     }),
   });
   await assert.rejects(
-    client.sendInput("lost", "1", { kind: "text", text: "next" }),
+    client.tasks.sendInput("lost", "1", { kind: "text", text: "next" }),
     BridgeCommandTimeoutError,
   );
   assert.equal(calls, 1);
@@ -1350,7 +1371,7 @@ test("Task creation can request a project for the chosen directory with the shar
     }),
   });
   const create = () =>
-    client.createTask(
+    client.tasks.create(
       fixture.workspace,
       fixture.modelSelection,
       fixture.expectedSkillCatalogRevision,
@@ -1480,7 +1501,7 @@ test("pin commands send exact targets and decode strict Host results", async () 
       return response;
     }),
   });
-  assert.deepEqual(await client.setTaskPinned("3", true), response);
+  assert.deepEqual(await client.tasks.setPinned("3", true), response);
   response = { accepted: false, workspaceId: "1", reason: "workspace_changed" };
   assert.deepEqual(
     await client.workspaces.setProjectPinned("1", "7", false),
@@ -1498,7 +1519,7 @@ test("pin commands send exact targets and decode strict Host results", async () 
   ]);
   response = { applied: true, taskId: "4", pinned: true, reason: null };
   await assert.rejects(
-    client.setTaskPinned("3", true),
+    client.tasks.setPinned("3", true),
     /Invalid Host contract/,
   );
   response = { accepted: true, workspaceId: "1", reason: "workspace_changed" };

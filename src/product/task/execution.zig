@@ -314,6 +314,11 @@ pub fn executeRun(context: *anyopaque) void {
             );
         }
     }
+    // Control reads the handoff on a lifecycle pass: the Run's phase, and
+    // what waits for a running Run (queued input, an approval change). The
+    // Session's begin wake came before the store and Core may say nothing
+    // until it ends, so the pass that sees the Run running needs this wake.
+    job.notifier.notify();
     observeOutputs(run, .before);
     var terminal = agent_run.execute();
     if (terminal.coreWasInvoked()) observeOutputs(run, .after);

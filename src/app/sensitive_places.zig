@@ -173,8 +173,9 @@ test "places resolve under each base on this platform, and MetaWork's state dire
     }
     if (table.currentPlatform() != null) try std.testing.expect(ssh);
     try std.testing.expect(data);
-    // The built-in Office Skill is read by design.
-    try std.testing.expect(!builtin_office);
+    // What earlier releases published there is MetaWork's data like the rest;
+    // the built-in Office Skill now ships outside the data directory.
+    try std.testing.expect(builtin_office);
     if (builtin.os.tag == .windows) {
         var roaming = false;
         var default_roaming = false;

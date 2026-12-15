@@ -152,6 +152,9 @@ pub const Callback = enum(u16) {
     /// exchange; only a catalog refresh opens a replacement. Names the
     /// transport.
     mcp_connection_lost = 15,
+    /// A Run's LoadOfficeDependencies: the managed Python's state the Run
+    /// started with. Names the Session and carries the Run.
+    office_dependencies = 16,
 };
 
 pub const MediaTool = enum { image, video, vision };
@@ -415,6 +418,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => Empty,
         .mcp_install_put => struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
+        .office_dependencies => struct { run_id: u64 },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
@@ -431,6 +435,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => void,
         .mcp_install_put => contract.McpInstallationResult,
         .office_read => contract.read_office.Outcome,
+        .office_dependencies => ?contract.load_office_dependencies.Outcome,
         .vision_read => contract.view_image.Read,
         .delivery_inspect => contract.FileDeliveryInspection,
         .media_credential_read => ?[]const u8,
@@ -916,7 +921,8 @@ test "an MCP selection replacement crosses with its owner, generation and select
         .{ .server_id = "fixture", .name = "echo" },
         .{ .server_id = "second", .name = "search" },
     };
-    const sent: mcp_catalog.SelectionWire = .{ .owner_id = 3, .generation = 11, .selectors = &selectors, .published_tools = &published };
+    const bound = [_]mcp_catalog.PermissionTool{.{ .binding_identity = @splat(9), .name = "search", .permission_binding = "ab" ** 32 }};
+    const sent: mcp_catalog.SelectionWire = .{ .owner_id = 3, .generation = 11, .selectors = &selectors, .published_tools = &published, .permission_tools = &bound };
     for ([_]?mcp_catalog.SelectionWire{ sent, null }) |selection| {
         const bytes = try encodeRequest(.update_mcp_selection, testing.allocator, 4, .{ .selection = selection });
         defer testing.allocator.free(bytes);
@@ -932,6 +938,11 @@ test "an MCP selection replacement crosses with its owner, generation and select
             try testing.expectEqualSlices(u8, &expected.selectors[1].binding_identity, &actual.selectors[1].binding_identity);
             try testing.expectEqualStrings("search", actual.selectors[1].tool_name);
             try testing.expectEqualStrings("second", actual.published_tools[1].server_id);
+            // AgentCore's permission binding of the selected tool crosses too.
+            try testing.expectEqual(@as(usize, 1), actual.permission_tools.len);
+            try testing.expectEqualSlices(u8, &expected.permission_tools[0].binding_identity, &actual.permission_tools[0].binding_identity);
+            try testing.expectEqualStrings("search", actual.permission_tools[0].name);
+            try testing.expectEqualStrings("ab" ** 32, actual.permission_tools[0].permission_binding);
         } else try testing.expect(value.selection == null);
     }
     // A refusal keeps its own cause, so Product can tell a refresh window
@@ -1102,6 +1113,21 @@ test "a callback is read with the callback set, and a control frame says which i
     const lost_answer = try encodeOk(Callback.mcp_connection_lost, testing.allocator, {});
     defer testing.allocator.free(lost_answer);
     try testing.expect((try decodeResponse(Callback.mcp_connection_lost, arena.allocator(), lost_answer)) == .ok);
+
+    // A Run asks for the Office Python's state it started with.
+    const office = try encodeRequest(Callback.office_dependencies, testing.allocator, 5, .{ .run_id = 31 });
+    defer testing.allocator.free(office);
+    const office_header = try decodeHeader(Callback, office);
+    try testing.expectEqual(Callback.office_dependencies, office_header.method);
+    try testing.expectEqual(@as(u64, 31), (try decodeRequest(Callback.office_dependencies, arena.allocator(), office_header.body)).run_id);
+    const ready = try encodeOk(Callback.office_dependencies, testing.allocator, .{ .status = .ready, .python = "/data/components/python/bin/python3.14", .version = "2026.12.12" });
+    defer testing.allocator.free(ready);
+    const decoded = (try decodeResponse(Callback.office_dependencies, arena.allocator(), ready)).ok.?;
+    try testing.expectEqual(contract.load_office_dependencies.Status.ready, decoded.status);
+    try testing.expectEqualStrings("/data/components/python/bin/python3.14", decoded.python.?);
+    const none = try encodeOk(Callback.office_dependencies, testing.allocator, null);
+    defer testing.allocator.free(none);
+    try testing.expect((try decodeResponse(Callback.office_dependencies, arena.allocator(), none)).ok == null);
 
     for ([_]Control{ .{ .ping = 3 }, .{ .pong = 3 }, .{ .cancel = 77 }, .{ .credit = .{ .count = 1, .bytes = 2 } } }) |sent| {
         const encoded = try payload.encodeAlloc(Control, testing.allocator, sent);

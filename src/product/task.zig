@@ -22,6 +22,10 @@ pub const search_snippet_bytes = runtime.search_snippet_bytes;
 pub const writeSearchCursor = runtime.writeSearchCursor;
 pub const CreateTaskInput = runtime.CreateTaskInput;
 pub const PreparedCreate = runtime.PreparedCreate;
+pub const ApprovalRequest = runtime.ApprovalRequest;
+pub const CreateEntry = runtime.CreateEntry;
+pub const CreateReport = runtime.CreateReport;
+pub const scrubPreservedHistory = runtime.scrubPreservedHistory;
 pub const HandoffLink = runtime.HandoffLink;
 pub const PreparedModelIntent = runtime.PreparedModelIntent;
 pub const ModelIntentError = runtime.ModelIntentError;
@@ -84,9 +88,10 @@ pub const ProjectedText = runtime.ProjectedText;
 pub const TextProjection = runtime.TextProjection;
 pub const DurableCommit = runtime.DurableCommit;
 pub const CheckpointEffects = runtime.CheckpointEffects;
-pub const SessionReleaseOutcome = runtime.SessionReleaseOutcome;
-pub const DeletionEffects = runtime.DeletionEffects;
 pub const OperationEffects = runtime.OperationEffects;
+pub const OfficeAnswer = runtime.OfficeAnswer;
+pub const OfficeAnswerResult = runtime.OfficeAnswerResult;
+pub const OfficeFacts = runtime.office_request.Facts;
 pub const WorkspaceOrderEffect = runtime.WorkspaceOrderEffect;
 pub const RunClock = runtime.RunClock;
 pub const RunTrace = runtime.RunTrace;
@@ -100,7 +105,7 @@ pub const RestoreCapabilities = runtime.RestoreCapabilities;
 pub const ModelIntentAuthority = runtime.ModelIntentAuthority;
 pub const LifecycleEffects = runtime.LifecycleEffects;
 
-/// The Task protocol (docs/plans/product-owner-architecture.md §1.2): the
+/// The Task protocol (docs/product-architecture.md §1.1): the
 /// needs Task returns, the facts Control hands back, and the leaf
 /// capabilities Task is lent for a `step` or a `settle`.
 pub const protocol = runtime.protocol;
@@ -115,7 +120,6 @@ pub const ApprovalMode = state.ApprovalMode;
 pub const approval_capacity = runtime.approval_job.max_operations;
 pub const ApprovalExecutor = runtime.ExecutorPort;
 pub const ApprovalNotifier = @FieldType(runtime.WorkerResources, "notifier");
-pub const ApprovalRecoveryOutcome = runtime.Runtime.ApprovalRecoveryOutcome;
 pub const ApprovalFailureReason = state.ApprovalFailureReason;
 pub const PermissionInteraction = state.PermissionInteraction;
 pub const McpAuthority = attachment.McpAuthority;

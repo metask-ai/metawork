@@ -23,6 +23,21 @@ pub const Expect = union(enum) {
     current,
     /// The identity a binding or a submitted choice was made against.
     bound: u64,
+    /// The identity and the wire dialect a binding was made on: a model that
+    /// now serves another dialect is not the bound one (`missing`).
+    route: contract.Route,
+};
+
+/// Every way resolving a model can fail. A refusal of the request itself
+/// (an unknown or stale choice) is `null`, not an error.
+pub const ResolveError = std.mem.Allocator.Error || error{
+    /// The source's provider record cannot make a candidate.
+    InvalidProvider,
+    /// The credential store cannot be read now.
+    CredentialStoreUnavailable,
+    /// The model is there at the bound identity but now serves another
+    /// wire dialect.
+    ProtocolChanged,
 };
 
 /// What Models says about one model now, without a credential.
@@ -704,17 +719,8 @@ pub const Runtime = struct {
 
     /// Metask answers by its own catalog alone; only a Custom Provider needs
     /// models.json to be trusted.
-    pub fn selectionCatalogAvailability(models: contract.ModelsView, intent_source: ?[]const u8) enum { available, catalog_loading, catalog_unavailable } {
-        const source_scope = scope: {
-            const source_id = intent_source orelse break :scope null;
-            for (models.providers) |provider|
-                if (std.mem.eql(u8, provider.id, source_id)) break :scope source_id;
-            for (models.custom_providers) |provider|
-                if (std.mem.eql(u8, provider.id, source_id)) break :scope source_id;
-            break :scope null;
-        };
+    pub fn selectionCatalogAvailability(models: contract.ModelsView) enum { available, catalog_loading, catalog_unavailable } {
         if (models.persistence_health == .ready) for (models.custom_providers) |provider| {
-            if (source_scope) |source_id| if (!std.mem.eql(u8, provider.id, source_id)) continue;
             if (provider.state != .ready or !provider.enabled or provider.credential_status != .ready or
                 provider.source_generation == 0 or provider.catalog_generation == 0) continue;
             for (provider.models) |model| {
@@ -723,7 +729,6 @@ pub const Runtime = struct {
         };
         var loading = false;
         for (models.providers) |provider| {
-            if (source_scope) |source_id| if (!std.mem.eql(u8, provider.id, source_id)) continue;
             switch (provider.catalog_state) {
                 .ready => {
                     if (provider.source_generation != 0 and provider.catalog_generation != 0 and provider.models.len != 0) return .available;
@@ -738,17 +743,43 @@ pub const Runtime = struct {
     /// What Models says about one model now, without a credential. It reports
     /// Models facts only; what each answer means is the consumer's to decide.
     pub fn lookup(self: *Runtime, target: contract.ModelRef, expect: Expect) Lookup {
+        const answer = self.lookupSource(target, switch (expect) {
+            .current => null,
+            .bound => |generation| generation,
+            .route => |route| route.source_generation,
+        });
+        return switch (expect) {
+            .route => |route| switch (answer) {
+                .present => |found| if (found.target.protocol == route.protocol) answer else .missing,
+                .source_changed, .not_ready, .missing => answer,
+            },
+            .current, .bound => answer,
+        };
+    }
+
+    /// What Models says about a model as a binding names it.
+    pub fn lookupBound(self: *Runtime, bound: contract.BoundModel) Lookup {
+        return self.lookup(bound.target, .{ .route = bound.route });
+    }
+
+    /// Whether a source that changed identity stays changed: a Custom
+    /// Provider's new key or endpoint never becomes the old one again, while
+    /// the Metask source is one account at a time and another account's
+    /// catalog may give way to the bound one's.
+    pub fn sourceChangeLasts(target: contract.ModelRef) bool {
+        return !std.mem.eql(u8, target.source_id, contract.metask_source_id);
+    }
+
+    /// `bound`: the source identity asked about; null for the current one.
+    fn lookupSource(self: *Runtime, target: contract.ModelRef, bound: ?u64) Lookup {
         self.assertMainThread();
-        if (std.mem.eql(u8, target.source_id, contract.metask_source_id)) return self.lookupMetask(target.model_id, expect);
+        if (std.mem.eql(u8, target.source_id, contract.metask_source_id)) return self.lookupMetask(target.model_id, bound);
         // Before any provider is looked for: a models.json this version
         // cannot read lists none, and that is "not now", never "gone".
         if (!self.store_healthy) return .not_ready;
         const provider = findProviderView(self.registry.views(), target.source_id) orelse return .source_changed;
         if (!provider.enabled) return .source_changed;
-        switch (expect) {
-            .current => {},
-            .bound => |generation| if (provider.source_generation != generation) return .source_changed,
-        }
+        if (bound) |generation| if (provider.source_generation != generation) return .source_changed;
         // A missing credential keeps its generation until a new key brings a
         // new one, so it is not yet an answer about this model.
         if (provider.credential_status != .ready) return .not_ready;
@@ -770,14 +801,11 @@ pub const Runtime = struct {
         } };
     }
 
-    fn lookupMetask(self: *Runtime, model_id: []const u8, expect: Expect) Lookup {
+    fn lookupMetask(self: *Runtime, model_id: []const u8, bound: ?u64) Lookup {
         const catalog = if (self.metask.catalog) |*value| value else return .not_ready;
         // Content always comes with its account's source identity.
         const source = self.metask_source orelse return .not_ready;
-        switch (expect) {
-            .current => {},
-            .bound => |generation| if (source.generation != generation) return .source_changed,
-        }
+        if (bound) |generation| if (source.generation != generation) return .source_changed;
         const protocol = catalog.modelProtocol(model_id) orelse return .missing;
         // Metask declares only routes it has an endpoint for.
         const base_url = contract.metaskEndpoint(protocol) orelse return .missing;
@@ -801,6 +829,18 @@ pub const Runtime = struct {
             .present => |found| if (found.catalog_generation == catalog_generation) found else null,
             .source_changed, .not_ready, .missing => null,
         };
+    }
+
+    /// `exact`, and on the bound wire dialect too.
+    pub fn exactRoute(self: *Runtime, target: contract.ModelRef, route: contract.Route, catalog_generation: u64) ?Present {
+        const found = self.exact(target, route.source_generation, catalog_generation) orelse return null;
+        return if (found.target.protocol == route.protocol) found else null;
+    }
+
+    /// Where Models reads the Metask credential of the moment when it
+    /// resolves.
+    pub fn setMetaskCredentials(self: *Runtime, credentials: ?ports.MetaskCredentials) void {
+        self.metask_credentials = credentials;
     }
 
     /// What the Metask source can do now, for the account it follows: the
@@ -1414,7 +1454,14 @@ pub const Runtime = struct {
                 ) catch |err| return .rejected(mapRegistryError(err));
             },
         }
-        return self.commitCandidate(&candidate, true, .authority);
+        var result = self.commitCandidate(&candidate, true, .authority);
+        // Only a provider's update or removal can change a source's identity.
+        if (result.accepted) result.authority_changed = switch (command) {
+            .update => |value| value.selection.source_id,
+            .remove => |value| value.source_id,
+            else => null,
+        };
+        return result;
     }
 
     pub fn completeTest(
@@ -1659,8 +1706,13 @@ pub const Runtime = struct {
             self.drainCredentialCleanup();
             return .rejected(.invalid_provider);
         };
-        const result = self.commitCandidate(&committed, true, .authority);
-        if (!result.accepted and self.store_healthy) self.drainCredentialCleanup();
+        var result = self.commitCandidate(&committed, true, .authority);
+        if (!result.accepted) {
+            if (self.store_healthy) self.drainCredentialCleanup();
+            return result;
+        }
+        // The new source as committed: the view publishes the same values.
+        result.created = .of(findProviderView(self.registry.views(), slot_id).?);
         return result;
     }
 
@@ -1753,7 +1805,7 @@ pub const Runtime = struct {
         target: contract.ModelRef,
         expected_source_generation: u64,
         expected_catalog_generation: u64,
-    ) !?contract.OwnedSourceCandidate {
+    ) ResolveError!?contract.OwnedSourceCandidate {
         const facts = (self.exact(target, expected_source_generation, expected_catalog_generation) orelse return null).target;
         if (std.mem.eql(u8, target.source_id, contract.metask_source_id)) {
             var storage: MetaskCredentialStorage = .{};
@@ -1777,13 +1829,33 @@ pub const Runtime = struct {
             .provider_revision = provider.provider_revision,
             .source_generation = provider.source_generation,
         };
-        return self.resolveBindingCandidate(binding) catch |err| {
-            if (err == error.CredentialNotFound) {
+        return self.resolveBindingCandidate(binding) catch |err| switch (err) {
+            error.CredentialNotFound => {
                 self.markCredentialMissing(binding);
                 return null;
-            }
-            return err;
+            },
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidProvider => error.InvalidProvider,
+            // Every other refusal is the credential vault's own: its store
+            // cannot be read now.
+            else => error.CredentialStoreUnavailable,
         };
+    }
+
+    /// `resolveModel` for a binding's route: the candidate for a model that
+    /// now serves another wire dialect is `error.ProtocolChanged`.
+    pub fn resolveRoute(
+        self: *Runtime,
+        target: contract.ModelRef,
+        route: contract.Route,
+        expected_catalog_generation: u64,
+    ) ResolveError!?contract.OwnedSourceCandidate {
+        var candidate = (try self.resolveModel(target, route.source_generation, expected_catalog_generation)) orelse return null;
+        if (candidate.input().target.protocol != route.protocol) {
+            candidate.deinit();
+            return error.ProtocolChanged;
+        }
+        return candidate;
     }
 
     fn resolveBindingCandidate(
@@ -1989,7 +2061,6 @@ pub const Runtime = struct {
 
 test "Task model menu availability agrees with the Renderer fixture" {
     const Case = struct {
-        intentSource: ?[]const u8,
         persistenceHealth: contract.PersistenceHealth,
         customState: contract.CustomProviderState,
         customEnabled: bool,
@@ -2033,7 +2104,7 @@ test "Task model menu availability agrees with the Renderer fixture" {
             .providers = &providers,
             .custom_providers = &custom,
         };
-        try std.testing.expectEqualStrings(entry.availability, @tagName(Runtime.selectionCatalogAvailability(models, entry.intentSource)));
+        try std.testing.expectEqualStrings(entry.availability, @tagName(Runtime.selectionCatalogAvailability(models)));
     }
 }
 
@@ -2390,6 +2461,62 @@ test "Models Runtime creates a connection and its first model in the same durabl
         try std.testing.expectEqual(@as(usize, 0), restored.views().len);
         try std.testing.expectEqual(@as(usize, 0), restored.registry.credentialDeletions().len);
         try std.testing.expect(!vault.present);
+    }
+}
+
+test "a create names the source it committed, and a refused one names none" {
+    for ([_]bool{ false, true }) |builtin_recipe| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
+        var vault: TestVault = .{};
+        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+        try runtime.start(directory_storage[0..directory_len], vault.port());
+        defer {
+            runtime.stop();
+            runtime.deinit();
+        }
+        const spec: contract.CustomProviderSpec = .{
+            .display_name = "Custom",
+            .protocol = .openai_responses,
+            .normalized_base_url = "https://example.com/responses",
+            .initial_model = .{ .id = "model-a" },
+        };
+        const Create = struct {
+            fn run(owner: *Runtime, recipe: bool, secret: []const u8, value: contract.CustomProviderSpec) contract.CommandResult {
+                return if (recipe)
+                    owner.createBuiltinWithCredential(secret, .deepseek, "https://api.deepseek.com", value.initial_model)
+                else
+                    owner.createWithCredential(secret, value);
+            }
+        };
+        var invalid = spec;
+        invalid.initial_model = .{ .id = "" };
+        const refused = Create.run(&runtime, builtin_recipe, "secret", invalid);
+        try std.testing.expect(!refused.accepted);
+        try std.testing.expect(refused.created == null);
+        vault.fail_store = true;
+        const unstored = Create.run(&runtime, builtin_recipe, "secret", spec);
+        try std.testing.expectEqual(contract.ManagementError.credential_write_failed, unstored.error_code.?);
+        try std.testing.expect(unstored.created == null);
+        vault.fail_store = false;
+
+        const result = Create.run(&runtime, builtin_recipe, "secret", spec);
+        try std.testing.expect(result.accepted);
+        const created = result.created orelse return error.TestExpectedEqual;
+        const source = runtime.views()[0];
+        try std.testing.expectEqualStrings(TestVault.slot, created.id());
+        try std.testing.expectEqualStrings(source.id, created.id());
+        try std.testing.expectEqual(source.provider_revision, created.provider_revision);
+        try std.testing.expectEqual(source.source_generation, created.source_generation);
+        try std.testing.expectEqual(source.catalog_generation, created.catalog_generation);
+
+        // The fixture's vault hands out the same slot again: refused, no source.
+        const collision = Create.run(&runtime, builtin_recipe, "second-secret", spec);
+        try std.testing.expect(!collision.accepted);
+        try std.testing.expect(collision.created == null);
+        try std.testing.expectEqual(@as(usize, 1), runtime.views().len);
     }
 }
 

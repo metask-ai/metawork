@@ -34,6 +34,10 @@ $links = New-Object -ComObject WScript.Shell
 $shell = New-Object -ComObject Shell.Application
 $data = Join-Path $env:LOCALAPPDATA 'MetaWork\Data'
 $old = Join-Path $env:RUNNER_TEMP 'metawork-0.3.4-legacy.exe'
+# The last NSIS release before this one: the installation most users upgrade.
+$released = Join-Path $env:RUNNER_TEMP 'metawork-0.3.7-released.exe'
+# The code signing certificate's organization (packaging/windows/migration.nsh).
+$publisher = 'Hangzhou Yuan Renwu Technology Co., Ltd.'
 $stage = (Get-Item 'zig-out/package/windows-runtime-x64').FullName
 $new = @(Get-Item 'zig-out/package/metawork-*-windows-x64.exe')
 Check ($new.Count -eq 1) 'Expected one built Windows x64 installer'
@@ -91,6 +95,8 @@ function Check-Installed($Root, $WithDesktop, $WithPin = $false) {
     foreach ($file in @('bin\rg.exe','bin\ripgrep-LICENSE-MIT','assets\icons\app-icon.ico','assets\icons\tray-icon.ico')) {
         Check ((Get-FileHash "$stage\$file").Hash -eq (Get-FileHash "$Root\app\$file").Hash) "Installed bytes differ: $file"
     }
+    node "$PSScriptRoot\..\office-skill-assets.mjs" "$Root\app\resources"
+    Check ($LASTEXITCODE -eq 0) 'Installed office Skill differs from source'
     Check-Data
 }
 function Uninstall-New($Root) {
@@ -136,9 +142,32 @@ function Wait-ProfilesReleased($Root, [string[]]$Profiles, $Seconds = 30) {
         Start-Sleep -Milliseconds 250
     }
 }
+# A long-running process at $Path: cmd.exe under that name, with its message
+# resources beside it, so its image path and command line are what we choose.
+# Stop it with Stop-StandIn, which takes its ping along.
+function Start-StandIn($Path, $Arguments) {
+    New-Item -ItemType Directory (Split-Path $Path) -Force | Out-Null
+    Copy-Item "$env:WINDIR\System32\cmd.exe" $Path -Force
+    foreach ($mui in @(Get-ChildItem "$env:WINDIR\System32\*\cmd.exe.mui" -ErrorAction SilentlyContinue)) {
+        $culture = Join-Path (Split-Path $Path) $mui.Directory.Name
+        New-Item -ItemType Directory $culture -Force | Out-Null
+        Copy-Item $mui.FullName (Join-Path $culture ((Split-Path $Path -Leaf) + '.mui')) -Force
+    }
+    $process = Start-Process $Path -ArgumentList "/d /c ping -n 900 127.0.0.1 >nul & rem $Arguments" -WindowStyle Hidden -PassThru
+    Start-Sleep -Seconds 1
+    Check (-not $process.HasExited) "The stand-in $Path did not start"
+    return $process
+}
+function Stop-StandIn($Process) {
+    if (-not $Process.HasExited) { taskkill.exe /T /F /PID $Process.Id | Out-Null }
+    $Process.WaitForExit()
+}
 curl.exe --fail --silent --show-error --location --retry 3 --output $old https://downloads.metask-ai.com/metawork/v0.3.4/metawork-0.3.4-windows-x64.exe
 Check ($LASTEXITCODE -eq 0 -and (Get-Item $old).Length -eq 12363840 -and
     (Get-FileHash $old).Hash -eq '3309f31613a53947abd970a955b1e5c257a534e831940cca8badb9ccd41a761d') 'Legacy installer failed verification'
+curl.exe --fail --silent --show-error --location --retry 3 --output $released https://downloads.metask-ai.com/metawork/v0.3.7/metawork-0.3.7-windows-x64.exe
+Check ($LASTEXITCODE -eq 0 -and (Get-Item $released).Length -eq 11423320 -and
+    (Get-FileHash $released).Hash -eq '57e33bd19b2ee1b18f6033b9e8e0a162de02aa3139e33c90943cfa76cbeeb567') 'Released 0.3.7 installer failed verification'
 
 Write-Host 'Fresh install and NSIS overwrite'
 Run-Setup $new '/S'
@@ -152,9 +181,43 @@ Check (Test-Path -LiteralPath $manifest -PathType Leaf) 'Repair did not restore 
 Check-Installed $defaultRoot $false
 Uninstall-New $defaultRoot
 
-Write-Host 'Default-directory migration, then registry-to-Host switch validation'
-Install-Legacy $defaultRoot
+Write-Host 'Upgrade the released 0.3.7 installation in place'
+# The release's own signed package, as users have it. A silent install can
+# replace it in its folder only while both carry the same app_id; once this
+# package carries another one, the old installation is retired first
+# (packaging/windows/identity-retire.nsh), which a silent install into the
+# same folder cannot do, and this scenario moves to that path.
+Run-Setup $released '/S'
+$releasedId = (Get-Content "$defaultRoot\app\native-install.json" -Raw | ConvertFrom-Json).bundle_id
+Check ($releasedId -ceq $id) "0.3.7 installed as $releasedId and this package is ${id}: cover the upgrade through the retirement instead"
+Check ((Get-ItemProperty -LiteralPath $sdk).DisplayVersion -eq '0.3.7') 'The released installer did not register 0.3.7'
+Wait-ProfilesReleased $defaultRoot @()
+$upgraded = @('bin\metawork.exe', 'resources\frontend\dist\asset-manifest.zon')
+foreach ($file in $upgraded) {
+    Check ((Get-FileHash "$stage\$file").Hash -ne (Get-FileHash "$defaultRoot\app\$file").Hash) "0.3.7 already holds this build's $file"
+}
 Run-Setup $new '/S'
+Check-Installed $defaultRoot $false
+foreach ($file in $upgraded) {
+    Check ((Get-FileHash "$stage\$file").Hash -eq (Get-FileHash "$defaultRoot\app\$file").Hash) "The upgrade left 0.3.7's $file"
+}
+$apps = @(Get-ChildItem -LiteralPath $uninstall | Get-ItemProperty -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'MetaWork' })
+Check ($apps.Count -eq 1) "Expected one MetaWork in Apps, found $($apps.Count)"
+Check ((Get-ItemProperty -LiteralPath $sdk).Publisher -ceq $publisher) 'The upgrade did not name the Publisher'
+Uninstall-New $defaultRoot
+
+Write-Host 'Default-directory migration while another app runs WebView2, then registry-to-Host switch validation'
+Install-Legacy $defaultRoot
+# Another app's WebView2, which the migration's running check meets and must
+# pass over: Windows PowerShell threw there before, so any WebView2 process
+# of the user stopped the migration.
+$otherWebView = Start-StandIn (Join-Path $env:RUNNER_TEMP 'Other app\msedgewebview2.exe') "--user-data-dir=`"$env:RUNNER_TEMP\Other app\EBWebView`""
+try {
+    Run-Setup $new '/S'
+    Check (-not $otherWebView.HasExited) 'Setup stopped an unrelated WebView2 process'
+} finally {
+    Stop-StandIn $otherWebView
+}
 Check-Installed $defaultRoot $true
 $env:METAWORK_TEST_INSTALLED_ROOT = $defaultRoot
 $report = zig build test-installed-host -Dtarget=x86_64-windows-msvc --summary all 2>&1 | Out-String

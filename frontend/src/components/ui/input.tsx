@@ -9,7 +9,7 @@ export function Input({ className, ...props }: InputProps) {
   return (
     <BaseInput
       className={cn(
-        "h-9 w-full rounded-[7px] px-3 text-sm",
+        "h-9 w-full rounded-[7px] px-3 text-[length:var(--text-control)]",
         controlBase,
         controlFocus,
         className,

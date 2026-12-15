@@ -1,0 +1,115 @@
+import type { InputSizeLimit, TaskSummary } from "../../contracts/contracts.ts";
+import { Button } from "../../components/ui/button.tsx";
+import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { SkillMessageBody, UserInputMessage } from "./UserInputMessage.tsx";
+
+/**
+ * What a message sent from the Composer holds while the Host has not shown
+ * it yet. The Composer keeps the record; this is the part the message shows,
+ * which its record has as it is.
+ */
+export type LocalSubmissionEntry = {
+  operationId: string;
+  state: "submitting" | "accepted" | "unknown" | "failed" | "cancelled";
+  reason?: string;
+  blockingTaskId?: string;
+  inputSize?: InputSizeLimit;
+  draft:
+    | { kind: "text"; text: string }
+    | {
+        kind: "skill";
+        displayName: string;
+        invocationName: string;
+        argumentValues: readonly string[];
+      }
+    | {
+        kind: "multimodal";
+        text: string;
+        skill: { displayName: string; invocationName: string } | null;
+        attachments: readonly { token: string; displayName: string }[];
+      };
+};
+
+/**
+ * A message sent from the Composer that the Host has not shown yet: its
+ * state, why it did not run, and the way back to the Composer for one that
+ * failed or was cancelled.
+ */
+export function LocalSubmissionMessage({
+  entry,
+  tasks,
+  onReuse,
+}: {
+  entry: LocalSubmissionEntry;
+  /** The listed Tasks, for the title of a Task that held this one back. */
+  tasks: readonly TaskSummary[];
+  /** Puts the message back in the Composer, when it holds nothing else. */
+  onReuse(): void;
+}) {
+  const { t } = useI18n();
+  return (
+    <UserInputMessage
+      className="local-input-submissions"
+      operationId={entry.operationId}
+      notice={
+        <>
+          <p className="projection-note">
+            {t(
+              entry.state === "submitting"
+                ? "input.submitting"
+                : entry.state === "accepted"
+                  ? "input.waiting"
+                  : entry.state === "unknown"
+                    ? "input.unknown"
+                    : entry.state === "cancelled"
+                      ? "input.cancelled"
+                      : "input.unexecuted",
+            )}
+          </p>
+          {entry.reason && (
+            <p className="projection-note">
+              {t(`mutation.reason.${entry.reason}` as MessageId, {
+                task:
+                  tasks.find((task) => task.id === entry.blockingTaskId)
+                    ?.title ||
+                  entry.blockingTaskId ||
+                  "",
+              })}
+            </p>
+          )}
+          {entry.inputSize && (
+            <p className="projection-note">
+              {t("input.size_limit", entry.inputSize)}
+            </p>
+          )}
+          {(entry.state === "failed" || entry.state === "cancelled") && (
+            <Button type="button" variant="ghost" size="sm" onClick={onReuse}>
+              {t(
+                entry.reason === "combined_input_too_large"
+                  ? "run.review_draft"
+                  : "run.prepare_retry",
+              )}
+            </Button>
+          )}
+        </>
+      }
+    >
+      {entry.draft.kind === "skill" ? (
+        <SkillMessageBody skill={entry.draft} />
+      ) : entry.draft.kind === "multimodal" && entry.draft.skill ? (
+        <SkillMessageBody
+          skill={{
+            ...entry.draft.skill,
+            argumentValues: entry.draft.text ? [entry.draft.text] : [],
+          }}
+        />
+      ) : (
+        <div className="task-input-copy">{entry.draft.text}</div>
+      )}
+      {entry.draft.kind === "multimodal" &&
+        entry.draft.attachments.map((attachment) => (
+          <p key={attachment.token}>{attachment.displayName}</p>
+        ))}
+    </UserInputMessage>
+  );
+}

@@ -82,9 +82,9 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   for (const directory of registeredDirectories)
     assert.ok(layers[layerOf(`${directory}/x.ts`)?.layer], directory);
 
-  // The ratchet only goes down: a PR that moves client calls out of an app/
-  // file lowers its cap in the same change, and drops the cap of a file it
-  // removes.
+  // Each cap is what its file names now: a change that moves client calls
+  // out of an app/ file lowers its cap with them, and drops the cap of a
+  // file it removes.
   const counts = clientMemberCounts(tree);
   for (const [path, cap] of Object.entries(clientMemberCaps))
     assert.equal(
@@ -749,7 +749,7 @@ test("the boundary check reads real imports, not text", () => {
         'import { HostProvider } from "../services/react/host.tsx";',
         'import { snapshotWriter } from "../stores/snapshot-writer.ts";',
       ].join("\n"),
-      // Capped by R10 while it migrates.
+      // A registered access point, capped by R10.
       "app/App.tsx":
         'import { useHostClient } from "../services/react/host.tsx";',
       // The command timeout has a module of its own.
@@ -837,8 +837,64 @@ test("R10 caps the distinct client members each app/ file names", () => {
   );
   // An app/ file without a cap may name none.
   assert.deepEqual(rulesBroken({ "app/new.ts": "client.foo();" }), ["R10"]);
-  // Features are not ratcheted: R7 decides which of their files get the client.
+  // Features are not capped: R7 decides which of their files get the client.
   assert.deepEqual(rulesBroken({ "features/x/hooks.ts": "client.foo();" }), []);
+});
+
+test("R10 keeps the Run's requests out of App once the Run has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 13 took these to features/tasks: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.tasks.compact(taskId, bindingEpoch);",
+    "client.readRunProcess(taskId, runId, afterOrder);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
+});
+
+test("R10 keeps the Composer's requests out of App once the Composer has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 14 took these to features/composer: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.attachments.add(recover);",
+    "client.media.thumbnail(target);",
+    "client.tasks.selectModel(taskId, intent);",
+    "client.workspaces.refreshSkillCatalog(workspaceId);",
+    "client.onFileDrop(drop);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
+});
+
+test("R10 keeps the submission's requests out of App once it has moved", async () => {
+  const tree = await sourceTree();
+  const app = { "app/App.tsx": tree.get("app/App.tsx") };
+  assert.deepEqual(rulesBroken(app), []);
+  // Migration 15 took these to features/composer: naming one in App again is
+  // one member over App.tsx's cap.
+  for (const call of [
+    "client.tasks.create(workspace, intent);",
+    "client.tasks.stop(taskId);",
+    "client.fetchSnapshot(scope);",
+    "client.readInboxTask(binding, taskId);",
+  ])
+    assert.deepEqual(
+      rulesBroken({ "app/App.tsx": `${app["app/App.tsx"]}\n${call}\n` }),
+      ["R10"],
+      call,
+    );
 });
 
 test("AI UI stays above Foundation UI and below product features", async () => {
@@ -919,6 +975,11 @@ test("central conversation paths use only the shared AI UI vocabulary", async ()
 
 test("Account states never replace or reinterpret the App", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
+  // The Composer's admission moved to features/composer (migration 14).
+  const composer = await readFile(
+    resolve(sourceRoot, "features", "composer", "hooks", "composer.ts"),
+    "utf8",
+  );
   const newTask = await readFile(
     resolve(sourceRoot, "features", "tasks", "NewTaskView.tsx"),
     "utf8",
@@ -937,14 +998,14 @@ test("Account states never replace or reinterpret the App", async () => {
   // New object admission still uses its actual model/Workspace authority.
   // Once identity acquisition began, continuous delivery uses that same Task.
   assert.match(
-    app,
+    composer,
     /const canCreateTask =\s*snapshot\.newTaskAdmission\.available &&\s*newTaskWorkspaceReady &&\s*newTaskModelState\.valid &&\s*!metaskAdmission\(/,
   );
   assert.match(
-    app,
+    composer,
     /!newTaskDraftActive \|\| taskIdentityPending \|\| canCreateTask/,
   );
-  assert.match(app, /activeTask\?\.inputAcceptance\.available/);
+  assert.match(composer, /activeTask\?\.inputAcceptance\.available/);
   assert.doesNotMatch(app, /setStatus\(\s*\{/);
   assert.doesNotMatch(app, /AccountPrerequisite|prerequisite=\{/);
   assert.doesNotMatch(
@@ -970,6 +1031,10 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
     resolve(sourceRoot, "components", "ConfirmationNotice.tsx"),
     "utf8",
   );
+  const historyRecovery = await readFile(
+    resolve(sourceRoot, "features", "tasks", "TaskHistoryRecovery.tsx"),
+    "utf8",
+  );
   assert.match(app, /const appMutationDisabled =\s*bridgeUnavailable;/);
   assert.doesNotMatch(app, /taskHistoryMutationBlocked/);
   assert.doesNotMatch(store, /taskHistoryMutationBlocked/);
@@ -977,41 +1042,51 @@ test("Task persistence failure remains diagnostic without blocking mutations", a
   assert.match(app, /<TaskList[\s\S]*tasks=\{navigableTaskItems\}/);
   assert.match(taskList, /className="task-list-item focus-ring"/);
   assert.match(taskList, /disabled=\{\s*taskMutationDisabled/);
+  // The Task list's history notice, which the App mounts in the sidebar.
+  assert.match(app, /<TaskHistoryRecovery[\s\S]*?<TaskList/);
   assert.match(
-    app,
+    historyRecovery,
     /<ConfirmationNotice[\s\S]*?className="task-persistence-error"[\s\S]*?actionAvailable=\{/,
   );
   assert.match(confirmationNotice, /className=\{className\} role="alert"/);
 });
 
-test("degraded Task history does not create a permanent sidebar alert", async () => {
-  const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
-  assert.match(
-    app,
-    /taskHistoryPersistenceHealth !==\s*"degraded"[\s\S]*?task-persistence-error/,
-  );
-});
+// "degraded Task history does not create a permanent sidebar alert" read
+// App.tsx's source; task-list-host tests it as behavior: "a damaged Task
+// history offers recovery … a degraded one offers nothing".
 
 test("draft Workspace selection stays local until Task creation", async () => {
-  const [app, search] = await Promise.all([
+  const [app, composer, search] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "composer", "hooks", "composer.ts"),
+      "utf8",
+    ),
     readFile(
       resolve(sourceRoot, "features", "search", "useGlobalSearch.ts"),
       "utf8",
     ),
   ]);
   assert.match(
-    app,
+    composer,
     /function setDraftWorkspaceById\(workspaceId: string\) \{[\s\S]*?newTaskDrafts\.setDirectory\(\{[\s\S]*?kind: "explicit"/,
   );
-  assert.doesNotMatch(app, /client\.selectWorkspace|WorkspaceSelectionIntents/);
+  for (const source of [app, composer])
+    assert.doesNotMatch(
+      source,
+      /client\.selectWorkspace|WorkspaceSelectionIntents/,
+    );
   assert.match(app, /onSelectTask=\{\(id\) => \{\s*navigation\.openTask\(id\)/);
   assert.match(search, /openTask\(result\.taskId\)/);
 });
 
 test("Task and draft contexts do not recreate a global active Workspace", async () => {
-  const [app, store, selectors] = await Promise.all([
+  const [app, drafts, store, selectors] = await Promise.all([
     readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8"),
+    readFile(
+      resolve(sourceRoot, "features", "composer", "hooks", "drafts.ts"),
+      "utf8",
+    ),
     readFile(resolve(sourceRoot, "stores", "store.ts"), "utf8"),
     readFile(resolve(sourceRoot, "stores", "selectors.ts"), "utf8"),
   ]);
@@ -1019,8 +1094,9 @@ test("Task and draft contexts do not recreate a global active Workspace", async 
   assert.doesNotMatch(store, /activeWorkspaceId/);
   assert.doesNotMatch(selectors, /selectCurrentWorkspace/);
   assert.doesNotMatch(app, /snapshot\.selectedWorkspaceId/);
+  assert.doesNotMatch(drafts, /navigationWorkspaceId|activeWorkspaceId/);
   assert.match(
-    app,
+    drafts,
     /const composerWorkspaceId = newTaskDraftActive\s*\? draftDirectoryId\s*: (activeTask\?\.workspaceId \?\? selectedTaskSummary\?\.workspaceId|\(activeTask\?\.workspaceId \?\? selectedTaskSummary\?\.workspaceId\))/,
   );
   assert.match(
@@ -1323,7 +1399,6 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
 });
 
 test("timed-out mutations resync from Host state without automatic replay", async () => {
-  const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
   const client = await readFile(
     resolve(sourceRoot, "services", "client.ts"),
     "utf8",
@@ -1332,10 +1407,10 @@ test("timed-out mutations resync from Host state without automatic replay", asyn
   assert.match(client, /Promise\.race\(\[pending, timeout\]\)/);
   assert.match(client, /BridgeCommandTimeoutError/);
   assert.doesNotMatch(client, /catch[^{]*\{[^}]*this\.invoke/s);
-  assert.match(
-    app,
-    /instanceof BridgeCommandTimeoutError[\s\S]*await refreshSnapshot\(\)/,
-  );
+  // The Task commands' answers lost to a timeout read the Host's view and
+  // are not sent again: behavior tests in task-list-host (a deletion, a
+  // restore) and task-archive-visibility (rename, archive, a project move,
+  // a pin) replace the App source match that stood here.
   // A cancellation keeps a slot of its own: account-host.test.mjs, "a
   // cancellation is sent while an operation is in flight, one at a time".
 });
@@ -1604,10 +1679,7 @@ test("the handoff drafts import keeps the old draft keys and its call in one mod
     `${legacyHandoffModule} is registered but missing`,
   );
   for (const [path, source] of [
-    [
-      "features/inbox/handoff-drafts.ts",
-      'const prefix = "metawork.handoff.v1.";',
-    ],
+    ["stores/handoff-drafts.ts", 'const prefix = "metawork.handoff.v1.";'],
     [
       "features/composer/drafts.ts",
       'const newTaskPrefix = "metawork.new-task-project-draft.v1.";',

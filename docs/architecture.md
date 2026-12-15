@@ -133,7 +133,7 @@ Application 只通过以下受限路径消费系统 effect、主循环唤醒与�
 
 主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费，不属于 compatibility capability。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。Native 就绪前的单实例启动请求仅在调用方期限内保留，由主线程绑定回调时消费。就绪后由主线程执行窗口激活或提交切换提示，再回复监听线程；唤醒失败或请求过期时终止当次转交。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
 
-Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。交给 Product 的像素一律已按原件的 Exif 方向转正：macOS 的系统解码自行转正，Windows 由 Application 按 `attachment_image_orientation.windows` 补齐。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
+Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-兼容能力证据)的已知缺口。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
 
 系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 可以在本节定义的正常路径或已登记 compatibility 边界内使用。Compatibility 的治理单位是 capability seam，而不是文件或目录；每项 seam 必须：
 
@@ -161,7 +161,6 @@ HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单
 | `app_single_instance`           | 二级       | 同数据根的实例仲裁、版本转交和已安装目标切换                                                                                                    | SDK 为经典 App 提供等价数据根 lease、同用户版本转交、有界主线程回执和正常退出切换                                                                   |
 | `external_link_handoff`         | 一级       | Application 在 Native 主线程把下述受领域约束的 intent 经公开 `PlatformServices.openExternalUrl` 交给系统 handler；不放宽 WebView navigation policy   | SDK Runtime API 提供独立于 WebView navigation policy、可逐次接收同等严格目标且覆盖已登记消费者的 external-open 能力，并通过 macOS/Windows 验收 |
 | `mcp_process.windows`           | 二级       | Application 为 MCP 创建不继承的 kill-on-close Job，将 std.process 挂起创建的 child 纳管后恢复执行；不创建第二套 spawn 或管道实现，不接收任意进程目标 | canonical SDK 提供等价进程树归属、执行前纳管及关闭能力并通过平台验收                                                                           |
-| `attachment_image_orientation.windows` | 一级 | Application 在 Native loop thread 调用公开 `PlatformServices.decodeImage` 后，按原件 Exif 方向用 Foundation image 族的纯函数把附件与 ViewImage 的解码像素转正，再交给 Product；转正用的临时像素清零后释放，读不出方向时保持解码结果 | SDK 在 Windows 上按 Exif 方向输出解码像素、与 macOS 一致，并通过 Windows 验收 |
 
 `system_ui_language` 与 `runtime_log_environment` 实现在同一对平台文件里，但分开登记：前者还有日志以外的消费者（启动前提示），所缺的 SDK 能力和删除条件也与引擎版本无关，各自满足时各自删除。
 
@@ -273,9 +272,10 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
      - 主机是用户在本 Task 消息里写过的，或是本 Task 记住的，就放行，并写审计记录；
      - 其余交给审核或卡片，卡片可以按主机记住，范围是本 Task；
   5. 完全访问模式下，还会回调的只有两类：AgentCore 自身安全上限（Bash/Monitor 提到凭据库），以及命令里写到敏感位置的 Bash。两者在请求里分不出来，都留给人决定；
-  6. `hard_to_undo` 的请求，以及目标文件无法规范化的写入：都不被记住的允许命中；
-  7. 记住的允许；
-  8. 以上都不适用的，交给审核或卡片；命令里写到敏感位置的 Bash 一律交给人，不送审核。
+  6. MCP 工具，按服务器最近一份列表的声明（Agent 的 connector 旁读 tools/list，见 [AgentCore 接入](agentcore-integration.md)）：声明了 `readOnlyHint: true`、`destructiveHint` 没写或为 `false` 的放行，不写审计记录，只记调试日志；放行还要求 AgentCore 是按模式询问的（请求里有会话选项；安全上限和显式规则发起的询问不由声明回答），且参数解码出的字符串没有写到敏感位置（命令行字面词，或落在敏感位置里或其上的绝对路径）。写到了的不可审核（`reviewable = false`，原因是 `sensitive_location`），参数解码不了或嵌套太深的也不可审核（没有原因，按无法核实交出）；任何模式都交给人，和命令行写到敏感位置一致。显式声明了 `destructiveHint: true` 的当作不可逆，交给审核或卡片，不提供「记住」，也不被记住的允许命中；没有声明、声明不合法、没观察到的，照旧往下判断；请求事实里定义指纹不是 64 位小写十六进制的，按没观察到处理。不下发 Core 的 allow 规则，因为规则只能空闲时更新，更新还会清掉会话授权。注解是服务器自己的声明，MetaWork 不核实；
+  7. `hard_to_undo` 的请求，以及目标文件无法规范化的写入：都不被记住的允许命中；
+  8. 记住的允许；
+  9. 以上都不适用的，交给审核或卡片；命令里写到敏感位置的 Bash 一律交给人，不送审核。
   请求接住时 Task 若还不能送审核，之后才切到自动审批，送审核前会用同一个判断函数重新判一次：不能送审核的直接交给人；重新判断出错也交给人。
   授权目前只有 Task 范围：精确调用、同一文件、敏感位置里的同一路径和同一种访问方式（读这个文件；列出文件名的搜索，即 Glob；读内容的搜索，即 Grep）、同一主机（只限 WebFetch，不支持通配）。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
   卡片只在能说清一条「直接允许」会放行什么时才提供它，判断归 Product（`rememberAllowAvailable`），卡片和回答校验用同一个判断，用的是卡片绘制时的同一个投影（Control 已知的全部凭据）：卡片要遮住任何部分的请求（工具名、原样参数、参数解码后的任何字符串、候选目标），参数解码不了的请求，以及会执行文件或命令自身文字里代码的 Bash 命令（Product 的程序表 `src/product/permission/command_programs.zig`），都只留「直接拒绝」。程序表只认命令的字面词，不是保护边界；
@@ -294,7 +294,7 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
   - **重定向**：AgentCore 的 WebFetch 自行跟随重定向，不再询问，结果里也只有请求时的地址。所以允许一个主机，也就允许了它跳转去的地方。
 - 敏感位置表由 Product 拥有（`src/product/permission/sensitive.zig`）。
   - Application 在启动时按当前用户的目录解析一次：HOME；Windows 上的 `%APPDATA%` 和 `%LOCALAPPDATA%`，环境变量给出的位置和 HOME 下的默认位置都算；macOS 上的 `~/Library`；以及 MetaWork 数据目录里的状态目录。存在的位置同时记它的最终路径；启动时还不存在的位置，另记它所在基准目录（HOME、`%APPDATA%` 等）的最终路径接上其余部分，这样之后才建出来的位置经 junction 或 8.3 短名访问时也认得出。
-  - 本 Task 自己的附件目录 `<attachments>/<task id>` 和内置 Office Skill 按设计可读。
+  - 本 Task 自己的附件目录 `<attachments>/<task id>` 按设计可读；内置 Office Skill 随应用安装，不在数据目录里。
   - 同一张表生成 Bash 字面词。字面规则只拦得住命令里直接写出的位置，换一种写法（通配符、拆开引号、先 `cd`）就认不出来，**不是保护边界**；Windows 上没有沙箱。
 - MetaWork 数据目录对 built-in Write/Edit 关闭，由两层负责：
   - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及各个状态目录（`src/app/paths.zig` 的 `protected_data_directories`）；

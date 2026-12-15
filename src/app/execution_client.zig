@@ -1325,6 +1325,16 @@ fn performCallback(
             defer if (result == .page) allocator.free(result.page);
             return rpc.encodeOk(method, allocator, result);
         },
+        .office_dependencies => {
+            const loan = EffectsLoan.take(generation, handle, request.run_id) orelse
+                return rpc.encodeOk(method, allocator, null);
+            defer loan.giveBack();
+            const input = loan.effects.office orelse return rpc.encodeOk(method, allocator, null);
+            const load = input.dependencies_fn orelse return rpc.encodeOk(method, allocator, null);
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            return rpc.encodeOk(method, allocator, load(input.context, arena.allocator(), request.run_id));
+        },
         .vision_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();

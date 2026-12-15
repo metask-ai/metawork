@@ -47,58 +47,14 @@ test("Schedule consumes classified admission without external error policy", () 
   assert.doesNotMatch(source, /preflight_fn:[^\n]*anyerror!void/);
 });
 
-test("Task binding comparisons stay behind its runtime boundary", () => {
-  const control = read("src/product/control/runtime.zig");
-  const task = read("src/product/task/runtime.zig");
-  const facts = task.slice(
-    task.indexOf("pub const ModelFacts ="),
-    task.indexOf("pub fn modelFacts("),
-  );
-  assert.doesNotMatch(
-    facts,
-    /intent_revision|base_url|credential_update_failed/,
-  );
-  assert.doesNotMatch(
-    control,
-    /installed\.(?:intent_revision|base_url)|installed\.protocol\s*!=/,
-  );
-});
-
-test("Task owns Skill preparation and Control owns its restore allocation", () => {
-  const task = read("src/product/task/runtime.zig");
-  const control = read("src/product/control/runtime.zig");
-  assert.doesNotMatch(
-    task,
-    /pub fn (?:setSkillPreparation|clearSkillPreparation|skillPreparationGeneration)\(/,
-  );
-  assert.doesNotMatch(
-    control,
-    /task_runtime\.(?:setSkillPreparation|clearSkillPreparation|skillPreparationGeneration)\(|self\.skill\.allocator/,
-  );
-});
-
-test("Task owns deletion start and rejects lifecycle reentry in release builds", () => {
-  const task = read("src/product/task/runtime.zig");
-  const control = read("src/product/control/runtime.zig");
-  assert.doesNotMatch(
-    task,
-    /pub fn (?:requestDeletion|markDeletionStopFailed)\(/,
-  );
-  assert.doesNotMatch(
-    control,
-    /task_runtime\.(?:requestDeletion|markDeletionStopFailed)\(/,
-  );
-  // Task's input advance has no reentry flag of its own: Control's driver is
-  // the one caller of `step` and `settle`, and its entry keeps the tripwire
-  // (docs/plans/product-owner-architecture.md §1.2).
-  for (const file of zigFiles("src/product/task/")) {
-    assert.doesNotMatch(
-      read(file),
-      /\badvancing_inputs\b|isAdvancingInputs/,
-      file,
-    );
-  }
-  assert.doesNotMatch(control, /isAdvancingInputs|advancing_inputs/);
+// What the regex guards here once checked of Task and Control (binding
+// comparisons, Skill preparation and deletion entry points, the input
+// advance's reentry flag) is now the syntax-tree guards' in
+// scripts/product-ownership.test.mjs: Control calls only the Task Port it
+// registers (G1), and its reads of fields nested in a Task answer are
+// counted and cannot grow (G5). What they do not check is that the
+// driver's entries keep their tripwire.
+test("Control's Task driver keeps its reentry tripwire", () => {
   const driver = read("src/product/control/task_driver.zig");
   for (const entry of ["drive", "driveCommand"]) {
     assert.match(
@@ -1113,7 +1069,7 @@ test("Product maps admitted protocols to Agent at one exhaustive boundary", () =
     "src/app/models_coordinator.zig",
     "src/product/task/execution.zig",
     "src/product/task/recovery_job.zig",
-    "src/product/task/runtime.zig",
+    "src/product/task/create.zig",
   ];
 
   assert.match(build, /src\/product\/agent_protocol_adapter\.zig/);
@@ -2303,6 +2259,7 @@ test("Product Schedule owns its aggregate state and persistence", () => {
   const build = read("build.zig");
   const control = read("src/product/control.zig");
   const runtime = read("src/product/control/runtime.zig");
+  const lifecycle = read("src/product/control/lifecycle.zig");
   const executionState = read("src/product/control/execution_state.zig");
   const scheduleRoot = read("src/product/schedule.zig");
   const scheduleRuntime = read("src/product/schedule/runtime.zig");
@@ -2377,8 +2334,8 @@ test("Product Schedule owns its aggregate state and persistence", () => {
   );
   assert.match(runtime, /schedule\.prepareCredentialRedaction/);
   assert.match(runtime, /schedule\.runNow/);
-  assert.match(runtime, /schedule\.onTimer/);
-  assert.match(runtime, /schedule\.reconcileNoFail/);
+  assert.match(lifecycle, /schedule\.onTimer/);
+  assert.match(lifecycle, /schedule\.reconcileNoFail/);
   assert.match(runtime, /product_schedule\.TaskEffects/);
   assert.match(runtime, /schedule\.writeProjection/);
   assert.match(runtime, /prepareTaskCredential/);
@@ -2513,8 +2470,30 @@ test("Product Workspace owns the bounded registry without owning the shared comm
   assert.match(control, /workspace\.taskCreateAuthority/);
   assert.match(control, /workspace\.taskRunAuthority/);
   assert.match(control, /workspace\.recoveryAuthority/);
-  assert.match(control, /workspace\.filePreviewAuthorized/);
-  assert.match(control, /workspace\.facts\(project\.workspace_id\)/);
+  // File identity moved into control/files.zig (PR 6, S12).
+  assert.match(
+    control + read("src/product/control/files.zig"),
+    /workspace\.filePreviewAuthorized/,
+  );
+  // Workspace says which directory the user manages here and which
+  // Workspace a Task can be filed under (PR 6, S13); Control keeps no
+  // copy of either rule.
+  assert.match(
+    workspaceRuntime,
+    /pub fn directoryManageable\(fact: Facts\) bool/,
+  );
+  assert.match(
+    workspaceRuntime,
+    /pub fn projectAvailable\(self: \*const Runtime, id: u64\) bool/,
+  );
+  assert.match(control, /\.directoryManageable\(\)/);
+  assert.match(control, /workspace\.projectAvailable\(/);
+  assert.doesNotMatch(
+    control +
+      read("src/product/control/files.zig") +
+      read("src/product/control/task_driver.zig"),
+    /\.kind (?:==|!=) \.manual (?:and|or) !?\w+\.visible/,
+  );
   assert.match(control, /product_workspace\.copyProjections/);
   assert.match(control, /product_workspace\.writeProjectionList/);
   assert.doesNotMatch(
@@ -2987,7 +2966,7 @@ test("Control review jobs own their data without holding Task lifecycle leases",
     /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
   );
   assert.match(job, /thread\.join\(\)/);
-  const task = read("src/product/task/runtime.zig");
+  const task = read("src/product/task/permission.zig");
   const preparation = task
     .split("pub const PreparedPermissionReview = struct {")[1]
     ?.split("pub fn deinit")[0];
@@ -3643,12 +3622,16 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
     controlRuntime,
     /fn validMcpAuthorizationTransition|fn mcpServerMutationBusy|fn mcpPendingReauthorization|fn mcpScopeSetAddsRequirement|fn prepareMcpPendingReauthorization|fn installMcpPendingReauthorization|fn mcpServerToolsForAdmission|fn buildMcpOauthRefreshBinding|fn buildMcpRefreshAllowlists|fn mcpExpectedGenerationMatches|fn replaceMcpAdmission|fn blockMcpAdmissionForCurrentState|fn recoveryMcpGeneration/,
   );
-  for (const name of [
-    "rearmMcpRefreshTimerNoFail",
-    "commitMcpRefreshJobNoFail",
-  ]) {
-    assert.match(controlRuntime, new RegExp(`fn ${name}\\b`));
+  // The refresh job's outcome, the catalog's freshness and the refresh
+  // timer are MCP's: Control only forwards a wake to them (PR 5, S11). It
+  // used to pin Control's own forwarders by name.
+  for (const name of ["syncRefreshJob", "syncFreshness", "rearmRefreshTimer"]) {
+    assert.match(runtime, new RegExp(`pub fn ${name}\\b`));
   }
+  assert.doesNotMatch(
+    controlRuntime,
+    /fn (?:armRefreshRetry|armRefreshAt|refreshRetryDelay)\b|refresh_timer\.arm/,
+  );
   assert.doesNotMatch(
     controlRuntime,
     /fn commitMcpMutation|fn mcpAdmissionForTarget|\.prepare(?:Create|Update|Remove|Approve|Capture|Oauth|Begin|Complete|Clear|Require)[A-Z]|\.commitPrepared(?:Mutation|OauthOperationState)/,
@@ -4213,26 +4196,22 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read(mcpProcess),
     /CreateProcess|CreatePipe|ReadFile|WriteFile/,
   );
-  // Office resource publication and MCP quarantine are exclusive renames
-  // through Application's Foundation fs engine, not compatibility seams.
+  // MCP quarantine is an exclusive rename through Application's Foundation
+  // fs engine, not a compatibility seam. Office resource publication is gone:
+  // the built-in Office Skill ships with the application.
   for (const path of [
     "src/native_sdk_compat/office_resource_publish.zig",
     "src/native_sdk_compat/mcp_quarantine.zig",
   ])
     assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
-  for (const file of ["src/app/office_skills.zig", "src/app/mcp_platform.zig"])
-    assert.doesNotMatch(
-      read(file),
-      /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
-      file,
-    );
+  assert.ok(!existsSync(new URL("src/app/office_skills.zig", root)));
+  assert.doesNotMatch(
+    read("src/app/mcp_platform.zig"),
+    /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
+  );
   assert.doesNotMatch(
     read("src/product/mcp/configuration.zig"),
     /renameatx_np|renamePreserve\(/,
-  );
-  assert.match(
-    read("src/app/office_skills.zig"),
-    /files\.move\(io, parent, name, parent, &version, \.exclusive, null\)/,
   );
   assert.match(
     read("src/app/mcp_platform.zig"),
@@ -5635,6 +5614,100 @@ test("an installed distribution runs as the Bundle ID its installer and signatur
   assert.match(
     read("scripts/dev.mjs"),
     /options\.identifier \?\? localDevelopmentBundleId/,
+  );
+});
+
+const officePreferencesV1 = "src/product/skill/office_preferences_v1.zig";
+const skillEnablementPersistence = [
+  "src/product/skill/enablement.zig",
+  "src/product/skill/state.zig",
+];
+
+/**
+ * The Office Skill preference carry-over (docs/transition-compatibility.md):
+ * only the enablement codec imports it, and the files that persist Skill
+ * enablement do not spell the former Office Skill keys themselves.
+ */
+function officePreferencesV1Violations(file, source) {
+  const violations = [];
+  if (
+    file !== "src/product/skill/enablement.zig" &&
+    file !== officePreferencesV1 &&
+    /@import\("[^"]*office_preferences_v1\.zig"\)/.test(source)
+  )
+    violations.push(`${file} imports ${officePreferencesV1}`);
+  if (
+    skillEnablementPersistence.includes(file) &&
+    /"(?:docx|pptx|xlsx)"/.test(source)
+  )
+    violations.push(`${file} names a former Office Skill key`);
+  return violations;
+}
+
+test("the Office Skill preference carry-over stays in its transition module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(
+      officePreferencesV1Violations(file, read(file)),
+      [],
+      `${file} may not reach ${officePreferencesV1}`,
+    );
+  assert.ok(existsSync(new URL(officePreferencesV1, root)));
+  const codec = read("src/product/skill/enablement.zig");
+  assert.match(codec, /@import\("office_preferences_v1\.zig"\)/);
+  assert.match(codec, /office_preferences_v1\.carryOver\(allocator, &result\)/);
+  assert.doesNotMatch(codec, /schema != 1\b|schema == 1\b/);
+  for (const [file, source] of [
+    [
+      "src/product/skill/runtime.zig",
+      'const v1 = @import("office_preferences_v1.zig");',
+    ],
+    ["src/product/skill/state.zig", 'const former = "docx";'],
+    ["src/product/skill/enablement.zig", '_ = findPolicyKey(keys, "xlsx");'],
+  ])
+    assert.notDeepEqual(
+      officePreferencesV1Violations(file, source),
+      [],
+      `the carry-over rule must reject ${source} in ${file}`,
+    );
+});
+
+/**
+ * `<O>` stands for the first release that carries the Office Skill preference
+ * carry-over. Its number is known only when that release is cut, so while the
+ * placeholder stands app.zon must still name 0.3.8, the release main carried
+ * when this landed: the commit that moves the version fills it in.
+ */
+const officePreferencesPlaceholderFiles = [
+  officePreferencesV1,
+  "docs/transition-compatibility.md",
+];
+function officePreferencesPlaceholderViolations(version, texts) {
+  if (version === "0.3.8") return [];
+  return texts
+    .filter(([, text]) => text.includes("<O>"))
+    .map(([file]) => `${file} still names <O> at ${version}`);
+}
+
+test("the Office Skill preference carry-over names its first release before one ships", () => {
+  const version = read("app.zon").match(/\.version = "([^"]+)"/)?.[1];
+  assert.deepEqual(
+    officePreferencesPlaceholderViolations(
+      version,
+      officePreferencesPlaceholderFiles.map((file) => [file, read(file)]),
+    ),
+    [],
+  );
+  assert.notDeepEqual(
+    officePreferencesPlaceholderViolations("0.3.9", [
+      ["docs/transition-compatibility.md", "`<O>` 在升版本时填入"],
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    officePreferencesPlaceholderViolations("0.3.9", [
+      ["docs/transition-compatibility.md", "0.3.9 起只有一个 `office`"],
+    ]),
+    [],
   );
 });
 

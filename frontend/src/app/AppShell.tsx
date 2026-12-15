@@ -259,7 +259,9 @@ export function AppShell({
         : "app.toggle_sidebar",
   );
   const navigationWidth = navigationVisible ? primaryNavigationWidth : 0;
-  const newTaskShortcut = desktopPlatform() === "macos" ? "⌘N" : "Ctrl+N";
+  const platform = desktopPlatform();
+  const newTaskShortcut = platform === "macos" ? "⌘N" : "Ctrl+N";
+  const titleInStage = platform === "macos" || platform === "windows";
   const effectiveRightPanelOpen = rightPanelOpen;
   const [rightPanelPresent, setRightPanelPresent] = useState(rightPanelOpen);
   const rightPanelElement = useRef<HTMLElement>(null);
@@ -591,14 +593,14 @@ export function AppShell({
         </div>
         <div
           className="commandbar-context"
-          data-visible={contextVisible}
+          data-visible={contextVisible && !titleInStage}
           data-native-window-drag-exclude={overlay ? "" : undefined}
         >
           <div
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}
           >
-            {contextVisible && (
+            {contextVisible && !titleInStage && (
               <span className="commandbar-task">{taskTitle}</span>
             )}
           </div>
@@ -787,6 +789,15 @@ export function AppShell({
           role={taskStageLabel ? "group" : undefined}
           tabIndex={taskStageLabel ? -1 : undefined}
         >
+          {contextVisible && titleInStage && (
+            <h1
+              className="task-stage-title"
+              data-size={platform === "macos" ? "compact" : "large"}
+              title={taskTitle}
+            >
+              {taskTitle}
+            </h1>
+          )}
           {children}
         </section>
         {effectiveRightPanelOpen && rightPanelDocked && (
