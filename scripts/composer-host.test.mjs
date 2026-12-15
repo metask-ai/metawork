@@ -205,6 +205,8 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
     ctx.mock.method(BridgeClient.prototype, name, fn);
   const sent = [];
   const answers = [];
+  // Waits for commands to reach the bridge: each is woken as they arrive.
+  const arrivals = [];
   const bridge = {
     invoke(name, payload) {
       if (!Object.values(command).includes(name))
@@ -212,6 +214,11 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
       sent.push([name, payload]);
       const answer = deferred();
       answers.push([name, answer]);
+      for (const arrival of [...arrivals])
+        if (arrival.reached()) {
+          arrivals.splice(arrivals.indexOf(arrival), 1);
+          arrival.resolve();
+        }
       return answer.promise;
     },
     on: () => () => {},
@@ -277,6 +284,16 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
     publish,
     connect,
     named,
+    /** Resolves once the bridge has been given `count` commands of `name`. */
+    sent: (name, count = 1) =>
+      new Promise((resolve) => {
+        const reached = () => named(name).length >= count;
+        if (reached()) resolve();
+        else arrivals.push({ reached, resolve });
+      }),
+    /** The connection reports that the security epoch is now `epoch`. */
+    invalidateSecurity: (epoch) =>
+      raise("onSecurityInvalidated", epoch, generation),
     /** The view scope the App last gave the connection. */
     scope: () => connection().scope,
     /** Settles the answer to the latest command of `name` with `value`. */
@@ -298,6 +315,16 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
         await settled();
       }),
   };
+}
+
+/**
+ * Waits until `ready()` holds. The check is a plain boolean: a failed assert
+ * on a jsdom element inspects the whole document.
+ */
+async function until(ready, what) {
+  await waitFor(() => {
+    if (!ready()) throw new Error(`still waiting: ${what}`);
+  });
 }
 
 /** A few turns of the event loop, for an answer's continuation to run. */
@@ -485,7 +512,8 @@ function runningRun(task) {
   });
 }
 
-// The stop is App's until step 15; the Composer shows what it says.
+// The stop is the submission's (features/composer); the Composer shows what
+// it says.
 
 test("a stop the Host fails is told over the Composer, then reads the view", async (ctx) => {
   const app = await renderApp(ctx, { setup: runningRun });
@@ -500,4 +528,36 @@ test("a stop the Host fails is told over the Composer, then reads the view", asy
   assert.equal(stop().disabled, true);
   await app.viewsRead();
   await waitFor(() => assert.equal(stop().disabled, false));
+});
+
+test("a failed stop's diagnostic is in the Task's information until the security epoch changes", async (ctx) => {
+  const app = await renderApp(ctx, { setup: runningRun });
+  const stop = () => screen.getByRole("button", { name: t("task.stop") });
+  await until(() => !stop().disabled, "Stop can be pressed");
+  fireEvent.click(stop());
+  await app.sent(command.stop);
+  await app.fail(command.stop, new Error("stop-wire-diagnostic"));
+  await screen.findByText(t("run.stop_failed"));
+  // Opens the Task's information, unless it is open.
+  const information = async () => {
+    if (screen.queryByText(t("task.selected_provider")) === null)
+      fireEvent.click(
+        screen.getByRole("button", { name: t("task.information") }),
+      );
+    await screen.findByText(t("task.selected_provider"));
+  };
+  await information();
+  fireEvent.click(await screen.findByText(t("task.operation_diagnostics")));
+  await screen.findByText("stop-wire-diagnostic");
+  // A new security epoch withdraws what the old one's diagnostics said.
+  app.snapshot.securityEpoch = "2";
+  await app.invalidateSecurity("2");
+  await app.publish();
+  await information();
+  assert.ok(
+    screen.queryByText(t("task.operation_diagnostics")) === null,
+    "the stop's diagnostic is still offered",
+  );
+  // The stop's notice stays: only the diagnostic belonged to the old epoch.
+  assert.ok(screen.queryByText(t("run.stop_failed")) !== null);
 });

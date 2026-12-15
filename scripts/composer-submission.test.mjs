@@ -4193,11 +4193,11 @@ async function until(ready, what) {
 }
 
 /**
- * Opens a new task's draft from an inbox Task card, as the person does:
- * Messages, Ann's conversation, the card of MetaTeam task #new, then "Start
- * a work session".
+ * Shows the inbox card of MetaTeam task #new, as the person reaches it:
+ * Messages, then Ann's conversation. The inbox reads `remote` each time,
+ * so a change to it is what the next read sees.
  */
-async function openInboxHandoff(ctx, fixture) {
+async function showInboxTask(ctx, fixture, remote = inboxTask()) {
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const account = "a".repeat(64);
   const message = {
@@ -4215,6 +4215,7 @@ async function openInboxHandoff(ctx, fixture) {
     sentAtMs: "1700000000000",
     taskIds: ["old"],
   };
+  let reads = 0;
   for (const [name, fn] of Object.entries({
     listInboxPeople: async () => ({
       state: "ready",
@@ -4231,22 +4232,8 @@ async function openInboxHandoff(ctx, fixture) {
     }),
     readInboxTask: async () => ({
       state: "ready",
-      requestId: "4",
-      task: {
-        id: "new",
-        canLink: true,
-        name: "Review fixtures",
-        progress: "doing",
-        state: null,
-        path: "Metawork / Review fixtures",
-        description: "Check fixture coverage.",
-        assignees: ["Ann"],
-        createdBy: null,
-        updatedAtMs: null,
-        lastNote: null,
-        notes: [],
-        children: [],
-      },
+      requestId: String(++reads),
+      task: structuredClone(remote),
       file: null,
       project: null,
     }),
@@ -4284,6 +4271,34 @@ async function openInboxHandoff(ctx, fixture) {
   });
   await fixture.publish();
   const user = userEvent.setup({ document });
+  await openInboxCard(user);
+  return user;
+}
+
+/** MetaTeam task #new, as the inbox reads it. */
+function inboxTask() {
+  return {
+    id: "new",
+    canLink: true,
+    name: "Review fixtures",
+    progress: "doing",
+    state: null,
+    path: "Metawork / Review fixtures",
+    description: "Check fixture coverage.",
+    assignees: ["Ann"],
+    createdBy: null,
+    updatedAtMs: null,
+    lastNote: null,
+    notes: [],
+    children: [],
+  };
+}
+
+/**
+ * Messages, Ann's conversation, then the card of MetaTeam task #new, which
+ * reads the task again: the card keeps the name it was first listed with.
+ */
+async function openInboxCard(user) {
   await user.click(await screen.findByRole("button", { name: /^Messages/ }));
   await user.click(await screen.findByRole("button", { name: /^Ann/ }));
   await user.click(
@@ -4293,11 +4308,31 @@ async function openInboxHandoff(ctx, fixture) {
       })
     )[0],
   );
+}
+
+/**
+ * Opens a new task's draft from an inbox Task card, as the person does:
+ * the card of MetaTeam task #new, then "Start a work session".
+ */
+async function openInboxHandoff(ctx, fixture) {
+  const user = await showInboxTask(ctx, fixture);
   await user.click(
     await screen.findByRole("button", { name: "Start a work session" }),
   );
   await screen.findByText("Source task");
   return user;
+}
+
+/** Makes the Host draft store fail to keep any inbox handoff's record. */
+async function failHandoffRecords(ctx) {
+  const { HostDraftStore } = await vite.ssrLoadModule(
+    "/src/features/composer/host-drafts.ts",
+  );
+  const set = HostDraftStore.prototype.set;
+  ctx.mock.method(HostDraftStore.prototype, "set", function (slot, value) {
+    if (slot.kind === "handoff") throw new Error("handoff record not written");
+    return set.call(this, slot, value);
+  });
 }
 
 test("a handoff whose record cannot take a new model keeps its model and says the draft was not saved", async (ctx) => {
@@ -4318,14 +4353,7 @@ test("a handoff whose record cannot take a new model keeps its model and says th
     document.querySelector(".composer-model-trigger").textContent;
   await until(() => label() === "minimax-m3", "the default model shows");
   // The handoff's record is where its model is kept; it cannot be written.
-  const { HostDraftStore } = await vite.ssrLoadModule(
-    "/src/features/composer/host-drafts.ts",
-  );
-  const set = HostDraftStore.prototype.set;
-  ctx.mock.method(HostDraftStore.prototype, "set", function (slot, value) {
-    if (slot.kind === "handoff") throw new Error("handoff record not written");
-    return set.call(this, slot, value);
-  });
+  await failHandoffRecords(ctx);
   await user.click(screen.getByRole("combobox", { name: "Model" }));
   await user.click(
     await screen.findByRole("option", { name: /glm-5.3-flash/ }),
@@ -4337,6 +4365,140 @@ test("a handoff whose record cannot take a new model keeps its model and says th
   );
   assert.equal(label(), "minimax-m3");
   assert.equal(fixture.creations(), 0);
+});
+
+test("an inbox handoff's draft shows no starter cards", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const starters = () => document.querySelector(".capability-starters-slot");
+  await until(
+    () => starters()?.dataset.hidden === "false",
+    "the new task's draft shows its starter cards",
+  );
+  await openInboxHandoff(ctx, fixture);
+  assert.equal(starters()?.dataset.hidden, "true");
+});
+
+test("a handoff whose record cannot be kept says so in the inbox, and the notice goes once a Task opens", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  await failHandoffRecords(ctx);
+  const user = await showInboxTask(ctx, fixture);
+  await user.click(
+    await screen.findByRole("button", { name: "Start a work session" }),
+  );
+  const notice = translate("en-US", "handoff.store_failed");
+  await screen.findByText(notice);
+  // Back in the workbench, it stays over the Composer until a Task opens.
+  await user.keyboard("{Escape}");
+  await user.click(await screen.findByRole("button", { name: /^Workbench/ }));
+  await screen.findByText(notice);
+  await user.click(
+    (await screen.findAllByRole("button", { name: /Submission task/ }))[0],
+  );
+  await screen.findByRole("button", { name: "Task information", exact: true });
+  assert.ok(screen.queryByText(notice) === null, "the notice is still shown");
+});
+
+test("an inbox task renamed since its handoff was drafted gives the draft its new name", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const remote = inboxTask();
+  const user = await showInboxTask(ctx, fixture, remote);
+  await user.click(
+    await screen.findByRole("button", { name: "Start a work session" }),
+  );
+  const title = () =>
+    document.querySelector(".composer-task-source-title")?.textContent;
+  await until(() => title() === "Review fixtures", "the source shows");
+  remote.name = "Review the fixtures again";
+  await openInboxCard(user);
+  await user.click(
+    (await screen.findAllByRole("button", { name: "Resume draft" }))[0],
+  );
+  await screen.findByText("Source task");
+  assert.equal(title(), "Review the fixtures again");
+});
+
+test("a lost handoff creation the Host made moves its draft to the Task, even when the Task is listed later", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  let checked = 0;
+  ctx.mock.method(TaskRequests.prototype, "reconcileHandoff", async () => {
+    checked += 1;
+    return fixture.task.id;
+  });
+  const user = await openInboxHandoff(ctx, fixture);
+  const area = document.querySelector(".composer-bar textarea");
+  const prompt = area.value;
+  await selectManualSubmissionWorkspace(user);
+  fireEvent.keyDown(area, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is created");
+  await fixture.loseCreationReply();
+  // The Host made the Task, but no view lists it yet when it says so.
+  await user.click(
+    await screen.findByRole("button", { name: "Check creation result" }),
+  );
+  await until(() => checked === 1, "the creation is checked");
+  await fixture.publish();
+  fixture.snapshot.tasks = [fixture.task];
+  await fixture.publish();
+  await screen.findByRole("button", { name: "Task information", exact: true });
+  await until(
+    () => document.querySelector(".composer-bar textarea")?.value === prompt,
+    "the Task's Composer holds the handoff's message",
+  );
+  assert.equal(fixture.inputs.length, 0);
+});
+
+test("a message sent to a Task reads after its latest Run until the Host shows it", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const { tasks } = JSON.parse(
+    await readFile(
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+      "utf8",
+    ),
+  );
+  const run = (id, response) =>
+    Object.assign(structuredClone(tasks[0].runs[0]), {
+      id,
+      phase: "completed",
+      activity: null,
+      terminal: {
+        outcome: "completed",
+        cause: null,
+        diagnosticDisposition: "absent",
+        recordingIncomplete: false,
+        feedback: {
+          guidance: "none",
+          reason: null,
+          offerInputPreparation: false,
+        },
+        environmentFault: null,
+        modelError: null,
+      },
+      additionalInputs: [],
+      output: {
+        commentary: [],
+        response,
+        responseKind: "final",
+        provisional: "",
+        redacted: false,
+        provisionalRedacted: false,
+      },
+    });
+  Object.assign(fixture.task, {
+    currentRunId: "7",
+    runs: [run("6", "The first answer"), run("7", "The second answer")],
+  });
+  await fixture.publish();
+  const second = await screen.findByText("The second answer");
+  fireEvent.change(fixture.textarea, { target: { value: "One more thing" } });
+  fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
+  await until(() => fixture.inputs.length === 1, "the message is sent");
+  const sent = await screen.findByText("One more thing", {
+    selector: ".local-input-submissions *",
+  });
+  assert.ok(
+    second.compareDocumentPosition(sent) & Node.DOCUMENT_POSITION_FOLLOWING,
+    "the sent message reads before the latest Run's answer",
+  );
 });
 
 /// A finished Task that delivered one file, with the Host's reference staging
