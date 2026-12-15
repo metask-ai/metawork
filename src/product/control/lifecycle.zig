@@ -82,7 +82,7 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     self.successor_due_tasks.clearRetainingCapacity();
     // A member only an ended Run kept can now be released.
     changed = self.syncMcpTaskRunsNoFail() or changed;
-    changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
+    changed = task_driver.driveInitialCatalogs(self) or changed;
     // Reconciled Task facts can in turn unblock an approval transition.
     changed = task_driver.driveApproval(self) or changed;
     var durable_changed = task_sync.durable_changed or recovery.durable_changed;

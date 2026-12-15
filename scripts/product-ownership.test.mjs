@@ -48,7 +48,10 @@ const RATCHET = {
   // (188 -> 184). The Office request PR added raising a Task's request from
   // the Runs' handoff, the user's answer to it and whether it still stands
   // for the component's own actions (184 -> 187).
-  taskMethodsCalledByControl: 187,
+  // PR 6 (S12): an Automatic Task's first catalog is a unit of Task's
+  // protocol, so Control no longer marks it (`markInitialCatalog`)
+  // (187 -> 186).
+  taskMethodsCalledByControl: 186,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -76,7 +79,7 @@ const RATCHET = {
   portCommands: 28,
   portQueries: 90,
   portProtocol: 9,
-  portOther: 60,
+  portOther: 59,
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
   // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; PR 3 removed the approval

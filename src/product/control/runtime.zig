@@ -3342,55 +3342,23 @@ pub const Runtime = struct {
         );
     }
 
-    /// Runs only after Task/Session publication; prepared Schedule workspaces
-    /// never acquire a catalog or a job and keep required durable admission.
-    pub fn syncInitialAutomaticCatalogsNoFail(self: *Runtime) bool {
-        if (self.shutting_down) return false;
-        var changed = false;
-        for (0..self.workspace.slotCount()) |index| {
-            const workspace = self.workspace.factsAt(index) orelse continue;
-            if (workspace.kind != .automatic or workspace.automatic_task_id == 0) continue;
-            const task_id = workspace.automatic_task_id;
-            const projection = self.task_runtime.catalogProjection(task_id) orelse continue;
-            if (self.task_runtime.initialCatalogNeeded(task_id)) {
-                self.task_runtime.markInitialCatalog(task_id, true);
-                changed = true;
-                if (self.canonical_user_home == null or workspace.authorization != .available) {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                }
-                self.skill.setWorkspaceCatalogAuthorized(workspace.id, workspace.epoch, true, self.skillProjectionBudget()) catch {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                };
-                self.skill.ensureWorkspaceCatalog(workspace.id, workspace.epoch, self.skillProjectionBudget()) catch {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                };
-            } else if (projection.availability != .loading) continue;
-            const authority = self.skill.workspaceCatalogAuthority(workspace.id, workspace.epoch) catch {
-                self.task_runtime.markInitialCatalog(task_id, false);
-                changed = true;
-                continue;
-            };
-            switch (authority) {
-                .loading => {},
-                .ready, .degraded => {
-                    const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse continue;
-                    // The public refresh transaction consumes the same binding
-                    // identity, but sync must not recursively invoke lifecycle.
-                    self.installTaskCatalog(task_id, binding_epoch) catch {
-                        self.task_runtime.markInitialCatalog(task_id, false);
-                    };
-                    changed = true;
-                },
-                .uninitialized, .unavailable => {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    changed = true;
-                },
-            }
-        }
-        return changed;
+    /// An Automatic Workspace's Skill catalog may be queried while the
+    /// Workspace is available and its Task is not being deleted: a fact of
+    /// the Workspace's and its Task's lifecycle, set in this one place.
+    pub fn syncAutomaticCatalogAuthorization(self: *Runtime, workspace: product_workspace.Facts) Error!void {
+        if (workspace.kind != .automatic) return;
+        const authorized = workspace.authorization == .available and workspace.automatic_task_id != 0 and
+            self.task_runtime.taskDeletionState(workspace.automatic_task_id) == .idle;
+        try self.skill.setWorkspaceCatalogAuthorized(workspace.id, workspace.epoch, authorized, self.skillProjectionBudget());
+    }
+
+    /// An Automatic Task's first catalog begins (S12): Skill may query its
+    /// Workspace, and starts the catalog.
+    pub fn beginAutomaticCatalog(self: *Runtime, scope: product_task.protocol.CatalogScope) Error!void {
+        const workspace = self.workspace.facts(scope.workspace_id) orelse return error.UnknownWorkspace;
+        if (workspace.epoch != scope.workspace_epoch) return error.WorkspaceEpochMismatch;
+        try self.syncAutomaticCatalogAuthorization(workspace);
+        try self.skill.ensureWorkspaceCatalog(scope.workspace_id, scope.workspace_epoch, self.skillProjectionBudget());
     }
 
     pub fn workspaceCatalog(
@@ -3450,8 +3418,7 @@ pub const Runtime = struct {
     /// Materialize query authority only after the reader's scope was checked.
     fn bindReadableSkillWorkspace(self: *Runtime, facts: product_workspace.Facts) Error!void {
         try self.bindSkillWorkspace(facts.id);
-        if (facts.kind == .automatic)
-            try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
+        try self.syncAutomaticCatalogAuthorization(facts);
     }
 
     /// One replaceable subscription per visible surface of the live connection.
@@ -4382,7 +4349,7 @@ pub const Runtime = struct {
             self.task_runtime.installInitialPersonalCatalog(task_id, revision, expected_skill_selection_revision.?);
         self.workspace.setAutomaticOwner(workspace.id, task_id);
         automatic.complete(self);
-        _ = self.syncInitialAutomaticCatalogsNoFail();
+        _ = task_driver.driveInitialCatalogs(self);
         return task_id;
     }
 
@@ -5625,10 +5592,8 @@ pub const Runtime = struct {
         };
         self.reapTaskInputResources();
         if (self.task_runtime.taskWorkspaceId(task_id)) |id| {
-            if (self.workspace.facts(id)) |workspace| {
-                if (workspace.kind == .automatic)
-                    self.skill.setWorkspaceCatalogAuthorized(id, workspace.epoch, false, self.skillProjectionBudget()) catch unreachable;
-            }
+            if (self.workspace.facts(id)) |workspace|
+                self.syncAutomaticCatalogAuthorization(workspace) catch unreachable;
         }
 
         const deletion = task_driver.driveDeletions(self);

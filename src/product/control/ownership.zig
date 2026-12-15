@@ -315,7 +315,6 @@ pub const task_port = [_]PortMethod{
     .{ .name = "finishSendInputOperation", .category = .other },
     .{ .name = "gateScheduledContinuation", .category = .other },
     .{ .name = "installInitialPersonalCatalog", .category = .other },
-    .{ .name = "markInitialCatalog", .category = .other },
     .{ .name = "markTerminalRunsBeforeEventDrain", .category = .other },
     .{ .name = "notePlanDues", .category = .other },
     .{ .name = "noteReviewedUserWaits", .category = .other },

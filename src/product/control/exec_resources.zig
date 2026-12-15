@@ -37,6 +37,11 @@ pub fn bindSkillWorkspace(h: Handle, workspace_id: u64) Error!void {
 }
 
 // guard: exec-table
+pub fn beginAutomaticCatalog(h: Handle, scope: product_task.protocol.CatalogScope) Error!void {
+    const self = controlOf(h);
+    return self.beginAutomaticCatalog(scope);
+}
+
 pub fn prepareCatalogInstall(h: Handle, task_id: u64, binding_epoch: u64) Error!Runtime.TaskCatalogOffer {
     const self = controlOf(h);
     return self.prepareTaskCatalogInstall(task_id, binding_epoch);

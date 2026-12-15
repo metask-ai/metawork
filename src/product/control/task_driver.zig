@@ -396,6 +396,87 @@ fn stepDeletion(self: *Runtime, task_id: u64, pass: *DeletionPass) void {
     }
 }
 
+/// Control's initial-catalog pass (S12): each Automatic Task's first Skill
+/// catalog moves on with what the Workspace and Skill say now. Task decides
+/// whether to begin, wait, install or give up; Control does Skill's work.
+/// Runs where the lifecycle pass and a new Automatic Task ask for it.
+/// True when any Task's first catalog moved on.
+// guard: reentry-root
+pub fn driveInitialCatalogs(self: *Runtime) bool {
+    if (self.shutting_down) return false;
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    var changed = false;
+    for (0..self.workspace.slotCount()) |index| {
+        const workspace = self.workspace.factsAt(index) orelse continue;
+        if (workspace.kind != .automatic or workspace.automatic_task_id == 0) continue;
+        const task_id = workspace.automatic_task_id;
+        const projection = self.task_runtime.catalogProjection(task_id) orelse continue;
+        if (!self.task_runtime.initialCatalogNeeded(task_id) and projection.availability != .loading) continue;
+        changed = stepInitialCatalog(self, task_id, workspace) or changed;
+    }
+    return changed;
+}
+
+fn stepInitialCatalog(self: *Runtime, task_id: u64, workspace: product_workspace.Facts) bool {
+    var changed = false;
+    // Begin, then install what Skill already has: at most both in a pass.
+    for (0..3) |_| {
+        var slot: RunSlot = .{};
+        defer releaseLeftovers(self, task_id, &slot);
+        var facts = taskFacts(self, task_id);
+        facts.initial_catalog = initialCatalogFacts(self, workspace);
+        switch (self.task_runtime.step(task_id, &facts, initialCatalogLeaves(self, &slot))) {
+            .idle => return changed,
+            .progressed => changed = true,
+            .need => |need| {
+                var context: ExecContext = .{
+                    .control = exec_resources.handle(self),
+                    .skill = &self.skill,
+                    .command_input = null,
+                    .slot = &slot,
+                };
+                slot.learned_count = 0;
+                const outcome = execute(&context, need);
+                finishExecution(self, &slot, outcome);
+                const settled = self.task_runtime.settle(need.ticket, outcome, initialCatalogLeaves(self, &slot));
+                for (settled.effects) |effect| switch (effect) {
+                    .catalog_installed => |installed| {
+                        self.projection_bytes -= installed.released_bytes;
+                        self.projection_bytes += installed.charged_bytes;
+                        self.bumpRevision();
+                    },
+                    else => unreachable,
+                };
+                changed = true;
+            },
+        }
+    }
+    return changed;
+}
+
+/// What the Workspace and Skill say of an Automatic Task's first catalog.
+fn initialCatalogFacts(self: *Runtime, workspace: product_workspace.Facts) protocol.InitialCatalogFacts {
+    const authority = self.skill.workspaceCatalogAuthority(workspace.id, workspace.epoch) catch null;
+    return .{
+        .scope = .{ .workspace_id = workspace.id, .workspace_epoch = workspace.epoch },
+        .home = self.canonical_user_home != null,
+        .workspace_available = workspace.authorization == .available,
+        .catalog = if (authority) |value| switch (value) {
+            .loading => .loading,
+            .ready, .degraded => .ready,
+            .uninitialized, .unavailable => .unavailable,
+        } else .unavailable,
+    };
+}
+
+fn initialCatalogLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
+    var leaves = taskLeaves(self, slot);
+    leaves.initial_catalogs = true;
+    return leaves;
+}
+
 fn deletionLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
     var leaves = taskLeaves(self, slot);
     leaves.deletions = true;
@@ -611,6 +692,7 @@ fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
     const task_id = need.ticket.task_id;
     return switch (need.work) {
         .prepare_skills => |skill_step| .{ .skills = prepareSkills(context, task_id, need.ticket.binding_epoch, skill_step) },
+        .prepare_initial_catalog => |initial_step| .{ .initial_catalog = prepareInitialCatalog(context, task_id, need.ticket.binding_epoch, initial_step) },
         .prepare_mcp_reference => |membership| .{ .mcp = prepareMcp(context, task_id, membership) },
         .resolve_binding => .{ .binding = resolveBinding(context, task_id) },
         .gather_run_resources => |request| .{ .run_resources = if (exec_resources.gatherRunResources(context.control, task_id, request, context.command_input, context.slot)) |resources|
@@ -679,6 +761,22 @@ fn prepareSkills(context: *ExecContext, task_id: u64, binding_epoch: u64, skill_
         },
         .install => {
             // The driver takes each offer back after its `settle`.
+            std.debug.assert(context.slot.catalog == null);
+            context.slot.catalog = exec_resources.prepareCatalogInstall(context.control, task_id, binding_epoch) catch |err| return .{ .refused = err };
+            return .{ .install = context.slot.catalog.?.offer() };
+        },
+    }
+}
+
+// guard: exec-table
+fn prepareInitialCatalog(context: *ExecContext, task_id: u64, binding_epoch: u64, initial_step: protocol.InitialCatalogStep) protocol.InitialCatalogResult {
+    switch (initial_step) {
+        .begin => |scope| {
+            exec_resources.beginAutomaticCatalog(context.control, scope) catch |err| return .{ .refused = err };
+            return .begun;
+        },
+        .install => {
+            // The pass takes the offer back after its `settle`.
             std.debug.assert(context.slot.catalog == null);
             context.slot.catalog = exec_resources.prepareCatalogInstall(context.control, task_id, binding_epoch) catch |err| return .{ .refused = err };
             return .{ .install = context.slot.catalog.?.offer() };

@@ -15,6 +15,7 @@ const task_create = @import("create.zig");
 const deletion_runtime = @import("deletion_runtime.zig");
 const task_session = @import("session.zig");
 const credential_retirement = @import("credential_retirement.zig");
+const initial_catalog = @import("initial_catalog.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
 const std = @import("std");
@@ -532,6 +533,9 @@ pub const Leaves = struct {
     /// Control's retirement pass: Task steps its retired credentials and
     /// nothing else.
     retirements: bool = false,
+    /// Control's initial-catalog pass: Task steps an Automatic Task's first
+    /// catalog and nothing else.
+    initial_catalogs: bool = false,
 };
 
 /// The approval lane: where an approval change's checkpoint exports, a
@@ -1269,6 +1273,7 @@ pub const Runtime = struct {
     /// What the explicit command's admission came to, for the command.
     command_result: ?run_admission.CommandResult = null,
     settled_effects: [8]protocol.LeafEffect = undefined,
+    initial_catalog_serial: u64 = 0,
     late_terminal_event_count: u64 = 0,
     recovery_poisoned: bool = false,
     /// Deterministic caller-path coverage without exhausting OS thread limits.
@@ -1793,6 +1798,7 @@ pub const Runtime = struct {
     pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
         if (leaves.deletions) return deletion_runtime.step(self, task_id, facts, leaves);
         if (leaves.retirements) return credential_retirement.step(self, task_id, facts);
+        if (leaves.initial_catalogs) return initial_catalog.step(self, task_id, facts);
         // A restore attempt's result settles only in the lifecycle pass.
         if (leaves.settle_restores != null) return recovery_runtime.attemptStep(self, task_id, facts);
         if (self.restore_command) |*command| if (command.admission.task_id == task_id)
@@ -1822,6 +1828,7 @@ pub const Runtime = struct {
         if (ticket.unit == .approval) return approval.settle(self, ticket, outcome, leaves);
         if (ticket.unit == .deletion) return deletion_runtime.settle(self, ticket, outcome, leaves);
         if (ticket.unit == .credential_retirement) return credential_retirement.settle(self, ticket, outcome, leaves);
+        if (ticket.unit == .initial_catalog) return initial_catalog.settle(self, ticket, outcome);
         var out: run_admission.Out = .{};
         const admission = run_admission.admissionFor(self, ticket.task_id);
         if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
@@ -2923,11 +2930,6 @@ pub const Runtime = struct {
             task.runtime.hasAttachedSession() and task.runtime.pinnedCatalogConst() == null and
             task.initial_catalog_preparation == .uninitialized and
             task_policy.taskLifecycle(task) == .open and !task_policy.hasActiveOperation(task);
-    }
-
-    pub fn markInitialCatalog(self: *Runtime, task_id: u64, loading: bool) void {
-        const task = self.find(task_id) orelse return;
-        task.initial_catalog_preparation = if (loading) .loading else .unavailable;
     }
 
     pub const SkillPreparationResult = union(enum) { inspect, started: u64, restarted: u64, pending, stale, ready, unavailable };

@@ -71,6 +71,8 @@ pub const Work = union(enum) {
     /// go and every projection outside Task is scrubbed of it. Task scrubs
     /// its own and releases it in `settle`, only then.
     retire_credential: RetiringCredential,
+    /// An Automatic Task's first catalog: Skill's query, or the ready catalog.
+    prepare_initial_catalog: InitialCatalogStep,
 };
 
 pub const Outcome = union(enum) {
@@ -82,6 +84,7 @@ pub const Outcome = union(enum) {
     persist: PersistResult,
     removal: RemovalResult,
     retirement: RetirementResult,
+    initial_catalog: InitialCatalogResult,
 };
 
 /// What `settle` hands back to Control: what changed, and the leaf effects
@@ -161,6 +164,19 @@ pub const TaskFacts = struct {
     /// A permission review of this Task is in Control's job pool: a retired
     /// credential it may borrow is not released.
     permission_review_pending: bool = false,
+    /// An Automatic Task's first catalog, in Control's initial-catalog pass.
+    initial_catalog: ?InitialCatalogFacts = null,
+};
+
+/// What the Workspace and Skill say of an Automatic Task's first catalog.
+pub const InitialCatalogFacts = struct {
+    scope: CatalogScope,
+    /// Product Control has a user home to read Skills from.
+    home: bool,
+    /// The Workspace is available.
+    workspace_available: bool,
+    /// What Skill says of the Workspace's catalog now.
+    catalog: enum { loading, ready, unavailable },
 };
 
 pub const RemovalFacts = struct {
@@ -438,6 +454,21 @@ pub const RemovalFailure = struct {
     task_id: u64,
     /// Null when the Session could not be released.
     write: ?enum { failed, outcome_unknown } = null,
+};
+
+/// One step of an Automatic Task's first catalog.
+pub const InitialCatalogStep = union(enum) {
+    /// Let Skill query the Workspace and start its catalog.
+    begin: CatalogScope,
+    /// Offer the ready catalog for the Task to install.
+    install: CatalogScope,
+};
+
+pub const InitialCatalogResult = union(enum) {
+    begun,
+    install: CatalogOffer,
+    /// Skill's or Workspace's own refusal.
+    refused: anyerror,
 };
 
 pub const RetirementResult = union(enum) {
