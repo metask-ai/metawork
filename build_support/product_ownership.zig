@@ -1,6 +1,6 @@
 //! Product ownership guards that read source as syntax trees.
 //!
-//! The rules are §4.3 of docs/plans/product-owner-architecture.md. They do
+//! The rules are in docs/product-architecture.md §1.1. They do
 //! not match how a violation is spelled: they ask what a syntax node is (a
 //! function type, a field read, a call) and where it sits (which container,
 //! which function, which owner's record it reads). Names appear only in the
@@ -54,7 +54,7 @@
 //!       of `<holders>` (the execution table's state).
 //!   history --store <file:Type> --modules <names> --methods <names>
 //!           --fields <names> --writers <file,...>
-//!       Only the history writer writes or reads back history (§4.2, PR 1).
+//!       Only the history writer writes or reads back history.
 //!       Calls of the store port's write and readback methods on a value of
 //!       the port type, however it is held, and any use of the port's
 //!       function fields: in `writers` they are reported as writes, anywhere

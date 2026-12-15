@@ -237,6 +237,28 @@ pub const Paths = struct {
     }
 };
 
+/// The facts of a Task's Workspace that decide whether its project file is
+/// read, as Workspace states them.
+pub const ProjectWorkspace = struct {
+    /// The Workspace's canonical root, the Task's working directory.
+    root: []const u8,
+    /// The user added it, as opposed to an Automatic Workspace.
+    manual: bool,
+    /// The user explicitly trusts it.
+    explicitly_trusted: bool,
+
+    /// Only a Workspace the user added and explicitly trusts admits a
+    /// project file.
+    pub fn projectRoot(self: ProjectWorkspace) ?[]const u8 {
+        return if (self.manual and self.explicitly_trusted) self.root else null;
+    }
+};
+
+/// The two files a turn of a Task in `workspace` reads.
+pub fn resolveTaskPaths(allocator: std.mem.Allocator, home: ?[]const u8, workspace: ProjectWorkspace) std.mem.Allocator.Error!Paths {
+    return resolvePaths(allocator, home, workspace.projectRoot());
+}
+
 /// `home` is the canonical user home, if any; `project_root` the canonical
 /// working directory when it admits a project file. A path the Agent would
 /// refuse is kept as it is, never cut: opening it reports `invalid_path`.
@@ -489,6 +511,19 @@ test "every text a file contributes passes the Agent's own check" {
     }) |case| {
         const text = decide(case.bytes, case.more).text;
         try agent.validateInstructions(.{ .global = .{ .path = path, .text = text.bytes, .truncated = text.truncated } });
+    }
+}
+
+test "only a Workspace the user added and explicitly trusts admits a project file" {
+    const Row = struct { manual: bool, trusted: bool, admits: bool };
+    for ([_]Row{
+        .{ .manual = true, .trusted = true, .admits = true },
+        .{ .manual = true, .trusted = false, .admits = false },
+        .{ .manual = false, .trusted = true, .admits = false },
+        .{ .manual = false, .trusted = false, .admits = false },
+    }) |row| {
+        const workspace: ProjectWorkspace = .{ .root = "root", .manual = row.manual, .explicitly_trusted = row.trusted };
+        try testing.expectEqual(row.admits, workspace.projectRoot() != null);
     }
 }
 

@@ -1,4 +1,4 @@
-//! Task's message queue (docs/plans/product-owner-architecture.md §5.1):
+//! Task's message queue (docs/product-architecture.md §2.2):
 //! what a Task accepts, what waits and why, what fails, what continues into
 //! the next Run, and what an explicit resend may take again.
 
@@ -1328,7 +1328,7 @@ pub const RetryPlan = union(enum) {
 };
 
 /// Which kept input an explicit resend takes, and whether it may now
-/// (docs/plans/product-owner-architecture.md §2.2.1, D4). A repeated
+/// (docs/product-architecture.md §2.2). A repeated
 /// command answers with the submission it already produced.
 pub fn planRetry(self: *Runtime, task_id: u64, original: []const u8, facts: *const protocol.TaskFacts, result: *task_state.InputAcceptance) RetryPlan {
     var retried_as: ?Submission = null;

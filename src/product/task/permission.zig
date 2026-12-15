@@ -1,5 +1,5 @@
-//! Task's permission requests (docs/plans/product-owner-architecture.md
-//! §5.1): answering a request from the Task's policy and remembered grants,
+//! Task's permission requests (docs/product-architecture.md
+//! §2.2): answering a request from the Task's policy and remembered grants,
 //! a person's answer, the automatic review's preparation and acceptance, and
 //! the request records and grants they leave. The approval mode they answer
 //! under is `approval.zig`'s.
@@ -58,6 +58,16 @@ pub const ReviewSubReason = enum {
     commit_failed,
     commit_outcome_unknown,
     delivery_failed,
+    /// Not a defect: a known credential is an argument's key or a number,
+    /// so the request was not sent to the reviewer. Its cause stays
+    /// `unavailable`; this tells it apart in the log only.
+    sensitive_arguments,
+
+    /// A step of taking the reviewer's answer failed, as opposed to a
+    /// request MetaWork chose not to send.
+    fn defect(self: ReviewSubReason) bool {
+        return self != .sensitive_arguments;
+    }
 };
 
 pub const ReviewLogResult = struct {
@@ -67,7 +77,7 @@ pub const ReviewLogResult = struct {
     http_status: ?u16 = null,
 
     fn origin(self: @This()) ?log.Origin {
-        if (self.sub_reason != null) return .internal;
+        if (self.sub_reason) |sub| if (sub.defect()) return .internal;
         return switch (self.cause orelse return null) {
             .reviewer_concern, .rejection_limit => null,
             .context_incomplete, .capacity => .internal,
@@ -493,7 +503,8 @@ pub fn permissionReviewCurrent(self: *const Runtime, identity: PermissionReviewI
 
 pub fn recordReview(self: *const Runtime, task_id: u64, run_id: u64, observation: ReviewState.Observation, result: ReviewLogResult) void {
     const sink = self.log_sink orelse return;
-    const level: log.Level = if (result.sub_reason != null) .@"error" else switch (result.outcome) {
+    const defect = if (result.sub_reason) |sub| sub.defect() else false;
+    const level: log.Level = if (defect) .@"error" else switch (result.outcome) {
         .allow_once, .deny, .needs_user, .abandoned, .skipped => .info,
         .failed, .not_started => .warn,
     };
@@ -515,6 +526,19 @@ pub fn recordReview(self: *const Runtime, task_id: u64, run_id: u64, observation
 pub fn cancelPreparedPermissionReview(self: *Runtime, prepared: *const PreparedPermissionReview) void {
     if (!finishPermissionReview(self, prepared.identity, .{ .cause = .state_changed }))
         recordReview(self, prepared.identity.task_id, prepared.identity.run_id, prepared.observation, .{ .outcome = .abandoned, .cause = .state_changed });
+}
+
+/// Control could not prepare the review it was handed (it sanitizes, since
+/// it holds the credentials); what that means for the request is Task's.
+/// It never answers or expires the Agent request.
+pub fn failPermissionReviewPreparation(self: *Runtime, identity: PermissionReviewIdentity, failure: permission_review.PreparationFailure) bool {
+    return switch (failure) {
+        .capacity => finishPermissionReview(self, identity, .{ .cause = .capacity }),
+        .input_limit => finishPermissionReview(self, identity, .{ .cause = .context_incomplete }),
+        // The person sees the same cause; the log says why.
+        .sensitive_arguments => settleReview(self, identity, .{ .cause = .unavailable }, .sensitive_arguments, null),
+        .unavailable => finishPermissionReview(self, identity, .{ .cause = .unavailable }),
+    };
 }
 
 /// For capacity rejection/cancellation before a worker was started as well
@@ -547,12 +571,15 @@ pub fn settleReview(self: *Runtime, identity: PermissionReviewIdentity, explanat
 }
 
 /// Called on the main thread. No LLM invocation or worker scheduling here.
+/// Whether the reviewer's answer was taken; every way it was not is
+/// settled and logged here (its sub-reason), so there is no error left for
+/// the caller to decide on.
 pub fn acceptPermissionReview(
     self: *Runtime,
     identity: PermissionReviewIdentity,
     outcome: permission_review.Outcome,
     effects: PermissionReviewEffects,
-) !bool {
+) bool {
     const task = find(self, identity.task_id) orelse return false;
     if (self.permission_reviews_closed) return false;
     if (!reviewTaskEligible(task) or !task.runtime.permission_review.matches(identity)) return false;
@@ -619,9 +646,9 @@ pub fn acceptPermissionReview(
         pending.deinit();
     }
     if (pending.run_id != identity.run_id or pending.request_id != identity.request_id) return false;
-    var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch |err| {
+    var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch {
         sub_reason = .invalid_request;
-        return err;
+        return false;
     };
     defer {
         std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
@@ -637,9 +664,9 @@ pub fn acceptPermissionReview(
         sub_reason = .invalid_reason;
         return false;
     }
-    const projected = effects.text.project(suggestion.reason.text(), task_state.ui_record_detail_capacity, run.redactionSecrets(), 0) catch |err| {
+    const projected = effects.text.project(suggestion.reason.text(), task_state.ui_record_detail_capacity, run.redactionSecrets(), 0) catch {
         sub_reason = .projection_failed;
-        return err;
+        return false;
     };
     defer {
         std.crypto.secureZero(u8, projected.value);
@@ -669,7 +696,7 @@ pub fn acceptPermissionReview(
             error.StaleUiResponse, error.NoPendingUiRequest => .stale_request,
             else => .response_failed,
         };
-        return err;
+        return false;
     };
     if (!prepared.history_inserted) {
         prepared.rollback();
@@ -697,7 +724,7 @@ pub fn acceptPermissionReview(
         };
         // Delivery rolls back its candidate; persist that new observation.
         _ = effects.commit_fn(effects.context);
-        return err;
+        return false;
     };
     run.permission_auto_allowed +|= 1;
     recordReview(self, identity.task_id, run.id, observation, .{ .outcome = .allow_once });

@@ -1,5 +1,5 @@
-//! Product Control's canonical projection (docs/plans/product-owner-architecture.md
-//! §5.2): assembling the snapshot the Renderer reads, block by block, and
+//! Product Control's canonical projection (docs/product-architecture.md
+//! §1.2): assembling the snapshot the Renderer reads, block by block, and
 //! reading it out in steps. Each owner's own encoding stays the owner's; what
 //! is here composes them under one revision.
 

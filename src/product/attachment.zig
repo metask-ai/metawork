@@ -75,9 +75,38 @@ pub fn thumbnailPixelBudget(width: u32, height: u32) usize {
     return @max(1, scaled_width) * @max(1, scaled_height);
 }
 pub const ReceiveFile = struct { display_name: []const u8, size_bytes: usize };
+/// Where a draft's bytes come from when it references a Workspace file or a
+/// Task's retained original rather than an upload
+/// (docs/product-architecture.md §2.6). The draft owns it from
+/// the reference's start until its memory is freed; whether the source
+/// still holds is the composition's to say, and is asked before the draft
+/// is published ready and again before it is sent.
+pub const DraftSource = struct {
+    context: *anyopaque,
+    /// The Workspace file the draft's bytes are a snapshot of, as the
+    /// absolute path the model is pointed at; null for a Task's original.
+    workspace_path: ?[]const u8,
+    holds_fn: *const fn (*anyopaque, Use) bool,
+    deinit_fn: *const fn (*anyopaque) void,
+
+    /// What the source has to hold for: the draft being kept (staged,
+    /// previewed, read), or sent with a message to the Task named.
+    pub const Use = union(enum) { kept, sent: u64 };
+
+    pub fn holds(self: DraftSource, use: Use) bool {
+        return self.holds_fn(self.context, use);
+    }
+
+    fn deinit(self: DraftSource) void {
+        self.deinit_fn(self.context);
+    }
+};
+
 const Receive = struct {
     id: u64,
     indices: []usize,
+    /// The reference this batch stages, if it is one.
+    source: ?DraftSource = null,
     classification_error: ?Error = null,
     file_index: usize = 0,
     offset: usize = 0,
@@ -153,6 +182,8 @@ const Entry = struct {
     /// The absolute path of the Workspace file a reference names. The model
     /// is pointed at this file, never at the store copy.
     workspace_path: ?[]u8 = null,
+    /// The reference this draft was staged from, if it was one.
+    source: ?DraftSource = null,
     /// A referenced Workspace file that is not an image: nothing was copied,
     /// `file` carries only its size, and no store operation ever touches it.
     in_place: bool = false,
@@ -174,6 +205,8 @@ pub const Runtime = struct {
     receiving: ?Receive = null,
     next_receive_id: u64 = 1,
     preparing: ?u64 = null,
+    /// The reference the prepared batch will stage, once one is named.
+    preparing_source: ?DraftSource = null,
 
     pub fn available(self: *const Runtime) bool {
         return self.file_store != null and self.images.decode_fn != null;
@@ -198,6 +231,17 @@ pub const Runtime = struct {
         const store_backend = self.file_store orelse return;
         store_backend.cleanupOrphanTasks(self.allocator, owned_floor, referenced) catch {};
     }
+    /// The largest file an attachment may hold.
+    pub fn maxFileBytes(self: *const Runtime) usize {
+        return self.limits.max_file_bytes;
+    }
+
+    /// The directory the originals are kept in, when they are kept.
+    pub fn storeDirectory(self: *const Runtime) ?[]const u8 {
+        const kept = self.file_store orelse return null;
+        return kept.directory;
+    }
+
     pub fn init(allocator: std.mem.Allocator, limits: Limits, file_store: ?*FileStore, images: ImagePreparation, archive_tool: ?ArchiveTool) Error!Runtime {
         if (limits.max_files == 0 or limits.max_records < limits.max_files or limits.max_records > record_capacity or limits.max_display_name_bytes == 0 or limits.max_file_bytes == 0 or limits.max_staged_bytes == 0) return error.InvalidLimits;
         const archive_description = if (archive_tool) |tool| try tool.describe(allocator) else null;
@@ -214,6 +258,7 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
+        if (self.preparing_source) |source| source.deinit();
         if (self.receiving) |receive| _ = self.cancelReceive(receive.id);
         var incomplete = false;
         for (self.slots) |*slot| if (slot.*) |*entry| {
@@ -303,23 +348,39 @@ pub const Runtime = struct {
         self.preparing = id;
         return id;
     }
+    /// Names the reference the prepared batch `id` will stage. The draft
+    /// owns `source` from here; on an error the caller keeps it.
+    pub fn referenceFrom(self: *Runtime, id: u64, source: DraftSource) Error!void {
+        if (self.preparing != id) return error.StaleTransfer;
+        if (self.preparing_source != null) return error.InputBusy;
+        self.preparing_source = source;
+    }
     pub fn reservePrepared(self: *Runtime, id: u64, files: []const ReceiveFile) Error!void {
         if (self.preparing != id) return error.StaleTransfer;
         self.preparing = null;
+        const source = self.preparing_source;
+        self.preparing_source = null;
+        errdefer if (source) |value| value.deinit();
         _ = try self.reserve(files, false, id);
+        self.receiving.?.source = source;
     }
     pub fn cancelPreparing(self: *Runtime, id: u64) bool {
         if (self.preparing != id) return false;
         self.preparing = null;
+        if (self.preparing_source) |source| source.deinit();
+        self.preparing_source = null;
         return true;
     }
     /// Ends a prepared reference as a ready draft that copies nothing: the file
     /// stays in the Workspace and only its path is handed on when sent. It
     /// takes a record slot but no staged bytes, so the byte limits do not
-    /// apply; the caller binds the path before the draft can be sent.
+    /// apply; the path is the reference source's, kept with the draft.
     pub fn publishInPlace(self: *Runtime, id: u64, file: ReceiveFile, output: []Descriptor) Error![]const Descriptor {
         if (self.preparing != id) return error.StaleTransfer;
         self.preparing = null;
+        const source = self.preparing_source;
+        self.preparing_source = null;
+        errdefer if (source) |value| value.deinit();
         if (output.len == 0) return error.TooManyFiles;
         if (!validDisplayName(file.display_name, self.limits.max_display_name_bytes)) return error.InvalidDisplayName;
         if (file.size_bytes == 0) return error.EmptyFile;
@@ -329,12 +390,17 @@ pub const Runtime = struct {
         const slot = self.emptyIndex() orelse
             return if (self.cleanupDebt().count != 0) error.CleanupFailed else error.StagingCapacity;
         const name = try self.allocator.dupe(u8, file.display_name);
+        errdefer image.wipe(self.allocator, name);
+        // A source that no longer holds is refused before the draft is ready.
+        const workspace_path = try self.keptSourcePath(source);
         self.slots[slot] = .{
             .id = self.next_id,
             .batch_id = id,
             .display_name = name,
             .file = .{ .name = @splat(0), .size = file.size_bytes },
             .in_place = true,
+            .workspace_path = workspace_path,
+            .source = source,
         };
         self.next_id +%= 1;
         output[0] = self.descriptor(self.slots[slot].?);
@@ -433,6 +499,18 @@ pub const Runtime = struct {
                 return err;
             }
         };
+        // A reference whose source no longer holds is refused before its
+        // draft is ready; its copy goes with the batch.
+        if (receive.source) |source| {
+            const path = self.keptSourcePath(source) catch |err| {
+                _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
+                return err;
+            };
+            const entry = &self.slots[receive.indices[0]].?;
+            entry.workspace_path = path;
+            entry.source = source;
+            self.receiving.?.source = null;
+        }
         for (receive.indices, 0..) |slot, index| {
             const entry = &self.slots[slot].?;
             entry.id = self.next_id;
@@ -460,6 +538,7 @@ pub const Runtime = struct {
         // for the in-flight job, and the rest run after a completion — so no
         // worker is writing through its copy of the handle.
         self.closeWriter(&self.receiving.?);
+        if (receive.source) |source| source.deinit();
         var cleaned = true;
         for (receive.indices) |slot| {
             if (self.destroyEntry(&self.slots[slot].?, false)) self.slots[slot] = null else cleaned = false;
@@ -601,14 +680,40 @@ pub const Runtime = struct {
         self.slots[index] = null;
         return true;
     }
-    pub fn bindWorkspacePath(self: *Runtime, id: u64, path: []const u8) Error!void {
-        const entry = &self.slots[self.findIndex(id) orelse return error.UnknownAttachment].?;
-        if (entry.state != .ready or entry.workspace_path != null) return error.AttachmentBusy;
-        entry.workspace_path = try self.allocator.dupe(u8, path);
-    }
 
     pub fn hasEntry(self: *const Runtime, id: u64) bool {
         return self.findIndex(id) != null;
+    }
+
+    /// The reference a draft was staged from, if it was one.
+    pub fn draftSource(self: *const Runtime, id: u64) ?DraftSource {
+        const index = self.findIndex(id) orelse return null;
+        return self.slots[index].?.source;
+    }
+
+    /// Whether a reference's source is still waiting on its staging: named
+    /// for a prepared batch, or with a batch that is being received.
+    pub fn sourcePending(self: *const Runtime) bool {
+        if (self.preparing_source != null) return true;
+        const receive = self.receiving orelse return false;
+        return receive.source != null;
+    }
+
+    /// A draft that is not a reference, or whose source still holds for
+    /// keeping it.
+    pub fn sourceHolds(self: *const Runtime, id: u64) bool {
+        const source = self.draftSource(id) orelse return true;
+        return source.holds(.kept);
+    }
+
+    /// The Workspace path a reference's draft keeps, checked to hold just
+    /// before the draft is published ready. A path that cannot be kept
+    /// refuses the draft as a stale one, as its source would.
+    fn keptSourcePath(self: *Runtime, source: ?DraftSource) Error!?[]u8 {
+        const value = source orelse return null;
+        if (!value.holds(.kept)) return error.StaleTransfer;
+        const path = value.workspace_path orelse return null;
+        return self.allocator.dupe(u8, path) catch error.StaleTransfer;
     }
 
     pub fn descriptorFor(self: *const Runtime, id: u64) ?Descriptor {
@@ -893,6 +998,7 @@ pub const Runtime = struct {
         entry.thumbnail_height = 0;
     }
     fn freeEntryMemory(self: *Runtime, entry: *Entry) void {
+        if (entry.source) |source| source.deinit();
         self.releaseImage(entry);
         if (entry.workspace_path) |path| self.allocator.free(path);
         image.wipe(self.allocator, entry.display_name);

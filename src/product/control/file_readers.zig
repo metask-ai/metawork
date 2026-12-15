@@ -32,7 +32,7 @@ const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
 const task = @import("metawork_product_task");
 const attachment = @import("metawork_product_attachment");
-const Control = @import("runtime.zig").Runtime;
+const models = @import("metawork_product_models");
 const Preparation = task.FileReaderPreparation;
 const Vision = agent.view_image;
 const Allocator = std.mem.Allocator;
@@ -43,6 +43,35 @@ const office_component = @import("metawork_product_office_component");
 const office_handoff = @import("office_handoff.zig");
 const OfficeReader = *const fn (std.Io, Allocator, std.Io.File, Office.Arguments, [32]u8, *const std.atomic.Value(bool)) Office.Outcome;
 const Open = *const fn (std.Io, []const u8, []const u8) anyerror!std.Io.File;
+/// Wakes the composition when a Run asked for the Office dependencies.
+pub const Notifier = struct {
+    context: ?*anyopaque = null,
+    wake: *const fn (?*anyopaque) bool,
+
+    pub fn notify(self: Notifier) bool {
+        return self.wake(self.context);
+    }
+};
+
+/// What a Run's file readers are prepared from, gathered by Product Control
+/// for the call (docs/product-architecture.md §2.6): the
+/// owners' answers and the handles the readers keep. No reader reaches
+/// Control or another owner's state.
+pub const Sources = struct {
+    allocator: Allocator,
+    io: std.Io,
+    effects: Effects,
+    /// The vision model Models routes this Run's model to, if any.
+    vision: ?models.Runtime.VisionTarget,
+    attachments: *attachment.Runtime,
+    cursor_secret: *const [32]u8,
+    relocations: []const Relocation,
+    office_python: *const office_component.Runtime,
+    office_jobs: ?office_component.Jobs,
+    office_handoff: *office_handoff.Mailbox,
+    notifier: Notifier,
+};
+
 pub const Effects = struct {
     transport: agent.CompletionTransport,
     decoder: attachment.ImagePreparation,
@@ -117,7 +146,7 @@ const Files = struct {
     };
     const Handoff = struct {
         mailbox: *office_handoff.Mailbox,
-        notifier: @import("runtime.zig").ChangeNotifier,
+        notifier: Notifier,
         task_id: u64,
     };
 
@@ -311,11 +340,11 @@ const Files = struct {
 /// component's interpreter, or its state. Only a Run someone can answer
 /// raises a request; the others learn that no one is there. Null when the
 /// ready generation has no interpreter to name.
-fn freezeDependencies(control: *Control, a: Allocator, task_id: u64, interaction: task.PermissionInteraction) Allocator.Error!?Files.Frozen {
-    const view = control.office_python.snapshot();
+fn freezeDependencies(sources: Sources, a: Allocator, task_id: u64, interaction: task.PermissionInteraction) Allocator.Error!?Files.Frozen {
+    const view = sources.office_python.snapshot();
     if (view.phase == .ready) {
-        const generation = control.office_python.ready() orelse return null;
-        const jobs = control.office_jobs orelse return null;
+        const generation = sources.office_python.ready() orelse return null;
+        const jobs = sources.office_jobs orelse return null;
         var buffer: [4096]u8 = undefined;
         const path = jobs.interpreter_fn(jobs.context, generation, &buffer) orelse return null;
         return .{ .outcome = .{ .status = .ready, .python = try a.dupe(u8, path), .version = try a.dupe(u8, view.version) } };
@@ -333,7 +362,7 @@ fn freezeDependencies(control: *Control, a: Allocator, task_id: u64, interaction
     };
     return .{
         .outcome = .{ .status = status, .reason = if (view.reason) |why| reasonOf(why) else null },
-        .handoff = .{ .mailbox = &control.office_handoff, .notifier = control.change_notifier, .task_id = task_id },
+        .handoff = .{ .mailbox = sources.office_handoff, .notifier = sources.notifier, .task_id = task_id },
     };
 }
 
@@ -343,36 +372,34 @@ fn reasonOf(failure: office_component.Failure) Dependencies.Reason {
     };
 }
 
-// guard: owner-callback
-pub fn prepare(ctx: *anyopaque, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput, interaction: task.PermissionInteraction) Allocator.Error!?task.OwnedFileReaders {
-    const control: *Control = @ptrCast(@alignCast(ctx));
-    const route = control.custom_providers.visionTarget(execution.input().target);
-    const effects = control.file_readers orelse return null;
-    const self = try control.allocator.create(Files);
-    errdefer control.allocator.destroy(self);
-    self.* = .{ .arena = .init(control.allocator), .io = control.io, .workspace = undefined, .store = null, .limit = control.attachments.limits.max_file_bytes, .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(control.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined };
+pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput, interaction: task.PermissionInteraction) Allocator.Error!?task.OwnedFileReaders {
+    const route = sources.vision;
+    const effects = sources.effects;
+    const self = try sources.allocator.create(Files);
+    errdefer sources.allocator.destroy(self);
+    self.* = .{ .arena = .init(sources.allocator), .io = sources.io, .workspace = undefined, .store = null, .limit = sources.attachments.maxFileBytes(), .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(sources.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined };
     errdefer if (self.credential) |credential| credential.release();
     errdefer self.arena.deinit();
     const a = self.arena.allocator();
-    std.crypto.auth.hmac.sha2.HmacSha256.create(&self.cursor_key, std.mem.asBytes(&record.durable.id), &control.office_cursor_secret);
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&self.cursor_key, std.mem.asBytes(&record.durable.id), sources.cursor_secret);
     const workspace = try a.dupe(u8, root);
     if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, workspace, '\\', '/');
     self.workspace = workspace;
-    if (control.attachments.file_store) |store| {
-        const dir = try a.dupe(u8, store.directory);
+    if (sources.attachments.storeDirectory()) |directory| {
+        const dir = try a.dupe(u8, directory);
         if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, dir, '\\', '/');
         self.store = dir;
     }
-    try self.adoptRelocations(control.data_root_relocations.items);
-    self.dependencies = try freezeDependencies(control, a, record.durable.id, interaction);
+    try self.adoptRelocations(sources.relocations);
+    self.dependencies = try freezeDependencies(sources, a, record.durable.id, interaction);
     for (record.durable.runs) |*slot| if (slot.*) |*run| {
         if (run.input != .multimodal) continue;
         for (run.input.multimodal.attachments) |item| {
-            if (!item.redacted) try self.add(&control.attachments, record.durable.id, item.retainedOriginal(), item.format, item.display_name, item.size_bytes);
+            if (!item.redacted) try self.add(sources.attachments, record.durable.id, item.retainedOriginal(), item.format, item.display_name, item.size_bytes);
         }
     };
     if (input == .multimodal) for (input.multimodal.attachments) |item| {
-        try self.add(&control.attachments, record.durable.id, item.original_name orelse if (item.media) |m| m.original_name else null, item.source_format orelse item.format, item.display_name, item.size_bytes orelse item.bytes.len);
+        try self.add(sources.attachments, record.durable.id, item.original_name orelse if (item.media) |m| m.original_name else null, item.source_format orelse item.format, item.display_name, item.size_bytes orelse item.bytes.len);
     };
     return .{
         .office = .{ .context = self, .read_fn = Files.readOffice, .dependencies_fn = Files.loadDependencies },

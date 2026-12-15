@@ -1,5 +1,5 @@
-//! Schedule ↔ Task in Product Control (docs/plans/product-owner-architecture.md
-//! §5.2): one Account sample for a Schedule call, what a definition and a
+//! Schedule ↔ Task in Product Control (docs/product-architecture.md
+//! §2.3): one Account sample for a Schedule call, what a definition and a
 //! due binding are checked against across aggregates, the Task callbacks
 //! Schedule's transaction calls, the scheduled launch, and the translation of
 //! Task and Workspace facts into Schedule's vocabulary.

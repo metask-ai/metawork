@@ -1,5 +1,5 @@
 //! Product ownership guards that are types (G1, G6, G7 of
-//! docs/plans/product-owner-architecture.md §4.3). The guards that read
+//! docs/product-architecture.md §1.1). The guards that read
 //! syntax trees are build_support/product_ownership.zig, run by
 //! scripts/product-ownership.test.mjs.
 //!
@@ -54,7 +54,6 @@ pub const Field = struct {
 const control_fields = [_]Field{
     .{ .name = "updates", .type_name = "update.Runtime", .category = .facade },
     .{ .name = "office_python", .type_name = "office_component.Runtime", .category = .facade },
-    .{ .name = "office_python_started_ms", .type_name = "?u64", .category = .aggregate_state },
     .{ .name = "office_jobs", .type_name = "?office_component.Jobs", .category = .component },
     .{ .name = "office_handoff", .type_name = "office_handoff.Mailbox", .category = .lane },
     .{ .name = "inbox", .type_name = "inbox.Runtime", .category = .facade },
@@ -63,7 +62,7 @@ const control_fields = [_]Field{
     .{ .name = "allocator", .type_name = "mem.Allocator", .category = .component },
     .{ .name = "io", .type_name = "Io", .category = .component },
     .{ .name = "agent_runtime", .type_name = "*session.port.RuntimePort", .category = .component },
-    .{ .name = "limits", .type_name = "runtime.Limits", .category = .component },
+    .{ .name = "limits", .type_name = "limits.Limits", .category = .component },
     .{ .name = "workspace", .type_name = "runtime.Runtime", .category = .facade },
     .{ .name = "attachments", .type_name = "attachment.Runtime", .category = .facade },
     .{ .name = "task_runtime", .type_name = "runtime.Runtime", .category = .facade },
@@ -126,7 +125,6 @@ const control_fields = [_]Field{
     .{ .name = "account_unauthorized", .type_name = "?contract.UnauthorizedReport", .category = .component },
     .{ .name = "file_delivery_preparation", .type_name = "?ports.FileDeliveryPreparation", .category = .component },
     .{ .name = "file_actions", .type_name = "file_action.Lane", .category = .lane },
-    .{ .name = "reference_inputs", .type_name = "[128]?runtime.Runtime.ReferenceInput", .category = .aggregate_state },
     .{ .name = "file_effects", .type_name = "?ports.FileEffects", .category = .component },
     .{ .name = "file_save", .type_name = "?ports.FileSave", .category = .component },
     .{ .name = "pending_file_saves", .type_name = "[2]?runtime.Runtime__struct_#", .category = .lane },
@@ -134,9 +132,10 @@ const control_fields = [_]Field{
     .{ .name = "mcp", .type_name = "?runtime.Runtime", .category = .facade },
 };
 
-/// Control fields in the categories that must reach 0. Ratchet: it only
-/// falls, and each PR lowers it by what it moves out.
-const misplaced_control_fields = 3;
+/// Control fields in the categories that must reach 0: the one left is
+/// `unattended_wait_armed_at`, the unattended wait timer's arming time,
+/// which Control still holds loose. It only falls.
+const misplaced_control_fields = 1;
 
 /// What a Task method Control calls is (G1, G8). Control holds Task's
 /// `Runtime`; its public methods are the Port. Execution-time mutations of
@@ -150,8 +149,8 @@ pub const PortCategory = enum {
     query,
     /// The protocol: Task's step and settle, and the driver's questions.
     protocol,
-    /// Migration (§4.3 stage table): a mutation Control still makes for
-    /// a unit no PR has moved to the protocol yet. Goes to 0.
+    /// The migration remainder: a mutation Control still makes for a unit
+    /// not yet on the protocol, each listed by name. Goes to 0.
     other,
 };
 
@@ -200,6 +199,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "settleModelIntent", .category = .command },
     .{ .name = "stopInputs", .category = .command },
     .{ .name = "stopOperation", .category = .command },
+    .{ .name = "failPermissionReviewPreparation", .category = .command },
     .{ .name = "installedInstructions", .category = .query },
     .{ .name = "projectHistory", .category = .query },
     .{ .name = "acceptedAttachment", .category = .query },
@@ -315,7 +315,6 @@ pub const task_port = [_]PortMethod{
     .{ .name = "finishSendInputOperation", .category = .other },
     .{ .name = "gateScheduledContinuation", .category = .other },
     .{ .name = "installInitialPersonalCatalog", .category = .other },
-    .{ .name = "markInitialCatalog", .category = .other },
     .{ .name = "markTerminalRunsBeforeEventDrain", .category = .other },
     .{ .name = "notePlanDues", .category = .other },
     .{ .name = "noteReviewedUserWaits", .category = .other },
@@ -614,7 +613,7 @@ test "Product ownership: every Control field is registered with its category (G6
     const stale = comptime staleEntries(Runtime, &control_fields);
     for (stale) |name| std.debug.print("registered Control field {s} is gone\n", .{name});
     try std.testing.expectEqual(@as(usize, 0), stale.len);
-    // Ratchet: lower it when a change moves one of these out.
+    // It only falls: lower it when a change moves one of these out.
     try std.testing.expectEqual(@as(usize, misplaced_control_fields), comptime misplacedCount(&control_fields));
 }
 

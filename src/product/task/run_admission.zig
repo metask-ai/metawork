@@ -1,5 +1,5 @@
 //! How a Task's Run or compaction is prepared, reserved and started
-//! (docs/plans/product-owner-architecture.md §5.1): the input it compiles,
+//! (docs/product-architecture.md §2.2): the input it compiles,
 //! the budget it checks and the record it reserves.
 
 const std = @import("std");
@@ -1142,7 +1142,7 @@ pub fn applyModelIntent(
 // ---------------------------------------------------------------- protocol
 
 // How a queued message, a continuation or an explicit command gets its Run
-// (docs/plans/product-owner-architecture.md §1.2, S3). Control executes the
+// (docs/product-architecture.md §1.1). Control executes the
 // needs; every transition of Task's state happens here, in `step` or
 // `settle`. An admission begins and ends inside one pass of the driver: it
 // holds nothing of another owner's between passes.
@@ -1222,6 +1222,10 @@ pub const Admission = struct {
     resources_lent: bool = false,
     /// The Skill step the last outcome asked for, taken by the next step.
     skill_action: ?Runtime.SkillPreparationAction = null,
+    /// The binding epoch the continuation's own Skill preparation finished
+    /// at. The Run admitted right after it, at the same epoch, takes the
+    /// catalog that preparation installed instead of preparing it again.
+    continuation_skills_epoch: ?u64 = null,
     /// A continuation's merged batch, owned.
     text: ?[]u8 = null,
     /// The Skill an explicit command names, borrowed for the command, and
@@ -1425,6 +1429,10 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
             }
         },
         .continuation_skills, .skills => {
+            if (admission.stage == .skills and admission.continuation_skills_epoch == admission.binding_epoch) {
+                finishSkills(admission);
+                continue;
+            }
             const action = admission.skill_action orelse self.advanceSkillPreparation(task_id, admission.binding_epoch, .inspect) catch |err| {
                 refuse(self, admission, err, out);
                 return null;
@@ -1532,7 +1540,10 @@ fn finishSkills(admission: *Admission) void {
     if (admission.stage == .skills) {
         admission.skill_scope = true;
         admission.stage = .mcp;
-    } else admission.stage = .continuation_mcp;
+    } else {
+        admission.continuation_skills_epoch = admission.binding_epoch;
+        admission.stage = .continuation_mcp;
+    }
 }
 
 /// Takes what Control did for the admission's need.
@@ -1807,7 +1818,7 @@ pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: 
         .run_resources => |result| if (result == .ready) out.effect(.release_run_resources),
         .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
         .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
-        // Neither holds anything to release.
-        .skills, .removal, .retirement => {},
+        // None holds anything to release: a catalog offer is lent.
+        .skills, .removal, .retirement, .initial_catalog => {},
     }
 }

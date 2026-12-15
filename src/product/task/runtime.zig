@@ -15,6 +15,7 @@ const task_create = @import("create.zig");
 const deletion_runtime = @import("deletion_runtime.zig");
 const task_session = @import("session.zig");
 const credential_retirement = @import("credential_retirement.zig");
+const initial_catalog = @import("initial_catalog.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
 const std = @import("std");
@@ -532,6 +533,9 @@ pub const Leaves = struct {
     /// Control's retirement pass: Task steps its retired credentials and
     /// nothing else.
     retirements: bool = false,
+    /// Control's initial-catalog pass: Task steps an Automatic Task's first
+    /// catalog and nothing else.
+    initial_catalogs: bool = false,
 };
 
 /// The approval lane: where an approval change's checkpoint exports, a
@@ -1269,6 +1273,7 @@ pub const Runtime = struct {
     /// What the explicit command's admission came to, for the command.
     command_result: ?run_admission.CommandResult = null,
     settled_effects: [8]protocol.LeafEffect = undefined,
+    initial_catalog_serial: u64 = 0,
     late_terminal_event_count: u64 = 0,
     recovery_poisoned: bool = false,
     /// Deterministic caller-path coverage without exhausting OS thread limits.
@@ -1718,7 +1723,7 @@ pub const Runtime = struct {
     }
 
     // ------------------------------------------------------------ protocol
-    // docs/plans/product-owner-architecture.md §1.2. Control's driver is the
+    // docs/product-architecture.md §1.1. Control's driver is the
     // only caller of `step` and `settle`.
 
     /// Every Task with input work that has not ended, waiting work
@@ -1793,6 +1798,7 @@ pub const Runtime = struct {
     pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
         if (leaves.deletions) return deletion_runtime.step(self, task_id, facts, leaves);
         if (leaves.retirements) return credential_retirement.step(self, task_id, facts);
+        if (leaves.initial_catalogs) return initial_catalog.step(self, task_id, facts);
         // A restore attempt's result settles only in the lifecycle pass.
         if (leaves.settle_restores != null) return recovery_runtime.attemptStep(self, task_id, facts);
         if (self.restore_command) |*command| if (command.admission.task_id == task_id)
@@ -1822,6 +1828,7 @@ pub const Runtime = struct {
         if (ticket.unit == .approval) return approval.settle(self, ticket, outcome, leaves);
         if (ticket.unit == .deletion) return deletion_runtime.settle(self, ticket, outcome, leaves);
         if (ticket.unit == .credential_retirement) return credential_retirement.settle(self, ticket, outcome, leaves);
+        if (ticket.unit == .initial_catalog) return initial_catalog.settle(self, ticket, outcome);
         var out: run_admission.Out = .{};
         const admission = run_admission.admissionFor(self, ticket.task_id);
         if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
@@ -2361,6 +2368,10 @@ pub const Runtime = struct {
 
     pub fn finishPermissionReview(self: *Runtime, identity: PermissionReviewIdentity, explanation: task_attachment.PermissionReviewState.Explanation) @typeInfo(@TypeOf(task_permission.finishPermissionReview)).@"fn".return_type.? {
         return task_permission.finishPermissionReview(self, identity, explanation);
+    }
+
+    pub fn failPermissionReviewPreparation(self: *Runtime, identity: PermissionReviewIdentity, failure: permission_review.PreparationFailure) bool {
+        return task_permission.failPermissionReviewPreparation(self, identity, failure);
     }
 
     pub fn acceptPermissionReview(
@@ -2923,11 +2934,6 @@ pub const Runtime = struct {
             task.runtime.hasAttachedSession() and task.runtime.pinnedCatalogConst() == null and
             task.initial_catalog_preparation == .uninitialized and
             task_policy.taskLifecycle(task) == .open and !task_policy.hasActiveOperation(task);
-    }
-
-    pub fn markInitialCatalog(self: *Runtime, task_id: u64, loading: bool) void {
-        const task = self.find(task_id) orelse return;
-        task.initial_catalog_preparation = if (loading) .loading else .unavailable;
     }
 
     pub const SkillPreparationResult = union(enum) { inspect, started: u64, restarted: u64, pending, stale, ready, unavailable };
@@ -9523,6 +9529,57 @@ test "Product ownership: a Metask message's reason by gate is pinned (S6 table)"
     var custom = testModelIntentTask();
     authority.metask_gate = .stop;
     try std.testing.expectEqual(@as(?SendInputReason, null), metaskInput(&custom, authority).blocker);
+}
+
+test "Task Run admission takes the catalog its continuation just prepared at the same binding epoch (S12)" {
+    // PR 2a record item 1: a continuation's Skill preparation installed the
+    // catalog, and the Run admitted right after it prepared it once more.
+    const Ignore = struct {
+        fn order(_: *anyopaque, _: u64) void {}
+        fn redact(_: []u8, _: []const u8) bool {
+            return false;
+        }
+        fn bytes(_: *anyopaque, _: usize) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    var context: u8 = 0;
+    const leaves: Leaves = .{
+        .operation = projection.effects(),
+        .redaction = .{ .context = &context, .redact_fn = Ignore.redact, .release_projection_bytes_fn = Ignore.bytes },
+        .workspace_order = .{ .context = &context, .manual = false, .recent_order = 0, .apply_fn = Ignore.order, .rollback_fn = Ignore.order },
+    };
+    const facts: protocol.TaskFacts = .{
+        .shutting_down = false,
+        .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+        .binding = .{ .installed_available = true },
+        .workspace = .available,
+        .history_blocked = false,
+        .checkpoint_detach_open = true,
+        .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+    };
+    const epoch = task_fixture.durable.binding_epoch;
+    const Row = struct { prepared: ?u64, asks: std.meta.Tag(protocol.Work) };
+    for ([_]Row{
+        // No continuation before it: the Run prepares its own catalog.
+        .{ .prepared = null, .asks = .prepare_skills },
+        // Its continuation prepared one at another binding: again.
+        .{ .prepared = epoch +% 1, .asks = .prepare_skills },
+        // At the same binding: on to MCP with that catalog.
+        .{ .prepared = epoch, .asks = .prepare_mcp_reference },
+    }) |row| {
+        errdefer std.debug.print("continuation prepared at {any}\n", .{row.prepared});
+        var admission: run_admission.Admission = .{ .task_id = 1, .origin = .command, .binding_epoch = epoch, .stage = .skills, .continuation_skills_epoch = row.prepared };
+        var out: run_admission.Out = .{};
+        const step = run_admission.admissionStep(&runtime, &admission, &facts, leaves, &out) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(row.asks, std.meta.activeTag(step.need.work));
+        // The Run's own scope releases the preparation's ticket either way.
+        try std.testing.expectEqual(row.asks == .prepare_mcp_reference, admission.skill_scope);
+    }
 }
 
 test "Task queue logs a message's waits as they change and nothing after its Run starts" {

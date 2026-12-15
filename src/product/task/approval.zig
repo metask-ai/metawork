@@ -1,4 +1,4 @@
-//! Task's approval change (docs/plans/product-owner-architecture.md §5.1):
+//! Task's approval change (docs/product-architecture.md §2.2):
 //! switching a Task's approval mode through its checkpoint exports, the
 //! confirmed write of the new mode, a live Run's permission update and the
 //! restore of the committed mode, and the approval lane those jobs share with
@@ -885,7 +885,7 @@ pub fn finishPermissionVerification(task: *task_state.Task) bool {
 pub const approval_steps_limit = @typeInfo(@FieldType(task_state.ApprovalChange, "phase")).@"enum".fields.len;
 
 // ---------------------------------------------------------------- protocol
-// The approval unit (docs/plans/product-owner-architecture.md §1.2, S5).
+// The approval unit (docs/product-architecture.md §1.1).
 // Control's approval pass reaps the lane (`reapApprovalJobs`), then lends
 // Task the lane and steps each Task with a change or a permission observation
 // to consume. Task moves the change on with its own leaves, asks the history
@@ -1009,7 +1009,7 @@ fn releaseOutcome(outcome: protocol.Outcome) protocol.Settled {
             },
             .committed, .failed, .writer_busy => {},
         },
-        .skills, .mcp, .binding, .run_resources, .restore_inputs, .removal, .retirement => unreachable,
+        .skills, .mcp, .binding, .run_resources, .restore_inputs, .removal, .retirement, .initial_catalog => unreachable,
     }
     return .{};
 }

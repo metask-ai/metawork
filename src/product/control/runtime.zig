@@ -15,6 +15,8 @@ const lifecycle_sync = @import("lifecycle.zig");
 const snapshot_view = @import("snapshot.zig");
 const schedule_bridge = @import("schedule_bridge.zig");
 const coordinator_ports = @import("coordinator_ports.zig");
+const control_files = @import("files.zig");
+const control_limits = @import("limits.zig");
 pub const HandoffAction = handoff.Action;
 pub const HandoffSource = struct { binding: u64, account: []const u8, referenced: []const u8, canonical: []const u8 };
 const lifecycle = @import("metawork_agent_contract");
@@ -30,6 +32,7 @@ const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
 const permission_job = @import("permission_job.zig");
+const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
 const file_change_io = @import("product_control_file_change_io");
@@ -157,9 +160,6 @@ pub const Error = view_plan.Error || view_cache.Error || task_runtime.RunError |
     AutomaticWorkspaceUnsupported,
 };
 
-const default_attachment_file_bytes: usize = 100_000_000;
-const default_attachment_count: usize = product_attachment.max_files_per_message;
-
 fn pendingAgentEvents(context: *anyopaque, session_id: u64, through: ?u64) usize {
     const runtime: *lifecycle.RuntimePort = @ptrCast(@alignCast(context));
     return runtime.pendingEventCountThrough(session_id, through);
@@ -168,8 +168,7 @@ fn pendingAgentEvents(context: *anyopaque, session_id: u64, through: ?u64) usize
 /// What a restore refusal becomes when the user, or a queued message on the
 /// user's behalf, asked for the restore.
 
-// Today's dispositions, pinned in S0 (docs/plans/product-owner-architecture.md
-// §4.2) and since PR 2a answered by Task's `dispose`. A row that changes is an
+// Today's dispositions, pinned in S0 of the Product owner refactor and since PR 2a answered by Task's `dispose`. A row that changes is an
 // intended behavior change and is listed in the PR that changes it.
 const task_policy_testing = product_task.testing.policy_module;
 const input_admission_dispositions = struct {
@@ -328,8 +327,8 @@ test "Product ownership: restore refusal dispositions by caller are pinned (S0 t
 
 // What each consumer answers for one Account sample and the Models answer for
 // the account it follows, pinned before PR 3 (S6) moves the Metask facts and
-// the binding plan into their owners (docs/plans/product-owner-architecture.md
-// §2.3, common issue 2). A row that changes is an intended behavior change and
+// the binding plan into their owners (docs/product-architecture.md
+// §1.2). A row that changes is an intended behavior change and
 // is listed in that PR. A Task message's reason is Task's own table
 // ("Product ownership: a Metask message's reason by gate ...").
 const metask_gate_dispositions = struct {
@@ -694,116 +693,50 @@ test "Product ownership: a Scheduled binding by Models' source facts is pinned (
     }
 }
 
-pub fn persistenceLimits(limits: Limits, workspace_slots: usize) task_persistence.Limits {
-    return .{
-        .max_workspaces = @max(workspace_slots, std.math.maxInt(u32)),
-        .max_tasks = std.math.maxInt(u32),
-        .max_runs_per_task = std.math.maxInt(u32),
-        .max_pending_inputs_per_task = limits.max_pending_inputs_per_task,
-        .max_compacts_per_task = std.math.maxInt(u32),
-        .max_commentary_segments_per_run = limits.max_commentary_segments_per_run,
-        .max_file_refs_per_tool = limits.max_file_refs_per_tool,
-        .max_file_changes_per_run = limits.max_file_changes_per_run,
-        .max_ui_history_per_task = std.math.maxInt(u32),
-        .max_workspace_bytes = limits.max_workspace_bytes,
-        .max_task_title_bytes = limits.max_task_title_bytes,
-        .max_user_message_bytes = limits.max_user_message_bytes,
-        .max_attachments_per_run = limits.max_attachments_per_draft,
-        .max_assistant_message_bytes = limits.max_assistant_message_bytes,
-        .max_tool_field_bytes = limits.max_tool_field_bytes,
-        .max_file_ref_field_bytes = limits.max_file_ref_field_bytes,
-        .max_file_change_field_bytes = limits.max_file_change_field_bytes,
-        .max_file_change_diff_bytes = limits.max_file_change_diff_bytes,
-        .max_execution_model_bytes = models_contract.Limits.model_id_bytes,
-        .max_terminal_diagnostic_bytes = limits.max_terminal_diagnostic_bytes,
-    };
-}
-
-pub const Limits = struct {
-    worker_count: usize = 4,
-    queue_capacity: usize = 16,
-    max_events_per_drain: usize = 64,
-    max_event_drain_ns: u64 = 8 * std.time.ns_per_ms,
-    max_tasks: usize = 50,
-    max_workspace_list_bytes: usize = view_cache.blockByteLimit(.workspaces),
-    max_scheduled_tasks: usize = 16,
-    max_skill_assets: usize = 256,
-    max_runs_per_task: usize = 16,
-    max_pending_inputs_per_task: usize = 64,
-    /// Transitions the Task driver takes for one Task in one pass before it
-    /// moves on and asks for another wake (an admission under way always
-    /// finishes first). The queue's own bound before the protocol.
-    max_task_steps_per_pass: usize = 65,
-    max_compacts_per_task: usize = 16,
-    max_commentary_segments_per_run: usize = 256,
-    // Must contain the maximum structural projection (every Task/Run/Compact
-    // at capacity, including their eager terminal diagnostics) plus one full
-    // assistant message; the budget test binds this floor exactly.
-    max_projection_bytes: usize = 1536 * 1024,
-    max_history_bytes: ?usize = null,
-    max_workspace_bytes: usize = 16 * 1024,
-    max_catalog_projection_bytes: usize = 64 * 1024,
-    max_scheduled_task_projection_bytes: usize = 256 * 1024,
-    max_catalog_skills: usize = 128,
-    max_catalog_issues: usize = 128,
-    max_skill_arguments: usize = 64,
-    max_task_title_bytes: usize = 512,
-    max_user_message_bytes: usize = 256 * 1024,
-    max_attachments_per_draft: usize = default_attachment_count,
-    max_attachment_display_name_bytes: usize = 512,
-    max_attachment_file_bytes: usize = default_attachment_file_bytes,
-    max_staged_attachment_bytes: usize = default_attachment_count * default_attachment_file_bytes,
-    max_assistant_message_bytes: usize = 256 * 1024,
-    max_tool_field_bytes: usize = 256 * 1024,
-    max_file_refs_per_tool: usize = 32,
-    max_file_ref_field_bytes: usize = 8192,
-    max_file_changes_per_run: usize = 256,
-    max_file_change_field_bytes: usize = 4096,
-    max_file_change_diff_bytes: usize = 256 * 1024,
-    max_file_preview_bytes: usize = 256 * 1024,
-    max_file_preview_line_bytes: usize = 8192,
-    max_file_preview_lines: usize = 5000,
-    max_pending_ui_json_bytes: usize = 256 * 1024,
-    max_pending_ui_requests: usize = 4,
-    max_ui_history_per_task: usize = 8,
-    max_terminal_diagnostic_bytes: usize = 512,
-    // Full internal projection includes catalogs for all registered directories.
-    // Scoped Bridge views retain their independently enforced transport bounds.
-    max_snapshot_bytes: usize = 72 * 1024 * 1024,
-};
-
-// Single Runtime-owned production source. Agent validates these product
-// limits against the official ABI ceilings at the dependency boundary.
-pub const durable_budget: lifecycle.SessionOpenOptions.DurableBudget = .{
-    .hard_bytes = 64 * 1024 * 1024,
-    .soft_bytes = 36 * 1024 * 1024,
-    .input_cap_bytes = 8 * 1024 * 1024,
-    .provider_request_cap_bytes = 18 * 1024 * 1024,
-    .provider_result_cap_bytes = 4 * 1024 * 1024,
-    .tool_result_cap_bytes = 2 * 1024 * 1024,
-    .mcp_result_cap_bytes = 2 * 1024 * 1024,
-    .audit_reserve_bytes = 4096,
-    .terminal_reserve_bytes = 1024,
-};
-
-pub const checkpoint_export_limits: lifecycle.CheckpointLimits = .{
-    .hard_bytes = durable_budget.hard_bytes,
-    .max_section_bytes = durable_budget.hard_bytes,
-    // Core Read stores the complete image JSON as one checkpoint string.
-    .max_string_bytes = std.base64.standard.Encoder.calcSize(lifecycle.multimodal_input_limits.max_image_raw_bytes) + 64 * 1024,
-    .max_messages = 4096,
-    .max_blocks_per_message = 256,
-    .chunk_bytes = 256 * 1024,
-};
-
-test "the durable budget, checkpoint envelope and transient provider ceiling agree" {
-    try std.testing.expectEqual(18 * 1024 * 1024, durable_budget.provider_request_cap_bytes);
-    try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.hard_bytes);
-    try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.max_section_bytes);
-    try std.testing.expect(durable_budget.soft_bytes < durable_budget.hard_bytes - durable_budget.provider_request_cap_bytes - durable_budget.provider_result_cap_bytes);
-    try std.testing.expect(16 * 1024 * 1024 < durable_budget.provider_request_cap_bytes);
-    try std.testing.expect(durable_budget.provider_request_cap_bytes < 20_000_000);
-}
+// Limits, durable budgets and the snapshot budget live in limits.zig.
+const default_attachment_file_bytes = control_limits.default_attachment_file_bytes;
+const default_attachment_count = control_limits.default_attachment_count;
+pub const persistenceLimits = control_limits.persistenceLimits;
+pub const Limits = control_limits.Limits;
+pub const durable_budget = control_limits.durable_budget;
+pub const checkpoint_export_limits = control_limits.checkpoint_export_limits;
+const json_string_expansion = control_limits.json_string_expansion;
+const root_snapshot_overhead = control_limits.root_snapshot_overhead;
+const account_snapshot_text_bytes = control_limits.account_snapshot_text_bytes;
+const custom_provider_snapshot_text_bytes = control_limits.custom_provider_snapshot_text_bytes;
+const account_snapshot_overhead = control_limits.account_snapshot_overhead;
+const model_metadata_snapshot_bytes = control_limits.model_metadata_snapshot_bytes;
+const custom_provider_snapshot_overhead = control_limits.custom_provider_snapshot_overhead;
+const task_snapshot_overhead = control_limits.task_snapshot_overhead;
+const scheduled_task_snapshot_overhead = control_limits.scheduled_task_snapshot_overhead;
+const skill_snapshot_structure = control_limits.skill_snapshot_structure;
+const run_snapshot_overhead = control_limits.run_snapshot_overhead;
+const commentary_segment_snapshot_overhead = control_limits.commentary_segment_snapshot_overhead;
+const compact_snapshot_overhead = control_limits.compact_snapshot_overhead;
+const catalog_snapshot_overhead = control_limits.catalog_snapshot_overhead;
+const catalog_skill_snapshot_overhead = control_limits.catalog_skill_snapshot_overhead;
+const catalog_argument_snapshot_overhead = control_limits.catalog_argument_snapshot_overhead;
+const catalog_issue_snapshot_overhead = control_limits.catalog_issue_snapshot_overhead;
+const tool_log_snapshot_overhead = control_limits.tool_log_snapshot_overhead;
+const tool_snapshot_overhead = control_limits.tool_snapshot_overhead;
+const file_change_collection_snapshot_overhead = control_limits.file_change_collection_snapshot_overhead;
+const file_change_record_snapshot_overhead = control_limits.file_change_record_snapshot_overhead;
+const file_change_min_display_path_bytes = control_limits.file_change_min_display_path_bytes;
+const file_change_id_min_bytes = control_limits.file_change_id_min_bytes;
+const file_change_id_next_bytes = control_limits.file_change_id_next_bytes;
+const file_change_id_remaining_bytes = control_limits.file_change_id_remaining_bytes;
+const one_digit_positive_values = control_limits.one_digit_positive_values;
+const two_digit_positive_values = control_limits.two_digit_positive_values;
+const file_change_min_id_capacity = control_limits.file_change_min_id_capacity;
+const file_change_next_id_capacity = control_limits.file_change_next_id_capacity;
+const pending_ui_snapshot_overhead = control_limits.pending_ui_snapshot_overhead;
+const ui_record_detail_capacity = control_limits.ui_record_detail_capacity;
+const ui_record_snapshot_overhead = control_limits.ui_record_snapshot_overhead;
+const catalogSnapshotLimits = control_limits.catalogSnapshotLimits;
+const accountFileChangeSnapshotTier = control_limits.accountFileChangeSnapshotTier;
+const fileChangeSnapshotAdditionalBytes = control_limits.fileChangeSnapshotAdditionalBytes;
+const pendingUiSnapshotBytes = control_limits.pendingUiSnapshotBytes;
+const admittedSnapshotBudgetBytes = control_limits.admittedSnapshotBudgetBytes;
 
 pub const Protocol = product_task.Protocol;
 pub const PermissionProfile = product_task.PermissionProfile;
@@ -1118,73 +1051,6 @@ pub const RunNotificationKind = task_runtime.RunNotificationKind;
 pub const RunNotification = task_runtime.RunNotification;
 pub const RunNotifier = task_runtime.RunNotifier;
 
-const json_string_expansion: usize = 6;
-// A pending request's raw JSON already contains the escaped arguments string.
-// The snapshot retains arguments. Its bounded readable presentation shares the
-// fixed overhead allowance; oversized summaries use the visible-args fallback.
-const root_snapshot_overhead: usize = 1024;
-const account_snapshot_text_bytes: usize =
-    account_contract.Limits.account_id_bytes +
-    account_contract.Limits.display_name_bytes +
-    4 * account_contract.Limits.safe_diagnostic_bytes +
-    12 * account_contract.Limits.decimal_bytes +
-    (2 + account_contract.Limits.usage_history_days) *
-        account_contract.Limits.calendar_date_bytes +
-    account_contract.Limits.usage_history_days * 6 *
-        account_contract.Limits.decimal_bytes;
-const custom_provider_snapshot_text_bytes: usize =
-    models_contract.Limits.custom_provider_entries *
-    (models_contract.Limits.instance_id_bytes +
-        models_contract.Limits.display_name_bytes +
-        models_contract.Limits.base_url_bytes +
-        models_contract.Limits.model_id_bytes +
-        models_contract.Limits.custom_provider_model_entries *
-            (models_contract.Limits.model_id_bytes +
-                models_contract.Limits.model_display_name_bytes));
-const account_snapshot_overhead: usize = 1024 +
-    account_contract.Limits.usage_history_days * 192;
-const model_metadata_snapshot_bytes: usize = 1024;
-const custom_provider_snapshot_overhead: usize = 1024 +
-    models_contract.Limits.custom_provider_entries * 256;
-const task_snapshot_overhead: usize = 1024;
-const scheduled_task_snapshot_overhead: usize = 1024;
-const skill_snapshot_structure = skill_runtime.Runtime.snapshotStructureBounds();
-// Output identities, decimal sizes and object syntax are fixed overhead;
-// locator bytes already belong to the globally bounded text projection.
-const run_snapshot_overhead: usize = 1024 + 128 * lifecycle.max_file_deliveries_per_run;
-const commentary_segment_snapshot_overhead: usize = 3;
-const compact_snapshot_overhead: usize = 512;
-const catalog_snapshot_overhead: usize = 256;
-const catalog_skill_snapshot_overhead = skill_snapshot_structure.catalog_skill;
-const catalog_argument_snapshot_overhead = skill_snapshot_structure.argument;
-const catalog_issue_snapshot_overhead: usize = 128;
-/// Keys, decimal count and revision of a Run's Tool summary.
-const tool_log_snapshot_overhead: usize = 128;
-/// Non-text JSON of one Tool page entry: keys, flags, order and elapsed time.
-const tool_snapshot_overhead: usize = 512;
-// writeFileChanges emits at most this much non-projected JSON per collection
-// and record. The global projection allowance below already pays six bytes for
-// every retained text byte, so the record allowance only adds structure after
-// removing that deliberate overestimate for the canonical ASCII product id.
-const file_change_collection_snapshot_overhead: usize = 64;
-const file_change_record_snapshot_overhead: usize = 251;
-const file_change_min_display_path_bytes: usize = 1;
-const file_change_id_min_bytes: usize = "change-1-1-1".len;
-const file_change_id_next_bytes: usize = file_change_id_min_bytes + 1;
-const file_change_id_remaining_bytes: usize = file_change_id_next_bytes + 1;
-const one_digit_positive_values: usize = 9;
-const two_digit_positive_values: usize = 90;
-const file_change_min_id_capacity: usize =
-    one_digit_positive_values * one_digit_positive_values * one_digit_positive_values;
-const file_change_next_id_capacity: usize =
-    3 * two_digit_positive_values * one_digit_positive_values * one_digit_positive_values;
-const pending_ui_snapshot_overhead: usize = 8 * 1024;
-comptime {
-    if (product_task.max_permission_presentation_bytes > pending_ui_snapshot_overhead / 2)
-        @compileError("readable permission presentation exceeds its snapshot allowance");
-}
-const ui_record_detail_capacity = if (builtin.is_test) task_test_state.ui_record_detail_capacity else 0;
-const ui_record_snapshot_overhead: usize = 1024;
 const tool_route_digest_bytes = if (builtin.is_test) task_test_state.tool_route_digest_bytes else 0;
 const ToolState = if (builtin.is_test) task_test_state.ToolState else void;
 const RunPhase = if (builtin.is_test) task_test_state.RunPhase else void;
@@ -1592,11 +1458,11 @@ fn formatFileReferenceId(
     ) catch unreachable;
 }
 
-const PathPlatform = enum {
+pub const PathPlatform = enum {
     windows,
     posix,
 
-    const host: PathPlatform = if (builtin.os.tag == .windows) .windows else .posix;
+    pub const host: PathPlatform = if (builtin.os.tag == .windows) .windows else .posix;
 
     fn separates(self: PathPlatform, byte: u8) bool {
         return byte == '/' or (self == .windows and byte == '\\');
@@ -1614,7 +1480,7 @@ const PathPlatform = enum {
 /// backslash is a character of a name. Nor does it say that it leaves out `.`
 /// and repeated separators, which change nothing about where the path leads.
 /// `..` stays in it: whether the path may be used at all is asked after.
-fn referenceRelativePath(
+pub fn referenceRelativePath(
     platform: PathPlatform,
     root: []const u8,
     locator: union(enum) { relative: []const u8, absolute: []const u8 },
@@ -1718,7 +1584,7 @@ pub const FileActionState = file_action.State;
 pub const FileActionResult = struct { completion_id: u64, state: FileActionState, committed: bool = false };
 pub const FileActionSink = struct { context: *anyopaque, request_active_fn: *const fn (*anyopaque, u64) bool, complete_fn: *const fn (*anyopaque, FileActionResult) void };
 
-fn fileActionAuthorityState(err: file_target.Error) FileActionState {
+pub fn fileActionAuthorityState(err: file_target.Error) FileActionState {
     return switch (err) {
         error.UnknownFile => .missing,
         error.RestrictedFile, error.UnsupportedFile => .restricted,
@@ -1729,7 +1595,7 @@ fn fileActionAuthorityState(err: file_target.Error) FileActionState {
 
 pub const FilePreviewState = file_preview.State;
 
-fn filePreviewAuthorityState(err: file_target.Error) FilePreviewState {
+pub fn filePreviewAuthorityState(err: file_target.Error) FilePreviewState {
     return switch (err) {
         error.ShuttingDown, error.StaleSecurityEpoch => .failed,
         error.UnknownFile => .missing,
@@ -1746,7 +1612,7 @@ pub const tool_page_source_bytes: usize = 256 * 1024;
 pub const DirectoryEntry = file_preview.DirectoryEntry;
 pub const file_preview_chunk_bytes = file_preview.media_chunk_bytes;
 pub const max_file_preview_media = file_preview.max_media_slots;
-const file_preview_scan_bytes = 256 * 1024;
+pub const file_preview_scan_bytes = 256 * 1024;
 
 /// Callback-scoped safe projection. `content` has already passed current
 /// authority and known-credential redaction and must not be retained by the
@@ -1991,8 +1857,6 @@ pub const Runtime = struct {
     /// The Office Python component's state. Application's installer runs
     /// the jobs it starts and reports back through `officeComponentManagement`.
     office_python: office_component.Runtime = .{},
-    /// When the current installation began, for the state log.
-    office_python_started_ms: ?u64 = null,
     /// Application's port to the component's jobs; null until Application
     /// attaches its installer, and while it has none.
     office_jobs: ?office_component.Jobs = null,
@@ -2090,7 +1954,6 @@ pub const Runtime = struct {
     account_unauthorized: ?account_contract.UnauthorizedReport = null,
     file_delivery_preparation: ?control_ports.FileDeliveryPreparation = null,
     file_actions: file_action.Lane = .{},
-    reference_inputs: [product_attachment.record_capacity]?ReferenceInput = @splat(null),
     file_effects: ?control_ports.FileEffects = null,
     file_save: ?control_ports.FileSave = null,
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
@@ -2450,87 +2313,75 @@ pub const Runtime = struct {
         return control;
     }
 
-    /// The one place a Workspace file's identity becomes a location: bounded
-    /// identity and authority work on the main thread, no file effect. The
-    /// result borrows Product state and `scratch`. A caller that waits keeps
-    /// its own copy and resolves the same target again before any effect.
-    fn resolveFileTarget(self: *const Runtime, target: FileTarget, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
-        try self.requireFileAuthority();
-        const location = switch (target) {
-            .reference => |value| try self.referenceLocation(value, scratch),
-            .output => |value| try self.outputLocation(value),
-            .workspace => |value| try self.workspaceLocation(value, false),
-        };
-        try self.requireFileLocation(location);
-        return location;
-    }
-
-    /// The directory listing's half of the same rule. The root itself is a
-    /// valid directory, and never a valid file.
-    fn resolveDirectory(self: *const Runtime, target: FileTarget.Workspace) file_target.Error!file_target.Location {
-        try self.requireFileAuthority();
-        const location = try self.workspaceLocation(target, true);
-        try self.requireFileLocation(location);
-        return location;
-    }
-
-    fn requireFileAuthority(self: *const Runtime) file_target.Error!void {
-        if (self.shutting_down) return error.ShuttingDown;
-        if (self.projection_security_epoch == 0) return error.StaleSecurityEpoch;
-    }
-
-    fn requireFileLocation(self: *const Runtime, location: file_target.Location) file_target.Error!void {
-        if (!self.workspace.filePreviewAuthorized(location.workspace_id, location.workspace_epoch, location.root) or
-            self.containsKnownCredential(location.relative) or self.containsKnownCredential(location.root))
-            return error.RestrictedFile;
-    }
-
-    fn referenceLocation(self: *const Runtime, target: FileTarget.Reference, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
-        const reference = self.task_runtime.fileReference(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
-        if (reference.generated_video and reference.locator_kind != .workspace_path) return error.UnsupportedFile;
-        const relative = referenceRelativePath(.host, reference.workspace_root, switch (reference.locator_kind) {
-            .workspace_path => .{ .relative = reference.locator },
-            .absolute_path => .{ .absolute = reference.locator },
-            .uri => return error.UnsupportedFile,
-        }, scratch) orelse return error.RestrictedFile;
-        if (!file_preview.validWorkspacePath(relative, false)) return error.RestrictedFile;
-        return .{
-            .workspace_id = reference.workspace_id,
-            .workspace_epoch = reference.workspace_epoch,
-            .root = reference.workspace_root,
-            .relative = relative,
-            .generated_video = reference.generated_video,
-        };
-    }
-
-    fn outputLocation(self: *const Runtime, target: FileTarget.Output) file_target.Error!file_target.Location {
-        const reference = self.task_runtime.outputFileReference(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
-        if (reference.redacted) return error.RestrictedFile;
-        // Persisted/projection bytes must still be a valid delivery locator.
-        _ = lifecycle.FileDeliveryReceipt.init(reference.id, reference.locator, reference.size_bytes, reference.sha256) catch
-            return error.RestrictedFile;
-        return .{
-            .workspace_id = reference.workspace_id,
-            .workspace_epoch = reference.workspace_epoch,
-            .root = reference.workspace_root,
-            .relative = reference.locator,
-            .delivered = .{ .size_bytes = reference.size_bytes, .sha256 = reference.sha256 },
-        };
-    }
-
-    fn workspaceLocation(self: *const Runtime, target: FileTarget.Workspace, allow_root: bool) file_target.Error!file_target.Location {
-        if (target.task_id == 0) return error.RestrictedFile;
-        const binding = self.workspace.binding(target.workspace_id) orelse return error.UnknownFile;
-        if (binding.epoch != target.workspace_epoch or
-            !self.task_runtime.workspaceFileTaskMatches(target.task_id, target.workspace_id) or
-            !file_preview.validWorkspacePath(target.path, allow_root)) return error.RestrictedFile;
-        return .{
-            .workspace_id = target.workspace_id,
-            .workspace_epoch = binding.epoch,
-            .root = binding.canonical_root,
-            .relative = target.path,
-        };
-    }
+    // File identity, actions, preview, file-change diffs and attachment
+    // references: control/files.zig (docs/product-architecture.md §1.2).
+    const resolveFileTarget = control_files.resolveFileTarget;
+    const resolveDirectory = control_files.resolveDirectory;
+    const requireFileAuthority = control_files.requireFileAuthority;
+    const requireFileLocation = control_files.requireFileLocation;
+    const referenceLocation = control_files.referenceLocation;
+    const outputLocation = control_files.outputLocation;
+    const workspaceLocation = control_files.workspaceLocation;
+    pub const beginFileAction = control_files.beginFileAction;
+    const registrationLocation = control_files.registrationLocation;
+    pub const beginOutputRegistration = control_files.beginOutputRegistration;
+    const revalidateFileAction = control_files.revalidateFileAction;
+    const revalidateFileLocation = control_files.revalidateFileLocation;
+    const queueFileAction = control_files.queueFileAction;
+    const registerInspectedOutput = control_files.registerInspectedOutput;
+    pub const requestFileSave = control_files.requestFileSave;
+    pub const cancelFileSaveDialog = control_files.cancelFileSaveDialog;
+    pub const borrowFileSaveSource = control_files.borrowFileSaveSource;
+    pub const completeFileSave = control_files.completeFileSave;
+    pub const cancelFileAction = control_files.cancelFileAction;
+    pub const hasFileActions = control_files.hasFileActions;
+    pub const drainFileActions = control_files.drainFileActions;
+    pub const fileSaveCommitted = control_files.fileSaveCommitted;
+    pub const setFileSave = control_files.setFileSave;
+    pub const setFileEffects = control_files.setFileEffects;
+    pub const shutdownFileActions = control_files.shutdownFileActions;
+    pub const prepareAttachmentAdd = control_files.prepareAttachmentAdd;
+    pub const cancelAttachmentPreparation = control_files.cancelAttachmentPreparation;
+    pub const beginAttachmentStaging = control_files.beginAttachmentStaging;
+    pub const beginPreparedAttachmentStaging = control_files.beginPreparedAttachmentStaging;
+    pub const beginAttachmentReference = control_files.beginAttachmentReference;
+    const referencedFilePresent = control_files.referencedFilePresent;
+    const openReferenceSource = control_files.openReferenceSource;
+    pub const beginPreparedAttachmentBytes = control_files.beginPreparedAttachmentBytes;
+    pub const appendAttachmentBytes = control_files.appendAttachmentBytes;
+    pub const finishAttachmentBytes = control_files.finishAttachmentBytes;
+    pub const cancelAttachmentStaging = control_files.cancelAttachmentStaging;
+    pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
+    pub const beginFilePreview = control_files.beginFilePreview;
+    pub const beginFileDescription = control_files.beginFileDescription;
+    pub const beginDirectory = control_files.beginDirectory;
+    const queueFilePreview = control_files.queueFilePreview;
+    const attachmentReferenceCurrent = control_files.attachmentReferenceCurrent;
+    const attachmentOriginalAuthority = control_files.attachmentOriginalAuthority;
+    const taskAttachmentOriginalAuthority = control_files.taskAttachmentOriginalAuthority;
+    pub const mediaThumbnail = control_files.mediaThumbnail;
+    pub const beginMediaPreview = control_files.beginMediaPreview;
+    const acceptedAttachmentMedia = control_files.acceptedAttachmentMedia;
+    const mediaUnavailableState = control_files.mediaUnavailableState;
+    const workspacePathHasCredential = control_files.workspacePathHasCredential;
+    const filePreviewAuthority = control_files.filePreviewAuthority;
+    pub const drainFilePreviewCompletions = control_files.drainFilePreviewCompletions;
+    const filePreviewCredentialOverlap = control_files.filePreviewCredentialOverlap;
+    pub const releaseFilePreview = control_files.releaseFilePreview;
+    pub const readFilePreviewMedia = control_files.readFilePreviewMedia;
+    pub const hasFilePreviews = control_files.hasFilePreviews;
+    pub const hasFilePreviewMedia = control_files.hasFilePreviewMedia;
+    const enqueueFileChangeDiff = control_files.enqueueFileChangeDiff;
+    pub const beginFileChangeDiff = control_files.beginFileChangeDiff;
+    pub const drainFileChangeCompletions = control_files.drainFileChangeCompletions;
+    const sanitizeFilePreviewInto = control_files.sanitizeFilePreviewInto;
+    const filePreviewCredentialSafeCutoff = control_files.filePreviewCredentialSafeCutoff;
+    const knownCredentialMayContinueAtCodepoint = control_files.knownCredentialMayContinueAtCodepoint;
+    pub const FileActionAdmission = control_files.FileActionAdmission;
+    pub const FilePreviewAdmission = control_files.FilePreviewAdmission;
+    const ReferenceInput = control_files.ReferenceInput;
+    pub const ReferenceTarget = control_files.ReferenceTarget;
+    const PreviewProjection = control_files.PreviewProjection;
 
     fn workspaceStorage(self: *Runtime) product_workspace.Storage {
         return .{
@@ -2540,1088 +2391,6 @@ pub const Runtime = struct {
             .free_fn = freeWorkspaceStorage,
             .redact_fn = redactWorkspaceStorage,
         };
-    }
-
-    pub const FileActionAdmission = union(enum) { choosing, queued, immediate: FileActionState };
-
-    /// Main-loop admission only: no file I/O. The operation keeps an owned copy
-    /// of what the target resolved to, and nothing else.
-    pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, action: FileAction) FileActionAdmission {
-        if (self.shutting_down or self.file_actions.stopping) return .{ .immediate = .failed };
-        if (!action.accepts(target)) return .{ .immediate = .restricted };
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = self.resolveFileTarget(target, &scratch) catch |err|
-            return .{ .immediate = fileActionAuthorityState(err) };
-        if (action == .open) {
-            const effects = self.file_effects orelse return .{ .immediate = .unavailable };
-            if (effects.open_kind_fn(effects.context, location.relative) == null) return .{ .immediate = .open_unsupported };
-        }
-        var input = file_action.Input.init(self.allocator, .{ .file = .{ .target = target, .action = action } }, location, self.projection_security_epoch) catch
-            return .{ .immediate = .failed };
-        var input_owned = true;
-        defer if (input_owned) input.deinit();
-        if (action == .save) {
-            const save = self.file_save orelse return .{ .immediate = .unavailable };
-            save.validate_path_fn(location.relative) catch return .{ .immediate = .restricted };
-            var total: usize = 0;
-            for (self.pending_file_saves) |pending| if (pending != null) {
-                total += 1;
-            };
-            for (self.file_actions.jobs) |job| if (job != null) {
-                total += 1;
-            };
-            if (total >= file_action.max_in_flight) return .{ .immediate = .busy };
-            for (&self.pending_file_saves) |*slot| if (slot.* == null) {
-                slot.* = .{ .id = completion_id, .input = input };
-                input_owned = false;
-                return .choosing;
-            };
-            return .{ .immediate = .busy };
-        }
-        const result = self.queueFileAction(completion_id, input);
-        if (result == .queued) input_owned = false;
-        return result;
-    }
-
-    fn registrationLocation(self: *const Runtime, registration: file_action.Subject.Registration) file_target.Error!file_target.Location {
-        try self.requireFileAuthority();
-        const reference = self.task_runtime.outputRegistrationReference(registration.task_id, registration.run_id, registration.change_id) orelse return error.RestrictedFile;
-        const preparation = self.file_delivery_preparation orelse return error.RestrictedFile;
-        const validate_path = preparation.validate_path_fn orelse return error.RestrictedFile;
-        validate_path(reference.locator) catch return error.RestrictedFile;
-        const location: file_target.Location = .{
-            .workspace_id = reference.workspace_id,
-            .workspace_epoch = reference.workspace_epoch,
-            .root = reference.workspace_root,
-            .relative = reference.locator,
-        };
-        try self.requireFileLocation(location);
-        return location;
-    }
-
-    pub fn beginOutputRegistration(self: *Runtime, completion_id: u64, task_id: u64, run_id: u64, change_id: []const u8) FileActionAdmission {
-        if (self.history_writer.requiredBlocked()) return .{ .immediate = .busy };
-        const registration: file_action.Subject.Registration = .{ .task_id = task_id, .run_id = run_id, .change_id = change_id };
-        const location = self.registrationLocation(registration) catch |err|
-            return .{ .immediate = fileActionAuthorityState(err) };
-        var input = file_action.Input.init(self.allocator, .{ .registration = registration }, location, self.projection_security_epoch) catch
-            return .{ .immediate = .failed };
-        const result = self.queueFileAction(completion_id, input);
-        if (result != .queued) input.deinit();
-        return result;
-    }
-
-    /// Runs again after the worker, before any result becomes usable: the same
-    /// subject must still resolve to exactly what was admitted. What the worker
-    /// proved about the file is a separate fact; neither authorizes alone.
-    fn revalidateFileAction(self: *const Runtime, input: *const file_action.Input) file_target.Error!void {
-        if (input.security_epoch == 0 or input.security_epoch != self.projection_security_epoch)
-            return error.StaleSecurityEpoch;
-        try self.revalidateFileLocation(input);
-    }
-
-    /// The location half of that check, judged with today's authorization and
-    /// known credentials: the subject still resolves to exactly the location
-    /// it was admitted at.
-    fn revalidateFileLocation(self: *const Runtime, input: *const file_action.Input) file_target.Error!void {
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const current = switch (input.subject) {
-            .file => |value| try self.resolveFileTarget(value.target, &scratch),
-            .registration => |value| try self.registrationLocation(value),
-        };
-        if (!current.eql(input.location)) return error.RestrictedFile;
-    }
-
-    fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.Input) FileActionAdmission {
-        const effect: ?control_ports.FileEffect = switch (input.subject) {
-            .registration => null,
-            .file => |value| switch (value.action) {
-                .check => null,
-                .open => .open,
-                .reveal => .reveal,
-                .copy_path => .copy_path,
-                .check_current => .locate,
-                .save => unreachable,
-            },
-        };
-        var work: file_action.Work = if (effect) |kind| prepared: {
-            const effects = self.file_effects orelse return .{ .immediate = .unavailable };
-            break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, input.location.relative, kind) catch |err|
-                return .{ .immediate = file_action.effectFailure(err) } };
-        } else prepared: {
-            const preparation = self.file_delivery_preparation orelse return .{ .immediate = .unavailable };
-            const workspace = self.workspace.recoveryBinding(input.location.workspace_id) orelse unreachable;
-            break :prepared .{ .inspect = preparation.prepare(workspace) orelse return .{ .immediate = .unavailable } };
-        };
-        var work_owned = true;
-        defer if (work_owned) work.deinit();
-        self.revalidateFileAction(&input) catch |err| return .{ .immediate = fileActionAuthorityState(err) };
-        self.file_actions.begin(self.io, self.allocator, .{
-            .context = self.change_notifier.context,
-            .wake_fn = self.change_notifier.wake,
-        }, completion_id, input, work) catch |err|
-            return .{ .immediate = if (err == error.Capacity) .busy else .failed };
-        work_owned = false;
-        return .queued;
-    }
-
-    fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, inspected: file_target.Delivered) FileActionState {
-        if (self.history_writer.requiredBlocked()) return .busy;
-        self.revalidateFileAction(input) catch |err| return fileActionAuthorityState(err);
-        const target = input.subject.registration;
-        var id: [16]u8 = undefined;
-        std.Io.randomSecure(self.io, &id) catch return .failed;
-        const receipt = lifecycle.FileDeliveryReceipt.init(id, input.location.relative, inspected.size_bytes, inspected.sha256) catch return .restricted;
-        const added = self.task_runtime.addUserOutput(target.task_id, target.run_id, &receipt, self.taskEventEffects()) catch |err|
-            return if (err == error.ToolCapacity) .busy else .failed;
-        if (!added and self.history_writer.health == .ready) return .registered;
-        self.history_writer.commitIfConfigured(.required) catch |err| {
-            if (added and err != error.TaskPersistenceOutcomeUnknown) {
-                self.task_runtime.discardUserOutput(target.task_id, target.run_id, id);
-            }
-            self.bumpRevision();
-            _ = self.change_notifier.notify();
-            return if (err == error.TaskBusy) .busy else .failed;
-        };
-        if (added) {
-            self.bumpRevision();
-            _ = self.change_notifier.notify();
-        }
-        return .registered;
-    }
-
-    pub fn requestFileSave(self: *Runtime, id: u64, parent: u64, completion: *const FileSavePort.Completion) !u64 {
-        const source = try self.borrowFileSaveSource(id);
-        const port = self.file_save orelse return error.UnsupportedService;
-        return port.begin_fn(port.context, id, parent, std.fs.path.basename(source.relative_path), completion);
-    }
-
-    pub fn cancelFileSaveDialog(self: *Runtime, handle: u64) void {
-        if (self.file_save) |port| port.cancel_fn(port.context, handle);
-    }
-
-    pub fn borrowFileSaveSource(self: *Runtime, id: u64) file_target.Error!control_ports.FileSaveInput {
-        for (&self.pending_file_saves) |*slot| if (slot.*) |*pending| {
-            if (pending.id != id) continue;
-            try self.revalidateFileAction(&pending.input);
-            return .{ .io = self.io, .workspace_root = pending.input.location.root, .relative_path = pending.input.location.relative };
-        };
-        return error.UnknownFile;
-    }
-
-    pub fn completeFileSave(self: *Runtime, id: u64, result: FileSavePort.Result) FileActionAdmission {
-        var effect_owned = result == .selected;
-        defer if (effect_owned) {
-            var effect = result.selected;
-            effect.deinit();
-        };
-        for (&self.pending_file_saves) |*slot| if (slot.*) |pending| {
-            if (pending.id != id) continue;
-            var input = pending.input;
-            slot.* = null;
-            var input_owned = true;
-            defer if (input_owned) input.deinit();
-            switch (result) {
-                .cancelled => return .{ .immediate = .cancelled },
-                .failed => |err| return .{ .immediate = switch (err) {
-                    error.UnsupportedService, error.RuntimeUnavailable => .unavailable,
-                    error.UnknownFile, error.RestrictedFile, error.UnsupportedFile, error.StaleSecurityEpoch, error.ShuttingDown => |authority| fileActionAuthorityState(authority),
-                    else => .save_failed,
-                } },
-                .selected => {},
-            }
-            self.revalidateFileAction(&input) catch |err| return .{ .immediate = fileActionAuthorityState(err) };
-            self.file_actions.begin(self.io, self.allocator, .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake }, id, input, .{ .save = result.selected }) catch |err| return .{ .immediate = if (err == error.Capacity) .busy else .failed };
-            input_owned = false;
-            effect_owned = false;
-            return .queued;
-        };
-        return .{ .immediate = .cancelled };
-    }
-
-    pub fn cancelFileAction(self: *Runtime, completion_id: u64) FileActionCancel {
-        for (&self.pending_file_saves) |*slot| if (slot.*) |pending| {
-            if (pending.id != completion_id) continue;
-            var input = pending.input;
-            slot.* = null;
-            input.deinit();
-            return .pending_cancelled;
-        };
-        if (self.file_actions.publicationCommitted(completion_id)) return .committed;
-        return if (self.file_actions.cancel(completion_id)) .job_cancelling else .not_found;
-    }
-
-    pub fn hasFileActions(self: *const Runtime) bool {
-        return self.file_actions.hasPending();
-    }
-
-    pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
-        self.file_actions.expire(self.io);
-        while (self.file_actions.awaitingPublication()) |publication| {
-            const state = if (!sink.request_active_fn(sink.context, publication.completion_id)) FileActionState.cancelled else if (self.revalidateFileAction(publication.input)) |_| FileActionState.ready else |err| fileActionAuthorityState(err);
-            self.file_actions.decide(publication, state);
-        }
-        while (self.file_actions.take(self.io)) |taken| {
-            var state = if (taken.committed or taken.state == .cleanup_failed) taken.state else if (!sink.request_active_fn(sink.context, taken.completion_id)) FileActionState.cancelled else if (self.revalidateFileAction(taken.input)) |_| taken.state else |err| fileActionAuthorityState(err);
-            if (state == .ready) state = switch (taken.input.subject) {
-                .registration => self.registerInspectedOutput(taken.input, taken.job.inspected.?),
-                .file => |value| performed: {
-                    if (taken.job.work == .effect) {
-                        const effect = taken.job.work.effect;
-                        effect.perform_fn(effect.context) catch |err| break :performed file_action.effectFailure(err);
-                    }
-                    break :performed switch (value.action) {
-                        .open => .opened,
-                        .reveal => .revealed,
-                        .copy_path => .path_copied,
-                        .check, .check_current => .ready,
-                        .save => unreachable,
-                    };
-                },
-            };
-            const completion_id = taken.completion_id;
-            self.file_actions.release(taken);
-            sink.complete_fn(sink.context, .{ .completion_id = completion_id, .state = state, .committed = taken.committed });
-        }
-    }
-
-    pub fn fileSaveCommitted(self: *const Runtime, completion_id: u64) bool {
-        return self.file_actions.publicationCommitted(completion_id);
-    }
-
-    pub fn setFileSave(self: *Runtime, save: control_ports.FileSave) void {
-        self.file_save = save;
-    }
-
-    pub fn setFileEffects(self: *Runtime, effects: control_ports.FileEffects) void {
-        self.file_effects = effects;
-    }
-
-    pub fn shutdownFileActions(self: *Runtime) void {
-        for (&self.pending_file_saves) |*slot| if (slot.*) |pending| {
-            var input = pending.input;
-            slot.* = null;
-            input.deinit();
-        };
-        self.file_actions.shutdown();
-    }
-
-    pub const FilePreviewAdmission = union(enum) {
-        queued,
-        immediate: FilePreviewState,
-    };
-
-    pub fn prepareAttachmentAdd(self: *Runtime) Error!u64 {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        return self.attachment_lane.prepareAdd(&self.attachments);
-    }
-    pub fn cancelAttachmentPreparation(self: *Runtime, id: u64) bool {
-        return self.attachments.cancelPreparing(id);
-    }
-    pub fn beginAttachmentStaging(self: *Runtime, completion_id: u64, path_count: usize, paths: []const u8) Error!void {
-        const id = try self.prepareAttachmentAdd();
-        return self.beginPreparedAttachmentStaging(completion_id, id, path_count, paths);
-    }
-    pub fn beginPreparedAttachmentStaging(self: *Runtime, completion_id: u64, id: u64, path_count: usize, paths: []const u8) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        return self.attachment_lane.beginPreparedPaths(&self.attachments, completion_id, id, path_count, paths);
-    }
-    const ReferenceInput = struct {
-        completion_id: u64,
-        attachment_id: ?u64 = null,
-        task_id: u64,
-        source: union(enum) {
-            workspace: file_action.Input,
-            message: struct { target: MessageAttachment, original: [32]u8 },
-        },
-
-        fn deinit(input: *ReferenceInput, allocator: std.mem.Allocator) void {
-            switch (input.source) {
-                .workspace => |*file| file.deinit(),
-                .message => |m| if (m.target.message == .submission) allocator.free(m.target.message.submission),
-            }
-        }
-        /// Judged under the current security epoch, not the one the file was
-        /// chosen under. The staged bytes are the draft's own, as an upload's
-        /// are, so a new epoch reads the reference again rather than losing
-        /// it; only a source that no longer resolves, or now shows a known
-        /// credential, refuses.
-        fn current(input: *const ReferenceInput, control: *const Runtime) bool {
-            if (control.projection_security_epoch == 0) return false;
-            switch (input.source) {
-                .workspace => |*file| control.revalidateFileLocation(file) catch return false,
-                .message => |m| {
-                    const record = control.task_runtime.messageFile(m.target.task_id, m.target.message, m.target.index) orelse return false;
-                    const name = record.retainedOriginal() orelse return false;
-                    if (control.containsKnownCredential(record.display_name) or !std.mem.eql(u8, &name, &m.original)) return false;
-                },
-            }
-            return true;
-        }
-    };
-
-    pub const ReferenceTarget = union(enum) { file: FileTarget, message: MessageAttachment };
-
-    pub fn beginAttachmentReference(self: *Runtime, completion: u64, id: u64, target: ReferenceTarget) !void {
-        try self.requireFileAuthority();
-        for (&self.reference_inputs) |*slot| if (slot.*) |*entry| {
-            if (entry.attachment_id) |value| if (!self.attachments.hasEntry(value)) {
-                entry.deinit(self.allocator);
-                slot.* = null;
-            };
-        };
-        const slot = for (&self.reference_inputs) |*entry| {
-            if (entry.* == null) break entry;
-        } else return error.Capacity;
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        var source: attachment_staging.ReferenceSource = undefined;
-        var input: ReferenceInput = .{ .completion_id = completion, .task_id = undefined, .source = undefined };
-        switch (target) {
-            .file => |file| {
-                const location = try self.resolveFileTarget(file, &scratch);
-                input.task_id = switch (file) {
-                    inline else => |v| v.task_id,
-                };
-                input.source = .{ .workspace = try file_action.Input.init(self.allocator, .{ .file = .{ .target = file, .action = .check_current } }, location, self.projection_security_epoch) };
-                source = .{ .root = location.root, .relative = location.relative, .display_name = std.fs.path.basename(location.relative), .in_place = true, .open_fn = openReferenceSource };
-            },
-            .message => |msg| {
-                const record = self.task_runtime.messageFile(msg.task_id, msg.message, msg.index) orelse return error.UnknownAttachment;
-                if (self.containsKnownCredential(record.display_name)) return error.RestrictedFile;
-                const original = record.retainedOriginal() orelse return error.UnknownAttachment;
-                const format: ?product_attachment.Format = if (record.format) |fmt| switch (fmt) {
-                    .png => .png,
-                    .jpeg => .jpeg,
-                    .webp => .webp,
-                } else null;
-                const kept = self.attachments.retainedOriginal(original, msg.task_id, format, record.display_name, record.size_bytes, &scratch) orelse return error.UnknownAttachment;
-                input.task_id = msg.task_id;
-                input.source = .{ .message = .{ .target = msg, .original = original } };
-                if (msg.message == .submission) input.source.message.target.message = .{ .submission = try self.allocator.dupe(u8, msg.message.submission) };
-                source = .{ .root = kept.directory, .relative = kept.relative, .display_name = record.display_name, .expected_size = record.size_bytes, .open_fn = openReferenceSource };
-            },
-        }
-        errdefer input.deinit(self.allocator);
-        try self.attachment_lane.beginReference(&self.attachments, completion, id, source);
-        slot.* = input;
-    }
-
-    /// Whether the Workspace file a reference names is still there as a
-    /// regular file. Sending decides it, not the Renderer's check before the
-    /// send: a resend never runs that check, and the model is pointed at
-    /// this very file. A link or a directory in its place is not the file.
-    fn referencedFilePresent(self: *const Runtime, location: file_target.Location) bool {
-        if (!file_preview.validWorkspacePath(location.relative, false)) return false;
-        var root = std.Io.Dir.openDirAbsolute(self.io, location.root, .{ .follow_symlinks = false }) catch return false;
-        defer root.close(self.io);
-        const separator = std.mem.lastIndexOfScalar(u8, location.relative, '/');
-        var parent = file_preview.openWorkspaceDirectory(self.io, root, if (separator) |pos| location.relative[0..pos] else "") catch return false;
-        defer parent.close(self.io);
-        const stat = parent.statFile(self.io, std.fs.path.basename(location.relative), .{ .follow_symlinks = false }) catch return false;
-        return stat.kind == .file;
-    }
-
-    /// The Agent's file tools take absolute paths, so a referenced Workspace
-    /// file is named by its root and relative path joined in the Host's own
-    /// separator.
-    fn bindReferencedWorkspacePath(self: *Runtime, id: u64, location: file_target.Location) !void {
-        const absolute = try std.fs.path.join(self.allocator, &.{ location.root, location.relative });
-        defer self.allocator.free(absolute);
-        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, absolute, '/', '\\');
-        try self.attachments.bindWorkspacePath(id, absolute);
-    }
-
-    fn openReferenceSource(io: std.Io, root_path: []const u8, relative: []const u8) !product_attachment.store.Source {
-        if (!file_preview.validWorkspacePath(relative, false)) return error.RestrictedFile;
-        var root = try std.Io.Dir.openDirAbsolute(io, root_path, .{ .follow_symlinks = false });
-        defer root.close(io);
-        const separator = std.mem.lastIndexOfScalar(u8, relative, '/');
-        var parent = try file_preview.openWorkspaceDirectory(io, root, if (separator) |pos| relative[0..pos] else "");
-        defer parent.close(io);
-        const name = std.fs.path.basename(relative);
-        if ((try parent.statFile(io, name, .{ .follow_symlinks = false })).kind != .file) return error.UnsupportedType;
-        const file = try no_follow_file.open(parent, io, name, .{ .follow_symlinks = false, .resolve_beneath = true });
-        errdefer file.close(io);
-        const stat = try file.stat(io);
-        if (stat.kind != .file or stat.size == 0) return error.UnsupportedType;
-        return .{ .handle = file, .before = stat };
-    }
-
-    pub fn beginPreparedAttachmentBytes(self: *Runtime, completion_id: u64, id: u64, files: []const product_attachment.ReceiveFile) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        defer self.pruneInputRetries();
-        return self.attachment_lane.beginPreparedBytes(&self.attachments, completion_id, id, files);
-    }
-    pub fn appendAttachmentBytes(self: *Runtime, completion_id: u64, id: u64, index: usize, offset: usize, bytes: []const u8) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        return self.attachment_lane.appendBytes(&self.attachments, completion_id, id, index, offset, bytes);
-    }
-    pub fn finishAttachmentBytes(self: *Runtime, completion_id: u64, id: u64) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        return self.attachment_lane.finishBytes(&self.attachments, completion_id, id);
-    }
-    pub fn cancelAttachmentStaging(self: *Runtime, completion_id: u64) bool {
-        return self.attachment_lane.cancelStaging(completion_id);
-    }
-    pub fn drainAttachmentStagingCompletions(self: *Runtime, sink: AttachmentStagingSink) void {
-        defer self.pruneInputRetries();
-        const Forward = struct {
-            control: *Runtime,
-            sink: AttachmentStagingSink,
-            fn complete(context: *anyopaque, id: u64, result: attachment_staging.Result) void {
-                const f: *@This() = @ptrCast(@alignCast(context));
-                var answer = result;
-                for (&f.control.reference_inputs) |*slot| if (slot.*) |*entry| {
-                    if (entry.completion_id != id or entry.attachment_id != null) continue;
-                    if (result == .ready) {
-                        const resource = result.ready[0].id;
-                        var valid = entry.current(f.control);
-                        if (valid and entry.source == .workspace) f.control.bindReferencedWorkspacePath(resource, entry.source.workspace.location) catch {
-                            valid = false;
-                        };
-                        if (valid) {
-                            entry.attachment_id = resource;
-                            break;
-                        }
-                        const released = f.control.releaseAttachmentChecked(resource) catch false;
-                        answer = .{ .rejected = if (released) .stale_transfer else .cleanup_failed };
-                    }
-                    entry.deinit(f.control.allocator);
-                    slot.* = null;
-                    break;
-                };
-                f.sink.complete_fn(f.sink.context, id, answer);
-            }
-        };
-        var forward: Forward = .{ .control = self, .sink = sink };
-        self.attachment_lane.drainCompletions(&self.attachments, .{ .context = &forward, .complete_fn = Forward.complete });
-    }
-
-    /// Performs only bounded identity/authority work on the main thread and
-    /// submits immutable Host-only input to the preview lane. File I/O never
-    /// occurs in this call.
-    pub fn beginFilePreview(self: *Runtime, completion_id: u64, target: FileTarget) FilePreviewAdmission {
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = self.resolveFileTarget(target, &scratch) catch |err|
-            return .{ .immediate = filePreviewAuthorityState(err) };
-        return self.queueFilePreview(completion_id, .deliver, .{ .file = target }, location);
-    }
-
-    /// What a file is right now, from the same read and the same judgement a
-    /// preview of it makes, and nothing of its content.
-    pub fn beginFileDescription(self: *Runtime, completion_id: u64, target: FileTarget) FilePreviewAdmission {
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = self.resolveFileTarget(target, &scratch) catch |err|
-            return .{ .immediate = filePreviewAuthorityState(err) };
-        return self.queueFilePreview(completion_id, .describe, .{ .file = target }, location);
-    }
-
-    pub fn beginDirectory(self: *Runtime, completion_id: u64, target: FileTarget.Workspace) FilePreviewAdmission {
-        const location = self.resolveDirectory(target) catch |err|
-            return .{ .immediate = filePreviewAuthorityState(err) };
-        return self.queueFilePreview(completion_id, .deliver, .{ .directory = target }, location);
-    }
-
-    fn queueFilePreview(self: *Runtime, completion_id: u64, mode: file_preview.Mode, subject: file_preview.Subject, location: file_target.Location) FilePreviewAdmission {
-        if (self.preview_executor_shutdown) return .{ .immediate = .failed };
-        self.preview_lane.begin(.{
-            .mode = mode,
-            .subject = subject,
-            .location = location,
-            .completion_id = completion_id,
-            .max_bytes = self.limits.max_file_preview_bytes,
-            .max_lines = self.limits.max_file_preview_lines,
-            .max_line_bytes = self.limits.max_file_preview_line_bytes,
-        }) catch |err| return .{ .immediate = if (err == error.Capacity) .busy else .failed };
-        return .queued;
-    }
-
-    /// A draft that came from a conversation file reference still counts only
-    /// while its source does; any other draft is not asked.
-    fn attachmentReferenceCurrent(self: *const Runtime, attachment_id: u64) bool {
-        for (self.reference_inputs) |slot| if (slot) |entry| {
-            if (entry.attachment_id == attachment_id) return entry.current(self);
-        };
-        return true;
-    }
-
-    /// The draft still has to own this exact staged original, at delivery and
-    /// again at every chunk. A batch that was borrowed for a Task in the
-    /// meantime stops resolving, so the grant is released instead of reading a
-    /// file that now belongs to Task ownership.
-    fn attachmentOriginalAuthority(self: *Runtime, attachment_id: u64, location: file_target.Location) FilePreviewState {
-        if (!self.attachmentReferenceCurrent(attachment_id)) return .restricted;
-        var relative: [product_attachment.max_original_relative_bytes]u8 = undefined;
-        const resolution = media_source.resolve(
-            .{ .draft_attachment = attachment_id },
-            .viewer,
-            .{ .staging = &self.attachments },
-            &relative,
-        );
-        const stored = switch (resolution) {
-            .stored => |value| value,
-            .derived => unreachable,
-            .unavailable => |availability| return mediaUnavailableState(availability),
-        };
-        if (!std.mem.eql(u8, stored.directory, location.root) or
-            !std.mem.eql(u8, stored.relative, location.relative)) return .missing;
-        return .ready;
-    }
-
-    /// An accepted original does not change hands again: it stays under its
-    /// Task until the Task is deleted, so the re-check is that the Task is
-    /// still readable. The record that names it is immutable history. A scrub
-    /// that rewrites what is shown, or an unknown credential learned since,
-    /// advances the projection security epoch, which the existing delivery and
-    /// chunk checks already refuse on. A file that is gone fails the read as
-    /// `missing` without this having to predict it.
-    fn taskAttachmentOriginalAuthority(self: *Runtime, task_id: u64) FilePreviewState {
-        return if (self.task_runtime.mediaReadable(task_id)) .ready else .missing;
-    }
-
-    /// Derived pixels for one chip, answered on the main thread: no decode, no
-    /// original-image slot, and the bytes leave inside a single response. A
-    /// draft chip is served from memory; a Task-owned chip is one bounded read
-    /// of the small derivative staging already encoded for it, which is why the
-    /// caller lends the buffer that read lands in -- the result borrows it for
-    /// exactly as long as it borrows a draft's own bytes.
-    pub fn mediaThumbnail(self: *Runtime, target: MediaTarget, scratch: []u8) MediaThumbnailResult {
-        std.debug.assert(scratch.len >= max_attachment_thumbnail_bytes);
-        if (target == .draft_attachment and !self.attachmentReferenceCurrent(target.draft_attachment)) return .{ .unavailable = .restricted };
-        if (self.shutting_down or self.projection_security_epoch == 0) return .{ .unavailable = .failed };
-        var relative: [product_attachment.max_original_relative_bytes]u8 = undefined;
-        const resolution = media_source.resolve(
-            target,
-            .thumbnail,
-            .{
-                .staging = &self.attachments,
-                .accepted = self.acceptedAttachmentMedia(target),
-                .thumbnail_buffer = scratch,
-            },
-            &relative,
-        );
-        const derived = switch (resolution) {
-            .derived => |value| value,
-            .stored => unreachable,
-            .unavailable => |availability| return .{ .unavailable = mediaUnavailableState(availability) },
-        };
-        const limit = media_source.policy(.thumbnail).max_delivered_bytes.?;
-        if (derived.bytes.len == 0 or derived.bytes.len > limit) return .{ .unavailable = .unsupported };
-        // Re-encoded pixels carry no container metadata out of the original, so
-        // the bytes being delivered are the only ones a scan can protect. One
-        // pass covers the whole item, which leaves no chunk boundary to cross.
-        if (self.containsKnownCredential(derived.bytes)) return .{ .unavailable = .restricted };
-        return .{ .ready = .{
-            .bytes = derived.bytes,
-            .width = derived.width,
-            .height = derived.height,
-            .media_type = derived.media_type,
-            .security_epoch = self.projection_security_epoch,
-        } };
-    }
-
-    /// The viewer tier for a registered image: the original, read inside the
-    /// existing bounded lane and charged to the existing original-image budget.
-    pub fn beginMediaPreview(self: *Runtime, completion_id: u64, target: MediaTarget) FilePreviewAdmission {
-        if (target == .draft_attachment and !self.attachmentReferenceCurrent(target.draft_attachment)) return .{ .immediate = .restricted };
-        if (self.shutting_down) return .{ .immediate = .failed };
-        var relative: [product_attachment.max_original_relative_bytes]u8 = undefined;
-        const resolution = media_source.resolve(
-            target,
-            .viewer,
-            .{ .staging = &self.attachments, .accepted = self.acceptedAttachmentMedia(target) },
-            &relative,
-        );
-        const stored = switch (resolution) {
-            .stored => |value| value,
-            .derived => unreachable,
-            .unavailable => |availability| return .{ .immediate = mediaUnavailableState(availability) },
-        };
-        return self.queueFilePreview(completion_id, .deliver, switch (target) {
-            .draft_attachment => |attachment_id| .{ .draft_attachment = attachment_id },
-            .message_attachment => |value| .{ .task_attachment = value.task_id },
-        }, .{ .workspace_id = 0, .workspace_epoch = 0, .root = stored.directory, .relative = stored.relative });
-    }
-
-    /// The record a Task-owned target names, asked of the Task that owns it.
-    /// A draft target has no Task record by construction.
-    fn acceptedAttachmentMedia(self: *const Runtime, target: MediaTarget) ?media_source.Accepted {
-        const sent = switch (target) {
-            .draft_attachment => return null,
-            .message_attachment => |value| value,
-        };
-        if (sent.index > media_source.max_index) return null;
-        const accepted = self.task_runtime.acceptedAttachment(sent.task_id, sent.message, sent.index) orelse return null;
-        return .{
-            .task_id = sent.task_id,
-            .media = .{
-                .original_name = accepted.media.original_name,
-                .thumbnail_name = accepted.media.thumbnail_name,
-                .thumbnail_size_bytes = accepted.media.thumbnail_size_bytes,
-                .thumbnail_width = accepted.media.thumbnail_width,
-                .thumbnail_height = accepted.media.thumbnail_height,
-            },
-            .format = switch (accepted.format) {
-                .png => .png,
-                .jpeg => .jpeg,
-                .webp => .webp,
-            },
-            .size_bytes = accepted.size_bytes,
-        };
-    }
-
-    fn mediaUnavailableState(availability: media_source.Availability) FilePreviewState {
-        return switch (availability) {
-            .missing => .missing,
-            .restricted => .restricted,
-            .unsupported => .unsupported,
-        };
-    }
-
-    fn workspacePathHasCredential(self: *const Runtime, path: []const u8) bool {
-        var index: usize = 0;
-        while (index < path.len) : (index += credential_match.codepointLen(path, index)) {
-            if (self.knownCredentialEndAtCodepoint(path, index) != null) return true;
-        }
-        return false;
-    }
-
-    fn filePreviewAuthority(self: *Runtime, raw: file_preview.Completion) FilePreviewState {
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = switch (raw.subject) {
-            .draft_attachment => |attachment_id| return self.attachmentOriginalAuthority(attachment_id, raw.location),
-            .task_attachment => |task_id| return self.taskAttachmentOriginalAuthority(task_id),
-            .file => |target| self.resolveFileTarget(target, &scratch),
-            .directory => |target| self.resolveDirectory(target),
-        } catch |err| return filePreviewAuthorityState(err);
-        return if (location.eql(raw.location)) .ready else .restricted;
-    }
-
-    /// Complete raw reads on the main loop; image buffers stay in their Product
-    /// lane until scanning/transfer finishes. Bridge only sees sanitized data.
-    pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
-        self.preview_lane.expireRequests();
-        while (self.preview_lane.take()) |taken| {
-            const raw = taken.completion;
-            var state = self.filePreviewAuthority(raw);
-            if (state == .ready) state = raw.state;
-            if (self.shutting_down or self.preview_executor_shutdown or self.preview_lane.wasCancelled(taken)) state = .failed;
-            if (raw.mode == .describe) {
-                // Nothing the file holds leaves the lane, so there is nothing
-                // to scan: a preview of it still makes its own checks.
-                sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = state, .content = "", .description = if (state == .ready) raw.description else null, .truncated = false, .redacted = false });
-                self.preview_lane.release(taken);
-                continue;
-            }
-            if (raw.subject == .directory) {
-                var safe_entries: [file_preview.max_directory_entries]DirectoryEntry = undefined;
-                var count: usize = 0;
-                var redacted = false;
-                if (state == .ready) for (raw.entries) |entry| {
-                    var path_buffer: [4096]u8 = undefined;
-                    const path = std.fmt.bufPrint(&path_buffer, "{s}{s}{s}", .{ raw.location.relative, if (raw.location.relative.len == 0) @as([]const u8, "") else "/", entry.name }) catch {
-                        redacted = true;
-                        continue;
-                    };
-                    if (self.workspacePathHasCredential(path)) {
-                        redacted = true;
-                        continue;
-                    }
-                    safe_entries[count] = entry;
-                    count += 1;
-                };
-                sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = state, .content = "", .entries = safe_entries[0..count], .truncated = state == .ready and raw.truncated, .redacted = state == .ready and redacted });
-                self.preview_lane.release(taken);
-                continue;
-            }
-            if (state == .ready and (raw.image_info != null or raw.video)) {
-                if (self.projection_security_epoch == 0) state = .failed else {
-                    const overlap = self.filePreviewCredentialOverlap() catch {
-                        self.preview_lane.release(taken);
-                        sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .failed, .content = "", .truncated = false, .redacted = false });
-                        continue;
-                    };
-                    const vacant = for (&self.preview_media) |*slot| {
-                        if (slot.* == null) break slot;
-                    } else unreachable;
-                    const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-                    vacant.* = .{ .taken = taken, .security_epoch = self.projection_security_epoch, .overlap = overlap, .created_at = timestamp, .touched_at = timestamp };
-                    continue;
-                }
-            }
-            var truncated = false;
-            var redacted = false;
-            var safe_buffer: []u8 = &.{};
-            var safe_content: []const u8 = &.{};
-            defer if (safe_buffer.len != 0) {
-                std.crypto.secureZero(u8, safe_buffer);
-                self.allocator.free(safe_buffer);
-            };
-            if (state == .ready) {
-                const cutoff = self.filePreviewCredentialSafeCutoff(
-                    raw.content,
-                    raw.truncated,
-                );
-                truncated = raw.truncated or cutoff < raw.content.len;
-                redacted = cutoff < raw.content.len;
-                if (cutoff != 0) {
-                    safe_buffer = self.allocator.alloc(u8, cutoff) catch {
-                        state = .failed;
-                        self.preview_lane.release(taken);
-                        sink.complete_fn(sink.context, .{
-                            .completion_id = raw.completion_id,
-                            .state = state,
-                            .content = "",
-                            .truncated = false,
-                            .redacted = false,
-                        });
-                        continue;
-                    };
-                    const projected = self.sanitizeFilePreviewInto(
-                        safe_buffer,
-                        raw.content[0..cutoff],
-                    );
-                    safe_content = safe_buffer[0..projected.len];
-                    redacted = projected.redacted or redacted;
-                }
-            }
-            if (state != .ready) {
-                safe_content = &.{};
-                truncated = false;
-                redacted = false;
-            }
-            self.preview_lane.release(taken);
-            sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = state, .content = safe_content, .truncated = truncated, .redacted = redacted });
-        }
-        for (&self.preview_media) |*slot| {
-            const image = if (slot.*) |*value| value else continue;
-            const raw = image.taken.completion;
-            var failure = self.filePreviewAuthority(raw);
-            if (image.security_epoch != self.projection_security_epoch) failure = .stale_security;
-            if (image.cancelled or self.shutting_down or self.preview_executor_shutdown or self.preview_lane.wasCancelled(image.taken)) failure = .failed;
-            const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-            if (image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s or image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s) failure = .failed;
-            if (failure != .ready) {
-                const announced = image.announced;
-                self.preview_lane.release(image.taken);
-                slot.* = null;
-                if (!announced) sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = failure, .content = "", .truncated = false, .redacted = false });
-                continue;
-            }
-            if (image.announced) continue;
-            // Bound each drain without paying one event-loop wake per 32 KiB.
-            const end = @min(raw.content.len, image.scanned + file_preview_scan_bytes);
-            const scan_end = end + @min(image.overlap, raw.content.len - end);
-            if (self.containsKnownCredential(raw.content[image.scanned..scan_end])) {
-                self.preview_lane.release(image.taken);
-                slot.* = null;
-                sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .restricted, .content = "", .truncated = false, .redacted = false });
-                continue;
-            }
-            image.scanned = end;
-            if (end != raw.content.len) {
-                _ = self.change_notifier.notify();
-                continue;
-            }
-            image.announced = true;
-            var media: FilePreviewMedia = .{
-                .id = raw.completion_id,
-                .size_bytes = raw.content.len,
-                .media_type = "video/mp4",
-                .security_epoch = image.security_epoch,
-            };
-            if (raw.image_info) |info| {
-                media.media_type = info.format.mediaType();
-                media.width = info.size.width;
-                media.height = info.size.height;
-            }
-            sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .ready, .content = "", .truncated = false, .redacted = false, .media = media });
-        }
-    }
-
-    fn filePreviewCredentialOverlap(self: *Runtime) !usize {
-        const Max = struct {
-            length: usize = 0,
-            fn visit(context: *anyopaque, secret: []const u8) std.mem.Allocator.Error!void {
-                const value: *@This() = @ptrCast(@alignCast(context));
-                value.length = @max(value.length, secret.len);
-            }
-        };
-        var value: Max = .{};
-        try self.visitOwnerCredentials(&value, Max.visit);
-        try self.task_runtime.visitExecutionCredentials(&value, Max.visit);
-        if (value.length > projection_step_bytes) return error.CredentialCapacity;
-        return value.length -| 1;
-    }
-
-    /// true means no read/scan still owns bytes; false waits for its completion.
-    pub fn releaseFilePreview(self: *Runtime, id: u64) bool {
-        for (&self.preview_media) |*slot| if (slot.*) |*image| {
-            if (image.taken.completion.completion_id != id) continue;
-            if (image.announced) {
-                self.preview_lane.release(image.taken);
-                slot.* = null;
-                return true;
-            }
-            image.cancelled = true;
-            _ = self.change_notifier.notify();
-            return false;
-        };
-        const pending = self.preview_lane.cancelRequest(id);
-        if (pending) _ = self.change_notifier.notify();
-        return !pending;
-    }
-
-    pub fn readFilePreviewMedia(self: *Runtime, id: u64, offset: usize) error{ MissingPreview, StaleSecurityEpoch, RestrictedPreview, InvalidOffset }![]const u8 {
-        for (&self.preview_media) |*slot| if (slot.*) |*image| {
-            if (image.taken.completion.completion_id != id) continue;
-            if (image.security_epoch != self.projection_security_epoch) {
-                _ = self.releaseFilePreview(id);
-                return error.StaleSecurityEpoch;
-            }
-            const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-            if (image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s or
-                image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s)
-            {
-                _ = self.releaseFilePreview(id);
-                return error.MissingPreview;
-            }
-            if (self.shutting_down or self.filePreviewAuthority(image.taken.completion) != .ready) {
-                _ = self.releaseFilePreview(id);
-                return error.RestrictedPreview;
-            }
-            if (!image.announced or image.cancelled or offset != image.next_offset or offset >= image.taken.completion.content.len) return error.InvalidOffset;
-            const end = offset + @min(file_preview_chunk_bytes, image.taken.completion.content.len - offset);
-            image.next_offset = end;
-            image.touched_at = .now(self.io, .awake);
-            return image.taken.completion.content[offset..end];
-        };
-        return error.MissingPreview;
-    }
-
-    pub fn hasFilePreviews(self: *Runtime) bool {
-        return self.preview_lane.hasActive();
-    }
-
-    pub fn hasFilePreviewMedia(self: *const Runtime, id: u64) bool {
-        for (self.preview_media) |entry| if (entry) |image| {
-            if (image.announced and image.taken.completion.completion_id == id) return true;
-        };
-        return false;
-    }
-
-    fn enqueueFileChangeDiff(
-        raw_context: *anyopaque,
-        task_id: u64,
-        run_generation: u64,
-        change_order: u64,
-        content: []const u8,
-    ) task_runtime.FileChangeDiffAdmission {
-        const self: *Runtime = @ptrCast(@alignCast(raw_context));
-        const lane = self.file_change_lane orelse return .unavailable;
-        if (self.shutting_down or self.file_change_executor_shutdown or
-            content.len == 0 or content.len > self.limits.max_file_change_diff_bytes or
-            !std.unicode.utf8ValidateSlice(content))
-            return .unavailable;
-        var safe = self.allocator.alloc(u8, content.len) catch return .unavailable;
-        const projected = self.sanitizeFilePreviewInto(safe, content);
-        if (projected.len != safe.len) {
-            safe = self.allocator.realloc(safe, projected.len) catch {
-                std.crypto.secureZero(u8, safe);
-                self.allocator.free(safe);
-                return .unavailable;
-            };
-        }
-        lane.beginWrite(.{
-            .task_id = task_id,
-            .run_generation = run_generation,
-            .change_order = change_order,
-            .content = safe,
-            .redacted = projected.redacted,
-            .max_bytes = self.limits.max_file_change_diff_bytes,
-        }) catch {
-            std.crypto.secureZero(u8, safe);
-            self.allocator.free(safe);
-            return .unavailable;
-        };
-        return .{ .queued = .{ .redacted = projected.redacted } };
-    }
-
-    pub fn beginFileChangeDiff(
-        self: *Runtime,
-        completion_id: u64,
-        task_id: u64,
-        run_id: u64,
-        file_change_id: []const u8,
-    ) FileChangeDiffAdmission {
-        if (self.shutting_down or self.file_change_executor_shutdown)
-            return .{ .immediate = .capacity };
-        const lane = self.file_change_lane orelse
-            return .{ .immediate = .not_recorded };
-        const reference = self.task_runtime.fileChangeArtifact(
-            task_id,
-            run_id,
-            file_change_id,
-        ) orelse return .{ .immediate = .not_recorded };
-        lane.beginRead(.{
-            .completion_id = completion_id,
-            .identity = .{
-                .task_id = task_id,
-                .run_generation = reference.artifact.run_generation,
-                .change_order = reference.artifact.change_order,
-                .digest = reference.artifact.digest,
-                .byte_size = reference.artifact.byte_size,
-            },
-            .max_bytes = self.limits.max_file_change_diff_bytes,
-            .complete = reference.diff_complete,
-            .redacted = reference.redacted,
-        }) catch return .{ .immediate = .capacity };
-        return .queued;
-    }
-
-    pub fn drainFileChangeCompletions(
-        self: *Runtime,
-        sink: FileChangeDiffSink,
-    ) void {
-        const lane = self.file_change_lane orelse return;
-        while (lane.take()) |taken| {
-            defer lane.release(taken);
-            switch (taken.completion) {
-                .write => |write| {
-                    const retained = self.task_runtime.completeFileChangeArtifact(
-                        write.task_id,
-                        write.run_generation,
-                        write.change_order,
-                        if (write.identity) |identity| .{
-                            .run_generation = identity.run_generation,
-                            .change_order = identity.change_order,
-                            .digest = identity.digest,
-                            .byte_size = identity.byte_size,
-                        } else null,
-                        write.redacted,
-                    );
-                    if (retained) {
-                        self.history_writer.commitProjection();
-                        self.bumpRevision();
-                    } else if (write.identity) |identity| {
-                        if (self.file_change_store) |store| store.delete(
-                            identity,
-                            self.limits.max_file_change_diff_bytes,
-                        );
-                    }
-                },
-                .read => |read| {
-                    if (!self.task_runtime.ownsFileChangeArtifact(.{
-                        .run_generation = read.identity.run_generation,
-                        .change_order = read.identity.change_order,
-                        .digest = read.identity.digest,
-                        .byte_size = read.identity.byte_size,
-                    }, read.identity.task_id)) {
-                        sink.complete_fn(sink.context, .{ .unavailable = .{
-                            .completion_id = read.completion_id,
-                            .reason = .not_recorded,
-                        } });
-                        continue;
-                    }
-                    switch (read.state) {
-                        .ready => {
-                            // Artifacts are sanitized when written, but a
-                            // credential can become known after that durable
-                            // boundary. The lane owns this mutable buffer
-                            // through the synchronous sink call and securely
-                            // zeros it on release, so scrub the temporary copy
-                            // again against every credential that is live now.
-                            const content = read.content;
-                            const read_redacted = self.redactWithKnownCredentialsNoFail(
-                                content,
-                            );
-                            sink.complete_fn(sink.context, .{ .ready = .{
-                                .completion_id = read.completion_id,
-                                .content = content,
-                                .complete = read.complete,
-                                .redacted = read.redacted or read_redacted,
-                            } });
-                        },
-                        .missing => sink.complete_fn(sink.context, .{ .unavailable = .{
-                            .completion_id = read.completion_id,
-                            .reason = .missing,
-                        } }),
-                        .corrupt => sink.complete_fn(sink.context, .{ .unavailable = .{
-                            .completion_id = read.completion_id,
-                            .reason = .corrupt,
-                        } }),
-                        .failed => sink.complete_fn(sink.context, .{ .unavailable = .{
-                            .completion_id = read.completion_id,
-                            .reason = .capacity,
-                        } }),
-                    }
-                },
-            }
-        }
-    }
-
-    const PreviewProjection = struct {
-        len: usize,
-        redacted: bool,
-    };
-
-    fn sanitizeFilePreviewInto(
-        self: *const Runtime,
-        output: []u8,
-        value: []const u8,
-    ) PreviewProjection {
-        var read: usize = 0;
-        var write: usize = 0;
-        var redacted = false;
-        while (read < value.len) {
-            if (self.knownCredentialEndAtCodepoint(value, read)) |redaction_end| {
-                const marker_len = @min(redaction_end - read, 3);
-                @memset(output[write..][0..marker_len], '*');
-                write += marker_len;
-                read = redaction_end;
-                redacted = true;
-                continue;
-            }
-            const codepoint_len = credential_match.codepointLen(value, read);
-            @memcpy(output[write..][0..codepoint_len], value[read..][0..codepoint_len]);
-            write += codepoint_len;
-            read += codepoint_len;
-        }
-        return .{ .len = write, .redacted = redacted };
-    }
-
-    fn filePreviewCredentialSafeCutoff(
-        self: *const Runtime,
-        value: []const u8,
-        truncated: bool,
-    ) usize {
-        if (!truncated or value.len == 0) return value.len;
-        var index = value.len - @min(
-            value.len,
-            models_contract.Limits.credential_bytes - 1,
-        );
-        while (index < value.len and value[index] & 0xc0 == 0x80) index += 1;
-        while (index < value.len) {
-            if (self.knownCredentialMayContinueAtCodepoint(value, index))
-                return index;
-            index += credential_match.codepointLen(value, index);
-        }
-        return value.len;
-    }
-
-    fn knownCredentialMayContinueAtCodepoint(
-        self: *const Runtime,
-        value: []const u8,
-        codepoint_start: usize,
-    ) bool {
-        const codepoint_len = credential_match.codepointLen(value, codepoint_start);
-        for (0..codepoint_len) |offset| {
-            if (self.ownerCredentialQuery(.{ .value = value[codepoint_start + offset ..], .kind = .continuation }).matched != 0) return true;
-            if (self.task_runtime.executionCredentialMayContinue(
-                value[codepoint_start + offset ..],
-            )) return true;
-        }
-        return false;
     }
 
     pub fn setScheduleBackgroundAvailableNoFail(
@@ -4396,7 +3165,7 @@ pub const Runtime = struct {
     }
 
     fn workspaceSkillCatalogAuthorized(workspace: product_workspace.Facts) bool {
-        return workspace.kind == .manual and workspace.visible and workspace.authorization == .available;
+        return workspace.directoryManageable();
     }
 
     fn skillBudgetAvailable(context: *anyopaque, reclaimable: usize) usize {
@@ -4434,55 +3203,23 @@ pub const Runtime = struct {
         );
     }
 
-    /// Runs only after Task/Session publication; prepared Schedule workspaces
-    /// never acquire a catalog or a job and keep required durable admission.
-    pub fn syncInitialAutomaticCatalogsNoFail(self: *Runtime) bool {
-        if (self.shutting_down) return false;
-        var changed = false;
-        for (0..self.workspace.slotCount()) |index| {
-            const workspace = self.workspace.factsAt(index) orelse continue;
-            if (workspace.kind != .automatic or workspace.automatic_task_id == 0) continue;
-            const task_id = workspace.automatic_task_id;
-            const projection = self.task_runtime.catalogProjection(task_id) orelse continue;
-            if (self.task_runtime.initialCatalogNeeded(task_id)) {
-                self.task_runtime.markInitialCatalog(task_id, true);
-                changed = true;
-                if (self.canonical_user_home == null or workspace.authorization != .available) {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                }
-                self.skill.setWorkspaceCatalogAuthorized(workspace.id, workspace.epoch, true, self.skillProjectionBudget()) catch {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                };
-                self.skill.ensureWorkspaceCatalog(workspace.id, workspace.epoch, self.skillProjectionBudget()) catch {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                };
-            } else if (projection.availability != .loading) continue;
-            const authority = self.skill.workspaceCatalogAuthority(workspace.id, workspace.epoch) catch {
-                self.task_runtime.markInitialCatalog(task_id, false);
-                changed = true;
-                continue;
-            };
-            switch (authority) {
-                .loading => {},
-                .ready, .degraded => {
-                    const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse continue;
-                    // The public refresh transaction consumes the same binding
-                    // identity, but sync must not recursively invoke lifecycle.
-                    self.installTaskCatalog(task_id, binding_epoch) catch {
-                        self.task_runtime.markInitialCatalog(task_id, false);
-                    };
-                    changed = true;
-                },
-                .uninitialized, .unavailable => {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    changed = true;
-                },
-            }
-        }
-        return changed;
+    /// An Automatic Workspace's Skill catalog may be queried while the
+    /// Workspace is available and its Task is not being deleted: a fact of
+    /// the Workspace's and its Task's lifecycle, set in this one place.
+    pub fn syncAutomaticCatalogAuthorization(self: *Runtime, workspace: product_workspace.Facts) Error!void {
+        if (workspace.kind != .automatic) return;
+        const authorized = workspace.authorization == .available and workspace.automatic_task_id != 0 and
+            self.task_runtime.taskDeletionState(workspace.automatic_task_id) == .idle;
+        try self.skill.setWorkspaceCatalogAuthorized(workspace.id, workspace.epoch, authorized, self.skillProjectionBudget());
+    }
+
+    /// An Automatic Task's first catalog begins (S12): Skill may query its
+    /// Workspace, and starts the catalog.
+    pub fn beginAutomaticCatalog(self: *Runtime, scope: product_task.protocol.CatalogScope) Error!void {
+        const workspace = self.workspace.facts(scope.workspace_id) orelse return error.UnknownWorkspace;
+        if (workspace.epoch != scope.workspace_epoch) return error.WorkspaceEpochMismatch;
+        try self.syncAutomaticCatalogAuthorization(workspace);
+        try self.skill.ensureWorkspaceCatalog(scope.workspace_id, scope.workspace_epoch, self.skillProjectionBudget());
     }
 
     pub fn workspaceCatalog(
@@ -4542,8 +3279,7 @@ pub const Runtime = struct {
     /// Materialize query authority only after the reader's scope was checked.
     fn bindReadableSkillWorkspace(self: *Runtime, facts: product_workspace.Facts) Error!void {
         try self.bindSkillWorkspace(facts.id);
-        if (facts.kind == .automatic)
-            try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
+        try self.syncAutomaticCatalogAuthorization(facts);
     }
 
     /// One replaceable subscription per visible surface of the live connection.
@@ -4660,8 +3396,7 @@ pub const Runtime = struct {
             .project => |project| {
                 const workspace = self.workspace.facts(project.workspace_id) orelse
                     return error.UnknownWorkspace;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 if (project.expected_workspace_epoch == 0 or
                     project.expected_workspace_epoch != workspace.epoch)
@@ -4897,11 +3632,11 @@ pub const Runtime = struct {
         /// A scheduled occurrence's Run, which nobody may be watching.
         unattended: bool,
     ) std.mem.Allocator.Error!product_instructions.Preparation {
-        const project_root: ?[]const u8 = if (workspace.kind == .manual and workspace.trust == .explicitly_trusted)
-            workspace.canonical_root
-        else
-            null;
-        var paths = try product_instructions.resolvePaths(self.allocator, self.canonical_user_home, project_root);
+        var paths = try product_instructions.resolveTaskPaths(self.allocator, self.canonical_user_home, .{
+            .root = workspace.canonical_root,
+            .manual = workspace.kind == .manual,
+            .explicitly_trusted = workspace.trust == .explicitly_trusted,
+        });
         defer paths.deinit(self.allocator);
         const installed = if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
         return product_instructions.prepare(self.io, self.allocator, paths, installed, unattended);
@@ -4961,7 +3696,7 @@ pub const Runtime = struct {
     pub fn workspaceDirectoryForOpen(self: *const Runtime, workspace_id: u64, expected_epoch: u64) Error![]const u8 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace = self.workspace.facts(workspace_id) orelse return error.UnknownWorkspace;
-        if (workspace.kind != .manual or !workspace.visible or workspace.authorization != .available or workspace.projection_redacted)
+        if (!workspace.directoryManageable() or workspace.projection_redacted)
             return error.WorkspaceUnavailable;
         if (workspace.epoch != expected_epoch) return error.WorkspaceEpochMismatch;
         return workspace.canonical_root;
@@ -5222,8 +3957,7 @@ pub const Runtime = struct {
         try self.task_runtime.appendTaskIds(allocator, &tasks);
         var workspaces: std.ArrayList(u64) = .empty;
         errdefer workspaces.deinit(allocator);
-        var index: usize = 0;
-        while (index < self.workspace.records.len) : (index += 1)
+        for (0..self.workspace.slotCount()) |index|
             if (self.workspace.factsAt(index)) |facts| try workspaces.append(allocator, facts.id);
         std.mem.sort(u64, tasks.items, {}, std.sort.asc(u64));
         std.mem.sort(u64, workspaces.items, {}, std.sort.asc(u64));
@@ -5238,13 +3972,12 @@ pub const Runtime = struct {
     }
 
     fn checkHandoffAccount(self: *Runtime, binding: u64, account: []const u8) Error!void {
-        if (!self.inbox.accepts(binding) or self.inbox.state() == .reauthorize or self.inbox.account_scope == null or
-            !std.mem.eql(u8, &self.inbox.account_scope.?, account)) return error.HandoffConflict;
+        if (!self.inbox.handoffAccount(binding, account)) return error.HandoffConflict;
     }
 
     fn checkHandoffSource(self: *Runtime, source: HandoffSource) Error!void {
         try self.checkHandoffAccount(source.binding, source.account);
-        const detail = self.inbox.verified_task orelse return error.HandoffConflict;
+        const detail = self.inbox.verifiedTask() orelse return error.HandoffConflict;
         if (!detail.requested.eql(source.referenced) or !detail.canonical.eql(source.canonical) or
             self.containsKnownCredential(source.referenced) or self.containsKnownCredential(source.canonical)) return error.HandoffConflict;
     }
@@ -5474,7 +4207,7 @@ pub const Runtime = struct {
             self.task_runtime.installInitialPersonalCatalog(task_id, revision, expected_skill_selection_revision.?);
         self.workspace.setAutomaticOwner(workspace.id, task_id);
         automatic.complete(self);
-        _ = self.syncInitialAutomaticCatalogsNoFail();
+        _ = task_driver.driveInitialCatalogs(self);
         return task_id;
     }
 
@@ -6223,19 +4956,17 @@ pub const Runtime = struct {
             } },
             .multimodal => |multimodal| input: {
                 staged.external = multimodal.acceptance;
-                if (multimodal.attachment_ids.len == 0 or
-                    multimodal.attachment_ids.len > self.limits.max_attachments_per_draft)
+                // How many attachments a message may carry is Attachment's
+                // to check when it lends them (`EmptyBatch`, `TooManyFiles`);
+                // this bound only keeps the reference scan within its parts.
+                if (multimodal.attachment_ids.len > self.limits.max_attachments_per_draft)
                     return error.TooManyFiles;
                 var referenced = [_]bool{false} ** lifecycle.multimodal_input_limits.max_parts;
-                for (self.reference_inputs) |slot| if (slot) |entry| {
-                    const id = entry.attachment_id orelse continue;
-                    if (std.mem.indexOfScalar(u64, multimodal.attachment_ids, id)) |index| {
-                        if (entry.task_id != task_id or !entry.current(self)) return error.UnknownAttachment;
-                        if (entry.source == .workspace and !self.referencedFilePresent(entry.source.workspace.location))
-                            return error.UnknownAttachment;
-                        referenced[index] = true;
-                    }
-                };
+                for (multimodal.attachment_ids, 0..) |id, index| {
+                    const source = self.attachments.draftSource(id) orelse continue;
+                    if (!source.holds(.{ .sent = task_id })) return error.UnknownAttachment;
+                    referenced[index] = true;
+                }
                 staged.borrow = if (retrying)
                     try self.attachments.borrowRetry(multimodal.attachment_ids, &staged.parts, &staged.indices, task_id)
                 else
@@ -6479,8 +5210,7 @@ pub const Runtime = struct {
 
     fn validateProject(self: *const Runtime, project_id: ?u64) Error!void {
         const id = project_id orelse return;
-        const project = self.workspace.facts(id) orelse return error.ProjectUnavailable;
-        if (project.kind != .manual or !project.visible or !project.project_entry) return error.ProjectUnavailable;
+        if (!self.workspace.projectAvailable(id)) return error.ProjectUnavailable;
     }
 
     pub fn taskProjectId(self: *const Runtime, task_id: u64) Error!?u64 {
@@ -6717,10 +5447,8 @@ pub const Runtime = struct {
         };
         self.reapTaskInputResources();
         if (self.task_runtime.taskWorkspaceId(task_id)) |id| {
-            if (self.workspace.facts(id)) |workspace| {
-                if (workspace.kind == .automatic)
-                    self.skill.setWorkspaceCatalogAuthorized(id, workspace.epoch, false, self.skillProjectionBudget()) catch unreachable;
-            }
+            if (self.workspace.facts(id)) |workspace|
+                self.syncAutomaticCatalogAuthorization(workspace) catch unreachable;
         }
 
         const deletion = task_driver.driveDeletions(self);
@@ -6817,7 +5545,7 @@ pub const Runtime = struct {
                     .context = self,
                     .commit_fn = commitPermissionReviewCandidate,
                     .text = self.taskRuntimeTextProjection(),
-                }) catch false;
+                });
             } else self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
             job.deinit();
             slot.* = null;
@@ -6844,14 +5572,21 @@ pub const Runtime = struct {
                 continue;
             }
             self.startPermissionReview(prepared, deadline, vacant.?) catch |err| {
-                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = switch (err) {
-                    error.OutOfMemory => .capacity,
-                    error.ReviewInputLimit, error.WriteFailed => .context_incomplete,
-                    else => .unavailable,
-                } });
+                _ = self.task_runtime.failPermissionReviewPreparation(prepared.identity, permissionReviewPreparationFailure(err));
                 self.bumpRevision();
             };
         }
+    }
+
+    /// What sanitizing a request for review came to, in the review
+    /// module's reasons.
+    fn permissionReviewPreparationFailure(err: anyerror) permission_review.PreparationFailure {
+        return switch (err) {
+            error.OutOfMemory => .capacity,
+            error.ReviewInputLimit, error.WriteFailed => .input_limit,
+            error.SensitiveArgumentKey, error.SensitiveArgumentNumber => .sensitive_arguments,
+            else => .unavailable,
+        };
     }
 
     fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp, slot: *?*permission_job.Job) !void {
@@ -6861,19 +5596,19 @@ pub const Runtime = struct {
             _ = self.redactWithKnownCredentialsNoFail(@constCast(field));
         var scanner = std.json.Scanner.initCompleteInput(self.allocator, prepared.input.request.arguments_json);
         defer scanner.deinit();
-        while (try scanner.next() != .end_of_document) if (scanner.stackHeight() > 64) return error.ReviewInputLimit;
+        while (try scanner.next() != .end_of_document) if (scanner.stackHeight() > permission_review.max_arguments_depth) return error.ReviewInputLimit;
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, prepared.input.request.arguments_json, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false });
         defer {
             clearPermissionArguments(&parsed.value);
             parsed.deinit();
         }
         try self.scrubPermissionArguments(&parsed.value);
-        const arguments = try self.allocator.alloc(u8, 32 * 1024);
+        const arguments = try self.allocator.alloc(u8, permission_review.max_input_bytes);
         errdefer {
             std.crypto.secureZero(u8, arguments);
             self.allocator.free(arguments);
         }
-        var writer = std.Io.Writer.fixed(arguments[0 .. 16 * 1024]);
+        var writer = std.Io.Writer.fixed(arguments[0..permission_review.max_arguments_bytes]);
         try std.json.Stringify.value(parsed.value, .{}, &writer);
         prepared.input.request.arguments_json = writer.buffered();
         if (prepared.input.user_history_json.len > 0) {
@@ -6980,7 +5715,7 @@ pub const Runtime = struct {
         return lifecycle_sync.reapTaskInputResources(self);
     }
 
-    fn pruneInputRetries(self: *Runtime) void {
+    pub fn pruneInputRetries(self: *Runtime) void {
         return lifecycle_sync.pruneInputRetries(self);
     }
 
@@ -7052,7 +5787,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn taskEventEffects(self: *Runtime) task_runtime.EventEffects {
+    pub fn taskEventEffects(self: *Runtime) task_runtime.EventEffects {
         return .{
             .now_ms = self.run_clock.now(),
             .unix_ms = self.run_clock.nowUnixMs(),
@@ -7982,7 +6717,6 @@ pub const Runtime = struct {
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
-        for (&self.reference_inputs) |*slot| if (slot.*) |*entry| entry.deinit(self.allocator);
         self.attachments.deinit();
         for (0..self.workspace.slotCount()) |index| {
             const workspace = self.workspace.factsAt(index) orelse continue;
@@ -9211,8 +7945,7 @@ pub const Runtime = struct {
                     return error.UnknownWorkspace;
                 if (workspace.epoch != project.workspace_epoch)
                     return error.WorkspaceEpochMismatch;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 if (self.task_runtime.hasActiveOperation(project.workspace_id))
                     return error.TaskBusy;
@@ -9233,8 +7966,7 @@ pub const Runtime = struct {
                     return error.UnknownWorkspace;
                 if (workspace.epoch != project.workspace_epoch)
                     return error.WorkspaceEpochMismatch;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 try self.bindSkillWorkspace(project.workspace_id);
             },
@@ -9274,15 +8006,14 @@ pub const Runtime = struct {
     pub fn finalizeWorkspaceRemovalsNoFail(self: *Runtime) bool {
         var changed = false;
         for (0..self.workspace.slotCount()) |index| {
-            const workspace = self.workspace.factsAt(index) orelse continue;
-            if (!workspace.visible or workspace.authorization != .removing) continue;
-            const state: product_workspace.RemovalState = switch (self.task_runtime.workspaceRemovalState(workspace.id)) {
+            const id = self.workspace.removingAt(index) orelse continue;
+            const state: product_workspace.RemovalState = switch (self.task_runtime.workspaceRemovalState(id)) {
                 .close_failed => .close_failed,
                 .pending => .pending,
                 .ready => .ready,
             };
-            if (self.workspace.applyRemovalState(workspace.id, state)) {
-                const updated = self.workspace.facts(workspace.id) orelse unreachable;
+            if (self.workspace.applyRemovalState(id, state)) {
+                const updated = self.workspace.facts(id) orelse unreachable;
                 self.updateBoundSkillWorkspace(updated);
                 changed = true;
             }
@@ -9463,7 +8194,7 @@ pub const Runtime = struct {
         }
     };
 
-    fn ownerCredentialQuery(self: *const Runtime, query: OwnerCredentialQuery) OwnerCredentialQuery {
+    pub fn ownerCredentialQuery(self: *const Runtime, query: OwnerCredentialQuery) OwnerCredentialQuery {
         var result = query;
         self.visitOwnerCredentials(&result, OwnerCredentialQuery.visit) catch unreachable;
         return result;
@@ -9659,7 +8390,28 @@ pub const Runtime = struct {
 
     /// A Run's file readers under `root`, lent to Task with its leaves.
     pub fn taskFileReaders(self: *Runtime, root: []const u8) task_runtime.FileReaderPreparation {
-        return .{ .context = self, .workspace_root = root, .prepare_fn = @import("file_readers.zig").prepare };
+        return .{ .context = self, .workspace_root = root, .prepare_fn = prepareTaskFileReaders };
+    }
+
+    /// A Run's file readers, prepared from what Control gathers for them
+    /// (S12): the readers never hold Control.
+    // guard: owner-callback
+    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, interaction: task_runtime.PermissionInteraction) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        const effects = self.file_readers orelse return null;
+        return @import("file_readers.zig").prepare(.{
+            .allocator = self.allocator,
+            .io = self.io,
+            .effects = effects,
+            .vision = self.custom_providers.visionTarget(execution.input().target),
+            .attachments = &self.attachments,
+            .cursor_secret = &self.office_cursor_secret,
+            .relocations = self.data_root_relocations.items,
+            .office_python = &self.office_python,
+            .office_jobs = self.office_jobs,
+            .office_handoff = &self.office_handoff,
+            .notifier = .{ .context = self.change_notifier.context, .wake = self.change_notifier.wake },
+        }, root, record, execution, input, interaction);
     }
 
     pub fn taskRedactionEffects(self: *Runtime) task_runtime.RedactionEffects {
@@ -10092,7 +8844,7 @@ pub const Runtime = struct {
         return longest;
     }
 
-    fn knownCredentialEndAtCodepoint(
+    pub fn knownCredentialEndAtCodepoint(
         self: *const Runtime,
         value: []const u8,
         codepoint_start: usize,
@@ -10484,14 +9236,14 @@ pub const Runtime = struct {
     }
     fn updateNextCheck(context: *anyopaque) ?u64 {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        return if (self.shutting_down) null else self.updates.next_check_ms;
+        return if (self.shutting_down) null else self.updates.nextCheckMs();
     }
     fn updateBeginCheck(context: *anyopaque) ?update.CheckPreparation {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down) return null;
         const id = self.updates.beginCheck() orelse return null;
         self.updateChanged();
-        return .{ .id = id, .target = self.updates.target };
+        return .{ .id = id, .target = self.updates.checkTarget() };
     }
     fn updateCompleteCheck(context: *anyopaque, now_ms: u64, id: u64, completion: update.CheckCompletion) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
@@ -10578,16 +9330,13 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down and action != .cancel) return .{ .accepted = false };
         const before = self.office_python.snapshot();
-        const answer = self.office_python.request(revision, action);
+        const answer = self.office_python.requestAt(now_ms, revision, action);
         if (answer.accepted) if (self.log_sink) |sink| sink.record(.info, .@"component.requested", .{
             .component = product_log.literal("office-python"),
             .target = product_log.literal(office_component.target),
             .version = product_log.Version.init(before.version),
             .action = action,
         });
-        if (answer.command) |command| if (command == .install) {
-            self.office_python_started_ms = now_ms;
-        };
         self.recordOfficeComponentChange(before, now_ms);
         return answer;
     }
@@ -10620,12 +9369,11 @@ pub const Runtime = struct {
             .target = product_log.literal(office_component.target),
             .version = product_log.Version.init(after.version),
             .stage = after.phase,
-            .elapsed_ms = if (self.office_python_started_ms) |started| @as(i64, @intCast(now_ms -| started)) else @as(i64, 0),
-            .origin = if (after.reason) |why| @as(product_log.Origin, switch (why) {
-                .network, .archive => .external_service,
-                .checksum => if (after.phase == .repair_required) .environment else .external_service,
-                .no_space, .storage, .imports, .blocked, .timeout => .environment,
-            }) else @as(?product_log.Origin, null),
+            .elapsed_ms = self.office_python.installElapsedMs(now_ms),
+            .origin = if (after.failureSource()) |source| @as(?product_log.Origin, switch (source) {
+                .service => .external_service,
+                .environment => .environment,
+            }) else null,
             .reason = after.reason,
             .bytes = after.received,
         });
@@ -10639,24 +9387,19 @@ pub const Runtime = struct {
         return @ptrCast(@alignCast(context));
     }
     /// One inbox call. Nothing runs while shutting down: every answer stays
-    /// as the caller set it. A projection that cannot be rebuilt for lack of
-    /// memory is cleared rather than left describing an older binding.
+    /// as the caller set it.
     fn inboxCall(context: *anyopaque, call: inbox.Call) void {
         const self = inboxOwner(context);
         if (self.shutting_down and call != .stop) return;
-        const changed = self.inbox.dispatch(call) catch blk: {
-            self.inbox.stop();
-            break :blk true;
-        };
-        if (changed) self.updateChanged();
+        if (self.inbox.dispatchOrStop(call)) self.updateChanged();
     }
     fn inboxRecordDetail(context: *anyopaque, binding: u64, requested: inbox.Id, canonical: ?inbox.Id) bool {
         const self = inboxOwner(context);
         if (self.shutting_down or !self.inbox.recordDetail(binding, requested, canonical)) return false;
-        const scope = self.inbox.account_scope.?;
+        const scope = self.inbox.boundAccountScope().?;
         const source: HandoffSource = .{ .binding = binding, .account = &scope, .referenced = requested.slice(), .canonical = canonical.?.slice() };
         self.changeHandoff(source, .observe, null) catch {
-            self.inbox.verified_task = null;
+            self.inbox.forgetVerifiedTask();
             return false;
         };
         return true;
@@ -11625,283 +10368,11 @@ fn findToolByRouteDigest(
     return null;
 }
 
-fn catalogSnapshotLimits(limits: Limits) catalog_snapshot.Limits {
-    return .{
-        .max_catalog_skills = limits.max_catalog_skills,
-        .max_catalog_issues = limits.max_catalog_issues,
-        .max_skill_arguments = limits.max_skill_arguments,
-        .max_catalog_projection_bytes = limits.max_catalog_projection_bytes,
-    };
-}
-
 fn takeActivityOrder(run: *TestRunRecord) u64 {
     const result = run.next_activity_order;
     std.debug.assert(result != std.math.maxInt(u64));
     run.next_activity_order += 1;
     return result;
-}
-
-fn accountFileChangeSnapshotTier(
-    total: *usize,
-    remaining_slots: *usize,
-    remaining_projection: *usize,
-    tier_capacity: usize,
-    id_bytes: usize,
-) bool {
-    const projected_bytes = std.math.add(
-        usize,
-        id_bytes,
-        file_change_min_display_path_bytes,
-    ) catch return false;
-    const count = @min(
-        remaining_slots.*,
-        @min(tier_capacity, remaining_projection.* / projected_bytes),
-    );
-    const id_escape_overestimate = std.math.mul(
-        usize,
-        id_bytes,
-        json_string_expansion - 1,
-    ) catch return false;
-    if (id_escape_overestimate > file_change_record_snapshot_overhead)
-        return false;
-    total.* = std.math.add(
-        usize,
-        total.*,
-        std.math.mul(
-            usize,
-            count,
-            file_change_record_snapshot_overhead - id_escape_overestimate,
-        ) catch return false,
-    ) catch return false;
-    remaining_slots.* -= count;
-    remaining_projection.* -= count * projected_bytes;
-    return true;
-}
-
-fn fileChangeSnapshotAdditionalBytes(limits: Limits) ?usize {
-    const runs = std.math.mul(
-        usize,
-        limits.max_tasks,
-        limits.max_runs_per_task,
-    ) catch return null;
-    var remaining_slots = std.math.mul(
-        usize,
-        runs,
-        limits.max_file_changes_per_run,
-    ) catch return null;
-    // Tool records no longer enter any snapshot, so no Tool text is set aside
-    // here; every projected byte may belong to a File Change instead.
-    var remaining_projection = limits.max_projection_bytes;
-    var total = std.math.mul(
-        usize,
-        runs,
-        file_change_collection_snapshot_overhead,
-    ) catch return null;
-
-    // File change ids are exactly change-{task}-{generation}-{order}. Across
-    // all live records only 9^3 ids can use three one-digit components, and
-    // only 3*90*9^2 more can have exactly one two-digit component. All other
-    // ids are at least two bytes longer than the absolute minimum. Restore
-    // validates the same canonical identity before admitting persisted state.
-    if (!accountFileChangeSnapshotTier(
-        &total,
-        &remaining_slots,
-        &remaining_projection,
-        file_change_min_id_capacity,
-        file_change_id_min_bytes,
-    )) return null;
-    if (!accountFileChangeSnapshotTier(
-        &total,
-        &remaining_slots,
-        &remaining_projection,
-        file_change_next_id_capacity,
-        file_change_id_next_bytes,
-    )) return null;
-    if (!accountFileChangeSnapshotTier(
-        &total,
-        &remaining_slots,
-        &remaining_projection,
-        remaining_slots,
-        file_change_id_remaining_bytes,
-    )) return null;
-    return total;
-}
-
-fn pendingUiSnapshotBytes(limits: Limits) ?usize {
-    return std.math.add(usize, limits.max_pending_ui_json_bytes, pending_ui_snapshot_overhead) catch null;
-}
-
-// Size the internal reserve for newly admitted collections. Restore preserves
-// eligible historical records beyond these admission quotas. The scoped view
-// writer checks the actual encoded size of every restored view.
-fn admittedSnapshotBudgetBytes(limits: Limits) ?usize {
-    // The 6x bound also covers raw + readable Bash text: readable fields are
-    // emitted only from valid JSON. Its raw re-encoding and selected decoded
-    // strings each fit 3x source bytes (including the "***" redaction marker).
-    // JSON control escapes already occupy bytes in that source; they cannot
-    // independently incur another 6x expansion in the decoded representation.
-    var total = std.math.mul(usize, limits.max_projection_bytes, json_string_expansion) catch return null;
-    // MCP management and installation cards project the same bounded registry.
-    // Count their shared strings in the registry expansion below, rather than
-    // reserving another full registry for the secret-free installation subset.
-    // The extra allowance is for the installation envelope and notice.
-    total = std.math.add(usize, total, 4096) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            mcp_configuration.max_store_bytes,
-            json_string_expansion,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            limits.max_scheduled_task_projection_bytes,
-            json_string_expansion,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(usize, total, root_snapshot_overhead) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            account_snapshot_text_bytes,
-            json_string_expansion,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(usize, total, account_snapshot_overhead) catch
-        return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            custom_provider_snapshot_text_bytes,
-            json_string_expansion,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(usize, total, custom_provider_snapshot_overhead) catch
-        return null;
-    total = std.math.add(usize, total, limits.max_workspace_list_bytes) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, limits.max_tasks, task_snapshot_overhead) catch return null,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            limits.max_scheduled_tasks,
-            scheduled_task_snapshot_overhead,
-        ) catch return null,
-    ) catch return null;
-    const catalog_skill_structure = std.math.add(
-        usize,
-        catalog_skill_snapshot_overhead,
-        std.math.mul(
-            usize,
-            limits.max_skill_arguments,
-            catalog_argument_snapshot_overhead,
-        ) catch return null,
-    ) catch return null;
-    const catalog_structure = std.math.add(
-        usize,
-        catalog_snapshot_overhead,
-        std.math.add(
-            usize,
-            std.math.mul(
-                usize,
-                limits.max_catalog_skills,
-                catalog_skill_structure,
-            ) catch return null,
-            std.math.mul(
-                usize,
-                limits.max_catalog_issues,
-                catalog_issue_snapshot_overhead,
-            ) catch return null,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            limits.max_tasks,
-            catalog_structure,
-        ) catch return null,
-    ) catch return null;
-    const runs = std.math.mul(usize, limits.max_tasks, limits.max_runs_per_task) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, runs, run_snapshot_overhead) catch return null,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        fileChangeSnapshotAdditionalBytes(limits) orelse return null,
-    ) catch return null;
-    const commentary_segments = std.math.mul(
-        usize,
-        runs,
-        limits.max_commentary_segments_per_run,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            commentary_segments,
-            commentary_segment_snapshot_overhead,
-        ) catch return null,
-    ) catch return null;
-    const compacts = std.math.mul(
-        usize,
-        limits.max_tasks,
-        limits.max_compacts_per_task,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, compacts, compact_snapshot_overhead) catch return null,
-    ) catch return null;
-    // A Run carries only its fixed-size Tool summary; the running Tool name is
-    // projected text already paid for above. Range pages add each Run's file
-    // reference index, bounded per page by the block limit, never here.
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, runs, tool_log_snapshot_overhead) catch return null,
-    ) catch return null;
-    const pending_ui = pendingUiSnapshotBytes(limits) orelse return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, limits.max_pending_ui_requests, pending_ui) catch return null,
-    ) catch return null;
-    const ui_record = std.math.add(
-        usize,
-        std.math.mul(usize, ui_record_detail_capacity, json_string_expansion) catch return null,
-        ui_record_snapshot_overhead,
-    ) catch return null;
-    const ui_records = std.math.mul(
-        usize,
-        limits.max_tasks,
-        limits.max_ui_history_per_task,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, ui_records, ui_record) catch return null,
-    ) catch return null;
-    return total;
 }
 
 /// No Control test in this file drives the Agent: they exercise projection,
@@ -14962,7 +13433,7 @@ fn beginTestControlWait(control: *const Runtime) TestControlWakes.Wait {
 }
 
 // What the history writer does after each kind of write ends with an unknown
-// outcome (docs/plans/product-owner-architecture.md §1.5), pinned before S1
+// outcome (docs/product-architecture.md §4.1), pinned before S1
 // moves the writer into its own component. A row that changes is an intended
 // behavior change and is listed in that PR.
 const history_unknown_dispositions = struct {
@@ -23471,6 +21942,18 @@ test "a Workspace attachment reference refuses under a new epoch once its author
     try std.testing.expect(control.mediaThumbnail(.{ .draft_attachment = plain }, &thumbnail_scratch) == .ready);
 }
 
+// A message with an empty attachment list (S12 table): Attachment refuses
+// it as an empty batch when it would lend it (`EmptyBatch`, PR 6); before,
+// Control refused it with `TooManyFiles`. The wire says `too_many_files`
+// for both. Nothing is borrowed or started.
+test "Product ownership: a message with no attachments is refused before anything is borrowed (S12 table)" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var staged: Runtime.StagedTaskInput = .{};
+    try std.testing.expectError(error.EmptyBatch, control.borrowTaskInput(3, .{ .multimodal = .{ .text = "no files", .attachment_ids = &.{} } }, &staged, false));
+    try std.testing.expect(staged.borrow == null);
+}
+
 test "a conversation attachment reference that loses authority while staging releases its copy" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -23492,7 +21975,9 @@ test "a conversation attachment reference that loses authority while staging rel
     try std.testing.expectEqual(@as(?attachment_staging.Rejection, .stale_transfer), capture.rejection);
     try std.testing.expectEqual(@as(usize, 0), control.attachments.used_bytes);
     for (control.attachments.slots) |slot| try std.testing.expect(slot == null);
-    for (control.reference_inputs) |slot| try std.testing.expect(slot == null);
+    // The reference's source went with its copy; the testing allocator
+    // reports it if it did not.
+    try std.testing.expect(!control.attachments.sourcePending());
 }
 
 test "a cancelled conversation attachment reference frees its slot" {
@@ -23514,7 +21999,7 @@ test "a cancelled conversation attachment reference frees its slot" {
     var capture: ReferenceTestCapture = .{};
     try capture.wait(control);
     try std.testing.expect(capture.cancelled);
-    for (control.reference_inputs) |slot| try std.testing.expect(slot == null);
+    try std.testing.expect(!control.attachments.sourcePending());
     for (control.attachments.slots) |slot| try std.testing.expect(slot == null);
     try std.testing.expect(try stageTestConversationReference(control, target) != 0);
 }
@@ -28206,6 +26691,7 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
 
 test {
     _ = file_action;
+    _ = control_limits;
     _ = @import("file_readers.zig");
     _ = office_handoff;
     _ = @import("ownership.zig");

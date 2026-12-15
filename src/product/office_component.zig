@@ -113,6 +113,8 @@ pub const Phase = enum { not_installed, downloading, verifying, installing, read
 /// Why an installation stopped. `timeout` is a local step that ran past its
 /// limit; `blocked` is the system refusing to run the interpreter.
 pub const Failure = enum { network, checksum, archive, no_space, storage, imports, blocked, timeout };
+/// Where a failure came from: the download service, or this computer.
+pub const FailureSource = enum { service, environment };
 pub const Action = enum { install, repair, reinstall, cancel };
 pub const Snapshot = struct {
     phase: Phase = .not_installed,
@@ -126,6 +128,18 @@ pub const Snapshot = struct {
     /// The stage a cancelled job had reached: downloading, verifying or
     /// installing. Null in every other phase.
     cancelled_stage: ?Phase = null,
+
+    /// Where the current failure came from, if there is one. A checksum
+    /// that no longer matches what is installed is this computer's; one
+    /// that does not match a download is the service's.
+    pub fn failureSource(self: Snapshot) ?FailureSource {
+        const reason = self.reason orelse return null;
+        return switch (reason) {
+            .network, .archive => .service,
+            .checksum => if (self.phase == .repair_required) .environment else .service,
+            .no_space, .storage, .imports, .blocked, .timeout => .environment,
+        };
+    }
 
     pub fn busy(self: Snapshot) bool {
         return switch (self.phase) {
@@ -228,6 +242,8 @@ pub const Runtime = struct {
     next: Job = 1,
     /// The generation the last job verified, while the component is ready.
     verified: ?Generation = null,
+    /// When the current installation began, for the state log.
+    install_started_ms: ?u64 = null,
 
     pub fn recover(self: *Runtime, description: Description) Command {
         std.debug.assert(self.job == null);
@@ -244,6 +260,22 @@ pub const Runtime = struct {
         const len = @min(buffer.len, text.len);
         @memcpy(buffer[0..len], text[0..len]);
         return len;
+    }
+
+    /// A user action at `now_ms`: an installation it starts is timed from
+    /// then.
+    pub fn requestAt(self: *Runtime, now_ms: u64, revision: u32, action: Action) Answer {
+        const answer = self.request(revision, action);
+        if (answer.command) |command| if (command == .install) {
+            self.install_started_ms = now_ms;
+        };
+        return answer;
+    }
+
+    /// How long the current installation has run; 0 before one began.
+    pub fn installElapsedMs(self: *const Runtime, now_ms: u64) i64 {
+        const started = self.install_started_ms orelse return 0;
+        return @intCast(now_ms -| started);
     }
 
     /// A user action on the revision the user saw.
@@ -500,4 +532,25 @@ test "Office component offers a Task's card what it allows, but no reinstall and
     _ = runtime.report(job, .{ .finished = .{ .ready = test_generation } });
     try std.testing.expect(runtime.snapshot().allows(.reinstall));
     for ([_]Action{ .install, .repair, .reinstall, .cancel }) |action| try std.testing.expect(!runtime.offers(action));
+}
+
+test "Office component says where each failure came from" {
+    const Row = struct { reason: Failure, phase: Phase = .failed, source: FailureSource };
+    for ([_]Row{
+        .{ .reason = .network, .source = .service },
+        .{ .reason = .archive, .source = .service },
+        .{ .reason = .checksum, .source = .service },
+        .{ .reason = .checksum, .phase = .repair_required, .source = .environment },
+        .{ .reason = .no_space, .source = .environment },
+        .{ .reason = .storage, .source = .environment },
+        .{ .reason = .imports, .source = .environment },
+        .{ .reason = .blocked, .source = .environment },
+        .{ .reason = .timeout, .source = .environment },
+    }) |row| {
+        var view = (Runtime{}).snapshot();
+        view.phase = row.phase;
+        view.reason = row.reason;
+        try std.testing.expectEqual(@as(?FailureSource, row.source), view.failureSource());
+    }
+    try std.testing.expectEqual(@as(?FailureSource, null), (Runtime{}).snapshot().failureSource());
 }

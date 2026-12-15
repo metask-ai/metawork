@@ -1,5 +1,5 @@
-//! Task's model intent and binding (docs/plans/product-owner-architecture.md
-//! §5.1): the intent a person chooses for the Task's next model use and its
+//! Task's model intent and binding (docs/product-architecture.md
+//! §2.1): the intent a person chooses for the Task's next model use and its
 //! confirmation, the one binding plan projection and admission both read, and
 //! the Metask credential the installed binding and its media run on, renewed
 //! from Account and accounted for when a renewal fails.

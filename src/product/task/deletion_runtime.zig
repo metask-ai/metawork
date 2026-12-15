@@ -1,4 +1,4 @@
-//! Task deletion (docs/plans/product-owner-architecture.md §5.1, S8): the
+//! Task deletion (docs/product-architecture.md §2.2): the
 //! deletion intent and the pass that advances it to the record's removal.
 //! The state machine itself is task/deletion.zig.
 
