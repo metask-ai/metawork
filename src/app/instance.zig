@@ -125,24 +125,20 @@ pub const Failure = enum {
     data_move_failed,
 };
 
-pub fn failureMessage(failure: Failure, chinese: bool) []const u8 {
-    if (chinese) return switch (failure) {
+/// What the person is told, in Chinese: a launch that stops here has no
+/// Renderer, and so no display language of the person's choosing.
+pub fn failureMessage(failure: Failure) []const u8 {
+    return switch (failure) {
         .startup_failed => "MetaWork 启动失败。请重试，或查看应用日志。",
         .older_version_running => "另一个较旧版本的 MetaWork 正在运行。请先从托盘退出它，再打开这个版本。",
         .primary_unresponsive => "正在运行的 MetaWork 没有响应。请返回该窗口，或退出后重试。",
         .data_move_failed => "MetaWork 没能把旧版本的数据移到新位置，数据仍在原处。请确认 ~/Library/Application Support 下的 MetaWork 文件夹可以访问，然后重新打开 MetaWork。",
     };
-    return switch (failure) {
-        .startup_failed => "MetaWork could not start. Try again. If the problem continues, check the application log.",
-        .older_version_running => "An older version of MetaWork is running. Quit it from the tray before opening this version.",
-        .primary_unresponsive => "MetaWork is already running but could not be activated. Return to the running app or quit it and try again.",
-        .data_move_failed => "MetaWork could not move the earlier version's data to its new location; the data is where it was. Check that the MetaWork folder in ~/Library/Application Support can be opened, then open MetaWork again.",
-    };
 }
 
 /// A system message box, for a launch that has no window.
-pub fn showFailure(failure: Failure, chinese: bool) void {
-    system_alert.showError("MetaWork", failureMessage(failure, chinese));
+pub fn showFailure(failure: Failure) void {
+    system_alert.showError("MetaWork", failureMessage(failure));
 }
 
 /// Why a startup migration stopped a launch before its claim.
@@ -168,12 +164,10 @@ pub const LaunchReport = struct {
 };
 
 test "single-instance failure texts distinguish startup from an existing primary" {
-    for ([_]bool{ false, true }) |chinese| {
-        for (std.enums.values(Failure)) |failure| try std.testing.expect(failureMessage(failure, chinese).len != 0);
-        try std.testing.expect(!std.mem.eql(u8, failureMessage(.startup_failed, chinese), failureMessage(.primary_unresponsive, chinese)));
-    }
-    try std.testing.expect(std.mem.indexOf(u8, failureMessage(.startup_failed, false), "already running") == null);
-    try std.testing.expect(std.mem.indexOf(u8, failureMessage(.primary_unresponsive, false), "already running") != null);
+    for (std.enums.values(Failure)) |failure| try std.testing.expect(failureMessage(failure).len != 0);
+    try std.testing.expect(!std.mem.eql(u8, failureMessage(.startup_failed), failureMessage(.primary_unresponsive)));
+    try std.testing.expect(std.mem.indexOf(u8, failureMessage(.startup_failed), "正在运行") == null);
+    try std.testing.expect(std.mem.indexOf(u8, failureMessage(.primary_unresponsive), "正在运行") != null);
 }
 
 test "single-instance early stops keep the migration's reason" {

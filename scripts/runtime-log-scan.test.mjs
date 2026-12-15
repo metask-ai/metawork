@@ -25,7 +25,6 @@ for (const mode of ["", "--renderer", "--bridge"]) {
       event: "log.header",
       fields: {
         optimize: "Debug",
-        ui_language: "en-US",
       },
     };
     for (const [event, fields, diagnostic] of [
@@ -39,7 +38,7 @@ for (const mode of ["", "--renderer", "--bridge"]) {
       );
       const run = spawnSync(
         process.execPath,
-        [scanner, dir, "en-US", ...(mode ? [mode] : [])],
+        [scanner, dir, ...(mode ? [mode] : [])],
         { encoding: "utf8" },
       );
       assert.ifError(run.error);

@@ -4211,15 +4211,14 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /runtime\.defaultApp\("https", &browser\)[\s\S]*runtime\.openPath\(path, app\)/,
   );
   assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
-  const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
-  assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
-    "GetUserPreferredUILanguages",
-  ]);
-  assert.deepEqual(
-    zigFiles("src/").filter((file) =>
-      read(file).includes('@import("windows_logging")'),
-    ),
-    ["src/app/logging.zig"],
+  // The WebView engine comes from the SDK and no process reads the system
+  // language: the Windows logging seam is gone.
+  assert.ok(
+    !existsSync(new URL("src/native_sdk_compat/logging_windows.zig", root)),
+  );
+  assert.doesNotMatch(
+    zigFiles("src/").map(read).join("\n") + read("build.zig"),
+    /windows_logging|GetUserPreferredUILanguages/,
   );
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
   assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [

@@ -1147,7 +1147,9 @@ const App = struct {
 
     fn requestRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) !void {
         try runtime.focusWindow(app_window.main_window_id);
-        const zh = systemChinese();
+        // The Renderer is gone; its last display language picks the words,
+        // and Chinese stands until it has reported one.
+        const zh = (self.platform.display_language orelse .@"zh-CN") == .@"zh-CN";
         self.recovery_dialog = try runtime.requestMessageDialog(.{
             .title = "MetaWork",
             .style = .warning,
@@ -1592,12 +1594,6 @@ fn logWebEngine(native_runtime: *native_sdk.Runtime) void {
     });
 }
 
-fn systemChinese() bool {
-    var language: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
-    const tag = logging.systemLanguage(&language).bytes();
-    return std.ascii.eqlIgnoreCase(tag, "zh") or std.ascii.startsWithIgnoreCase(tag, "zh-");
-}
-
 fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const instance.LaunchReport, failure: ?anyerror) void {
     logging.install(.launch, launch orelse return);
     defer logging.close(logging.deadline(io, 250));
@@ -1685,7 +1681,7 @@ pub fn run(init: std.process.Init) !void {
         .stop => |stop| {
             // Logging is not installed yet; the launch line records why.
             launch_report.stopBeforeClaim(stop.failure, stop.detail);
-            if (interactive) instance.showFailure(launch_report.failure.?, systemChinese());
+            if (interactive) instance.showFailure(launch_report.failure.?);
             return error.StartupMigrationDeferred;
         },
     };
@@ -1731,7 +1727,7 @@ pub fn run(init: std.process.Init) !void {
             launch_report.result = .not_delivered;
             launch_report.failure = .primary_unresponsive;
             logSecondary(init.io, launch, &launch_report, null);
-            if (interactive) instance.showFailure(.primary_unresponsive, systemChinese());
+            if (interactive) instance.showFailure(.primary_unresponsive);
             // The SDK's code for the result, so a launching script can tell
             // the outcomes apart.
             std.process.exit(result.exitCode());
@@ -1742,11 +1738,11 @@ pub fn run(init: std.process.Init) !void {
     var lease = (instance_lease.acquireWithin(init.io, paths_state.dataDir(), instance_lease.wait_ms) catch |err| {
         launch_report.failure = .startup_failed;
         launch_report.detail = err;
-        if (interactive) instance.showFailure(.startup_failed, systemChinese());
+        if (interactive) instance.showFailure(.startup_failed);
         return error.DataRootLeaseUnavailable;
     }) orelse {
         launch_report.failure = .older_version_running;
-        if (interactive) instance.showFailure(.older_version_running, systemChinese());
+        if (interactive) instance.showFailure(.older_version_running);
         return error.DataRootLeaseHeld;
     };
     defer lease.deinit();
@@ -2746,9 +2742,6 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
 
 test "SDK consumption writes both startup logs before a Renderer or peer exists" {
     const io = std.testing.io;
-    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
-    const expected = logging.systemLanguage(&language_buffer).bytes();
-    try std.testing.expect(!std.mem.eql(u8, expected, "invalid"));
     inline for (.{ .ui, .execution }) |role| {
         var filename: [32]u8 = undefined;
         const name = try logging.testing.currentFilename(role, &filename);
@@ -2771,7 +2764,7 @@ test "SDK consumption writes both startup logs before a Renderer or peer exists"
                     const header = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, first, .{});
                     defer header.deinit();
                     try std.testing.expectEqualStrings("log.header", header.value.object.get("event").?.string);
-                    try std.testing.expectEqualStrings(expected, header.value.object.get("fields").?.object.get("ui_language").?.string);
+                    try std.testing.expect(header.value.object.get("fields").?.object.get("ui_language") == null);
                     try std.testing.expect(std.mem.indexOf(u8, second, "\"app.started\"") != null);
                     break;
                 }
@@ -2945,9 +2938,8 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
 
 fn scanBridgeLogs(path: []const u8, mode: []const u8) !void {
     const io = std.testing.io;
-    var language_buffer: [logging.LanguageTag.max_bytes + 1]u8 = undefined;
     const scan = try std.process.run(std.testing.allocator, io, .{
-        .argv = &.{ "node", "tests/fixtures/scan_runtime_logs.mjs", path, logging.systemLanguage(&language_buffer).bytes(), mode },
+        .argv = &.{ "node", "tests/fixtures/scan_runtime_logs.mjs", path, mode },
         .timeout = .{ .deadline = logging.deadline(io, 30_000) },
     });
     defer std.testing.allocator.free(scan.stdout);
