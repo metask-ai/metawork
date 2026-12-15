@@ -2001,9 +2001,20 @@ const RecordingEffects = struct {
     video_len: usize = 0,
     report: [1024]u8 = undefined,
     report_len: usize = 0,
+    office_run_id: u64 = 0,
 
     fn of(context: ?*anyopaque) *RecordingEffects {
         return @ptrCast(@alignCast(context.?));
+    }
+
+    fn readOffice(_: *anyopaque, _: std.mem.Allocator, _: agent.read_office.Arguments, _: *const std.atomic.Value(bool)) agent.read_office.Outcome {
+        return .{ .failed = .unavailable };
+    }
+
+    fn officeDependencies(context: *anyopaque, a: std.mem.Allocator, run_id: u64) ?agent.load_office_dependencies.Outcome {
+        const self = of(context);
+        self.office_run_id = run_id;
+        return .{ .status = .ready, .python = a.dupe(u8, "/managed/python") catch return null, .version = a.dupe(u8, "2026.12.12") catch return null };
     }
 
     fn inspect(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
@@ -2097,7 +2108,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
     var effects: RecordingEffects = .{};
     const reader: agent.ImageGenerationCredentialReader = .{ .context = &effects, .read_fn = RecordingEffects.readCredential };
     const transport: agent.CompletionTransport = .{ .context = &effects, .perform_fn = RecordingEffects.perform };
-    const prepared = route.session.prepareRunWithVision(.{ .text = "hello" }, .{
+    const prepared = route.session.prepareRunWithReaders(.{ .text = "hello" }, .{
         .binding = .{
             .endpoint = "https://media.example.test/v1/images/generations",
             .source = "fixture-source",
@@ -2121,7 +2132,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
         .transport = transport,
         .can_disable_reasoning = true,
         .target = .{ .provider_id = "fixture-source", .protocol = .anthropic_messages, .model = "vision", .base_url = "https://media.example.test/v1/messages" },
-    });
+    }, .{ .context = &effects, .read_fn = RecordingEffects.readOffice, .dependencies_fn = RecordingEffects.officeDependencies });
 
     const run_id = prepared catch |err| {
         std.debug.print("prepare: {s}\n", .{@errorName(err)});
@@ -2132,11 +2143,12 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
 
     // What the execution half got back from each effect, as it reported it.
     try std.testing.expectEqualStrings(
-        "vision=vision:true:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
+        "office=ready:/managed/python:2026.12.12;vision=vision:true:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
             "video_credential=renewed-key;video_stream=MP4BYTES;video_saved=videos/a.mp4:1024;",
         effects.report[0..effects.report_len],
     );
-    // And what reached the Host's.
+    // And what reached the Host's: the Office answer is for the Run itself.
+    try std.testing.expectEqual(run_id, effects.office_run_id);
     try std.testing.expectEqualStrings("out/report.txt", effects.inspected[0..effects.inspected_len]);
     try std.testing.expectEqualStrings("PNGBYTES", effects.image_bytes[0..effects.image_len]);
     try std.testing.expectEqualStrings("MP4BYTES", effects.video_bytes[0..effects.video_len]);

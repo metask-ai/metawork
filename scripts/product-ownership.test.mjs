@@ -41,8 +41,10 @@ const RATCHET = {
   // Task answers Session pressure in its own create (`releaseIdleSession`)
   // (187 -> 188). S8: deletion, Session release, credential retirement and
   // the preserved-history scrub are no Control calls of Task any more
-  // (188 -> 184).
-  taskMethodsCalledByControl: 184,
+  // (188 -> 184). The Office request PR added raising a Task's request from
+  // the Runs' handoff, the user's answer to it and whether it still stands
+  // for the component's own actions (184 -> 187).
+  taskMethodsCalledByControl: 187,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -51,15 +53,22 @@ const RATCHET = {
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
   // (a component: its reentry tripwire and end-of-pass publication); PR 4
-  // moved the new-Task default approval mode into the Task collection.
-  controlFields: 77,
+  // moved the new-Task default approval mode into the Task collection
+  // (78 -> 77). The Office request PR added Application's port to the
+  // component's jobs (a component) and the handoff of the requests Runs
+  // raise on their tool callback's thread (a lane) (77 -> 79).
+  controlFields: 79,
   // G1: the Task Port by category: every Task method Control calls is
   // registered in `task_port` (src/product/control/ownership.zig) as a
   // command, a query, a protocol entry or the migration remainder `other`.
   // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
   // allowlist.
-  portCommands: 26,
-  portQueries: 89,
+  // The Office request PR added two commands, `answerOfficeRequest` (the
+  // user's answer) and `raiseOfficeRequest` (from the Runs' handoff)
+  // (26 -> 28), and the query `officeRequestStands`; with PR 4's query
+  // `defaultApprovalMode`, queries 88 -> 90.
+  portCommands: 28,
+  portQueries: 90,
   portProtocol: 9,
   portOther: 60,
   // G4: paths from the execution table, an owner callback or any function
@@ -275,6 +284,12 @@ const TASK_EXPORTS = [
   "DurableCommit",
   "CheckpointEffects",
   "OperationEffects",
+  // The Office request (task/office_request.zig): the user's answer on
+  // its card, what the Task made of it, and the component's facts Control
+  // gives by value.
+  "OfficeAnswer",
+  "OfficeAnswerResult",
+  "OfficeFacts",
   "WorkspaceOrderEffect",
   "RunClock",
   "RunTrace",

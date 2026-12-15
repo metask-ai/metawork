@@ -23,6 +23,7 @@ pub const capabilities = @import("capabilities.zig");
 pub const image_generation = @import("image_generation.zig");
 pub const generate_image = @import("generate_image.zig");
 pub const read_office = @import("read_office.zig");
+pub const load_office_dependencies = @import("load_office_dependencies.zig");
 pub const view_image = @import("view_image.zig");
 pub const generate_video = @import("generate_video.zig");
 pub const mcp_install = @import("mcp_install.zig");
@@ -200,4 +201,5 @@ test {
     _ = generate_video;
     _ = mcp_install;
     _ = read_office;
+    _ = load_office_dependencies;
 }
