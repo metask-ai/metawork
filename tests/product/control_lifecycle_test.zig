@@ -1282,6 +1282,47 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
     }
 }
 
+// S13 table (docs/plans/product-owner-architecture.md §1.4.8): a request
+// whose arguments name a known credential where it cannot be redacted (a
+// key) is never sent to the reviewer, and goes to the person. Pinned
+// before PR 6 records it apart from an unavailable reviewer.
+test "Product ownership: a review whose arguments name a known credential is not sent (S13 table)" {
+    fake_core.reset();
+    // Escaped, so only the decoded key names it: the projection's text
+    // redaction does not see it, and a key cannot be redacted in place.
+    fake_core.permission_arguments_json = "{\"fixture\\u002dsecret\":1}";
+    fake_core.setNextPlan(.ui_wait);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var transport: ReviewerTransport = .{};
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.review_finished" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.approval_mode = .auto_review;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "Inspect the local operation" });
+    try waitControlSnapshot(&control, "\"permissionReviewState\":\"needs_user\"");
+    try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
+    try records.expect(0, .@"permission.review_finished", .warn, .{
+        .task_id = task_id,
+        .run_id = control.testTask(task_id).?.durable.runs[0].?.id,
+        .outcome = "failed",
+        .cause = "unavailable",
+        .origin = "unknown",
+        .http_status = null,
+        .sub_reason = null,
+        .tool_namespace = "builtin",
+    });
+}
+
 test "queued input skips permission review and keeps the request available for the user" {
     var records: product_control.TestSupport.RunLog = .{};
     var configuration = productControlConfiguration();
