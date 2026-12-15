@@ -4,9 +4,11 @@
 //! releases ran as (legacy.zig) to the release identity. Only the release
 //! build runs it, from the one row of `startup_migrations` in src/app.zig:
 //! development and automation builds have identities of their own.
-//! Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
-//! the release that switches to the release identity.
-//! Upgrading from 0.3.x after removal: install <V+2> and open it once first.
+//! Remove when: 90 days have passed since <V>, the release that switches
+//! to the release identity, and at least two public releases have shipped
+//! after it.
+//! Upgrading from 0.3.x after removal: install the last release before the
+//! removal and open it once first.
 //! Remove together: this directory; its row in `startup_migrations`
 //! (src/app.zig) and the `identity_migration` Files client
 //! (src/app/fs_clients.zig, never reused); its guard entries in

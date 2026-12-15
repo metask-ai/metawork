@@ -64,8 +64,8 @@
 | [Models 退役格式识别](#models-退役格式识别) | 过渡 | 0.1.6–0.2.9 |
 | [定时任务退役格式识别](#定时任务退役格式识别) | 过渡 | 0.1.0–0.2.9 |
 | [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
-| [用户设置的一次性导入](#用户设置的一次性导入) | 过渡 | 0.1.0 至 `<R0>` 的前一个版本 |
-| [交接草稿的一次性导入](#交接草稿的一次性导入)         | 过渡 | 0.3.0 至 `<D>` 的前一个版本  |
+| [用户设置的一次性导入](#用户设置的一次性导入) | 过渡 | 0.1.0–0.3.7 |
+| [交接草稿的一次性导入](#交接草稿的一次性导入)         | 过渡 | 0.3.0–0.3.7 |
 | [正式版身份迁移](#正式版身份迁移) | 过渡 | 0.1.0 至 `<V>` 的前一个版本 |
 | [正式版身份：安装器退役旧安装](#正式版身份安装器退役旧安装) | 过渡 | Windows 0.3.5 至 `<V>` 的前一个版本 |
 | [读取工具认旧路径](#读取工具认旧路径) | 长期 | macOS 0.1.0 至 `<V>` 的前一个版本 |
@@ -155,10 +155,10 @@
   - 测试：`scripts/host-settings.test.mjs`；`scripts/run-error-report.test.mjs` 里旧版本关掉自动上报的用例；`src/app/legacy_preferences_import.zig` 的单元测试；`src/bridge/dispatcher.zig` 里 `metawork.settings.importLegacy` 的断言。
 - **owner**：Application（用户设置，`src/app/settings.zig`）。
 - **为什么需要**：
-  - 显示语言 `metawork.locale` 从 0.1.0 起写在 localStorage，模型设置引导 `metawork.model-setup-handled` 从 0.2.7 起，自动上报开关 `metawork.feedback.automatic-error-reports` 从 0.3.3 起。从 `<R0>` 起，这三项由 Host 保存。
-  - 正式版身份切换以后，Windows 安装器会把旧身份的 WebView2 profile 复制到新身份，所以跳过 `<R0>` 直接装上切换后版本的用户，也要靠这一项把旧值带进 Host。macOS 的 WebView 存储按 bundle id 分开，只有在旧身份下运行过 `<R0>` 及以后版本的用户能带过来。
-- **删除条件**：`<V>` 之后再发出两个对外版本。`<V>` 是正式版身份切换所在的对外版本。`<R0>` 和 `<V>` 在各自发布时填入。
-- **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本，并打开一次，再升级。直接升级会失去这三项旧值：语言回到跟随系统；自动上报回到默认开启，用户以前关掉的会重新打开；模型设置引导会再出现一次。三个旧的 localStorage 键留在 WebView profile 里。
+  - 显示语言 `metawork.locale` 从 0.1.0 起写在 localStorage，模型设置引导 `metawork.model-setup-handled` 从 0.2.7 起，自动上报开关 `metawork.feedback.automatic-error-reports` 从 0.3.3 起。从 0.3.8 起，这三项由 Host 保存。
+  - 正式版身份切换以后，Windows 安装器会把旧身份的 WebView2 profile 复制到新身份，所以跳过 0.3.8 直接装上切换后版本的用户，也要靠这一项把旧值带进 Host。macOS 的 WebView 存储按 bundle id 分开，只有在旧身份下运行过 0.3.8 及以后版本的用户能带过来；其余用户由[正式版身份迁移](#正式版身份迁移)在搬迁数据根时补上自动上报和模型设置引导两项，语言跟随系统。
+- **删除条件**：`<V>` 发出满 90 天，并且之后至少又发出两个对外版本。`<V>` 是正式版身份切换所在的对外版本，在它发布时填入。只数版本不够：发版几乎每天一次，两个版本可能一周就发完，而 0.3.x 到 `<V>` 只能手动安装，不常打开 MetaWork 的用户会跳过中间的版本。
+- **删除后旧版本用户怎么升级**：先安装删除之前的最后一个对外版本，并打开一次，再升级。直接升级会失去这三项旧值：语言回到跟随系统；自动上报回到默认开启，用户以前关掉的会重新打开；模型设置引导会再出现一次。三个旧的 localStorage 键留在 WebView profile 里。
 
 ### 交接草稿的一次性导入
 
@@ -170,17 +170,18 @@
   - 测试：`src/app/drafts_coordinator.zig` 的 `legacy handoff import fills only what the store does not have` 与 `drafts coordinator imports old handoffs and lists them`；`src/bridge/dispatcher.zig` 里 `metawork.drafts.importLegacy` 的断言。
 - **owner**：Product Control（Composer 草稿，`src/product/drafts.zig`）。
 - **为什么需要**：
-  - 交接草稿从 0.3.0 起写在 localStorage（`c1fb5d99`）。从 `<D>` 起，所有草稿由 Host 保存。
-  - 正式版身份切换以后，Windows 安装器会把旧身份的 WebView2 profile 复制到新身份，所以跳过 `<D>` 直接装上切换后版本的用户，也要靠这一项把交接草稿带进 Host。macOS 的 WebView 存储按 bundle id 分开，只有在旧身份下运行过 `<D>` 及以后版本的用户能带过来。
-- **删除条件**：与[用户设置的一次性导入](#用户设置的一次性导入)相同，`<V>` 之后再发出两个对外版本，可以在同一个变更里一起删除。`<D>` 在发布时填入。
-- **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本，并打开一次，再升级。直接升级会失去还没完成的交接草稿，包括「已发出创建、结果未知」的标记：创建如果已经在 Host 成功，Task 本身还在，只是收件箱里不再显示「继续草稿」。旧的 localStorage 键留在 WebView profile 里。
+  - 交接草稿从 0.3.0 起写在 localStorage（`c1fb5d99`）。从 0.3.8 起，所有草稿由 Host 保存。
+  - 正式版身份切换以后，Windows 安装器会把旧身份的 WebView2 profile 复制到新身份，所以跳过 0.3.8 直接装上切换后版本的用户，也要靠这一项把交接草稿带进 Host。macOS 的 WebView 存储按 bundle id 分开，只有在旧身份下运行过 0.3.8 及以后版本的用户能带过来。
+- **删除条件**：与[用户设置的一次性导入](#用户设置的一次性导入)相同，`<V>` 发出满 90 天，并且之后至少又发出两个对外版本，可以在同一个变更里一起删除。
+- **删除后旧版本用户怎么升级**：先安装删除之前的最后一个对外版本，并打开一次，再升级。直接升级会失去还没完成的交接草稿，包括「已发出创建、结果未知」的标记：创建如果已经在 Host 成功，Task 本身还在，只是收件箱里不再显示「继续草稿」。旧的 localStorage 键留在 WebView profile 里。
 
 ### 正式版身份迁移
 
 - **做什么**：`<V>` 以前的正式版以开发身份 `com.metask.metawork.dev` 运行。正式版构建第一次启动时，把这些数据和凭据一次性迁到正式版身份 `com.metask.metawork`，此后不再迁移：
   - macOS 的数据根从 `~/Library/Application Support/MetaWork Dev` 整体改名为 `~/Library/Application Support/MetaWork/Data`。改名在建出新数据根之前、持有旧数据根的单实例租约时完成，同一卷上一次改名，从不复制。旧数据根被另一个进程占着时（旧版还开着），这次启动停下，提示先退出旧版，不在新位置建任何东西。Windows 的数据根不变。
   - 数据根改名以后，Task 历史在加载时把它自己记下的绝对路径（Workspace 和 Task 的根、按绝对路径定位的文件引用、原样保留的记录里的同样路径）从旧根改到新根，并在同一个事务里写下一条数据根搬迁记录（历史库的 `data_root_relocations`，见 [Product 架构](product-architecture.md#43-workbench-历史存储)）。对话、审批记录和 AgentCore checkpoint 里的旧路径不改写；Task 记住的授权也不改写，旧根下的授权搬迁后不再命中，同一操作按没有记住过处理（见 [Product 架构](product-architecture.md#43-workbench-历史存储) 的 Task 授权）。
-  - 改名时旧数据根里没有 `settings/` 目录，说明这个数据根从没运行过由 Host 保存用户设置的版本（`<R0>` 起，见[用户设置的一次性导入](#用户设置的一次性导入)）。这些设置留在旧 bundle id 的 WebKit 存储里，新身份读不到。改名前在迁移记录里记下这一点；取得租约以后、设置的 store 打开之前，经设置的 owner 只填用户还没定的项：自动错误报告记为关闭（用户的选择无法得知时一律关闭，和设置本身的规则一致），模型设置引导记为已处理（这些版本第一次启动就会弹出它）；语言不填，跟随系统。填不上时不挡其他步骤，下次启动再试。Windows 的数据根不搬，安装器复制了旧 WebView2 profile，由用户设置的一次性导入带过去，不做这一步。
+  - 改名时旧数据根里没有 `settings/` 目录，说明这个数据根从没运行过由 Host 保存用户设置的版本（0.3.8 起，见[用户设置的一次性导入](#用户设置的一次性导入)）。这些设置留在旧 bundle id 的 WebKit 存储里，新身份读不到。改名前在迁移记录里记下这一点；取得租约以后、设置的 store 打开之前，经设置的 owner 只填用户还没定的项：自动错误报告记为关闭（用户的选择无法得知时一律关闭，和设置本身的规则一致），模型设置引导记为已处理（这些版本第一次启动就会弹出它）；语言不填，跟随系统。填不上时不挡其他步骤，下次启动再试。Windows 的数据根不搬，安装器复制了旧 WebView2 profile，由用户设置的一次性导入带过去，不做这一步。
+  - 历史以外的存储里，MetaWork 自己默认不写数据根下的绝对路径，搬迁时没有别的文件要改写。只有用户或模型把位置选在了数据根里才会有，这两处不跟随搬迁：MCP 连接器里 STDIO 服务器的命令、参数和工作目录（模型在自动工作区里装本地 MCP 服务器时会出现），搬迁后这个连接器启动不了，重新安装一次即可；改它会改变连接的批准指纹，不为一段过渡代码改变批准的语义。自定义的自动工作区根选在旧数据根里时，搬迁后显示不可用，重新选择或恢复默认即可。
   - 凭据在各 owner 读凭据之前，从旧服务名 `com.metask.metawork.dev.account`、`….account.custom-providers`、`….mcp` 搬到 `com.metask.metawork.account`、`….models`、`….mcp`。要搬的账户名由 Account、Models、MCP 只读地列出；每一项读旧、写新、读回核对，相同才删旧；旧条目删不掉时覆盖成占位值，此后旧服务名下只剩占位值的条目不算有旧值，从不搬；新服务名下已经有值时，以新的为准，读回以后删旧（不同只会出现在上一次失败、owner 随后运行并写了自己的值的时候）。Account 的 refresh token 和与它绑定的进行中标记作为一个单元：新服务名下任何一个有了自己的值，新的一对保留，旧的一对一起删。Models 排队等删除的槽位先删，不搬。每一项单独成败，一项失败不挡后面的项，失败的下次启动重试。以上是 Windows 的做法：凭据管理器按当前用户存放，不区分程序，静默完成。
   - macOS 上读别的程序建的钥匙串条目会弹系统对话框，所以启动时一个旧值都不读：只用不读值的属性查询找出哪些旧条目存在，新服务名下已经有值的旧条目不读就退役（删不掉就覆盖成占位值，从不在没有条目的地方新建），其余按 owner、按条目记进迁移记录（`waiting`），留给用户。之后每次启动先结清这份清单，同样不读任何值：新服务名下有了值（例如用户重新登录、重新填写）或 owner 已经不再引用的旧条目退役，已经不存在的移出清单；owner 的文件不在时，它的旧条目留着，作为恢复的依据。一个 owner 清单空了就算完成。
   - 留给用户的条目里，模型 API Key 和用户在连接器里填的密钥（传输的参数、环境变量、请求头、敏感地址，以及安装要求的密钥）可以在用户同意后导入：一次性说明和设置里的「从旧版导入」把用户的回答交给 Host，导入安排在下次启动、任何 owner 读凭据之前，由主程序逐项读旧值，macOS 每项弹一次钥匙串对话框，再按上面同样的规则写新、读回、处理旧条目。只计入、只读取确实存在、新服务名下还没有值的旧条目；新服务名下已经有值的不读就退役。每一项单独成败，用户拒绝的留在清单里，可以再次要求导入；一次要求只导入一次。Account 的 refresh token、MCP 的 OAuth 授权（客户端密钥、token、私有资源地址）不导入，用户重新登录、重新授权即可，不用为它们放行钥匙串；MCP `transaction.json` 里没完成的变更引用的定位符也不导入，那次变更按 MCP 自己的恢复规则收尾。owner 自己不会在运行中看到凭据被换掉。
@@ -188,18 +189,18 @@
   - 每一步做完或者留给下次启动，崩溃以后从中断处续做。进度记在数据根的 `.metawork-identity.json`，旧数据根的路径记在这里，改名前写进旧根，随目录一起搬走；改名以后记录读不出来时，按 macOS 的目录布局推出旧根，历史照样跟随。
   - 没有旧数据根时，这一步从不挡住启动，交给原来的数据根解析；旧版占着旧根时，等待期间反复尝试它的租约；同版本的另一个实例先改了名，就跟着用新根。改名失败时提示数据没能移到新位置、仍在原处。这一步的结果在日志装好以后补记，停下的启动记在启动结果那一行里。
 - **代码**：
-  - 模块：`src/app/identity_migration/`。`root.zig` 的 `migration` 是唯一入口，只有 `src/app.zig` 的 `startupMigrationsFor` 引用一行，并且只在切换到正式版身份以后的 release 构建里列入：切换之前在本机编出的 release 构建不迁移，不会动已安装的 0.3.x 的数据和凭据，也不会把它们记为已迁移。`src/app.zig` 的单元测试钉住这一条。旧身份的值只写在 `legacy.zig` 里；`record.zig` 是进度记录，`data_root.zig` 是 macOS 数据根改名，`credentials.zig` 是凭据搬迁（Windows 的 `move`，macOS 的 `leave`），`credentials_macos.zig` 是 macOS 上不读值、只看旧条目在不在的钥匙串查询，`faults.zig` 是测试用的崩溃注入。
+  - 模块：`src/app/identity_migration/`。`root.zig` 的 `migration` 是唯一入口，只有 `src/app.zig` 的 `startupMigrationsFor` 引用一行，并且只在 release 构建里列入：开发和自动化构建有各自的身份，不迁移。`src/app.zig` 的单元测试钉住这一条。旧身份的值只写在 `legacy.zig` 里；`record.zig` 是进度记录，`data_root.zig` 是 macOS 数据根改名，`credentials.zig` 是凭据搬迁（Windows 的 `move`，macOS 的 `leave`），`credentials_macos.zig` 是 macOS 上不读值、只看旧条目在不在的钥匙串查询，`faults.zig` 是测试用的崩溃注入。
   - 不做的事：方案原来在 macOS 包里放一个签名为旧身份的助手（`app.zon` 里名为 `dev` 的 `external_bin`），让它不弹框地读旧条目。审查发现它只能认启动它的父进程，认不出实际通信的管道；MetaWork 自己会启动不受信任的子进程（MCP 服务器、执行进程下的工具命令），它们可以拿自己的管道启动助手，读出的值会进到工具输出。所以去掉了助手，旧条目只走用户确认的导入。正式版身份切换因此不再加这个 `external_bin`，打包脚本也不再核对它的签名。
-  - 用户同意后的导入：`src/app/identity_migration/legacy_import.zig`。`run` 描述还在等用户同意的项并记下回答（记录的 `import_requested`、`import_notice_answered`），`settle` 和 `importAtLaunch` 在每次启动由 `root.zig` 的 macOS 凭据步骤调用。`src/app.zig` 只引用它一次，并且只在 macOS 上切换到正式版身份以后的 release 构建里装上 Bridge host（`legacy_credentials_enabled`）。命令 `metawork.identity.legacyCredentials` 登记在 `src/bridge/commands.zig`、`app.zon` 和 `frontend/src/contracts/commands.ts`，由 `src/bridge/dispatcher.zig` 的 `legacyCredentials` 处理，Renderer 经 `frontend/src/services/client.ts` 的 `legacyCredentials` 调用、`frontend/src/contracts/legacy-credentials.ts` 解码。Renderer 侧集中在 `frontend/src/features/legacy-import/`，只有 `frontend/src/app/App.tsx` 使用它：外壳里的一次性说明，和交给设置页通用分区的那一行（`app/settings/Settings.tsx` 的 `legacyImport`）；文案是 `legacy_import.*`。MCP 的 `configuration.readEnteredSecretLocators` 是 owner 的只读能力，不是过渡代码。
+  - 用户同意后的导入：`src/app/identity_migration/legacy_import.zig`。`run` 描述还在等用户同意的项并记下回答（记录的 `import_requested`、`import_notice_answered`），`settle` 和 `importAtLaunch` 在每次启动由 `root.zig` 的 macOS 凭据步骤调用。`src/app.zig` 只引用它一次，并且只在 macOS 的 release 构建里装上 Bridge host（`legacy_credentials_enabled`）。命令 `metawork.identity.legacyCredentials` 登记在 `src/bridge/commands.zig`、`app.zon` 和 `frontend/src/contracts/commands.ts`，由 `src/bridge/dispatcher.zig` 的 `legacyCredentials` 处理，Renderer 经 `frontend/src/services/client.ts` 的 `legacyCredentials` 调用、`frontend/src/contracts/legacy-credentials.ts` 解码。Renderer 侧集中在 `frontend/src/features/legacy-import/`，只有 `frontend/src/app/App.tsx` 使用它：外壳里的一次性说明，和交给设置页通用分区的那一行（`app/settings/Settings.tsx` 的 `legacyImport`）；文案是 `legacy_import.*`。MCP 的 `configuration.readEnteredSecretLocators` 是 owner 的只读能力，不是过渡代码。
   - 启动点：`src/app/startup_migration.zig` 定义一次性启动迁移在启动中的四个位置，不是过渡代码。
   - 用到的 owner 能力不是过渡代码，也不认识任何身份：Task 历史的数据根搬迁（`src/product/task/history_relocation.zig`、`Repository.relocate`、`history_store.Store.relocation`），Models 的 `providers.readCredentialAccounts`，MCP 的 `configuration.readCredentialLocators`。
-  - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T3 spells the retired identity only in its legacy module`、`transition T3 is reached only from one row of Application's startup migrations` 和 `transition T4's import of what was left for the user has one command and one host`（命令名只在命令表和 `app.zon` 里，处理只注册一次，`legacy_import.zig` 只被 `src/app.zig` 引用一次，host 只在上述构建里装上），以及 `scripts/frontend-boundaries.test.mjs` 的 `transition T4 keeps the import of old credentials in one feature that only the App uses`，都用违规样本证明生效。字面量规则里只剩一个临时条目：`app.zon`，在正式版身份切换时删除。[安装器退役旧安装](#正式版身份安装器退役旧安装)的模块和 CI 场景也在它的允许列表里。
-  - 测试：`zig build test-identity-migration`。`src/app/identity_migration/tests.zig` 在临时目录和内存凭据库里跑完整迁移，在每两步之间注入崩溃再重跑，并覆盖旧版占着旧根（等待期间反复尝试租约）、同版本另一个实例已经改名（包括旧根在取租约时消失）、没有旧根而数据根的位置被文件占着、新旧数据根并存、凭据新旧并存（包括 Account 一对里只有一个冲突、上次失败后 owner 写了自己的值）、读回不一致、owner 文件解不开、改名失败、改名后记录读不出来、迁移完成后旧数据再次出现、一项失败不挡后面的项几种情况，以及旧根没有 `settings/` 时补上设置、有时不动、补之前用户已经定的项保留、补不上不挡历史改写；macOS 的部分覆盖启动时不读任何旧值、按 owner 和条目留给用户、新服务名下已有值的不读就退役、只记存在的条目、不在没有条目的地方新建占位值、每次启动结清清单（重新登录、重新填写、owner 不再引用、条目不在了；owner 文件不在时留着）、只提示一次、下次启动只导入用户要求的且只读确实存在的、拒绝的留下、已经搬过的退役、没有记录或没有留下的值时什么都不提供；`legacy_import.zig` 的测试覆盖 MCP 只导入用户填的密钥；`src/app.zig` 的测试钉住 host 只在 macOS 上切换后的 release 构建里装上，并在每个目标上编译它。`src/bridge/dispatcher.zig` 里有这条命令的断言（`zig build test-drafts`），`scripts/legacy-import.test.mjs` 测 Renderer 的说明和设置行。
+  - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T3 spells the retired identity only in its legacy module`、`transition T3 is reached only from one row of Application's startup migrations` 和 `transition T4's import of what was left for the user has one command and one host`（命令名只在命令表和 `app.zon` 里，处理只注册一次，`legacy_import.zig` 只被 `src/app.zig` 引用一次，host 只在上述构建里装上），以及 `scripts/frontend-boundaries.test.mjs` 的 `transition T4 keeps the import of old credentials in one feature that only the App uses`，都用违规样本证明生效。字面量规则没有临时条目：`app.zon` 写的是正式版身份。[安装器退役旧安装](#正式版身份安装器退役旧安装)的模块和 CI 场景也在它的允许列表里。
+  - 测试：`zig build test-identity-migration`。`src/app/identity_migration/tests.zig` 在临时目录和内存凭据库里跑完整迁移，在每两步之间注入崩溃再重跑，并覆盖旧版占着旧根（等待期间反复尝试租约）、同版本另一个实例已经改名（包括旧根在取租约时消失）、没有旧根而数据根的位置被文件占着、新旧数据根并存、凭据新旧并存（包括 Account 一对里只有一个冲突、上次失败后 owner 写了自己的值）、读回不一致、owner 文件解不开、改名失败、改名后记录读不出来、迁移完成后旧数据再次出现、一项失败不挡后面的项几种情况，以及旧根没有 `settings/` 时补上设置、有时不动、补之前用户已经定的项保留、补不上不挡历史改写；macOS 的部分覆盖启动时不读任何旧值、按 owner 和条目留给用户、新服务名下已有值的不读就退役、只记存在的条目、不在没有条目的地方新建占位值、每次启动结清清单（重新登录、重新填写、owner 不再引用、条目不在了；owner 文件不在时留着）、只提示一次、下次启动只导入用户要求的且只读确实存在的、拒绝的留下、已经搬过的退役、没有记录或没有留下的值时什么都不提供；`legacy_import.zig` 的测试覆盖 MCP 只导入用户填的密钥；`src/app.zig` 的测试钉住 host 只在 macOS 的 release 构建里装上，并在每个目标上编译它。`src/bridge/dispatcher.zig` 里有这条命令的断言（`zig build test-drafts`），`scripts/legacy-import.test.mjs` 测 Renderer 的说明和设置行。
 - **owner**：Application（启动顺序、数据根、凭据搬迁的机制）。路径改写和搬迁记录归 Product Control；要搬的账户名由 Account、Models、MCP 各自列出。
 - **为什么需要**：0.1.0 至 `<V>` 的前一个版本以开发身份发布，数据和凭据都在开发身份的位置和服务名下；从 `<V>` 起正式版用自己的身份。
 - **和存储布局迁移的约定**：同一次启动里先改名数据根，再做布局迁移，然后历史跟随搬迁、搬凭据。身份迁移只决定数据根在哪，不读布局；后两步通过 owner 当前的代码读文件，布局迁移做没做过都一样。两边不读写对方的进度。后合入的一方带上组合测试：用 0.3.7 的数据一次跨过两次迁移，每两步之间注入崩溃。
-- **删除条件**：`<V>` 之后再发出两个对外版本。可以和[用户设置的一次性导入](#用户设置的一次性导入)在同一个变更里删除。
-- **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本并打开一次，等迁移完成，再升级。直接升级时，macOS 以空数据启动，旧数据原样留在 `~/Library/Application Support/MetaWork Dev`；两个平台上登录状态、模型 Key 和 MCP 凭据都留在旧服务名下，显示为缺失。删除以后，数据根里的 `.metawork-identity.json` 留在用户机器上，以后没有程序再读；没搬走的旧凭据（包括 macOS 上还在等用户导入的）留在旧服务名下。历史库的数据根搬迁记录和读取它的代码不删除。
+- **删除条件**：`<V>` 发出满 90 天，并且之后至少又发出两个对外版本（理由见[用户设置的一次性导入](#用户设置的一次性导入)）。可以和那一项在同一个变更里删除。
+- **删除后旧版本用户怎么升级**：先安装删除之前的最后一个对外版本并打开一次，等迁移完成，再升级。直接升级时，macOS 以空数据启动，旧数据原样留在 `~/Library/Application Support/MetaWork Dev`；两个平台上登录状态、模型 Key 和 MCP 凭据都留在旧服务名下，显示为缺失。删除以后，数据根里的 `.metawork-identity.json` 留在用户机器上，以后没有程序再读；没搬走的旧凭据（包括 macOS 上还在等用户导入的）留在旧服务名下。历史库的数据根搬迁记录和读取它的代码不删除。
 
 ### 正式版身份：安装器退役旧安装
 
@@ -219,8 +220,8 @@
   - 另打安装包：打包步骤留下的镜像是 Native SDK 打包的产物，已经含有它从 `app.zon` 复制的文件（`resources`、`external_bin`）；打包只在目标不存在时复制这些文件（用来查出两条指向同一位置的条目），所以不能直接拿这份镜像再打一次。`scripts/packager-owned-files.mjs` 按打包的读法从 `app.zon` 列出 Windows 上这些文件，场景从复制的镜像里去掉它们再交给打包，打包完核对每一个都放回了，内置 Skill 与源目录逐字节一致；装好后在安装目录里再核对一次内置 Skill。`scripts/packager-owned-files.test.mjs` 钉住清单是从 `app.zon` 算的（新增一条 Windows 资源或 `external_bin` 就进清单）、平台选择与打包一致、读不懂的条目直接报错。两个文件随 T2 一起删。
 - **owner**：Windows 分发。
 - **为什么需要**：0.3.5 至 `<V>` 的前一个版本的 Windows 安装包以开发身份安装；从 `<V>` 起以 `com.metask.metawork` 安装。不退役的话，装进原目录会被拒绝；装到别的目录会出现两个 MetaWork，之后卸载旧版还会删掉两者共用的开始菜单快捷方式和 `metawork://` 协议注册。
-- **删除条件**：`<V>` 之后再发出两个对外版本，和[正式版身份迁移](#正式版身份迁移)在同一个变更里删除。
-- **删除后旧版本用户怎么升级**：先安装 `<V>` 之后的第二个对外版本，再升级。直接运行删除后的安装包时，装进 0.3.x 所在的目录会提示这个目录属于另一个应用、装不上；改装到别的目录会出现两个 MetaWork。删除以后，`%LOCALAPPDATA%\com.metask.metawork.dev`（旧的 WebView2 profile、窗口状态和 Native SDK 的旧日志）留在用户机器上；只有安装中途停下才会留下的 `HKCU\Software\Metask\MetaWork\IdentityMigration`，以后没有程序再读。
+- **删除条件**：`<V>` 发出满 90 天，并且之后至少又发出两个对外版本，和[正式版身份迁移](#正式版身份迁移)在同一个变更里删除。
+- **删除后旧版本用户怎么升级**：先安装删除之前的最后一个对外版本，再升级。直接运行删除后的安装包时，装进 0.3.x 所在的目录会提示这个目录属于另一个应用、装不上；改装到别的目录会出现两个 MetaWork。删除以后，`%LOCALAPPDATA%\com.metask.metawork.dev`（旧的 WebView2 profile、窗口状态和 Native SDK 的旧日志）留在用户机器上；只有安装中途停下才会留下的 `HKCU\Software\Metask\MetaWork\IdentityMigration`，以后没有程序再读。
 
 ### 读取工具认旧路径
 
