@@ -23,22 +23,7 @@ const settings = @import("settings.zig");
 /// Unavailable when nothing can be recorded, so the Renderer keeps the old
 /// values and offers them again on the next launch.
 pub fn import(store: *settings.Store, legacy: settings.Values) settings.CommitError!void {
-    if (!store.view().available) return error.Unavailable;
-    var candidate = store.values;
-    var changed = false;
-    if (candidate.display_language == null) if (legacy.display_language) |value| {
-        candidate.display_language = value;
-        changed = true;
-    };
-    if (candidate.automatic_error_reports == null) if (legacy.automatic_error_reports) |value| {
-        candidate.automatic_error_reports = value;
-        changed = true;
-    };
-    if (candidate.model_setup_introduced == null) if (legacy.model_setup_introduced) |value| {
-        candidate.model_setup_introduced = value;
-        changed = true;
-    };
-    if (changed) try store.commit(candidate);
+    return store.fillUndecided(legacy);
 }
 
 const testing = std.testing;

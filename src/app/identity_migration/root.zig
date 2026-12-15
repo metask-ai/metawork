@@ -28,8 +28,11 @@
 //!    While another process holds the old root the launch stops, asking to
 //!    quit the older MetaWork, and creates nothing at the new location.
 //! 2. Holding the data root's lease, before any store opens: the record is
-//!    read or started. A root that moved and whose history has not followed
-//!    yet becomes a relocation request for Task history.
+//!    read or started. A root that moved without a settings directory, so
+//!    that no release keeping the user settings in the Host ever ran on it,
+//!    gets the ones whose choice is lost (`fillLostSettings`). A root that
+//!    moved and whose history has not followed yet becomes a relocation
+//!    request for Task history.
 //! 3. Task history loads and, in the same commit, moves the paths it
 //!    recorded and records the move (Product Control); the record notes it.
 //! 4. Once the credential store answers, before any owner reads a
@@ -72,6 +75,7 @@ const mcp_configuration = @import("metawork_product_mcp").contract;
 const product_control = @import("metawork_product_control");
 const startup = @import("../startup_migration.zig");
 const app_paths = @import("../paths.zig");
+const app_settings = @import("../settings.zig");
 const mcp_startup = @import("../mcp_startup.zig");
 const legacy = @import("legacy.zig");
 const record_api = @import("record.zig");
@@ -207,15 +211,64 @@ pub fn afterLeaseSteps(context: startup.AfterLease, legacy_root: ?[]const u8, fa
         if (unreadable) if (legacy_root) |root| {
             started.old_root = root;
             started.paths = .pending;
+            // Whether the old root had a settings directory went with the
+            // record; the settings file is what is left to go by.
+            if (!try settingsFileExists(context.io, dir)) started.settings = .pending;
         };
         try record_api.write(context.allocator, context.io, context.files, dir, started, faults);
         break :blk started;
     };
-    if (record.completed or record.paths != .pending) return null;
+    if (record.completed) return null;
+    if (record.settings == .pending) {
+        var filled = record;
+        if (fillLostSettings(context, dir, &filled, faults)) {
+            log.identityMigration(context.sink, .settings, .done, 0, 0, null);
+        } else |err| switch (err) {
+            error.InjectedCrash => return err,
+            // The rest of this launch's migration does not wait for it.
+            else => log.identityMigration(context.sink, .settings, .retry, 0, 0, err),
+        }
+    }
+    if (record.paths != .pending) return null;
     const old_root = record.old_root.?;
     if (old_root.len > relocation_old_root.len) return error.NameTooLong;
     @memcpy(relocation_old_root[0..old_root.len], old_root);
     return .{ .old_root = relocation_old_root[0..old_root.len], .new_root = context.data_dir };
+}
+
+/// What a moved root's user settings become when no release that keeps
+/// them in the Host ever ran on it (record.zig, `Settings`). The user's
+/// choice of automatic error reports cannot be known, so they are off, as
+/// settings.zig does whenever that choice is lost. The model setup
+/// introduction opened on its own at a first launch of those releases, so
+/// someone with a data root has handled it. The display language is left to
+/// follow the system.
+pub const lost_settings: app_settings.Values = .{
+    .automatic_error_reports = false,
+    .model_setup_introduced = true,
+};
+
+/// Fills in what the user has not decided, through the settings owner,
+/// before its store opens for this launch; then notes it in the record. A
+/// decision the user makes in between is never replaced.
+fn fillLostSettings(context: startup.AfterLease, dir: std.Io.Dir, record: *record_api.Record, faults: ?*faults_api.Faults) !void {
+    {
+        var store = app_settings.Store.open(context.allocator, context.io, context.files, dir, context.sink);
+        defer store.deinit();
+        try faults_api.step(faults);
+        try store.fillUndecided(lost_settings);
+    }
+    record.settings = .done;
+    record.settle();
+    try record_api.write(context.allocator, context.io, context.files, dir, record.*, faults);
+}
+
+fn settingsFileExists(io: std.Io, dir: std.Io.Dir) !bool {
+    _ = dir.statFile(io, app_settings.directory_name ++ std.fs.path.sep_str ++ app_settings.file_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
 }
 
 fn afterHistory(context: startup.AfterHistory) void {
