@@ -28,7 +28,6 @@ import {
 } from "./contracts.ts";
 import {
   decodeTaskApprovalResultWire,
-  decodeUpdateViewWire,
   decodeInboxViewWire,
   decodeInboxConversationPageWire,
   decodeInboxTaskDetailWire,
@@ -6758,54 +6757,13 @@ export function decodeInboxPeople(value: unknown) {
   );
   return result;
 }
-export function decodeUpdateView(value: unknown) {
-  const path = "$.updates";
-  const result = decodeUpdateViewWire(value, path);
-  if (
-    result.latestVersion !== null &&
-    (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(
-      result.latestVersion,
-    ) ||
-      result.latestVersion.length > 32 ||
-      result.latestVersion.split(".").some((part) => Number(part) > 0xffffffff))
-  )
-    fail(path, "invalid release version");
-  if ((result.checkState === "failed") !== (result.checkError !== "none"))
-    fail(path, "inconsistent check outcome");
-  if (result.checkDiagnostic !== null && result.checkState !== "failed")
-    fail(path, "diagnostics without a failed check");
-  if ((result.downloadState === "failed") !== (result.downloadError !== "none"))
-    fail(path, "inconsistent download outcome");
-  if (
-    (result.updateAvailable && result.latestVersion === null) ||
-    (result.downloadAvailable && !result.updateAvailable)
-  )
-    fail(path, "inconsistent release availability");
-  if ((result.installState === "failed") !== (result.installError !== "none"))
-    fail(path, "inconsistent install outcome");
-  if (result.installAvailable && !result.updateAvailable)
-    fail(path, "inconsistent install availability");
-  return result;
-}
 /** `metawork.inbox.retry`, `metawork.inbox.loadEarlier` and `metawork.inbox.markRead` answer alike. */
 export function decodeInboxCommandResult(value: unknown) {
-  return decodeUpdateCommandResult(value);
-}
-export function decodeUpdateCommandResult(value: unknown) {
   const item = object(value, "$", ["outcome"]);
   return {
     outcome: enumValue(item.outcome, "$.outcome", [
       "accepted",
       "rejected",
-      "unavailable",
-    ] as const),
-  };
-}
-export function decodeUpdateWebsiteResult(value: unknown) {
-  const item = object(value, "$", ["outcome"]);
-  return {
-    outcome: enumValue(item.outcome, "$.outcome", [
-      "opened",
       "unavailable",
     ] as const),
   };
@@ -6843,7 +6801,6 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     "capabilities",
     "permissions",
     "account",
-    "updates",
     "inbox",
     "models",
     "newTaskAdmission",
@@ -7612,7 +7569,6 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     capabilities,
     permissions,
     account: decodeAccount(root.account, "$.account"),
-    updates: decodeUpdateView(root.updates),
     inbox: decodeInboxView(root.inbox),
     models: decodeModels(root.models, "$.models"),
     newTaskAdmission: decodeNewTaskAdmission(

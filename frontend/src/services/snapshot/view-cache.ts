@@ -28,7 +28,6 @@ const decodedFields: Record<ViewBlockName, readonly (keyof AppSnapshot)[]> = {
     "capabilities",
     "permissions",
     "account",
-    "updates",
     "inbox",
     "models",
     "newTaskAdmission",

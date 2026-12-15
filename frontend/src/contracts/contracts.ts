@@ -1,7 +1,6 @@
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
-  type UpdateViewWire,
   type InboxViewWire,
   type InboxConversationPageWire,
   type InboxTaskDetailWire,
@@ -9,7 +8,6 @@ import {
   type InboxSendResultWire,
   type InboxPeopleWire,
 } from "./generated-wire.ts";
-export type UpdateView = UpdateViewWire;
 /** The MetaTeam inbox: connection state, unread facts and conversations. */
 export type InboxView = InboxViewWire;
 export type InboxConversation = InboxView["conversations"][number];
@@ -1849,7 +1847,6 @@ export const emptyViewVersions: ViewVersions = {
   searchIndex: "0",
 };
 export type AppSnapshot = {
-  updates: UpdateView;
   inbox: InboxView;
   revision: string;
   blockVersions: ViewVersions;

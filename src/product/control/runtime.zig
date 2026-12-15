@@ -3,7 +3,6 @@ const product_log = @import("metawork_log_contract");
 const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
-const update = @import("metawork_product_update");
 const office_component = @import("metawork_product_office_component");
 const office_handoff = @import("office_handoff.zig");
 const office_requests = @import("office_requests.zig");
@@ -938,10 +937,6 @@ pub const SkillImportSourceKind = skill_runtime.SourceKind;
 pub const skillImportReason = skill_runtime.importReason;
 
 pub const Configuration = struct {
-    /// The running product's version, which update checks compare against.
-    /// Application composes it from its artifact identity; the default only
-    /// serves tests that never compare versions.
-    product_version: []const u8 = "0.0.0",
     log_sink: ?product_log.Sink = null,
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
@@ -1853,7 +1848,6 @@ pub const Runtime = struct {
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
     pub const testTaskSlots = if (builtin.is_test) TestSupport.taskSlots else struct {};
 
-    updates: update.Runtime,
     /// The Office Python component's state. Application's installer runs
     /// the jobs it starts and reports back through `officeComponentManagement`.
     office_python: office_component.Runtime = .{},
@@ -2222,10 +2216,6 @@ pub const Runtime = struct {
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
-            .updates = update.Runtime.init(configuration.product_version, .{
-                .os = if (builtin.os.tag == .windows) .windows else .macos,
-                .arch = if (builtin.cpu.arch == .aarch64) .arm64 else .x64,
-            }) catch unreachable,
             .inbox = .init(allocator),
             .executor = executor,
             .approval_executor = approval_executor,
@@ -4915,7 +4905,6 @@ pub const Runtime = struct {
     pub fn beginShutdown(self: *Runtime) void {
         if (self.mcp) |*runtime| runtime.closeInstallation(self.io);
         self.office_handoff.close(self.io);
-        self.updates.stop();
         self.inbox.stop();
         self.file_actions.stopAdmission();
         self.cancelSnapshot();
@@ -6627,8 +6616,6 @@ pub const Runtime = struct {
             @tagName(self.defaultApprovalMode()),
         }) catch return error.SnapshotTooLarge;
         try self.writeAccount(writer, text);
-        writer.writeAll(",\"updates\":") catch return error.SnapshotTooLarge;
-        std.json.Stringify.value(self.updates.view(), .{}, writer) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"inbox\":") catch return error.SnapshotTooLarge;
         std.json.Stringify.value(self.inbox.view(), .{}, writer) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"models\":") catch return error.SnapshotTooLarge;
@@ -9224,91 +9211,6 @@ pub const Runtime = struct {
         }
     }
 
-    pub fn updateManagement(self: *Runtime) update.Management {
-        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .engine_install_fn = updateEngineInstall, .begin_install_fn = updateBeginInstall, .complete_install_fn = updateCompleteInstall, .begin_launch_fn = updateBeginLaunch, .launch_result_fn = updateLaunchResult, .stop_fn = updateStop };
-    }
-
-    fn updateStart(context: *anyopaque, now_ms: u64, automatic: bool) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return;
-        self.updates.start(now_ms, automatic);
-        self.updateChanged();
-    }
-    fn updateNextCheck(context: *anyopaque) ?u64 {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return if (self.shutting_down) null else self.updates.nextCheckMs();
-    }
-    fn updateBeginCheck(context: *anyopaque) ?update.CheckPreparation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return null;
-        const id = self.updates.beginCheck() orelse return null;
-        self.updateChanged();
-        return .{ .id = id, .target = self.updates.checkTarget() };
-    }
-    fn updateCompleteCheck(context: *anyopaque, now_ms: u64, id: u64, completion: update.CheckCompletion) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.updates.completeCheck(now_ms, id, completion)) self.updateChanged();
-    }
-    fn updateBeginDownload(context: *anyopaque, expected_version: []const u8) ?update.DownloadPreparation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return null;
-        const result = self.updates.beginDownload(expected_version);
-        self.updateChanged();
-        return result;
-    }
-    fn updateCompleteDownload(context: *anyopaque, id: u64, result: update.HeadResult) ?update.Url {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const url = self.updates.completeDownload(id, result);
-        self.updateChanged();
-        return url;
-    }
-    fn updateBrowserResult(context: *anyopaque, opened: bool) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.browserResult(opened);
-        self.updateChanged();
-    }
-    fn updateCancelDownload(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.cancelDownload();
-        self.updateChanged();
-    }
-    fn updateEngineInstall(context: *anyopaque, status: update.EngineInstall) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return;
-        self.updates.engineInstall(status);
-        self.updateChanged();
-    }
-
-    fn updateBeginInstall(context: *anyopaque, expected_version: []const u8) ?update.InstallPreparation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return null;
-        const result = self.updates.beginInstall(expected_version);
-        self.updateChanged();
-        return result;
-    }
-    fn updateCompleteInstall(context: *anyopaque, id: u64, result: update.InstallResult) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.completeInstall(id, result);
-        self.updateChanged();
-    }
-    fn updateBeginLaunch(context: *anyopaque, expected_version: []const u8) ?update.Version {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return null;
-        const result = self.updates.beginLaunch(expected_version);
-        self.updateChanged();
-        return result;
-    }
-    fn updateLaunchResult(context: *anyopaque, started: bool) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.launchResult(started);
-        self.updateChanged();
-    }
-    fn updateStop(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.stop();
-        self.updateChanged();
-    }
-
     /// Application's installer for the component, or null when it goes.
     pub fn attachOfficeComponentJobs(self: *Runtime, jobs: ?office_component.Jobs) void {
         self.office_jobs = jobs;
@@ -9595,42 +9497,6 @@ test "Office component state lives in Control and is logged as it changes" {
     control.beginShutdown();
     try std.testing.expect(!management.request_fn(management.context, 600, control.office_python.snapshot().revision, .reinstall).accepted);
     try std.testing.expectEqual(@as(?office_component.Command, null), management.recover_fn(management.context, description));
-}
-
-test "updates Control publishes committed facts through the canonical live context" {
-    var control = try testRuntime();
-    defer control.deinit();
-    const management = control.updateManagement();
-    const initial = control.currentRevision();
-    management.start_fn(management.context, 1, true);
-    const check = management.begin_check_fn(management.context).?;
-    try std.testing.expect(management.begin_check_fn(management.context) == null);
-    management.complete_check_fn(management.context, 30_001, check.id, .{ .release = .{
-        .version = try update.Version.parse("999.0.0"),
-        .download = null,
-    } });
-    try std.testing.expect(control.currentRevision() > initial);
-    var buffer: [96 * 1024]u8 = undefined;
-    const raw = try control.writeViewFixture(&buffer, .{});
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
-    defer parsed.deinit();
-    const view = parsed.value.object.get("context").?.object.get("updates").?.object;
-    try std.testing.expectEqualStrings("succeeded", view.get("checkState").?.string);
-    try std.testing.expectEqualStrings("999.0.0", view.get("latestVersion").?.string);
-    try std.testing.expect(view.get("updateAvailable").?.bool);
-    try std.testing.expect(!view.get("downloadAvailable").?.bool);
-    try std.testing.expectEqual(@as(usize, 11), view.count());
-    try std.testing.expect(!view.get("installAvailable").?.bool);
-    try std.testing.expectEqual(std.json.Value.null, view.get("checkDiagnostic").?);
-    const failed = management.begin_check_fn(management.context).?;
-    management.complete_check_fn(management.context, 50_000, failed.id, .{ .failed = .{
-        .kind = .timeout,
-        .diagnostic = .{ .phase = .head, .cause = .deadline_exceeded, .elapsed = .under_15s },
-    } });
-    try std.testing.expect(control.updates.view().updateAvailable);
-    try std.testing.expectEqual(update.Elapsed.under_15s, control.updates.view().checkDiagnostic.?.elapsed);
-    control.beginShutdown();
-    try std.testing.expect(management.begin_check_fn(management.context) == null);
 }
 
 pub const TestSupport = if (builtin.is_test) struct {

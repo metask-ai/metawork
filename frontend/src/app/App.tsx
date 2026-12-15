@@ -62,10 +62,8 @@ import { Tooltip } from "../components/ui/tooltip.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
-import {
-  useAccountCommands,
-  useUpdateControls,
-} from "../features/account/hooks.ts";
+import { useAccountCommands, useUpdates } from "../features/account/hooks.ts";
+import { officialWebsite } from "../features/account/product-identity.ts";
 import { Settings } from "./settings/Settings.tsx";
 import {
   LegacyImportNotice,
@@ -189,7 +187,7 @@ function AppContent() {
   // it can be neither sent nor moved to another directory or model.
   const workspaceChoosing = useHostCommandPending("workspace.choose");
   const workspaceChoices = useWorkspaceChoices();
-  const updateControls = useUpdateControls();
+  const updates = useUpdates();
   // The model configuration commands: user-added models, the catalog
   // refresh, the reset. The models feature runs them under the shared key
   // `models.configuration`, which the Settings page observes.
@@ -1221,8 +1219,10 @@ function AppContent() {
           <AccountIdentity
             account={snapshot.account}
             metaskStopTargets={snapshot.metaskStopTargets}
-            updates={snapshot.updates}
-            updateControls={updateControls}
+            updates={updates}
+            onOpenWebsite={() =>
+              void openExternalLink(officialWebsite).catch(() => false)
+            }
             active={settingsOpen}
             disabled={bridgeUnavailable || accountBusy}
             cancelDisabled={viewSyncFailed || !bridgeReady || accountCancelBusy}
@@ -1377,7 +1377,7 @@ function AppContent() {
             }}
             account={account}
             modelConfiguration={modelConfiguration}
-            updateControls={updateControls}
+            updates={updates}
             webLink={markdownWebLink}
             onOpenExternalLink={openExternalLink}
           />

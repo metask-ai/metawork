@@ -25,7 +25,6 @@ pub const ModelsSetReasoningEffort = struct {
     },
     reasoningEffort: models_contract.ReasoningEffort,
 };
-pub const UpdateDownload = struct { expectedVersion: []const u8 };
 
 pub const WireText = struct {
     value: []const u8,

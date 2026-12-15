@@ -13,7 +13,7 @@ Agent 位于 Product 之外，拥有 MetaWork 对 AgentCore Runtime、Session、
 
 Application 必须分别组装 Account coordinator 与 Models coordinator。前者编排 Account Runtime terminal commit，并拥有授权查询、当次 credential 的唯一出口与已接纳执行的换凭据交付。后者是 Models 的效应执行者：发目录请求（一份当次凭据、一个线程）、按 Models 给的时刻排定时器、转交前台切换与 Account 的授权发布，并把 Account 的当次凭据出口适配成 Models 的凭据端口，另外绑定 credential vault、Agent-owned model probe 与 Models 管理生命周期；它只用授权发布、当次凭据与 401 上报（`UnauthorizedReport`：只说某一代凭据被网关拒绝，怎么处理由 Account 判断）这三个 Account 出口，不读 Account 内部状态，不把 Models 结果写回 Account，也不决定何时请求、是否重试、结果是否可见。Account commit 后，Application 先把 Account fact 交给 Product Control，再交付换凭据，再把授权状态交给 Models coordinator，最后重排定时任务并发布；这个跨 owner 顺序只在此处定义。用户在桌面 Renderer 中显式填写的 Custom Provider API Key 只经专用 create/replace typed command 调用期转交 Models credential mutation；Bridge 不保留副本，Models 立即将其写入 credential vault，canonical metadata、projection、result、event、日志和历史均不得包含该值。Models 来源提交、实际 credential 的 Schedule scrub 和 Task-owned execution 安装属于 Product Control 内部事务，不得由 Application coordinator 重新拼装。
 
-Models、Workspace、Task、Schedule、Skill、MCP、Attachment、Update、Inbox 与 Office 组件是 Product Control 持有的 aggregate，不形成新的顶层 Product owner。权限评审与用户指令没有自己的状态：评审的状态与接纳归 Task，评审调用（`src/product/permission/review.zig`）与指令文件的路径规则和读取（`src/product/instructions/`）是 Product Control 调用的无状态模块，各自拥有自己的规则。各 aggregate 独占自身状态机、局部事务与持久化 policy；Product Control 只拥有必须同时观察多个 aggregate、execution、publication 或生命周期事实的不变量。组合层——Product Control 与 Application coordinator——都不能吸收局部 policy；coordinator 只执行 aggregate 给出的 effect（线程、定时器、HTTP、平台信号）。
+Models、Workspace、Task、Schedule、Skill、MCP、Attachment、Inbox 与 Office 组件是 Product Control 持有的 aggregate，不形成新的顶层 Product owner。权限评审与用户指令没有自己的状态：评审的状态与接纳归 Task，评审调用（`src/product/permission/review.zig`）与指令文件的路径规则和读取（`src/product/instructions/`）是 Product Control 调用的无状态模块，各自拥有自己的规则。各 aggregate 独占自身状态机、局部事务与持久化 policy；Product Control 只拥有必须同时观察多个 aggregate、execution、publication 或生命周期事实的不变量。组合层——Product Control 与 Application coordinator——都不能吸收局部 policy；coordinator 只执行 aggregate 给出的 effect（线程、定时器、HTTP、平台信号）。
 
 Product 事务只使用三种机制：
 
@@ -546,33 +546,15 @@ Schedule 的落盘前置条件只对 Task 取得和释放的 credential 成立�
 
 Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 codepoint 边界；多个 credential 前缀重叠时采用最长匹配，不能因替换 secret 产生非法 UTF-8 产品事实。除 Custom Provider create/replace 与 MCP captureSecret command 的调用期手动凭据外，credential 不进入 Bridge 或 Renderer；credential、locator、Authorization header 和可重建 secret 的 metadata 永远不进入 projection、result、event、日志、产品历史或 checkpoint record。
 
-### 2.8 版本提醒与下载交接
+### 2.8 应用内更新
 
-Update aggregate 独占正式版本比较、官方 manifest 接受规则、进程内检查时机和用户下载意图；Account、Models、Task 与 Agent 不参与该 authority。本版 macOS 和 Windows 分发构建均通过浏览器清单检查版本。浏览器清单路径使用注入的 HTTP、timer、独立有界 worker 与系统 handler。worker 持有 owned 请求与窄 transport，不持有 Product/Native Runtime；完成回到主线程后由 Update 校验请求 identity、当前 release 和 admission。状态走现有 ProductDelivery context，URL 不进入 projection、日志或持久化。
+更新由 Native SDK 负责，Product 没有 Update aggregate。检查、下载、验签、暂存、换版和重启都在 SDK 的更新引擎里完成：feed 地址、信任的公钥和渠道来自 `app.zon` 的 `.updates`，只有开了正式检查的正式版构建的 runner 拿到这一块，其他构建看不到它，引擎报告未配置。引擎在 runner 配置时发起启动检查，此外不做周期检查。
 
-浏览器 manifest 的必需字段为 `version` 与 `downloads`；后者按 `macos | windows` 与 `arm64 | x64` 提供已发布包的完整 URL。正式版本是无前导零的三个十进制 u32，按数值比较，不接受预发布、build metadata 或降级。已知字段严格验型、重复键与超限拒绝，未知扩展字段不产生行为。目标只能由 Host 构建目标选择，不能猜测另一架构或拼接文件名；缺少目标包仍可发布新版事实，下载不可用。服务地址与下载主机由唯一 Product 输入固定；下载仅接受官方 HTTPS 主机、无 userinfo/显式端口/fragment/空白控制字符的有界绝对 URL，保留 query 原字节。
+MetaWork 只做三件事：
 
-后台检查只在显式启用的分发构建中，于主窗口就绪后延迟启动并按进程内单调时钟周期运行；手动检查可提前，同一时刻最多一个在途检查且共享结果。下一次后台检查由结果排期而非由尝试排期：成功取正常周期，失败取明显更短的固定间隔，两者都从结果落地时刻起算，所以失败既不立即重试也不产生无界退避增长；短间隔只对有界的连续失败次数生效，用尽后回到正常周期，一次成功重新放开它，手动检查始终不受该排期约束。失败不阻塞其他产品路径；不持久化检查时间、远端 manifest、失败连续次数或忽略版本。失败分类与失败证据是两个事实：分类决定用户能做什么，证据说明请求停在哪一段、因何停下、用了多久，取自执行层返回的 typed 事实，只属于最近一次尝试，新一次检查、检查成功或停用都清除它，同样不持久化。浏览器清单请求本身失败才有传输证据；已经返回响应、失败在状态或正文上的检查不构造证据，但仍以 typed 事实（状态码、正文字节数、失败分类）留下一条日志记录，使每条检查失败路径都可追溯。有效 manifest 原子替换已确认 release，失败保留上次事实但不得声称本次已是最新。浏览器清单请求无账号凭据、产品内容或设备身份，TLS 正常验证、拒绝重定向，正文与耗时有界。
-
-下载命令必须绑定用户看到的版本；Host 重新校验当前 release/目标/URL，不能改投较新版本。用户点击授权一次有界 HEAD 预检及随后系统浏览器交接：2xx 可交接，404/410 为明确失效，405/501 仅表示 HEAD 不支持、仍可按原授权交接；其他 HTTP、网络与超时保留暂时不可用的真实原因。预检不读取安装包正文，也不证明随后 GET 成功。已被答复但判定为失效或网络原因的预检，同样以 typed 事实（状态码、判定结果）留下一条日志记录，不含下载地址。打开前再次校验版本和 URL，预检结果只能消费一次。系统 handler 受理不等于下载完成或安装；失败只提示显式官网动作，绝不自动换目标、跳官网或重放 effect。
-
-连接撤销使尚未交接的下载意图失效；检查结果可继续作为全局事实供新连接读取。shutdown 先关闭 Update admission、撤销 timer 并取消/join 独立 worker，之后才能释放依赖；迟到结果不得重新发布或打开浏览器。检查与预检不使用 Agent/Task Executor。后台完成的主线程 wake 丢失时只由同一 coordinator 的有界完成 timer 收口，不借 Renderer 轮询。
-
-#### 应用内安装（Windows）
-
-浏览器 manifest 可选的 `installers.windows.<arm64|x64>` 精确为 `{ url, size, signature }`：`url` 遵守同一官方下载地址规则，`size` 为 1 至 2 GiB 的整数，`signature` 为对安装器全部字节的 Ed25519 签名（标准 base64，64 字节）。字段缺失、多余或不合规时整个 manifest 不被接受；只有 Windows Host 读取本目标的条目，其他平台忽略。公钥是唯一产品输入 `src/product/update_public_key.txt`，与 macOS feed 共用；为空或 manifest 没有本目标条目时不提供应用内安装，只保留浏览器下载。
-
-`prepareInstall` 绑定用户看到的版本，同一时刻至多一个下载。独立 worker 把响应正文边写入临时文件边计入签名校验；超过声明大小立即停止，结束时大小与签名都吻合才以 `metawork-<version>-setup.exe` 原子发布，否则丢弃并报告 `verification_failed`。网络、超时与本地写入失败分别为 `network`、`timeout`、`storage`。新的检查确认了不同版本时，已就绪的安装器作废。`cancelInstall` 只取消同一版本的在途下载，取消后状态回到 `idle`，不报告错误，可再次准备。
-
-`restartToInstall` 只对已就绪且仍是最新确认版本的安装器生效，且只消费一次：Host 以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1` 启动它，随后按用户退出路径关闭应用；正在运行的 Run 随退出中断，可按既有恢复规则继续。启动失败报告 `launch_failed`，应用不退出。安装状态不持久化：Update 启动时由独立 worker 清空 `updates`，删掉上次更新留下的安装器；准备下载前先等这次清理结束。shutdown 取消并 join 在途下载。两端始终提供独立的「在浏览器下载」，没有可交接的目标或预检失败时，由用户点击打开固定下载网站。
-
-#### 应用内安装（macOS）
-
-本版暂时关闭 SDK 更新引擎接入。macOS 正式版从 `manifest.json` 检查更新，发现新版时提醒用户，点击下载并通过预检后由系统浏览器打开当前架构的 DMG。
-
-重新启用引擎后，主实例取得 lease 时 SDK runner 才会从 macOS 分发配置初始化 app-mode engine。默认使用 stable，测试人员可在启动主实例时显式指定 beta。SDK 持久化选择，切换渠道时取消在途下载并清除旧渠道暂存包。生产 feed 和归档使用 HTTPS，签名绑定应用、目标架构、版本、渠道、归档大小及 SHA-256。SDK 独占验签、下载、候选 bundle 校验和暂存。SDK 报告当前位置不支持应用内安装或需要授权时，本次运行改用浏览器清单检查版本，保留新版提醒，并按当前架构交接 DMG。
-
-SDK 回调复制有界状态并唤醒主线程。Application 在主线程完成 Product 检查、排期和安装投影。发现更高版本后后台下载，取消后可手动重试。下载就绪后提示重启会中断运行中的任务。用户选择重启时，SDK 准备 helper，Application 收到退出请求后走正常关闭路径，helper 安装并重开；用户稍后正常退出时，runner 的 `finish` 交接就绪包并保持应用关闭。Application 在释放宿主资源前取消在途下载并 `join`。
+- **界面：** Renderer 经内置 bridge 发 5 条 `native-sdk.updates.*` 请求，从 `updates:status` 读状态（[Renderer Bridge 合同](renderer-bridge-contract.md#应用内更新)），呈现见 [UI 设计规范](ui-design.md#58-左下角账号入口)。
+- **后台下载的触发：** Renderer 的更新 hook 在状态变为发现新版时请求下载；状态带 `authorization`（macOS 需要管理员授权才能替换的安装）时不自动下载，用户本次运行取消过的版本不再自动下载，下载失败不自动重试。重启前有任务在运行时由界面确认；重启经 SDK 退出，走正常关闭路径，正在运行的 Run 随退出中断，按既有恢复规则继续。
+- **日志：** Application 在 `App.start` 用 `updater.engine.attach` 挂一个只读观察者、`App.stop` 时摘下。SDK 在持有投递锁时调用它，所以它只复制状态、写日志，从不向引擎发请求。`state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，带上 `installed` 和 `channel`，`state = error` 记 warn；状态带 `last updated` 时记一次 `update.installed`。不记进度和耗时，不推导挂上之前发生的事。
 
 ### 2.9 用户指令
 

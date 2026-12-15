@@ -1,55 +1,65 @@
 import type { NativeSdkJson } from "@native-sdk/cli";
 
-import { commands } from "../../contracts/commands.ts";
 import {
-  decodeUpdateCommandResult,
-  decodeUpdateWebsiteResult,
-} from "../../contracts/decode-contracts.ts";
+  decodeUpdateStatus,
+  type UpdateStatus,
+} from "../../contracts/update-status.ts";
 
-/** Sends one Host command through the client's transport and timeout. */
-type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
+/** Sends one SDK request through the client's transport and timeout. */
+type SdkInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
+/** Subscribes to the SDK's raw `updates:status` event. */
+type StatusEvents = (consume: (text: unknown) => void) => () => void;
 
 /**
- * The requests of the Host's `metawork.updates` namespace (D13): what each
- * one sends and how its reply is decoded, named after its command. The
- * client exposes them as `client.updates`; a feature takes them as
- * `Pick<BridgeClient, "updates">`.
+ * The Native SDK updater's requests (`native-sdk.updates.*`), which the SDK
+ * answers itself: the built-in bridge policy lists exactly these five. A
+ * refused request rejects with the updater's reason (`busy`, `not_ready`,
+ * `restart_failed`, ...). Everything that happens after an accepted request
+ * arrives as a status record. The client exposes them as `client.updates`;
+ * a feature takes them as `Pick<BridgeClient, "updates">`.
  */
 export class UpdateRequests {
-  readonly #invoke: HostInvoke;
-  constructor(invoke: HostInvoke) {
+  readonly #invoke: SdkInvoke;
+  readonly #events: StatusEvents;
+  constructor(invoke: SdkInvoke, events: StatusEvents) {
     this.#invoke = invoke;
+    this.#events = events;
+  }
+  async status(): Promise<UpdateStatus> {
+    return decodeUpdateStatus(
+      await this.#invoke("native-sdk.updates.status", {}),
+    );
   }
   async check() {
-    return decodeUpdateCommandResult(
-      await this.#invoke(commands.updatesCheck, {}),
-    );
+    await this.#invoke("native-sdk.updates.check", {});
   }
-  async openDownload(expectedVersion: string) {
-    return decodeUpdateCommandResult(
-      await this.#invoke(commands.updatesOpenDownload, { expectedVersion }),
-    );
+  async download() {
+    await this.#invoke("native-sdk.updates.download", {});
   }
-  async prepareInstall(expectedVersion: string) {
-    return decodeUpdateCommandResult(
-      await this.#invoke(commands.updatesPrepareInstall, { expectedVersion }),
-    );
+  async cancel() {
+    await this.#invoke("native-sdk.updates.cancel", {});
   }
-  async cancelInstall(expectedVersion: string) {
-    return decodeUpdateCommandResult(
-      await this.#invoke(commands.updatesCancelInstall, { expectedVersion }),
-    );
+  /** The app quits after the SDK accepts; a protected macOS install asks for approval first. */
+  async restart() {
+    await this.#invoke("native-sdk.updates.restart", {});
   }
-  async restartToInstall(expectedVersion: string) {
-    return decodeUpdateCommandResult(
-      await this.#invoke(commands.updatesRestartToInstall, {
-        expectedVersion,
-      }),
-    );
-  }
-  async openWebsite() {
-    return decodeUpdateWebsiteResult(
-      await this.#invoke(commands.updatesOpenWebsite, {}),
-    );
+  /**
+   * Each status record the SDK posts, decoded. A record that fails to
+   * decode goes to `reject` and the subscription stays open.
+   */
+  onStatus(
+    consume: (status: UpdateStatus) => void,
+    reject: (error: unknown) => void,
+  ) {
+    return this.#events((text) => {
+      let status: UpdateStatus;
+      try {
+        status = decodeUpdateStatus(text);
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      consume(status);
+    });
   }
 }

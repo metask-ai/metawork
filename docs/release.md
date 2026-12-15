@@ -9,7 +9,7 @@
 
 ## 浏览器下载清单
 
-本版 macOS 和 Windows 客户端都从 [Update owner](../src/product/update.zig) 指定的 `https://metawork.metask-ai.com/manifest.json` 检查更新。生产清单在仓库外，由发布者通过 CloudBase 静态托管控制台或 `tcb` CLI 覆盖同一路径。推送标签只启动发布 workflow，清单需要单独上传。
+0.3.x 的 macOS 和 Windows 客户端从 `https://metawork.metask-ai.com/manifest.json` 检查更新；之后的版本改由 SDK 应用内更新，不再读取清单，网站继续为 0.3.x 客户端发布它。生产清单在仓库外，由发布者通过 CloudBase 静态托管控制台或 `tcb` CLI 覆盖同一路径。推送标签只启动发布 workflow，清单需要单独上传。
 
 清单的 `version` 与发布版本一致。为每个操作系统和架构填写相应产物的完整 HTTPS 地址，同时更新目录、文件名和查询参数。`release` 取版本号，`rev` 取上传日期（`yyyymmdd`）。下面是 0.2.13 的已发布格式示例。
 
@@ -89,6 +89,21 @@ native update keygen --private-key <备用钥 B 的保管路径>
 计划内把主钥 A 换成 C：版本 Vn 信任 `{C, A, B}`，feed 仍用 A 签；Vn 满足 R2（满 90 天且之后又发了两个公开版本）后改用 C 签；之后的版本去掉 A，信任 `{C, B}`。换备用钥 B 为 D 时，先发信任 `{A, B, D}` 的版本，满足 R2 后再去掉 B。信任列表最多四把。
 
 主钥丢失或泄露：立即发出信任 `{C, B, D}`（新主钥 C、旧备用钥 B、新备用钥 D）的版本 Vn，用 B 签它的 feed；Vn 满足 R2 后改用 C 签，再去掉 B。过渡期内旧版本只信任 B，而 B 正在使用，R3 暂不成立。泄露的限制：已安装、尚未升级的客户端仍信任 A，SDK 没有撤销名单，feed 也没有有效期；在它们升级之前，同时掌握 A 和 feed 托管位置的人可以向它们推送签名的更新，包括签名的降级。两把钥都丢失后，只能由用户从官网手动重装。
+
+### 与生产 feed 隔离
+
+开了正式检查的正式版构建一启动就请求生产 feed。CI 和人工验证启动这类构建时，都先把 SDK 的 `NATIVE_SDK_UPDATES_FEED_URL` 指向 loopback：
+
+```
+NATIVE_SDK_UPDATES_FEED_URL=http://127.0.0.1:9/{channel}/{target}/native-update.json
+```
+
+9 号端口没有服务，检查很快以 `network` 失败；端到端测试时改指本机的测试 feed 服务。这个变量在正式构建里也生效，只额外放开 loopback 的 http，信任的公钥仍以 `app.zon` 为准。
+
+- **CI：** `scripts/ci/windows-identity-retire.ps1` 和 `windows-migration.ps1` 在脚本开头设置它，子进程和启动器拉起的 App 都继承。`windows-identity-retire.ps1` 另在 hosts 里挡住 `downloads.metask-ai.com`（在取得 0.3.7、0.3.8 安装包之后），并要求正式版构建首次启动后的日志出现 `update.state` 的 `state=error`、`error=network`；出现 `up_to_date`、`available` 或校验类错误即失败，说明请求到达了真实的 feed。`scripts/ci-feed-isolation.test.mjs` 钉住这些。
+- **Windows 实机：** 在终端里设好变量，再从同一个终端启动 `<安装目录>\metawork.exe`。
+- **macOS 实机：** 不要用 `open`，LaunchServices 不带终端的环境变量；设好变量后直接运行 `/Applications/MetaWork.app/Contents/MacOS/metawork`。
+- 实机上不用 hosts 封锁：下载主机同时托管 Office Python 组件，整站挡掉会让组件检查也失败。
 
 ## Office Python 组件
 

@@ -54,6 +54,9 @@ pub const build_kind: enum(u8) { development, distribution, automation } = switc
     .automation => .automation,
 };
 pub const automatic_update_checks = artifact_options.automatic_update_checks;
+/// Whether this build's runner configures the Native SDK updater: only the
+/// release build that opts into official checks (build.zig strips app.zon's
+/// `.updates` for every other build).
 pub const sdk_updates = @hasField(@TypeOf(app_manifest), "updates");
 
 pub fn runnerBundleIdFor(kind: ArtifactKind) []const u8 {
@@ -128,6 +131,10 @@ pub fn customProviderCredentialService() []const u8 {
 }
 
 const testing = std.testing;
+
+test "only the release build with official checks configures the SDK updater" {
+    try std.testing.expectEqual(build_kind == .distribution and automatic_update_checks, sdk_updates);
+}
 
 test "identity table: development and automation values are byte for byte the ones before the table" {
     try testing.expectEqualStrings("com.metask.metawork.dev", runnerBundleIdFor(.development));

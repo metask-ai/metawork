@@ -52,7 +52,6 @@ pub const Field = struct {
 /// Every field of the Control Runtime. A new field, a renamed one or one of
 /// another type is not here until review registers it with its category.
 const control_fields = [_]Field{
-    .{ .name = "updates", .type_name = "update.Runtime", .category = .facade },
     .{ .name = "office_python", .type_name = "office_component.Runtime", .category = .facade },
     .{ .name = "office_jobs", .type_name = "?office_component.Jobs", .category = .component },
     .{ .name = "office_handoff", .type_name = "office_handoff.Mailbox", .category = .lane },

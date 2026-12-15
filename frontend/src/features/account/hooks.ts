@@ -1,9 +1,17 @@
-import { useCallback, useLayoutEffect, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type {
   AccountCommandResult,
   AppSnapshot,
 } from "../../contracts/contracts.ts";
+import type { UpdateStatus } from "../../contracts/update-status.ts";
 import type { BridgeClient } from "../../services/client.ts";
+import { reportRendererError } from "../../services/renderer-errors.ts";
 import {
   useHostCommand,
   type HostCommandKey,
@@ -24,7 +32,7 @@ import { feedbackStore } from "../../stores/feedback.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { snapshotStore } from "../../stores/snapshot.ts";
 import { accountFeedback } from "./account-feedback.ts";
-import type { UpdateControls } from "./update-actions.ts";
+import type { UpdateAction, Updates } from "./update-model.ts";
 
 /** The Host requests of the account: the narrow port this feature uses. */
 type AccountHost = Pick<BridgeClient, "account">;
@@ -335,47 +343,101 @@ export function useAccountCommands(
   };
 }
 
-/** The Host requests of updates: the narrow port this feature uses. */
-type UpdateHost = Pick<BridgeClient, "updates">;
+/** The SDK updater's requests: the narrow port this feature uses. */
+type UpdateHost = Pick<BridgeClient, "updates" | "available">;
 
 /**
- * The update commands the account menu and About offer. Each command but
- * the website's awaits the committed view after its result, and a refresh
- * that fails fails the action. The view keeps what is in flight and resets
- * it when `disabled` or `generation` changes.
+ * The updater as the account menu, About and Settings show it: the SDK's
+ * latest status (null until the first one arrives, or when this page has no
+ * updater), the action in flight, and the last action the SDK refused.
+ *
+ * One instance, held by the app layer. It also starts the background
+ * download (plan §2.1): a release that becomes available is downloaded
+ * right away, except on a macOS install that needs administrator approval
+ * (its status carries `authorization`), where the person starts it, and
+ * except a version the person cancelled in this run. A failed download is
+ * not retried until the person asks.
  */
-export function useUpdateControls(): UpdateControls {
+export function useUpdates(): Updates {
   const client: UpdateHost = useHostClient();
-  const { unavailable, generation, refresh } = useHostSession();
+  const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [pending, setPending] = useState<UpdateAction | null>(null);
+  const [refused, setRefused] = useState<UpdateAction | null>(null);
+  const inFlight = useRef(false);
+  const previous = useRef<UpdateStatus | null>(null);
+  const cancelled = useRef(new Set<string>());
+
+  const observe = useCallback(
+    (next: UpdateStatus) => {
+      const before = previous.current;
+      previous.current = next;
+      setStatus(next);
+      if (next.state !== before?.state) setRefused(null);
+      const version = next.version;
+      if (
+        next.state === "available" &&
+        version !== null &&
+        next.authorization === null &&
+        !cancelled.current.has(version) &&
+        (before?.state !== "available" || before.version !== version)
+      )
+        client.updates.download().catch(() => undefined);
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    if (!client.available()) return;
+    let live = true;
+    const stop = client.updates.onStatus(
+      (next) => {
+        if (live) observe(next);
+      },
+      (error) => reportRendererError("error", error),
+    );
+    // The start-up check may have finished before this page subscribed.
+    client.updates.status().then(
+      (next) => {
+        if (live && previous.current === null) observe(next);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+      stop();
+    };
+  }, [client, observe]);
+
+  async function act(action: UpdateAction) {
+    if (inFlight.current) return;
+    const version = previous.current?.version ?? null;
+    inFlight.current = true;
+    setPending(action);
+    setRefused(null);
+    // The status that follows an accepted cancel can arrive before its
+    // reply: the version is set aside before the request goes out.
+    if (action === "cancel" && version !== null) cancelled.current.add(version);
+    try {
+      if (action === "check") await client.updates.check();
+      else if (action === "download") {
+        if (version !== null) cancelled.current.delete(version);
+        await client.updates.download();
+      } else if (action === "cancel") await client.updates.cancel();
+      else await client.updates.restart();
+    } catch {
+      if (action === "cancel" && version !== null)
+        cancelled.current.delete(version);
+      setRefused(action);
+    } finally {
+      inFlight.current = false;
+      setPending(null);
+    }
+  }
+
   return {
-    disabled: unavailable,
-    generation,
-    check: async () => {
-      const result = await client.updates.check();
-      await refresh();
-      return result.outcome === "accepted";
-    },
-    download: async (version) => {
-      const result = await client.updates.openDownload(version);
-      await refresh();
-      return result.outcome === "accepted";
-    },
-    install: async (version) => {
-      const result = await client.updates.prepareInstall(version);
-      await refresh();
-      return result.outcome === "accepted";
-    },
-    cancel: async (version) => {
-      const result = await client.updates.cancelInstall(version);
-      await refresh();
-      return result.outcome === "accepted";
-    },
-    restart: async (version) => {
-      const result = await client.updates.restartToInstall(version);
-      await refresh();
-      return result.outcome === "accepted";
-    },
-    website: async () =>
-      (await client.updates.openWebsite()).outcome === "opened",
+    status,
+    pending,
+    refused,
+    act: (action) => void act(action),
   };
 }

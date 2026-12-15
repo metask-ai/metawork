@@ -15,12 +15,6 @@ pub const window_chrome_control = "metawork.host.windowChrome.control";
 pub const window_chrome_disconnect = "metawork.host.windowChrome.disconnect";
 pub const open_external_link = "metawork.host.links.openExternal";
 pub const register_notification_text = "metawork.host.notifications.registerText";
-pub const updates_check = "metawork.updates.check";
-pub const updates_open_download = "metawork.updates.openDownload";
-pub const updates_open_website = "metawork.updates.openWebsite";
-pub const updates_prepare_install = "metawork.updates.prepareInstall";
-pub const updates_cancel_install = "metawork.updates.cancelInstall";
-pub const updates_restart_to_install = "metawork.updates.restartToInstall";
 pub const inbox_retry = "metawork.inbox.retry";
 pub const inbox_load_earlier = "metawork.inbox.loadEarlier";
 pub const inbox_mark_read = "metawork.inbox.markRead";
@@ -172,12 +166,6 @@ pub const product = [_][]const u8{
     window_chrome_disconnect,
     open_external_link,
     register_notification_text,
-    updates_check,
-    updates_open_download,
-    updates_open_website,
-    updates_prepare_install,
-    updates_cancel_install,
-    updates_restart_to_install,
     inbox_retry,
     inbox_load_earlier,
     inbox_mark_read,
