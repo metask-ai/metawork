@@ -843,7 +843,32 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.next.authorization.body": "登录后即可连接并加载可用工具。",
   "mcp.next.credentials.body": "设置所需凭证后即可连接并加载可用工具。",
   "mcp.next.configure_credentials": "设置凭证",
-  "mcp.next.apply_failed.body": "配置已保存，服务尚未加载。",
+  "mcp.diagnostic.runtime_outcome_unknown": "无法确认最新配置是否已应用。",
+  "mcp.diagnostic.authorization_recovery_pending":
+    "正在恢复登录，连接会自动重试。",
+  "mcp.diagnostic.connection_capacity_full": "MCP 连接数已满。",
+  "mcp.diagnostic.process_handshake_incomplete":
+    "进程已启动，但没有完成 MCP 握手。请检查启动参数和依赖。",
+  "mcp.diagnostic.executable_missing":
+    "找不到可执行文件。请检查命令、安装位置和搜索路径。",
+  "mcp.diagnostic.executable_access_denied":
+    "没有权限启动该可执行文件。请检查文件和目录的访问权限。",
+  "mcp.diagnostic.executable_invalid":
+    "该可执行文件不适用于当前平台。请检查所选程序。",
+  "mcp.diagnostic.process_spawn_failed": "无法启动进程。请检查程序和工作目录。",
+  "mcp.diagnostic.host_resources_unavailable":
+    "系统资源不足，无法启动进程。请释放资源后重试连接。",
+  "mcp.diagnostic.process_stdio_closed":
+    "进程启动后，标准输入输出已关闭。请检查启动参数和依赖。",
+  "mcp.diagnostic.refresh_not_scheduled": "无法安排自动刷新。",
+  "mcp.diagnostic.refresh_paused": "工具目录多次刷新失败，已暂停刷新。",
+  "mcp.diagnostic.catalog_expired": "工具目录已过期。",
+  "mcp.diagnostic.configuration_not_applied": "配置已保存，服务尚未加载。",
+  "mcp.diagnostic.catalog_unavailable": "工具目录不可用。",
+  "mcp.diagnostic.catalog_not_observed": "尚未获取到当前的工具目录。",
+  "mcp.diagnostic.credential_unavailable": "凭证不可用。",
+  "mcp.diagnostic.server_unavailable": "服务不可用。",
+  "mcp.diagnostic.configuration_or_catalog_invalid": "配置或工具目录无效。",
   "mcp.next.retry_connection.body":
     "重试已保存的连接，以更新工具和任务访问权限。",
   "mcp.next.retry_connection.action": "重试连接",

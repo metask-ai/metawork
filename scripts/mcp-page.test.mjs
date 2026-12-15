@@ -178,7 +178,7 @@ const servers = [
     runtimeStatus: "ready",
     connectionRecovery: null,
     newTaskAccess: "available",
-    safeDiagnostic: "",
+    diagnostic: null,
     connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
     authorizationFailure: null,
     tools: [
@@ -222,7 +222,7 @@ const servers = [
     runtimeStatus: "needs_authentication",
     connectionRecovery: null,
     newTaskAccess: "unavailable",
-    safeDiagnostic: "Sign in again to refresh this server's tools.",
+    diagnostic: "credential_unavailable",
     connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
     authorizationFailure: null,
     tools: [],
@@ -251,7 +251,7 @@ const servers = [
     runtimeStatus: "disabled",
     connectionRecovery: null,
     newTaskAccess: "not_allowed",
-    safeDiagnostic: "",
+    diagnostic: null,
     connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
     authorizationFailure: null,
     tools: [
@@ -268,14 +268,14 @@ const servers = [
 const unchangedMutation = async () => ({ outcome: "unchanged" });
 const refreshStarted = async () => ({ outcome: "started" });
 
-function pageElement(management, query = "", overrides = {}) {
+function pageElement(management, query = "", overrides = {}, locale = "en-US") {
   return createElement(
     I18nContext.Provider,
     {
       value: {
-        locale: "en-US",
+        locale,
         setLocale() {},
-        t: (id, values) => translate("en-US", id, values),
+        t: (id, values) => translate(locale, id, values),
       },
     },
     createElement(McpPage, {
@@ -704,16 +704,16 @@ test("MCP retries the formal Runtime instead of promoting connection tests", asy
 });
 
 test("a disconnected server says whether it is reconnecting and reconnects on request", async () => {
-  for (const [recovery, body, detail] of [
+  for (const [recovery, body, diagnostic] of [
     [
       "reconnecting",
       "The connection to this server was lost and is reconnecting automatically.",
-      "",
+      null,
     ],
     [
       "stopped",
       "Several automatic attempts failed, so reconnecting has stopped.",
-      "The process started, then its STDIO closed. Check its arguments and dependencies.",
+      "process_stdio_closed",
     ],
   ]) {
     const refreshes = [];
@@ -731,7 +731,7 @@ test("a disconnected server says whether it is reconnecting and reconnects on re
               ...servers[0],
               runtimeStatus: "disconnected",
               connectionRecovery: recovery,
-              safeDiagnostic: detail,
+              diagnostic,
             },
           ],
         },
@@ -749,7 +749,12 @@ test("a disconnected server says whether it is reconnecting and reconnects on re
     const dialog = screen.getByRole("dialog", { name: "GitHub" });
     assert.ok(within(dialog).getAllByText("Disconnected").length >= 1);
     assert.ok(within(dialog).getByText(new RegExp(body.replace(/[.]/g, "\."))));
-    if (detail) assert.ok(within(dialog).getByText(detail));
+    if (diagnostic)
+      assert.ok(
+        within(dialog).getByText(
+          translate("en-US", `mcp.diagnostic.${diagnostic}`),
+        ),
+      );
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Reconnect now" }),
     );
@@ -1370,7 +1375,7 @@ test("MCP saves a detected OAuth server and offers sign-in in its details", asyn
     authorizationStatus: "client_registration_required",
     runtimeStatus: "not_loaded",
     connectionRecovery: null,
-    safeDiagnostic: "",
+    diagnostic: null,
   };
   const creates = [];
   const authorizations = [];
@@ -2125,6 +2130,54 @@ test("MCP freezes unconfirmed desired state and offers in-place apply recovery",
   assert.ok(screen.getByRole("button", { name: "Retry connection" }));
 });
 
+test("every MCP diagnostic Product writes reads in the person's language (shared fixture)", async () => {
+  // The Zig MCP tests check that Product writes exactly the codes of this
+  // fixture; the contract lists the same codes, and each reads as words in
+  // both languages, never as its code.
+  const codes = JSON.parse(
+    await readFile(
+      join(
+        process.cwd(),
+        "frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture",
+      ),
+      "utf8",
+    ),
+  );
+  const { mcpDiagnosticValues } = await vite.ssrLoadModule(
+    "/src/contracts/contracts.ts",
+  );
+  assert.deepEqual([...mcpDiagnosticValues], codes);
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const diagnostic of codes) {
+      const text = translate(locale, `mcp.diagnostic.${diagnostic}`);
+      const view = render(
+        pageElement(
+          {
+            ...emptyManagement,
+            availability: "degraded",
+            servers: [
+              {
+                ...servers[0],
+                runtimeStatus: "unreachable",
+                newTaskAccess: "unavailable",
+                diagnostic,
+              },
+            ],
+          },
+          "",
+          {},
+          locale,
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+      const dialog = screen.getByRole("dialog");
+      assert.ok(within(dialog).getByText(text), `${locale} ${diagnostic}`);
+      assert.equal(within(dialog).queryByText(diagnostic), null);
+      view.unmount();
+    }
+  }
+});
+
 test("MCP distinguishes unapplied connections from a loaded runtime missing its catalog", async () => {
   const calls = [];
   const pending = {
@@ -2132,7 +2185,7 @@ test("MCP distinguishes unapplied connections from a loaded runtime missing its 
     runtimeStatus: "not_loaded",
     connectionRecovery: null,
     newTaskAccess: "unavailable",
-    safeDiagnostic: "Tool catalog is unavailable.",
+    diagnostic: "catalog_unavailable",
     tools: [],
   };
   const management = {
@@ -2159,7 +2212,7 @@ test("MCP distinguishes unapplied connections from a loaded runtime missing its 
   fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
   let dialog = screen.getByRole("dialog");
   assert.equal(within(dialog).queryByText("Cannot connect"), null);
-  assert.ok(within(dialog).getByText(pending.safeDiagnostic));
+  assert.ok(within(dialog).getByText("The tool catalog is unavailable."));
   assert.equal(
     within(dialog).queryByRole("heading", { name: "Tool permissions" }),
     null,
@@ -2179,8 +2232,7 @@ test("MCP distinguishes unapplied connections from a loaded runtime missing its 
           {
             ...pending,
             applyStatus: "rejected",
-            safeDiagnostic:
-              "Configuration changes were not applied. Retry the connection.",
+            diagnostic: "configuration_not_applied",
           },
         ],
       },

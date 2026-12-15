@@ -1,0 +1,21 @@
+[
+  "runtime_outcome_unknown",
+  "authorization_recovery_pending",
+  "connection_capacity_full",
+  "process_handshake_incomplete",
+  "executable_missing",
+  "executable_access_denied",
+  "executable_invalid",
+  "process_spawn_failed",
+  "host_resources_unavailable",
+  "process_stdio_closed",
+  "refresh_not_scheduled",
+  "refresh_paused",
+  "catalog_expired",
+  "configuration_not_applied",
+  "catalog_unavailable",
+  "catalog_not_observed",
+  "credential_unavailable",
+  "server_unavailable",
+  "configuration_or_catalog_invalid"
+]

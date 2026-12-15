@@ -300,7 +300,10 @@ fn mcpProjectionRedacted(
     return false;
 }
 
-/// Why a server's row needs the person, in Product's terms.
+/// Why a server's row needs the person, in Product's terms: the wire value
+/// of a server's `diagnostic`. The Renderer words each code; every code is
+/// listed in the fixture both ends test against
+/// (frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture).
 pub const Diagnostic = enum {
     runtime_outcome_unknown,
     authorization_recovery_pending,
@@ -346,31 +349,6 @@ fn serverDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configura
         .@"unreachable" => .server_unavailable,
         .invalid_catalog => .configuration_or_catalog_invalid,
         .disconnected => unreachable,
-    };
-}
-
-/// What Product writes for a diagnostic today.
-fn diagnosticText(diagnostic: ?Diagnostic) []const u8 {
-    return switch (diagnostic orelse return "") {
-        .runtime_outcome_unknown => "Runtime configuration outcome is unknown.",
-        .authorization_recovery_pending => "Authorization recovery is pending. The connection will retry automatically.",
-        .connection_capacity_full => "MCP connection capacity is full.",
-        .process_handshake_incomplete => "The process started but did not complete the MCP handshake. Check its arguments and dependencies.",
-        .executable_missing => "The executable was not found. Check the command, installation and search path.",
-        .executable_access_denied => "Permission to start the executable was denied. Check file and directory access.",
-        .executable_invalid => "The executable format is invalid for this platform. Check the selected program.",
-        .process_spawn_failed => "The process could not be started. Check the program and working directory.",
-        .host_resources_unavailable => "Host resources for the process are unavailable. Free resources and retry the connection.",
-        .process_stdio_closed => "The process started, then its STDIO closed. Check its arguments and dependencies.",
-        .refresh_not_scheduled => "Automatic refresh could not be scheduled.",
-        .refresh_paused => "Tool catalog refresh paused after repeated failures.",
-        .catalog_expired => "Tool catalog expired",
-        .configuration_not_applied => "Configuration changes were not applied.",
-        .catalog_unavailable => "Tool catalog is unavailable.",
-        .catalog_not_observed => "No current tool catalog observation",
-        .credential_unavailable => "Credential is unavailable",
-        .server_unavailable => "Server is unavailable",
-        .configuration_or_catalog_invalid => "Configuration or catalog is invalid",
     };
 }
 
@@ -763,7 +741,7 @@ pub fn writeProjection(
             connection_safe,
             projected_auth_mode,
         );
-        writer.print(",\"approvalStatus\":\"{s}\",\"authorizationStatus\":\"{s}\",\"canAuthorize\":{},\"desiredEnabled\":{},\"runtimeStatus\":\"{s}\",\"connectionRecovery\":{s},\"newTaskAccess\":\"{s}\",\"safeDiagnostic\":", .{
+        writer.print(",\"approvalStatus\":\"{s}\",\"authorizationStatus\":\"{s}\",\"canAuthorize\":{},\"desiredEnabled\":{},\"runtimeStatus\":\"{s}\",\"connectionRecovery\":{s},\"newTaskAccess\":\"{s}\",\"diagnostic\":", .{
             if (!connection_safe or server.connection_approval == null)
                 "unapproved"
             else
@@ -778,7 +756,12 @@ pub fn writeProjection(
             connectionRecovery(mcp, server, status),
             mcpNewTaskAccess(mcp, server.id),
         }) catch return error.SnapshotTooLarge;
-        try input.text.writeJson(writer, diagnosticText(serverDiagnostic(mcp, server, status, apply_status)));
+        // A reason code the Renderer words in the person's language, or
+        // null: Product writes no sentence (docs/renderer-bridge-contract.md).
+        if (serverDiagnostic(mcp, server, status, apply_status)) |diagnostic|
+            writer.print("\"{s}\"", .{@tagName(diagnostic)}) catch return error.SnapshotTooLarge
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
         const connection_test = if (mcp.connection_test) |test_state|
             if (std.mem.eql(u8, test_state.serverId(), server.id)) test_state else null
         else

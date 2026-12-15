@@ -157,6 +157,7 @@ import {
   mcpRuntimeAlignmentValues,
   mcpRuntimeStatusValues,
   mcpConnectionRecoveryValues,
+  mcpDiagnosticValues,
   mcpNewTaskAccessValues,
   mcpAuthorizationStatusValues,
   mcpAuthorizationPhaseValues,
@@ -5890,7 +5891,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
         "runtimeStatus",
         "connectionRecovery",
         "newTaskAccess",
-        "safeDiagnostic",
+        "diagnostic",
         "connectionTest",
         "authorizationFailure",
         "tools",
@@ -6186,9 +6187,10 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
           `${serverPath}.newTaskAccess`,
           mcpNewTaskAccessValues,
         ),
-        safeDiagnostic: stringValue(
-          server.safeDiagnostic,
-          `${serverPath}.safeDiagnostic`,
+        diagnostic: nullableEnum(
+          server.diagnostic,
+          `${serverPath}.diagnostic`,
+          mcpDiagnosticValues,
         ),
         connectionTest,
         authorizationFailure: decodeMcpAuthorizationFailure(

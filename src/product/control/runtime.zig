@@ -7623,6 +7623,8 @@ pub const Runtime = struct {
         expected_generation: u64,
         input: mcp_configuration.RenameServerInput,
     ) Error!mcp_configuration.ManagementOutcome {
+        // A rename's display name is public text like every other write's.
+        if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
         return runtime.renameServer(expected_generation, input) catch |err| return @errorCast(err);
@@ -25057,9 +25059,9 @@ test "MCP pending installation rejects newly known credentials and stale sources
     try std.testing.expect(control.pendingMcpInstallation() != null);
 }
 
-// A rename's display name against the credentials Product knows (S11 table,
-// pinned before PR 5): every other write path refuses a public text holding
-// one; a rename does not look and saves it.
+// A rename's display name against the credentials Product knows (S11 table):
+// like every other write path, a rename refuses a public text holding one
+// (PR 5); before, it did not look and saved it.
 test "Product ownership: a rename's display name and the known credentials (S11 table)" {
     const ManagementEffects = struct {
         fn journal(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
@@ -25156,8 +25158,10 @@ test "Product ownership: a rename's display name and the known credentials (S11 
     };
     control.account_credentials = .{ .context = &control, .visit_fn = Credential.visit };
     defer control.account_credentials = null;
-    try std.testing.expectEqual(.saved, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "SYNTHETIC-MCP-CREDENTIAL" }));
-    try std.testing.expectEqualStrings("SYNTHETIC-MCP-CREDENTIAL", mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].display_name);
+    try std.testing.expectEqual(.rejected, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "SYNTHETIC-MCP-CREDENTIAL" }));
+    try std.testing.expectEqualStrings("Remote", mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].display_name);
+    // A name holding none is saved as before.
+    try std.testing.expectEqual(.saved, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "Renamed" }));
 }
 
 test "empty MCP startup commits a proven manageable runtime" {

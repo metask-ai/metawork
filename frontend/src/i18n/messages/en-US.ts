@@ -960,8 +960,38 @@ export const enUS = {
   "mcp.next.credentials.body":
     "Add the required credential to connect and load available tools.",
   "mcp.next.configure_credentials": "Set credentials",
-  "mcp.next.apply_failed.body":
+  "mcp.diagnostic.runtime_outcome_unknown":
+    "It's unknown whether the latest configuration was applied.",
+  "mcp.diagnostic.authorization_recovery_pending":
+    "Sign-in is being restored. The connection will retry automatically.",
+  "mcp.diagnostic.connection_capacity_full": "MCP connections are at capacity.",
+  "mcp.diagnostic.process_handshake_incomplete":
+    "The process started but did not complete the MCP handshake. Check its arguments and dependencies.",
+  "mcp.diagnostic.executable_missing":
+    "The executable was not found. Check the command, installation and search path.",
+  "mcp.diagnostic.executable_access_denied":
+    "Permission to start the executable was denied. Check file and directory access.",
+  "mcp.diagnostic.executable_invalid":
+    "The executable isn't valid for this platform. Check the selected program.",
+  "mcp.diagnostic.process_spawn_failed":
+    "The process could not be started. Check the program and working directory.",
+  "mcp.diagnostic.host_resources_unavailable":
+    "The system doesn't have the resources to start the process. Free some resources and retry the connection.",
+  "mcp.diagnostic.process_stdio_closed":
+    "The process started, then its standard input and output closed. Check its arguments and dependencies.",
+  "mcp.diagnostic.refresh_not_scheduled":
+    "Automatic refresh couldn't be scheduled.",
+  "mcp.diagnostic.refresh_paused":
+    "Tool catalog refresh paused after repeated failures.",
+  "mcp.diagnostic.catalog_expired": "The tool catalog has expired.",
+  "mcp.diagnostic.configuration_not_applied":
     "The settings are saved. The server has not loaded.",
+  "mcp.diagnostic.catalog_unavailable": "The tool catalog is unavailable.",
+  "mcp.diagnostic.catalog_not_observed": "No current tool catalog yet.",
+  "mcp.diagnostic.credential_unavailable": "The credential is unavailable.",
+  "mcp.diagnostic.server_unavailable": "The server is unavailable.",
+  "mcp.diagnostic.configuration_or_catalog_invalid":
+    "The configuration or tool catalog is invalid.",
   "mcp.next.retry_connection.body":
     "Retry the saved connection to update tools and task access.",
   "mcp.next.retry_connection.action": "Retry connection",

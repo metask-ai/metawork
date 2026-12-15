@@ -5515,24 +5515,27 @@ test "a loss names only the member the Runtime holds at that source" {
 }
 
 // What a server's row says to the person in each state the harness can
-// reach, as Product writes it today. Pinned before PR 5 (S11) turns these
-// sentences into reason codes the Renderer words in the person's language.
+// reach: its status and the reason code Product writes (PR 5, S11), which
+// the Renderer words in the person's language. Before PR 5 Product wrote an
+// English sentence here.
 test "Product ownership: what a server's diagnostic says in each state (S11 table)" {
     const Setup = enum { not_observed, ready, unreachable_server, executable_missing, invalid_catalog, uncertain, schedule_failed, paused, catalog_aged, lost, lost_after_stdio_closed };
-    const rows = [_]struct { setup: Setup, status: []const u8, diagnostic: []const u8 }{
-        .{ .setup = .not_observed, .status = "not_loaded", .diagnostic = "No current tool catalog observation" },
-        .{ .setup = .ready, .status = "ready", .diagnostic = "" },
-        .{ .setup = .unreachable_server, .status = "unreachable", .diagnostic = "Server is unavailable" },
-        .{ .setup = .executable_missing, .status = "unreachable", .diagnostic = "The executable was not found. Check the command, installation and search path." },
-        .{ .setup = .invalid_catalog, .status = "invalid_catalog", .diagnostic = "Configuration or catalog is invalid" },
-        .{ .setup = .uncertain, .status = "not_loaded", .diagnostic = "Runtime configuration outcome is unknown." },
-        .{ .setup = .schedule_failed, .status = "ready", .diagnostic = "Automatic refresh could not be scheduled." },
-        .{ .setup = .paused, .status = "ready", .diagnostic = "Tool catalog refresh paused after repeated failures." },
+    const rows = [_]struct { setup: Setup, status: []const u8, diagnostic: ?[]const u8 }{
+        .{ .setup = .not_observed, .status = "not_loaded", .diagnostic = "catalog_not_observed" },
+        .{ .setup = .ready, .status = "ready", .diagnostic = null },
+        .{ .setup = .unreachable_server, .status = "unreachable", .diagnostic = "server_unavailable" },
+        .{ .setup = .executable_missing, .status = "unreachable", .diagnostic = "executable_missing" },
+        .{ .setup = .invalid_catalog, .status = "invalid_catalog", .diagnostic = "configuration_or_catalog_invalid" },
+        .{ .setup = .uncertain, .status = "not_loaded", .diagnostic = "runtime_outcome_unknown" },
+        .{ .setup = .schedule_failed, .status = "ready", .diagnostic = "refresh_not_scheduled" },
+        .{ .setup = .paused, .status = "ready", .diagnostic = "refresh_paused" },
         // The server's own catalog outlived its time: not loaded, unobserved.
-        .{ .setup = .catalog_aged, .status = "not_loaded", .diagnostic = "No current tool catalog observation" },
-        .{ .setup = .lost, .status = "disconnected", .diagnostic = "" },
-        .{ .setup = .lost_after_stdio_closed, .status = "disconnected", .diagnostic = "The process started, then its STDIO closed. Check its arguments and dependencies." },
+        .{ .setup = .catalog_aged, .status = "not_loaded", .diagnostic = "catalog_not_observed" },
+        .{ .setup = .lost, .status = "disconnected", .diagnostic = null },
+        .{ .setup = .lost_after_stdio_closed, .status = "disconnected", .diagnostic = "process_stdio_closed" },
     };
+    const fixture = try std.json.parseFromSlice([]const []const u8, std.testing.allocator, @import("mcp_diagnostic_fixture").mcp_diagnostics, .{});
+    defer fixture.deinit();
     for (rows) |row| {
         errdefer std.debug.print("diagnostic row {s}\n", .{@tagName(row.setup)});
         var t: ConnectionLossTest = .{};
@@ -5584,10 +5587,27 @@ test "Product ownership: what a server's diagnostic says in each state (S11 tabl
         defer parsed.deinit();
         const server = parsed.value.object.get("servers").?.array.items[0].object;
         try std.testing.expectEqualStrings(row.status, server.get("runtimeStatus").?.string);
-        try std.testing.expectEqualStrings(row.diagnostic, server.get("safeDiagnostic").?.string);
+        const written = server.get("diagnostic").?;
+        if (row.diagnostic) |code| {
+            try std.testing.expectEqualStrings(code, written.string);
+            // A code the Renderer's contract and wording are tested against.
+            for (fixture.value) |listed| {
+                if (std.mem.eql(u8, listed, written.string)) break;
+            } else return error.DiagnosticNotInFixture;
+        } else try std.testing.expect(written == .null);
         // A loss's reconnecting refresh ends before the harness does.
         if (row.setup == .lost or row.setup == .lost_after_stdio_closed) try t.refresh(.ready);
     }
+}
+
+// The codes Product can write are exactly the ones the Renderer's contract
+// lists and words, in the same order: the fixture both ends test against.
+test "Product ownership: every MCP diagnostic code is the shared fixture's (S11)" {
+    const fixture = try std.json.parseFromSlice([]const []const u8, std.testing.allocator, @import("mcp_diagnostic_fixture").mcp_diagnostics, .{});
+    defer fixture.deinit();
+    const codes = std.meta.fieldNames(view.Diagnostic);
+    try std.testing.expectEqual(codes.len, fixture.value.len);
+    for (codes, fixture.value) |code, listed| try std.testing.expectEqualStrings(code, listed);
 }
 
 test "a STDIO crash shows the process cause on the lost connection and refreshes once" {
@@ -5613,8 +5633,8 @@ test "a STDIO crash shows the process cause on the lost connection and refreshes
     {
         var parsed = try t.parsedProjection(&bytes);
         defer parsed.deinit();
-        const diagnostic = parsed.value.object.get("servers").?.array.items[0].object.get("safeDiagnostic").?.string;
-        try std.testing.expect(std.mem.indexOf(u8, diagnostic, "STDIO closed") != null);
+        const diagnostic = parsed.value.object.get("servers").?.array.items[0].object.get("diagnostic").?.string;
+        try std.testing.expectEqualStrings("process_stdio_closed", diagnostic);
     }
     // The replacement process starts and the refresh proves the connection.
     observation.fact = .spawned;
