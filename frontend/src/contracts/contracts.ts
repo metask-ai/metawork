@@ -1868,6 +1868,7 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runManifest: RunManifest[];
     task: TaskView;
+    officeRequest: OfficeRequestView | null;
   } | null;
   historyPage: {
     beforeRunId: string;
@@ -1963,6 +1964,7 @@ export type AppSnapshot = {
   skillManagement: SkillManagementSummary | null;
   mcp: McpManagementView | null;
   mcpInstallation: McpInstallation;
+  officeComponent: OfficeComponentView;
   workspaces: WorkspaceView[];
   scheduledTasks: ScheduledTaskView[] | null;
   tasks: TaskView[];
@@ -2382,6 +2384,60 @@ export type McpMutationResult = {
   desiredGeneration: string | null;
 };
 export type McpCreateResult = McpMutationResult & { serverId: string | null };
+export const officeComponentPhases = [
+  "not_installed",
+  "downloading",
+  "verifying",
+  "installing",
+  "ready",
+  "cancelled",
+  "failed",
+  "repair_required",
+] as const;
+export type OfficeComponentPhase = (typeof officeComponentPhases)[number];
+export const officeComponentFailures = [
+  "network",
+  "checksum",
+  "archive",
+  "no_space",
+  "storage",
+  "imports",
+  "blocked",
+  "timeout",
+] as const;
+export type OfficeComponentFailure = (typeof officeComponentFailures)[number];
+export const officeComponentActions = ["install", "repair", "cancel"] as const;
+export type OfficeComponentAction = (typeof officeComponentActions)[number];
+/**
+ * The managed Office Python component, `context.officeComponent`. `actions`
+ * are what the Host offers a Task's card; the card shows nothing else.
+ */
+export type OfficeComponentView = {
+  phase: OfficeComponentPhase;
+  reason: OfficeComponentFailure | null;
+  revision: number;
+  version: string;
+  python: string;
+  bytes: string;
+  installedBytes: string;
+  received: string;
+  /** How far a cancelled job got; null in every other phase. */
+  cancelledStage: "downloading" | "verifying" | "installing" | null;
+  actions: OfficeComponentAction[];
+};
+/**
+ * A Task's Office request, `taskPage.officeRequest`: its card's Run and what
+ * it allows. `continueBlocker` is why the Task would refuse the continuation
+ * as a message now, in the Composer's reasons.
+ */
+export type OfficeRequestView = {
+  runId: string;
+  canDecline: boolean;
+  canContinue: boolean;
+  continueBlocker: SendInputReason | null;
+};
+export type OfficeAnswerAction = OfficeComponentAction | "decline" | "continue";
+export type OfficeAnswerResult = { accepted: boolean };
 export const mcpInstallationPhases = [
   "preparing",
   "needs_authorization",

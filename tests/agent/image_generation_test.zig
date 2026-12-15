@@ -16,6 +16,10 @@ const test_binding_epoch: u64 = 1;
 // checkpoint or status is fabricated. Test-only inputs reproduce the previous
 // zero-Host-tool release, a changed GenerateImage schema and an earlier
 // ReadOffice declaration.
+/// The Host tools this release registers; a checkpoint with fewer is from
+/// an earlier one.
+const current_host_tools = 7;
+
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
     api: sdk.types.ApiV1,
@@ -54,8 +58,8 @@ const CoreProbe = struct {
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.office_description != null or active.office_schema != null) {
-            std.debug.assert(copy.host_tool_count == 6);
-            var tools = copy.host_tools.?[0..6].*;
+            std.debug.assert(copy.host_tool_count == current_host_tools);
+            var tools = copy.host_tools.?[0..current_host_tools].*;
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(tools[5].name) catch "", "ReadOffice"));
             if (active.office_description) |text| tools[5].description = sdk.bytesView(text);
             if (active.office_schema) |text| tools[5].input_schema_json = sdk.bytesView(text);
@@ -63,8 +67,8 @@ const CoreProbe = struct {
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.changed_schema) {
-            std.debug.assert(copy.host_tool_count == 6);
-            var tools = copy.host_tools.?[0..6].*;
+            std.debug.assert(copy.host_tool_count == current_host_tools);
+            var tools = copy.host_tools.?[0..current_host_tools].*;
             const tool = &tools[0];
             tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
             copy.host_tools = &tools;
@@ -75,8 +79,10 @@ const CoreProbe = struct {
     fn createSession(runtime: ?*sdk.types.RuntimeHandle, config: ?*const sdk.types.SessionCreateConfigV1, callbacks: ?*const sdk.types.SessionCallbacksV1, output: ?*?*sdk.types.SessionHandle, diagnostic: ?*sdk.types.OwnedBytesV1) callconv(.c) u32 {
         var copy = config.?.*;
         var host = copy.host.?.*;
+        // Outlives the Core call below.
+        var six_tool_rules: sdk.types.PermissionRuleSetV1 = undefined;
         if (active.legacy_tools) {
-            std.debug.assert(host.allowed_tool_count == 16);
+            std.debug.assert(host.allowed_tool_count == 10 + current_host_tools);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
             // The version with five Host tools allowed ViewImage alone.
             const legacy_allow = [_]sdk.types.BytesViewV1{sdk.bytesView("ViewImage")};
@@ -84,8 +90,16 @@ const CoreProbe = struct {
             previous_rules.struct_size = @sizeOf(sdk.types.PermissionRuleSetV1);
             previous_rules.allow = &legacy_allow;
             previous_rules.allow_count = legacy_allow.len;
-            host.permission_rules = if (active.legacy_host_count == 5) &previous_rules else null;
-            host.allowed_tool_count -= 6 - active.legacy_host_count;
+            // The version with six routed every read and allowed nothing.
+            six_tool_rules = host.permission_rules.?.*;
+            six_tool_rules.allow = null;
+            six_tool_rules.allow_count = 0;
+            host.permission_rules = switch (active.legacy_host_count) {
+                5 => &previous_rules,
+                6 => &six_tool_rules,
+                else => null,
+            };
+            host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
             copy.host = &host;
         }
         return active.original.session().create()(runtime, &copy, callbacks, output, diagnostic);
@@ -474,7 +488,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     try h.init("restore", .{});
     defer h.deinit();
     var legacy_probe: CoreProbe = undefined;
-    if (old_host_count < 6) {
+    if (old_host_count < current_host_tools) {
         try h.runtime.shutdown();
         h.runtime.deinit();
         try legacy_probe.init(false);
@@ -531,7 +545,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     defer described.deinit();
     // Changing only GenerateImage's schema does not invalidate an unrelated
     // built-in Write grant. Host tools cannot have persisted Session grants.
-    const changed = old_host_count < 6 and grant;
+    const changed = old_host_count < current_host_tools and grant;
     try std.testing.expectEqual(if (changed) agent.CheckpointRestoreHealth.degraded else .complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), restored.report.invalidated_permission_rules);
     try std.testing.expectEqual(@as(u32, if (grant and !changed) 1 else 0), restored.report.restored_permission_rules);
@@ -565,8 +579,8 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
 
 test "GenerateImage canonical checkpoint invalidates changed tool authority and preserves unchanged grants" {
     try checkpointTools(0, true, .current);
-    try checkpointTools(6, true, .current);
-    try checkpointTools(6, true, .changed_image_schema);
+    try checkpointTools(current_host_tools, true, .current);
+    try checkpointTools(current_host_tools, true, .changed_image_schema);
 }
 
 test "GenerateImage legacy checkpoint without grants restores complete and requires fresh approval" {
@@ -1440,6 +1454,13 @@ test "ViewImage first restore invalidates a legacy Write grant, matching policy 
     try checkpointTools(4, true, .current);
     try checkpointTools(5, true, .current);
     try checkpointTools(6, true, .current);
+    try checkpointTools(current_host_tools, true, .current);
+}
+
+test "LoadOfficeDependencies first restore invalidates a six-Host-tool Write grant once" {
+    // The release before it registered six Host tools and no allow rule.
+    try checkpointTools(6, true, .current);
+    try checkpointTools(6, false, .current);
 }
 
 test "ReadOffice reads three staged attachments offline with one item per page" {

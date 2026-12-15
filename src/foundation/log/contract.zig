@@ -37,6 +37,7 @@ pub const Event = enum {
     @"component.retired",
     @"component.requested",
     @"component.unavailable",
+    @"office.request_refused",
     @"feedback.upload_finished",
     @"feedback.archive_finished",
     @"account.state_changed",

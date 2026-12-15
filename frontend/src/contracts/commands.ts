@@ -62,6 +62,7 @@ export const commands = {
   exportSkill: "metawork.skills.export",
   skillDetail: "metawork.skills.detail",
   mcpCancelInstallation: "metawork.mcp.cancelInstallation",
+  officeAnswerRequest: "metawork.office.answerRequest",
   mcpCreateStdioServer: "metawork.mcp.createStdioServer",
   mcpCreateHttpServer: "metawork.mcp.createHttpServer",
   mcpProbeHttpDraft: "metawork.mcp.probeHttpDraft",
