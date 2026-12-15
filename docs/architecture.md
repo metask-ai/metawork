@@ -1,6 +1,6 @@
 # MetaWork 高层架构
 
-本文只定义 MetaWork 的顶层逻辑边界、依赖方向、运行时组合、部署与故障域、跨模块安全边界、Native SDK compatibility 治理以及 release/contract identity。
+本文只定义 MetaWork 的顶层逻辑边界、依赖方向、运行时组合、部署与故障域、跨模块安全边界、Native SDK 消费边界以及 release/contract identity。
 
 产品对象和行为见[产品需求](requirements.md)，UI 信息架构、交互与视觉见[UI 设计规范](ui-design.md)，Product owner、事务、并发和恢复见[Product 架构](product-architecture.md)。Renderer Bridge wire、AgentCore 集成生命周期、ABI/bundle、Completion 和 Storage 分别由[Renderer Bridge 合同](renderer-bridge-contract.md)、[AgentCore 集成契约](agentcore-integration.md)、[AgentCore ABI v1 合同](agentcore-abi-v1.md)、[Completion 架构](completion-architecture.md)和[Storage 架构](storage-architecture.md)定义。源码根和依赖映射以[工程结构与所有权](project-structure.md)为准，能力状态和验证证据以[验证规范](validation.md)为准。
 
@@ -34,7 +34,6 @@ flowchart TB
     FOUNDATION["Foundation<br/>basic services"]
     AGENTCORE["Metask AgentCore<br/>external execution dependency"]
     NATIVE_RUNTIME["Native SDK Runtime API<br/>external desktop dependency"]
-    NATIVE_COMPAT["Native SDK compatibility<br/>Application-owned seams"]
 
     APPLICATION -. "compose" .-> BRIDGE
     APPLICATION -. "compose" .-> PRODUCT
@@ -45,7 +44,6 @@ flowchart TB
     PRODUCT -->|"public execution surface"| AGENT
     AGENT -->|"typed SDK / ABI"| AGENTCORE
     APPLICATION -->|"normal system path"| NATIVE_RUNTIME
-    APPLICATION -->|"registered gap only"| NATIVE_COMPAT
     NATIVE_RUNTIME -->|"hosts System WebView"| RENDERER
 ```
 
@@ -55,7 +53,7 @@ flowchart TB
 2. Renderer 的产品操作只通过 Renderer Bridge 访问 Host，不能直接调用 Product、Agent 或任意 OS API；它可以消费 `app.zon` 已开放且 Native SDK 明确面向 System WebView 的 UI/input surface，以及本节明确登记的标准 WebView API，这类消费不授予 Product authority 或通用系统执行权；
 3. Product 包含 Account 与 Product Control 两个 named owner，不代表统一 module；Product Control 直接消费 Agent 公共执行能力；
 4. Agent 是独立于 Product 的 MetaWork-owned 执行边界，也是 AgentCore SDK/ABI 的唯一正式消费者；
-5. Native SDK compatibility 是 Application-owned 的受限消费路径，不是新的顶层 owner、平台层或 SDK 替代品；
+5. Application 经 Native SDK 的 Runtime API 和 §3.5 列出的公开原语使用桌面系统能力；SDK 没有提供的少量系统调用由需要它的 owner 在自己的模块里实现，不另设 compatibility 层、平台层或 SDK 替代品；
 6. Foundation 是 MetaWork 的基础服务层，成员的判定标准是能原样搬到另一个应用。架构上它与 Application、Product、Agent、Renderer 平级，指职责和所有权：Foundation 自己决定服务的接口和实现，Application 只负责组合；依赖上它在最底层，只依赖 std、其他 Foundation 成员、基础服务所需的第三方库和逐文件登记的操作系统接口，不依赖任何业务 owner；操作系统接口只用于补 std 缺少的能力，只出现在引擎成员中。有状态服务由 Application 创建唯一实例、管理生命周期并注入使用方。成员分为合同与引擎：合同是不持有状态或句柄、不建立连接、不发起外部 effect 的类型与纯函数，包括结果事实与协议编解码，可被任何 owner 精确导入；引擎只由 Application 组合。endpoint、client 身份、响应解释与错误映射等业务政策留在调用方 owner。成员逐个按准入收取，不因目录位置取得身份。
 
 文档中的 Application 对应代码中的组合类型 `App`；“Product”只指产品逻辑边界；“Agent”只指 MetaWork 对 AgentCore 的产品化集成边界；“Host”在 wire 或依赖合同中泛指 Renderer 之外的可信侧，不能据此建立新的 owner。
@@ -106,7 +104,7 @@ Native SDK 是 MetaWork 消费的外部桌面依赖。Application 通过其 Runt
 
 Native SDK 对 MetaWork 是外部依赖，唯一 canonical 输入是 [zogien/native](https://github.com/zogien/native) 维护并以 `@zogien/native-sdk` 发布的固定版本 npm artifact 及其 public API。该 fork 承担 SDK 发布、构建和依赖消费修复；SDK 源码修改、平台 binary 构建与发布属于该仓库的职责，源码 revision 与发布 artifact 必须可追溯，主包与平台包必须来自同一发布版本。MetaWork 的依赖清单与 lockfile 固定所消费版本、registry artifact 与 integrity；更换版本或发布来源时必须核对公开 API 合同，并完成受影响的构建、测试与平台验收；凭据操作的返回语义以 [Account 架构](account-architecture.md)为准。
 
-MetaWork 不在本仓库 vendor、patch 或直接修改已安装 SDK，不从本地源码树、未发布临时包或可变 tag 消费替代实现，也不静默回退到其他发布来源。SDK public API 未覆盖的能力保持 unsupported 或已登记 capability gap；fork 的演进不自动开放产品能力，新发布版仍须重新审计和验收。
+MetaWork 不在本仓库 vendor、patch 或直接修改已安装 SDK，不从本地源码树、未发布临时包或可变 tag 消费替代实现，也不静默回退到其他发布来源。SDK public API 未覆盖的能力保持 unsupported，或按本节末尾的条款由需要它的 owner 自己实现；fork 的演进不自动开放产品能力，新发布版仍须重新审计和验收。
 
 Native SDK Bridge API 是独立的正式 transport surface，不属于系统 effect 入口。Bridge 和 Application 只能消费完成 transport authority 所需的公开 contract、data-only DTO 与 opaque identifier；这些值不授予任意系统执行权，也不得传播到 Product owner。
 
@@ -118,54 +116,34 @@ Native SDK Bridge API 是独立的正式 transport surface，不属于系统 eff
 | 标准 WebView paste 事件             | Renderer                                                              | 只允许普通 Composer 的显式图片粘贴输入，按文件附件合同消费本次 File；不开放主动 clipboard read          |
 | Bridge API / data-only DTO          | Bridge、Application                                                   | transport、source/window authority 与无执行权数据                                                       |
 | `single_instance` 与 Effects 通道源 `native-sdk.app.launches` | Application 的启动交接 | 只以 canonical data root 认领单实例 ownership、接收后来的启动；Effects 只开这一个通道源，不发起任何 Effects 请求或文件、进程、网络 effect |
-| `PlatformServices` public primitive | Application 的主循环唤醒、附件图片解码、已登记一级 compatibility seam | 附件解码限于 Native loop thread，唤醒与附件仅按下述边界消费；其他调用只补 Runtime API 的明确缺口                                         |
-| 公开 OS API / platform handle       | 已登记二级 compatibility seam                                         | 只补 SDK 也未提供原语的明确缺口                                                                         |
+| `PlatformServices` public primitive | Application 的主循环唤醒、附件图片解码、外部打开 | 附件解码与外部打开限于 Native loop thread，唤醒、附件与外部打开仅按下述边界消费                                         |
 | `PlatformServices.context`          | 无                                                                    | SDK 私有 opaque 数据，MetaWork 永不访问、解释或强转                                                     |
 
-Application 只通过以下受限路径消费系统 effect、主循环唤醒、附件图片处理与启动交接：
+Application 只通过以下受限路径消费系统 effect、主循环唤醒、附件图片处理、外部打开与启动交接：
 
 | 路径               | 调用链                                                             | 适用条件                                                    |
 | ------------------ | ------------------------------------------------------------------ | ----------------------------------------------------------- |
 | 正常路径           | Application → Native SDK Runtime API → SDK internals → OS          | Runtime API 已提供完整能力                                  |
 | 主循环唤醒正常路径 | Application → 公开 `PlatformServices.wake` → SDK platform loop     | 只提交有界、非阻塞的跨线程唤醒，不执行窗口或 Product effect |
 | 附件图片正常路径   | Application → SDK 公开图片解码 API                      | 按 Product 给定的像素预算解码                                  |
+| 外部打开正常路径   | Application → 公开 `PlatformServices.openExternalUrl` → 系统 handler | 只交接下述受领域约束的 intent，不放宽 WebView navigation policy |
 | 启动交接正常路径   | Application → SDK `single_instance.claim` 与 Effects 通道源 `native-sdk.app.launches` | 见下述单实例条款 |
-| 一级兼容           | Application narrow seam → public `PlatformServices` primitive → OS | Runtime API 缺失，但 SDK 公开低层原语足够                   |
-| 二级兼容           | Application narrow platform seam → public OS API                   | SDK 没有可用原语，必须暂时补齐平台实现                      |
 
-主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费，不属于 compatibility capability。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
+主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
 
-Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-兼容能力证据)的已知缺口。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
+Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-能力证据)的已知缺口。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
 
-系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 可以在本节定义的正常路径或已登记 compatibility 边界内使用。Compatibility 的治理单位是 capability seam，而不是文件或目录；每项 seam 必须：
+系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 只在本节定义的正常路径内使用。MetaWork 不访问 `PlatformServices.context`、SDK 私有实现类型或未登记的 system handle，也不建立第二份窗口、WebView、托盘、实例、credential 或应用生命周期状态，不让 OS 状态与 Runtime 状态静默分裂。
 
-- 只存在于 Application-owned、按 capability 和平台收窄的实现中，且只向消费者注入完成该职责所需的能力；
-- 明确 capability identity、SDK 缺口、调用者、目标平台、线程、资源 ownership、失败、shutdown、验证和删除条件；
-- 不建立第二份窗口、WebView、托盘、实例、credential 或应用生命周期状态，也不允许 OS 状态与 Runtime 状态静默分裂；
-- 只调用 SDK 公开原语或公开 OS API，不访问私有 context、私有实现类型或未登记 system handle；
-- 在 Native SDK 等价正式能力经目标平台验收后原位替换，并删除 seam、allowlist 和专用验证。
-
-System WebView 标题栏拖拽使用 SDK 正式的 `window_drag_regions` 声明和 `data-native-window-drag` / `data-native-window-drag-exclude`。SDK 独占真实原生输入、命中与系统拖动/双击；Application 和 Bridge 不建立手势命令、点击计数、坐标授权或拖动实现。区域与交互排除的产品合同见 [UI 设计规范](ui-design.md#43-一体化窗口栏)，目标平台证据见 [验证规范](validation.md#native-sdk-兼容能力证据)。
+System WebView 标题栏拖拽使用 SDK 正式的 `window_drag_regions` 声明和 `data-native-window-drag` / `data-native-window-drag-exclude`。SDK 独占真实原生输入、命中与系统拖动/双击；Application 和 Bridge 不建立手势命令、点击计数、坐标授权或拖动实现。区域与交互排除的产品合同见 [UI 设计规范](ui-design.md#43-一体化窗口栏)，目标平台证据见 [验证规范](validation.md#native-sdk-能力证据)。
 
 Windows System WebView 的最大化、还原和用户关闭通过 SDK Runtime API 执行，最大化状态只读取 SDK 随宿主 frame event 更新的窗口事实。Application 在执行按钮操作前仍校验当前主窗口 identity、open 与 hidden；用户关闭遵守窗口 `close_policy`，显式退出使用独立的无条件关闭语义，不以用户关闭代替退出。
 
-Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥有，包括系统边框命中、光标、原生边缘双击、输入层绘制与窗口生命周期。Application 不捕获 startup HWND、不创建缩放输入子窗口或安装宿主 hook/subclass；窗口尺寸限制与系统 resize loop 继续由 SDK/OS 执行。真实鼠标缩放、无损绘制、reload、最大化/还原、hide/reopen 和 shutdown 须按[验证规范](validation.md#native-sdk-兼容能力证据)验收。
+Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥有，包括系统边框命中、光标、原生边缘双击、输入层绘制与窗口生命周期。Application 不捕获 startup HWND、不创建缩放输入子窗口或安装宿主 hook/subclass；窗口尺寸限制与系统 resize loop 继续由 SDK/OS 执行。真实鼠标缩放、无损绘制、reload、最大化/还原、hide/reopen 和 shutdown 须按[验证规范](validation.md#native-sdk-能力证据)验收。
 
 HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单或成果列表显式打开 `.html` 或 `.htm` 文件，Product 与 Bridge 复核当前授权、Application 在主线程复核原路径身份后，经 `Runtime.defaultApp("https")` 取系统打开 https 的应用，再用 `Runtime.openPath` 把原路径交给它；`.html` 的文件关联不参与，也不被修改。`Runtime.openPath` 要求运行时 `filesystem` 权限，Application 只为此授予。这个权限同时会放开 SDK 内置 bridge 命令、JavaScript window API 和 Effects 的 `file_access`，所以由 architecture guard 锁定：运行时权限只有这一项，内置 bridge 与 JavaScript window API 保持关闭，SDK Effects 只用于下述启动交接的那一个通道源，不绑定 `file_access`，也不发起任何文件 effect。找不到这样的应用或交接失败时显式返回失败，保留源码与定位入口；成功只表示系统已接收，不表示页面已显示。
 
-当前登记的 compatibility capability 为：
-
-| Capability                      | 层级       | 允许边界                                                                                                                                             | 删除条件                                                                                                                                       |
-| ------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `runtime_log_environment` | 二级 | 界面进程在启动时读取 WKWebView 所在 WebKit bundle 的版本，或经随包 WebView2Loader 查询默认运行时版本。Windows 查询结果及 loader 引用在本次调用内释放，查询失败保留空值 | SDK 提供等价版本字段并通过两平台启动头验收 |
-| `system_ui_language` | 二级 | 读取系统首选界面语言的第一项：Windows 经 `GetUserPreferredUILanguages`，macOS 取 `NSLocale.preferredLanguages`。各进程启动头记录它；运行时启动前的单实例失败提示按它在中英文之间选择。每次调用即时读取，在调用内释放，不缓存、不建状态；读不出或超长时为空值，日志记空，提示用英文 | SDK 提供系统首选界面语言并通过两平台启动头与启动前提示验收 |
-| `native_menu_quit.macos` | 二级 | Application 在主线程订阅 AppKit 菜单动作通知，只标记实际分派的退出菜单项。普通 shutdown 继续由 SDK 处置。运行返回时释放订阅 | SDK 向 Application 传递标准退出菜单命令并通过 ⌘Q、通用 shutdown 验收 |
-| `external_link_handoff`         | 一级       | Application 在 Native 主线程把下述受领域约束的 intent 经公开 `PlatformServices.openExternalUrl` 交给系统 handler；不放宽 WebView navigation policy   | SDK Runtime API 提供独立于 WebView navigation policy、可逐次接收同等严格目标且覆盖已登记消费者的 external-open 能力，并通过 macOS/Windows 验收 |
-| `mcp_process.windows`           | 二级       | Application 为 MCP 创建不继承的 kill-on-close Job，将 std.process 挂起创建的 child 纳管后恢复执行；不创建第二套 spawn 或管道实现，不接收任意进程目标 | canonical SDK 提供等价进程树归属、执行前纳管及关闭能力并通过平台验收                                                                           |
-
-`system_ui_language` 与 `runtime_log_environment` 实现在同一对平台文件里，但分开登记：前者还有日志以外的消费者（启动前提示），所缺的 SDK 能力和删除条件也与引擎版本无关，各自满足时各自删除。
-
-`external_link_handoff` 只消费下述受领域约束的 intent。Renderer 显式点击的有界 `http`、`https` 或 `mailto` 链接，经 Bridge 校验 connection/window、协议、绝对地址、无 userinfo 与控制字符；Account 登录只使用其 OAuth owner 构造的授权 URL，充值只使用 Account 固定目标；MCP 授权只使用当前 server、operation 与 consent 绑定的 AuthorizationAttempt 所生成的 HTTPS URL，打开前仍须满足既有时效、取消与授权检查。Update 只使用当前 release、用户显式点击且版本绑定的官方目标包地址，或固定官网地址；预检完成后仍由 Product owner 重新校验，连接撤销与 shutdown 禁止迟到交接。MetaTeam 收件箱打开文件只使用 Host 当次从 MetaTeam 重新读取的文件详情中的下载地址：限 `http` 或 `https` 的有界绝对地址，不含 userinfo、fragment、控制字符和设备 key；地址不经过 Renderer，请求与结果见 [Renderer Bridge 合同](renderer-bridge-contract.md)。项目目录交接仅消费 Product Control 验证的 Manual Workspace canonical root，由 Application 在主线程转义为 file URL 后经同一公开原语同步执行；不得开放 Renderer 任意路径、文件或协议，具体请求与校验以[Renderer Bridge 合同](renderer-bridge-contract.md)为准。工作区文件只在扩展名属于 Host 的打开名单、通过[Product 架构](product-architecture.md#43-workbench-历史存储)的文件校验（DOCX、XLSX、PPTX 另核 OOXML）后，以同一原语交给系统默认应用；名单只收打开即阅读、播放或编辑的类型，不放开任意路径或类型；该交接只在 Windows 开放，macOS 的应用选择不只看扩展名，未验证前不开放。网络 URL 保持原字节，不经 Renderer 转交 Host OAuth 材料，不进入 Snapshot、日志或持久化；OAuth 参数的 ownership 与清零仍归各领域 owner。成功只表示 handler 接收，不表示页面加载或 OAuth 完成；失败沿既有闭合结果和 attempt 清理路径返回，不重试、不重放，也不先尝试 Runtime 再 fallback 到低层原语。WebView 外部导航始终保持拒绝。
+外部打开由 Application 在 Native 主线程经公开 `PlatformServices.openExternalUrl` 把 intent 交给系统 handler，不放宽 WebView navigation policy，只消费下述受领域约束的 intent。Renderer 显式点击的有界 `http`、`https` 或 `mailto` 链接，经 Bridge 校验 connection/window、协议、绝对地址、无 userinfo 与控制字符；Account 登录只使用其 OAuth owner 构造的授权 URL，充值只使用 Account 固定目标；MCP 授权只使用当前 server、operation 与 consent 绑定的 AuthorizationAttempt 所生成的 HTTPS URL，打开前仍须满足既有时效、取消与授权检查。Update 只使用当前 release、用户显式点击且版本绑定的官方目标包地址，或固定官网地址；预检完成后仍由 Product owner 重新校验，连接撤销与 shutdown 禁止迟到交接。MetaTeam 收件箱打开文件只使用 Host 当次从 MetaTeam 重新读取的文件详情中的下载地址：限 `http` 或 `https` 的有界绝对地址，不含 userinfo、fragment、控制字符和设备 key；地址不经过 Renderer，请求与结果见 [Renderer Bridge 合同](renderer-bridge-contract.md)。项目目录交接仅消费 Product Control 验证的 Manual Workspace canonical root，由 Application 在主线程转义为 file URL 后经同一公开原语同步执行；不得开放 Renderer 任意路径、文件或协议，具体请求与校验以[Renderer Bridge 合同](renderer-bridge-contract.md)为准。工作区文件只在扩展名属于 Host 的打开名单、通过[Product 架构](product-architecture.md#43-workbench-历史存储)的文件校验（DOCX、XLSX、PPTX 另核 OOXML）后，以同一原语交给系统默认应用；名单只收打开即阅读、播放或编辑的类型，不放开任意路径或类型；该交接只在 Windows 开放，macOS 的应用选择不只看扩展名，未验证前不开放。网络 URL 保持原字节，不经 Renderer 转交 Host OAuth 材料，不进入 Snapshot、日志或持久化；OAuth 参数的 ownership 与清零仍归各领域 owner。成功只表示 handler 接收，不表示页面加载或 OAuth 完成；失败沿既有闭合结果和 attempt 清理路径返回，不重试、不重放，也不先尝试 Runtime 再 fallback 到低层原语。WebView 外部导航始终保持拒绝。
 
 单实例走 SDK 的 `single_instance`，必须同时满足：
 
@@ -174,9 +152,9 @@ HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单
 - 后来的启动由 SDK 把工作目录与参数交给 owner 后退出：交付时退出码为 0，否则按 SDK 的结果退出码退出，交互启动另以系统消息框说明「正在运行的 MetaWork 没有响应」。`metawork://` 链接同样经此交给 owner；owner 不读取启动内容，只在主线程显示并聚焦主窗口；
 - owner 在认领并取得 lease 后、Runtime 启动前打开 Effects 通道源 `native-sdk.app.launches`；Runtime 启动后绑定 SDK 平台服务，期间的启动在通道中等待，不丢失。stop 回调在平台服务仍存活时关闭通道，此后 SDK 以 closing 回答后来的启动；
 - 取得 lease 时最多等待 3 秒，以容纳正在退出的前一个 owner；仍被占用即视为较旧版本在运行，交互启动提示先从托盘退出它；
-- 启动前的系统消息框由 Foundation 提供，文字由 Application 给出，只有启动失败、较旧版本占用、owner 无响应和身份迁移移动数据失败四种。
+- 启动前的系统消息框由单实例模块旁的 `src/app/instance_alert.zig` 显示（Windows `MessageBoxW`，macOS `CFUserNotificationDisplayNotice`），文字由 `instance.zig` 给出，固定用中文：这时还没有 Renderer，也就没有用户选的显示语言。只有启动失败、较旧版本占用、owner 无响应和身份迁移移动数据失败四种。
 
-Compatibility 的 module root 与依赖方向由[工程结构与所有权](project-structure.md)映射，machine allowlist 和 architecture guard 强制实现边界，平台证据与未闭合验收由[验证规范](validation.md)维护。未在本节登记的低层调用不构成兼容能力。
+Native SDK 没有提供、MetaWork 又必须做的系统调用，由需要它的 owner 在自己的模块里实现，不另设 compatibility 层或目录。原先登记为兼容能力的两项就是这样：启动前系统消息框在 `src/app/instance_alert.zig`（见上）；MCP stdio 子进程的 Windows Job 在 `src/app/mcp_platform.zig`，子进程挂起创建，纳入不继承的 kill-on-close Job 后才恢复执行，关闭 Job 的唯一句柄即结束整棵进程树，POSIX 上子进程自成进程组。这两处的系统调用由 architecture guard 逐个钉住；SDK 日后提供等价能力并通过平台验收时改用 SDK。平台证据与未闭合验收由[验证规范](validation.md#native-sdk-能力证据)维护。
 
 ### 3.6 Foundation Storage
 

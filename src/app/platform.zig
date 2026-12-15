@@ -78,6 +78,9 @@ pub const Adapter = struct {
     platform_services: ?native_sdk.platform.PlatformServices = null,
     required_wake: ?RequiredWake = null,
     window: app_window.State = .{},
+    /// The display language the Renderer reported last. The Host's own text
+    /// shown while the Renderer is gone, the recovery dialog, follows it.
+    display_language: ?bridge_api.notification_text.Locale = null,
 
     pub fn init(io: std.Io, main_thread_id: std.Thread.Id) Adapter {
         return .{ .io = io, .main_thread_id = main_thread_id };
@@ -662,7 +665,9 @@ pub const Adapter = struct {
         self.window.setNotificationText(table.*);
     }
 
-    fn displayLanguage(_: ?*anyopaque, locale: bridge_api.notification_text.Locale) void {
+    fn displayLanguage(context: ?*anyopaque, locale: bridge_api.notification_text.Locale) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        self.display_language = locale;
         const tag = switch (locale) {
             .@"en-US" => "en-US",
             .@"zh-CN" => "zh-CN",
@@ -924,6 +929,16 @@ fn directoryFileUrl(style: PathStyle, canonical: []const u8, output: []u8) error
         },
     }
     return url.buffered();
+}
+
+test "the Host keeps the Renderer's last display language for its own text" {
+    var adapter = Adapter.init(std.testing.io, std.Thread.getCurrentId());
+    try std.testing.expect(adapter.display_language == null);
+    const bridge_platform = adapter.dispatcherPlatform();
+    bridge_platform.display_language_fn.?(bridge_platform.context, .@"en-US");
+    try std.testing.expectEqual(bridge_api.notification_text.Locale.@"en-US", adapter.display_language.?);
+    bridge_platform.display_language_fn.?(bridge_platform.context, .@"zh-CN");
+    try std.testing.expectEqual(bridge_api.notification_text.Locale.@"zh-CN", adapter.display_language.?);
 }
 
 test "main-loop wake startup rejects a missing service before publication" {

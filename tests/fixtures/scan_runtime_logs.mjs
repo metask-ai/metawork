@@ -46,16 +46,15 @@ async function records(role, filename) {
             row.fields.optimize,
           ),
         );
-        assert.equal(row.fields.ui_language, process.argv[3]);
-        // WebView2's four-part runtime version may look like an IPv4 address.
-        // Validate its own grammar before scanning the rest of the record.
-        if (role === "ui" && process.platform === "darwin")
-          assert.equal(typeof row.fields.webview_version, "string");
-        if (row.fields.webview_version != null) {
-          assert.match(row.fields.webview_version, /^\d+(?:\.\d+)+$/);
-          const fields = { ...row.fields, webview_version: null };
-          privacyInput = JSON.stringify({ ...row, fields });
-        }
+        assert(!Object.hasOwn(row.fields, "ui_language"));
+        assert(!Object.hasOwn(row.fields, "webview_version"));
+      }
+      // WebView2's four-part runtime version may look like an IPv4 address.
+      // Validate its own grammar before scanning the rest of the record.
+      if (row.event === "app.webview_engine" && row.fields.version != null) {
+        assert.match(row.fields.version, /^\d+(?:\.\d+)+$/);
+        const fields = { ...row.fields, version: null };
+        privacyInput = JSON.stringify({ ...row, fields });
       }
       assert.doesNotMatch(
         privacyInput,
@@ -74,7 +73,7 @@ async function records(role, filename) {
 }
 
 const ui = await records("ui", "ui.log");
-if (process.argv[4] === "--renderer") {
+if (process.argv[3] === "--renderer") {
   const errors = ui.filter((row) => row.event === "renderer.error");
   assert.equal(errors.length, 24);
   for (const row of errors) {
@@ -105,7 +104,7 @@ if (process.argv[4] === "--renderer") {
   });
   process.exit(0);
 }
-if (process.argv[4] === "--bridge") {
+if (process.argv[3] === "--bridge") {
   const actual = ui
     .slice(1)
     .map(({ event, level, fields }) => [event, level, fields]);
