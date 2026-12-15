@@ -23471,6 +23471,17 @@ test "a Workspace attachment reference refuses under a new epoch once its author
     try std.testing.expect(control.mediaThumbnail(.{ .draft_attachment = plain }, &thumbnail_scratch) == .ready);
 }
 
+// A message with an empty attachment list, as Control's admission refuses it
+// today (S12 table, pinned before PR 6 aligns it with Attachment's own
+// `EmptyBatch`). Nothing is borrowed or started.
+test "Product ownership: a message with no attachments is refused before anything is borrowed (S12 table)" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var staged: Runtime.StagedTaskInput = .{};
+    try std.testing.expectError(error.TooManyFiles, control.borrowTaskInput(3, .{ .multimodal = .{ .text = "no files", .attachment_ids = &.{} } }, &staged, false));
+    try std.testing.expect(staged.borrow == null);
+}
+
 test "a conversation attachment reference that loses authority while staging releases its copy" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

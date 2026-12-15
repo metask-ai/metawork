@@ -3264,6 +3264,65 @@ test "Automatic catalog refresh uses personal discovery before and after restart
     }
 }
 
+// What an Automatic Task's first Skill catalog comes to, by what Product
+// Control has for it: no user home, the Workspace query still running, and
+// the query done. Pinned before PR 6 (S12) makes the first catalog a unit
+// of Task's protocol.
+test "Product ownership: what an Automatic Task's first catalog comes to (S12 table)" {
+    const Row = struct { home: bool, hold: bool, first: product_control.CatalogAvailability, settled: product_control.CatalogAvailability };
+    const rows = [_]Row{
+        .{ .home = false, .hold = false, .first = .unavailable, .settled = .unavailable },
+        .{ .home = true, .hold = true, .first = .loading, .settled = .ready },
+        .{ .home = true, .hold = false, .first = .loading, .settled = .ready },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("first catalog row home={} hold={}\n", .{ row.home, row.hold });
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(home);
+        var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+        defer automatic_root.deinit();
+        var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+        defer enablement_store.deinit();
+        var probe: WorkspaceSkillQueryProbe = .{};
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 1,
+        }, .{
+            .change_notifier = default_change_notifier,
+            .directories = .{ .canonical_user_home = if (row.home) home else null, .testing_automatic_workspace_root = &automatic_root },
+            .skill_enablement = .{ .file_store = &enablement_store },
+        });
+        defer control.deinit();
+        probe.attach(&control);
+        defer probe.hold_queries.store(false, .release);
+        probe.hold_queries.store(row.hold, .release);
+        try installControlExecution(&control);
+        const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+        if (row.hold) try probe.queried.wait();
+        const first = (try control.taskCatalog(task_id)).availability;
+        if (row.first == .loading) {
+            try std.testing.expect(first == .loading or first == row.settled);
+        } else try std.testing.expectEqual(row.first, first);
+        if (first == .loading) try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "wait for the first catalog" }));
+        probe.hold_queries.store(false, .release);
+        try waitInitialTaskCatalog(&control, task_id);
+        const settled = (try control.taskCatalog(task_id)).availability;
+        if (row.settled == .ready) {
+            try std.testing.expect(settled == .ready or settled == .degraded);
+        } else try std.testing.expectEqual(row.settled, settled);
+    }
+}
+
 test "Automatic deletion retains Workspace authority until the catalog worker drains" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
