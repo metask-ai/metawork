@@ -9642,6 +9642,7 @@ pub const TestSupport = if (builtin.is_test) struct {
     pub const RunLog = TestRunLog;
     pub const visionWorkspaceRead = @import("file_readers.zig").testWorkspaceRead;
     pub const visionRelocatedRead = @import("file_readers.zig").testRelocatedRead;
+    pub const officeOpen = @import("file_readers.zig").testOfficeOpen;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
 

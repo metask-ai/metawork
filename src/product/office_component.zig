@@ -24,7 +24,8 @@ const Platform = struct { runtime: []const u8, wheels: []const []const u8, insta
 const Lock = struct {
     schema: u8,
     /// The date the lock was made, `YYYY.MM.DD`: the version the component
-    /// reports. Its identity is still the digest of the inputs below.
+    /// reports. Its identity is still the digest of the inputs below and of
+    /// the inventory each target installs.
     version: []const u8,
     python: []const u8,
     inputs: std.json.ArrayHashMap(File),
@@ -61,9 +62,13 @@ pub const Spec = struct {
         if (platform.indexSha256.len != 64) return error.InvalidManifest;
         const files = try a.alloc(Input, 1 + platform.wheels.len);
         var sum: u64 = 0;
+        // What is installed: the inputs and the tree assembled from them, so
+        // a generation assembled under other rules is another component,
+        // installed anew, and not a damaged one.
         var identity = std.crypto.hash.sha2.Sha256.init(.{});
-        identity.update("office-runtime/2/");
+        identity.update("office-runtime/3/");
         identity.update(target);
+        identity.update(&digest);
         for (files, 0..) |*input, i| {
             const name = if (i == 0) platform.runtime else platform.wheels[i - 1];
             if (name.len == 0 or name.len > 200) return error.InvalidManifest;
@@ -375,7 +380,7 @@ fn testLock(a: std.mem.Allocator, schema: []const u8, version: []const u8) ![]co
     return std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, template, "@S@", schema), "@V@", version);
 }
 
-test "Office component reports the lock's version and keeps the inputs as its identity" {
+test "Office component reports the lock's version and keeps the inputs and inventory as its identity" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -391,6 +396,10 @@ test "Office component reports the lock's version and keeps the inputs as its id
     const relocked = try Spec.selected(a, try testLock(a, "3", "2027.1.5"));
     try std.testing.expectEqualStrings("2027.1.5", relocked.version);
     try std.testing.expectEqualStrings(spec.sha256, relocked.sha256);
+    // The same inputs assembled into another tree are another component.
+    const digest = "\"" ++ "ab" ** 32 ++ "\"";
+    const reassembled = try Spec.selected(a, try std.mem.replaceOwned(u8, a, try testLock(a, "3", "2026.12.12"), "\"installedBytes\":100,\"indexSha256\":" ++ digest, "\"installedBytes\":100,\"indexSha256\":\"" ++ "cd" ** 32 ++ "\""));
+    try std.testing.expect(!std.mem.eql(u8, spec.sha256, reassembled.sha256));
     for ([_][]const u8{ "", "3.14.11+20261211", "1" ** 33 }) |version|
         try std.testing.expectError(error.InvalidManifest, Spec.selected(a, try testLock(a, "3", version)));
     try std.testing.expectError(error.InvalidManifest, Spec.selected(a, try testLock(a, "2", "2026.12.12")));
