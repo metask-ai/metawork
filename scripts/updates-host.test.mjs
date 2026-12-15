@@ -345,3 +345,36 @@ test("unmounting stops following the SDK's events", async (ctx) => {
   page.view.unmount();
   assert.equal(page.listeners.size, 0);
 });
+
+test("without a Native bridge the page subscribes to nothing, reads nothing and shows no updater", async (ctx) => {
+  ctx.mock.method(AppConnection.prototype, "start", () => Promise.resolve());
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  // As the whole-App harnesses do: the client reports itself available and
+  // answers requests, but the page has no Native bridge to carry events.
+  ctx.mock.method(BridgeClient.prototype, "available", () => true);
+  const sent = [];
+  ctx.mock.method(BridgeClient.prototype, "invoke", async (command) => {
+    sent.push(command);
+    return null;
+  });
+  assert.equal(globalThis.window.zero, undefined);
+  const client = new BridgeClient({ commandTimeoutMs: 0 });
+  assert.equal(client.updates.available(), false);
+  assert.equal(
+    typeof client.updates.onStatus(
+      () => {},
+      () => {},
+    ),
+    "function",
+  );
+  const view = renderHook(() => useUpdates(), {
+    wrapper: ({ children }) =>
+      createElement(HostProvider, { client }, children),
+  });
+  await act(async () => {});
+  assert.equal(view.result.current.status, null);
+  assert.deepEqual(
+    sent.filter((command) => command.startsWith("native-sdk.updates.")),
+    [],
+  );
+});
