@@ -117,21 +117,23 @@ Native SDK Bridge API 是独立的正式 transport surface，不属于系统 eff
 | 标准 WebView Clipboard API          | Renderer                                                              | 只允许上述 secure origin、用户手势限定的 canonical response/code 与已交付图片的 PNG 写入；禁止 clipboard read 与未登记内容 |
 | 标准 WebView paste 事件             | Renderer                                                              | 只允许普通 Composer 的显式图片粘贴输入，按文件附件合同消费本次 File；不开放主动 clipboard read          |
 | Bridge API / data-only DTO          | Bridge、Application                                                   | transport、source/window authority 与无执行权数据                                                       |
+| `single_instance` 与 Effects 通道源 `native-sdk.app.launches` | Application 的启动交接 | 只以 canonical data root 认领单实例 ownership、接收后来的启动；Effects 只开这一个通道源，不发起任何 Effects 请求或文件、进程、网络 effect |
 | `PlatformServices` public primitive | Application 的主循环唤醒、附件图片解码、已登记一级 compatibility seam | 附件解码限于 Native loop thread，唤醒与附件仅按下述边界消费；其他调用只补 Runtime API 的明确缺口                                         |
 | 公开 OS API / platform handle       | 已登记二级 compatibility seam                                         | 只补 SDK 也未提供原语的明确缺口                                                                         |
 | `PlatformServices.context`          | 无                                                                    | SDK 私有 opaque 数据，MetaWork 永不访问、解释或强转                                                     |
 
-Application 只通过以下受限路径消费系统 effect、主循环唤醒与附件图片处理：
+Application 只通过以下受限路径消费系统 effect、主循环唤醒、附件图片处理与启动交接：
 
 | 路径               | 调用链                                                             | 适用条件                                                    |
 | ------------------ | ------------------------------------------------------------------ | ----------------------------------------------------------- |
 | 正常路径           | Application → Native SDK Runtime API → SDK internals → OS          | Runtime API 已提供完整能力                                  |
 | 主循环唤醒正常路径 | Application → 公开 `PlatformServices.wake` → SDK platform loop     | 只提交有界、非阻塞的跨线程唤醒，不执行窗口或 Product effect |
 | 附件图片正常路径   | Application → SDK 公开图片解码 API                      | 按 Product 给定的像素预算解码                                  |
+| 启动交接正常路径   | Application → SDK `single_instance.claim` 与 Effects 通道源 `native-sdk.app.launches` | 见下述单实例条款 |
 | 一级兼容           | Application narrow seam → public `PlatformServices` primitive → OS | Runtime API 缺失，但 SDK 公开低层原语足够                   |
 | 二级兼容           | Application narrow platform seam → public OS API                   | SDK 没有可用原语，必须暂时补齐平台实现                      |
 
-主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费，不属于 compatibility capability。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。Native 就绪前的单实例启动请求仅在调用方期限内保留，由主线程绑定回调时消费。就绪后由主线程执行窗口激活或提交切换提示，再回复监听线程；唤醒失败或请求过期时终止当次转交。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
+主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费，不属于 compatibility capability。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
 
 Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-兼容能力证据)的已知缺口。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
 
@@ -149,7 +151,7 @@ Windows System WebView 的最大化、还原和用户关闭通过 SDK Runtime AP
 
 Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥有，包括系统边框命中、光标、原生边缘双击、输入层绘制与窗口生命周期。Application 不捕获 startup HWND、不创建缩放输入子窗口或安装宿主 hook/subclass；窗口尺寸限制与系统 resize loop 继续由 SDK/OS 执行。真实鼠标缩放、无损绘制、reload、最大化/还原、hide/reopen 和 shutdown 须按[验证规范](validation.md#native-sdk-兼容能力证据)验收。
 
-HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单或成果列表显式打开 `.html` 或 `.htm` 文件，Product 与 Bridge 复核当前授权、Application 在主线程复核原路径身份后，经 `Runtime.defaultApp("https")` 取系统打开 https 的应用，再用 `Runtime.openPath` 把原路径交给它；`.html` 的文件关联不参与，也不被修改。`Runtime.openPath` 要求运行时 `filesystem` 权限，Application 只为此授予。这个权限同时会放开 SDK 内置 bridge 命令、JavaScript window API 和 Effects 的 `file_access`，所以由 architecture guard 锁定：运行时权限只有这一项，内置 bridge 与 JavaScript window API 保持关闭，全仓不使用 SDK Effects。找不到这样的应用或交接失败时显式返回失败，保留源码与定位入口；成功只表示系统已接收，不表示页面已显示。
+HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单或成果列表显式打开 `.html` 或 `.htm` 文件，Product 与 Bridge 复核当前授权、Application 在主线程复核原路径身份后，经 `Runtime.defaultApp("https")` 取系统打开 https 的应用，再用 `Runtime.openPath` 把原路径交给它；`.html` 的文件关联不参与，也不被修改。`Runtime.openPath` 要求运行时 `filesystem` 权限，Application 只为此授予。这个权限同时会放开 SDK 内置 bridge 命令、JavaScript window API 和 Effects 的 `file_access`，所以由 architecture guard 锁定：运行时权限只有这一项，内置 bridge 与 JavaScript window API 保持关闭，SDK Effects 只用于下述启动交接的那一个通道源，不绑定 `file_access`，也不发起任何文件 effect。找不到这样的应用或交接失败时显式返回失败，保留源码与定位入口；成功只表示系统已接收，不表示页面已显示。
 
 当前登记的 compatibility capability 为：
 
@@ -158,7 +160,6 @@ HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单
 | `runtime_log_environment` | 二级 | 界面进程在启动时读取 WKWebView 所在 WebKit bundle 的版本，或经随包 WebView2Loader 查询默认运行时版本。Windows 查询结果及 loader 引用在本次调用内释放，查询失败保留空值 | SDK 提供等价版本字段并通过两平台启动头验收 |
 | `system_ui_language` | 二级 | 读取系统首选界面语言的第一项：Windows 经 `GetUserPreferredUILanguages`，macOS 取 `NSLocale.preferredLanguages`。各进程启动头记录它；运行时启动前的单实例失败提示按它在中英文之间选择。每次调用即时读取，在调用内释放，不缓存、不建状态；读不出或超长时为空值，日志记空，提示用英文 | SDK 提供系统首选界面语言并通过两平台启动头与启动前提示验收 |
 | `native_menu_quit.macos` | 二级 | Application 在主线程订阅 AppKit 菜单动作通知，只标记实际分派的退出菜单项。普通 shutdown 继续由 SDK 处置。运行返回时释放订阅 | SDK 向 Application 传递标准退出菜单命令并通过 ⌘Q、通用 shutdown 验收 |
-| `app_single_instance`           | 二级       | 同数据根的实例仲裁、版本转交和已安装目标切换                                                                                                    | SDK 为经典 App 提供等价数据根 lease、同用户版本转交、有界主线程回执和正常退出切换                                                                   |
 | `external_link_handoff`         | 一级       | Application 在 Native 主线程把下述受领域约束的 intent 经公开 `PlatformServices.openExternalUrl` 交给系统 handler；不放宽 WebView navigation policy   | SDK Runtime API 提供独立于 WebView navigation policy、可逐次接收同等严格目标且覆盖已登记消费者的 external-open 能力，并通过 macOS/Windows 验收 |
 | `mcp_process.windows`           | 二级       | Application 为 MCP 创建不继承的 kill-on-close Job，将 std.process 挂起创建的 child 纳管后恢复执行；不创建第二套 spawn 或管道实现，不接收任意进程目标 | canonical SDK 提供等价进程树归属、执行前纳管及关闭能力并通过平台验收                                                                           |
 
@@ -166,16 +167,14 @@ HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单
 
 `external_link_handoff` 只消费下述受领域约束的 intent。Renderer 显式点击的有界 `http`、`https` 或 `mailto` 链接，经 Bridge 校验 connection/window、协议、绝对地址、无 userinfo 与控制字符；Account 登录只使用其 OAuth owner 构造的授权 URL，充值只使用 Account 固定目标；MCP 授权只使用当前 server、operation 与 consent 绑定的 AuthorizationAttempt 所生成的 HTTPS URL，打开前仍须满足既有时效、取消与授权检查。Update 只使用当前 release、用户显式点击且版本绑定的官方目标包地址，或固定官网地址；预检完成后仍由 Product owner 重新校验，连接撤销与 shutdown 禁止迟到交接。MetaTeam 收件箱打开文件只使用 Host 当次从 MetaTeam 重新读取的文件详情中的下载地址：限 `http` 或 `https` 的有界绝对地址，不含 userinfo、fragment、控制字符和设备 key；地址不经过 Renderer，请求与结果见 [Renderer Bridge 合同](renderer-bridge-contract.md)。项目目录交接仅消费 Product Control 验证的 Manual Workspace canonical root，由 Application 在主线程转义为 file URL 后经同一公开原语同步执行；不得开放 Renderer 任意路径、文件或协议，具体请求与校验以[Renderer Bridge 合同](renderer-bridge-contract.md)为准。工作区文件只在扩展名属于 Host 的打开名单、通过[Product 架构](product-architecture.md#43-workbench-历史存储)的文件校验（DOCX、XLSX、PPTX 另核 OOXML）后，以同一原语交给系统默认应用；名单只收打开即阅读、播放或编辑的类型，不放开任意路径或类型；该交接只在 Windows 开放，macOS 的应用选择不只看扩展名，未验证前不开放。网络 URL 保持原字节，不经 Renderer 转交 Host OAuth 材料，不进入 Snapshot、日志或持久化；OAuth 参数的 ownership 与清零仍归各领域 owner。成功只表示 handler 接收，不表示页面加载或 OAuth 完成；失败沿既有闭合结果和 attempt 清理路径返回，不重试、不重放，也不先尝试 Runtime 再 fallback 到低层原语。WebView 外部导航始终保持拒绝。
 
-`app_single_instance` 必须同时满足：
+单实例走 SDK 的 `single_instance`，必须同时满足：
 
-- 唯一 Primary authority 是 canonical data root 上由 OS 自动释放的独占文件 lease；endpoint、PID 文件和进程名都不能授予 Primary 身份；
-- Windows 只允许 current-user DACL Named Pipe，并以 pipe server PID observation 和 scoped `AllowSetForegroundWindow` 完成同用户 activation；
-- macOS 只允许 Darwin per-user temporary directory 下的 `0600` Unix Domain Socket，并用 `getpeereid` 校验同 UID，禁止退回共享 `/tmp`；
-- Application 拥有有界的 v2 请求和回执。请求携带命名空间、数据根摘要、产品版本、构建提交、构建类型、可执行路径、交互性、期限及 argv/cwd。同构建在主线程激活窗口。不同构建仅在交互启动且目标为安装版时允许询问切换。SDK 接收主窗口提示后即可回复，用户选择由主实例处理。同版本号的不同提交分别标识。平台传输每次连接只交换一个请求和回执。Application 负责协议语义、主线程唤醒和 Native SDK Runtime 调用。
-- 保留 v1 帧头及 revision 位置。旧主实例的 v1 incompatible 回执只证明协议代际。新主实例向旧客户端发送其可读的 incompatible 回执，删除条件见[过渡兼容](transition-compatibility.md#单实例旧协议对端)；
-- 竞争 lease 和连接共享单调时钟期限。仅在端点未就绪或主实例明确处于 stopping 时重新竞争。已连接后的传输失败或超时终止该次请求。listener 将决定交给主线程，超期的未消费请求撤销；关闭时先唤醒等待者，再 join listener；
-- 安装版目标必须是实际存在的 MetaWork 主程序。Windows 精确匹配当前用户 SDK 卸载项 InstallLocation 内的 `app\bin\metawork.exe`；macOS 匹配 `/Applications` 内 bundle 的标识和主程序。打开文件的最终路径必须符合安装位置，再次启动前复核文件身份。开发主实例可以切换到安装版；开发产物只能由开发者手动启动；
-- 确认后先启动带 `--after-exit <pid>` 的指定目标，再请求正常退出。Windows 直接启动程序，macOS 以精确 bundle 路径向 Launch Services 请求新进程。目标有界等待原进程退出，核对本次退出已提交，再竞争同一 lease。原进程拒绝退出时撤销本次切换并保留转交服务。
+- 写数据根的唯一授权是 canonical data root 上的 `.metawork-instance.lock` 独占文件 lease，由 OS 在进程结束时释放。SDK ownership、endpoint、PID 和进程名都不授予写权：没有 SDK 协议的旧版本，或 SDK 退回无 ownership 运行时，仍只有取得 lease 的进程写数据根。lease 文件同时承载启动与退出标记，文件名与历次版本一致；
+- 启动在打开任何 Store 之前，以 `.root = canonical data root` 调用 `single_instance.claim`。不同数据根各有 owner，测试的临时数据根不会交给正在运行的 MetaWork；manifest 不开 `single_instance`，runner 不再按 bundle id 另行认领；
+- 后来的启动由 SDK 把工作目录与参数交给 owner 后退出：交付时退出码为 0，否则按 SDK 的结果退出码退出，交互启动另以系统消息框说明「正在运行的 MetaWork 没有响应」。`metawork://` 链接同样经此交给 owner；owner 不读取启动内容，只在主线程显示并聚焦主窗口；
+- owner 在认领并取得 lease 后、Runtime 启动前打开 Effects 通道源 `native-sdk.app.launches`；Runtime 启动后绑定 SDK 平台服务，期间的启动在通道中等待，不丢失。stop 回调在平台服务仍存活时关闭通道，此后 SDK 以 closing 回答后来的启动；
+- 取得 lease 时最多等待 3 秒，以容纳正在退出的前一个 owner；仍被占用即视为较旧版本在运行，交互启动提示先从托盘退出它；
+- 启动前的系统消息框由 Foundation 提供，文字由 Application 给出，只有启动失败、较旧版本占用、owner 无响应和身份迁移移动数据失败四种。
 
 Compatibility 的 module root 与依赖方向由[工程结构与所有权](project-structure.md)映射，machine allowlist 和 architecture guard 强制实现边界，平台证据与未闭合验收由[验证规范](validation.md)维护。未在本节登记的低层调用不构成兼容能力。
 
