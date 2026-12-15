@@ -5096,8 +5096,10 @@ pub const Runtime = struct {
             } },
             .multimodal => |multimodal| input: {
                 staged.external = multimodal.acceptance;
-                if (multimodal.attachment_ids.len == 0 or
-                    multimodal.attachment_ids.len > self.limits.max_attachments_per_draft)
+                // How many attachments a message may carry is Attachment's
+                // to check when it lends them (`EmptyBatch`, `TooManyFiles`);
+                // this bound only keeps the reference scan within its parts.
+                if (multimodal.attachment_ids.len > self.limits.max_attachments_per_draft)
                     return error.TooManyFiles;
                 var referenced = [_]bool{false} ** lifecycle.multimodal_input_limits.max_parts;
                 for (multimodal.attachment_ids, 0..) |id, index| {
@@ -22358,14 +22360,15 @@ test "a Workspace attachment reference refuses under a new epoch once its author
     try std.testing.expect(control.mediaThumbnail(.{ .draft_attachment = plain }, &thumbnail_scratch) == .ready);
 }
 
-// A message with an empty attachment list, as Control's admission refuses it
-// today (S12 table, pinned before PR 6 aligns it with Attachment's own
-// `EmptyBatch`). Nothing is borrowed or started.
+// A message with an empty attachment list (S12 table): Attachment refuses
+// it as an empty batch when it would lend it (`EmptyBatch`, PR 6); before,
+// Control refused it with `TooManyFiles`. The wire says `too_many_files`
+// for both. Nothing is borrowed or started.
 test "Product ownership: a message with no attachments is refused before anything is borrowed (S12 table)" {
     var control = try testRuntime();
     defer control.deinit();
     var staged: Runtime.StagedTaskInput = .{};
-    try std.testing.expectError(error.TooManyFiles, control.borrowTaskInput(3, .{ .multimodal = .{ .text = "no files", .attachment_ids = &.{} } }, &staged, false));
+    try std.testing.expectError(error.EmptyBatch, control.borrowTaskInput(3, .{ .multimodal = .{ .text = "no files", .attachment_ids = &.{} } }, &staged, false));
     try std.testing.expect(staged.borrow == null);
 }
 
