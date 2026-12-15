@@ -1136,7 +1136,7 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                     job.noteLogCause(.{ .failure = .restore_rejected });
                 }
                 std.debug.assert(task.runtime.attachment == .detached);
-                settling.leaves.operation.release.redactAll(candidate.execution.projectedSecret());
+                self.retireCredential(settling.leaves.operation.release, candidate.execution.projectedSecret());
                 job.credential = &.{};
                 if (job.rebind) |*rebind| if (rebind.original_credential.ptr == candidate.execution.secret.ptr) {
                     rebind.original_credential = &.{};

@@ -18419,3 +18419,220 @@ test "recovery contract: a failure before the target is confirmed keeps the inte
     try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
     try std.testing.expect(task.durable.runs[2] == null);
 }
+
+/// S7 (docs/plans/product-owner-architecture.md §4.2, PR 4): what a
+/// creation request becomes, in the order the rows run, so each row's
+/// default is what the rows before it left. A person's new Task remembers
+/// its mode; a noninteractive create (a scheduled occurrence's) neither
+/// reads nor writes the remembered default.
+const creation_admissions = struct {
+    const Request = union(enum) {
+        /// `createTaskInWorkspace` from the new-Task flow.
+        manual: product_control.TaskPermissionRequest,
+        /// `createTaskForWorkspace(.automatic)`.
+        automatic: product_control.TaskPermissionRequest,
+    };
+    const Row = struct {
+        request: Request,
+        mode: product_control.ApprovalMode,
+        profile: product_control.PermissionProfile,
+        interaction: product_control.PermissionInteraction,
+        default_after: product_control.ApprovalMode,
+    };
+    const rows = [_]Row{
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .auto_review, .profile = .approval_required, .interaction = .interactive, .default_after = .auto_review },
+        .{ .request = .{ .manual = .{ .interactive = .manual } }, .mode = .manual, .profile = .approval_required, .interaction = .interactive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .manual, .profile = .approval_required, .interaction = .interactive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .noninteractive = .full_access } }, .mode = .full_access, .profile = .full_access, .interaction = .noninteractive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .noninteractive = .auto_review } }, .mode = .auto_review, .profile = .approval_required, .interaction = .noninteractive, .default_after = .manual },
+        .{ .request = .{ .automatic = .{ .interactive = .full_access } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .automatic = .{ .interactive = null } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .manual = .{ .interactive = .auto_review } }, .mode = .auto_review, .profile = .approval_required, .interaction = .interactive, .default_after = .auto_review },
+    };
+};
+
+test "Product ownership: Task creation admission by request is pinned (S7 table)" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = creation_admissions.rows.len });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+    defer automatic_root.deinit();
+    var configuration = productControlConfiguration();
+    configuration.directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = creation_admissions.rows.len + 1,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace = try control.openWorkspace(productControlTaskInput());
+    try std.testing.expectEqual(.auto_review, control.defaultApprovalMode());
+    for (creation_admissions.rows, 0..) |row, index| {
+        errdefer std.debug.print("creation row {d}\n", .{index});
+        const selection = try product_control.TestSupport.fixtureModelSelection(&control);
+        const task_id = switch (row.request) {
+            .manual => |permission| try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), selection, null, null, permission),
+            .automatic => |permission| try control.createTaskForWorkspace(.automatic, null, selection, null, null, permission),
+        };
+        try std.testing.expectEqual(row.mode, try control.taskApprovalMode(task_id));
+        try std.testing.expectEqual(row.profile, try control.taskPermissionProfile(task_id));
+        try std.testing.expectEqual(row.interaction, try control.taskPermissionInteraction(task_id));
+        try std.testing.expectEqual(row.default_after, control.defaultApprovalMode());
+        try std.testing.expectEqual(row.default_after.profile(), control.defaultPermissionProfile());
+    }
+    // A create Session capacity refuses (no checkpoint store, so no idle
+    // Session is released) leaves the default as it was.
+    try std.testing.expectError(error.SessionCapacity, control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = .full_access }));
+    try std.testing.expectEqual(.auto_review, control.defaultApprovalMode());
+}
+
+/// S8 (docs/plans/product-owner-architecture.md §4.2, PR 4): what a Task's
+/// deletion leaves for each outcome of the history write that removes its
+/// record. The first deletion releases the Session and commits once the
+/// close settles; a failed deletion is asked again with the Session gone, so
+/// the command itself reports the write.
+const deletion_commits = struct {
+    const Row = struct {
+        write: product_task.history.Commit,
+        /// What asking again with the Session gone does: the command reports
+        /// the write, or the deletion waits while the writer is blocked on
+        /// the unknown write.
+        retry: union(enum) { none, reports: anyerror, waits },
+    };
+    const rows = [_]Row{
+        .{ .write = .committed, .retry = .none },
+        .{ .write = .failed, .retry = .{ .reports = error.TaskPersistenceFailed } },
+        .{ .write = .outcome_unknown, .retry = .waits },
+    };
+    const Drafts = struct {
+        removed: [4]u64 = @splat(0),
+        count: usize = 0,
+        fn remove(context: *anyopaque, task_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.removed[self.count] = task_id;
+            self.count += 1;
+        }
+    };
+};
+
+test "Product ownership: what a Task's deletion leaves by its history write is pinned (S8 table)" {
+    for (deletion_commits.rows) |row| {
+        errdefer std.debug.print("deletion write {s}\n", .{@tagName(row.write)});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+        defer std.testing.allocator.free(storage);
+        var persistence = TaskPersistenceProbe{ .storage = storage };
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 1,
+            .max_runs_per_task = 1,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        var drafts: deletion_commits.Drafts = .{};
+        control.setDraftsPort(.{ .context = &drafts, .remove_task_fn = deletion_commits.Drafts.remove });
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        persistence.result = row.write;
+        // The Session is attached: the command only starts its release.
+        try control.deleteTask(task_id);
+        var settled = beginControlWait(&control);
+        while (true) : (try settled.next()) {
+            control.syncLifecycle();
+            if (control.testTask(task_id) == null) break;
+            if (control.task_runtime.taskDeletionState(task_id) == .failed) break;
+        }
+        try std.testing.expectEqual(@as(usize, 1), fake_core.session_destroyed);
+        switch (row.retry) {
+            .none => {},
+            .reports => |failure| {
+                try std.testing.expect(!control.testTask(task_id).?.durable.archived);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                try std.testing.expectError(failure, control.deleteTask(task_id));
+                try std.testing.expectEqual(.failed, control.task_runtime.taskDeletionState(task_id).?);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                persistence.result = .committed;
+                try control.deleteTask(task_id);
+            },
+            .waits => {
+                try std.testing.expect(!control.testTask(task_id).?.durable.archived);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                try control.deleteTask(task_id);
+                try std.testing.expectEqual(.deleting, control.task_runtime.taskDeletionState(task_id).?);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                // The writer's readback timer is Application's; none runs
+                // here, so the deletion still waits when the row ends.
+                continue;
+            },
+        }
+        try std.testing.expect(control.testTask(task_id) == null);
+        try std.testing.expectEqual(@as(usize, 1), drafts.count);
+        try std.testing.expectEqual(task_id, drafts.removed[0]);
+    }
+}
+
+test "Product ownership: a handoff's create keeps its own mode and never the default, created or rolled back (S7 table)" {
+    const a = std.testing.allocator;
+    const bytes = try a.alloc(u8, 1024 * 1024);
+    defer a.free(bytes);
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 3 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var persistence: TaskPersistenceProbe = .{ .storage = bytes };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = persistence.capability();
+    var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const wid = try control.openWorkspace(productControlTaskInput());
+    const epoch = try control.workspaceEpoch(wid);
+    const model = try product_control.TestSupport.fixtureModelSelection(&control);
+    // A person's new Task leaves manual as the default.
+    _ = try control.createTaskInWorkspace(wid, epoch, model, null, null, .{ .interactive = .manual });
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
+    const Identity = struct {
+        fn get(_: ?*anyopaque) ?[32]u8 {
+            return @splat('c');
+        }
+    };
+    control.task_persistence.instance_fn = Identity.get;
+    control.history_writer.health = .ready;
+    control.inbox.start(true);
+    _ = try control.inbox.bind(0, .{ .server_id = "s", .service = @splat(3), .fingerprint = @splat('a') });
+    const binding = control.inbox.binding;
+    _ = try control.inbox.confirmMember(binding, try .init("member"));
+    const source: product_control.HandoffSource = .{ .binding = binding, .account = &control.inbox.account_scope.?, .referenced = "101", .canonical = "104" };
+    try std.testing.expect(control.inbox.recordDetail(binding, try .init(source.referenced), try .init(source.canonical)));
+    const workspace: product_control.TaskWorkspaceRequest = .{ .manual = .{ .workspace_id = wid, .expected_epoch = epoch } };
+    const instance = try control.handoffInstance();
+    // Its confirmed write fails: the prepared Task is rolled back.
+    persistence.result = .failed;
+    try std.testing.expectError(error.TaskPersistenceFailed, control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .full_access));
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
+    // Created: the Task takes the handed-over mode, the default stays.
+    persistence.result = .committed;
+    const created = try control.createHandoffTask(source, &instance, "create-2", workspace, null, model, null, null, .full_access);
+    try std.testing.expect(!created.existing);
+    try std.testing.expectEqual(.full_access, try control.taskApprovalMode(created.id));
+    try std.testing.expectEqual(.interactive, try control.taskPermissionInteraction(created.id));
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
+}

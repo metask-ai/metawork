@@ -256,7 +256,7 @@ test("attachment release carries only its opaque grant", async () => {
       return { released: true };
     }),
   });
-  assert.deepEqual(await client.releaseAttachment(token), { released: true });
+  assert.deepEqual(await client.attachments.release(token), { released: true });
   assert.deepEqual(calls, [
     { command: "metawork.attachments.release", payload: { token } },
   ]);
@@ -277,7 +277,7 @@ test("Task model selection carries source-qualified authority", async () => {
   });
 
   assert.deepEqual(
-    await client.selectTaskModel(
+    await client.tasks.selectModel(
       "11",
       "17",
       { sourceId: "metask", modelId: "model-2" },

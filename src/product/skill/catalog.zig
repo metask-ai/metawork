@@ -5,6 +5,40 @@ const lifecycle = @import("metawork_agent_contract");
 
 pub const CatalogAvailability = enum { uninitialized, loading, ready, degraded, unavailable };
 
+pub const ExpectationError = error{ StaleCatalog, CatalogLoading, CatalogUnavailable };
+
+/// Whether the catalog a person saw (its revision and selection revision,
+/// both or neither) is the one there now. A catalog still loading or not
+/// available answers only a request that names one.
+pub fn expectCatalog(
+    availability: CatalogAvailability,
+    revision: []const u8,
+    selection_revision: ?u64,
+    expected_revision: ?[]const u8,
+    expected_selection_revision: ?u64,
+) ExpectationError!void {
+    switch (availability) {
+        .ready, .degraded => {
+            if (expected_revision) |expected|
+                if (!std.mem.eql(u8, expected, revision)) return error.StaleCatalog;
+            if ((expected_revision == null) != (expected_selection_revision == null))
+                return error.StaleCatalog;
+            if (expected_selection_revision) |expected|
+                if (selection_revision != expected) return error.StaleCatalog;
+            return;
+        },
+        .loading => if (expected_revision != null) return error.CatalogLoading,
+        .uninitialized, .unavailable => if (expected_revision != null) return error.CatalogUnavailable,
+    }
+    if (expected_revision == null and expected_selection_revision != null) return error.StaleCatalog;
+}
+
+/// The Skills a Session holding `snapshot` is granted: the enabled ones.
+/// The ids borrow the snapshot.
+pub fn grantsFor(snapshot: *const Snapshot, allocator: std.mem.Allocator, out: *std.ArrayList([]const u8)) std.mem.Allocator.Error!void {
+    for (snapshot.skills) |skill| if (skill.enabled) try out.append(allocator, skill.skill_id);
+}
+
 pub const SkillProjection = struct {
     skill_id: []const u8,
     skill_policy_key: []const u8,
@@ -485,4 +519,30 @@ test "policy recompilation creates an isolated immutable authority candidate" {
     try std.testing.expect(original.skills[0].enabled);
     try std.testing.expectEqual(@as(u64, 2), candidate.selection_revision);
     try std.testing.expect(!candidate.skills[0].enabled);
+}
+
+test "a create's expected catalog is checked against the catalog there now, in one order" {
+    const Case = struct {
+        availability: CatalogAvailability,
+        expected_revision: ?[]const u8,
+        expected_selection: ?u64,
+        result: ExpectationError!void,
+    };
+    for ([_]Case{
+        .{ .availability = .ready, .expected_revision = null, .expected_selection = null, .result = {} },
+        .{ .availability = .ready, .expected_revision = "r1", .expected_selection = 3, .result = {} },
+        .{ .availability = .degraded, .expected_revision = "r1", .expected_selection = 3, .result = {} },
+        .{ .availability = .ready, .expected_revision = "r0", .expected_selection = 3, .result = error.StaleCatalog },
+        .{ .availability = .ready, .expected_revision = "r1", .expected_selection = 2, .result = error.StaleCatalog },
+        .{ .availability = .ready, .expected_revision = "r1", .expected_selection = null, .result = error.StaleCatalog },
+        .{ .availability = .ready, .expected_revision = null, .expected_selection = 3, .result = error.StaleCatalog },
+        .{ .availability = .loading, .expected_revision = null, .expected_selection = null, .result = {} },
+        .{ .availability = .loading, .expected_revision = "r1", .expected_selection = null, .result = error.CatalogLoading },
+        .{ .availability = .loading, .expected_revision = null, .expected_selection = 3, .result = error.StaleCatalog },
+        .{ .availability = .unavailable, .expected_revision = "r1", .expected_selection = 3, .result = error.CatalogUnavailable },
+        .{ .availability = .uninitialized, .expected_revision = "r1", .expected_selection = 3, .result = error.CatalogUnavailable },
+        .{ .availability = .uninitialized, .expected_revision = null, .expected_selection = null, .result = {} },
+    }) |case| {
+        try std.testing.expectEqual(case.result, expectCatalog(case.availability, "r1", 3, case.expected_revision, case.expected_selection));
+    }
 }

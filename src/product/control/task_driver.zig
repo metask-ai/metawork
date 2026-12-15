@@ -34,6 +34,9 @@ pub const Driver = struct {
     /// A credential registered for a need changed Schedule's projections;
     /// they publish once the pass ends, outside the execution table.
     schedule_changed: bool = false,
+    /// Schedule changed inside another owner's transition and was published
+    /// there; Task's plan dues are refreshed once a pass ends.
+    plan_dues_stale: bool = false,
 };
 
 /// What Control lends one Task's admission for the pass, until Task commits
@@ -338,6 +341,112 @@ fn recoveryLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
     return leaves;
 }
 
+/// What a deletion pass did, for the command or lifecycle pass that ran it.
+pub const DeletionPass = struct {
+    changed: bool = false,
+    failed: ?protocol.RemovalFailure = null,
+
+    fn include(self: *DeletionPass, report: protocol.RemovalReport) void {
+        self.changed = self.changed or report.changed;
+        if (report.failed) |failure| self.failed = failure;
+    }
+};
+
+/// Control's deletion pass (S8): each deleting Task takes one step of its
+/// deletion. Releasing the Session is Task's own; the history write without
+/// the record is `commit_removal`, and what the record owned goes as leaf
+/// effects once it committed.
+// guard: reentry-root
+pub fn driveDeletions(self: *Runtime) DeletionPass {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    defer publishScheduleChanges(self);
+    var pass: DeletionPass = .{};
+    var units = self.task_runtime.unitsWithWork().deleting();
+    while (units.next()) |task_id| stepDeletion(self, task_id, &pass);
+    return pass;
+}
+
+fn stepDeletion(self: *Runtime, task_id: u64, pass: *DeletionPass) void {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, task_id, &slot);
+    const facts = taskFacts(self, task_id);
+    switch (self.task_runtime.step(task_id, &facts, deletionLeaves(self, &slot))) {
+        .idle => {},
+        .progressed => |progress| pass.include(progress.removal),
+        .need => |need| {
+            var context: ExecContext = .{
+                .control = exec_resources.handle(self),
+                .skill = &self.skill,
+                .command_input = null,
+                .slot = &slot,
+            };
+            slot.learned_count = 0;
+            const outcome = execute(&context, need);
+            finishExecution(self, &slot, outcome);
+            const settled = self.task_runtime.settle(need.ticket, outcome, deletionLeaves(self, &slot));
+            for (settled.effects) |effect| switch (effect) {
+                .task_removed => self.releaseRemovedTask(task_id),
+                .delete_task_storage => self.deleteRemovedTaskStorage(task_id),
+                else => unreachable,
+            };
+            pass.include(settled.removal);
+        },
+    }
+}
+
+fn deletionLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
+    var leaves = taskLeaves(self, slot);
+    leaves.deletions = true;
+    return leaves;
+}
+
+/// Control's retirement pass (S8): each Task lets go of the credentials it
+/// retired once nothing can borrow them. Schedule prepares and Control
+/// scrubs outside Task (`retire_credential`); Task scrubs itself and
+/// releases; the history store learns the set without it after.
+// guard: reentry-root
+pub fn driveRetirements(self: *Runtime) void {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    defer publishScheduleChanges(self);
+    var units = self.task_runtime.unitsWithWork().retiring();
+    while (units.next()) |task_id| retireTaskCredentials(self, task_id);
+}
+
+fn retireTaskCredentials(self: *Runtime, task_id: u64) void {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, task_id, &slot);
+    var leaves = taskLeaves(self, &slot);
+    leaves.retirements = true;
+    while (true) {
+        const facts = taskFacts(self, task_id);
+        switch (self.task_runtime.step(task_id, &facts, leaves)) {
+            .idle => return,
+            .progressed => unreachable,
+            .need => |need| {
+                var context: ExecContext = .{
+                    .control = exec_resources.handle(self),
+                    .skill = &self.skill,
+                    .command_input = null,
+                    .slot = &slot,
+                };
+                slot.learned_count = 0;
+                const outcome = execute(&context, need);
+                finishExecution(self, &slot, outcome);
+                const settled = self.task_runtime.settle(need.ticket, outcome, leaves);
+                for (settled.effects) |effect| switch (effect) {
+                    .credential_retired => |retired| self.finishCredentialRetirement(retired),
+                    else => unreachable,
+                };
+                if (settled.pass_done) return;
+            },
+        }
+    }
+}
+
 /// Test seam: the MCP step of a Run's admission, without the Run.
 // guard: reentry-root
 pub fn testMcpStep(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
@@ -384,9 +493,14 @@ fn finishExecution(self: *Runtime, slot: *RunSlot, outcome: protocol.Outcome) vo
 }
 
 fn publishScheduleChanges(self: *Runtime) void {
-    if (!self.task_driver.schedule_changed) return;
-    self.task_driver.schedule_changed = false;
-    self.publishScheduleChangesNoFail();
+    if (self.task_driver.schedule_changed) {
+        self.task_driver.schedule_changed = false;
+        self.publishScheduleChangesNoFail();
+    }
+    if (self.task_driver.plan_dues_stale) {
+        self.task_driver.plan_dues_stale = false;
+        self.refreshTaskPlanDues();
+    }
 }
 
 /// One Task's pass. True when its budget ran out with work left. An
@@ -467,6 +581,11 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
             .{ .projection = catalog }
         else |err|
             .{ .refused = err },
+        .removal = .{
+            .quiescent = self.taskRemovalQuiescent(task_id, query.workspace_id),
+            .checkpoint_store_available = self.checkpoint_store_health.load(.acquire) != .unavailable,
+        },
+        .permission_review_pending = self.taskPermissionReviewPending(task_id),
     };
 }
 
@@ -506,6 +625,8 @@ fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
             .restore_adoption => .{ .persist = exec_resources.captureRecoveryBinding(context.control) },
             .approval_confirmation => .{ .persist = exec_resources.captureApprovalConfirmation(context.control) },
         },
+        .commit_removal => |removal| .{ .removal = exec_resources.commitRemoval(context.control, removal.workspace_id) },
+        .retire_credential => |retiring| .{ .retirement = exec_resources.retireCredentialOutside(context.control, retiring.value) },
         .gather_restore_inputs => |request| .{ .restore_inputs = switch (request) {
             .admit => |admit| if (exec_resources.gatherRestoreInputs(context.control, task_id, admit.candidate, admit.captured, .{
                 .workspace_id = admit.workspace_id,
@@ -612,6 +733,8 @@ fn applySettled(self: *Runtime, task_id: u64, settled: protocol.Settled, slot: *
         .commit_run_resources => self.releaseRunSlot(slot, .commit),
         .release_run_resources => self.releaseRunSlot(slot, .rollback),
         .commit_history_now => self.history_writer.commitProjection(),
+        // Only the deletion and retirement passes return these.
+        .task_removed, .delete_task_storage, .credential_retired => unreachable,
     };
     if (settled.changes.durable) self.history_writer.noteDurableChange();
     if (settled.published) self.bumpRevision();

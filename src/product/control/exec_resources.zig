@@ -89,3 +89,15 @@ pub fn gatherRestoreInputs(h: Handle, task_id: u64, candidate: models_contract.O
     const self = controlOf(h);
     return self.gatherTaskRestoreInputs(task_id, candidate, captured, scope, slot);
 }
+
+// guard: exec-table
+pub fn commitRemoval(h: Handle, workspace_id: u64) protocol.RemovalResult {
+    const self = controlOf(h);
+    return self.commitTaskRemoval(workspace_id);
+}
+
+// guard: exec-table
+pub fn retireCredentialOutside(h: Handle, credential: []const u8) protocol.RetirementResult {
+    const self = controlOf(h);
+    return self.retireTaskCredentialOutside(credential);
+}

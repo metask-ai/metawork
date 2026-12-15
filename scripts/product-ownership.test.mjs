@@ -30,10 +30,19 @@ const fixtures = "build_support/product_ownership";
 const RATCHET = {
   // G3: function types in Task code outside registered capabilities. PR 2a
   // removed the input queue's seven callback fields and its four parameter
-  // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30).
-  taskCallbacks: 30,
+  // callbacks (57 -> 46); PR 3 the approval effects' nine (39 -> 30); PR 4
+  // the deletion effects' seven, the Session release effect and the
+  // retirement's review callback, and the release effects' two leaves,
+  // registered by field (30 -> 19).
+  taskCallbacks: 19,
   // G1, G8: distinct Task methods Control production code calls.
-  taskMethodsCalledByControl: 187,
+  // PR 4 (S7): the new-Task default approval mode is Task's, so Control asks
+  // it (`defaultApprovalMode`) and restores it (`restoreApprovalDefault`);
+  // Task answers Session pressure in its own create (`releaseIdleSession`)
+  // (187 -> 188). S8: deletion, Session release, credential retirement and
+  // the preserved-history scrub are no Control calls of Task any more
+  // (188 -> 184).
+  taskMethodsCalledByControl: 184,
   // G5: lines where Control production code reads an aggregate's own field
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
@@ -41,25 +50,31 @@ const RATCHET = {
   controlInternalReads: 43,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
-  // (a component: its reentry tripwire and end-of-pass publication).
-  controlFields: 78,
+  // (a component: its reentry tripwire and end-of-pass publication); PR 4
+  // moved the new-Task default approval mode into the Task collection.
+  controlFields: 77,
   // G1: the Task Port by category: every Task method Control calls is
   // registered in `task_port` (src/product/control/ownership.zig) as a
   // command, a query, a protocol entry or the migration remainder `other`.
   // Stage values of `other` per PR are in §4.3; PR 6 makes the registry an
   // allowlist.
   portCommands: 26,
-  portQueries: 88,
+  portQueries: 89,
   portProtocol: 9,
-  portOther: 64,
+  portOther: 60,
   // G4: paths from the execution table, an owner callback or any function
   // Control lends as a value that change Task's state, each through a
   // G4_EXCEPTIONS entry. PR 2b: 50 -> 21; PR 3 removed the approval
   // callbacks (21 -> 14). The scheduled launch's renewal and its failure
   // accounting became one Task method, so their two paths became one
   // (14 -> 13): the launch still changes Task inside Schedule's transaction,
-  // under `schedule_launch`, until PR 5.
-  g4ExceptionPaths: 13,
+  // under `schedule_launch`, until PR 5. PR 4 (S7): Task answers Session
+  // pressure inside its own create and drops a refused MCP selection there,
+  // so the launch's release of an idle Session and its second open are gone
+  // (13 -> 11). PR 4 (S8) removed the release and credential callbacks'
+  // five paths; the history-scrub path is now Task's own function Control
+  // lends the store, which the guard counts where it is taken (11 -> 6).
+  g4ExceptionPaths: 6,
 };
 
 // G4: functions through which the execution table or an owner callback may
@@ -70,22 +85,13 @@ const G4_EXCEPTIONS = {
   // moves occurrence creation into the protocol; PR 5 makes the launch two
   // steps.
   scheduleTaskLaunch: "schedule_launch",
-  // Callbacks Task's own effects lend to Control and Control runs into Task
-  // again (the Task -> Control -> Task chains, §2.4): release effects, and
-  // Workspace removal releasing a Task's Session. PR 4 (S8).
-  releaseTaskRuntimeSession: "release_callbacks",
-  redactTaskRuntimeProducts: "release_callbacks",
-  prepareTaskRuntimeCredentialRelease: "release_callbacks",
-  // Another owner's credential walk that Control answers by scrubbing every
-  // Task: Models' resident provider keys, Account's tokens. PR 4 (S8).
-  admitProviderKey: "credential_callbacks",
-  scrubAccountToken: "credential_callbacks",
-  // The history store's credential sync before a write scrubs Task's
-  // preserved history through Control's callback. Every Task already scrubbed
-  // what the execution table learned when the driver handed it on, before
-  // `settle`; the store repeats it, idempotently. Moving that maintenance
-  // behind Task is open (PR 4 proposed).
-  scrubPreservedHistory: "history_scrub",
+  // The history store's credential maintenance before every write and every
+  // credential sync scrubs Task's preserved history: Control lends the store
+  // Task's own write function. Every Task already scrubbed itself of each
+  // credential when it learned it; the store repeats it, idempotently. Goes
+  // only when the store's credential contract stops calling back into the
+  // aggregate (S9 or its own design).
+  "task.scrubPreservedHistory": "history_scrub",
 };
 
 // G1: the protocol is the driver's. A method registered as `protocol` is
@@ -147,7 +153,9 @@ const TASK_INTERNAL_MODULES = [
 // a leaf capability that never enters a Control transaction and never comes
 // back to Task: executors, notifiers, clocks and traces; projection,
 // redaction and credential-scrub buffers; the history store port; the release
-// function of an owned lease; path and file-open checks; the Account 401 sink.
+// function of an owned lease; path and file-open checks; the Account 401 sink;
+// another owner's read-only walk over its credentials. An entry
+// `file:Container.field` registers one field and leaves the others counted.
 const TASK_CAPABILITIES = [
   "task/runtime.zig:ExecutorPort",
   "task/runtime.zig:ExecutorCancellation",
@@ -161,6 +169,14 @@ const TASK_CAPABILITIES = [
   "task/runtime.zig:TextProjection",
   "task/runtime.zig:RedactionEffects",
   "task/runtime.zig:MetaskUnauthorizedSink",
+  // Only its two leaves: the projection bytes a release gives back, and the
+  // retry attachment Attachment discards. Schedule's release preparation and
+  // the retirement outside Task are counted: the first commits Schedule's
+  // store, the second syncs the history store, whose maintenance scrubs Task
+  // (G4 `history_scrub`).
+  "task/runtime.zig:ReleaseEffects.release_projection_bytes_fn",
+  "task/runtime.zig:ReleaseEffects.discard_retry_attachment_fn",
+  "task/protocol.zig:CredentialSource",
   "task/execution.zig:Notifier",
   "task/execution.zig:RunTrace",
   "task/execution.zig:CompletionFactory",
@@ -197,6 +213,10 @@ const TASK_EXPORTS = [
   "writeSearchCursor",
   "CreateTaskInput",
   "PreparedCreate",
+  "ApprovalRequest",
+  "CreateEntry",
+  "CreateReport",
+  "scrubPreservedHistory",
   "HandoffLink",
   "PreparedModelIntent",
   "ModelIntentError",
@@ -254,8 +274,6 @@ const TASK_EXPORTS = [
   "TextProjection",
   "DurableCommit",
   "CheckpointEffects",
-  "SessionReleaseOutcome",
-  "DeletionEffects",
   "OperationEffects",
   "WorkspaceOrderEffect",
   "RunClock",
@@ -457,9 +475,11 @@ function assertRatchet(name, actual, details) {
 
 test("G3 rejects a callback however it is written", () => {
   const file = `${fixtures}/callbacks.zig`;
-  const { violations } = guard("functions", { capabilities: "RunNotifier" }, [
-    file,
-  ]);
+  const { violations } = guard(
+    "functions",
+    { capabilities: "RunNotifier,callbacks.zig:Release.release_bytes_fn" },
+    [file],
+  );
   assert.deepEqual(
     reportedLines(violations, file),
     expectedLines(file, "G3"),
@@ -713,7 +733,9 @@ test("G4 reports every path from the execution table to a Task method that chang
     "executeMutation -> task.scrub",
     "executeThroughAlias -> task.scrub",
     "executeThroughHelper -> prepare -> registerCredential -> task.scrub",
+    "retire -> task.renew",
     "scheduleObservation -> task.renew",
+    "syncStore -> task.scrubRetained",
   ]);
 });
 
