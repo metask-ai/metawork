@@ -17,12 +17,16 @@ const refresh_job = @import("product_mcp_refresh_job");
 const view = @import("product_mcp_view");
 const installation = @import("installation.zig");
 
-pub const Error = agent.Error || std.mem.Allocator.Error || error{
+/// What MCP's own operations fail with, its writers' output buffer among
+/// them.
+pub const Error = agent.Error || std.mem.Allocator.Error || std.Io.Writer.Error || error{
     ExecutorShuttingDown,
     QueueFull,
     CatalogLoading,
     CatalogUnavailable,
     McpManagementUnavailable,
+    /// A management mutation met a running catalog refresh.
+    McpManagementBusy,
     McpOauthScopeCapacity,
     RecoveryUnavailable,
     CatalogRequestGenerationExhausted,
@@ -1477,6 +1481,23 @@ pub const Runtime = struct {
         const value = self.installation_request orelse return null;
         return .{ .id = value.id, .task_id = value.task_id, .run_id = value.run_id, .json = value.draft.json };
     }
+    /// Ends the pending installation `id` the coordinator is done with.
+    /// It was rejected unless the desired registry holds a server it
+    /// installed for its Task and Run. False when `id` is not pending.
+    pub fn releaseInstallation(self: *Runtime, io: std.Io, id: u64) bool {
+        const pending = self.pendingInstallation() orelse return false;
+        if (pending.id != id) return false;
+        var exists = false;
+        if (self.state.management) |*management| if (management.desiredRegistry()) |registry| for (registry.servers) |server| {
+            if (server.installation) |operation| if (operation.task_id == pending.task_id and operation.run_id == pending.run_id) {
+                exists = true;
+                break;
+            };
+        };
+        _ = self.dismissInstallation(io, id, !exists);
+        return true;
+    }
+
     pub fn dismissInstallation(self: *Runtime, io: std.Io, id: u64, rejected: bool) bool {
         const value = if (self.installation_request) |*value| value else return false;
         if (id == 0 or value.id != id) return false;
@@ -2379,6 +2400,22 @@ pub const Runtime = struct {
         self.rearmRefreshTimer();
         self.markChanged();
         return result;
+    }
+
+    /// Begins an authorization under an operation id MCP mints from the
+    /// Host's entropy; null when none is available.
+    pub fn beginAuthorizationOperation(
+        self: *Runtime,
+        io: std.Io,
+        expected_generation: u64,
+        server_id: []const u8,
+    ) Error!?state_module.McpAuthorizationStart {
+        var entropy: [16]u8 = undefined;
+        std.Io.randomSecure(io, &entropy) catch return null;
+        const hex = std.fmt.bytesToHex(entropy, .lower);
+        var operation_storage: [25]u8 = undefined;
+        const operation_id = std.fmt.bufPrint(&operation_storage, "mcp-auth-{s}", .{hex[0..16]}) catch unreachable;
+        return self.beginAuthorization(expected_generation, server_id, operation_id);
     }
 
     pub fn canBeginAuthorization(

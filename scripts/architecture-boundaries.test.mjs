@@ -3644,12 +3644,16 @@ test("Product MCP kernels have one physical home and isolate refresh workers", (
     controlRuntime,
     /fn validMcpAuthorizationTransition|fn mcpServerMutationBusy|fn mcpPendingReauthorization|fn mcpScopeSetAddsRequirement|fn prepareMcpPendingReauthorization|fn installMcpPendingReauthorization|fn mcpServerToolsForAdmission|fn buildMcpOauthRefreshBinding|fn buildMcpRefreshAllowlists|fn mcpExpectedGenerationMatches|fn replaceMcpAdmission|fn blockMcpAdmissionForCurrentState|fn recoveryMcpGeneration/,
   );
-  for (const name of [
-    "rearmMcpRefreshTimerNoFail",
-    "commitMcpRefreshJobNoFail",
-  ]) {
-    assert.match(controlRuntime, new RegExp(`fn ${name}\\b`));
+  // The refresh job's outcome, the catalog's freshness and the refresh
+  // timer are MCP's: Control only forwards a wake to them (PR 5, S11). It
+  // used to pin Control's own forwarders by name.
+  for (const name of ["syncRefreshJob", "syncFreshness", "rearmRefreshTimer"]) {
+    assert.match(runtime, new RegExp(`pub fn ${name}\\b`));
   }
+  assert.doesNotMatch(
+    controlRuntime,
+    /fn (?:armRefreshRetry|armRefreshAt|refreshRetryDelay)\b|refresh_timer\.arm/,
+  );
   assert.doesNotMatch(
     controlRuntime,
     /fn commitMcpMutation|fn mcpAdmissionForTarget|\.prepare(?:Create|Update|Remove|Approve|Capture|Oauth|Begin|Complete|Clear|Require)[A-Z]|\.commitPrepared(?:Mutation|OauthOperationState)/,

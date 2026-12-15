@@ -51,7 +51,9 @@ const RATCHET = {
   // or a record nested in what a Task query returned. PR 3: Task's model
   // facts are Models' own terms and Models answers the route, so the
   // binding's fields and the four protocol comparisons are gone (61 -> 43).
-  controlInternalReads: 43,
+  // PR 5 (S11): MCP decides whether a released installation was rejected,
+  // so Control no longer reads its desired registry (43 -> 42).
+  controlInternalReads: 42,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
   // (a component: its reentry tripwire and end-of-pass publication); PR 4

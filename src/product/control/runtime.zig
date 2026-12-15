@@ -7107,7 +7107,7 @@ pub const Runtime = struct {
         changed = self.sanitizeMcpInstallation(null) or changed;
         return runtime.syncInitialHealth() or changed;
     }
-    fn publishMcpRuntimeChanges(self: *Runtime) void {
+    pub fn publishMcpRuntimeChanges(self: *Runtime) void {
         const runtime = if (self.mcp) |*value| value else return;
         if (runtime.takeChanged()) self.bumpRevision();
     }
@@ -7119,7 +7119,7 @@ pub const Runtime = struct {
         return .{ .id = pending.id, .task_id = pending.task_id, .run_id = pending.run_id, .json = pending.json };
     }
 
-    pub fn startMcpInstallation(self: *Runtime, id: u64, existing: ?[]const u8) Error!mcp_configuration.CreateResult {
+    pub fn startMcpInstallation(self: *Runtime, id: u64, existing: ?[]const u8) control_ports.McpManagementError!mcp_configuration.CreateResult {
         self.reconcileMcpInstallation(null);
         const runtime = if (self.mcp) |*value| value else return .{ .outcome = .rejected };
         if (runtime.hasRefreshJob()) return error.McpManagementBusy;
@@ -7128,7 +7128,7 @@ pub const Runtime = struct {
         var parsed = lifecycle.parseMcpInstallRequest(self.allocator, pending.json) catch return .{ .outcome = .rejected };
         defer parsed.deinit();
         defer self.publishMcpRuntimeChanges();
-        return runtime.startPendingInstallation(id, parsed.parsed.value, existing) catch |err| return @errorCast(err);
+        return runtime.startPendingInstallation(id, parsed.parsed.value, existing) catch |err| return err;
     }
 
     pub fn observeMcpInstallation(self: *Runtime, id: ?[]const u8) ?control_ports.McpInstallObservation {
@@ -7138,18 +7138,18 @@ pub const Runtime = struct {
         return observed;
     }
 
-    pub fn updateMcpInstallation(self: *Runtime, generation: u64, input: mcp_configuration.InstallationUpdate) Error!mcp_configuration.ManagementOutcome {
+    pub fn updateMcpInstallation(self: *Runtime, generation: u64, input: mcp_configuration.InstallationUpdate) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateInstallation(generation, input) catch |err| return @errorCast(err);
+        return runtime.updateInstallation(generation, input) catch |err| return err;
     }
-    pub fn captureMcpInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) Error!mcp_configuration.ManagementOutcome {
+    pub fn captureMcpInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         defer std.crypto.secureZero(u8, secret);
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureInstallationCredential(generation, server_id, name, manual, secret) catch |err| return @errorCast(err);
+        return runtime.captureInstallationCredential(generation, server_id, name, manual, secret) catch |err| return err;
     }
-    pub fn replaceMcpInstallation(self: *Runtime, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) Error!mcp_configuration.ManagementOutcome {
+    pub fn replaceMcpInstallation(self: *Runtime, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const observed = self.observeMcpInstallation(id) orelse return .rejected;
         if (!observed.source_available or observed.revision != revision or observed.generation != generation or !observed.can_replace)
             return .rejected;
@@ -7160,15 +7160,15 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn finishMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64, elapsed: u32) Error!mcp_configuration.ManagementOutcome {
+    pub fn finishMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64, elapsed: u32) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.finishInstallation(server_id, revision, elapsed) catch |err| return @errorCast(err);
+        return runtime.finishInstallation(server_id, revision, elapsed) catch |err| return err;
     }
-    pub fn cancelMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64) Error!mcp_configuration.ManagementOutcome {
+    pub fn cancelMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.cancelInstallation(server_id, revision) catch |err| return @errorCast(err);
+        return runtime.cancelInstallation(server_id, revision) catch |err| return err;
     }
 
     pub fn inspectMcpDesiredConfiguration(
@@ -7184,7 +7184,7 @@ pub const Runtime = struct {
         self: *const Runtime,
         expected_generation: u64,
         output: []u8,
-    ) Error![]const u8 {
+    ) control_ports.McpManagementError![]const u8 {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.writeDesiredConfiguration(expected_generation, output) catch |err|
             return @errorCast(err);
@@ -7193,17 +7193,17 @@ pub const Runtime = struct {
     pub fn beginMcpConnectionTest(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!void {
+    ) control_ports.McpManagementError!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
-        _ = runtime.beginConnectionTest(server_id) catch |err| return @errorCast(err);
+        _ = runtime.beginConnectionTest(server_id) catch |err| return err;
         self.bumpRevision();
     }
 
     pub fn beginMcpConfigurationApply(
         self: *Runtime,
         expected_generation: u64,
-    ) Error!void {
+    ) control_ports.McpManagementError!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         _ = runtime.beginConfigurationApply(expected_generation) catch |err|
@@ -7211,7 +7211,7 @@ pub const Runtime = struct {
         self.bumpRevision();
     }
 
-    pub fn prepareMcpConfigurationStep(self: *Runtime, generation: u64, intent: mcp_configuration.RuntimeApplyIntent) Error!?mcp_configuration.RuntimeApplyStep {
+    pub fn prepareMcpConfigurationStep(self: *Runtime, generation: u64, intent: mcp_configuration.RuntimeApplyIntent) control_ports.McpManagementError!?mcp_configuration.RuntimeApplyStep {
         const mcp = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         defer self.publishMcpRuntimeChanges();
         return mcp.prepareConfigurationStep(generation, intent);
@@ -7220,16 +7220,16 @@ pub const Runtime = struct {
     /// Installs the exact Runtime preparation and authority produced by one
     /// successful declarative AgentCore apply. Every pointer remains owned by
     /// the caller when the generation no longer matches.
-    pub fn observeMcpProcess(self: *Runtime, observation: mcp_configuration.ProcessObservation) Error!bool {
+    pub fn observeMcpProcess(self: *Runtime, observation: mcp_configuration.ProcessObservation) control_ports.McpManagementError!bool {
         const runtime = if (self.mcp) |*value| value else return false;
-        const changed = runtime.observeProcess(observation) catch |err| return @errorCast(err);
+        const changed = runtime.observeProcess(observation) catch |err| return err;
         if (changed) self.bumpRevision();
         return changed;
     }
 
-    pub fn observeMcpConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) Error!bool {
+    pub fn observeMcpConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) control_ports.McpManagementError!bool {
         const runtime = if (self.mcp) |*value| value else return false;
-        const changed = runtime.observeConnectionLoss(server_id, source) catch |err| return @errorCast(err);
+        const changed = runtime.observeConnectionLoss(server_id, source) catch |err| return err;
         if (changed) self.bumpRevision();
         return changed;
     }
@@ -7299,35 +7299,22 @@ pub const Runtime = struct {
     pub fn requireMcpOauthReauthorization(
         self: *Runtime,
         failure: McpRuntimeAuthorizationFailure,
-    ) Error!McpRuntimeAuthorizationFailureOutcome {
+    ) control_ports.McpManagementError!McpRuntimeAuthorizationFailureOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.requireOauthReauthorization(failure) catch |err| return @errorCast(err);
+        return runtime.requireOauthReauthorization(failure) catch |err| return err;
     }
 
     pub fn beginMcpAuthorization(
         self: *Runtime,
         expected_generation: u64,
         server_id: []const u8,
-    ) Error!?McpAuthorizationStart {
+    ) control_ports.McpManagementError!?McpAuthorizationStart {
         if (self.shutting_down) return null;
         const runtime = if (self.mcp) |*value| value else return null;
         if (!runtime.canBeginAuthorization(expected_generation, server_id)) return null;
-        var entropy: [16]u8 = undefined;
-        std.Io.randomSecure(self.io, &entropy) catch return null;
-        const hex = std.fmt.bytesToHex(entropy, .lower);
-        var operation_storage: [25]u8 = undefined;
-        const operation_id = std.fmt.bufPrint(
-            &operation_storage,
-            "mcp-auth-{s}",
-            .{hex[0..16]},
-        ) catch unreachable;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginAuthorization(
-            expected_generation,
-            server_id,
-            operation_id,
-        ) catch |err| return @errorCast(err);
+        return runtime.beginAuthorizationOperation(self.io, expected_generation, server_id) catch |err| return err;
     }
 
     pub fn advanceMcpAuthorization(
@@ -7356,7 +7343,7 @@ pub const Runtime = struct {
         expected_generation: u64,
         server_id: []const u8,
         output: []u8,
-    ) ![]const u8 {
+    ) control_ports.McpManagementError![]const u8 {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.writeConnectionApprovalDetails(
             expected_generation,
@@ -7370,7 +7357,7 @@ pub const Runtime = struct {
         expected_generation: u64,
         server_id: []const u8,
         target: McpSecretCaptureTarget,
-    ) !void {
+    ) control_ports.McpManagementError!void {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.validateSecretCapture(
             expected_generation,
@@ -7387,53 +7374,53 @@ pub const Runtime = struct {
     pub fn authorizeMcpOauth(
         self: *Runtime,
         plan: McpOauthAuthorizationPlan,
-    ) Error!McpOauthAuthorizationOutcome {
+    ) control_ports.McpManagementError!McpOauthAuthorizationOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.authorizeOauth(plan) catch |err| return @errorCast(err);
+        return runtime.authorizeOauth(plan) catch |err| return err;
     }
 
     pub fn beginMcpOauthDynamicRegistration(
         self: *Runtime,
         consent: mcp_configuration.OauthConsentInput,
-    ) Error!McpOauthOperationBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthOperationBeginOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthDynamicRegistration(consent) catch |err| return @errorCast(err);
+        return runtime.beginOauthDynamicRegistration(consent) catch |err| return err;
     }
 
     pub fn completeMcpOauthDynamicRegistration(
         self: *Runtime,
         input: mcp_configuration.CompleteDynamicRegistrationInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             if (input.client_secret) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthDynamicRegistration(input) catch |err| return @errorCast(err);
+        return runtime.completeOauthDynamicRegistration(input) catch |err| return err;
     }
 
     pub fn beginMcpOauthCodeExchange(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!McpOauthCodeExchangeBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthCodeExchangeBeginOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthCodeExchange(server_id) catch |err| return @errorCast(err);
+        return runtime.beginOauthCodeExchange(server_id) catch |err| return err;
     }
 
     pub fn completeMcpOauthCodeExchange(
         self: *Runtime,
         input: mcp_configuration.CompleteCodeExchangeInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.access_token);
             if (input.refresh_token) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthCodeExchange(input) catch |err| return @errorCast(err);
+        return runtime.completeOauthCodeExchange(input) catch |err| return err;
     }
 
     /// Borrowed until the next Product MCP mutation. Application stores only
@@ -7446,43 +7433,43 @@ pub const Runtime = struct {
     pub fn beginMcpOauthRefresh(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!McpOauthRefreshBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthRefreshBeginOutcome {
         self.syncLifecycle();
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthRefresh(server_id) catch |err| return @errorCast(err);
+        return runtime.beginOauthRefresh(server_id) catch |err| return err;
     }
 
     pub fn completeMcpOauthRefresh(
         self: *Runtime,
         input: mcp_configuration.CompleteRefreshInput,
         runtime_commit: McpOauthRuntimeCommit,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.access_token);
             if (input.refresh_token) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthRefresh(input, runtime_commit) catch |err| return @errorCast(err);
+        return runtime.completeOauthRefresh(input, runtime_commit) catch |err| return err;
     }
 
     pub fn clearMcpOauthOperation(
         self: *Runtime,
         operation_id: []const u8,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.clearOauthOperation(operation_id) catch |err| return @errorCast(err);
+        return runtime.clearOauthOperation(operation_id) catch |err| return err;
     }
 
     pub fn recoverMcpOauthOperation(
         self: *Runtime,
         operation_id: []const u8,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.recoverOauthOperation(operation_id) catch |err| return @errorCast(err);
+        return runtime.recoverOauthOperation(operation_id) catch |err| return err;
     }
     pub fn prepareMcpHttpDraft(self: *Runtime, expected_generation: u64, display_name: []const u8, endpoint: []const u8) Error!?mcp_configuration.Preparation {
         const input: mcp_configuration.CreateHttpServerInput = .{ .display_name = display_name, .url = endpoint };
@@ -7503,7 +7490,7 @@ pub const Runtime = struct {
         return runtime.prepareHttpDraftCreate(generation, name, endpoint, headers) catch |err| return @errorCast(err);
     }
 
-    pub fn controlMcpCommitHttpDraft(context: *anyopaque, generation: u64, draft: *mcp_configuration.MutationPreparation) anyerror!mcp_configuration.CreateResult {
+    pub fn controlMcpCommitHttpDraft(context: *anyopaque, generation: u64, draft: *mcp_configuration.MutationPreparation) control_ports.McpManagementError!mcp_configuration.CreateResult {
         const self = coordinator_ports.controlOwner(context);
         const runtime = if (self.mcp) |*value| value else {
             draft.deinit();
@@ -7553,53 +7540,44 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateHttpConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateHttpConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateHttpConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn updateMcpOauthHttpConnection(
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateOauthHttpConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateOauthHttpConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateOauthHttpConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn updateMcpStdioConnection(
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateStdioConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateStdioConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateStdioConnection(expected_generation, input) catch |err| return err;
     }
 
+    /// Which of a server write's fields are public text is MCP's; which
+    /// texts are credentials is the composition's.
     fn mcpPublicInputContainsSensitive(self: *const Runtime, input: anytype) bool {
-        if (self.containsKnownCredential(input.display_name) or self.containsKnownCredential(input.negotiation)) return true;
-        if (@hasField(@TypeOf(input), "command")) {
-            if (self.containsKnownCredential(input.command)) return true;
-            if (input.cwd) |cwd| if (self.containsKnownCredential(cwd)) return true;
-            for (input.arguments) |value| if (self.containsKnownCredential(value)) return true;
-            for (input.environment_names) |value| if (self.containsKnownCredential(value)) return true;
-        } else {
-            const private_endpoint = if (@hasField(@TypeOf(input), "sensitive_endpoint")) input.sensitive_endpoint else false;
-            if (!private_endpoint and self.containsKnownCredential(input.url)) return true;
-            if (@hasField(@TypeOf(input), "header_names")) {
-                for (input.header_names) |value| if (self.containsKnownCredential(value)) return true;
-            } else switch (input.client) {
-                .pre_registered => |client| if (self.containsKnownCredential(client.client_id) or self.containsKnownCredential(client.token_endpoint_auth_method)) return true,
-                .dynamic_registration => {},
-            }
-        }
-        return false;
+        return mcp_configuration.publicTextContains(input, .{ .context = self, .contains_fn = knownCredentialIn });
+    }
+
+    fn knownCredentialIn(context: *const anyopaque, value: []const u8) bool {
+        const self: *const Runtime = @ptrCast(@alignCast(context));
+        return self.containsKnownCredential(value);
     }
 
     /// Accepts the Host-owned copy of a manually entered secret forwarded by
@@ -7609,13 +7587,13 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.CaptureStaticSecretInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureStaticSecret(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureStaticSecret(expected_generation, input) catch |err| return err;
     }
 
     /// The same owned-copy boundary for a manually entered, pre-registered OAuth
@@ -7624,20 +7602,20 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.CaptureOauthClientSecretInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureOauthClientSecret(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureOauthClientSecret(expected_generation, input) catch |err| return err;
     }
 
-    pub fn captureMcpOauthResource(self: *Runtime, expected_generation: u64, input: mcp_configuration.CaptureOauthResourceInput) Error!mcp_configuration.CaptureOauthResourceResult {
+    pub fn captureMcpOauthResource(self: *Runtime, expected_generation: u64, input: mcp_configuration.CaptureOauthResourceInput) control_ports.McpManagementError!mcp_configuration.CaptureOauthResourceResult {
         defer std.crypto.secureZero(u8, input.resource);
         const runtime = if (self.mcp) |*value| value else return .{ .outcome = .rejected };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureOauthResource(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureOauthResource(expected_generation, input) catch |err| return err;
     }
 
     pub fn renameMcpServer(
@@ -7654,10 +7632,10 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.ApproveConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.approveConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.approveConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn setMcpServerEnabled(

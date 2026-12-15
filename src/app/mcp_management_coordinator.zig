@@ -2778,7 +2778,7 @@ test "MCP management reports apply preparation, probe and observation failures" 
         fn unavailable(_: ?*anyopaque, _: *agent.McpRuntimeInput) (agent.Error || std.mem.Allocator.Error)!agent.McpActivationOutcome {
             return .{ .unavailable = .invalid_catalog };
         }
-        fn observationUnavailable(_: *anyopaque, _: mcp_configuration.ProcessObservation) anyerror!bool {
+        fn observationUnavailable(_: *anyopaque, _: mcp_configuration.ProcessObservation) control_ports.McpManagementError!bool {
             return error.OutOfMemory;
         }
     };
