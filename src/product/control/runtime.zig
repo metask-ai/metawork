@@ -3302,7 +3302,7 @@ pub const Runtime = struct {
     }
 
     fn workspaceSkillCatalogAuthorized(workspace: product_workspace.Facts) bool {
-        return workspace.kind == .manual and workspace.visible and workspace.authorization == .available;
+        return workspace.directoryManageable();
     }
 
     fn skillBudgetAvailable(context: *anyopaque, reclaimable: usize) usize {
@@ -3533,8 +3533,7 @@ pub const Runtime = struct {
             .project => |project| {
                 const workspace = self.workspace.facts(project.workspace_id) orelse
                     return error.UnknownWorkspace;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 if (project.expected_workspace_epoch == 0 or
                     project.expected_workspace_epoch != workspace.epoch)
@@ -3834,7 +3833,7 @@ pub const Runtime = struct {
     pub fn workspaceDirectoryForOpen(self: *const Runtime, workspace_id: u64, expected_epoch: u64) Error![]const u8 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace = self.workspace.facts(workspace_id) orelse return error.UnknownWorkspace;
-        if (workspace.kind != .manual or !workspace.visible or workspace.authorization != .available or workspace.projection_redacted)
+        if (!workspace.directoryManageable() or workspace.projection_redacted)
             return error.WorkspaceUnavailable;
         if (workspace.epoch != expected_epoch) return error.WorkspaceEpochMismatch;
         return workspace.canonical_root;
@@ -4095,8 +4094,7 @@ pub const Runtime = struct {
         try self.task_runtime.appendTaskIds(allocator, &tasks);
         var workspaces: std.ArrayList(u64) = .empty;
         errdefer workspaces.deinit(allocator);
-        var index: usize = 0;
-        while (index < self.workspace.records.len) : (index += 1)
+        for (0..self.workspace.slotCount()) |index|
             if (self.workspace.factsAt(index)) |facts| try workspaces.append(allocator, facts.id);
         std.mem.sort(u64, tasks.items, {}, std.sort.asc(u64));
         std.mem.sort(u64, workspaces.items, {}, std.sort.asc(u64));
@@ -5350,8 +5348,7 @@ pub const Runtime = struct {
 
     fn validateProject(self: *const Runtime, project_id: ?u64) Error!void {
         const id = project_id orelse return;
-        const project = self.workspace.facts(id) orelse return error.ProjectUnavailable;
-        if (project.kind != .manual or !project.visible or !project.project_entry) return error.ProjectUnavailable;
+        if (!self.workspace.projectAvailable(id)) return error.ProjectUnavailable;
     }
 
     pub fn taskProjectId(self: *const Runtime, task_id: u64) Error!?u64 {
@@ -8079,8 +8076,7 @@ pub const Runtime = struct {
                     return error.UnknownWorkspace;
                 if (workspace.epoch != project.workspace_epoch)
                     return error.WorkspaceEpochMismatch;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 if (self.task_runtime.hasActiveOperation(project.workspace_id))
                     return error.TaskBusy;
@@ -8101,8 +8097,7 @@ pub const Runtime = struct {
                     return error.UnknownWorkspace;
                 if (workspace.epoch != project.workspace_epoch)
                     return error.WorkspaceEpochMismatch;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 try self.bindSkillWorkspace(project.workspace_id);
             },
@@ -8142,15 +8137,14 @@ pub const Runtime = struct {
     pub fn finalizeWorkspaceRemovalsNoFail(self: *Runtime) bool {
         var changed = false;
         for (0..self.workspace.slotCount()) |index| {
-            const workspace = self.workspace.factsAt(index) orelse continue;
-            if (!workspace.visible or workspace.authorization != .removing) continue;
-            const state: product_workspace.RemovalState = switch (self.task_runtime.workspaceRemovalState(workspace.id)) {
+            const id = self.workspace.removingAt(index) orelse continue;
+            const state: product_workspace.RemovalState = switch (self.task_runtime.workspaceRemovalState(id)) {
                 .close_failed => .close_failed,
                 .pending => .pending,
                 .ready => .ready,
             };
-            if (self.workspace.applyRemovalState(workspace.id, state)) {
-                const updated = self.workspace.facts(workspace.id) orelse unreachable;
+            if (self.workspace.applyRemovalState(id, state)) {
+                const updated = self.workspace.facts(id) orelse unreachable;
                 self.updateBoundSkillWorkspace(updated);
                 changed = true;
             }

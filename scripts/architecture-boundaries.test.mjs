@@ -2519,7 +2519,25 @@ test("Product Workspace owns the bounded registry without owning the shared comm
     control + read("src/product/control/files.zig"),
     /workspace\.filePreviewAuthorized/,
   );
-  assert.match(control, /workspace\.facts\(project\.workspace_id\)/);
+  // Workspace says which directory the user manages here and which
+  // Workspace a Task can be filed under (PR 6, S13); Control keeps no
+  // copy of either rule.
+  assert.match(
+    workspaceRuntime,
+    /pub fn directoryManageable\(fact: Facts\) bool/,
+  );
+  assert.match(
+    workspaceRuntime,
+    /pub fn projectAvailable\(self: \*const Runtime, id: u64\) bool/,
+  );
+  assert.match(control, /\.directoryManageable\(\)/);
+  assert.match(control, /workspace\.projectAvailable\(/);
+  assert.doesNotMatch(
+    control +
+      read("src/product/control/files.zig") +
+      read("src/product/control/task_driver.zig"),
+    /\.kind (?:==|!=) \.manual (?:and|or) !?\w+\.visible/,
+  );
   assert.match(control, /product_workspace\.copyProjections/);
   assert.match(control, /product_workspace\.writeProjectionList/);
   assert.doesNotMatch(

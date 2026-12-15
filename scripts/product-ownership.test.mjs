@@ -59,8 +59,9 @@ const RATCHET = {
   // PR 5 (S11): MCP decides whether a released installation was rejected,
   // so Control no longer reads its desired registry (43 -> 42).
   // PR 6 (S12): file readers ask Attachment for its file limit and store
-  // directory instead of reading its fields (42 -> 40).
-  controlInternalReads: 40,
+  // directory instead of reading its fields (42 -> 40). S13: Control
+  // counts Workspace slots through `slotCount` (40 -> 39).
+  controlInternalReads: 39,
   // G8: fields of the Control Runtime. Each is registered with its category
   // in src/product/control/ownership.zig (G6). PR 2a added the Task driver
   // (a component: its reentry tripwire and end-of-pass publication); PR 4
