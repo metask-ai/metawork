@@ -5684,7 +5684,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   white-space: nowrap;
 }
 
-.mcp-installation-card {
+.mcp-installation-card,
+.office-request-card {
   display: grid;
   gap: 10px;
   min-width: 0;
@@ -5692,6 +5693,40 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   padding: 12px;
   border: 1px solid var(--ui-border);
   border-radius: 10px;
+}
+
+/* Card typography (docs/ui-design.md §16.4): the title reads as a file
+   name, the phase as interface body text; buttons use the control size. */
+.mcp-installation-card > strong,
+.office-request-card > strong {
+  font-size: var(--text-reading);
+  font-weight: 500;
+}
+
+.mcp-installation-card > p,
+.office-request-card > p {
+  font-size: var(--text-body);
+}
+
+.office-request-card > .office-request-note,
+.office-request-card > .office-request-alert {
+  font-size: var(--text-label);
+}
+
+.office-request-card > .office-request-note {
+  color: var(--ui-content-muted);
+}
+
+.office-request-card > .office-request-progress {
+  color: var(--ui-content-muted);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.office-request-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .mcp-structured-command {

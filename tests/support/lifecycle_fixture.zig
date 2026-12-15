@@ -569,9 +569,9 @@ pub const FakeCore = struct {
     delivery_tool: ?wire.HostToolV1 = null,
     product_allowlist_seen: bool = false,
     last_allowed_tool_count: usize = 0,
-    last_allowed_tool_names: [16][32]u8 = [_][32]u8{.{0} ** 32} ** 16,
+    last_allowed_tool_names: [17][32]u8 = [_][32]u8{.{0} ** 32} ** 17,
     last_restored_allowed_tool_count: usize = 0,
-    last_restored_allowed_tool_names: [16][32]u8 = [_][32]u8{.{0} ** 32} ** 16,
+    last_restored_allowed_tool_names: [17][32]u8 = [_][32]u8{.{0} ** 32} ** 17,
     workspace_home_seen: bool = false,
     workspace_epoch_seen: bool = false,
     skill_session_bound: bool = false,
@@ -1190,7 +1190,7 @@ pub fn diagnostic(out: ?*wire.OwnedBytesV1) void {
 fn recordAllowedTools(
     host: *const wire.SessionHostConfigV1,
     count: *usize,
-    names: *[16][32]u8,
+    names: *[17][32]u8,
 ) void {
     const allowed_count: usize = @intCast(host.allowed_tool_count);
     count.* = allowed_count;
@@ -1226,10 +1226,10 @@ pub fn runtimeCreate(
             return wire.STATUS_INVALID_ARGUMENT;
     } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 6) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 6) config.?.host_tools.?[1] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 7) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 7) config.?.host_tools.?[1] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 6 and
+        config.?.host_tool_count == 7 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1258,17 +1258,15 @@ fn validHostBudget(optional: ?*const wire.DurableBudgetProfileV1) bool {
         std.mem.allEqual(u64, &budget.reserved, 0) and budget.soft_bytes < budget.hard_bytes;
 }
 
-/// A noninteractive Session allows the read-only Host tools; an interactive
-/// one routes every read, fetch and Host read to the callback instead.
+/// Every Session routes every read, fetch and Host read to the callback,
+/// and allows LoadOfficeDependencies, which only reports a state.
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
     if (rules.deny_count != 0) return false;
-    if (rules.allow_count == 2) {
-        return rules.allow != null and std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[1]) catch "", "ReadOffice") and
-            std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "ViewImage") and rules.ask_count == 0;
-    }
+    if (rules.allow_count != 1 or rules.allow == null or
+        !std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "LoadOfficeDependencies")) return false;
     const routed = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice" };
-    if (rules.allow_count != 0 or rules.ask_count < routed.len or rules.ask == null) return false;
+    if (rules.ask_count < routed.len or rules.ask == null) return false;
     for (routed, rules.ask.?[0..routed.len]) |name, view| {
         if (!std.mem.eql(u8, sdk.borrowedBytes(view) catch "", name)) return false;
     }
@@ -1413,7 +1411,8 @@ pub fn sessionCreate(
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 16 and
+                host.allowed_tool_count == 17 and
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadOfficeDependencies") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[11]) catch "", "DeliverFile") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[12]) catch "", "InstallMcpServer") and

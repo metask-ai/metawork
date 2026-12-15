@@ -106,6 +106,7 @@ pub const McpInstallationRequest = mcp_install.OwnedRequest;
 pub const McpInstallationResult = mcp_install.Result;
 pub const max_mcp_installation_bytes = mcp_install.max_bytes;
 pub const read_office = contract.read_office;
+pub const load_office_dependencies = contract.load_office_dependencies;
 pub const view_image = @import("agent_contract").view_image;
 pub const FileDeliveryInput = deliver_file.Input;
 pub const FileDeliveryInspection = deliver_file.Inspection;
@@ -2976,6 +2977,7 @@ pub const Session = struct {
             generate_video.Failure => generate_video.name,
             view_image.Failure, completion_failure => view_image.name,
             read_office.Failure => read_office.name,
+            load_office_dependencies.Failure => load_office_dependencies.name,
             deliver_file.Failure => deliver_file.name,
             std.meta.Tag(mcp_install.Result) => mcp_install.name,
             else => @compileError("unclassified host tool failure"),
@@ -2996,6 +2998,10 @@ pub const Session = struct {
             image_generation.OutputFailure.Code => switch (reason) {
                 .cancelled => .user,
                 .write_failed, .cleanup_incomplete => .environment,
+                .unavailable => .unknown,
+            },
+            load_office_dependencies.Failure => switch (reason) {
+                .cancelled => .user,
                 .unavailable => .unknown,
             },
             generate_video.Failure, view_image.Failure => reason.origin(),
@@ -3357,6 +3363,45 @@ pub const Session = struct {
             return .{ .failed = .cancelled };
         }
         return result;
+    }
+
+    /// LoadOfficeDependencies takes no argument: it answers what the Run's
+    /// Office effects froze when it started.
+    pub fn executeOfficeDependencies(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
+        const result = out orelse return wire.HOST_FATAL;
+        result.* = emptyOwnedBytes();
+        const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
+        defer self.releaseCoreCallback();
+        var arena = std.heap.ArenaAllocator.init(runtime.allocator);
+        defer arena.deinit();
+        const outcome = switch (self.performOfficeDependencies(arena.allocator())) {
+            .answer => |value| value,
+            .failed => |reason| return self.toolFailed(raw_run.?.run_id, reason),
+        };
+        const bytes = outcome.json(runtime.allocator) catch return wire.HOST_FATAL;
+        result.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+        return wire.HOST_OK;
+    }
+
+    fn performOfficeDependencies(self: *Session, arena: std.mem.Allocator) union(enum) { answer: load_office_dependencies.Outcome, failed: load_office_dependencies.Failure } {
+        self.lock();
+        if (self.state == .closed or self.state == .closing or self.termination_signal != null) {
+            self.unlock();
+            return .{ .failed = .cancelled };
+        }
+        const input = self.run_office orelse {
+            self.unlock();
+            return .{ .failed = .unavailable };
+        };
+        const load = input.dependencies_fn orelse {
+            self.unlock();
+            return .{ .failed = .unavailable };
+        };
+        // Only the Session supplies the Run's id.
+        const run_id = self.active_run_id;
+        self.unlock();
+        return if (load(input.context, arena, run_id)) |outcome| .{ .answer = outcome } else .{ .failed = .unavailable };
     }
 
     pub fn executeVision(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {

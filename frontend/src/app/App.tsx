@@ -115,6 +115,7 @@ import {
   useInbox,
 } from "../features/inbox/MessageInbox.tsx";
 import { McpRunInstallations } from "../features/mcp/McpRunInstallations.tsx";
+import { OfficeRunRequest } from "../features/office/OfficeRequestCard.tsx";
 import { AddProjectNotice } from "../features/workspaces/AddProjectNotice.tsx";
 import { ProjectHeading } from "../features/workspaces/ProjectHeading.tsx";
 import { TaskWorkspaceDirectory } from "../features/workspaces/TaskWorkspaceDirectory.tsx";
@@ -627,9 +628,12 @@ function AppContent() {
   );
   const installation = snapshot.mcpInstallation;
   const secretMaxBytes = snapshot.capabilities.mcpSecretMaxBytes;
+  // The Office card is the page's Task's, the only Task whose Runs show.
+  const officeComponent = snapshot.officeComponent;
+  const officeRequest = snapshot.taskPage?.officeRequest ?? null;
   const renderRunSupplement = useMemo(
     () =>
-      installation.operations.length || installation.notice
+      installation.operations.length || installation.notice || officeRequest
         ? ({
             taskId,
             runId,
@@ -639,16 +643,25 @@ function AppContent() {
             runId: string;
             disabled: boolean;
           }) => (
-            <McpRunInstallations
-              installation={installation}
-              taskId={taskId}
-              runId={runId}
-              disabled={disabled}
-              secretMaxBytes={secretMaxBytes}
-            />
+            <>
+              <McpRunInstallations
+                installation={installation}
+                taskId={taskId}
+                runId={runId}
+                disabled={disabled}
+                secretMaxBytes={secretMaxBytes}
+              />
+              <OfficeRunRequest
+                component={officeComponent}
+                request={officeRequest}
+                taskId={taskId}
+                runId={runId}
+                disabled={disabled}
+              />
+            </>
           )
         : undefined,
-    [installation, secretMaxBytes],
+    [installation, secretMaxBytes, officeComponent, officeRequest],
   );
 
   const snapshotLoaded = appState.snapshotReceivedAt !== null;

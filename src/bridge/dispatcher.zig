@@ -706,6 +706,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_skill, .function = retrySkill },
             .{ .name = commands.skill_detail, .function = skillDetail },
             .{ .name = commands.mcp_cancel_installation, .function = cancelMcpInstallation },
+            .{ .name = commands.office_answer_request, .function = answerOfficeRequest },
             .{ .name = commands.mcp_create_stdio_server, .function = createMcpStdioServer },
             .{ .name = commands.mcp_create_http_server, .function = createMcpHttpServer },
             .{ .name = commands.mcp_update_stdio_connection, .function = updateMcpStdioConnection },
@@ -5607,6 +5608,27 @@ pub const Dispatcher = struct {
         const revision = try handlers.parseWireId(parsed.value.installationRevision);
         const control = try self.requireProductControl();
         return self.finishMcpMutation(control, output, try control.cancelMcpInstallation(parsed.value.serverId, revision));
+    }
+
+    /// The Office card's answer. The continuation's sentence is the
+    /// Renderer's, in the interface language; the Host checks it as a sent
+    /// message, never its words.
+    fn answerOfficeRequest(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
+        var parsed = try handlers.parsePayload(handlers.OfficeAnswerRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        const run_id = try handlers.parseWireId(parsed.value.runId);
+        const action = std.meta.stringToEnum(product_control.Runtime.OfficeAction, parsed.value.action) orelse return error.InvalidBridgePayload;
+        if (task_id == 0 or run_id == 0 or (action == .@"continue") != (parsed.value.text != null)) return error.InvalidBridgePayload;
+        if (parsed.value.text) |text| if (text.len == 0 or text.len > 1024) return error.InvalidBridgePayload;
+        const accepted = try (try self.requireProductControl()).answerOfficeRequest(task_id, run_id, parsed.value.revision, action, parsed.value.text);
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"accepted\":{}}}", .{accepted});
     }
 
     fn createMcpStdioServer(
@@ -12203,6 +12225,83 @@ test "Workspace opening and removal Bridge validate authority and preserve files
     try tmp.dir.deleteTree(std.testing.io, "project");
     const missing = "{\"id\":\"remove\",\"command\":\"metawork.workspaces.remove\",\"payload\":{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"3\"}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(missing, source, &output), accepted) != null);
+}
+
+test "the Office card's answer decodes the Renderer's exact payload and reaches Product Control" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, output: []u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"office\",\"command\":\"{s}\",\"payload\":{s}}}", .{ commands.office_answer_request, payload }) catch unreachable;
+            return n.dispatch(request, source, output);
+        }
+        fn contains(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    };
+    fixture.fake_core.reset();
+    const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        fixture.shutdownTestComposition(runtime) catch unreachable;
+        fixture.deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
+    defer control.deinit();
+    try fixture.installProductControlExecution(&control);
+    const task_id = try control.createTask(fixture.productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .random_fn = Host.random,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    var output: [4096]u8 = undefined;
+    var buffer: [512]u8 = undefined;
+    // The payload exactly as services/requests/office.ts sends it (pinned
+    // there by scripts/office-request.test.mjs).
+    const install = try std.fmt.bufPrint(&buffer, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null}}", .{task_id});
+    // Before the window connects nothing reaches Control.
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, install), "handler_failed"));
+    _ = native.dispatch("{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &output);
+    // Decoded and answered by Control: no request stands, so not accepted.
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, install), "{\"accepted\":false}"));
+    var continuation: [512]u8 = undefined;
+    const proceed = try std.fmt.bufPrint(&continuation, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":\"I approved the Office component download. Continue the Office task.\"}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, proceed), "{\"accepted\":false}"));
+    for ([_][]const u8{
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"reinstall\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":\"go\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":\"\"}",
+        "{\"taskId\":\"0\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null,\"operationId\":\"x\"}",
+    }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, invalid), "handler_failed"));
 }
 
 test "Task and project pin Bridge receipts follow the Product owner" {

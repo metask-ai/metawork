@@ -8,6 +8,7 @@ const log = @import("metawork_log_contract");
 const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const run_logging = @import("run_logging.zig");
+const office_request = @import("office_request.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const EditError = runtime.EditError;
@@ -131,6 +132,9 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     self.pending_input_bytes += payload.bytes.len;
     if (task.deletion == .failed) task.deletion = .idle;
     task.durable.recent_order = self.takeRecentOrder();
+    // The user went on with a message: an Office card waiting for an
+    // answer goes, also when the message joins the Run in flight.
+    office_request.withdraw(task);
     return submission;
 }
 
@@ -1295,7 +1299,7 @@ pub fn markInputTransferred(self: *Runtime, task_id: u64, source_id: u64, target
 // ---------------------------------------------------------------- commands
 
 /// Which command a message came in through, as `input.rejected` logs it.
-pub const InputCommand = enum { send, edit, retry };
+pub const InputCommand = enum { send, edit, retry, office_continue };
 
 fn logInputRejected(self: *Runtime, task_id: u64, action: InputCommand, reason: SendInputReason, cause: ?anyerror) void {
     const sink = self.log_sink orelse return;

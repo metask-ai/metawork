@@ -518,6 +518,9 @@ pub const McpAllowedTools = struct {
     toolNames: []const []const u8,
 };
 pub const McpInstallationIdentity = struct { serverId: []const u8, installationRevision: []const u8 };
+/// The user's answer on a Task's Office card. `revision` is the component
+/// revision the card showed; `text` comes only with `continue`.
+pub const OfficeAnswerRequest = struct { taskId: []const u8, runId: []const u8, revision: u32, action: []const u8, text: ?[]const u8 };
 pub const McpServerIdentity = struct {
     expectedDesiredGeneration: []const u8,
     serverId: []const u8,

@@ -143,6 +143,12 @@ import {
   type McpInstallation,
   mcpInstallationPhases,
   mcpInstallationFailures,
+  type OfficeAnswerResult,
+  type OfficeComponentView,
+  type OfficeRequestView,
+  officeComponentActions,
+  officeComponentFailures,
+  officeComponentPhases,
   type McpAuthorizationResult,
   type McpAuthorizationCancelResult,
   type McpRefreshResult,
@@ -6844,6 +6850,7 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     "metaskStopTargets",
     "automaticWorkspaceRoot",
     "mcpInstallation",
+    "officeComponent",
   ]);
   const metaskStopTargets = root.metaskStopTargets;
   if (
@@ -7277,6 +7284,7 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
       "nextBeforeRunId",
       "runManifest",
       "task",
+      "officeRequest",
     ]);
     const beforeRunId =
       page.beforeRunId === null
@@ -7320,7 +7328,20 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
         !runManifest.some((run) => BigInt(run.id) < BigInt(nextBeforeRunId)))
     )
       fail("$.taskPage", "invalid next cursor");
-    taskPage = { beforeRunId, nextBeforeRunId, runManifest, task };
+    const officeRequest =
+      page.officeRequest === null
+        ? null
+        : decodeOfficeRequest(page.officeRequest, "$.taskPage.officeRequest");
+    // The card's Run is the Task's latest.
+    if (officeRequest && runManifest.at(-1)?.id !== officeRequest.runId)
+      fail("$.taskPage.officeRequest", "not the Task's latest Run");
+    taskPage = {
+      beforeRunId,
+      nextBeforeRunId,
+      runManifest,
+      task,
+      officeRequest,
+    };
   }
   if (scope.taskId === null && taskPage !== null)
     fail("$.taskPage", "unsolicited Task page");
@@ -7602,6 +7623,10 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     mcpInstallation: decodeMcpInstallation(
       root.mcpInstallation,
       "$.context.mcpInstallation",
+    ),
+    officeComponent: decodeOfficeComponent(
+      root.officeComponent,
+      "$.context.officeComponent",
     ),
     skillManagement,
     mcp,
@@ -8132,6 +8157,100 @@ function decodeMcpAuthorizationFailure(
     ),
   };
 }
+export function decodeOfficeComponent(
+  value: unknown,
+  path = "$",
+): OfficeComponentView {
+  const item = object(value, path, [
+    "phase",
+    "reason",
+    "revision",
+    "version",
+    "python",
+    "bytes",
+    "installedBytes",
+    "received",
+    "cancelledStage",
+    "actions",
+  ]);
+  const phase = enumValue(item.phase, `${path}.phase`, officeComponentPhases);
+  const cancelledStage =
+    item.cancelledStage === null
+      ? null
+      : enumValue(item.cancelledStage, `${path}.cancelledStage`, [
+          "downloading",
+          "verifying",
+          "installing",
+        ] as const);
+  if (cancelledStage !== null && phase !== "cancelled")
+    fail(`${path}.cancelledStage`, "a stage without a cancellation");
+  const reason =
+    item.reason === null
+      ? null
+      : enumValue(item.reason, `${path}.reason`, officeComponentFailures);
+  if (reason !== null && phase !== "failed" && phase !== "repair_required")
+    fail(`${path}.reason`, "a reason without a failure");
+  const revision = item.revision;
+  if (
+    typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    revision > 0xffffffff
+  )
+    fail(`${path}.revision`, "must be a u32");
+  const actions = arrayValue(item.actions, `${path}.actions`, (entry, at) =>
+    enumValue(entry, at, officeComponentActions),
+  );
+  if (new Set(actions).size !== actions.length)
+    fail(`${path}.actions`, "duplicate action");
+  return {
+    phase,
+    reason,
+    revision,
+    version: stringValue(item.version, `${path}.version`),
+    python: stringValue(item.python, `${path}.python`),
+    bytes: decimalString(item.bytes, `${path}.bytes`),
+    installedBytes: decimalString(
+      item.installedBytes,
+      `${path}.installedBytes`,
+    ),
+    received: decimalString(item.received, `${path}.received`),
+    cancelledStage,
+    actions,
+  };
+}
+
+function decodeOfficeRequest(value: unknown, path: string): OfficeRequestView {
+  const item = object(value, path, [
+    "runId",
+    "canDecline",
+    "canContinue",
+    "continueBlocker",
+  ]);
+  const canContinue = booleanValue(item.canContinue, `${path}.canContinue`);
+  const continueBlocker =
+    item.continueBlocker === null
+      ? null
+      : enumValue(
+          item.continueBlocker,
+          `${path}.continueBlocker`,
+          sendInputReasons,
+        );
+  if (canContinue && continueBlocker !== null)
+    fail(path, "a blocked continuation offered");
+  return {
+    runId: positiveU64WireId(item.runId, `${path}.runId`),
+    canDecline: booleanValue(item.canDecline, `${path}.canDecline`),
+    canContinue,
+    continueBlocker,
+  };
+}
+
+export function decodeOfficeAnswerResult(value: unknown): OfficeAnswerResult {
+  const item = object(value, "$", ["accepted"]);
+  return { accepted: booleanValue(item.accepted, "$.accepted") };
+}
+
 export function decodeMcpInstallation(
   value: unknown,
   path = "$",

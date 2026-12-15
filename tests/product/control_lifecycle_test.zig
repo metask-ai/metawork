@@ -1647,9 +1647,7 @@ test "the reviewer never denies: a step it would refuse goes to a person with it
         view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
         try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewState\":\"needs_user\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
-        fake_core.lock();
-        try std.testing.expectEqual(@as(usize, 0), fake_core.ui_answered_callbacks);
-        fake_core.unlock();
+        try std.testing.expectEqual(@as(usize, 0), uiAnsweredCallbacks());
         // The same judgement refuses a remembered allow, however it arrives.
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
@@ -1679,9 +1677,11 @@ test "the reviewer never denies: a step it would refuse goes to a person with it
         try std.testing.expect(product_task.history.validateCandidate(&scratch.state, scenario.control.taskPersistenceLimits()) == null);
         try std.testing.expectEqual(1, records.count);
         try records.expect(0, .@"permission.review_finished", .info, .{ .outcome = "deny", .cause = "reviewer_concern", .origin = null, .sub_reason = null, .tool_namespace = "builtin" });
-        fake_core.lock();
-        try std.testing.expectEqual(@as(usize, 1), fake_core.ui_answered_callbacks);
-        fake_core.unlock();
+        // Core takes the answer on its own thread, after `respondUi` has
+        // returned: it counts the callback, then decodes the answer and
+        // reports its provenance, which wakes Control.
+        try waitPermissionAnswers(&scenario.control, 1);
+        try std.testing.expectEqual(@as(usize, 1), uiAnsweredCallbacks());
     };
 }
 
@@ -2443,6 +2443,15 @@ fn lastPermissionAnswer() ?fixture.sdk.protocol.PermissionChoice {
     fake_core.lock();
     defer fake_core.unlock();
     return fake_core.last_permission_choice;
+}
+
+/// Read under the fixture Core's lock and asserted after it is released. An
+/// assertion that fails while holding the lock leaves Core's thread blocked
+/// on it, and the cleanup that waits for that thread never returns.
+fn uiAnsweredCallbacks() usize {
+    fake_core.lock();
+    defer fake_core.unlock();
+    return fake_core.ui_answered_callbacks;
 }
 
 test "a routine read is answered at adoption with no card and no record" {
@@ -5947,10 +5956,10 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 16), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 17), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
-    for (restored_tools) |name| {
-        if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), "ViewImage")) break;
+    for ([_][]const u8{ "ViewImage", "LoadOfficeDependencies" }) |expected| for (restored_tools) |name| {
+        if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), expected)) break;
     } else return error.TestExpectedEqual;
 
     _ = try runPreparedTask(&restored, task_id, .{ .text = "continue after restart" });
@@ -17358,9 +17367,7 @@ test "each step a reviewer would deny in one Run reaches the person in turn, wit
         try std.testing.expectEqualStrings("This effect needs confirmation.", record.review.?.reasonText().?);
     }
     try std.testing.expectEqual(@as(u32, 0), task_state.findRun(task.durable.runs, run_id).?.permission_auto_allowed);
-    fake_core.lock();
-    try std.testing.expectEqual(answers.len, fake_core.ui_answered_callbacks);
-    fake_core.unlock();
+    try std.testing.expectEqual(answers.len, uiAnsweredCallbacks());
     try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(task_id));
 }
 
