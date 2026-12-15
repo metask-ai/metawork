@@ -110,6 +110,21 @@ test "attachment decode hands Product upright pixels for every Exif orientation 
     const png = try encode.encode(a, image, .{ .png = .{} });
     defer a.free(png);
 
+    // Whether this system decodes each format at all, from the same image
+    // without any orientation. Diagnostic only: it decides nothing.
+    for (std.enums.values(Format)) |format| {
+        const plain: []const u8 = switch (format) {
+            .jpeg => jpeg,
+            .png => png,
+            .webp => plain_webp,
+        };
+        var buffer: [width * height * 4]u8 = undefined;
+        if (app.testDecodeAttachmentImage(std.testing.io, services, plain, &buffer, width * height)) |size|
+            std.debug.print("{s} {s} without orientation decodes to {d}x{d}\n", .{ @tagName(builtin.os.tag), @tagName(format), size.width, size.height })
+        else |err|
+            std.debug.print("{s} {s} without orientation does not decode: {s}\n", .{ @tagName(builtin.os.tag), @tagName(format), @errorName(err) });
+    }
+
     for (std.enums.values(Format)) |format| for (1..9) |raw| {
         const orientation: u8 = @intCast(raw);
         const file = switch (format) {
@@ -119,7 +134,10 @@ test "attachment decode hands Product upright pixels for every Exif orientation 
         };
         defer a.free(file);
         var buffer: [width * height * 4]u8 = undefined;
-        const size = try app.testDecodeAttachmentImage(std.testing.io, services, file, &buffer, width * height);
+        const size = app.testDecodeAttachmentImage(std.testing.io, services, file, &buffer, width * height) catch |err| {
+            std.debug.print("{s} {s} orientation {d}: decode failed: {s}\n", .{ @tagName(builtin.os.tag), @tagName(format), orientation, @errorName(err) });
+            return err;
+        };
         const applied: u8 = if (format == .png and builtin.os.tag == .windows) 1 else orientation;
         const expected: pixels.Size = if (applied >= 5) .{ .width = height, .height = width } else .{ .width = width, .height = height };
         if (!std.meta.eql(expected, size)) {
