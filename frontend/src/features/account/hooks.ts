@@ -344,7 +344,7 @@ export function useAccountCommands(
 }
 
 /** The SDK updater's requests: the narrow port this feature uses. */
-type UpdateHost = Pick<BridgeClient, "updates" | "available">;
+type UpdateHost = Pick<BridgeClient, "updates">;
 
 /**
  * The updater as the account menu, About and Settings show it: the SDK's
@@ -387,7 +387,10 @@ export function useUpdates(): Updates {
   );
 
   useEffect(() => {
-    if (!client.available()) return;
+    // Without a Native bridge (a browser preview, a test without one) there
+    // is no updater: nothing is subscribed or read, and the status stays
+    // null, which shows no update section.
+    if (!client.updates.available()) return;
     let live = true;
     const stop = client.updates.onStatus(
       (next) => {

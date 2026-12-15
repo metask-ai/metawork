@@ -9,6 +9,11 @@ import {
 type SdkInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
 /** Subscribes to the SDK's raw `updates:status` event. */
 type StatusEvents = (consume: (text: unknown) => void) => () => void;
+/**
+ * The subscription to that event on the Native bridge, or null where the
+ * page has none (a browser preview, a test without one).
+ */
+type StatusSource = () => StatusEvents | null;
 
 /**
  * The Native SDK updater's requests (`native-sdk.updates.*`), which the SDK
@@ -20,10 +25,17 @@ type StatusEvents = (consume: (text: unknown) => void) => () => void;
  */
 export class UpdateRequests {
   readonly #invoke: SdkInvoke;
-  readonly #events: StatusEvents;
-  constructor(invoke: SdkInvoke, events: StatusEvents) {
+  readonly #source: StatusSource;
+  constructor(invoke: SdkInvoke, source: StatusSource) {
     this.#invoke = invoke;
-    this.#events = events;
+    this.#source = source;
+  }
+  /**
+   * Whether a Native bridge carries the updater here. Without one the page
+   * neither subscribes nor reads a status: it has no updater to show.
+   */
+  available() {
+    return this.#source() !== null;
   }
   async status(): Promise<UpdateStatus> {
     return decodeUpdateStatus(
@@ -51,7 +63,9 @@ export class UpdateRequests {
     consume: (status: UpdateStatus) => void,
     reject: (error: unknown) => void,
   ) {
-    return this.#events((text) => {
+    const events = this.#source();
+    if (events === null) return () => {};
+    return events((text) => {
       let status: UpdateStatus;
       try {
         status = decodeUpdateStatus(text);

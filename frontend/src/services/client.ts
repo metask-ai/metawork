@@ -201,7 +201,12 @@ export class BridgeClient {
   /** The Native SDK updater's requests and status event. */
   readonly updates = new UpdateRequests(
     (command, payload) => this.invoke(command, payload),
-    (consume) => this.bridge().on<unknown>("updates:status", consume),
+    () => {
+      const bridge = this.bridgeOverride ?? window.zero;
+      return bridge
+        ? (consume) => bridge.on<unknown>("updates:status", consume)
+        : null;
+    },
   );
   /** The `metawork.scheduledTasks` requests. */
   readonly scheduledTasks = new ScheduledTaskRequests((command, payload) =>
