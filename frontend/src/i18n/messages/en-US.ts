@@ -2015,6 +2015,14 @@ export const enUS = {
     "The system has not verified the command’s full effects.",
   "approval.command_unavailable":
     "The command is unavailable. Open Request information to review its arguments.",
+  "approval.command_expand": "Show full command",
+  "approval.command_collapse": "Show less",
+  "approval.once_only.runs_code":
+    "This command runs code from a script or file, so it can only be allowed once.",
+  "approval.once_only.reviewer_denied":
+    "Automatic review judged that this step should not run, so you can only decide on it this once.",
+  "approval.once_only.hidden_content":
+    "This card can’t show everything in the request, so it can only be allowed once.",
   "approval.full_request": "Request information",
   "approval.hide_request": "Hide request information",
   "approval.handoff.rejection_limit":

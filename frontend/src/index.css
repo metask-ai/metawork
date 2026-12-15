@@ -7555,19 +7555,65 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   overflow-wrap: anywhere;
 }
 
-.approval-purpose,
 .approval-concern {
   color: var(--ui-content-primary);
   font-size: var(--text-control);
   font-weight: 400;
 }
 
-.approval-purpose > span,
+/* The Agent's own words come after the command: secondary, not the request. */
+.approval-purpose,
 .approval-concern > span,
 .approval-target,
-.approval-unavailable {
+.approval-unavailable,
+.approval-once-only {
   color: var(--ui-content-muted);
   font-size: var(--text-label);
+}
+
+.approval-once-only {
+  margin: 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.approval-command {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.approval-command > .code-block-preview {
+  justify-self: stretch;
+}
+
+.approval-panel .approval-command .code-block-preview {
+  padding: 10px 12px;
+  background: var(--ui-surface-panel-2);
+  color: var(--ui-content-primary);
+  font-size: var(--text-label);
+  font-weight: 400;
+  line-height: 1.65;
+}
+
+.approval-command-toggle {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-content-muted);
+  font-family: inherit;
+  font-size: var(--text-label);
+  cursor: pointer;
+}
+
+.approval-command-toggle:hover {
+  color: var(--ui-content-primary);
+  text-decoration: underline;
 }
 
 .approval-details-toggle {
@@ -7711,6 +7757,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .approval-frame[data-layout="vertical"] .approval-target,
 .approval-frame[data-layout="vertical"] .approval-concern,
 .approval-frame[data-layout="vertical"] .approval-unavailable,
+.approval-frame[data-layout="vertical"] .approval-once-only,
 .approval-frame[data-layout="vertical"] .approval-session-scope {
   text-align: center;
 }

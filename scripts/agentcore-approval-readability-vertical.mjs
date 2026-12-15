@@ -271,7 +271,7 @@ export async function runApprovalReadabilityVertical({
         for(let item=element;item;item=item.parentElement) layers.push(color(getComputedStyle(item).backgroundColor));
         return layers.reverse().reduce((base,layer) => base.map((value,index) => layer[index]*layer[3]+value*(1-layer[3])), [255,255,255]);
       };
-      const appearance = [...card.querySelectorAll('h3,.approval-purpose,.approval-purpose span,.approval-target,.approval-concern,.approval-concern span,.approval-unavailable,.approval-session-scope,.approval-actions button')]
+      const appearance = [...card.querySelectorAll('h3,.approval-purpose,.approval-purpose span,.approval-target,.approval-concern,.approval-concern span,.approval-unavailable,.approval-once-only,.approval-command-toggle,.approval-session-scope,.approval-actions button')]
         .filter(item => item.textContent.trim() && item.getClientRects().length)
         .map(item => ({label:item.textContent.slice(0,80),foreground:color(getComputedStyle(item).color),background:background(item)}));
       return { title: card.querySelector('h3').textContent, text: card.textContent,
@@ -305,11 +305,17 @@ export async function runApprovalReadabilityVertical({
     assert.equal(view.pageWidth, width);
     assert.equal(view.reducedMotion, true);
     assert.equal(view.fieldCount, 0);
-    assert.ok(view.mainRows <= (!expected.manual ? 5 : 4));
+    // The command and the reason a card allows only once take a row each.
+    assert.ok(view.mainRows <= (!expected.manual ? 7 : 6));
     assert.equal(view.collapsed, true);
-    assert.equal(view.visibleCode, null);
+    // The command is on the card; a long one shows its first part.
+    if (expected.command)
+      assert.ok(
+        view.visibleCode !== null &&
+          expected.command.startsWith(view.visibleCode.replace(/ …$/, "")),
+      );
+    else assert.equal(view.visibleCode, null);
     assert.ok(!view.text.includes(task.pendingUi.args));
-    if (expected.command) assert.ok(!view.text.includes(expected.command));
     assert.ok(["compact", "vertical"].includes(view.layout));
     const labels = {
       allow_once: "approval.allow_once",
@@ -417,7 +423,6 @@ export async function runApprovalReadabilityVertical({
         `document.querySelector(${JSON.stringify(selector + " .approval-request-details")}).textContent`,
       );
       assert.ok(expanded.includes(task.pendingUi.args));
-      if (expected.command) assert.ok(expanded.includes(expected.command));
       if (expected.manual)
         assert.ok(expanded.includes(translate(locale, "approval.manual_mode")));
       if (expected.tool !== "Write")

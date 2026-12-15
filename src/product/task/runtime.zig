@@ -6387,7 +6387,7 @@ fn writePendingUiProjection(
         .{
             .previous_policy = run.prior_policy_request_id == pending.request_id,
             .remember = scope == .core,
-            .remember_allow = rememberAllowAvailable(
+            .remember_allow = judgeRememberAllow(
                 runtime.allocator,
                 text_projection,
                 parsed.value(),
@@ -7455,7 +7455,7 @@ const prepareUiRecord = task_permission.prepareUiRecord;
 
 pub const rememberAvailable = task_permission.rememberAvailable;
 
-pub const rememberAllowAvailable = task_permission.rememberAllowAvailable;
+pub const judgeRememberAllow = task_permission.judgeRememberAllow;
 
 const decodedTextHidden = task_permission.decodedTextHidden;
 
@@ -11064,20 +11064,23 @@ test "a remembered allow is offered only for what the card can state, judged wit
         .write_json_output_fn = Known.output,
         .write_json_parts_fn = Known.parts,
     };
-    const Case = struct { tool: []const u8, arguments: []const u8, allow: bool };
+    const Case = struct { tool: []const u8, arguments: []const u8, allow: task_view.RememberAllow };
     for ([_]Case{
-        .{ .tool = "Bash", .arguments = "{\"command\":\"git status\"}", .allow = true },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"git status\"}", .allow = .available },
         // No command string runs nothing: Core refuses it.
-        .{ .tool = "Bash", .arguments = "{}", .allow = true },
-        .{ .tool = "Bash", .arguments = "{\"command\":\"python build.py\"}", .allow = false },
-        // Arguments that do not decode cannot be stated.
-        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\",\"command\":\"ls\"}", .allow = false },
-        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\"", .allow = false },
+        .{ .tool = "Bash", .arguments = "{}", .allow = .available },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"python build.py\"}", .allow = .runs_code },
+        // Arguments that do not decode cannot be stated, and the card says
+        // no reason for it.
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\",\"command\":\"ls\"}", .allow = .unstated },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls\"", .allow = .unstated },
         // A credential the projection knows, as sent or once decoded.
-        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known-secret\"}", .allow = false },
-        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known\\u002dsecret\"}", .allow = false },
-        .{ .tool = "query", .arguments = "{\"filter\":{\"k\\u006eown-secret\":1}}", .allow = false },
-        .{ .tool = "query", .arguments = "{\"filter\":{\"name\":\"plain\"}}", .allow = true },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known-secret\"}", .allow = .hidden_content },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"echo known\\u002dsecret\"}", .allow = .hidden_content },
+        // Hidden text comes before what the command runs.
+        .{ .tool = "Bash", .arguments = "{\"command\":\"python known-secret.py\"}", .allow = .hidden_content },
+        .{ .tool = "query", .arguments = "{\"filter\":{\"k\\u006eown-secret\":1}}", .allow = .hidden_content },
+        .{ .tool = "query", .arguments = "{\"filter\":{\"name\":\"plain\"}}", .allow = .available },
     }) |case| {
         const request: agent.PermissionRequest = .{
             .type = "permission",
@@ -11093,12 +11096,13 @@ test "a remembered allow is offered only for what the card can state, judged wit
             .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session },
             .candidate = .{ .rule_id = "2" ** 64, .scope = .exact_arguments, .target = null },
         };
-        std.testing.expectEqual(case.allow, try rememberAllowAvailable(std.testing.allocator, text, request, false)) catch |err| {
+        std.testing.expectEqual(case.allow, try judgeRememberAllow(std.testing.allocator, text, request, false)) catch |err| {
             std.debug.print("remember allow for {s} {s}\n", .{ case.tool, case.arguments });
             return err;
         };
-        // A request the reviewer judged a deny is never remembered as allowed.
-        try std.testing.expect(!try rememberAllowAvailable(std.testing.allocator, text, request, true));
+        // A request the reviewer judged a deny is never remembered as
+        // allowed, and that is the reason the card states.
+        try std.testing.expectEqual(task_view.RememberAllow.reviewer_denied, try judgeRememberAllow(std.testing.allocator, text, request, true));
     }
 }
 

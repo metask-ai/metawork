@@ -845,6 +845,23 @@ fn writeFileChanges(
     writer.writeAll("]}") catch return error.SnapshotTooLarge;
 }
 
+/// Whether a card may offer to remember an allow (the Task runtime's
+/// `judgeRememberAllow`), and when not, why. A card that would otherwise
+/// offer it states the reason as `onceOnly`.
+pub const RememberAllow = enum {
+    available,
+    /// The reviewer judged the request a deny before handing it to a person.
+    reviewer_denied,
+    /// The card hides part of the request: a credential MetaWork knows, or
+    /// text deeper than the reviewer reads.
+    hidden_content,
+    /// A command that runs code from a file or from its own text.
+    runs_code,
+    /// Refused with no reason the card states: arguments that do not
+    /// decode, or no judgement made.
+    unstated,
+};
+
 /// Product's facts about one pending request's choices.
 pub const PendingUiChoices = struct {
     /// Raised under the approval policy the Task has since left.
@@ -857,10 +874,11 @@ pub const PendingUiChoices = struct {
     /// sensitive place, a fetch's host). The remembered allow is offered,
     /// whatever Core offered; Core is answered once.
     scope: ?permission_decision.Remember = null,
-    /// A remembered allow may be offered: the Task runtime's
-    /// `rememberAllowAvailable`, judged with this same projection. False,
-    /// the default, offers nothing to remember.
-    remember_allow: bool = false,
+    /// Whether a remembered allow may be offered: the Task runtime's
+    /// `judgeRememberAllow`, judged with this same projection. Anything but
+    /// `.available`, the default `.unstated` included, offers nothing to
+    /// remember.
+    remember_allow: RememberAllow = .unstated,
     /// The path a `sensitive_read` scope covers, as the OS names it.
     scope_target: ?[]const u8 = null,
     /// Why MetaWork left the request to a person, when it knows.
@@ -897,8 +915,8 @@ pub fn writePendingUi(
         null;
     const redacted = text.containsSensitive(permission.tool.name) or
         text.containsSensitive(permission.arguments_json) or target_sensitive or presentation_redacted;
-    // Whatever the card hides, `rememberAllowAvailable` already counted.
-    const allow_remembered = choices.remember_allow;
+    // Whatever the card hides, `judgeRememberAllow` already counted.
+    const allow_remembered = choices.remember_allow == .available;
     writer.print("{{\"requestId\":\"{d}\",\"runId\":\"{d}\",\"order\":\"{d}\",\"redacted\":{},", .{
         request_id,
         run_id,
@@ -925,6 +943,21 @@ pub fn writePendingUi(
     // model to stop says so in the conversation. Product still accepts one
     // (`prepareUiRecord`), and keeps the denials already remembered.
     const offer_own_scope = own_scope and allow_remembered;
+    // A card that would offer to remember an allow but for the judgement says
+    // why it allows only once, when it does allow once. Core's candidate
+    // counts here even when the card hides its target: that is the
+    // judgement's `hidden_content`.
+    const offers = struct {
+        fn choice(responses: []const agent.PermissionChoice, wanted: agent.PermissionChoice) bool {
+            return std.mem.indexOfScalar(agent.PermissionChoice, responses, wanted) != null;
+        }
+    }.choice;
+    const allow_rememberable = offers(permission.responses, .allow_once) and (own_scope or
+        (!previous_policy and choices.remember and permission.candidate != null and offers(permission.responses, .allow_session)));
+    const once_only: ?RememberAllow = if (allow_rememberable) switch (choices.remember_allow) {
+        .reviewer_denied, .hidden_content, .runs_code => choices.remember_allow,
+        .available, .unstated => null,
+    } else null;
     for (permission.responses) |choice| {
         if (choice == .deny_tool or choice == .allow_tool or choice == .deny_session) continue;
         if (choice == .allow_session and
@@ -973,6 +1006,11 @@ pub fn writePendingUi(
             writer.writeByte('}') catch return error.SnapshotTooLarge;
         },
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"onceOnly\":") catch return error.SnapshotTooLarge;
+    if (once_only) |value|
+        writer.print("\"{s}\"", .{@tagName(value)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
     if (choices.reason) |reason| switch (reason) {
         .sensitive_location => |place| writer.print("{{\"kind\":\"sensitive_location\",\"place\":\"{s}\"}}", .{@tagName(place)}) catch return error.SnapshotTooLarge,
@@ -2628,7 +2666,7 @@ test "a sensitive read MetaWork leaves to a person matches the independent Rende
     var storage: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
     try writePendingUi(&writer, text, 4, 7, 3, request, .{
-        .remember_allow = true,
+        .remember_allow = .available,
         .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
         .scope_target = "C:/Users/me/.ssh/config",
         .reason = .{ .sensitive_location = .ssh },
@@ -2644,14 +2682,23 @@ test "a sensitive read MetaWork leaves to a person matches the independent Rende
         .scope_target = "C:/Users/me/.ssh/config",
     });
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"onceOnly\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "deny_session") == null);
+    // A scope of its own the judgement refused says why.
+    writer = std.Io.Writer.fixed(&storage);
+    try writePendingUi(&writer, text, 4, 7, 3, request, .{
+        .remember_allow = .reviewer_denied,
+        .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
+        .scope_target = "C:/Users/me/.ssh/config",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"onceOnly\":\"reviewer_denied\"") != null);
 
     // Without a scope of its own, Core's choices stand and nothing is remembered.
     writer = std.Io.Writer.fixed(&storage);
     try writePendingUi(&writer, text, 4, 7, 3, request, .{ .remember = false, .reason = .unverifiable_path });
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"reason\":{\"kind\":\"unverifiable_path\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"onceOnly\":null,\"reason\":{\"kind\":\"unverifiable_path\"}") != null);
 }
 
 test "a multimodal input with a selected Skill matches the independent Renderer fixture" {

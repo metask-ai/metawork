@@ -342,6 +342,8 @@ const Rig = struct {
             std.debug.print("review handoff card choices: {s}\n", .{choices});
             return err;
         };
+        // The card says why it allows only once.
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"onceOnly\":\"reviewer_denied\"") != null);
         const deadline = std.mem.indexOf(u8, view, "\"unattendedDeadlineUnixMs\":null") == null;
         try std.testing.expectEqual(unattended, deadline);
     }

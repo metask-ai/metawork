@@ -97,6 +97,7 @@ import {
   type PendingUi,
   type PermissionHistory,
   type PermissionChoice,
+  type PermissionOnceOnly,
   type CatalogRefreshResult,
   type CompactView,
   type RunInputView,
@@ -304,6 +305,11 @@ const permissionChoices = [
   "allow_once",
   "allow_session",
 ] as const satisfies readonly PermissionChoice[];
+const permissionOnceOnly = [
+  "reviewer_denied",
+  "hidden_content",
+  "runs_code",
+] as const satisfies readonly PermissionOnceOnly[];
 const permissionInteractions = ["interactive", "noninteractive"] as const;
 const maxCommentarySegmentsPerRun = 256;
 const accountStates = [
@@ -4352,6 +4358,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       "canonicalArgumentsDigest",
       "candidate",
       "remember",
+      "onceOnly",
       "reason",
       "unattendedDeadlineUnixMs",
     ]);
@@ -4432,6 +4439,26 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
         `${path}.availableChoices`,
         "a remembered scope offers the Session choice",
       );
+    const onceOnly =
+      item.onceOnly === null
+        ? null
+        : enumValue(item.onceOnly, `${path}.onceOnly`, permissionOnceOnly);
+    if (
+      onceOnly !== null &&
+      (rememberedAllow ||
+        remember !== null ||
+        "previousPolicy" in item ||
+        !availableChoices.includes("allow_once"))
+    )
+      fail(
+        `${path}.onceOnly`,
+        "only a card that allows once and offers nothing to remember says why",
+      );
+    if (
+      onceOnly === "runs_code" &&
+      (item.toolNamespace !== "builtin" || item.tool !== "Bash")
+    )
+      fail(`${path}.onceOnly`, "runs_code belongs to built-in Bash");
     const reason = decodePermissionReason(item.reason, `${path}.reason`);
     return {
       presentation: decodePermissionPresentation(
@@ -4467,6 +4494,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       ),
       candidate,
       remember,
+      onceOnly,
       reason,
       unattendedDeadlineUnixMs:
         item.unattendedDeadlineUnixMs === null

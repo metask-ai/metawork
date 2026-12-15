@@ -990,7 +990,7 @@ pub fn prepareUiRecord(
             if (response.permission == .allow_session) {
                 const text = remember_text orelse return error.InvalidUiResponse;
                 const reviewer_denied = task.runtime.permission_review.reviewerDenied(run_id, request_id);
-                if (!try rememberAllowAvailable(self.allocator, text, request, reviewer_denied)) return error.InvalidUiResponse;
+                if (try judgeRememberAllow(self.allocator, text, request, reviewer_denied) != .available) return error.InvalidUiResponse;
             }
             const input = try self.allocator.create(PolicyInput);
             defer self.allocator.destroy(input);
@@ -1029,44 +1029,44 @@ pub fn rememberAvailable(
         !task.durable.permission_grants.full();
 }
 
-/// Whether a card may offer to remember an allow: only one it can state in
-/// full. The one judgement: the card is drawn with it and an answer is
-/// checked against it, with the projection the card uses (Control's known
-/// credentials). Never for a request the reviewer judged a deny
-/// (`reviewer_denied`, the review state's `reviewerDenied`): the person it
-/// went to may allow it once, not for the Task. Never for a request any of
-/// whose text the card would hide (its tool name, its arguments as sent or
-/// any string they decode to, its candidate target) or whose arguments do
-/// not decode, nor for a command that runs code from a file or from its own
-/// text, whose effect is whatever that code becomes. Without it the card
-/// offers nothing to remember.
-pub fn rememberAllowAvailable(
+/// Whether a card may offer to remember an allow, and when not, why: only
+/// one it can state in full. The one judgement: the card is drawn with it and
+/// an answer is checked against it, with the projection the card uses
+/// (Control's known credentials). Never for a request the reviewer judged a
+/// deny (`reviewer_denied`, the review state's `reviewerDenied`): the person
+/// it went to may allow it once, not for the Task. Never for a request any of
+/// whose text the card would hide (its tool name, its arguments as sent or any
+/// string they decode to, its candidate target), nor for a command that runs
+/// code from a file or from its own text, whose effect is whatever that code
+/// becomes. Arguments that do not decode are refused too, with no reason the
+/// card states. Without `.available` the card offers nothing to remember.
+pub fn judgeRememberAllow(
     allocator: std.mem.Allocator,
     text: task_view.TextProjection,
     request: agent.PermissionRequest,
     reviewer_denied: bool,
-) std.mem.Allocator.Error!bool {
-    if (reviewer_denied) return false;
-    if (text.containsSensitive(request.tool.name) or text.containsSensitive(request.arguments_json)) return false;
-    if (request.candidate) |candidate| if (candidate.target) |target| if (text.containsSensitive(target)) return false;
+) std.mem.Allocator.Error!task_view.RememberAllow {
+    if (reviewer_denied) return .reviewer_denied;
+    if (text.containsSensitive(request.tool.name) or text.containsSensitive(request.arguments_json)) return .hidden_content;
+    if (request.candidate) |candidate| if (candidate.target) |target| if (text.containsSensitive(target)) return .hidden_content;
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, request.arguments_json, .{
         .duplicate_field_behavior = .@"error",
         .parse_numbers = false,
-    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unstated;
     defer parsed.deinit();
-    if (decodedTextHidden(text, parsed.value, 0)) return false;
+    if (decodedTextHidden(text, parsed.value, 0)) return .hidden_content;
     if (request.tool.namespace == .builtin and std.mem.eql(u8, request.tool.name, "Bash")) {
         // Arguments with no command string run nothing: Core refuses them.
         const command = switch (parsed.value) {
-            .object => |object| switch (object.get("command") orelse return true) {
+            .object => |object| switch (object.get("command") orelse return .available) {
                 .string => |value| value,
-                else => return true,
+                else => return .available,
             },
-            else => return true,
+            else => return .available,
         };
-        if (permission_decision.command_programs.runsCode(command)) return false;
+        if (permission_decision.command_programs.runsCode(command)) return .runs_code;
     }
-    return true;
+    return .available;
 }
 
 /// Whether any key or string the arguments decode to, escapes undone, holds

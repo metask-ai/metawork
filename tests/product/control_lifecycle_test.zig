@@ -1689,6 +1689,7 @@ test "the reviewer never denies: a step it would refuse goes to a person with it
         view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
         try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewState\":\"needs_user\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"onceOnly\":\"reviewer_denied\"") != null);
         try std.testing.expectEqual(@as(usize, 0), uiAnsweredCallbacks());
         // The same judgement refuses a remembered allow, however it arrives.
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
@@ -1904,15 +1905,15 @@ test "a person answering while the reviewer holds the request supersedes the rev
 }
 
 test "a card offers to remember an allow only when it can state everything that allow lets through" {
-    const Case = struct { command: []const u8, allow: bool };
+    const Case = struct { command: []const u8, allow: bool, once_only: []const u8 = "null" };
     for ([_]Case{
         .{ .command = "{\"command\":\"git status\"}", .allow = true },
         // The same text runs whatever build.py becomes.
-        .{ .command = "{\"command\":\"python build.py\"}", .allow = false },
-        .{ .command = "{\"command\":\"git pull && npm ci\"}", .allow = false },
-        .{ .command = "{\"command\":\".\\\\deploy.ps1\"}", .allow = false },
+        .{ .command = "{\"command\":\"python build.py\"}", .allow = false, .once_only = "\"runs_code\"" },
+        .{ .command = "{\"command\":\"git pull && npm ci\"}", .allow = false, .once_only = "\"runs_code\"" },
+        .{ .command = "{\"command\":\".\\\\deploy.ps1\"}", .allow = false, .once_only = "\"runs_code\"" },
         // A credential the card hides.
-        .{ .command = "{\"command\":\"echo fixture-secret\"}", .allow = false },
+        .{ .command = "{\"command\":\"echo fixture-secret\"}", .allow = false, .once_only = "\"hidden_content\"" },
     }) |case| {
         const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .arguments_json = case.command });
         defer scenario.deinit();
@@ -1925,6 +1926,9 @@ test "a card offers to remember an allow only when it can state everything that 
             "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]"
         else
             "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        // The card says why it allows only once.
+        var once_only: [64]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, view, try std.fmt.bufPrint(&once_only, "\"onceOnly\":{s}", .{case.once_only})) != null);
         if (case.allow) continue;
         // The same judgement refuses an allow the card never offered.
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
@@ -2303,6 +2307,7 @@ test "a remembered allow refused by the card is refused when answered, for a cre
         var output: [512 * 1024]u8 = undefined;
         const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
         try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"onceOnly\":\"hidden_content\"") != null);
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         // A remembered denial is no longer offered, and still accepted.
