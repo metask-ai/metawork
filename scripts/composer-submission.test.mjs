@@ -4180,6 +4180,161 @@ for (const path of ["fresh", "lost", "not-created"]) {
   );
 }
 
+/**
+ * Waits until `ready()` holds, then returns. The check is a plain boolean:
+ * a failed assert on a jsdom element inspects the whole document.
+ */
+async function until(ready, what) {
+  await waitFor(() => {
+    if (!ready()) throw new Error(`still waiting: ${what}`);
+  });
+}
+
+/**
+ * Opens a new task's draft from an inbox Task card, as the person does:
+ * Messages, Ann's conversation, the card of MetaTeam task #new, then "Start
+ * a work session".
+ */
+async function openInboxHandoff(ctx, fixture) {
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const account = "a".repeat(64);
+  const message = {
+    id: "9",
+    kind: "message",
+    unavailableReason: null,
+    direction: "in",
+    fromPeerId: "ann",
+    fromName: "Ann",
+    fromAgent: "Writer",
+    text: "First",
+    unread: false,
+    recipients: [],
+    truncated: false,
+    sentAtMs: "1700000000000",
+    taskIds: ["old"],
+  };
+  for (const [name, fn] of Object.entries({
+    listInboxPeople: async () => ({
+      state: "ready",
+      people: [{ peerId: "ann", name: "Ann", username: "ann" }],
+    }),
+    retryInbox: async () => ({ outcome: "accepted" }),
+    readInboxConversation: async () => ({
+      state: "ready",
+      peerId: "ann",
+      revision: "1",
+      complete: true,
+      messages: [message],
+      hasEarlier: false,
+    }),
+    readInboxTask: async () => ({
+      state: "ready",
+      requestId: "4",
+      task: {
+        id: "new",
+        canLink: true,
+        name: "Review fixtures",
+        progress: "doing",
+        state: null,
+        path: "Metawork / Review fixtures",
+        description: "Check fixture coverage.",
+        assignees: ["Ann"],
+        createdBy: null,
+        updatedAtMs: null,
+        lastNote: null,
+        notes: [],
+        children: [],
+      },
+      file: null,
+      project: null,
+    }),
+    handoffSessions: async () => ({
+      storeId: "c".repeat(32),
+      sessions: [],
+    }),
+  }))
+    ctx.mock.method(BridgeClient.prototype, name, fn);
+  Object.assign(fixture.snapshot.inbox, {
+    state: "ready",
+    binding: "1",
+    accountScope: account,
+    unreadTotal: "0",
+    conversationsLoaded: true,
+    conversations: [
+      {
+        peerId: "ann",
+        name: "Ann",
+        username: "ann",
+        unread: "0",
+        lastAtMs: null,
+        latest: {
+          id: "9",
+          direction: "in",
+          preview: "First",
+          sentAtMs: message.sentAtMs,
+          unavailable: null,
+        },
+        revision: "1",
+      },
+    ],
+  });
+  await fixture.publish();
+  const user = userEvent.setup({ document });
+  await user.click(await screen.findByRole("button", { name: /^Messages/ }));
+  await user.click(await screen.findByRole("button", { name: /^Ann/ }));
+  await user.click(
+    (
+      await screen.findAllByRole("button", {
+        name: "Review fixtures Task #new",
+      })
+    )[0],
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "Start a work session" }),
+  );
+  await screen.findByText("Source task");
+  return user;
+}
+
+test("a handoff whose record cannot take a new model keeps its model and says the draft was not saved", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const provider = fixture.snapshot.models.providers[0];
+  const model = provider.models[0];
+  provider.models = [
+    { ...model, id: "minimax-m3", displayName: "minimax-m3" },
+    { ...model, id: "glm-5.3-flash", displayName: "glm-5.3-flash" },
+  ];
+  fixture.snapshot.models.defaultSelection = {
+    sourceId: "metask",
+    modelId: "minimax-m3",
+  };
+  fixture.snapshot.models.defaultSelectionDisplayName = "minimax-m3";
+  const user = await openInboxHandoff(ctx, fixture);
+  const label = () =>
+    document.querySelector(".composer-model-trigger").textContent;
+  await until(() => label() === "minimax-m3", "the default model shows");
+  // The handoff's record is where its model is kept; it cannot be written.
+  const { HostDraftStore } = await vite.ssrLoadModule(
+    "/src/features/composer/host-drafts.ts",
+  );
+  const set = HostDraftStore.prototype.set;
+  ctx.mock.method(HostDraftStore.prototype, "set", function (slot, value) {
+    if (slot.kind === "handoff") throw new Error("handoff record not written");
+    return set.call(this, slot, value);
+  });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await user.click(
+    await screen.findByRole("option", { name: /glm-5.3-flash/ }),
+  );
+  await screen.findByText(
+    translate("en-US", "handoff.store_failed"),
+    {},
+    { timeout: 5000 },
+  );
+  assert.equal(label(), "minimax-m3");
+  assert.equal(fixture.creations(), 0);
+});
+
 /// A finished Task that delivered one file, with the Host's reference staging
 /// and file checks recorded.
 async function renderReferenceApp(ctx) {
