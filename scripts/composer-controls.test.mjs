@@ -2790,6 +2790,45 @@ test("the attachment viewer names the dialog and offers only image controls", as
   assert.equal(dialog.getByRole("status").textContent, "100%");
 });
 
+test("the attachment viewer closes on a click around its failure message, not on the message", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  let closed = 0;
+  render(
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(MediaLightbox, {
+        target: {
+          media: { kind: "draftAttachment", token: "d".repeat(48) },
+          name: "shot.png",
+        },
+        load: async () => ({ state: "error" }),
+        onClose() {
+          closed += 1;
+        },
+      }),
+    ),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "shot.png" });
+  await user.click(
+    await within(dialog).findByText(
+      translate("en-US", "file_preview.state.error"),
+    ),
+  );
+  assert.equal(closed, 0);
+  await user.click(dialog.querySelector(".media-lightbox-stage"));
+  assert.equal(closed, 1);
+  // The narrow margin around the stage is empty too.
+  await user.click(dialog);
+  assert.equal(closed, 2);
+});
+
 test("Composer browses a frozen multiline input history and restores the empty draft", async () => {
   const entries = ["A", "B\nsecond line", "C"];
   const empty = { kind: "text", text: "" };

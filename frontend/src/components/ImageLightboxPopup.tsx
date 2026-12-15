@@ -23,8 +23,12 @@ type View = Point & { scale: number | null };
 const fitView: View = { scale: null, x: 0, y: 0 };
 const maxScale = 8;
 const step = 1.25;
+// How far a press on the empty stage may travel and still count as a click.
+const clickSlop = 5;
 const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, value));
+const moved = (from: Point, to: { clientX: number; clientY: number }) =>
+  Math.hypot(to.clientX - from.x, to.clientY - from.y) > clickSlop;
 
 function panLimit(image: number, viewport: number) {
   // Keep a reachable strip of the image inside the viewport at either edge.
@@ -56,6 +60,7 @@ function ImageLightboxContent({
   const [natural, setNatural] = useState<Size | null>(null);
   const [view, setView] = useState(fitView);
   const drag = useRef<(Point & { id: number }) | null>(null);
+  const blankPress = useRef<(Point & { id: number }) | null>(null);
   useLayoutEffect(() => {
     setNatural(null);
     setView(fitView);
@@ -139,12 +144,45 @@ function ImageLightboxContent({
   const toggleLabel = t(
     view.scale === null ? "image_view.actual_size" : "image_view.fit",
   );
+  // The empty stage, or the narrow margin around it: no image, state message
+  // or control.
+  const blank = (event: React.SyntheticEvent) =>
+    event.target === event.currentTarget || event.target === stage.current;
   return (
     <Dialog.Popup
       fullscreen
       className="media-lightbox scheme-dark text-[#fafafa]"
       initialFocus={close}
       finalFocus={finalFocus}
+      // A click on the empty area closes the viewer. The press and the
+      // release must both land there with no drag in between: a press on the
+      // image released here still makes the browser click the stage.
+      onPointerDown={(event) => {
+        blankPress.current =
+          event.button === 0 && blank(event)
+            ? { id: event.pointerId, x: event.clientX, y: event.clientY }
+            : null;
+      }}
+      onPointerMove={(event) => {
+        const press = blankPress.current;
+        if (press?.id === event.pointerId && moved(press, event))
+          blankPress.current = null;
+      }}
+      onPointerUp={(event) => {
+        if (blankPress.current?.id === event.pointerId && !blank(event))
+          blankPress.current = null;
+      }}
+      onPointerCancel={() => {
+        blankPress.current = null;
+      }}
+      onClick={(event) => {
+        const press = blankPress.current;
+        blankPress.current = null;
+        // Through the close button, so the dialog closes for the same reason,
+        // through the same onOpenChange and focus return, as pressing it.
+        if (press && blank(event) && !moved(press, event))
+          close.current?.click();
+      }}
       onKeyDown={(event) => {
         if (!natural || event.metaKey || event.ctrlKey || event.altKey) return;
         switch (event.key) {

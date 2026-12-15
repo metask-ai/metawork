@@ -1761,6 +1761,58 @@ test("the panel enlarges its decoded original and restores focus after closing",
   assert.ok(screen.getByText("replacement"));
 });
 
+test("a click on the empty area closes the viewer, and a press on the image, a control or a drag does not", async (t) => {
+  installImageEncoding(t, { decode: async () => {} });
+  const user = userEvent.setup({ document });
+  const { image } = imageResource();
+  render(view(null, panelFilePreview({ image })));
+  const opener = screen.getByRole("button", { name: "Enlarge a.png" });
+  const inline = within(opener).getByRole("img");
+  await waitFor(() => assert.equal(inline.getAttribute("src"), image.src));
+  await act(async () => fireEvent.load(inline));
+  await user.click(opener);
+  const dialog = await screen.findByRole("dialog", { name: "a.png" });
+  const enlarged = within(dialog).getByRole("img", { name: "a.png" });
+  await waitFor(() => assert.equal(enlarged.getAttribute("src"), image.src));
+  await act(async () => fireEvent.load(enlarged));
+  enlarged.closest(".media-lightbox-image").setPointerCapture = () => {};
+  const stage = dialog.querySelector(".media-lightbox-stage");
+  const at = (target, clientX) => ({
+    target,
+    coords: { clientX, clientY: 50 },
+  });
+  const press = (from, ...rest) =>
+    user.pointer([
+      { keys: "[MouseLeft>]", ...from },
+      ...rest,
+      { keys: "[/MouseLeft]" },
+    ]);
+  const open = () => assert.equal(screen.queryByRole("dialog"), dialog);
+
+  await user.click(enlarged);
+  await user.dblClick(enlarged);
+  await user.click(within(dialog).getByRole("button", { name: "Zoom in" }));
+  open();
+  // Pressed on the image and released on the stage, after dragging the
+  // enlarged image or barely moving the fitted one: the browser clicks the
+  // stage, which is still no click on the empty area.
+  await press(at(enlarged, 100), at(stage, 160));
+  open();
+  await user.dblClick(enlarged);
+  await press(at(enlarged, 100), at(stage, 102));
+  open();
+  // Pressed on the stage and released on the image, or dragged away and back.
+  await press(at(stage, 4), at(enlarged, 6));
+  await press(at(stage, 4), at(stage, 40), at(stage, 4));
+  open();
+  await user.click(stage);
+  await waitFor(() =>
+    assert.ok(
+      !screen.queryByRole("dialog") && document.activeElement === opener,
+    ),
+  );
+});
+
 test("a reply shows each of its files once", () => {
   const media = (kind, displayPath) => ({
     kind,
