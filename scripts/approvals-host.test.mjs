@@ -99,6 +99,9 @@ const vite = await createServer({
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+const { AttachmentRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/attachments.ts",
+);
 const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
@@ -191,7 +194,13 @@ async function renderApp(ctx, { task = {}, replies = {}, client = {} } = {}) {
     onFileDrop: () => () => {},
     ...client,
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("attachments."))
+      ctx.mock.method(
+        AttachmentRequests.prototype,
+        name.slice("attachments.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   const sent = [];
   const invoke = BridgeClient.prototype.invoke;
   ctx.mock.method(
@@ -690,7 +699,7 @@ const attachment = (letter) => ({
 async function renderDraftWithFiles(ctx, replies) {
   const releases = [];
   const app = await renderIdleTask(ctx, replies, {
-    createAttachmentAdd: () => ({
+    "attachments.add": () => ({
       run: async () => ({
         status: "ready",
         attachments: [attachment("a"), attachment("b")],
@@ -698,7 +707,7 @@ async function renderDraftWithFiles(ctx, replies) {
       handoff: (commit) => commit(),
       cancel: async () => ({ status: "cleaned", released: true }),
     }),
-    releaseAttachment: async (token) => {
+    "attachments.release": async (token) => {
       releases.push(token);
       return { released: true };
     },

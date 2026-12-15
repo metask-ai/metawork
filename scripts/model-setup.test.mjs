@@ -92,6 +92,9 @@ const { AccountRequests } = await vite.ssrLoadModule(
 const { ModelRequests } = await vite.ssrLoadModule(
   "/src/services/requests/models.ts",
 );
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
+);
 const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -294,7 +297,7 @@ async function renderApp(
       calls.input++;
       throw new Error("Unexpected send");
     },
-    selectTaskModel: async () => {
+    "tasks.selectModel": async () => {
       calls.select++;
       throw new Error("Unexpected selection");
     },
@@ -311,6 +314,8 @@ async function renderApp(
         name.slice("models.".length),
         fn,
       );
+    else if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   const element = createElement(
     I18nContext.Provider,
@@ -1067,8 +1072,8 @@ test("an open Task can switch to a newly added source without creating a Task", 
   assert.equal(app.calls.select, 0);
 
   const select = ctx.mock.method(
-    BridgeClient.prototype,
-    "selectTaskModel",
+    TaskRequests.prototype,
+    "selectModel",
     async (taskId, _, modelRef) => {
       task.modelIntent = {
         modelRef,

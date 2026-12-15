@@ -13,7 +13,7 @@ const vite = await createServer({
 });
 
 const { taskModelSelectionState, taskModelSelectionPolicy } =
-  await vite.ssrLoadModule("/src/app/task-model-selection.ts");
+  await vite.ssrLoadModule("/src/features/composer/task-model-selection.ts");
 const { newTaskModelSelectionState, modelOptionId } = await vite.ssrLoadModule(
   "/src/stores/new-task-model-selection.ts",
 );

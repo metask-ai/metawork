@@ -1,8 +1,8 @@
 import {
   modelOptionId,
   type NewTaskModelOption,
-} from "../stores/new-task-model-selection.ts";
-import type { TaskView } from "../contracts/contracts.ts";
+} from "../../stores/new-task-model-selection.ts";
+import type { TaskView } from "../../contracts/contracts.ts";
 
 export type TaskModelSelectionPolicy = {
   showsSelector: boolean;

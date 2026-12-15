@@ -104,6 +104,12 @@ const { FileRequests } = await vite.ssrLoadModule(
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
 );
+const { AttachmentRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/attachments.ts",
+);
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
+);
 
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
@@ -518,7 +524,7 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
   const second = new Promise((resolve) => {
     finishSecond = resolve;
   });
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () => {
+  ctx.mock.method(AttachmentRequests.prototype, "add", () => {
     const index = operations.length;
     const op = new AttachmentAddOperation(
       {
@@ -591,6 +597,139 @@ test("App image paste shares staging, rejects overlapping paste and sends the la
   await fixture.settle();
 });
 
+// The Composer takes files dropped on the window only while the workbench
+// shows it; a draft's image opens in the App's viewer.
+
+test("App takes files dropped on the window only while the workbench shows the Composer, and opens a draft image in the viewer", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  fixture.snapshot.capabilities.attachments.enabled = true;
+  await fixture.publish();
+  const { AttachmentAddOperation } = await vite.ssrLoadModule(
+    "/src/services/attachment-receive.ts",
+  );
+  ctx.mock.getter(
+    AttachmentRequests.prototype,
+    "inputMode",
+    () => "file_bytes",
+  );
+  const file = new File(["image bytes"], "dropped.png", { type: "image/png" });
+  const sources = [];
+  ctx.mock.method(
+    AttachmentRequests.prototype,
+    "add",
+    () =>
+      new AttachmentAddOperation(
+        {
+          begin: async (source) => {
+            sources.push(source);
+            return { status: "accepted" };
+          },
+          append: async () => ({ status: "accepted" }),
+          finish: async () => ({
+            status: "ready",
+            attachments: [
+              {
+                token: "d".repeat(48),
+                kind: "image",
+                format: "png",
+                displayName: "dropped.png",
+                sizeBytes: String(file.size),
+              },
+            ],
+          }),
+          cancel: async () => ({ status: "cleaned", released: true }),
+          recover: async () => assert.fail("No recovery expected"),
+        },
+        3,
+      ),
+  );
+  const drop = () =>
+    act(() => {
+      const event = new window.Event("drop", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(event, "dataTransfer", {
+        value: { files: [file], types: ["Files"] },
+      });
+      document.dispatchEvent(event);
+    });
+
+  const user = userEvent.setup({ document });
+  await user.click(
+    screen.getByRole("button", { name: /Account and application menu/ }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Settings", exact: true }),
+  );
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  await drop();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(sources.length, 0, "a drop over Settings adds nothing");
+  fireEvent.keyDown(settings, { key: "Escape" });
+  await waitFor(() =>
+    assert.equal(screen.queryByRole("dialog", { name: "Settings" }), null),
+  );
+
+  await drop();
+  await waitFor(() => assert.equal(sources.length, 1));
+  assert.equal(sources[0].kind, "file_bytes");
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Preview dropped.png" }),
+  );
+  await screen.findByRole("dialog", { name: /dropped\.png/ });
+});
+
+test("App releases a Task draft's attachments once the Task leaves the list", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  fixture.snapshot.capabilities.attachments.enabled = true;
+  await fixture.publish();
+  const { AttachmentAddOperation } = await vite.ssrLoadModule(
+    "/src/services/attachment-receive.ts",
+  );
+  const file = new File(["image bytes"], "kept.png", { type: "image/png" });
+  ctx.mock.method(
+    AttachmentRequests.prototype,
+    "add",
+    () =>
+      new AttachmentAddOperation(
+        {
+          begin: async () => ({ status: "accepted" }),
+          append: async () => ({ status: "accepted" }),
+          finish: async () => ({
+            status: "ready",
+            attachments: [
+              {
+                token: "k".repeat(48),
+                kind: "image",
+                format: "png",
+                displayName: "kept.png",
+                sizeBytes: String(file.size),
+              },
+            ],
+          }),
+          cancel: async () => ({ status: "cleaned", released: true }),
+          recover: async () => assert.fail("No recovery expected"),
+        },
+        3,
+      ),
+  );
+  const released = [];
+  ctx.mock.method(AttachmentRequests.prototype, "release", async (token) => {
+    released.push(token);
+    return { released: true };
+  });
+  fireEvent.change(fixture.textarea, { target: { value: "with a picture" } });
+  pasteItems(fixture.textarea, [imageItem(file)]);
+  await screen.findByText("kept.png");
+  await fixture.publish();
+  assert.deepEqual(released, []);
+
+  fixture.snapshot.tasks = [];
+  await fixture.publish();
+  await waitFor(() => assert.deepEqual(released, ["k".repeat(48)]));
+});
+
 async function renderPendingPasteApp(ctx, options) {
   const fixture = await renderSubmissionApp(ctx, options);
   fixture.snapshot.capabilities.attachments.enabled = true;
@@ -606,7 +745,7 @@ async function renderPendingPasteApp(ctx, options) {
   const finished = new Promise((resolve) => {
     resolveFinish = resolve;
   });
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () => {
+  ctx.mock.method(AttachmentRequests.prototype, "add", () => {
     additions++;
     return new AttachmentAddOperation(
       {
@@ -746,14 +885,14 @@ test("App image paste reports unavailable attachments without starting a writer"
   assert.equal(screen.queryByRole("menuitem", { name: "Add files" }), null);
   await user.keyboard("{Escape}");
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
-  ctx.mock.method(BridgeClient.prototype, "createAttachmentAdd", () =>
+  ctx.mock.method(AttachmentRequests.prototype, "add", () =>
     assert.fail("Unavailable attachments must not reserve resources"),
   );
   const file = new File(["png"], "a.png", { type: "image/png" });
   const event = pasteItems(fixture.textarea, [imageItem(file)]);
   assert.equal(event.defaultPrevented, true);
   assert.match(screen.getByRole("alert").textContent, /cannot be added/);
-  assert.equal(BridgeClient.prototype.createAttachmentAdd.mock.callCount(), 0);
+  assert.equal(AttachmentRequests.prototype.add.mock.callCount(), 0);
   assert.equal(fixture.inputs.length, 0);
 });
 
@@ -1532,14 +1671,10 @@ test("App releases rejected draft grants before staging new files", async (ctx) 
   const fixture = await renderPendingPasteApp(ctx);
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const released = [];
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "releaseAttachment",
-    async (token) => {
-      released.push(token);
-      return true;
-    },
-  );
+  ctx.mock.method(AttachmentRequests.prototype, "release", async (token) => {
+    released.push(token);
+    return true;
+  });
   fireEvent.change(fixture.textarea, {
     target: { value: "rejected with a file" },
   });
@@ -2001,8 +2136,8 @@ test("App new Task and existing Tasks list every source while existing Tasks kee
     assert.doesNotMatch(label, /Next run/);
   });
   ctx.mock.method(
-    BridgeClient.prototype,
-    "selectTaskModel",
+    TaskRequests.prototype,
+    "selectModel",
     async (_taskId, _revision, modelRef) => {
       fixture.task.modelIntent = {
         modelRef,
@@ -3318,8 +3453,8 @@ for (const missingSource of [false, true]) {
       "/src/services/client.ts",
     );
     const selection = ctx.mock.method(
-      BridgeClient.prototype,
-      "selectTaskModel",
+      TaskRequests.prototype,
+      "selectModel",
       async (taskId, revision, modelRef) => {
         fixture.task.modelIntent = {
           modelRef,
@@ -4092,8 +4227,8 @@ async function renderReferenceApp(ctx) {
   const sources = [];
   let rejection = null;
   ctx.mock.method(
-    BridgeClient.prototype,
-    "createAttachmentAdd",
+    AttachmentRequests.prototype,
+    "add",
     () =>
       new AttachmentAddOperation(
         {
