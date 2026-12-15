@@ -64,6 +64,7 @@ test("Windows migration follows installer inputs and the single-instance layout"
     "packaging/windows/identity-retire.nsh",
     "scripts/ci/windows-migration.ps1",
     "scripts/ci/windows-identity-retire.ps1",
+    "scripts/packager-owned-files.mjs",
     "src/app/single_instance_coordinator.zig",
     "app.zon",
     "src/product/skill/builtin/office/SKILL.md",

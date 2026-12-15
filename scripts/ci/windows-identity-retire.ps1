@@ -88,10 +88,30 @@ function Run-Setup($Exe, $Arguments, $Expected = 0) {
     Check ($process.ExitCode -eq $Expected) "$Exe $Arguments returned $($process.ExitCode); expected $Expected"
 }
 
+# The built-in Skills an image or an installation carries are the source's.
+# The report goes to the host: Build-Installer returns only the installer.
+function Check-Skills($Resources) {
+    $report = & node scripts/office-skill-assets.mjs $Resources | Out-String
+    $verified = $LASTEXITCODE
+    Write-Host $report
+    Check ($verified -eq 0) "Built-in Skills under $Resources differ from their source"
+}
+
 # The other identity's installer, from the image the packaging step staged.
+# That image is the packager's output: it already holds the files the packager
+# copies from app.zon (resources, external_bin), which it copies only where
+# nothing is. The copy goes to the packager without them, listed from app.zon
+# as the packager reads it, and the packager puts each one back.
 function Build-Installer($Id) {
     $stage = Join-Path $work "stage-$Id"
     Copy-Item -LiteralPath (Resolve-Path 'zig-out/package/windows-runtime-x64').Path -Destination $stage -Recurse
+    $owned = @(& node scripts/packager-owned-files.mjs windows-x86_64)
+    Check ($LASTEXITCODE -eq 0) 'Could not list the files the packager copies from app.zon'
+    foreach ($file in $owned) {
+        $copied = Join-Path $stage $file
+        Check (Test-Path -LiteralPath $copied -PathType Leaf) "The staged image lacks $file"
+        Remove-Item -LiteralPath $copied
+    }
     $variant = $manifestText.Replace(".id = `"$packageId`"", ".id = `"$Id`"")
     Check ($variant -ne $manifestText) 'Could not name the other identity in app.zon'
     try {
@@ -109,6 +129,10 @@ function Build-Installer($Id) {
     }
     Write-Host $output
     Check ($built -eq 0) "Could not build the $Id installer"
+    foreach ($file in $owned) {
+        Check (Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf) "The packager did not put back $file"
+    }
+    Check-Skills (Join-Path $stage 'resources')
     $setup = @(Get-ChildItem -LiteralPath $work -Filter '*-setup.exe')
     Check ($setup.Count -eq 1) "Expected one $Id installer"
     $path = Join-Path $work "$Id.exe"
@@ -279,6 +303,7 @@ try {
 
     Write-Host 'G1: a silent upgrade into the old folder stops at the Native SDK folder check'
     Install-Old $defaultRoot
+    Check-Skills "$defaultRoot\app\resources"
     Run-Setup $new '/S' 1
     Check-Old $defaultRoot
 
@@ -292,6 +317,7 @@ try {
     Write-Host 'Unsigned old installation in the default folder: removed by the hooks, entries restored'
     Run-Setup $new "/S /D=$newRoot"
     Check-Retired $newRoot $defaultRoot
+    Check-Skills "$newRoot\app\resources"
     Select-RetireLog 'The legacy uninstaller is not trusted'
     Write-Host 'Running the same installer again changes nothing'
     Run-Setup $new "/S /D=$newRoot"
