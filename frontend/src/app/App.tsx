@@ -1,9 +1,6 @@
 import { WorkbenchNavigationItem } from "./WorkbenchNavigationItem.tsx";
 import { PluginNavigation, PluginLoadingPage } from "./PluginNavigation.tsx";
-import {
-  localReadingAnchor,
-  type LocalReadingInput,
-} from "../features/tasks/assistant-output.ts";
+import { localReadingAnchor } from "../features/tasks/assistant-output.ts";
 import {
   conversationFileReferable,
   conversationFiles,
@@ -16,22 +13,8 @@ import {
 import { performFileMenuAction } from "../features/tasks/reply-files.ts";
 import { Message } from "../components/ai/Message.tsx";
 import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
-import {
-  handoffDraftKey,
-  handoffRecord,
-  matchingDrafts,
-  newHandoffDraft,
-  restoredHandoffDraft,
-  type HandoffDraft,
-} from "../stores/handoff-drafts.ts";
-import type { WireOriginalMessage } from "../contracts/drafts.ts";
+import type { HandoffDraft } from "../stores/handoff-drafts.ts";
 import { useHostDrafts } from "./host-drafts.ts";
-import type {
-  HandoffSource,
-  InboxMessage,
-  InboxTaskView,
-} from "../contracts/contracts.ts";
-import { newComposerOperationId } from "../features/composer/drafts.ts";
 import {
   useCallback,
   useEffect,
@@ -41,10 +24,6 @@ import {
   useState,
 } from "react";
 import { AppShell } from "./AppShell.tsx";
-import {
-  TaskStopFeedbackController,
-  type TaskStopFeedback,
-} from "../features/composer/task-stop-feedback.ts";
 import {
   documentHasAttention,
   subscribeDocumentAttention,
@@ -137,30 +116,7 @@ import { useTaskRun } from "../features/tasks/hooks/task-run.ts";
 import { useComposerDrafts } from "../features/composer/hooks/drafts.ts";
 import { useComposer } from "../features/composer/hooks/composer.ts";
 import { TaskComposer } from "../features/composer/TaskComposer.tsx";
-import {
-  newTaskDraftStorageId,
-  appendHandoffQuote,
-  unscopedNewTaskDraftId,
-} from "../features/composer/drafts.ts";
-import {
-  maxLocalTaskSubmissions,
-  TaskSubmissionSession,
-  taskHasSubmission,
-} from "../features/composer/submitTaskInstruction.ts";
-import {
-  composerDraftHasContent,
-  composerDraftToRunInput,
-  composerDraftWithinLimits,
-  draftWithoutAttachments,
-  emptyComposerDraft,
-  reconcileSkillDraft,
-  runInputSkill,
-  type ComposerDraft,
-} from "../features/composer/slash.ts";
-import {
-  BridgeCommandTimeoutError,
-  RendererBridgeContractError,
-} from "../services/client.ts";
+import { composerDraftHasContent } from "../features/composer/slash.ts";
 import {
   useHostClient,
   useHostConnection,
@@ -173,20 +129,10 @@ import {
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
-import type {
-  TaskCreateReason,
-  TaskCompactReason,
-  TaskRestoreReason,
-  TaskRunReason,
-  SendInputReason,
-  TaskModelSelectionReason,
-  WorkspaceView,
-  AppSnapshot,
-} from "../contracts/contracts.ts";
-import { useI18n, type MessageId } from "../i18n/context.ts";
+import { useI18n } from "../i18n/context.ts";
 import { selectActiveTask, orderedProjects } from "../stores/selectors.ts";
 import { initialAppState, appReducer } from "../stores/store.ts";
-import { navigableTasks, selectableTask } from "../stores/task-visibility.ts";
+import { navigableTasks } from "../stores/task-visibility.ts";
 import { navigationStore } from "../stores/navigation.ts";
 import { NavigationProvider } from "../stores/react/navigation.ts";
 import { useNavigation } from "./navigation.ts";
@@ -203,42 +149,6 @@ import {
   useReasoningEffort,
 } from "../features/models/hooks.ts";
 import { useHostSettings } from "./host-settings.ts";
-function errorText(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
-}
-type MutationReason =
-  | TaskCreateReason
-  | TaskCompactReason
-  | TaskRestoreReason
-  | TaskRunReason
-  | SendInputReason
-  | TaskModelSelectionReason;
-function mutationReasonMessageId(reason: MutationReason): MessageId {
-  return `mutation.reason.${reason}`;
-}
-type LocalTaskSubmission = {
-  anchor: LocalReadingInput["anchor"];
-  operationId: string;
-  taskId: string | null;
-  scope: string;
-  generation: string;
-  draft: ComposerDraft;
-  state: "submitting" | "accepted" | "unknown" | "failed" | "cancelled";
-  reason?: MutationReason;
-  blockingTaskId?: string;
-  reusableDraft?: boolean;
-  inputSize?: import("../contracts/contracts.ts").InputSizeLimit;
-};
-
-function handoffInput(
-  draft: ComposerDraft,
-  originalMessage?: WireOriginalMessage,
-) {
-  if (!originalMessage?.included) return draft;
-  const result = appendHandoffQuote(draft, originalMessage.quote);
-  return result.kind === "prepared" ? result.draft : null;
-}
-
 export default function App() {
   return (
     <AppProvider>
@@ -268,10 +178,6 @@ function AppContent() {
   // The search of the plugin pages, which Skills and MCP share.
   const [pluginQuery, setPluginQuery] = useState("");
   const statuses = useStore(feedbackStore);
-  const [stopFeedback, setStopFeedback] = useState<TaskStopFeedback[]>([]);
-  const stopFeedbackController = useRef(
-    new TaskStopFeedbackController(setStopFeedback),
-  );
   // The account's operations and their feedback; other features observe
   // them in flight through the shared keys.
   const account = useAccountCommands(feedbackWriter.update);
@@ -286,15 +192,10 @@ function AppContent() {
   // refresh, the reset. The models feature runs them under the shared key
   // `models.configuration`, which the Settings page observes.
   const modelConfiguration = useModelConfiguration(feedbackWriter);
-  const [handoffId, setHandoffId] = useState<string | null>(null);
-  const [handoffNotice, setHandoffNotice] = useState<MessageId | null>(null);
-  const handoffRequest = useRef<string | null>(null);
-  const [handoffBusy, setHandoffBusy] = useState(false);
   const [attachmentViewer, setAttachmentViewer] = useState<MediaViewerTarget<
     import("../contracts/contracts.ts").MediaTarget
   > | null>(null);
   const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
-  const [cancelPending, setCancelPending] = useState<Record<string, true>>({});
   // A Task's operations hold `task:<id>` (plan §6, D4), one at a time
   // whichever feature starts them: the Task list's rename, archive and
   // delete, the Task's model choice (the Composer's) and its compaction (the
@@ -307,14 +208,9 @@ function AppContent() {
     viewSyncFailed,
     unavailable: bridgeUnavailable,
     retrying: connectionBusy,
-    refresh: refreshSnapshot,
     retry: retryViewSynchronization,
   } = useHostSession();
   const hostConnection = useHostConnection();
-  // The generation now, owned by the Host session, for the continuations
-  // here that still compare it after an await; useHostCommand takes them
-  // over as their features move.
-  const bridgeGenerationRef = hostConnection.generation;
   // The Tasks' approvals: the mode change and the answer to a permission
   // request. Called after useAccountCommands: the snapshot store calls
   // their listeners in that order, the order of the acceptance hub.
@@ -327,286 +223,16 @@ function AppContent() {
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
   // Transition T4: old credentials the identity migration left for the user.
   const legacyImport = useLegacyImport(client, bridgeReady, bridgeGeneration);
-  const pendingTaskDraftSource = useRef<{
-    taskId: string;
-    draftId: string;
-    generation: string;
-  } | null>(null);
-  const pendingTaskDraftRetention = useRef(new Set<string>());
-  // The Tasks with a stop in flight, one at a time each (the Run's own).
-  const cancelPendingTasks = useRef(new Set<string>());
-  const submissionSessions = useRef(new Map<string, TaskSubmissionSession>());
-  const newTaskSubmissionInstances = useRef(new Map<string, number>());
-  function releaseNewTaskSubmission(key: string) {
-    const [, kind, projectKey] = key.split(":");
-    if (kind !== "new-task" || !projectKey) return;
-    submissionSessions.current.delete(key);
-    newTaskSubmissionInstances.current.set(
-      projectKey,
-      (newTaskSubmissionInstances.current.get(projectKey) ?? 0) + 1,
-    );
-  }
-
-  const localSubmissionSequence = useRef(0);
-  const [localSubmissions, setLocalSubmissions] = useState<
-    LocalTaskSubmission[]
-  >([]);
-  const localSubmissionsRef = useRef(localSubmissions);
-  localSubmissionsRef.current = localSubmissions;
-  const submissionReconciliation = useRef<{
-    running: boolean;
-    pending: { snapshot: AppSnapshot; generation: string } | null;
-    attempted: Map<string, string>;
-    confirmed: Map<string, string>;
-  }>({
-    running: false,
-    pending: null,
-    attempted: new Map(),
-    confirmed: new Map(),
-  });
-  function reconcileSubmissionProjection(
-    next: AppSnapshot,
-    generation: string,
-  ) {
-    const queue = submissionReconciliation.current;
-    queue.pending = { snapshot: next, generation };
-    if (queue.running) return;
-    queue.running = true;
-    void (async () => {
-      try {
-        while (queue.pending) {
-          const request = queue.pending;
-          queue.pending = null;
-          const pending = localSubmissionsRef.current;
-          const ids = new Set(
-            pending.flatMap((entry) =>
-              entry.taskId &&
-              !taskHasSubmission(
-                request.snapshot.tasks.find((task) => task.id === entry.taskId),
-                entry.operationId,
-              ) &&
-              request.snapshot.receipts.some(
-                (r) =>
-                  r.observed &&
-                  r.taskId === entry.taskId &&
-                  r.operationId === entry.operationId,
-              )
-                ? [entry.taskId]
-                : [],
-            ),
-          );
-          for (const id of queue.attempted.keys())
-            if (!pending.some((entry) => entry.taskId === id))
-              queue.attempted.delete(id);
-          for (const id of queue.confirmed.keys())
-            if (!pending.some((entry) => entry.operationId === id))
-              queue.confirmed.delete(id);
-          // An unknown result owns a local record until the Host answers it,
-          // and the answer has both directions: observed proves receipt, its
-          // absence proves the submission reached neither the waiting queue
-          // nor this Task's execution history.
-          const unanswered = new Map<string, string[]>();
-          for (const entry of pending) {
-            if (
-              !entry.taskId ||
-              entry.state !== "unknown" ||
-              taskHasSubmission(
-                request.snapshot.tasks.find((task) => task.id === entry.taskId),
-                entry.operationId,
-              ) ||
-              request.snapshot.receipts.some(
-                (r) =>
-                  r.observed &&
-                  r.taskId === entry.taskId &&
-                  r.operationId === entry.operationId,
-              )
-            )
-              continue;
-            const key = `${request.generation}:${request.snapshot.securityEpoch}:${request.snapshot.revision}`;
-            if (queue.confirmed.get(entry.operationId) === key) continue;
-            queue.confirmed.set(entry.operationId, key);
-            const queries = unanswered.get(entry.taskId);
-            if (queries) queries.push(entry.operationId);
-            else unanswered.set(entry.taskId, [entry.operationId]);
-          }
-          for (const [taskId, operationIds] of unanswered) {
-            // One read at a time, at most one per submission/revision. The read
-            // is issued while the record already reads unknown, so the Host
-            // receives it after the submission whose reply was lost: a negative
-            // answer here can never be a reply from before that loss.
-            const answer = await client
-              .fetchSnapshot({
-                taskId,
-                beforeRunId: null,
-                runLimit: 1,
-                management: "none",
-                search: false,
-                searchQuery: "",
-                searchCursor: null,
-                receipts: operationIds.map((operationId) => ({
-                  taskId,
-                  operationId,
-                })),
-              })
-              .catch(() => null);
-            if (
-              !answer ||
-              bridgeGenerationRef.current !== request.generation ||
-              answer.securityEpoch !== request.snapshot.securityEpoch ||
-              answer.securityEpoch !== snapshotStore.get()?.securityEpoch ||
-              answer.historyEpoch !== request.snapshot.historyEpoch ||
-              answer.historyEpoch !== snapshotStore.get()?.historyEpoch
-            )
-              continue;
-            const unexecuted = new Set(
-              operationIds.filter(
-                (operationId) =>
-                  !answer.receipts.some(
-                    (r) =>
-                      r.observed &&
-                      r.taskId === taskId &&
-                      r.operationId === operationId,
-                  ),
-              ),
-            );
-            if (unexecuted.size === 0) continue;
-            setLocalSubmissions((entries) =>
-              entries.map((entry) =>
-                entry.taskId === taskId &&
-                entry.state === "unknown" &&
-                unexecuted.has(entry.operationId)
-                  ? { ...entry, state: "failed" as const }
-                  : entry,
-              ),
-            );
-          }
-          for (const taskId of ids) {
-            const key = `${request.generation}:${request.snapshot.securityEpoch}:${request.snapshot.revision}`;
-            if (queue.attempted.get(taskId) === key) continue;
-            queue.attempted.set(taskId, key);
-            let beforeRunId: string | null = null;
-            const matched = new Set<string>();
-            let oldestMatchedRun: string | null = null;
-            try {
-              // One read at a time, at most four bounded pages per Task/revision.
-              for (let page = 0; page < 4; page++) {
-                if (bridgeGenerationRef.current !== request.generation) break;
-                const canonical = await client.fetchSnapshot({
-                  taskId,
-                  beforeRunId,
-                  runLimit: 4,
-                  management: "none",
-                  search: false,
-                  searchQuery: "",
-                  searchCursor: null,
-                  receipts: [],
-                });
-                if (
-                  bridgeGenerationRef.current !== request.generation ||
-                  canonical.securityEpoch !== request.snapshot.securityEpoch ||
-                  canonical.securityEpoch !==
-                    snapshotStore.get()?.securityEpoch ||
-                  canonical.historyEpoch !== request.snapshot.historyEpoch ||
-                  canonical.historyEpoch !== snapshotStore.get()?.historyEpoch
-                )
-                  break;
-                const task = canonical.tasks.find((item) => item.id === taskId);
-                if (!task) break;
-                const visible = {
-                  ...task,
-                  runs: [...(canonical.historyPage?.runs ?? []), ...task.runs],
-                };
-                for (const entry of pending)
-                  if (
-                    entry.taskId === taskId &&
-                    taskHasSubmission(visible, entry.operationId)
-                  ) {
-                    matched.add(entry.operationId);
-                    const source = visible.runs.find(
-                      (run) =>
-                        run.submission?.operationId === entry.operationId ||
-                        run.additionalInputs.some(
-                          (input) => input.operationId === entry.operationId,
-                        ),
-                    );
-                    if (
-                      source &&
-                      (!oldestMatchedRun ||
-                        BigInt(source.id) < BigInt(oldestMatchedRun))
-                    )
-                      oldestMatchedRun = source.id;
-                  }
-                if (
-                  pending
-                    .filter((entry) => entry.taskId === taskId)
-                    .every((entry) => matched.has(entry.operationId))
-                )
-                  break;
-                const cursor =
-                  canonical.historyPage?.nextBeforeRunId ??
-                  canonical.taskPage?.nextBeforeRunId ??
-                  null;
-                if (!cursor || cursor === beforeRunId) break;
-                beforeRunId = cursor;
-              }
-              if (
-                matched.size &&
-                bridgeGenerationRef.current === request.generation &&
-                snapshotStore.get()?.securityEpoch ===
-                  request.snapshot.securityEpoch &&
-                snapshotStore.get()?.historyEpoch ===
-                  request.snapshot.historyEpoch
-              ) {
-                if (activeTaskIdRef.current === taskId) {
-                  if (oldestMatchedRun)
-                    run.retainHistory(taskId, oldestMatchedRun);
-                  void refreshSnapshot().catch(() => undefined);
-                }
-                setLocalSubmissions((entries) =>
-                  entries.filter(
-                    (entry) =>
-                      entry.taskId !== taskId ||
-                      !matched.has(entry.operationId) ||
-                      (activeTaskIdRef.current === taskId &&
-                        !taskHasSubmission(
-                          snapshotStore
-                            .get()
-                            ?.tasks.find((task) => task.id === taskId),
-                          entry.operationId,
-                        )),
-                  ),
-                );
-              }
-            } catch {
-              // A failed adjunct read leaves the only display copy intact.
-            }
-          }
-        }
-      } finally {
-        queue.running = false;
-      }
-    })();
-  }
   // The feedback store's writes, under the names the call sites here use
   // until their features take them over.
   const { update: updateFeedbackState } = feedbackWriter;
   function resetFeedbackContext() {
-    stopFeedbackController.current.reset();
+    composerState.submission.startGeneration();
     taskList.startGeneration();
-    submissionSessions.current.clear();
-    setLocalSubmissions((entries) =>
-      entries.map((entry) =>
-        entry.state === "submitting" || entry.state === "accepted"
-          ? { ...entry, state: "unknown" }
-          : entry,
-      ),
-    );
-    cancelPendingTasks.current.clear();
-    setCancelPending({});
     updateFeedbackState(resetFeedback);
   }
   function invalidateFeedbackSecurity() {
-    stopFeedbackController.current.clearDiagnostics();
+    composerState.submission.securityInvalidated();
     updateFeedbackState(clearSecurityFeedback);
   }
   const snapshot = appState.snapshot;
@@ -652,9 +278,6 @@ function AppContent() {
   );
 
   const snapshotLoaded = appState.snapshotReceivedAt !== null;
-  useEffect(() => {
-    stopFeedbackController.current.observe(snapshot);
-  }, [snapshot]);
   // The Task list's commands, dialogs, archive notice and archived rows
   // (features/tasks), provided to the views below with TaskListProvider.
   const taskList = useTaskList({
@@ -712,37 +335,11 @@ function AppContent() {
     () => navigableTasks(snapshot),
     [snapshot],
   );
-  const handoffDrafts = useMemo(
-    () =>
-      draftStore
-        .handoffRecords()
-        .map(({ operationId, record }) =>
-          restoredHandoffDraft(
-            operationId,
-            draftStore.storeIdentity ?? "",
-            record,
-          ),
-        ),
-    // The store's version names every change to its records.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [draftStore, draftStore.version],
-  );
   const newTaskDraftActive =
     appState.draftOpen || appState.activeTaskId === null;
   const showingNewTaskDraft = route === "workbench" && newTaskDraftActive;
-  const handoff = newTaskDraftActive
-    ? handoffDrafts.find(
-        (d) =>
-          d.operationId === handoffId &&
-          d.source.account === snapshot.inbox.accountScope,
-      )
-    : undefined;
-  const handoffLocked = Boolean(handoff?.pendingWorkspace || handoffBusy);
-  const newTaskDraftId = handoff
-    ? handoffDraftKey(handoff.operationId)
-    : newTaskDraftStorageId(newTaskDraftActive, appState.draftProjectId);
-  // The Composer's drafts (features/composer): which one shows, the scope
-  // its actions belong to, and its directory.
+  // The Composer's drafts (features/composer): which one shows, an inbox
+  // handoff's included, the scope its actions belong to, and its directory.
   const composerDrafts = useComposerDrafts({
     draftStore,
     snapshot,
@@ -751,19 +348,10 @@ function AppContent() {
     selectedTaskSummary,
     newTaskDraftActive,
     draftProjectId: appState.draftProjectId,
-    newTaskDraftId,
-    pendingWorkspace: handoff?.pendingWorkspace ?? null,
-    submissionInstance: (draftId) =>
-      newTaskSubmissionInstances.current.get(draftId) ?? 0,
   });
   const {
-    taskDrafts,
-    newTaskDrafts,
     composerDraft,
-    updateComposerDraft,
-    composerDraftRef,
     composerDraftScope,
-    composerDraftScopeRef,
     composerWorkspace,
     personalComposerCatalog,
   } = composerDrafts;
@@ -853,57 +441,9 @@ function AppContent() {
   // page: it still shows running, or its failure, after the person leaves
   // the page and comes back.
   const skillCatalogRefresh = useSkillCatalogRefresh();
-  // Unknown results still own their local record, including in other Tasks.
-  const localSubmissionCount = localSubmissions.filter(
-    (entry) =>
-      !entry.reusableDraft &&
-      (entry.scope !== composerDraftScope ||
-        entry.state === "submitting" ||
-        entry.state === "accepted" ||
-        entry.state === "unknown"),
-  ).length;
-  const draftSubmissionSession = submissionSessions.current.get(
-    `${bridgeGenerationRef.current}:${composerDraftScope}`,
-  );
-  const taskIdentityPending =
-    newTaskDraftActive &&
-    Boolean(draftSubmissionSession && !draftSubmissionSession.creationUnknown);
-  useEffect(() => {
-    const id = draftSubmissionSession?.targetTaskId;
-    if (
-      !newTaskDraftActive ||
-      !newTaskDraftId ||
-      !id ||
-      settingsOpen ||
-      searchOpen ||
-      route !== "workbench" ||
-      navigation.taskPending(id)
-    )
-      return;
-    navigation.selectTaskWhenListed(id);
-    pendingTaskDraftSource.current = {
-      taskId: id,
-      draftId: newTaskDraftId,
-      generation: bridgeGenerationRef.current,
-    };
-    void refreshSnapshot();
-  }, [
-    draftSubmissionSession?.targetTaskId,
-    newTaskDraftActive,
-    newTaskDraftId,
-    settingsOpen,
-    searchOpen,
-    route,
-    refreshSnapshot,
-  ]);
-  const handoffBlocksSubmission =
-    newTaskDraftActive &&
-    handoffId !== null &&
-    !taskIdentityPending &&
-    (!handoff || !composerWorkspace || handoffLocked);
   // The Composer (features/composer): the next message, its model and
-  // approval mode, its files and commands. The submission, the stop and the
-  // handoff are still here and meet it through these inputs (PR 15).
+  // approval mode, its files and commands, its submission and stop, and the
+  // inbox handoff in the new task's draft.
   const composerState = useComposer({
     snapshot,
     activeTask,
@@ -924,64 +464,27 @@ function AppContent() {
       compact: () => void run.compact(),
     },
     openNewTaskDraft: () => navigation.openNewTaskDraft(null),
-    submission: {
-      localSubmissionCount,
-      taskIdentityPending,
-      session: (key) => submissionSessions.current.get(key),
-      release: releaseNewTaskSubmission,
-      instance: (draftId) =>
-        newTaskSubmissionInstances.current.get(draftId) ?? 0,
-      records: {
-        current: () => localSubmissionsRef.current,
-        // Ready grants from rejected sends yield when the user adds files.
-        stripAttachments: (ids) =>
-          setLocalSubmissions((entries) =>
-            entries.map((entry) =>
-              ids.has(entry.operationId) && entry.draft.kind === "multimodal"
-                ? {
-                    ...entry,
-                    draft: draftWithoutAttachments(entry.draft, true),
-                  }
-                : entry,
-            ),
-          ),
-      },
+    navigation: {
+      selectTaskWhenListed: (taskId) => navigation.selectTaskWhenListed(taskId),
+      taskPending: (taskId) => navigation.taskPending(taskId),
+      showWorkbench: () => navigation.showPage("workbench"),
     },
-    handoff: {
-      draftId: handoff ? handoffDraftKey(handoff.operationId) : null,
-      model: handoff?.model ?? null,
-      locked: handoffLocked,
-      blocksSubmission: handoffBlocksSubmission,
-    },
+    readingAnchor: localReadingAnchor,
+    retainHistory: run.retainHistory,
   });
   const {
     setNewTaskApprovalOverride,
     newTaskRequestedModel,
-    setNewTaskRequestedModel,
     newTaskApprovalMode,
     composer,
     composerModelTrigger,
     inputHistoryReader,
-    attachmentAudience,
-    taskCanCompose,
-    taskOperationInFlight,
     taskDraftAction,
-    taskDraftActionContext,
-    attachmentRemoval,
-    referenceCheck,
-    setCheckingReferences,
-    setAttachmentError,
-    attachmentBusyRef,
     attachmentOperation,
     loadAttachmentPreview,
-    releaseRejectedDraftAttachments,
     pruneDrafts,
-    skillCatalog,
     currentComposerDraft,
-    outgoingDraft,
     newTaskModelState,
-    canSubmit,
-    reportDraftPreserved,
     restoreQueuedDraftText,
     fileReferenceAllowed,
     prepareFileReferenceRef,
@@ -1006,48 +509,6 @@ function AppContent() {
       void hostSettings.update({ modelSetupIntroduced: true }).catch(() => {}),
     composer,
   });
-  // Readies the new task's draft of a project before it shows: what the
-  // handoff, the draft's choices and its submission keep (navigation opens
-  // it, app/navigation.ts).
-  const prepareNewTaskDraft = useCallback(
-    (projectId: string | null) => {
-      setHandoffId(null);
-      setHandoffNotice(null);
-      setNewTaskApprovalOverride(null);
-      setNewTaskRequestedModel(null);
-      const projectKey = projectId ?? unscopedNewTaskDraftId;
-      const instance = newTaskSubmissionInstances.current.get(projectKey) ?? 0;
-      const key = `${bridgeGenerationRef.current}:new-task:${projectKey}:${instance}`;
-      const session = submissionSessions.current.get(key);
-      if (session?.creationUnknown) {
-        releaseNewTaskSubmission(key);
-      }
-      if (
-        (!session || session.creationUnknown) &&
-        projectId !== null &&
-        newTaskDraftId === unscopedNewTaskDraftId &&
-        !submissionSessions.current.has(
-          `${bridgeGenerationRef.current}:${composerDraftScopeRef.current}`,
-        )
-      ) {
-        if (
-          newTaskDrafts.moveDraft(newTaskDraftId, projectKey) ===
-          "preserve_both"
-        )
-          reportDraftPreserved(projectKey);
-      }
-      if (!session?.targetTaskId) return null;
-      pendingTaskDraftSource.current = {
-        taskId: session.targetTaskId,
-        draftId: projectKey,
-        generation: bridgeGenerationRef.current,
-      };
-      return session.targetTaskId;
-    },
-    // The draft store's move stays the same for a store.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [newTaskDrafts.moveDraft, newTaskDraftId],
-  );
   // Where the person goes, and what that settles (app/navigation.ts).
   const navigation = useNavigation({
     snapshot,
@@ -1058,11 +519,8 @@ function AppContent() {
     modelSetup,
     renaming: taskList.rename.editor !== null,
     newTaskProjectId: initialNewTaskProjectId,
-    leaveHandoff: () => {
-      setHandoffId(null);
-      setHandoffNotice(null);
-    },
-    prepareNewTaskDraft,
+    leaveHandoff: composerState.leaveHandoff,
+    prepareNewTaskDraft: composerState.prepareNewTaskDraft,
     // Search's own, below; called only once this render is done.
     search: {
       opening: () => search.opening(),
@@ -1178,51 +636,9 @@ function AppContent() {
         // (features/approvals/hooks.ts). They observe the snapshot here,
         // before the steps below.
         snapshotWriter.accept(next);
-        setLocalSubmissions((entries) =>
-          entries.flatMap((entry) => {
-            if (
-              taskHasSubmission(
-                next.tasks.find((task) => task.id === entry.taskId),
-                entry.operationId,
-              )
-            )
-              return [];
-            const observed = next.receipts.some(
-              (receipt) =>
-                receipt.taskId === entry.taskId &&
-                receipt.operationId === entry.operationId &&
-                receipt.observed,
-            );
-            return [
-              {
-                ...entry,
-                state:
-                  observed &&
-                  (entry.state === "unknown" || entry.state === "submitting")
-                    ? ("accepted" as const)
-                    : entry.state,
-              },
-            ];
-          }),
-        );
-        reconcileSubmissionProjection(next, generation);
+        composerState.submission.acceptSnapshot(next, generation);
         run.acceptSnapshot(next);
-        const projectedTaskIds = next.taskIndex.map((task) => task.id);
-        pruneDrafts([
-          ...projectedTaskIds,
-          ...pendingTaskDraftRetention.current,
-        ]);
-        for (const taskId of projectedTaskIds)
-          pendingTaskDraftRetention.current.delete(taskId);
-        for (const [key, session] of submissionSessions.current) {
-          const taskId = session.targetTaskId;
-          if (
-            taskId &&
-            !selectableTask(next, taskId) &&
-            !pendingTaskDraftRetention.current.has(taskId)
-          )
-            releaseNewTaskSubmission(key);
-        }
+        composerState.acceptListed(next);
         dispatchApp({
           type: "snapshot.accepted",
           snapshot: next,
@@ -1231,16 +647,7 @@ function AppContent() {
         });
         // The Task waiting to open opens if this snapshot lists it, after
         // the reducer took the snapshot; the draft kept for it moves first.
-        navigation.openListedTask(next, (taskId) => {
-          const source = pendingTaskDraftSource.current;
-          if (source?.taskId !== taskId) return;
-          const draft = newTaskDrafts.currentDraft(source.draftId);
-          if (draft && source.generation === bridgeGenerationRef.current) {
-            taskDrafts.setDraft(taskId, draft);
-            newTaskDrafts.clearDraft(source.draftId);
-          }
-          pendingTaskDraftSource.current = null;
-        });
+        navigation.openListedTask(next, composerState.submission.takeDraftFor);
       },
       onStatus: (next) => {
         if (next.kind === "connected") setRootRenderBlockReason(null);
@@ -1307,14 +714,7 @@ function AppContent() {
         search: searchOpen,
         searchQuery: searchOpen ? search.hostQuery : "",
         searchCursor: searchOpen ? search.cursor : null,
-        receipts: localSubmissions.flatMap((entry) =>
-          entry.taskId &&
-          (entry.state === "submitting" ||
-            entry.state === "accepted" ||
-            entry.state === "unknown")
-            ? [{ taskId: entry.taskId, operationId: entry.operationId }]
-            : [],
-        ),
+        receipts: composerState.submission.receipts,
       })
       .catch(() => undefined);
   }, [
@@ -1323,29 +723,11 @@ function AppContent() {
     appState.activeTaskId,
     bridgeGeneration,
     searchOpen,
-    localSubmissions,
+    composerState.submission.receipts,
     run.history.cursor,
     search.hostQuery,
     search.cursor,
   ]);
-  // A record that turns unknown owns its own reconciliation: the snapshot that
-  // reveals it may already have been read, and an idle Host publishes no other.
-  useEffect(() => {
-    const snapshot = snapshotStore.get();
-    if (snapshot) reconcileSubmissionProjection(snapshot, bridgeGeneration);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [localSubmissions, bridgeGeneration]);
-  useEffect(() => {
-    if (!appState.activeTaskId || appState.draftOpen) return;
-    for (const [key, session] of submissionSessions.current) {
-      if (
-        !key.includes(":new-task:") ||
-        session.targetTaskId !== appState.activeTaskId
-      )
-        continue;
-      releaseNewTaskSubmission(key);
-    }
-  }, [appState.activeTaskId, appState.draftOpen]);
   // The native shortcut that opens Settings (app/navigation.ts).
   useEffect(() => {
     if (!client.available()) return;
@@ -1377,547 +759,18 @@ function AppContent() {
       taskPanel.dismiss(false);
     window.requestAnimationFrame(navigation.focusPendingRequest);
   }
-  function setCancelPendingForTask(taskId: string, pending: boolean) {
-    if (pending) cancelPendingTasks.current.add(taskId);
-    else cancelPendingTasks.current.delete(taskId);
-    setCancelPending((current) => {
-      const next = { ...current };
-      if (pending) next[taskId] = true;
-      else delete next[taskId];
-      return next;
-    });
-  }
-  function rememberHandoff(draft: HandoffDraft) {
-    draftStore.set(
-      { kind: "handoff", operationId: draft.operationId },
-      handoffRecord(draft),
-    );
-  }
-  const verifyDraftAliases = useCallback(
-    (source: HandoffSource, storeId: string, title: string) => {
-      try {
-        const saved = draftStore
-          .handoffRecords()
-          .map(({ operationId, record }) =>
-            restoredHandoffDraft(
-              operationId,
-              draftStore.storeIdentity ?? "",
-              record,
-            ),
-          );
-        for (const draft of matchingDrafts(
-          saved,
-          source.account,
-          storeId,
-          source.referenced,
-          source.canonical,
-        )) {
-          if (draft.pendingWorkspace) continue;
-          const aliases = [
-            ...new Set([...draft.aliases, source.referenced, source.canonical]),
-          ];
-          if (
-            aliases.length === draft.aliases.length &&
-            draft.source.canonical === source.canonical &&
-            draft.title === title
-          )
-            continue;
-          rememberHandoff({
-            ...draft,
-            title,
-            aliases,
-            source: { ...draft.source, canonical: source.canonical },
-          });
-        }
-      } catch {
-        setHandoffNotice("handoff.store_failed");
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [draftStore],
-  );
+  // Shows an inbox handoff's draft in the workbench: the Composer takes it,
+  // and the inbox's Task closes, in one render (plan §10.19.4).
   function showHandoffDraft(draft: HandoffDraft) {
     navigation.forgetPendingTask();
-    pendingTaskDraftSource.current = null;
+    composerState.handoff.show(draft);
     inboxPage.closeTask();
-    setHandoffNotice(null);
-    setHandoffId(draft.operationId);
-    setNewTaskApprovalOverride(null);
-    setNewTaskRequestedModel(draft.model);
     dispatchApp({ type: "task.draft.opened", projectId: null });
     navigation.showPage("workbench");
-  }
-  function startHandoffDraft(
-    source: HandoffSource,
-    storeId: string,
-    task: InboxTaskView,
-    message?: InboxMessage,
-  ) {
-    const { draft, originalMessage } = newHandoffDraft(
-      newComposerOperationId(),
-      source,
-      storeId,
-      task.name,
-      message,
-    );
-    try {
-      const initial = {
-        kind: "text" as const,
-        text: t("handoff.task_prompt", { id: source.canonical }),
-      };
-      if (!composerDraftWithinLimits(initial)) {
-        setHandoffNotice("handoff.prompt_too_long");
-        return;
-      }
-      rememberHandoff(draft);
-      newTaskDrafts.startDraft(
-        handoffDraftKey(draft.operationId),
-        initial,
-        originalMessage,
-      );
-      showHandoffDraft(draft);
-    } catch {
-      setHandoffNotice("handoff.store_failed");
-    }
   }
   function openLinkedSession(id: string) {
     inboxPage.closeTask();
     navigation.openTask(id);
-  }
-  async function finishDraftCreation(
-    draft: HandoffDraft,
-    id: string,
-    recovered: boolean,
-  ) {
-    const key = handoffDraftKey(draft.operationId);
-    // A recovery transfers the unsent input only to an empty composer, so
-    // the Task's own draft is read before it is compared.
-    if (recovered) await taskDrafts.loadDraft(id);
-    const recoveredInput = recovered
-      ? handoffInput(
-          newTaskDrafts.getDraft(key),
-          newTaskDrafts.originalMessage(key),
-        )
-      : null;
-    // If both drafts have edits, leave the source available for explicit use.
-    const keepSource =
-      recovered &&
-      (!recoveredInput || composerDraftHasContent(taskDrafts.getDraft(id)));
-    if (!keepSource) {
-      // The Task's draft first, then the handoff's slot and its record.
-      if (recoveredInput) taskDrafts.setDraft(id, recoveredInput);
-      newTaskDrafts.discardDraft(key);
-      draftStore.set({ kind: "handoff", operationId: draft.operationId }, null);
-    }
-    setHandoffId(null);
-    setHandoffNotice(
-      recovered && !recoveredInput
-        ? "handoff.quote_failed"
-        : keepSource
-          ? "handoff.both_drafts"
-          : recovered
-            ? "handoff.recovered"
-            : null,
-    );
-    pendingTaskDraftRetention.current.add(id);
-    pendingTaskDraftSource.current = null;
-    navigation.selectTaskWhenListed(id);
-    navigation.showPage("workbench");
-    void refreshSnapshot();
-  }
-  async function reconcileDraft() {
-    if (!handoff || !handoff.pendingWorkspace || handoffRequest.current) return;
-    const draft = handoff;
-    const generation = bridgeGenerationRef.current;
-    const scope = composerDraftScope;
-    const binding = snapshot.inbox.binding;
-    handoffRequest.current = draft.operationId;
-    setHandoffBusy(true);
-    try {
-      const id = await client.tasks.reconcileHandoff({
-        operationId: draft.operationId,
-        storeId: draft.storeId,
-        source: { ...draft.source, binding },
-      });
-      if (
-        generation !== bridgeGenerationRef.current ||
-        snapshotStore.get()?.inbox.accountScope !== draft.source.account ||
-        composerDraftScopeRef.current !== scope ||
-        attachmentAudience.current.route !== "workbench"
-      )
-        return;
-      if (id) await finishDraftCreation(draft, id, true);
-      else {
-        rememberHandoff({ ...draft, pendingWorkspace: null });
-        setHandoffNotice("handoff.not_created");
-      }
-    } catch {
-      setHandoffNotice("handoff.pending");
-    } finally {
-      handoffRequest.current = null;
-      setHandoffBusy(false);
-    }
-  }
-  async function submitRun() {
-    if (
-      !canSubmit ||
-      attachmentBusyRef.current ||
-      attachmentRemoval.current.busy
-    )
-      return;
-    const drafted = composerDraftRef.current;
-    const submitted = handoffInput(
-      reconcileSkillDraft(drafted, skillCatalog),
-      handoff
-        ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
-        : undefined,
-    );
-    if (!submitted) return;
-    const input = composerDraftToRunInput(submitted);
-    if (!input || referenceCheck.current) return;
-    if (submitted.kind === "multimodal") {
-      const targets = submitted.attachments.flatMap((a) =>
-        a.reference?.target ? [a.reference.target] : [],
-      );
-      if (targets.length) {
-        const controller = new AbortController();
-        const audience = attachmentAudience.current;
-        const current = () =>
-          !controller.signal.aborted &&
-          audience === attachmentAudience.current &&
-          taskDraftActionContext.current.allowed &&
-          composerDraftRef.current === drafted &&
-          !attachmentBusyRef.current &&
-          !attachmentRemoval.current.busy;
-        referenceCheck.current = controller;
-        setCheckingReferences(true);
-        try {
-          for (const target of targets) {
-            const result = await runFileAction(
-              target,
-              "check_current",
-              controller.signal,
-            );
-            if (!current()) return;
-            if (result !== "ready") {
-              setAttachmentError(
-                result === "changed" ? "file_changed" : "reference_unavailable",
-              );
-              return;
-            }
-          }
-        } catch {
-          if (current()) setAttachmentError("reference_unavailable");
-          return;
-        } finally {
-          referenceCheck.current = null;
-          setCheckingReferences(false);
-        }
-      }
-    }
-    const scope = composerDraftScope;
-    const generation = bridgeGenerationRef.current;
-    const operationId = newComposerOperationId();
-    const draftId = newTaskDraftId;
-    let taskId = !newTaskDraftActive ? (activeTask?.id ?? null) : null;
-    if (handoff) {
-      if (
-        !composerWorkspace ||
-        !newTaskModelState.intent ||
-        handoff.pendingWorkspace ||
-        handoffRequest.current
-      )
-        return;
-      handoffRequest.current = handoff.operationId;
-      setHandoffBusy(true);
-      let issued = false;
-      const binding = snapshot.inbox.binding;
-      const current = () =>
-        bridgeGenerationRef.current === generation &&
-        composerDraftScopeRef.current === scope &&
-        snapshotStore.get()?.inbox.binding === binding &&
-        snapshotStore.get()?.inbox.accountScope === handoff.source.account &&
-        attachmentAudience.current.route === "workbench";
-      try {
-        const detail = await client.readInboxTask(
-          binding,
-          handoff.source.referenced,
-        );
-        if (!current()) return;
-        if (
-          detail.state !== "ready" ||
-          !detail.task?.canLink ||
-          detail.task.id !== handoff.source.canonical
-        ) {
-          setHandoffNotice("handoff.stale");
-          return;
-        }
-        const source = {
-          ...handoff.source,
-          binding,
-          canonical: detail.task.id,
-        };
-        const pending = {
-          ...handoff,
-          source,
-          aliases: [...new Set([...handoff.aliases, source.canonical])],
-          model: newTaskModelState.intent.targetModelRef,
-          pendingWorkspace: composerWorkspace.id,
-        };
-        // The pending mark is on disk before the creation goes out, so a
-        // restart reconciles it instead of creating the Task twice.
-        if (
-          !(await draftStore.persist(
-            { kind: "handoff", operationId: pending.operationId },
-            handoffRecord(pending),
-          ))
-        ) {
-          if (current()) setHandoffNotice("handoff.store_failed");
-          return;
-        }
-        issued = true;
-        const created = await client.tasks.create(
-          {
-            kind: "manual",
-            workspaceId: composerWorkspace.id,
-            expectedWorkspaceEpoch: composerWorkspace.epoch,
-          },
-          newTaskModelState.intent,
-          runInputSkill(input)?.catalogRevision ?? null,
-          runInputSkill(input)?.selectionRevision ?? null,
-          newTaskApprovalMode,
-          composerWorkspace.projectEntry ? composerWorkspace.id : null,
-          {
-            source,
-            storeId: pending.storeId,
-            operationId: pending.operationId,
-          },
-        );
-        if (!created.accepted) {
-          rememberHandoff({ ...pending, pendingWorkspace: null });
-          if (current())
-            setHandoffNotice(mutationReasonMessageId(created.reason));
-          return;
-        }
-        if (!current()) return;
-        taskId = created.taskId;
-        await finishDraftCreation(pending, taskId, Boolean(created.existing));
-        if (created.existing) return;
-      } catch {
-        if (current())
-          setHandoffNotice(issued ? "handoff.pending" : "handoff.unavailable");
-        return;
-      } finally {
-        handoffRequest.current = null;
-        setHandoffBusy(false);
-      }
-    }
-    const key = `${generation}:${scope}`;
-    const audience = attachmentAudience.current;
-    let session = submissionSessions.current.get(key);
-    if (!session) {
-      if (!taskId && !newTaskModelState.intent) return;
-      session = new TaskSubmissionSession({
-        taskId,
-        current: () => bridgeGenerationRef.current === generation,
-        send: (id, target, value) => client.tasks.sendInput(id, target, value),
-        stop: (target) => client.tasks.stop(target),
-        create: () =>
-          client.tasks.create(
-            composerWorkspace
-              ? {
-                  kind: "manual",
-                  workspaceId: composerWorkspace.id,
-                  expectedWorkspaceEpoch: composerWorkspace.epoch,
-                  ensureProjectEntry: true,
-                }
-              : { kind: "automatic" },
-            newTaskModelState.intent!,
-            runInputSkill(input)?.catalogRevision ?? null,
-            runInputSkill(input)?.selectionRevision ?? null,
-            newTaskApprovalMode,
-            null,
-          ),
-        onCreated: (id) => {
-          pendingTaskDraftRetention.current.add(id);
-          if (
-            composerDraftScopeRef.current !== scope ||
-            attachmentAudience.current.route !== audience.route ||
-            attachmentAudience.current.settingsOpen !== audience.settingsOpen ||
-            attachmentAudience.current.searchOpen !== audience.searchOpen ||
-            submissionSessions.current.get(key) !== session
-          )
-            return;
-          setNewTaskApprovalOverride(null);
-          setNewTaskRequestedModel(null);
-          navigation.selectTaskWhenListed(id);
-          if (draftId)
-            pendingTaskDraftSource.current = {
-              taskId: id,
-              draftId,
-              generation,
-            };
-        },
-      });
-      submissionSessions.current.set(key, session);
-    }
-    // The submission owns this draft now. Responses never clear a later
-    // draft. The Host keeps the text until the submission is accepted.
-    if (draftId) newTaskDrafts.holdSubmitted(draftId);
-    else if (taskId) taskDrafts.holdSubmitted(taskId);
-    composerDraftRef.current = emptyComposerDraft();
-    const anchor = localReadingAnchor(
-      snapshotStore.get()?.tasks.find((task) => task.id === taskId) ?? null,
-      ++localSubmissionSequence.current,
-    );
-    const retained = localSubmissionsRef.current.filter(
-      (entry) => entry.reusableDraft,
-    );
-    const retired = retained.slice(
-      0,
-      Math.max(0, retained.length - maxLocalTaskSubmissions + 1),
-    );
-    const retiredIds = new Set(retired.map((entry) => entry.operationId));
-    setLocalSubmissions((entries) => [
-      ...entries.filter(
-        (entry) =>
-          !retiredIds.has(entry.operationId) &&
-          (entry.scope !== scope ||
-            entry.reusableDraft ||
-            entry.state === "submitting" ||
-            entry.state === "accepted" ||
-            entry.state === "unknown"),
-      ),
-      {
-        operationId,
-        taskId,
-        scope,
-        generation,
-        draft: submitted,
-        anchor,
-        state: "submitting",
-      },
-    ]);
-    void releaseRejectedDraftAttachments(retired, generation);
-    const result = await session.submit(
-      operationId,
-      input,
-      (target) => {
-        setLocalSubmissions((entries) =>
-          entries.map((entry) =>
-            entry.operationId === operationId
-              ? { ...entry, taskId: target }
-              : entry,
-          ),
-        );
-      },
-      () => {
-        setLocalSubmissions((entries) =>
-          entries.map((entry) =>
-            entry.operationId === operationId
-              ? { ...entry, state: "cancelled" }
-              : entry,
-          ),
-        );
-      },
-    );
-    if (draftId)
-      newTaskDrafts.releaseSubmitted(draftId, result.kind === "accepted");
-    else if (taskId)
-      taskDrafts.releaseSubmitted(taskId, result.kind === "accepted");
-    if (bridgeGenerationRef.current !== generation) return;
-    const reusableDraft =
-      result.kind === "create_rejected" || result.kind === "rejected";
-    if (
-      result.kind === "create_rejected" &&
-      session.canReleaseAfterCreationRejection &&
-      submissionSessions.current.get(key) === session
-    )
-      submissionSessions.current.delete(key);
-    const state =
-      result.kind === "accepted"
-        ? "accepted"
-        : result.kind === "cancelled"
-          ? "cancelled"
-          : result.kind === "unknown"
-            ? "unknown"
-            : "failed";
-    setLocalSubmissions((entries) =>
-      entries.map((entry) =>
-        entry.operationId === operationId
-          ? {
-              ...entry,
-              state,
-              reusableDraft,
-              inputSize:
-                result.kind === "rejected" ? result.inputSize : undefined,
-              reason: "reason" in result ? result.reason : undefined,
-              blockingTaskId:
-                "blockingTaskId" in result ? result.blockingTaskId : undefined,
-            }
-          : entry,
-      ),
-    );
-    await refreshSnapshot().catch(() => undefined);
-  }
-
-  async function cancelRun() {
-    if (bridgeUnavailable) return;
-    const taskId = !newTaskDraftActive ? activeTask?.id : undefined;
-    const scope = composerDraftScope;
-    const generation = bridgeGenerationRef.current;
-    const diagnosticSecurityEpoch = snapshot.securityEpoch;
-    const controller = stopFeedbackController.current;
-    if (controller.pending(scope, taskId ? activeTask : null)) return;
-    const session = submissionSessions.current.get(`${generation}:${scope}`);
-    if (!taskId && !session) return;
-    if (taskId && cancelPendingTasks.current.has(taskId)) return;
-    if (taskId) setCancelPendingForTask(taskId, true);
-    const token = controller.begin(
-      scope,
-      taskId
-        ? (snapshotStore.get()?.tasks.find((task) => task.id === taskId) ??
-            null)
-        : null,
-      localSubmissionsRef.current
-        .filter(
-          (entry) =>
-            entry.scope === scope &&
-            entry.generation === generation &&
-            ["submitting", "accepted", "unknown"].includes(entry.state),
-        )
-        .map((entry) => entry.operationId),
-    );
-    const current = () => bridgeGenerationRef.current === generation;
-    const target = (id: string) => {
-      if (current()) controller.target(token, id);
-    };
-    try {
-      let localOnly = false;
-      try {
-        if (session) ({ localOnly } = await session.stop(target));
-        else if (taskId) {
-          await client.tasks.stop(taskId);
-        }
-      } catch (error) {
-        if (!current()) return;
-        controller.settle(
-          token,
-          error instanceof BridgeCommandTimeoutError ? "unknown" : "failed",
-          diagnosticSecurityEpoch === snapshotStore.get()?.securityEpoch
-            ? errorText(error)
-            : undefined,
-        );
-        await refreshSnapshot().catch(() => undefined);
-        return;
-      }
-      if (!current()) return;
-      if (token.taskId && !localOnly) controller.settle(token, "awaiting");
-      else controller.retire(token);
-      await refreshSnapshot().catch(() => undefined);
-    } finally {
-      if (current() && taskId) setCancelPendingForTask(taskId, false);
-    }
   }
   const filesInConversation = useCallback(
     () =>
@@ -1976,30 +829,9 @@ function AppContent() {
   )
     commandBarFeedback.unshift(connectionShellStatus);
   const commandBarStatus = commandBarFeedback[0] ?? null;
-  const visibleSubmissions = localSubmissions.filter(
-    (entry) =>
-      (newTaskDraftActive
-        ? entry.scope === composerDraftScope
-        : entry.taskId === appState.activeTaskId) &&
-      !taskHasSubmission(activeTask ?? undefined, entry.operationId),
-  );
-  // The message back in the Composer, if it holds nothing else; a rejected
-  // one's record goes with it.
-  function reuseLocalSubmission(entry: LocalTaskSubmission) {
-    if (!composerDraftHasContent(composerDraftRef.current)) {
-      updateComposerDraft(
-        entry.draft.kind === "multimodal" && !entry.reusableDraft
-          ? draftWithoutAttachments(entry.draft, true)
-          : entry.draft,
-      );
-      if (entry.reusableDraft)
-        setLocalSubmissions((items) =>
-          items.filter((item) => item.operationId !== entry.operationId),
-        );
-    }
-    composer.current?.focus();
-  }
-  const localReadingInputs = visibleSubmissions.map((entry) => ({
+  // The Composer's messages the Host does not show yet, in the Run's view
+  // (features/tasks).
+  const localReadingInputs = composerState.submission.visible.map((entry) => ({
     operationId: entry.operationId,
     anchor: entry.anchor,
     content: (
@@ -2007,22 +839,14 @@ function AppContent() {
         key={entry.operationId}
         entry={entry}
         tasks={snapshot.taskIndex}
-        onReuse={() => reuseLocalSubmission(entry)}
+        onReuse={() => composerState.submission.reuse(entry)}
       />
     ),
   }));
   const pendingMessages = localReadingInputs.length ? (
     <>{localReadingInputs.map((item) => item.content)}</>
   ) : null;
-  const currentStopFeedback = stopFeedback.find((entry) =>
-    newTaskDraftActive
-      ? entry.scope === composerDraftScope
-      : entry.taskId === activeTask?.id,
-  );
-  const stopRequestPending = stopFeedbackController.current.pending(
-    composerDraftScope,
-    newTaskDraftActive ? null : activeTask,
-  );
+  const currentStopFeedback = composerState.submission.stopFeedback;
   const taskOperationFeedback = Object.values(statuses.entries).filter(
     (entry) =>
       entry?.local &&
@@ -2032,20 +856,8 @@ function AppContent() {
   );
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
-  const handoffStatus =
-    handoffNotice ??
-    (handoff?.pendingWorkspace
-      ? "handoff.pending"
-      : !outgoingDraft
-        ? "handoff.quote_failed"
-        : handoff && !composerWorkspace
-          ? "handoff.workdir"
-          : null);
-  const originalMessage = handoff
-    ? newTaskDrafts.originalMessage(handoffDraftKey(handoff.operationId))
-    : undefined;
   // The Composer as the workbench shows it (features/composer), with what
-  // other features give it; the stop and the handoff are still here (PR 15).
+  // other features give it.
   const composerFooter = (
     <TaskComposer
       composer={composerState}
@@ -2111,111 +923,6 @@ function AppContent() {
       onDismissFeedback={(key, cycle) =>
         updateFeedbackState((current) => dismissFeedback(current, key, cycle))
       }
-      submit={() => void submitRun()}
-      stop={{
-        action:
-          taskOperationInFlight || localSubmissionCount > 0 ? "run" : null,
-        disabled:
-          bridgeUnavailable ||
-          stopRequestPending ||
-          Boolean(activeTask && activeTask.id in cancelPending) ||
-          Boolean(
-            activeTask?.currentRunPhase === "stopping" &&
-            !activeTask.inputSubmissions.some(
-              (record) => record.state === "waiting",
-            ) &&
-            localSubmissionCount === 0,
-          ),
-        onStop: () => void cancelRun(),
-        notice: currentStopFeedback &&
-          !(
-            stopRequestPending &&
-            currentStopFeedback.runId === activeTask?.currentRunId &&
-            activeTask?.currentRunPhase
-          ) && (
-            <p className="projection-note task-stop-feedback" role="status">
-              {t(
-                currentStopFeedback.phase === "requesting" ||
-                  currentStopFeedback.phase === "awaiting"
-                  ? "run.activity.requesting_stop"
-                  : currentStopFeedback.phase === "failed"
-                    ? "run.stop_failed"
-                    : "run.stop_unconfirmed",
-              )}
-            </p>
-          ),
-      }}
-      handoff={{
-        shown: Boolean(handoff),
-        header: handoff && (
-          <>
-            <div className="composer-task-source">
-              <span>{t("handoff.source_task")}</span>
-              {handoff.title && (
-                <span
-                  className="composer-task-source-title"
-                  title={handoff.title}
-                >
-                  {handoff.title}
-                </span>
-              )}
-              <span>
-                {t("inbox.item_number", { id: handoff.source.canonical })}
-              </span>
-              {originalMessage && (
-                <label className="composer-source-quote">
-                  <input
-                    type="checkbox"
-                    checked={originalMessage.included}
-                    disabled={handoffLocked || !taskCanCompose}
-                    onChange={(event) => {
-                      newTaskDrafts.setOriginalMessage(
-                        handoffDraftKey(handoff.operationId),
-                        {
-                          ...originalMessage,
-                          included: event.currentTarget.checked,
-                        },
-                      );
-                      setHandoffNotice(null);
-                    }}
-                  />
-                  {t("handoff.quote")}
-                </label>
-              )}
-            </div>
-            {originalMessage?.included && (
-              <blockquote className="composer-source-preview">
-                {originalMessage.quote}
-              </blockquote>
-            )}
-          </>
-        ),
-        row: handoffStatus && (
-          <div className="inbox-handoff-row" role="status">
-            {t(handoffStatus)}
-            {handoff?.pendingWorkspace && (
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={handoffBusy || bridgeUnavailable}
-                onClick={() => void reconcileDraft()}
-              >
-                {t("handoff.check")}
-              </Button>
-            )}
-          </div>
-        ),
-        rememberModel: (model) => {
-          if (!handoff) return true;
-          try {
-            rememberHandoff({ ...handoff, model });
-            return true;
-          } catch {
-            setHandoffNotice("handoff.store_failed");
-            return false;
-          }
-        },
-      }}
     />
   );
   const pendingLocator =
@@ -2657,7 +1364,7 @@ function AppContent() {
           binding={snapshot.inbox.binding}
           tasks={snapshot.taskIndex}
           workspaces={snapshot.workspaces}
-          drafts={handoffDrafts}
+          drafts={composerState.handoff.drafts}
           ids={[
             ...(inboxPage.conversation?.messages.flatMap((m) => m.taskIds) ??
               []),
@@ -2669,12 +1376,22 @@ function AppContent() {
             snapshot.blockVersions.taskIndex,
             inboxPage.task?.detail?.requestId,
           ].join("/")}
-          onVerify={verifyDraftAliases}
+          onVerify={composerState.handoff.verifyAliases}
           onOpen={openLinkedSession}
-          onCreate={startHandoffDraft}
+          onCreate={(source, storeId, task, message) =>
+            composerState.handoff.start(
+              source,
+              storeId,
+              task,
+              message,
+              showHandoffDraft,
+            )
+          }
           onResume={showHandoffDraft}
         >
-          {handoffNotice && <p role="status">{t(handoffNotice)}</p>}
+          {composerState.handoff.notice && (
+            <p role="status">{t(composerState.handoff.notice)}</p>
+          )}
           <InboxMain
             inbox={snapshot.inbox}
             controller={inboxPage}
@@ -2726,7 +1443,8 @@ function AppContent() {
                 ? {
                     disabled: composerLocked,
                     contextBlocked:
-                      Boolean(handoff) || currentComposerDraft.kind === "skill",
+                      Boolean(composerState.handoff.current) ||
+                      currentComposerDraft.kind === "skill",
                     draftScope: composerDraftScope,
                     scheduledTasksAvailable:
                       snapshot.capabilities.scheduledTaskPersistenceHealth !==
@@ -2750,10 +1468,7 @@ function AppContent() {
                 localSubmissions={localReadingInputs}
                 webLink={markdownWebLink}
                 snapshotReceivedAt={appState.snapshotReceivedAt}
-                requestingStop={Boolean(
-                  stopRequestPending &&
-                  currentStopFeedback?.runId === activeTask?.currentRunId,
-                )}
+                requestingStop={composerState.submission.requestingStop}
                 composerHasDraft={composerDraftHasContent(composerDraft)}
                 retryAvailable={
                   taskDraftAction.allowed && taskDraftAction.prepareRunInput
