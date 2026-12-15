@@ -337,8 +337,10 @@ const Env = struct {
         try testing.expectEqual(if (moved_root) record_api.Settings.done else record_api.Settings.not_needed, progress.settings);
         if (moved_root) {
             const filled = try self.settings();
-            try testing.expectEqual(false, filled.automatic_error_reports.?);
             try testing.expectEqual(true, filled.model_setup_introduced.?);
+            // Left undecided: automatic reports take their default, on, and
+            // the language follows the system.
+            try testing.expect(filled.automatic_error_reports == null);
             try testing.expect(filled.display_language == null);
         } else try testing.expect(!try self.hasSettingsFile());
         try testing.expectEqual(record_api.Credentials.done, progress.account);
@@ -923,18 +925,18 @@ test "identity migration fills only the settings the user has not decided since 
     try env.init(.macos);
     defer env.deinit();
     // The launch that moved the root stopped before the settings were
-    // filled; the user then turned automatic reports on.
+    // filled; the user then decided the introduction and the reports.
     try testing.expectEqual(data_root.Outcome.moved, try prepare(&env, env.leases.leases()));
     const path = try env.settingsPath(testing.allocator);
     defer testing.allocator.free(path);
-    const bytes = try app_settings.encode(testing.allocator, .{ .automatic_error_reports = true });
+    const bytes = try app_settings.encode(testing.allocator, .{ .automatic_error_reports = false, .model_setup_introduced = false });
     defer testing.allocator.free(bytes);
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
     try env.launch(.macos, null);
     const kept = try env.settings();
-    try testing.expectEqual(true, kept.automatic_error_reports.?);
-    try testing.expectEqual(true, kept.model_setup_introduced.?);
+    try testing.expectEqual(false, kept.automatic_error_reports.?);
+    try testing.expectEqual(false, kept.model_setup_introduced.?);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const progress = (try env.record(arena.allocator())).?;

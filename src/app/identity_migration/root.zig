@@ -238,14 +238,12 @@ pub fn afterLeaseSteps(context: startup.AfterLease, legacy_root: ?[]const u8, fa
 }
 
 /// What a moved root's user settings become when no release that keeps
-/// them in the Host ever ran on it (record.zig, `Settings`). The user's
-/// choice of automatic error reports cannot be known, so they are off, as
-/// settings.zig does whenever that choice is lost. The model setup
+/// them in the Host ever ran on it (record.zig, `Settings`). The model setup
 /// introduction opened on its own at a first launch of those releases, so
-/// someone with a data root has handled it. The display language is left to
-/// follow the system.
+/// someone with a data root has handled it. Automatic error reports stay
+/// undecided, so they take their default, on; the display language follows
+/// the system.
 pub const lost_settings: app_settings.Values = .{
-    .automatic_error_reports = false,
     .model_setup_introduced = true,
 };
 
