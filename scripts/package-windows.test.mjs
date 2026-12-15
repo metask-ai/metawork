@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -91,18 +92,23 @@ test("Native package declares the shared PNG and prebuilt Windows icon", () => {
   assert.deepEqual(ico.subarray(0, 4), Buffer.from([0, 0, 1, 0]));
 });
 
-test("Windows application icon is embedded and assigned to installed shortcuts", () => {
+test("Windows executable resources come from the Native SDK", () => {
+  // The SDK embeds the first .ico that app.zon lists, with version
+  // information built from app.zon. A resource script of ours would define
+  // ICON 1 again and fail the link with duplicate resources.
   const build = readFileSync(new URL("../build.zig", import.meta.url), "utf8");
-  assert.match(build, /addWin32ResourceFile/u);
-  assert.match(build, /packaging\/windows\/metawork\.rc/u);
-  assert.match(build, /include_paths = &\.\{b\.path\("assets\/icons"\)\}/u);
-
-  const resource = readFileSync(
-    new URL("../packaging/windows/metawork.rc", import.meta.url),
-    "utf8",
+  assert.doesNotMatch(build, /addWin32ResourceFile|\.rc"/u);
+  assert.ok(
+    !existsSync(new URL("../packaging/windows/metawork.rc", import.meta.url)),
   );
-  assert.match(resource, /^#define IDI_METAWORK 1$/mu);
-  assert.match(resource, /^IDI_METAWORK ICON "app-icon\.ico"$/mu);
+  const manifest = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
+  const icons = manifest.match(/\.icons = \.\{(?<icons>[\s\S]*?)\n\s*\},/u)
+    ?.groups?.icons;
+  assert.ok(icons);
+  assert.equal(
+    [...icons.matchAll(/"([^"]+\.ico)"/gu)][0]?.[1],
+    "assets/icons/app-icon.ico",
+  );
 });
 
 test("installer hooks start Windows PowerShell without an inherited module path", () => {
