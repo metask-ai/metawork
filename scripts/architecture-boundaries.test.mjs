@@ -4213,11 +4213,7 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
   assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
   const loggingWindows = "src/native_sdk_compat/logging_windows.zig";
   assert.deepEqual(externSymbols(read(loggingWindows), ["kernel32", "ole32"]), [
-    "CoTaskMemFree",
-    "FreeLibrary",
-    "GetProcAddress",
     "GetUserPreferredUILanguages",
-    "LoadLibraryExW",
   ]);
   assert.deepEqual(
     zigFiles("src/").filter((file) =>

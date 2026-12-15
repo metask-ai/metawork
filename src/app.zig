@@ -362,6 +362,7 @@ const App = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         errdefer self.exit_reason = .startup_failed;
         try self.platform.start(native_runtime);
+        logWebEngine(native_runtime);
         if (self.launches) |launches| {
             // Launches made while this process started wait in the channel.
             launches.bind(&native_runtime.options.platform.services);
@@ -1573,6 +1574,22 @@ fn reportPreviousExit(io: std.Io, root: []const u8, previous: fault.PreviousRun,
         .origin = .unknown,
     });
     return summary;
+}
+
+/// One record per launch: the engine behind the WebViews and its dotted
+/// version, which bug reports need. A WebView2 preview channel appends its
+/// name to the version; the log keeps the version alone.
+fn logWebEngine(native_runtime: *native_sdk.Runtime) void {
+    var buffer: [native_sdk.max_web_engine_version_bytes]u8 = undefined;
+    const info = native_runtime.webEngine(&buffer) catch |err| {
+        logging.warn(.@"app.webview_engine", .{ .@"error" = err, .origin = .environment });
+        return;
+    };
+    var tokens = std.mem.tokenizeScalar(u8, info.version, ' ');
+    logging.record(.@"app.webview_engine", .{
+        .engine = info.name,
+        .version = logging.Version.init(tokens.next() orelse ""),
+    });
 }
 
 fn systemChinese() bool {

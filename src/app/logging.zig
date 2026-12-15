@@ -11,6 +11,7 @@ var engine: Engine = undefined;
 var installed = std.atomic.Value(bool).init(false);
 
 pub const LanguageTag = log.LanguageTag;
+pub const Version = log.Version;
 
 pub const Launch = struct {
     directory: []const u8,
@@ -31,7 +32,6 @@ extern fn metawork_observe_menu_quit() ?*anyopaque;
 extern fn metawork_end_menu_observation(?*anyopaque) void;
 extern fn metawork_native_menu_quit() bool;
 extern fn metawork_preferred_language([*]u8, usize) usize;
-extern fn metawork_webkit_version([*]u8, usize) usize;
 
 pub fn observeMenuQuit() ?*anyopaque {
     return if (builtin.os.tag == .macos) metawork_observe_menu_quit() else null;
@@ -43,15 +43,6 @@ pub fn endMenuObservation(token: ?*anyopaque) void {
 
 pub fn nativeMenuQuit() bool {
     return builtin.os.tag == .macos and metawork_native_menu_quit();
-}
-
-fn webviewVersion(buffer: []u8) ?log.Version {
-    const bytes = switch (builtin.os.tag) {
-        .macos => buffer[0..metawork_webkit_version(buffer.ptr, buffer.len)],
-        .windows => @import("windows_logging").version(buffer) orelse return null,
-        else => return null,
-    };
-    return log.Version.init(bytes);
 }
 
 pub fn systemLanguage(buffer: *[log.LanguageTag.max_bytes + 1]u8) log.LanguageTag {
@@ -66,7 +57,6 @@ pub fn systemLanguage(buffer: *[log.LanguageTag.max_bytes + 1]u8) log.LanguageTa
 fn startupHeader(process: log.Process, process_number: ?u64) log.Fields {
     var language_buffer: [log.LanguageTag.max_bytes + 1]u8 = undefined;
     var version_buffer: [96]u8 = undefined;
-    var webview_buffer: [96]u8 = undefined;
     const core_version = log.literal(core.version);
     return log.Fields.init(.{
         .product_version = log.literal(identity.version),
@@ -77,7 +67,6 @@ fn startupHeader(process: log.Process, process_number: ?u64) log.Fields {
         .os_version = osVersion(&version_buffer),
         .arch = builtin.cpu.arch,
         .ui_language = systemLanguage(&language_buffer),
-        .webview_version = if (process == .ui) webviewVersion(&webview_buffer) else null,
         .agentcore_version = if (process == .execution) @as(?@TypeOf(core_version), core_version) else null,
         .process_number = process_number,
         .abi_revision = if (process == .execution) @as(?u16, core.abi_revision) else null,

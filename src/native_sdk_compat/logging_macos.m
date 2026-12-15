@@ -1,7 +1,6 @@
 #import <AppKit/NSApplication.h>
 #import <AppKit/NSMenu.h>
 #import <AppKit/NSMenuItem.h>
-#import <WebKit/WKWebView.h>
 
 // AppKit delivers this on the main thread before invoking the menu action.
 // A system termination or logout never passes through the Quit menu item.
@@ -31,15 +30,6 @@ size_t metawork_preferred_language(char *buffer, size_t size) {
     @autoreleasepool {
         NSString *language = NSLocale.preferredLanguages.firstObject;
         if (![language getCString:buffer maxLength:size encoding:NSASCIIStringEncoding]) return 0;
-        return strlen(buffer);
-    }
-}
-
-size_t metawork_webkit_version(char *buffer, size_t size) {
-    @autoreleasepool {
-        NSBundle *webkit = [NSBundle bundleForClass:[WKWebView class]];
-        NSString *version = [webkit objectForInfoDictionaryKey:@"CFBundleVersion"];
-        if (![version getCString:buffer maxLength:size encoding:NSASCIIStringEncoding]) return 0;
         return strlen(buffer);
     }
 }

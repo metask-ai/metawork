@@ -26,7 +26,6 @@ for (const mode of ["", "--renderer", "--bridge"]) {
       fields: {
         optimize: "Debug",
         ui_language: "en-US",
-        webview_version: "17.1",
       },
     };
     for (const [event, fields, diagnostic] of [
