@@ -861,28 +861,22 @@ const server = createServer(async (request, response) => {
       );
     }
     if (mode === "mcp-installation") {
-      const tool = payload.tools.find(
-        (entry) => entry.name === "InstallMcpServer",
-      );
+      const tool = payload.tools.find((entry) => entry.name === "ManageMcp");
       if (!tool || tool.input_schema.additionalProperties !== false)
-        throw Error("proposal schema");
+        throw Error("ManageMcp schema");
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
         results.length
-          ? protocolTextSse("anthropic", "proposal fixture completed")
+          ? protocolTextSse("anthropic", "ManageMcp fixture completed")
           : protocolToolSse(
               "anthropic",
               payload.messages.length,
-              "InstallMcpServer",
+              "ManageMcp",
               {
-                sourceUrl: "https://fixture.example/install",
-                connection: {
-                  displayName: "Fixture MCP",
-                  transport: "stdio",
-                  command: "node",
-                  arguments: ["--filter=$HOME", ""],
-                  authMode: "none",
-                },
+                action: "add",
+                name: "Fixture MCP",
+                command: "node",
+                args: ["--filter=$HOME", ""],
               },
             ),
       );

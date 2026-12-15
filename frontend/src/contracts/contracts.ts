@@ -2467,8 +2467,6 @@ export type OfficeAnswerAction = OfficeComponentAction | "decline" | "continue";
 export type OfficeAnswerResult = { accepted: boolean };
 export const mcpInstallationPhases = [
   "preparing",
-  "needs_authorization",
-  "acquiring_credentials",
   "needs_credentials",
   "needs_oauth",
   "connecting",
@@ -2480,8 +2478,6 @@ export const mcpInstallationPhases = [
 ] as const;
 export const mcpInstallationFailures = [
   "invalid_request",
-  "credential_request_failed",
-  "credential_request_interrupted",
   "configuration_changed",
   "connection_failed",
   "authorization_failed",
@@ -2499,14 +2495,17 @@ export type McpInstallationOperation = {
   failure: (typeof mcpInstallationFailures)[number] | null;
   /** Present only when `failure` is `authorization_failed`. */
   authorizationFailure: McpAuthorizationFailure | null;
-  sourceOrigin: string;
+  /** An HTTP server's origin; null for STDIO. */
   targetOrigin: string | null;
+  /** A STDIO server's executable; null for HTTP. */
+  command: string | null;
   canCancel: boolean;
   missingCredentials: string[];
 };
 export type McpInstallation = {
   operations: McpInstallationOperation[];
-  notice: { taskId: string; runId: string } | null;
+  /** A ManageMcp request of that Run that MetaWork did not carry out. */
+  notice: { taskId: string; runId: string; action: "add" | "remove" } | null;
 };
 export type McpAuthorizationResult = {
   outcome:

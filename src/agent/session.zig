@@ -35,7 +35,6 @@ const image_generation = contract.image_generation;
 const generate_image = contract.generate_image;
 const generate_video = contract.generate_video;
 const deliver_file = @import("agent_file_delivery");
-const mcp_install = contract.mcp_install;
 const image_http = @import("agent_http_transport");
 
 pub const Protocol = surface.Protocol;
@@ -98,13 +97,12 @@ const RunImage = struct {
 
 pub const OwnedCoreEvent = event_pump.OwnedCoreEvent;
 pub const FileDeliveryReceipt = deliver_file.Receipt;
-pub const McpInstallRequest = mcp_install.InstallRequest;
-pub const McpParsedInstallRequest = mcp_install.ParsedInstallRequest;
-pub const parseMcpInstallRequest = mcp_install.parseInstallRequest;
-pub const McpInstallationInput = mcp_install.Input;
-pub const McpInstallationRequest = mcp_install.OwnedRequest;
-pub const McpInstallationResult = mcp_install.Result;
-pub const max_mcp_installation_bytes = mcp_install.max_bytes;
+pub const mcp_manage = contract.mcp_manage;
+pub const McpManageInput = mcp_manage.Input;
+pub const McpManageSubmission = mcp_manage.Submission;
+pub const McpManageAnswer = mcp_manage.Answer;
+pub const McpManageRunIdentity = mcp_manage.RunIdentity;
+pub const parseMcpManage = mcp_manage.parse;
 pub const read_office = contract.read_office;
 pub const load_office_dependencies = contract.load_office_dependencies;
 pub const view_image = @import("agent_contract").view_image;
@@ -547,7 +545,7 @@ pub const Session = struct {
     vision_usage: view_image.Usage = .{},
     vision_calls: [2]?*contract.CompletionCancellation = @splat(null),
     run_delivery: ?FileDeliveryInput = null,
-    run_mcp_installation: ?McpInstallationInput = null,
+    run_mcp_manage: ?McpManageInput = null,
     run_video: ?VideoGenerationRunInput = null,
     video_attempted: bool = false,
     video_receipt: ?VideoGenerationReceipt = null,
@@ -687,17 +685,17 @@ pub const Session = struct {
         input: RunInput,
         image_input: ?ImageGenerationRunInput,
         delivery_input: ?FileDeliveryInput,
-        mcp_input: ?McpInstallationInput,
+        mcp_input: ?McpManageInput,
         video_input: ?VideoGenerationRunInput,
     ) (Error || std.mem.Allocator.Error)!u64 {
         return self.prepareRunWithVision(input, image_input, delivery_input, mcp_input, video_input, null);
     }
 
-    pub fn prepareRunWithVision(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpInstallationInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input) (Error || std.mem.Allocator.Error)!u64 {
+    pub fn prepareRunWithVision(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input) (Error || std.mem.Allocator.Error)!u64 {
         return self.prepareRunWithReaders(input, image_input, delivery_input, mcp_input, video_input, vision, null);
     }
 
-    pub fn prepareRunWithReaders(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpInstallationInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
+    pub fn prepareRunWithReaders(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
         if (video_input) |video| video.validate() catch return error.InvalidRunInput;
         var image: ?RunImage = if (image_input) |value| .{
             .binding = image_generation.OwnedBinding.init(self.agent_runtime.allocator, value.binding) catch |err|
@@ -708,7 +706,7 @@ pub const Session = struct {
         return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, vision, office);
     }
 
-    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpInstallationInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
+    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
         var owned_input = try OwnedRunInput.init(
             self.agent_runtime.allocator,
             input,
@@ -767,7 +765,7 @@ pub const Session = struct {
         self.run_vision = vision;
         self.vision_usage = .{};
         self.run_delivery = delivery;
-        self.run_mcp_installation = mcp_input;
+        self.run_mcp_manage = mcp_input;
         std.debug.assert(self.run_video == null and self.video_cancellation == null);
         self.run_video = video;
         self.video_attempted = false;
@@ -2920,7 +2918,7 @@ pub const Session = struct {
         self.run_office = null;
         self.run_vision = null;
         self.run_delivery = null;
-        self.run_mcp_installation = null;
+        self.run_mcp_manage = null;
         std.debug.assert(self.video_cancellation == null);
         self.run_video = null;
     }
@@ -2979,7 +2977,7 @@ pub const Session = struct {
             read_office.Failure => read_office.name,
             load_office_dependencies.Failure => load_office_dependencies.name,
             deliver_file.Failure => deliver_file.name,
-            std.meta.Tag(mcp_install.Result) => mcp_install.name,
+            McpManageFailure => mcp_manage.name,
             else => @compileError("unclassified host tool failure"),
         };
         const origin: log.Origin = switch (T) {
@@ -3022,9 +3020,8 @@ pub const Session = struct {
                 .missing, .changed, .read_failed => .environment,
                 .unavailable => .unknown,
             },
-            std.meta.Tag(mcp_install.Result) => switch (reason) {
-                .submitted => unreachable,
-                .invalid_arguments, .cancelled => .user,
+            McpManageFailure => switch (reason) {
+                .invalid_arguments, .exists, .ambiguous, .not_found, .cancelled => .user,
                 .busy => .internal,
                 .unavailable => .unknown,
             },
@@ -3253,7 +3250,9 @@ pub const Session = struct {
 
     const McpResultHeader = struct { allocation_len: usize };
     const mcp_busy_result = "{\"status\":\"busy\"}";
-    pub fn executeMcpInstallation(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    /// Why a ManageMcp call ended without the Host taking it on, for the log.
+    pub const McpManageFailure = enum { invalid_arguments, busy, exists, ambiguous, not_found, unavailable, cancelled };
+    pub fn executeMcpManage(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         if (out) |result_out| result_out.* = emptyOwnedBytes();
         const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
@@ -3264,25 +3263,38 @@ pub const Session = struct {
         if (previous >= runtime.sessions.len * 8) {
             _ = runtime.mcp_results_outstanding.fetchSub(1, .acq_rel);
             result_out.* = .{ .ptr = @constCast(mcp_busy_result.ptr), .len = mcp_busy_result.len };
-            return self.toolFailed(raw_run.?.run_id, std.meta.Tag(mcp_install.Result).busy);
+            return self.toolFailed(raw_run.?.run_id, McpManageFailure.busy);
         }
         var transferred = false;
         defer if (!transferred) {
             _ = runtime.mcp_results_outstanding.fetchSub(1, .acq_rel);
         };
-        const allocation = runtime.allocator.alloc(u8, @sizeOf(McpResultHeader) + mcp_install.result_bytes) catch {
+        var performed = self.performMcpManage(arguments);
+        defer performed.deinit(runtime.allocator);
+        const body_capacity = switch (performed.outcome) {
+            .listed => |bytes| bytes.len,
+            else => mcp_manage.result_bytes,
+        };
+        const allocation = runtime.allocator.alloc(u8, @sizeOf(McpResultHeader) + body_capacity) catch {
             result_out.* = .{ .ptr = @constCast(mcp_busy_result.ptr), .len = mcp_busy_result.len };
-            return self.toolFailed(raw_run.?.run_id, std.meta.Tag(mcp_install.Result).busy);
+            return self.toolFailed(raw_run.?.run_id, McpManageFailure.busy);
         };
         defer if (!transferred) runtime.allocator.free(allocation);
-        const outcome = self.performMcpInstallation(arguments);
-        const encoded = mcp_install.result(allocation[@sizeOf(McpResultHeader)..], outcome) catch return self.failHostCallback();
+        var writer = std.Io.Writer.fixed(allocation[@sizeOf(McpResultHeader)..]);
+        mcp_manage.writeResult(&writer, performed.action, performed.server, performed.outcome) catch return self.failHostCallback();
+        const encoded = writer.buffered();
         std.mem.bytesAsValue(McpResultHeader, allocation[0..@sizeOf(McpResultHeader)]).* = .{ .allocation_len = allocation.len };
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .submitted) wire.HOST_OK else self.toolFailed(raw_run.?.run_id, std.meta.activeTag(outcome));
+        return switch (performed.outcome) {
+            .in_progress, .removing, .listed => wire.HOST_OK,
+            .invalid => self.toolFailed(raw_run.?.run_id, McpManageFailure.invalid_arguments),
+            .refused => |refusal| self.toolFailed(raw_run.?.run_id, switch (refusal) {
+                inline else => |tag| @field(McpManageFailure, @tagName(tag)),
+            }),
+        };
     }
-    pub fn releaseMcpInstallationResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
+    pub fn releaseMcpManageResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
         const result_out = out orelse return;
         const ptr = result_out.ptr orelse return;
@@ -3294,31 +3306,82 @@ pub const Session = struct {
         }
         result_out.* = emptyOwnedBytes();
     }
-    fn performMcpInstallation(self: *Session, arguments: wire.BytesViewV1) mcp_install.Result {
-        const bytes = sdk.borrowedBytes(arguments) catch return .invalid_arguments;
+
+    /// One ManageMcp call's outcome, with the server it named, for its result.
+    const McpManagePerformed = struct {
+        action: ?mcp_manage.Action = null,
+        /// The name the arguments gave, copied out before they are released.
+        server: ?[]u8 = null,
+        outcome: mcp_manage.Outcome,
+        /// The Host's list, owned until the result is written.
+        list: ?[]u8 = null,
+
+        fn deinit(self: *McpManagePerformed, allocator: std.mem.Allocator) void {
+            if (self.server) |value| allocator.free(value);
+            if (self.list) |value| allocator.free(value);
+            self.* = undefined;
+        }
+    };
+
+    fn performMcpManage(self: *Session, arguments: wire.BytesViewV1) McpManagePerformed {
+        const allocator = self.agent_runtime.allocator;
+        const bytes = sdk.borrowedBytes(arguments) catch return .{ .outcome = .{ .invalid = .malformed } };
+        var problem: mcp_manage.Problem = .malformed;
+        var parsed = mcp_manage.parse(allocator, bytes, &problem) catch |err| return switch (err) {
+            error.OutOfMemory => .{ .outcome = .{ .refused = .unavailable } },
+            error.Invalid => .{ .outcome = .{ .invalid = problem } },
+        };
+        defer parsed.deinit();
+        const action = std.meta.activeTag(parsed.request);
+        var performed: McpManagePerformed = .{ .action = action, .outcome = .{ .refused = .unavailable } };
+        const named: ?[]const u8 = switch (parsed.request) {
+            .add => |add| add.name,
+            .remove => |server| server,
+            .list => null,
+        };
+        if (named) |value| performed.server = allocator.dupe(u8, value) catch null;
         self.lock();
-        const input = self.run_mcp_installation;
+        const input = self.run_mcp_manage;
         const run_id = self.active_run_id;
         const generation = self.active_run_generation;
         const cancelled = self.state == .closing or self.state == .closed or self.termination_signal != null;
         self.unlock();
-        if (cancelled) return .cancelled;
-        const capability = input orelse return .unavailable;
-        var draft = mcp_install.decode(capability.allocator, bytes) catch |err| return if (err == error.OutOfMemory) .unavailable else .invalid_arguments;
+        if (cancelled) {
+            performed.outcome = .{ .refused = .cancelled };
+            return performed;
+        }
+        const capability = input orelse return performed;
+        if (parsed.request == .list) {
+            // A copy of what the Host has published; it never waits for the
+            // Host's main thread.
+            const list = capability.list_fn(capability.context, allocator) orelse return performed;
+            performed.list = list;
+            performed.outcome = .{ .listed = list };
+            return performed;
+        }
+        const submitted_bytes = if (parsed.request == .add) bytes else parsed.request.remove;
+        const copy = capability.allocator.dupe(u8, submitted_bytes) catch return performed;
+        const owned: mcp_manage.OwnedBytes = .{ .allocator = capability.allocator, .bytes = copy };
+        var submission: mcp_manage.Submission = if (parsed.request == .add) .{ .add = owned } else .{ .remove = owned };
         var moved = false;
-        defer if (!moved) draft.deinit();
+        defer if (!moved) submission.deinit();
         self.lock();
         if (self.active_run_id != run_id or self.active_run_generation != generation or self.termination_signal != null or self.state == .closing or self.state == .closed) {
             self.unlock();
-            return .cancelled;
+            performed.outcome = .{ .refused = .cancelled };
+            return performed;
         }
-        const result = capability.try_put_fn(capability.context, capability.task_id, run_id, generation, draft);
+        const answer = capability.submit_fn(capability.context, .{ .task_id = capability.task_id, .run_id = run_id, .generation = generation }, submission);
         self.unlock();
-        if (result == .submitted) {
-            moved = true;
-            capability.wake_fn(capability.context);
+        switch (answer) {
+            .accepted => {
+                moved = true;
+                capability.wake_fn(capability.context);
+                performed.outcome = if (parsed.request == .add) .in_progress else .removing;
+            },
+            .refused => |refusal| performed.outcome = .{ .refused = refusal },
         }
-        return result;
+        return performed;
     }
 
     const DeliveryResultHeader = struct { allocation_len: usize };

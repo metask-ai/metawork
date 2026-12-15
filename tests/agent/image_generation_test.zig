@@ -2445,7 +2445,7 @@ test "DeliverFile previous GenerateImage-only checkpoints restore without recrea
     try checkpointTools(1, true, .current);
 }
 
-test "InstallMcpServer restores genuine two-Host-tool checkpoints without restoring proposal authority" {
+test "ManageMcp restores genuine two-Host-tool checkpoints without restoring proposal authority" {
     try checkpointTools(2, false, .current);
     try checkpointTools(2, true, .current);
 }
@@ -3004,20 +3004,26 @@ test "GenerateVideo canonical Core restores the previous three Host tools with o
     try checkpointTools(3, true, .added_video);
 }
 
-test "InstallMcpServer canonical Core submits without a main-thread drain and releases owned results" {
+test "ManageMcp canonical Core submits and lists without a main-thread drain and releases owned results" {
     const Ingress = struct {
-        draft: ?agent.McpInstallationRequest = null,
+        submission: ?agent.McpManageSubmission = null,
         run_id: u64 = 0,
         generation: u64 = 0,
         wakes: usize = 0,
-        fn put(raw: *anyopaque, task_id: u64, run_id: u64, generation: u64, draft: agent.McpInstallationRequest) agent.McpInstallationResult {
+        lists: usize = 0,
+        fn submit(raw: *anyopaque, run: agent.McpManageRunIdentity, submission: agent.McpManageSubmission) agent.McpManageAnswer {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            std.debug.assert(task_id == 42);
-            if (self.draft != null) return .busy;
-            self.run_id = run_id;
-            self.generation = generation;
-            self.draft = draft;
-            return .{ .submitted = 7 };
+            std.debug.assert(run.task_id == 42);
+            if (self.submission != null) return .{ .refused = .busy };
+            self.run_id = run.run_id;
+            self.generation = run.generation;
+            self.submission = submission;
+            return .accepted;
+        }
+        fn list(raw: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.lists += 1;
+            return allocator.dupe(u8, "{\"servers\":[],\"truncated\":false}") catch null;
         }
         fn wake(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3029,9 +3035,9 @@ test "InstallMcpServer canonical Core submits without a main-thread drain and re
     defer h.deinit();
     const session = try h.session(.full_access, false);
     var ingress: Ingress = .{};
-    defer if (ingress.draft) |*draft| draft.deinit();
+    defer if (ingress.submission) |*submission| submission.deinit();
     for (0..3) |index| {
-        const input: ?agent.McpInstallationInput = if (index == 0) null else .{ .context = &ingress, .allocator = std.testing.allocator, .task_id = 42, .try_put_fn = Ingress.put, .wake_fn = Ingress.wake };
+        const input: ?agent.McpManageInput = if (index == 0) null else .{ .context = &ingress, .allocator = std.testing.allocator, .task_id = 42, .submit_fn = Ingress.submit, .list_fn = Ingress.list, .wake_fn = Ingress.wake };
         const id = try session.prepareRunWithTools(.{ .text = "Install the fixture MCP server." }, null, null, input, null);
         var work: Work = .{ .session = session, .id = id };
         const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
@@ -3042,7 +3048,7 @@ test "InstallMcpServer canonical Core submits without a main-thread drain and re
         while (h.runtime.takeEvent()) |value| {
             var event = value;
             defer event.deinit();
-            if (event.event.value == .known and event.event.value.known == .tool_result and std.mem.eql(u8, event.event.value.known.tool_result.name, "InstallMcpServer")) {
+            if (event.event.value == .known and event.event.value.known == .tool_result and std.mem.eql(u8, event.event.value.known.tool_result.name, "ManageMcp")) {
                 results += 1;
                 const content = event.event.value.known.tool_result.content;
                 try std.testing.expect(std.mem.indexOf(u8, content, switch (index) {
@@ -3056,10 +3062,13 @@ test "InstallMcpServer canonical Core submits without a main-thread drain and re
         try std.testing.expectEqual(@as(usize, 1), results);
         if (index == 1) try std.testing.expectEqual(id, ingress.run_id);
         try std.testing.expectEqual(@as(usize, 0), h.runtime.mcp_results_outstanding.load(.acquire));
-        try std.testing.expect(session.run_mcp_installation == null);
+        try std.testing.expect(session.run_mcp_manage == null);
     }
     try std.testing.expect(ingress.generation != 0);
     try std.testing.expectEqual(@as(usize, 1), ingress.wakes);
+    // The Host receives the add as the model sent it.
+    try std.testing.expect(std.mem.indexOf(u8, ingress.submission.?.add.bytes, "\"Fixture MCP\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ingress.submission.?.add.bytes, "--filter=$HOME") != null);
     try session.close(.session_close); // The unconsumed request cannot hold Session.close.
 }
 

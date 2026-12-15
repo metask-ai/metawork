@@ -26,7 +26,7 @@ pub const read_office = @import("read_office.zig");
 pub const load_office_dependencies = @import("load_office_dependencies.zig");
 pub const view_image = @import("view_image.zig");
 pub const generate_video = @import("generate_video.zig");
-pub const mcp_install = @import("mcp_install.zig");
+pub const mcp_manage = @import("mcp_manage.zig");
 
 // Namespaces the implementation keeps naming as its own files.
 const catalog = @import("agent_catalog");
@@ -130,10 +130,10 @@ pub const McpActivationTool = mcp_catalog.ActivationTool;
 pub const McpActivationUnavailableReason = surface.McpActivationUnavailableReason;
 pub const McpCatalogServer = mcp_catalog.Server;
 pub const McpConfigurationApplyOutcome = surface.McpConfigurationApplyOutcome;
-pub const McpInstallRequest = mcp_install.InstallRequest;
-pub const McpInstallationInput = mcp_install.Input;
-pub const McpInstallationRequest = mcp_install.OwnedRequest;
-pub const McpInstallationResult = mcp_install.Result;
+pub const McpManageInput = mcp_manage.Input;
+pub const McpManageSubmission = mcp_manage.Submission;
+pub const McpManageAnswer = mcp_manage.Answer;
+pub const McpManageRunIdentity = mcp_manage.RunIdentity;
 pub const McpRuntimeInput = mcp_runtime.Input;
 pub const McpSelection = mcp_catalog.Selection;
 pub const McpServerAllowlist = mcp_catalog.ServerAllowlist;
@@ -183,7 +183,7 @@ pub const max_generated_video_bytes = generate_video.max_file_bytes;
 pub const max_submitted_input_bytes = surface.max_submitted_input_bytes;
 pub const max_submitted_inputs = surface.max_submitted_inputs;
 pub const multimodal_input_limits = multimodal.input_limits;
-pub const parseMcpInstallRequest = mcp_install.parseInstallRequest;
+pub const parseMcpManage = mcp_manage.parse;
 pub const toolRouteDigest = control.toolRouteDigest;
 pub const tool_route_digest_bytes = control.tool_route_digest_bytes;
 pub const hostToolPermissionContext = capabilities.hostToolPermissionContext;
@@ -199,7 +199,7 @@ test {
     _ = image_generation;
     _ = generate_image;
     _ = generate_video;
-    _ = mcp_install;
+    _ = mcp_manage;
     _ = read_office;
     _ = load_office_dependencies;
 }

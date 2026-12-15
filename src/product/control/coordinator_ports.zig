@@ -72,10 +72,8 @@ pub fn mcpManagementPort(self: *Runtime) control_ports.McpManagementPort {
         .installation_request_fn = controlMcpInstallationRequest,
         .start_installation_fn = controlMcpStartInstallation,
         .observe_installation_fn = controlMcpObserveInstallation,
-        .next_installation_retry_candidate_fn = controlMcpNextInstallationRetryCandidate,
         .update_installation_fn = controlMcpUpdateInstallation,
         .capture_installation_fn = controlMcpCaptureInstallation,
-        .replace_installation_fn = controlMcpReplaceInstallation,
         .finish_installation_fn = controlMcpFinishInstallation,
         .cancel_installation_fn = controlMcpCancelInstallation,
         .release_installation_fn = controlMcpReleaseInstallation,
@@ -209,25 +207,17 @@ fn controlDrainAgentEvents(context: *anyopaque) anyerror!void {
 fn controlMcpInstallationRequest(context: *anyopaque) ?control_ports.McpInstallIngress {
     return controlOwner(context).pendingMcpInstallation();
 }
-fn controlMcpStartInstallation(context: *anyopaque, id: u64, existing: ?[]const u8) control_ports.McpManagementError!mcp_configuration.CreateResult {
-    return controlOwner(context).startMcpInstallation(id, existing);
+fn controlMcpStartInstallation(context: *anyopaque, id: u64) control_ports.McpManagementError!mcp_configuration.CreateResult {
+    return controlOwner(context).startMcpInstallation(id);
 }
 fn controlMcpObserveInstallation(context: *anyopaque, id: ?[]const u8) ?control_ports.McpInstallObservation {
     return controlOwner(context).observeMcpInstallation(id);
 }
-fn controlMcpNextInstallationRetryCandidate(context: *anyopaque, task_id: u64, index: *usize) control_ports.McpManagementError!?product_mcp.InstallationRetryCandidate {
-    const self = controlOwner(context);
-    const runtime = if (self.mcp) |*value| value else return null;
-    return runtime.nextInstallationRetryCandidate(task_id, index);
-}
 fn controlMcpUpdateInstallation(context: *anyopaque, generation: u64, input: mcp_configuration.InstallationUpdate) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
     return controlOwner(context).updateMcpInstallation(generation, input);
 }
-fn controlMcpCaptureInstallation(context: *anyopaque, generation: u64, id: []const u8, name: []const u8, manual: bool, secret: []u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).captureMcpInstallationCredential(generation, id, name, manual, secret);
-}
-fn controlMcpReplaceInstallation(context: *anyopaque, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).replaceMcpInstallation(generation, id, revision, connection);
+fn controlMcpCaptureInstallation(context: *anyopaque, generation: u64, id: []const u8, name: []const u8, secret: []u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
+    return controlOwner(context).captureMcpInstallationCredential(generation, id, name, secret);
 }
 fn controlMcpFinishInstallation(context: *anyopaque, id: []const u8, revision: u64, elapsed: u32) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
     return controlOwner(context).finishMcpInstallation(id, revision, elapsed);
@@ -235,10 +225,10 @@ fn controlMcpFinishInstallation(context: *anyopaque, id: []const u8, revision: u
 fn controlMcpCancelInstallation(context: *anyopaque, id: []const u8, revision: u64) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
     return controlOwner(context).cancelMcpInstallation(id, revision);
 }
-fn controlMcpReleaseInstallation(context: *anyopaque, id: u64) void {
+fn controlMcpReleaseInstallation(context: *anyopaque, id: u64, started: bool) void {
     const owner = controlOwner(context);
     const runtime = if (owner.mcp) |*value| value else return;
-    if (runtime.releaseInstallation(owner.io, id)) owner.publishMcpRuntimeChanges();
+    if (runtime.releaseInstallation(owner.io, id, started)) owner.publishMcpRuntimeChanges();
 }
 
 fn controlMcpInspect(context: *anyopaque) ?mcp_configuration.ManagementInspection {

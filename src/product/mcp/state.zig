@@ -903,7 +903,7 @@ test "MCP membership keeps what the user configures, however reachable its serve
     disabled.enabled = false;
     try std.testing.expect(!mcpMembershipKeeps(&.{disabled}, read));
     var stopping = base;
-    stopping.installation = .{ .task_id = 1, .run_id = 1, .source_message_id = 1, .revision = 1, .source_origin = "https://files.example.test", .request_refs = &.{}, .phase = .connecting, .stop_pending = true };
+    stopping.installation = .{ .task_id = 1, .run_id = 1, .revision = 1, .phase = .connecting, .stop_pending = true };
     try std.testing.expect(!mcpMembershipKeeps(&.{stopping}, read));
     try std.testing.expect(!mcpMembershipKeeps(&.{}, read));
     var unchecked = base;

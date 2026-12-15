@@ -229,15 +229,13 @@ pub const McpManagementPort = struct {
     commit_http_draft_fn: *const fn (*anyopaque, u64, *mcp_contract.MutationPreparation) McpManagementError!mcp_contract.CreateResult,
     context: *anyopaque,
     installation_request_fn: *const fn (*anyopaque) ?McpInstallIngress,
-    start_installation_fn: *const fn (*anyopaque, u64, ?[]const u8) McpManagementError!mcp_contract.CreateResult,
+    start_installation_fn: *const fn (*anyopaque, u64) McpManagementError!mcp_contract.CreateResult,
     observe_installation_fn: *const fn (*anyopaque, ?[]const u8) ?McpInstallObservation,
-    next_installation_retry_candidate_fn: *const fn (*anyopaque, u64, *usize) McpManagementError!?mcp.InstallationRetryCandidate,
     update_installation_fn: *const fn (*anyopaque, u64, mcp_contract.InstallationUpdate) McpManagementError!mcp_contract.ManagementOutcome,
-    capture_installation_fn: *const fn (*anyopaque, u64, []const u8, []const u8, bool, []u8) McpManagementError!mcp_contract.ManagementOutcome,
-    replace_installation_fn: *const fn (*anyopaque, u64, []const u8, u64, mcp_contract.InstallationConnection) McpManagementError!mcp_contract.ManagementOutcome,
+    capture_installation_fn: *const fn (*anyopaque, u64, []const u8, []const u8, []u8) McpManagementError!mcp_contract.ManagementOutcome,
     finish_installation_fn: *const fn (*anyopaque, []const u8, u64, u32) McpManagementError!mcp_contract.ManagementOutcome,
     cancel_installation_fn: *const fn (*anyopaque, []const u8, u64) McpManagementError!mcp_contract.ManagementOutcome,
-    release_installation_fn: *const fn (*anyopaque, u64) void,
+    release_installation_fn: *const fn (*anyopaque, u64, bool) void,
     observe_process_fn: *const fn (*anyopaque, mcp_contract.ProcessObservation) McpManagementError!bool,
     observe_connection_loss_fn: *const fn (*anyopaque, []const u8, [32]u8) McpManagementError!bool,
     inspect_fn: *const fn (*anyopaque) ?mcp_contract.ManagementInspection,
@@ -269,23 +267,19 @@ pub const McpManagementPort = struct {
     pub fn pendingInstallation(self: @This()) ?McpInstallIngress {
         return self.installation_request_fn(self.context);
     }
-    pub fn startInstallation(self: @This(), id: u64, existing: ?[]const u8) !mcp_contract.CreateResult {
-        return self.start_installation_fn(self.context, id, existing);
+    /// Starts the pending installation `id`: a new server, or the repair of
+    /// the failed server of its name, which Product determines.
+    pub fn startInstallation(self: @This(), id: u64) !mcp_contract.CreateResult {
+        return self.start_installation_fn(self.context, id);
     }
     pub fn installation(self: @This(), server_id: ?[]const u8) ?McpInstallObservation {
         return self.observe_installation_fn(self.context, server_id);
     }
-    pub fn nextInstallationRetryCandidate(self: @This(), task_id: u64, index: *usize) !?mcp.InstallationRetryCandidate {
-        return self.next_installation_retry_candidate_fn(self.context, task_id, index);
-    }
     pub fn updateInstallation(self: @This(), generation: u64, input: mcp_contract.InstallationUpdate) !mcp_contract.ManagementOutcome {
         return self.update_installation_fn(self.context, generation, input);
     }
-    pub fn captureInstallation(self: @This(), generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) !mcp_contract.ManagementOutcome {
-        return self.capture_installation_fn(self.context, generation, server_id, name, manual, secret);
-    }
-    pub fn replaceInstallation(self: @This(), generation: u64, id: []const u8, revision: u64, connection: mcp_contract.InstallationConnection) !mcp_contract.ManagementOutcome {
-        return self.replace_installation_fn(self.context, generation, id, revision, connection);
+    pub fn captureInstallation(self: @This(), generation: u64, server_id: []const u8, name: []const u8, secret: []u8) !mcp_contract.ManagementOutcome {
+        return self.capture_installation_fn(self.context, generation, server_id, name, secret);
     }
     pub fn finishInstallation(self: @This(), server_id: []const u8, revision: u64, elapsed: u32) !mcp_contract.ManagementOutcome {
         return self.finish_installation_fn(self.context, server_id, revision, elapsed);
@@ -293,8 +287,10 @@ pub const McpManagementPort = struct {
     pub fn cancelInstallation(self: @This(), server_id: []const u8, revision: u64) !mcp_contract.ManagementOutcome {
         return self.cancel_installation_fn(self.context, server_id, revision);
     }
-    pub fn releaseInstallation(self: @This(), id: u64) void {
-        self.release_installation_fn(self.context, id);
+    /// Ends the pending installation `id`; `started` says the coordinator
+    /// started it, so its Run is not told it was not carried out.
+    pub fn releaseInstallation(self: @This(), id: u64, started: bool) void {
+        self.release_installation_fn(self.context, id, started);
     }
 
     pub fn observeMcpProcess(self: McpManagementPort, observation: mcp_contract.ProcessObservation) !bool {

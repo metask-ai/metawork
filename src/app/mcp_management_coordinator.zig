@@ -799,55 +799,6 @@ const ConfigurationApplyJob = struct {
     }
 };
 
-const InstallationJob = struct {
-    http_engine: ?*http_execution.Engine = null,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    host: Host,
-    server: [mcp_configuration.created_identity_bytes]u8,
-    revision: u64,
-    request: agent.McpParsedInstallRequest,
-    transport_override: ?mcp_oauth.Transport,
-    cancellation: mcp_oauth.Cancellation,
-    values: [16]?[]u8 = @splat(null),
-    failed: bool = false,
-    finished: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-    fn run(self: *@This()) void {
-        defer {
-            self.finished.store(true, .release);
-            self.host.notify();
-        }
-        var http: mcp_oauth.StdHttpTransport = undefined;
-        const transport = self.transport_override orelse configured: {
-            const engine = self.http_engine orelse {
-                self.failed = true;
-                return;
-            };
-            http = .{ .http_engine = engine, .isolation = .of(.mcp_server, &self.server), .cancellation = &self.cancellation, .deadline = .fromNow(self.io, .{ .clock = .awake, .raw = .fromSeconds(30) }) };
-            break :configured http.transport();
-        };
-        for (self.request.parsed.value.credentials, 0..) |plan, i| {
-            if (self.cancellation.isCancelled()) {
-                self.failed = true;
-                return;
-            }
-            if (plan.kind != .http_json) continue;
-            self.values[i] = mcp_oauth.fetchInstallationCredential(self.allocator, transport, plan.url.?, plan.jsonPointer.?, mcp_platform.max_credential_secret_bytes) catch {
-                self.failed = true;
-                return;
-            };
-        }
-    }
-    fn deinit(self: *@This()) void {
-        if (self.thread) |thread| thread.join();
-        for (self.values) |value| if (value) |bytes| secureFree(self.allocator, bytes);
-        self.request.deinit();
-        const allocator = self.allocator;
-        allocator.destroy(self);
-    }
-};
-
 const ConfirmationState = struct {
     id: u64,
     page_token: u64 = 0,
@@ -860,7 +811,6 @@ const ConfirmationState = struct {
     kind: union(enum) {
         approval: struct { operation: u64, generation: u64, server: []u8, completion: *const Approval.Completion },
         oauth: []u8,
-        installation: struct { server: [mcp_configuration.created_identity_bytes]u8, revision: u64 },
     },
 };
 
@@ -876,7 +826,6 @@ pub const Coordinator = struct {
     host_environment: mcp_platform.HostEnvironment,
     transport_override: ?mcp_oauth.Transport = null,
     flow: ?*Flow = null,
-    installation_job: ?*InstallationJob = null,
     installation_server: ?[mcp_configuration.created_identity_bytes]u8 = null,
     installation_request_id: u64 = 0,
     installation_active_since: ?std.Io.Timestamp = null,
@@ -1245,129 +1194,6 @@ pub const Coordinator = struct {
         return .started;
     }
 
-    fn installationValue(self: *Coordinator, id: []const u8, name: []const u8) ![]u8 {
-        const observed = self.control.installation(id) orelse return error.InvalidState;
-        const slot = for (observed.credentials) |slot| {
-            if (std.mem.eql(u8, slot.name, name)) break slot;
-        } else return error.InvalidState;
-        const locator = slot.credential_ref orelse return error.CredentialUnavailable;
-        const resolver = self.credential_store.resolver();
-        return switch (resolver.resolve_fn(resolver.context, self.allocator, locator)) {
-            .value => |value| value,
-            else => error.CredentialUnavailable,
-        };
-    }
-
-    fn prepareInstallationConnection(self: *Coordinator, observation: control_ports.McpInstallObservation, request: agent.McpInstallRequest) !void {
-        const id = observation.server_id;
-        const d = request.connection;
-        var endpoint_bytes: [4096]u8 = undefined;
-        defer std.crypto.secureZero(u8, &endpoint_bytes);
-        var writer = std.Io.Writer.fixed(&endpoint_bytes);
-        var parts: std.array_list.Managed(mcp_configuration.EndpointPartInput) = .init(self.allocator);
-        defer parts.deinit();
-        if (d.endpoint) |template| {
-            var rest = template;
-            while (std.mem.indexOf(u8, rest, "{credential:")) |start| {
-                if (start != 0) {
-                    const before = writer.buffered().len;
-                    try writer.writeAll(rest[0..start]);
-                    try parts.append(.{ .value = writer.buffered()[before..], .is_credential = false });
-                }
-                const tail = rest[start + "{credential:".len ..];
-                const end = std.mem.indexOfScalar(u8, tail, '}') orelse return error.InvalidState;
-                const name = tail[0..end];
-                const plan = for (request.credentials) |plan| {
-                    if (plan.target == .endpoint and std.mem.eql(u8, plan.slot, name)) break plan;
-                } else return error.InvalidState;
-                const raw = try self.installationValue(&id, name);
-                defer secureFree(self.allocator, raw);
-                const value = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ plan.prefix, raw, plan.suffix });
-                defer secureFree(self.allocator, value);
-                const before = writer.buffered().len;
-                try std.Uri.Component.percentEncode(&writer, value, struct {
-                    fn unreserved(byte: u8) bool {
-                        return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "-._~", byte) != null;
-                    }
-                }.unreserved);
-                try parts.append(.{ .value = writer.buffered()[before..], .is_credential = true });
-                rest = tail[end + 1 ..];
-            }
-            if (rest.len != 0) {
-                const before = writer.buffered().len;
-                try writer.writeAll(rest);
-                try parts.append(.{ .value = writer.buffered()[before..], .is_credential = false });
-            }
-        }
-        const current = self.control.installation(&id) orelse return error.InvalidState;
-        const connection: mcp_configuration.InstallationConnection = if (std.mem.eql(u8, d.transport, "stdio")) .{ .stdio = .{
-            .display_name = d.displayName,
-            .command = d.command.?,
-            .arguments = d.arguments,
-            .cwd = d.cwd,
-            .auth_mode = if (std.mem.eql(u8, d.authMode, "static")) .static else .none,
-            .environment_names = d.environmentNames,
-        } } else if (std.mem.eql(u8, d.authMode, "oauth")) .{ .oauth = .{ .display_name = d.displayName, .url = writer.buffered(), .sensitive_endpoint = true, .endpoint_parts = parts.items, .client = .dynamic_registration } } else .{ .http = .{
-            .display_name = d.displayName,
-            .url = writer.buffered(),
-            .sensitive_endpoint = true,
-            .endpoint_parts = parts.items,
-            .auth_mode = if (std.mem.eql(u8, d.authMode, "static")) .static else .none,
-            .header_names = d.headerNames,
-        } };
-        const outcome = try self.control.replaceInstallation(current.generation, &id, current.revision, connection);
-        if (outcome != .saved and outcome != .saved_recovery_required and outcome != .unchanged) return error.InvalidState;
-        // Bind derived secrets to the final destination. Replacing a private
-        // endpoint first retires slots that belonged to the old destination.
-        for (request.credentials) |plan| {
-            if (plan.target == .endpoint) continue;
-            const raw = try self.installationValue(&id, plan.slot);
-            defer secureFree(self.allocator, raw);
-            const part = if (plan.target == .header) std.mem.trim(u8, raw, " \t") else raw;
-            if (plan.target == .header and part.len == 0) return error.CredentialUnavailable;
-            const value = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ plan.prefix, part, plan.suffix });
-            defer secureFree(self.allocator, value);
-            const updated = self.control.installation(&id) orelse return error.InvalidState;
-            const capture = switch (plan.target) {
-                .header, .environment => try self.control.captureMcpStaticSecret(updated.generation, .{ .server_id = &id, .slot_name = plan.name.?, .secret = value }),
-                .client_secret => try self.control.captureMcpOauthClientSecret(updated.generation, .{ .server_id = &id, .secret = value }),
-                .endpoint => unreachable,
-            };
-            if (capture != .saved and capture != .saved_recovery_required) return error.CredentialUnavailable;
-        }
-    }
-
-    fn confirmInstallation(self: *Coordinator, observation: control_ports.McpInstallObservation) !void {
-        if (!self.host.confirmation_available) return;
-        const operation = observation;
-        var request = try self.installationRequest(operation.request_refs);
-        defer request.deinit();
-        var storage: [32 * 1024]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&storage);
-        try writer.writeAll("Allow this MCP installation and its credential destinations?\nThe saved connection will reconnect or start automatically on future launches.\n");
-        try writeQuotedDetailField(&writer, "Installation source", operation.source_origin);
-        if (observation.endpoint_origin) |origin| try writeQuotedDetailField(&writer, "Use credentials on", origin);
-        for (request.parsed.value.credentials) |plan| if (plan.url) |url| {
-            const origin = mcp_configuration.endpointOrigin(url, 4096) orelse return error.InvalidState;
-            try writeQuotedDetailField(&writer, "Get credentials from", origin);
-        };
-        if (request.parsed.value.connection.command) |command| {
-            try writeQuotedDetailField(&writer, "Command", command);
-            for (request.parsed.value.connection.arguments) |argument| try writeQuotedDetailField(&writer, "Argument", argument);
-            if (request.parsed.value.connection.cwd) |cwd| try writeQuotedDetailField(&writer, "Working directory", cwd);
-        }
-        const details = try self.allocator.dupe(u8, writer.buffered());
-        errdefer self.allocator.free(details);
-        self.confirmation = .{ .id = try self.nextConfirmationId(), .details = details, .title = "Authorize MCP installation", .approval_label = "Allow installation", .kind = .{ .installation = .{
-            .server = observation.server_id,
-            .revision = operation.revision,
-        } } };
-        self.requestConfirmationPage() catch |err| {
-            self.confirmation = null;
-            return err;
-        };
-    }
-
     fn installationElapsed(self: *Coordinator) u32 {
         const since = self.installation_active_since orelse return self.installation_elapsed;
         const elapsed = @max(@as(i96, 0), std.Io.Timestamp.now(self.io, .awake).nanoseconds - since.nanoseconds);
@@ -1382,7 +1208,7 @@ pub const Coordinator = struct {
         const result = try self.control.updateInstallation(observation.generation, .{ .server_id = &id, .expected_revision = operation.revision, .phase = phase, .failure = failure, .active_elapsed_ms = elapsed });
         if (result != .saved and result != .saved_recovery_required) return false;
         self.installation_elapsed = elapsed;
-        self.installation_active_since = if (phase == .preparing or phase == .acquiring_credentials or phase == .connecting) .now(self.io, .awake) else null;
+        self.installation_active_since = if (phase == .preparing or phase == .connecting) .now(self.io, .awake) else null;
         self.host.notify();
         return true;
     }
@@ -1393,36 +1219,6 @@ pub const Coordinator = struct {
         };
     }
 
-    fn installationRequest(self: *Coordinator, request_refs: []const []const u8) !agent.McpParsedInstallRequest {
-        var bytes: [agent.max_mcp_installation_bytes]u8 = undefined;
-        defer std.crypto.secureZero(u8, &bytes);
-        var writer = std.Io.Writer.fixed(&bytes);
-        const resolver = self.credential_store.resolver();
-        for (request_refs) |locator| {
-            const value = switch (resolver.resolve_fn(resolver.context, self.allocator, locator)) {
-                .value => |value| value,
-                else => return error.CredentialUnavailable,
-            };
-            defer secureFree(self.allocator, value);
-            try writer.writeAll(value);
-        }
-        return agent.parseMcpInstallRequest(self.allocator, writer.buffered());
-    }
-
-    fn installationRetry(self: *Coordinator, pending: control_ports.McpInstallIngress, request: agent.McpInstallRequest) !?[mcp_configuration.created_identity_bytes]u8 {
-        if (request.serverId != null) return null;
-        var candidate: ?[mcp_configuration.created_identity_bytes]u8 = null;
-        var index: usize = 0;
-        while (try self.control.nextInstallationRetryCandidate(pending.task_id, &index)) |retired| {
-            var original = try self.installationRequest(retired.request_refs);
-            defer original.deinit();
-            if (!std.mem.eql(u8, original.parsed.value.sourceUrl, request.sourceUrl)) continue;
-            if (candidate != null) return error.AmbiguousInstallationTarget;
-            candidate = retired.server_id;
-        }
-        return candidate;
-    }
-
     fn drainInstallation(self: *Coordinator) !bool {
         if (self.stopping) return false;
         if (self.installation_server == null) {
@@ -1430,33 +1226,27 @@ pub const Coordinator = struct {
                 self.installation_server = observed.server_id;
                 self.installation_elapsed = observed.active_elapsed_ms;
             } else if (self.control.pendingInstallation()) |pending| {
-                var request = agent.parseMcpInstallRequest(self.allocator, pending.json) catch {
-                    self.control.releaseInstallation(pending.id);
-                    return true;
-                };
-                defer request.deinit();
                 if (self.configuration_apply_job != null) return false;
-                const retry = self.installationRetry(pending, request.parsed.value) catch {
-                    self.control.releaseInstallation(pending.id);
-                    return true;
-                };
-                const created = self.control.startInstallation(pending.id, if (retry) |*id| id else null) catch |err| switch (err) {
+                // Product decides the target: a new server, or the repair of
+                // the failed server of the request's name.
+                const created = self.control.startInstallation(pending.id) catch |err| switch (err) {
                     error.McpManagementBusy => return false, // Refresh completion will wake us; retain the request.
                     else => return err,
                 };
                 if (created.outcome != .saved and created.outcome != .saved_recovery_required) {
-                    self.control.releaseInstallation(pending.id);
+                    self.control.releaseInstallation(pending.id, false);
                     return true;
                 }
                 self.installation_server = created.server_id;
                 self.installation_request_id = pending.id;
+                self.installation_active_since = .now(self.io, .awake);
                 self.host.notify();
                 return true;
             } else return false;
         }
         const id = self.installation_server.?;
         const observed = self.control.installation(&id) orelse {
-            if (self.installation_request_id != 0) self.control.releaseInstallation(self.installation_request_id);
+            if (self.installation_request_id != 0) self.control.releaseInstallation(self.installation_request_id, true);
             self.installation_server = null;
             self.installation_request_id = 0;
             self.installation_active_since = null;
@@ -1467,26 +1257,7 @@ pub const Coordinator = struct {
             _ = try self.control.cancelInstallation(&id, operation.revision);
             return true;
         }
-        if (self.installation_job) |job| {
-            if (!operation.phase.active() or !observed.source_available) job.cancellation.cancel();
-            if (!job.finished.load(.acquire)) return false;
-            self.installation_job = null;
-            defer job.deinit();
-            if (!operation.phase.active() or operation.revision != job.revision or !observed.source_available) return true;
-            if (job.failed) {
-                try self.failInstallation(.credential_request_failed);
-                return true;
-            }
-            for (job.request.parsed.value.credentials, 0..) |plan, i| if (job.values[i]) |value| {
-                const current = self.control.installation(&id) orelse return error.InvalidState;
-                const outcome = try self.control.captureInstallation(current.generation, &id, plan.slot, false, value);
-                if (outcome != .saved and outcome != .saved_recovery_required) return error.CredentialUnavailable;
-            };
-            _ = try self.installationPhase(.preparing, null);
-            return true;
-        }
         if (!operation.phase.active() and operation.phase != .ready) {
-            if (self.confirmation) |pending| if (pending.kind == .installation and std.mem.eql(u8, &pending.kind.installation.server, &id)) self.cancelConfirmation();
             if (self.flow) |flow| if (std.mem.eql(u8, flow.start.server_id, &id)) {
                 _ = self.cancelAuthorization(flow.start.operation_id);
             };
@@ -1498,16 +1269,17 @@ pub const Coordinator = struct {
             }
         }
         if (!operation.phase.active()) {
-            if (self.installation_request_id != 0) self.control.releaseInstallation(self.installation_request_id);
+            if (self.installation_request_id != 0) self.control.releaseInstallation(self.installation_request_id, true);
             self.installation_server = null;
             self.installation_request_id = 0;
             self.installation_active_since = null;
             return true;
         }
         if (self.configuration_apply_job != null) return false;
-        if (operation.phase == .needs_oauth) {
-            // Network work consumes the installation budget; consent and the
-            // browser callback wait do not. Persist elapsed time on transitions.
+        if (operation.phase == .needs_oauth or operation.phase == .needs_credentials) {
+            // Network work consumes the installation budget; the user's input,
+            // consent and the browser callback wait do not. Persist elapsed
+            // time on transitions.
             const working = if (self.flow) |flow| if (flow.job) |job| job.input != .callback else false else false;
             if (working and self.installation_active_since == null) self.installation_active_since = .now(self.io, .awake);
             if (!working and self.installation_active_since != null) {
@@ -1520,42 +1292,11 @@ pub const Coordinator = struct {
             return true;
         }
         switch (operation.action) {
-            .confirm => {
-                if (self.confirmation == null) try self.confirmInstallation(observed);
-                return false;
-            },
-            .fetch_credentials => {
-                var parsed = try self.installationRequest(operation.request_refs);
-                var owned = true;
-                defer if (owned) parsed.deinit();
-                if (!try self.installationPhase(.acquiring_credentials, null)) return false;
-                const next = self.control.installation(&id) orelse return error.InvalidState;
-                const job = try self.allocator.create(InstallationJob);
-                job.* = .{ .http_engine = self.host_environment.http_engine, .allocator = self.allocator, .io = self.io, .host = self.host, .server = id, .revision = next.revision, .request = parsed, .transport_override = self.transport_override, .cancellation = .init(self.io) };
-                owned = false;
-                errdefer job.deinit();
-                job.thread = try std.Thread.spawn(.{}, InstallationJob.run, .{job});
-                self.installation_job = job;
-                return true;
-            },
-            .prepare_connection => {
-                var parsed = try self.installationRequest(operation.request_refs);
-                defer parsed.deinit();
-                try self.prepareInstallationConnection(observed, parsed.parsed.value);
-                const next = self.control.installation(&id) orelse return error.InvalidState;
-                return self.installationPhase(next.connection_phase, null);
-            },
             .authorize_oauth => {
                 if (self.flow == null) _ = try self.authorizeOauth(observed.generation, &id);
                 return false;
             },
-            .advance => |phase| {
-                if (phase == .needs_credentials or phase == .preparing) {
-                    var parsed = try self.installationRequest(operation.request_refs);
-                    parsed.deinit();
-                }
-                return self.installationPhase(phase, null);
-            },
+            .advance => |phase| return self.installationPhase(phase, null),
             .fail => |failure| {
                 try self.failInstallation(failure);
                 return true;
@@ -1702,11 +1443,6 @@ pub const Coordinator = struct {
     pub fn shutdown(self: *Coordinator) void {
         if (self.stopping) return;
         self.stopping = true;
-        if (self.installation_job) |job| {
-            job.cancellation.cancel();
-            job.deinit();
-            self.installation_job = null;
-        }
         if (self.active_processes) |*processes| processes.stopNotifications();
         if (self.configuration_apply_job) |job| job.processes.stopNotifications();
         if (self.active_connections) |*connections| connections.stopNotifications();
@@ -1787,7 +1523,6 @@ pub const Coordinator = struct {
         switch (pending.kind) {
             .approval => |approval| self.allocator.free(approval.server),
             .oauth => |operation| self.allocator.free(operation),
-            .installation => {},
         }
     }
 
@@ -1872,18 +1607,6 @@ pub const Coordinator = struct {
                 }
                 approval.completion.complete_fn(approval.completion.context, approval.operation, result);
             },
-            .installation => |installation| {
-                const observed = self.control.installation(&installation.server) orelse return;
-                const operation = observed;
-                if (operation.revision != installation.revision or operation.phase != .needs_authorization) return;
-                if (requested == .confirmed and !self.stopping and observed.source_available) {
-                    _ = self.control.updateInstallation(observed.generation, .{ .server_id = &installation.server, .expected_revision = operation.revision, .phase = .preparing, .active_elapsed_ms = operation.active_elapsed_ms, .cross_origin_authorized = true }) catch {};
-                    self.installation_active_since = .now(self.io, .awake);
-                } else {
-                    _ = self.control.cancelInstallation(&installation.server, operation.revision) catch {};
-                }
-                self.host.notify();
-            },
             .oauth => |operation| {
                 const flow = self.flow orelse return;
                 if (!std.mem.eql(u8, flow.start.operation_id, operation)) return;
@@ -1934,7 +1657,7 @@ pub const Coordinator = struct {
                     .{ .server_id = server_id, .slot_name = name, .secret = secret },
                 ),
             ),
-            .installation_credential => |name| mapManagementOutcome(try self.control.captureInstallation(expected_generation, server_id, name, true, secret)),
+            .installation_credential => |name| mapManagementOutcome(try self.control.captureInstallation(expected_generation, server_id, name, secret)),
             .oauth_client_secret => mapManagementOutcome(
                 try self.control.captureMcpOauthClientSecret(
                     expected_generation,

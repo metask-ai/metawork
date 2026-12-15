@@ -817,6 +817,106 @@ pub fn writeProjection(
     writer.print("],\"retainedMemberCount\":{d},\"applyFailureCount\":{d},\"runtimeUncertain\":{},\"runtimeTimeoutLimitMs\":{d}}}", .{ if (trusted) retainedMemberCount(mcp) else 0, if (trusted) applyFailureCount(mcp) else 0, trusted and mcp.runtime_uncertain, mcp_configuration.max_management_timeout_ms }) catch return error.SnapshotTooLarge;
 }
 
+/// ManageMcp's list for the model: each server's public facts, derived as
+/// the projection derives them. Never a secret, a URL path or query, an
+/// argument, or text the server itself wrote. Servers that do not fit in
+/// the writer are left out and `truncated` says so.
+pub fn writeModelList(writer: *std.Io.Writer, input: Input) Error!void {
+    const closing = "],\"truncated\":false}";
+    const closing_truncated = "],\"truncated\":true}";
+    const mcp = input.state orelse return error.SnapshotTooLarge;
+    const management = if (mcp.management) |*value| value else return error.SnapshotTooLarge;
+    const inspection = management.inspect();
+    if (inspection.health != .ready) return error.SnapshotTooLarge;
+    const servers = if (management.desiredRegistry()) |registry| registry.servers else &.{};
+    writer.writeAll("{\"servers\":[") catch return error.SnapshotTooLarge;
+    var entry_storage: [8 * 1024]u8 = undefined;
+    var written: usize = 0;
+    var truncated = false;
+    for (servers) |server| {
+        var entry = std.Io.Writer.fixed(&entry_storage);
+        writeModelServer(&entry, input.text, mcp, management, server) catch {
+            truncated = true;
+            continue;
+        };
+        const separator: usize = if (written != 0) 1 else 0;
+        if (writer.unusedCapacityLen() < separator + entry.buffered().len + closing_truncated.len) {
+            truncated = true;
+            break;
+        }
+        if (written != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        writer.writeAll(entry.buffered()) catch return error.SnapshotTooLarge;
+        written += 1;
+    }
+    writer.writeAll(if (truncated) closing_truncated else closing) catch return error.SnapshotTooLarge;
+}
+
+fn writeModelServer(
+    writer: *std.Io.Writer,
+    text: TextProjection,
+    mcp: *const mcp_state.McpProductState,
+    management: *const mcp_configuration.ManagementPort,
+    server: mcp_configuration.ServerWire,
+) Error!void {
+    const status = mcpDesiredServerRuntimeStatus(mcp, server);
+    const apply_status = serverApplyStatus(mcp, server);
+    const problem = mcp_configuration.serverProblem(server, management.limits);
+    const connection_safe = !mcpConnectionContainsSensitiveText(text, server) and
+        (problem == null or problem.? == .invalid_connection_approval);
+    const stdio = !std.mem.eql(u8, server.transport.kind, "streamable_http");
+    writer.writeAll("{\"name\":") catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, if (mcp_configuration.publishableProductText(server.display_name)) server.display_name else server.id);
+    writer.print(",\"transport\":\"{s}\",", .{if (stdio) "stdio" else "http"}) catch return error.SnapshotTooLarge;
+    if (stdio) {
+        writer.writeAll("\"command\":") catch return error.SnapshotTooLarge;
+        if (connection_safe) if (server.transport.command) |command| {
+            // The executable, as configured, at most 256 bytes.
+            var end = @min(command.len, 256);
+            while (end < command.len and end != 0 and command[end] & 0xc0 == 0x80) end -= 1;
+            try text.writeJson(writer, command[0..end]);
+        } else writer.writeAll("null") catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    } else {
+        writer.writeAll("\"origin\":") catch return error.SnapshotTooLarge;
+        const origin = if (connection_safe) mcp_configuration.transportOrigin(server.transport, management.limits.max_url_bytes) else null;
+        if (origin) |value| try text.writeJson(writer, value) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    }
+    writer.print(",\"enabled\":{},\"status\":\"{s}\",\"newTasks\":\"{s}\",\"auth\":\"{s}\",\"problem\":", .{
+        mcp_configuration.serverEnabled(server),
+        @tagName(status),
+        mcpNewTaskAccess(mcp, server.id),
+        if (connection_safe) mcpAuthorizationStatus(mcp, management, server) else "not_required",
+    }) catch return error.SnapshotTooLarge;
+    if (serverDiagnostic(mcp, server, status, apply_status)) |diagnostic|
+        writer.print("\"{s}\"", .{@tagName(diagnostic)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"tools\":{{\"allowed\":{d},\"found\":", .{server.tools.len}) catch return error.SnapshotTooLarge;
+    if (mcp.activation) |activation| if (activationServerIndex(mcp, server)) |index| {
+        const bound = activation.serverHealth()[index];
+        var found: usize = 0;
+        for (activation.catalogTools()) |tool| {
+            if (std.mem.eql(u8, &tool.binding_identity, &bound.binding_identity)) found += 1;
+        }
+        writer.print("{d}", .{found}) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll("},\"install\":") catch return error.SnapshotTooLarge;
+    if (server.installation) |operation| {
+        writer.print("{{\"phase\":\"{s}\",\"failure\":", .{if (operation.stop_pending) "cancelling" else @tagName(operation.phase)}) catch return error.SnapshotTooLarge;
+        if (operation.failure) |failure| writer.print("\"{s}\"", .{@tagName(failure)}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"missing\":[") catch return error.SnapshotTooLarge;
+        if (operation.phase == .needs_credentials and std.mem.eql(u8, server.auth.kind, "static")) {
+            var missing: usize = 0;
+            for (if (stdio) server.transport.environment else server.transport.headers) |slot| if (slot.credential_ref == null) {
+                if (missing != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+                missing += 1;
+                try text.writeJson(writer, slot.name);
+            };
+        }
+        writer.writeAll("]}") catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
 const unavailable_projection =
     "{\"availability\":\"unavailable\",\"managementHealth\":\"unavailable\",\"operation\":\"idle\",\"configurationApply\":\"idle\",\"authorizationOperation\":{\"kind\":\"idle\"},\"desiredGeneration\":null,\"runtimeAlignment\":\"unknown\",\"redacted\":false,\"servers\":[],\"retainedMemberCount\":0,\"applyFailureCount\":0,\"runtimeUncertain\":false,\"runtimeTimeoutLimitMs\":" ++ std.fmt.comptimePrint("{d}", .{mcp_configuration.max_management_timeout_ms}) ++ "}";
 

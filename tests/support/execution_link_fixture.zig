@@ -325,7 +325,7 @@ const FakeRuntime = struct {
         input: agent.RunInput,
         image: ?agent.ImageGenerationRunInput,
         delivery: ?agent.FileDeliveryInput,
-        mcp: ?agent.McpInstallationInput,
+        mcp: ?agent.McpManageInput,
         video: ?agent.VideoGenerationRunInput,
         vision: ?agent.view_image.Input,
         office: ?agent.read_office.Input,

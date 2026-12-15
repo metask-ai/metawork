@@ -6592,7 +6592,7 @@ const InstallationTestHost = struct {
     }
 };
 
-const AutomaticInstallationCase = enum { public_http, plain_http_key_path, plain_http_page_request, failed_retry, no_tools_retry, catalog_refresh, manual_credential, manual_header, oauth_cancel, credential_template, stdio_environment };
+const AutomaticInstallationCase = enum { public_http, plain_http_key_path, plain_http_page_request, failed_retry, no_tools_retry, catalog_refresh, manual_env, manual_header, oauth_cancel, pasted_header, stdio_environment };
 /// The connection key an installation page hands out inside the MCP URL path.
 const plain_http_path_key = "page-issued-path-key";
 /// A non-local plain HTTP installation page. Host never fetches the source URL.
@@ -6616,30 +6616,29 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     const refresh_gate = try std.fmt.allocPrint(a, "{s}/refresh", .{root});
     defer a.free(refresh_gate);
     const plain_http_page = mode == .plain_http_key_path or mode == .plain_http_page_request;
-    var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", if (mode == .catalog_refresh) refresh_gate else "", 0, if (mode == .manual_header) "mcp-static-fixture-secret" else "", if (mode == .credential_template or mode == .manual_credential) "mcp-static-fixture-secret" else "", if (plain_http_page) plain_http_path_key else "", request_file, empty_catalog_file);
+    var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", if (mode == .catalog_refresh) refresh_gate else "", 0, if (mode == .manual_header or mode == .pasted_header) "mcp-static-fixture-secret" else "", "", if (plain_http_page) plain_http_path_key else "", request_file, empty_catalog_file);
     defer fixture.deinit();
-    const source_url = if (plain_http_page) try a.dupe(u8, plain_http_source_url) else try std.fmt.allocPrint(a, "{s}#agent-install", .{fixture.endpoint});
-    defer a.free(source_url);
     // The installation is authorized by the tool call's permission decision,
     // so any wording of the user's request installs without a Host prompt.
-    const request_text = if (mode == .plain_http_page_request) try std.fmt.allocPrint(a, "按这个页面把 MetaTeam 装上：{s}", .{source_url}) else try a.dupe(u8, source_url);
+    const request_text = if (mode == .plain_http_page_request) try std.fmt.allocPrint(a, "按这个页面把 MetaTeam 装上：{s}", .{plain_http_source_url}) else try a.dupe(u8, "Add the fixture MCP server.");
     defer a.free(request_text);
-    const template = try std.fmt.allocPrint(a, "{s}?api_key={{credential:token}}", .{fixture.endpoint});
-    defer a.free(template);
     const invalid_endpoint = try std.fmt.allocPrint(a, "{s}/missing", .{fixture.endpoint});
     defer a.free(invalid_endpoint);
     const key_path_endpoint = try std.fmt.allocPrint(a, "{s}/k/{s}", .{ fixture.endpoint, plain_http_path_key });
     defer a.free(key_path_endpoint);
+    const stdio_arguments = .{ options.fixture_path, "--protocol", "2026-07-28", "--trace", trace, "--require-env" };
     const json = switch (mode) {
-        .public_http, .failed_retry, .no_tools_retry, .catalog_refresh => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Automatic HTTP", .transport = "streamable_http", .endpoint = if (mode == .failed_retry) invalid_endpoint else fixture.endpoint, .authMode = "none" } }, .{}),
+        .public_http, .failed_retry, .no_tools_retry, .catalog_refresh => try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Automatic HTTP", .url = if (mode == .failed_retry) invalid_endpoint else fixture.endpoint }, .{}),
         // The literal connection URL obtained from an installation page, as
         // `claude mcp add --transport http <name> <url>` would take it.
-        .plain_http_key_path, .plain_http_page_request => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Page HTTP", .transport = "streamable_http", .endpoint = key_path_endpoint, .authMode = "none" } }, .{}),
-        .manual_header => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Manual header", .transport = "streamable_http", .endpoint = fixture.endpoint, .authMode = "static", .headerNames = .{"Authorization"} }, .credentials = .{.{ .slot = "token", .kind = "user_input", .target = "header", .name = "Authorization", .prefix = "Bearer " }} }, .{}),
-        .manual_credential => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Manual credential", .transport = "streamable_http", .endpoint = template, .authMode = "none" }, .credentials = .{.{ .slot = "token", .kind = "user_input", .target = "endpoint" }} }, .{}),
-        .oauth_cancel => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Automatic OAuth", .transport = "streamable_http", .endpoint = "https://mcp.example.test/mcp", .authMode = "oauth" } }, .{}),
-        .credential_template => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Automatic template", .transport = "streamable_http", .endpoint = template, .authMode = "none" }, .credentials = .{.{ .slot = "token", .kind = "http_json", .url = "https://credentials.example/key", .jsonPointer = "/data/key", .target = "endpoint" }} }, .{}),
-        .stdio_environment => try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Automatic STDIO", .transport = "stdio", .command = options.node_path, .arguments = .{ options.fixture_path, "--protocol", "2026-07-28", "--trace", trace, "--require-env" }, .authMode = "static", .environmentNames = .{"MCP_FIXTURE_TOKEN"} }, .credentials = .{.{ .slot = "token", .kind = "http_json", .url = "https://credentials.example/key", .jsonPointer = "/data/key", .target = "environment", .name = "MCP_FIXTURE_TOKEN" }} }, .{}),
+        .plain_http_key_path, .plain_http_page_request => try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Page HTTP", .url = key_path_endpoint }, .{}),
+        // The user types the header's value on the card.
+        .manual_header => try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Manual header", .url = fixture.endpoint, .headers = .{.{ .name = "Authorization", .prefix = "Bearer " }} }, .{}),
+        // The user pasted the header's value into the conversation.
+        .pasted_header => try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Pasted header", .url = fixture.endpoint, .headers = .{.{ .name = "Authorization", .prefix = "Bearer ", .value = "mcp-static-fixture-secret" }} }, .{}),
+        .manual_env => try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Manual STDIO", .command = options.node_path, .args = stdio_arguments, .env = .{.{ .name = "MCP_FIXTURE_TOKEN" }} }, .{}),
+        .stdio_environment => try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Automatic STDIO", .command = options.node_path, .args = stdio_arguments, .env = .{.{ .name = "MCP_FIXTURE_TOKEN", .value = "mcp-static-fixture-secret" }} }, .{}),
+        .oauth_cancel => try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Automatic OAuth", .url = "https://mcp.example.test/mcp", .oauth = true }, .{}),
     };
     defer a.free(json);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = json });
@@ -6730,8 +6729,8 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
                 try std.testing.expect(!control.mcp.?.state.management.?.desiredRegistry().?.servers[0].enabled);
                 return;
             }
-            if ((mode == .manual_credential or mode == .manual_header) and server.installation.?.phase == .needs_credentials and !manual_submitted) {
-                try std.testing.expectEqual(.saved, try coordinator.captureSecret(registry.generation, server.id, .{ .installation_credential = "token" }, if (mode == .manual_header) " \tmcp-static-fixture-secret\t " else "mcp-static-fixture-secret"));
+            if ((mode == .manual_env or mode == .manual_header) and server.installation.?.phase == .needs_credentials and !manual_submitted) {
+                try std.testing.expectEqual(.saved, try coordinator.captureSecret(registry.generation, server.id, .{ .installation_credential = if (mode == .manual_header) "Authorization" else "MCP_FIXTURE_TOKEN" }, if (mode == .manual_header) " \tmcp-static-fixture-secret\t " else "mcp-static-fixture-secret"));
                 manual_submitted = true;
                 continue;
             }
@@ -6741,10 +6740,11 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
                     retry_id = server.id[0..mcp_configuration.created_identity_bytes].*;
                     if (host.takeWake()) _ = coordinator.drain(); // Settle the notified terminal request.
                     if (mode == .no_tools_retry) try tmp.dir.deleteFile(std.testing.io, "catalog.empty");
-                    const corrected = try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .connection = .{ .displayName = "Corrected HTTP", .transport = "streamable_http", .endpoint = fixture.endpoint, .authMode = "none" } }, .{});
+                    // An add of the same name repairs the failed server.
+                    const corrected = try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Automatic HTTP", .url = fixture.endpoint }, .{});
                     defer a.free(corrected);
                     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = corrected });
-                    _ = try executeTaskSwitchRun(&control, source_task, .{ .text = source_url }, .allow_once);
+                    _ = try executeTaskSwitchRun(&control, source_task, .{ .text = "Add it again." }, .allow_once);
                     InstallationTestHost.notify(&host); // A new user Run is an external main-loop event.
                     retried = true;
                     continue;
@@ -6767,10 +6767,11 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
         try std.testing.expectEqual(@as(usize, 1), registry.servers.len);
         try std.testing.expectEqualStrings(&retry_id.?, registry.servers[0].id);
     }
-    if (mode == .manual_credential or mode == .manual_header) try std.testing.expect(manual_submitted);
-    const uses_credentials = mode == .credential_template or mode == .stdio_environment;
-    try std.testing.expectEqual(@as(usize, if (uses_credentials) 1 else 0), host.fetches.load(.acquire));
-    try std.testing.expectEqual(@as(usize, if (uses_credentials) 1 else 0), host.confirmations);
+    if (mode == .manual_env or mode == .manual_header) try std.testing.expect(manual_submitted);
+    // The Host fetches nothing and asks nothing: the tool call's permission
+    // decision authorized the installation.
+    try std.testing.expectEqual(@as(usize, 0), host.fetches.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), host.confirmations);
     try std.testing.expect(std.mem.indexOf(u8, durable.storage[0..durable.len], "mcp-static-fixture-secret") == null);
     // The full endpoint is stored as a sensitive address, so its path key stays
     // out of the public registry just like a planned credential.
@@ -6800,10 +6801,11 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
             if (tmp.dir.statFile(std.testing.io, "refresh.waiting", .{})) |_| break else |_| {}
             try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
         } else return error.RefreshDidNotStart;
-        const correction = try std.json.Stringify.valueAlloc(a, .{ .sourceUrl = source_url, .serverId = &installed_id, .connection = .{ .displayName = "Retried during refresh", .transport = "streamable_http", .endpoint = fixture.endpoint, .authMode = "none" } }, .{});
-        defer a.free(correction);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = correction });
-        _ = try executeTaskSwitchRun(&control, source_task, .{ .text = source_url }, .allow_once);
+        // A second server added during the refresh waits for it to finish.
+        const second = try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Added during refresh", .url = fixture.endpoint }, .{});
+        defer a.free(second);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = second });
+        _ = try executeTaskSwitchRun(&control, source_task, .{ .text = "Add a second one." }, .allow_once);
         InstallationTestHost.notify(&host);
         try std.testing.expect(host.takeWake());
         control.syncLifecycle();
@@ -6811,14 +6813,15 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
         const pending_id = control.pendingMcpInstallation().?.id;
         try std.testing.expect(control.mcp.?.hasRefreshJob());
         try std.testing.expectEqual(pending_id, control.pendingMcpInstallation().?.id);
+        try std.testing.expectEqual(@as(usize, 1), control.mcp.?.state.management.?.desiredRegistry().?.servers.len);
         try std.testing.expectEqual(original_run, control.mcp.?.state.management.?.desiredRegistry().?.servers[0].installation.?.run_id);
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "refresh.release", .data = "release" });
         for (0..1000) |_| {
             if (host.takeWake()) {
                 control.syncLifecycle();
                 _ = coordinator.drain();
-                const current = control.mcp.?.state.management.?.desiredRegistry().?.servers[0];
-                if (current.installation.?.run_id != original_run and control.mcp.?.installationReady(&installed_id)) break;
+                const servers = control.mcp.?.state.management.?.desiredRegistry().?.servers;
+                if (servers.len == 2 and control.mcp.?.installationReady(servers[1].id) and control.mcp.?.installationReady(&installed_id)) break;
             }
             try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
         } else return error.PendingInstallationDidNotResume;
@@ -6842,7 +6845,25 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     defer projected.deinit();
     const projected_operation = projected.value.object.get("mcpInstallation").?.object.get("operations").?.array.items[0].object;
     try std.testing.expectEqualStrings("ready", projected_operation.get("phase").?.string);
+    // The card shows what the server reaches or runs, never a key in its URL.
+    const target = projected_operation.get(if (mode == .stdio_environment or mode == .manual_env) "command" else "targetOrigin") orelse return error.TestUnexpectedResult;
+    if (target != .string) return error.TestUnexpectedResult;
+    if (mode == .stdio_environment or mode == .manual_env)
+        try std.testing.expectEqualStrings(options.node_path, target.string)
+    else
+        try std.testing.expect(std.mem.startsWith(u8, fixture.endpoint, target.string));
+    try expectProjectedWithout(a, projected.value, &.{ "mcpInstallation", "mcp" }, plain_http_path_key);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "mcp-static-fixture-secret") == null);
+}
+
+/// None of the named blocks of a projection holds `secret`.
+fn expectProjectedWithout(allocator: std.mem.Allocator, projection: std.json.Value, blocks: []const []const u8, secret: []const u8) !void {
+    for (blocks) |block| {
+        const value = projection.object.get(block) orelse continue;
+        const text = try std.json.Stringify.valueAlloc(allocator, value, .{});
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, secret) == null);
+    }
 }
 
 test "automatic installation public HTTP gives a new Task a real callable tool" {
@@ -6854,11 +6875,14 @@ test "automatic installation takes a page's plain HTTP URL with its key in the p
 test "automatic installation from a request in the user's own words needs no Host confirmation" {
     try expectAutomaticInstallation(.plain_http_page_request);
 }
-test "automatic installation credential template keeps keys private and calls from a new Task" {
-    try expectAutomaticInstallation(.credential_template);
+test "automatic installation saves a header value the user pasted, keeps it private and calls from a new Task" {
+    try expectAutomaticInstallation(.pasted_header);
 }
-test "automatic installation STDIO environment keeps keys private and calls from a new Task" {
+test "automatic installation saves an environment value the user pasted, keeps it private and calls from a new Task" {
     try expectAutomaticInstallation(.stdio_environment);
+}
+test "automatic installation takes an environment value the user types on its card" {
+    try expectAutomaticInstallation(.manual_env);
 }
 
 test "automatic installation corrected retry reuses the same failed server" {
@@ -6871,10 +6895,6 @@ test "automatic installation OAuth refusal settles without reopening consent" {
 
 test "automatic installation frames a saved header credential after removing outer whitespace" {
     try expectAutomaticInstallation(.manual_header);
-}
-
-test "automatic installation manual credential resumes on notification and gives a new Task tools" {
-    try expectAutomaticInstallation(.manual_credential);
 }
 
 test "automatic installation empty discovery can retry and grant its first tools" {
