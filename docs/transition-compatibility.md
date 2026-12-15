@@ -61,6 +61,7 @@
 | [历史库一次性导入](#历史库一次性导入) | 过渡 | 0.1.0–0.2.7 |
 | [Metask 来源代次改写](#metask-来源代次改写) | 过渡 | 0.2.10–0.2.14 |
 | [MCP 配置 schema 2 迁移](#mcp-配置-schema-2-迁移) | 过渡 | 0.1.0–0.2.10 |
+| [Office Skill 偏好合并](#office-skill-偏好合并) | 过渡 | 0.2.4 至 `<O>` 的前一个版本 |
 | [Models 退役格式识别](#models-退役格式识别) | 过渡 | 0.1.6–0.2.9 |
 | [定时任务退役格式识别](#定时任务退役格式识别) | 过渡 | 0.1.0–0.2.9 |
 | [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
@@ -108,6 +109,15 @@
 - **为什么需要**：0.2.10–0.2.14 写入随机代次，0.3.0 起改为派生。
 - **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
 - **删除后旧版本用户怎么升级**：0.2.10–0.2.14 的用户先安装任一 0.3.x 并启动一次。直接升级时，仍绑定旧代次的定时任务无法解析来源（推断）。
+
+### Office Skill 偏好合并
+
+- **做什么**：`skill-enablement.json` 还是 schema 1 时，按原规则严格解码，再把旧的三个内置 Office Skill（`docx`、`pptx`、`xlsx`）的启用偏好转成取代它们的 `office`，按实际生效的结果算：每个范围（用户级、每个工作区）先算出三者在这个范围里是否生效（工作区有覆盖用覆盖，没有就用用户级），`office` 取三者的「与」；工作区的结果和用户级一样就不留覆盖，不一样才写覆盖；已经写着 `office` 的范围以它为准。三个旧键都删掉，以后同名的 Skill 不会继承。Skill 状态在同次启动把结果以 atomic replace 写回 schema 2；写回失败只记 `storage.rewrite_failed`，状态仍为 `ready`，下次启动再写。
+- **代码**：`src/product/skill/office_preferences_v1.zig` 的 `carryOver`，入口是 `src/product/skill/enablement.zig` 的 `decode`（只在 schema 1 时调用）；写回在 `src/product/skill/state.zig` 的 `State.init`，按「解码结果重新编码后与读到的字节不同」判断，本身不认识 schema 1。guard：`scripts/architecture-boundaries.test.mjs` 的 `the Office Skill preference carry-over stays in its transition module`，以及 `the Office Skill preference carry-over names its first release before one ships`（`<O>` 还没填时 `app.zon` 只能是 0.3.8，即本项合入时 main 的版本；升版本的提交必须同时填上），都用违规样本证明生效。测试在 `office_preferences_v1.zig` 和 `state.zig`。
+- **owner**：Product Skill（启用策略 store）。
+- **为什么需要**：0.2.4 起内置 docx、pptx、xlsx 三个 Office Skill，到 `<O>` 的前一个版本都写 schema 1；`<O>` 起只有一个 `office`，写 schema 2。`<O>` 在升版本时填入。
+- **删除条件**：待定。建议 `<O>` 之后再发出两个对外版本时删除。
+- **删除后旧版本用户怎么升级**：先安装 `<O>` 到删除前的任一版本并启动一次。直接升级时 schema 1 的文件无法解码：所有 Skill 启用偏好丢失，store 从空状态开始，`office` 回到默认启用。删除时 `state.zig` 的写回保留，它不属于这一项。
 
 ### MCP 配置 schema 2 迁移
 
@@ -215,6 +225,7 @@
   - 模块：`packaging/windows/identity-retire.nsh` 是入口，旧身份的值只写在这里；它在 PowerShell 里运行 `packaging/windows/identity-retire.ps1`，身份由它传入。`migration.nsh` 引入一次，在编译时从 `app.zon` 读出安装包的 app_id（`MW_APP_ID`），等于旧身份时只编入空函数。调用四处：`migration.nsh` 的 `MetaWorkSelectDirectory`（GUIINIT）、`NATIVE_HOOK_PREINSTALL`、`NATIVE_HOOK_POSTINSTALL`，以及 `close-running.nsh` 里安装程序那一份 `MetaWorkCloseSdkApp`（欢迎页离开）。和 Inno 迁移共用 `migration.nsh` 的日志、失败提示和关闭进程的函数。
   - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T2 is reached only from the installer hooks' four places`；旧身份的字面量由[正式版身份迁移](#正式版身份迁移)的字面量规则管，这个模块和它的 CI 场景在允许列表里。都用违规样本证明生效。
   - 测试：`scripts/packaging-identity-retire.test.mjs` 在临时目录里测 worker 的身份、路径、目录归属、只删登记、按目标判断快捷方式（含重定向的桌面）、签名者、临时副本清理和不跟随 junction 的检查；注册表操作换成记录器，不碰注册表。`scripts/ci/windows-identity-retire.ps1` 在 CI Windows x64 打包任务里运行：从同一份镜像另打一个身份的安装包，在托管机上真实安装、退役和卸载，结束时自己清理。交互安装要开窗口，留给实机验证。
+  - 另打安装包：打包步骤留下的镜像是 Native SDK 打包的产物，已经含有它从 `app.zon` 复制的文件（`resources`、`external_bin`）；打包只在目标不存在时复制这些文件（用来查出两条指向同一位置的条目），所以不能直接拿这份镜像再打一次。`scripts/packager-owned-files.mjs` 按打包的读法从 `app.zon` 列出 Windows 上这些文件，场景从复制的镜像里去掉它们再交给打包，打包完核对每一个都放回了，内置 Skill 与源目录逐字节一致；装好后在安装目录里再核对一次内置 Skill。`scripts/packager-owned-files.test.mjs` 钉住清单是从 `app.zon` 算的（新增一条 Windows 资源或 `external_bin` 就进清单）、平台选择与打包一致、读不懂的条目直接报错。两个文件随 T2 一起删。
 - **owner**：Windows 分发。
 - **为什么需要**：0.3.5 至 `<V>` 的前一个版本的 Windows 安装包以开发身份安装；从 `<V>` 起以 `com.metask.metawork` 安装。不退役的话，装进原目录会被拒绝；装到别的目录会出现两个 MetaWork，之后卸载旧版还会删掉两者共用的开始菜单快捷方式和 `metawork://` 协议注册。
 - **删除条件**：`<V>` 之后再发出两个对外版本，和[正式版身份迁移](#正式版身份迁移)在同一个变更里删除。

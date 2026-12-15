@@ -83,13 +83,21 @@ pub fn build(b: *std.Build) void {
     // Reserve space so that the new load command cannot overwrite __text.
     if (app_target.os.tag == .macos and app_target.cpu.arch == .x86_64)
         artifacts.exe.headerpad_size = 0x1000;
+    // An installer places the built-in Skills in the application's resources
+    // (app.zon); a build installs them at the same place relative to its
+    // executable, which is where the application looks for them
+    // (src/app/office_skill_root.zig).
+    const builtin_skills = b.addInstallDirectory(.{
+        .source_dir = b.path("src/product/skill/builtin"),
+        .install_dir = .prefix,
+        .install_subdir = if (app_target.os.tag == .macos) "Resources/skills" else "resources/skills",
+    });
+    b.getInstallStep().dependOn(&builtin_skills.step);
     const target_id = agentCoreTargetId(app_target);
     const bundle = agentcore_bundle.resolve(b, target_id, app_target.os.tag);
-    const office_skill_shell_step = b.step("build-office-skill-shell", "Build canonical Core materialized Office Skill qualification");
     for (bundle.runtime_files) |file| {
         const install = b.addInstallBinFile(.{ .cwd_relative = file }, std.fs.path.basename(file));
         b.getInstallStep().dependOn(&install.step);
-        office_skill_shell_step.dependOn(&install.step);
     }
     const distribution = b.option(bool, "distribution", "Build an installed distribution") orelse false;
     var code: u8 = 0;
@@ -223,13 +231,6 @@ pub fn build(b: *std.Build) void {
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
     artifacts.tests.step.dependOn(&run_inbox_tests.step);
-    const office_app_tests = b.addTest(.{
-        .name = "metawork-office-resources",
-        .root_module = test_modules.app,
-        .filters = &.{"full Office resources"},
-    });
-    const office_resources_step = b.step("test-office-resources", "Verify Office resource publication and complete Skill entries");
-    office_resources_step.dependOn(&b.addRunArtifact(office_app_tests).step);
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| test_modules.app.addFrameworkPath(.{
             .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
@@ -260,7 +261,6 @@ pub fn build(b: *std.Build) void {
     office_pipeline_options.addOptionPath("component_host", office_host.getEmittedBin());
     office_pipeline_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for Office pipeline fixture"));
     office_pipeline_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/office_pipeline.mjs"));
-    office_pipeline_options.addOption([]const u8, "office_archive", b.pathFromRoot("src/app/office-skills.tar.gz"));
     const office_pipeline_cases = b.createModule(.{
         .root_source_file = b.path("tests/integration/lifecycle/office_pipeline_test.zig"),
         .target = test_modules.app.resolved_target,
@@ -340,14 +340,6 @@ pub fn build(b: *std.Build) void {
     const review_handoff_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-review-handoff", .root_module = review_handoff_cases }));
     b.step("test-review-handoff", "Run canonical Core and Product automatic review handing a denied step to a person against a local provider").dependOn(&review_handoff_tests.step);
     artifacts.tests.step.dependOn(&review_handoff_tests.step);
-    const office_skill_shell = b.addExecutable(.{ .name = "office-skill-shell", .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/office_skill_shell.zig"),
-        .target = test_modules.app.resolved_target,
-        .optimize = test_modules.app.optimize,
-        .link_libc = bundle.link_libc,
-    }) });
-    office_skill_shell.root_module.addImport("lifecycle_fixture", lifecycle_fixture);
-    office_skill_shell_step.dependOn(&b.addInstallArtifact(office_skill_shell, .{}).step);
 
     // The default Agent contract root already runs the media, MCP and ReadOffice cases.
     const image_unit = b.createModule(.{

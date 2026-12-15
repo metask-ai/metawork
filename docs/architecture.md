@@ -295,7 +295,7 @@ AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是�
   - **重定向**：AgentCore 的 WebFetch 自行跟随重定向，不再询问，结果里也只有请求时的地址。所以允许一个主机，也就允许了它跳转去的地方。
 - 敏感位置表由 Product 拥有（`src/product/permission/sensitive.zig`）。
   - Application 在启动时按当前用户的目录解析一次：HOME；Windows 上的 `%APPDATA%` 和 `%LOCALAPPDATA%`，环境变量给出的位置和 HOME 下的默认位置都算；macOS 上的 `~/Library`；以及 MetaWork 数据目录里的状态目录。存在的位置同时记它的最终路径；启动时还不存在的位置，另记它所在基准目录（HOME、`%APPDATA%` 等）的最终路径接上其余部分，这样之后才建出来的位置经 junction 或 8.3 短名访问时也认得出。
-  - 本 Task 自己的附件目录 `<attachments>/<task id>` 和内置 Office Skill 按设计可读。
+  - 本 Task 自己的附件目录 `<attachments>/<task id>` 按设计可读；内置 Office Skill 随应用安装，不在数据目录里。
   - 同一张表生成 Bash 字面词。字面规则只拦得住命令里直接写出的位置，换一种写法（通配符、拆开引号、先 `cd`）就认不出来，**不是保护边界**；Windows 上没有沙箱。
 - MetaWork 数据目录对 built-in Write/Edit 关闭，由两层负责：
   - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及各个状态目录（`src/app/paths.zig` 的 `protected_data_directories`）；

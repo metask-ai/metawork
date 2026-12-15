@@ -4218,26 +4218,22 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     read(mcpProcess),
     /CreateProcess|CreatePipe|ReadFile|WriteFile/,
   );
-  // Office resource publication and MCP quarantine are exclusive renames
-  // through Application's Foundation fs engine, not compatibility seams.
+  // MCP quarantine is an exclusive rename through Application's Foundation
+  // fs engine, not a compatibility seam. Office resource publication is gone:
+  // the built-in Office Skill ships with the application.
   for (const path of [
     "src/native_sdk_compat/office_resource_publish.zig",
     "src/native_sdk_compat/mcp_quarantine.zig",
   ])
     assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
-  for (const file of ["src/app/office_skills.zig", "src/app/mcp_platform.zig"])
-    assert.doesNotMatch(
-      read(file),
-      /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
-      file,
-    );
+  assert.ok(!existsSync(new URL("src/app/office_skills.zig", root)));
+  assert.doesNotMatch(
+    read("src/app/mcp_platform.zig"),
+    /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
+  );
   assert.doesNotMatch(
     read("src/product/mcp/configuration.zig"),
     /renameatx_np|renamePreserve\(/,
-  );
-  assert.match(
-    read("src/app/office_skills.zig"),
-    /files\.move\(io, parent, name, parent, &version, \.exclusive, null\)/,
   );
   assert.match(
     read("src/app/mcp_platform.zig"),
@@ -5640,6 +5636,100 @@ test("an installed distribution runs as the Bundle ID its installer and signatur
   assert.match(
     read("scripts/dev.mjs"),
     /options\.identifier \?\? localDevelopmentBundleId/,
+  );
+});
+
+const officePreferencesV1 = "src/product/skill/office_preferences_v1.zig";
+const skillEnablementPersistence = [
+  "src/product/skill/enablement.zig",
+  "src/product/skill/state.zig",
+];
+
+/**
+ * The Office Skill preference carry-over (docs/transition-compatibility.md):
+ * only the enablement codec imports it, and the files that persist Skill
+ * enablement do not spell the former Office Skill keys themselves.
+ */
+function officePreferencesV1Violations(file, source) {
+  const violations = [];
+  if (
+    file !== "src/product/skill/enablement.zig" &&
+    file !== officePreferencesV1 &&
+    /@import\("[^"]*office_preferences_v1\.zig"\)/.test(source)
+  )
+    violations.push(`${file} imports ${officePreferencesV1}`);
+  if (
+    skillEnablementPersistence.includes(file) &&
+    /"(?:docx|pptx|xlsx)"/.test(source)
+  )
+    violations.push(`${file} names a former Office Skill key`);
+  return violations;
+}
+
+test("the Office Skill preference carry-over stays in its transition module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(
+      officePreferencesV1Violations(file, read(file)),
+      [],
+      `${file} may not reach ${officePreferencesV1}`,
+    );
+  assert.ok(existsSync(new URL(officePreferencesV1, root)));
+  const codec = read("src/product/skill/enablement.zig");
+  assert.match(codec, /@import\("office_preferences_v1\.zig"\)/);
+  assert.match(codec, /office_preferences_v1\.carryOver\(allocator, &result\)/);
+  assert.doesNotMatch(codec, /schema != 1\b|schema == 1\b/);
+  for (const [file, source] of [
+    [
+      "src/product/skill/runtime.zig",
+      'const v1 = @import("office_preferences_v1.zig");',
+    ],
+    ["src/product/skill/state.zig", 'const former = "docx";'],
+    ["src/product/skill/enablement.zig", '_ = findPolicyKey(keys, "xlsx");'],
+  ])
+    assert.notDeepEqual(
+      officePreferencesV1Violations(file, source),
+      [],
+      `the carry-over rule must reject ${source} in ${file}`,
+    );
+});
+
+/**
+ * `<O>` stands for the first release that carries the Office Skill preference
+ * carry-over. Its number is known only when that release is cut, so while the
+ * placeholder stands app.zon must still name 0.3.8, the release main carried
+ * when this landed: the commit that moves the version fills it in.
+ */
+const officePreferencesPlaceholderFiles = [
+  officePreferencesV1,
+  "docs/transition-compatibility.md",
+];
+function officePreferencesPlaceholderViolations(version, texts) {
+  if (version === "0.3.8") return [];
+  return texts
+    .filter(([, text]) => text.includes("<O>"))
+    .map(([file]) => `${file} still names <O> at ${version}`);
+}
+
+test("the Office Skill preference carry-over names its first release before one ships", () => {
+  const version = read("app.zon").match(/\.version = "([^"]+)"/)?.[1];
+  assert.deepEqual(
+    officePreferencesPlaceholderViolations(
+      version,
+      officePreferencesPlaceholderFiles.map((file) => [file, read(file)]),
+    ),
+    [],
+  );
+  assert.notDeepEqual(
+    officePreferencesPlaceholderViolations("0.3.9", [
+      ["docs/transition-compatibility.md", "`<O>` 在升版本时填入"],
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    officePreferencesPlaceholderViolations("0.3.9", [
+      ["docs/transition-compatibility.md", "0.3.9 起只有一个 `office`"],
+    ]),
+    [],
   );
 });
 
