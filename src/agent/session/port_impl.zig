@@ -22,7 +22,7 @@ const event_pump = @import("event_pump");
 const delivery = @import("agent_file_delivery");
 const sdk = @import("metask_agentcore");
 const generate_video = contract.generate_video;
-const mcp_install = contract.mcp_install;
+const mcp_manage = contract.mcp_manage;
 
 fn sessionOf(context: ?*anyopaque) *root.Session {
     return @ptrCast(@alignCast(context.?));
@@ -240,7 +240,7 @@ const session_vtable: port.SessionPort.VTable = .{
             input: surface.RunInput,
             image_input: ?surface.ImageGenerationRunInput,
             delivery_input: ?delivery.Input,
-            mcp_input: ?mcp_install.Input,
+            mcp_input: ?mcp_manage.Input,
             video_input: ?generate_video.Input,
             vision: ?contract.view_image.Input,
             office: ?contract.read_office.Input,

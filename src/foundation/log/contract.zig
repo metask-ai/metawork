@@ -107,6 +107,7 @@ pub const Event = enum {
     @"app.webview_manual_reload",
     @"app.window_created",
     @"app.window_closed",
+    @"app.webview_engine",
     @"execution.catalog_release_failed",
     @"execution.lost",
     @"execution.started",

@@ -11,7 +11,6 @@ pub const contract = @import("product_mcp_configuration");
 
 pub const Runtime = runtime_module.Runtime;
 pub const InstallationObservation = Runtime.InstallationObservation;
-pub const InstallationRetryCandidate = Runtime.InstallationRetryCandidate;
 pub const NewTaskAdmission = runtime_module.NewTaskAdmission;
 pub const TaskTarget = runtime_module.Runtime.TaskTarget;
 pub const TaskPlan = runtime_module.Runtime.TaskPlan;

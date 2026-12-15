@@ -895,9 +895,6 @@ export const enUS = {
   "mcp.add.sensitive_endpoint_replace":
     "Enter the full address to replace the saved address.",
   "mcp.install.phase.preparing": "Preparing configuration…",
-  "mcp.install.phase.needs_authorization":
-    "Confirm this installation in the system confirmation window.",
-  "mcp.install.phase.acquiring_credentials": "Obtaining credentials securely…",
   "mcp.install.phase.needs_credentials": "Enter the required credential below.",
   "mcp.install.phase.needs_oauth":
     "Complete sign-in in the authorization window.",
@@ -912,10 +909,6 @@ export const enUS = {
     "Stopping installation. Further stages are blocked.",
   "mcp.install.failure.invalid_request":
     "The installation instructions could not be applied.",
-  "mcp.install.failure.credential_request_failed":
-    "Credential retrieval failed. Check the installation source before retrying.",
-  "mcp.install.failure.credential_request_interrupted":
-    "Credential retrieval was interrupted. Retry this installation explicitly.",
   "mcp.install.failure.configuration_changed":
     "The configuration changed during installation.",
   "mcp.install.failure.authorization_failed":
@@ -967,6 +960,8 @@ export const enUS = {
     "The action could not be confirmed. Check the current status and retry.",
   "mcp.install.rejected":
     "Could not create the connector. Open Connectors to check its status.",
+  "mcp.install.remove_not_done":
+    "The connector was not removed. Open Connectors to check its status.",
   "mcp.add.endpoint": "MCP server address",
   "mcp.add.endpoint_help":
     "Use an HTTP or HTTPS address. User info and fragments are not accepted.",

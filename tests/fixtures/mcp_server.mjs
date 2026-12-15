@@ -218,25 +218,53 @@ function startHttp() {
             providerCalls += 1;
             return;
           }
+          // The install request file holds one ManageMcp call, or an array
+          // of calls the Run makes in turn; each result it reads back is
+          // traced as `manage-result`.
           if (payload.model === "install-model") {
-            const last = payload.messages.at(-1);
-            const completed = last?.content?.some(
-              (entry) => entry.type === "tool_result",
+            const messages = payload.messages ?? [];
+            let userIndex = -1;
+            for (let index = messages.length - 1; index >= 0; index -= 1)
+              if (
+                messages[index].role === "user" &&
+                !(Array.isArray(messages[index].content)
+                  ? messages[index].content
+                  : []
+                ).some((part) => part.type === "tool_result")
+              ) {
+                userIndex = index;
+                break;
+              }
+            let calls = 0;
+            for (const message of messages.slice(userIndex + 1))
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : []) {
+                if (part.type === "tool_use") calls += 1;
+                if (part.type === "tool_result")
+                  trace({
+                    transport: "provider",
+                    direction: "manage-result",
+                    isError: part.is_error === true,
+                    content:
+                      typeof part.content === "string"
+                        ? part.content
+                        : JSON.stringify(part.content),
+                  });
+              }
+            const requested = JSON.parse(
+              readFileSync(options.installRequestFile, "utf8"),
             );
+            const sequence = Array.isArray(requested) ? requested : [requested];
             response.writeHead(200, { "content-type": "text/event-stream" });
             response.end(
-              completed
-                ? protocolTextSse(
-                    "anthropic",
-                    "Installation request submitted.",
-                  )
+              calls >= sequence.length
+                ? protocolTextSse("anthropic", "ManageMcp request submitted.")
                 : protocolToolSse(
                     "anthropic",
-                    payload.messages.length,
-                    "InstallMcpServer",
-                    JSON.parse(
-                      readFileSync(options.installRequestFile, "utf8"),
-                    ),
+                    messages.length,
+                    "ManageMcp",
+                    sequence[calls],
                   ),
             );
             return;

@@ -8228,8 +8228,8 @@ export function decodeMcpInstallation(
       "phase",
       "failure",
       "authorizationFailure",
-      "sourceOrigin",
       "targetOrigin",
+      "command",
       "canCancel",
       "missingCredentials",
     ]);
@@ -8259,11 +8259,12 @@ export function decodeMcpInstallation(
       phase,
       failure,
       authorizationFailure,
-      sourceOrigin: stringValue(op.sourceOrigin, `${p}.sourceOrigin`),
       targetOrigin:
         op.targetOrigin === null
           ? null
           : stringValue(op.targetOrigin, `${p}.targetOrigin`),
+      command:
+        op.command === null ? null : stringValue(op.command, `${p}.command`),
       canCancel: booleanValue(op.canCancel, `${p}.canCancel`),
       missingCredentials: arrayValue(
         op.missingCredentials,
@@ -8275,7 +8276,7 @@ export function decodeMcpInstallation(
   const notice =
     item.notice === null
       ? null
-      : object(item.notice, `${path}.notice`, ["taskId", "runId"]);
+      : object(item.notice, `${path}.notice`, ["taskId", "runId", "action"]);
   return {
     operations,
     notice:
@@ -8284,6 +8285,10 @@ export function decodeMcpInstallation(
         : {
             taskId: positiveU64WireId(notice.taskId, `${path}.notice.taskId`),
             runId: positiveU64WireId(notice.runId, `${path}.notice.runId`),
+            action: enumValue(notice.action, `${path}.notice.action`, [
+              "add",
+              "remove",
+            ] as const),
           },
   };
 }

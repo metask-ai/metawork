@@ -129,7 +129,7 @@ pub fn prepare(
     defer if (restored_registry) |*registry| registry.deinit();
     if (registry_corrupt) {
         if (source_schema_version) |version| {
-            if (version != 1 and version != 2 and version != mcp_configuration.schema_version)
+            if (version != 1 and version != 2 and version != 3 and version != mcp_configuration.schema_version)
                 return unavailable(.corrupt, .recovery_required, .unrecognized_format);
         }
         configuration_store.quarantine(std.heap.c_allocator, .registry, empty_registry) catch |err| switch (err) {
@@ -201,21 +201,60 @@ pub fn prepare(
             mcp_configuration.max_store_bytes,
         );
         defer std.heap.c_allocator.free(buffer);
-        const migrated_bytes = mcp_configuration.encode(
-            buffer,
-            migrated.value,
-            configuration_limits,
-        ) catch unreachable;
-        if (configuration_store.commitWithCause(migrated_bytes)) |_| {
-            migrations_applied = 1;
-        } else |err| {
-            log.storageOpenFailed(sink, .mcp_configuration, err);
-            management_health = if (err == error.PersistenceOutcomeUnknown)
-                .outcome_unknown
-            else
-                .recovery_required;
+        // Transition: schema 3 installation records kept request copies and
+        // intermediate credentials; their migration retires them through the
+        // credential journal (docs/transition-compatibility.md).
+        var retirement_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer retirement_arena.deinit();
+        const retired: []const []const u8 = if (source_schema_version == 3)
+            mcp_configuration.schemaThreeRetiredLocators(retirement_arena.allocator(), restored_bytes.?, configuration_limits) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable,
+            }
+        else
+            &.{};
+        if (retired.len != 0) {
+            var plan = try mcp_configuration.planSchemaThreeRetirement(std.heap.c_allocator, migrated.value, retired, configuration_limits);
+            defer plan.deinit();
+            var coordinator: mcp_configuration.TransactionCoordinator = .{ .log_sink = sink };
+            const commit = try coordinator.commit(
+                std.heap.c_allocator,
+                configuration_store.mutationPersistence(),
+                credential_store.effects(),
+                &plan,
+                &.{},
+                configuration_limits,
+            );
+            const migrated_bytes = mcp_configuration.encode(buffer, try plan.targetRegistry(), configuration_limits) catch unreachable;
+            switch (commit) {
+                .saved, .saved_recovery_required => {
+                    migrations_applied = 1;
+                    if (commit == .saved_recovery_required) management_health = coordinator.health;
+                },
+                .registry_outcome_unknown => management_health = .outcome_unknown,
+                .not_saved, .not_saved_recovery_required, .blocked => management_health = if (coordinator.health == .outcome_unknown)
+                    .outcome_unknown
+                else
+                    .recovery_required,
+            }
+            try replaceRestoredBytes(&restored_bytes, migrated_bytes);
+        } else {
+            const migrated_bytes = mcp_configuration.encode(
+                buffer,
+                migrated.value,
+                configuration_limits,
+            ) catch unreachable;
+            if (configuration_store.commitWithCause(migrated_bytes)) |_| {
+                migrations_applied = 1;
+            } else |err| {
+                log.storageOpenFailed(sink, .mcp_configuration, err);
+                management_health = if (err == error.PersistenceOutcomeUnknown)
+                    .outcome_unknown
+                else
+                    .recovery_required;
+            }
+            try replaceRestoredBytes(&restored_bytes, migrated_bytes);
         }
-        try replaceRestoredBytes(&restored_bytes, migrated_bytes);
     }
     if (!recovery_failed and restored_bytes != null) {
         var current = mcp_configuration.decode(
@@ -410,7 +449,7 @@ test "MCP startup classifies registry and journal together without deleting quar
             return error.UnexpectedDeletion;
         }
     };
-    const current = "{\"schema_version\":3, \"generation\":4, \"oauth_operation\":null, \"servers\":[]}";
+    const current = "{\"schema_version\":4, \"generation\":4, \"oauth_operation\":null, \"servers\":[]}";
     const journal = "{\"schema_version\":1,\"base_generation\":0,\"target_generation\":1,\"candidate_locators\":[\"orphan\"],\"retired_locators\":[]}";
     const Case = struct {
         registry: ?[]const u8,
@@ -431,7 +470,7 @@ test "MCP startup classifies registry and journal together without deleting quar
         .{ .registry = current, .transaction = "{\"schema_version\":256}", .generation = 4, .future_version = true },
         .{ .registry = "{\"schema_version\":256.0,\"generation\":4,\"servers\":[]}", .transaction = null, .generation = 1, .future_version = true },
         .{ .registry = current, .transaction = "{\"schema_version\":256.0,\"base_generation\":4,\"target_generation\":5,\"candidate_locators\":[],\"retired_locators\":[]}", .generation = 4, .future_version = true },
-        .{ .registry = "{\"schema_version\":4,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
+        .{ .registry = "{\"schema_version\":5,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
         .{ .registry = current, .transaction = "{\"schema_version\":2}", .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -490,6 +529,62 @@ test "MCP startup classifies registry and journal together without deleting quar
             std.testing.allocator.free(secret.value);
         }
         try std.testing.expectEqualStrings("preserved-secret-fixture", secret.value);
+    }
+}
+
+test "MCP startup migrates schema 3 and retires only the credentials its installation records held" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
+    defer lock.close(std.testing.io);
+    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
+    var slots = [_]mcp_configuration.SecretSlotWire{.{ .name = "TOKEN", .credential_ref = "v1/kept-slot" }};
+    var servers = [_]mcp_configuration.ServerWire{.{
+        .id = "mcp-00000000000000000001",
+        .namespace = "mcp_00000000000000000001",
+        .display_name = "Files",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1000,
+        .transport = .{ .kind = "stdio", .command = "node", .environment = &slots },
+        .auth = .{ .kind = "static", .oauth = null },
+        .connection_approval = null,
+        .tools = &.{},
+    }};
+    var buffer: [mcp_configuration.max_store_bytes]u8 = undefined;
+    const current = try mcp_configuration.encode(&buffer, .{ .schema_version = mcp_configuration.schema_version, .generation = 7, .oauth_operation = null, .servers = &servers }, configuration_limits);
+    const record =
+        \\"installation":{"task_id":1,"run_id":2,"source_message_id":2,"revision":3,"source_origin":"https://source.example","request_refs":["v1/request-a"],"credentials":[{"name":"token","manual":false,"credential_ref":"v1/intermediate"}],"phase":"ready","initial_grant_pending":false,"initial_grant_completed":true}
+    ;
+    const with_record = try std.mem.replaceOwned(u8, std.testing.allocator, current, "\"installation\":null", record);
+    defer std.testing.allocator.free(with_record);
+    const legacy = try std.mem.replaceOwned(u8, std.testing.allocator, with_record, "\"schema_version\":4", "\"schema_version\":3");
+    defer std.testing.allocator.free(legacy);
+    try store.commit(legacy);
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
+    const effects = credentials.effects();
+    for ([_][]const u8{ "v1/kept-slot", "v1/request-a", "v1/intermediate" }) |locator|
+        try std.testing.expect(effects.create_fn(effects.context, locator, "synthetic-secret-fixture"));
+
+    var records: log.testing.Records = .{};
+    var restored = try prepare(&store, &credentials, records.sink());
+    defer restored.preparation.deinit();
+    try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, restored.management_health);
+    try std.testing.expectEqual(@as(?u64, 8), restored.preparation.generation());
+    const bytes = (try store.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"schema_version\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "request-a") == null);
+    try std.testing.expect((try store.loadTransactionAlloc(std.testing.allocator)) == null);
+    for ([_]struct { []const u8, bool }{ .{ "v1/kept-slot", true }, .{ "v1/request-a", false }, .{ "v1/intermediate", false } }) |case| {
+        const secret = credentials.resolveSecret(std.testing.allocator, case[0]);
+        defer if (secret == .value) {
+            std.crypto.secureZero(u8, secret.value);
+            std.testing.allocator.free(secret.value);
+        };
+        try std.testing.expectEqual(case[1], secret == .value);
     }
 }
 
@@ -641,11 +736,11 @@ test "MCP wire decoders accept integral decimal schema versions" {
     const allocator = std.testing.allocator;
     var supported_registry = try mcp_configuration.decode(
         allocator,
-        "{\"schema_version\":3.0,\"generation\":4,\"oauth_operation\":null,\"servers\":[]}",
+        "{\"schema_version\":4.0,\"generation\":4,\"oauth_operation\":null,\"servers\":[]}",
         configuration_limits,
     );
     defer supported_registry.deinit();
-    try std.testing.expectEqual(3, supported_registry.value.schema_version);
+    try std.testing.expectEqual(4, supported_registry.value.schema_version);
 
     var supported_journal = try mcp_configuration.decodeTransaction(
         allocator,

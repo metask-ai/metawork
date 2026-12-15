@@ -1228,6 +1228,17 @@ pub const PolicyKeys = struct {
         };
         if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash"))
             result.command_place = try commandPlace(allocator, permission.arguments_json);
+        if (permission.tool.namespace == .host and std.mem.eql(u8, permission.tool.name, agent.mcp_manage.name)) {
+            var problem: agent.mcp_manage.Problem = .malformed;
+            if (agent.mcp_manage.parse(allocator, permission.arguments_json, &problem)) |parsed| {
+                var owned = parsed;
+                defer owned.deinit();
+                result.manage_mcp = std.meta.activeTag(owned.request);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Invalid => {},
+            }
+        }
         if (permission.tool.namespace == .mcp) result.mcp = permission_decision.mcpRequest(switch (facts.target) {
             .mcp => |mcp| mcp,
             else => null,

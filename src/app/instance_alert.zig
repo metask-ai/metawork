@@ -1,8 +1,9 @@
-//! A system message box for a process that has no window of its own yet:
-//! the operating system draws it, so it works before any UI toolkit or
-//! WebView starts. The caller supplies every word; nothing is localized or
-//! remembered here. Windows waits until the person dismisses the box; macOS
-//! hands the notice to the system, which keeps it up after the process exits.
+//! The system message box a launch shows when it stops before it has a
+//! window (instance.zig): the operating system draws it, so it works before
+//! any UI toolkit or WebView starts. instance.zig supplies every word;
+//! nothing is localized or remembered here. Windows waits until the person
+//! dismisses the box; macOS hands the notice to the system, which keeps it
+//! up after the process exits.
 const std = @import("std");
 const builtin = @import("builtin");
 

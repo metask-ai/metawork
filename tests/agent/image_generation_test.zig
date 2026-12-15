@@ -33,6 +33,8 @@ const CoreProbe = struct {
     office_schema: ?[]const u8 = null,
     legacy_tools: bool = false,
     legacy_host_count: usize = 0,
+    /// The name an earlier MetaWork gave the Host tool now called ManageMcp.
+    legacy_manage_name: ?[]const u8 = null,
     report: [8192]u8 = undefined,
     report_len: usize = 0,
     description: [8192]u8 = undefined,
@@ -55,6 +57,14 @@ const CoreProbe = struct {
         if (active.legacy_tools) {
             copy.host_tools = if (active.legacy_host_count == 0) null else copy.host_tools;
             copy.host_tool_count = active.legacy_host_count;
+            return active.original.runtime().create()(&copy, plugins, output, diagnostic);
+        }
+        if (active.legacy_manage_name) |legacy| {
+            std.debug.assert(copy.host_tool_count == current_host_tools);
+            var tools = copy.host_tools.?[0..current_host_tools].*;
+            std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(tools[2].name) catch "", "ManageMcp"));
+            tools[2].name = sdk.bytesView(legacy);
+            copy.host_tools = &tools;
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.office_description != null or active.office_schema != null) {
@@ -81,6 +91,15 @@ const CoreProbe = struct {
         var host = copy.host.?.*;
         // Outlives the Core call below.
         var six_tool_rules: sdk.types.PermissionRuleSetV1 = undefined;
+        var renamed_allowlist: [10 + current_host_tools]sdk.types.BytesViewV1 = undefined;
+        if (active.legacy_manage_name) |legacy| {
+            std.debug.assert(host.allowed_tool_count == renamed_allowlist.len);
+            @memcpy(&renamed_allowlist, host.allowed_tools.?[0..renamed_allowlist.len]);
+            std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(renamed_allowlist[12]) catch "", "ManageMcp"));
+            renamed_allowlist[12] = sdk.bytesView(legacy);
+            host.allowed_tools = &renamed_allowlist;
+            copy.host = &host;
+        }
         if (active.legacy_tools) {
             std.debug.assert(host.allowed_tool_count == 10 + current_host_tools);
             std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage"));
@@ -575,6 +594,77 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
         defer std.testing.allocator.free(trace);
         try std.testing.expect(std.mem.indexOf(u8, trace, "\"maxLength\":1000") != null);
     }
+}
+
+test "a checkpoint whose Session called InstallMcpServer restores and its next Run is offered ManageMcp" {
+    var h: Harness = undefined;
+    try h.init("mcp-legacy-name", .{});
+    defer h.deinit();
+    try h.runtime.shutdown();
+    h.runtime.deinit();
+    var legacy_probe: CoreProbe = undefined;
+    try legacy_probe.init(false);
+    legacy_probe.legacy_manage_name = "InstallMcpServer";
+    h.runtime = try agent.Runtime.initWithApi(std.testing.io, std.testing.allocator, &legacy_probe.api, .{ .max_sessions = 2 });
+    const session = try h.session(.default, false);
+    // The earlier tool's call is answered once; its old arguments no longer
+    // decode, so its result is a refusal kept in the conversation.
+    try std.testing.expectEqual(@as(usize, 1), try permissionRunText(h.runtime, session, "Install the fixture MCP server.", .allow_once, true));
+    const last_run_id = session.active_run_id;
+    while (h.runtime.takeEvent()) |value| {
+        var event = value;
+        event.deinit();
+    }
+    const limits: agent.CheckpointLimits = .{
+        .hard_bytes = 16 * 1024 * 1024,
+        .max_section_bytes = 16 * 1024 * 1024,
+        .max_string_bytes = 8 * 1024 * 1024,
+        .max_messages = 1024,
+        .max_blocks_per_message = 128,
+        .chunk_bytes = 64 * 1024,
+    };
+    var bytes: RestoreBytes = .{};
+    defer bytes.bytes.deinit(std.testing.allocator);
+    var exported = try session.exportCheckpoint(limits, .{ .context = &bytes, .write_fn = RestoreBytes.write }, last_run_id, 0, "claude-sonnet-4-20250514");
+    defer exported.deinit();
+    const checkpoint = switch (exported) {
+        .success => |value| value,
+        .failure => return error.TestUnexpectedResult,
+    };
+    try h.runtime.shutdown();
+    h.runtime.deinit();
+    var probe: CoreProbe = undefined;
+    try probe.init(false);
+    h.runtime = try agent.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &probe.api, .{ .max_sessions = 2 }, .{ .transport = h.network.transport() });
+    const restored = try h.runtime.restoreSessionRoute(.{
+        .session = .{
+            .task_id = test_task_id,
+            .binding_epoch = test_binding_epoch,
+            .model_binding = .{ .target = .{ .provider_id = "fixture", .protocol = .anthropic_messages, .base_url = h.fixture.provider_endpoint, .model = "claude-sonnet-4-20250514" }, .credential = "synthetic-dialogue-key" },
+            .permission_mode = .default,
+            .shell_policy = .unrestricted,
+            .workspace = .{ .canonical_root = h.root, .trust = .explicitly_trusted },
+            .canonical_user_home = h.root,
+            .operation_id_floor = .{ .last_run_id = last_run_id },
+        },
+        .checkpoint_limits = limits,
+        .source = .{ .context = &bytes, .read_fn = RestoreBytes.read },
+        .expectation = .{ .logical_session_id = checkpoint.description.session_id, .checkpoint_generation = checkpoint.checkpoint.generation, .last_run_id = last_run_id, .last_compact_id = 0, .model = "claude-sonnet-4-20250514" },
+    });
+    // Host tools hold no Session grant, so the rename invalidates nothing.
+    try std.testing.expectEqual(agent.CheckpointRestoreHealth.complete, restored.report.health);
+    try std.testing.expectEqual(@as(usize, 0), try permissionRunText(h.runtime, restored.session, "Continue.", .allow_once, true));
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    var restored_request: ?[]const u8 = null;
+    while (lines.next()) |line| if (std.mem.indexOf(u8, line, "\"legacy-name\"") != null) {
+        restored_request = line;
+    };
+    // The last request offers ManageMcp and still carries the earlier call.
+    const last = restored_request orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, last, "\"ManageMcp\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "\"history\":[\"InstallMcpServer\"]") != null);
 }
 
 test "GenerateImage canonical checkpoint invalidates changed tool authority and preserves unchanged grants" {
@@ -2445,7 +2535,7 @@ test "DeliverFile previous GenerateImage-only checkpoints restore without recrea
     try checkpointTools(1, true, .current);
 }
 
-test "InstallMcpServer restores genuine two-Host-tool checkpoints without restoring proposal authority" {
+test "ManageMcp restores genuine two-Host-tool checkpoints without restoring proposal authority" {
     try checkpointTools(2, false, .current);
     try checkpointTools(2, true, .current);
 }
@@ -3004,20 +3094,26 @@ test "GenerateVideo canonical Core restores the previous three Host tools with o
     try checkpointTools(3, true, .added_video);
 }
 
-test "InstallMcpServer canonical Core submits without a main-thread drain and releases owned results" {
+test "ManageMcp canonical Core submits and lists without a main-thread drain and releases owned results" {
     const Ingress = struct {
-        draft: ?agent.McpInstallationRequest = null,
+        submission: ?agent.McpManageSubmission = null,
         run_id: u64 = 0,
         generation: u64 = 0,
         wakes: usize = 0,
-        fn put(raw: *anyopaque, task_id: u64, run_id: u64, generation: u64, draft: agent.McpInstallationRequest) agent.McpInstallationResult {
+        lists: usize = 0,
+        fn submit(raw: *anyopaque, run: agent.McpManageRunIdentity, submission: agent.McpManageSubmission) agent.McpManageAnswer {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            std.debug.assert(task_id == 42);
-            if (self.draft != null) return .busy;
-            self.run_id = run_id;
-            self.generation = generation;
-            self.draft = draft;
-            return .{ .submitted = 7 };
+            std.debug.assert(run.task_id == 42);
+            if (self.submission != null) return .{ .refused = .busy };
+            self.run_id = run.run_id;
+            self.generation = run.generation;
+            self.submission = submission;
+            return .accepted;
+        }
+        fn list(raw: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.lists += 1;
+            return allocator.dupe(u8, "{\"servers\":[],\"truncated\":false}") catch null;
         }
         fn wake(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3029,9 +3125,9 @@ test "InstallMcpServer canonical Core submits without a main-thread drain and re
     defer h.deinit();
     const session = try h.session(.full_access, false);
     var ingress: Ingress = .{};
-    defer if (ingress.draft) |*draft| draft.deinit();
+    defer if (ingress.submission) |*submission| submission.deinit();
     for (0..3) |index| {
-        const input: ?agent.McpInstallationInput = if (index == 0) null else .{ .context = &ingress, .allocator = std.testing.allocator, .task_id = 42, .try_put_fn = Ingress.put, .wake_fn = Ingress.wake };
+        const input: ?agent.McpManageInput = if (index == 0) null else .{ .context = &ingress, .allocator = std.testing.allocator, .task_id = 42, .submit_fn = Ingress.submit, .list_fn = Ingress.list, .wake_fn = Ingress.wake };
         const id = try session.prepareRunWithTools(.{ .text = "Install the fixture MCP server." }, null, null, input, null);
         var work: Work = .{ .session = session, .id = id };
         const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
@@ -3042,7 +3138,7 @@ test "InstallMcpServer canonical Core submits without a main-thread drain and re
         while (h.runtime.takeEvent()) |value| {
             var event = value;
             defer event.deinit();
-            if (event.event.value == .known and event.event.value.known == .tool_result and std.mem.eql(u8, event.event.value.known.tool_result.name, "InstallMcpServer")) {
+            if (event.event.value == .known and event.event.value.known == .tool_result and std.mem.eql(u8, event.event.value.known.tool_result.name, "ManageMcp")) {
                 results += 1;
                 const content = event.event.value.known.tool_result.content;
                 try std.testing.expect(std.mem.indexOf(u8, content, switch (index) {
@@ -3056,10 +3152,13 @@ test "InstallMcpServer canonical Core submits without a main-thread drain and re
         try std.testing.expectEqual(@as(usize, 1), results);
         if (index == 1) try std.testing.expectEqual(id, ingress.run_id);
         try std.testing.expectEqual(@as(usize, 0), h.runtime.mcp_results_outstanding.load(.acquire));
-        try std.testing.expect(session.run_mcp_installation == null);
+        try std.testing.expect(session.run_mcp_manage == null);
     }
     try std.testing.expect(ingress.generation != 0);
     try std.testing.expectEqual(@as(usize, 1), ingress.wakes);
+    // The Host receives the add as the model sent it.
+    try std.testing.expect(std.mem.indexOf(u8, ingress.submission.?.add.bytes, "\"Fixture MCP\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ingress.submission.?.add.bytes, "--filter=$HOME") != null);
     try session.close(.session_close); // The unconsumed request cannot hold Session.close.
 }
 

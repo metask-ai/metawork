@@ -2301,8 +2301,8 @@ test("App composes MCP installation cards only into their owning Task and Run", 
     phase: "connecting",
     failure: null,
     authorizationFailure: null,
-    sourceOrigin: "https://source.example",
     targetOrigin: null,
+    command: "node",
     canCancel: true,
     missingCredentials: [],
   };
@@ -2322,7 +2322,7 @@ test("App composes MCP installation cards only into their owning Task and Run", 
         displayName: "Another Run installation",
       },
     ],
-    notice: { taskId: operation.taskId, runId: operation.runId },
+    notice: { taskId: operation.taskId, runId: operation.runId, action: "add" },
   };
   await fixture.publish();
   await screen.findByText("Current installation");
@@ -2335,12 +2335,23 @@ test("App composes MCP installation cards only into their owning Task and Run", 
   fixture.snapshot.mcpInstallation.notice = {
     taskId: operation.taskId,
     runId: "999",
+    action: "add",
   };
   await fixture.publish();
   await waitFor(() =>
     assert.ok(screen.queryByText(/Could not create the connector/) === null),
   );
   assert.ok(screen.getByText("Current installation"));
+
+  // A removal the Run asked for and MetaWork did not carry out.
+  fixture.snapshot.mcpInstallation.notice = {
+    taskId: operation.taskId,
+    runId: operation.runId,
+    action: "remove",
+  };
+  await fixture.publish();
+  await screen.findByText(/The connector was not removed/);
+  assert.equal(screen.queryByText(/Could not create the connector/), null);
 });
 
 test("Task information shows the directory name and opens the bound Workspace by identity", async (ctx) => {

@@ -15,7 +15,7 @@ const RefreshCause = state_module.RefreshCause;
 const ConnectionLoss = state_module.ConnectionLoss;
 const refresh_job = @import("product_mcp_refresh_job");
 const view = @import("product_mcp_view");
-const installation = @import("installation.zig");
+const manage = @import("manage.zig");
 
 /// What MCP's own operations fail with, its writers' output buffer among
 /// them.
@@ -174,17 +174,29 @@ pub fn writeProjection(
     });
 }
 
+/// The static slots an installation's card fills: a STDIO server's
+/// environment variables or an HTTP server's headers.
+fn installationSlots(server: configuration.ServerWire) []const configuration.SecretSlotWire {
+    if (!std.mem.eql(u8, server.auth.kind, "static")) return &.{};
+    return if (std.mem.eql(u8, server.transport.kind, "stdio")) server.transport.environment else server.transport.headers;
+}
+
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     ports: ports_module.Ports,
     /// Aggregate-owned MCP state. Production composition consumes it only
     /// through Runtime typed operations; direct access is test-seam only.
     state: state_module.McpProductState,
-    installation_mailbox: installation.Mailbox,
-    installation_request: ?installation.Payload = null,
-    installation_notice: bool = false,
-    installation_notice_task: u64 = 0,
-    installation_notice_run: u64 = 0,
+    /// The ManageMcp ingress, and the directory main publishes to it.
+    manage_mailbox: manage.Mailbox,
+    installation_request: ?manage.AddPayload = null,
+    /// A removal taken from the ingress, until main carries it out.
+    removal_request: ?manage.RemovePayload = null,
+    /// The last ManageMcp request from a Run that MetaWork did not carry
+    /// out, shown under that Run.
+    request_notice: ?RequestNotice = null,
+    /// The published directory no longer matches the state.
+    directory_stale: bool = true,
     refresh_job: ?*refresh_job.Job = null,
     refresh_log: RefreshLog,
     runtime_auth_delivery_pending: bool = false,
@@ -201,7 +213,7 @@ pub const Runtime = struct {
             .ports = ports,
             .state = initial_state,
             .refresh_log = .{ .allocator = allocator, .since_ms = ports.timer.now() },
-            .installation_mailbox = .{ .allocator = allocator, .notifier = ports.notifier },
+            .manage_mailbox = .{ .allocator = allocator, .notifier = ports.notifier },
         };
         runtime.observeOauthTime();
         return runtime;
@@ -221,7 +233,8 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Runtime) void {
         if (self.installation_request) |*value| value.deinit();
-        self.installation_mailbox.deinit();
+        if (self.removal_request) |*value| value.deinit();
+        self.manage_mailbox.deinit();
         std.debug.assert(self.refresh_job == null);
         self.ports.timer.cancel();
         if (!self.shutting_down) self.reportRefreshStats(true);
@@ -671,9 +684,10 @@ pub const Runtime = struct {
                 return error.McpManagementUnavailable;
             },
             .installation_credential => |name| {
+                // Only a value the installation still lacks, on its card.
                 const operation = server.installation orelse return error.McpManagementUnavailable;
                 if (operation.phase != .needs_credentials) return error.McpManagementUnavailable;
-                for (operation.credentials) |slot| if (slot.manual and std.mem.eql(u8, slot.name, name)) return;
+                for (installationSlots(server)) |slot| if (slot.credential_ref == null and std.ascii.eqlIgnoreCase(slot.name, name)) return;
                 return error.McpManagementUnavailable;
             },
             .oauth_client_secret => {
@@ -698,6 +712,7 @@ pub const Runtime = struct {
 
     fn markChanged(self: *Runtime) void {
         self.changed = true;
+        self.directory_stale = true;
     }
 
     pub fn cancelRefreshTimer(self: *Runtime) void {
@@ -1463,31 +1478,54 @@ pub const Runtime = struct {
         return true;
     }
 
-    pub fn installationInput(self: *Runtime, io: std.Io) ?agent.McpInstallationInput {
+    /// A ManageMcp request from a Run that MetaWork did not carry out.
+    pub const RequestNotice = struct {
+        task_id: u64,
+        run_id: u64,
+        action: enum { add, remove },
+    };
+
+    pub fn manageInput(self: *Runtime, io: std.Io) ?agent.McpManageInput {
         if (self.shutting_down) return null;
         const management = if (self.state.management) |*value| value else return null;
         if (management.inspect().health != .ready) return null;
-        return self.installation_mailbox.input(io);
+        return self.manage_mailbox.input(io);
     }
     pub fn takeInstallation(self: *Runtime, io: std.Io) bool {
-        const incoming = self.installation_mailbox.take(io) orelse return false;
+        const incoming = self.manage_mailbox.take(io) orelse return false;
         std.debug.assert(self.installation_request == null);
         self.installation_request = incoming;
-        self.installation_notice = false;
+        self.dismissRequestNoticeFor(incoming.task_id, incoming.run_id);
         self.markChanged();
         return true;
     }
+    /// The removal a Run asked for, held until `endRemoval`.
+    pub fn pendingRemoval(self: *Runtime, io: std.Io) ?struct { task_id: u64, run_id: u64, server_id: []const u8 } {
+        if (self.removal_request == null) self.removal_request = self.manage_mailbox.takeRemoval(io);
+        const value = self.removal_request orelse return null;
+        return .{ .task_id = value.task_id, .run_id = value.run_id, .server_id = value.server_id };
+    }
+    /// Ends the pending removal; one not carried out is shown under its Run.
+    pub fn endRemoval(self: *Runtime, done: bool) void {
+        var value = self.removal_request orelse return;
+        if (done) self.dismissRequestNoticeFor(value.task_id, value.run_id) else self.request_notice = .{ .task_id = value.task_id, .run_id = value.run_id, .action = .remove };
+        value.deinit();
+        self.removal_request = null;
+        self.markChanged();
+    }
     pub fn pendingInstallation(self: *const Runtime) ?struct { id: u64, task_id: u64, run_id: u64, json: []const u8 } {
         const value = self.installation_request orelse return null;
-        return .{ .id = value.id, .task_id = value.task_id, .run_id = value.run_id, .json = value.draft.json };
+        return .{ .id = value.id, .task_id = value.task_id, .run_id = value.run_id, .json = value.draft.bytes };
     }
     /// Ends the pending installation `id` the coordinator is done with.
-    /// It was rejected unless the desired registry holds a server it
-    /// installed for its Task and Run. False when `id` is not pending.
-    pub fn releaseInstallation(self: *Runtime, io: std.Io, id: u64) bool {
+    /// It was rejected unless the coordinator started it, or the desired
+    /// registry holds a server it installed for its Task and Run; a server
+    /// removed after it started was still installed. False when `id` is not
+    /// pending.
+    pub fn releaseInstallation(self: *Runtime, io: std.Io, id: u64, started: bool) bool {
         const pending = self.pendingInstallation() orelse return false;
         if (pending.id != id) return false;
-        var exists = false;
+        var exists = started;
         if (self.state.management) |*management| if (management.desiredRegistry()) |registry| for (registry.servers) |server| {
             if (server.installation) |operation| if (operation.task_id == pending.task_id and operation.run_id == pending.run_id) {
                 exists = true;
@@ -1501,29 +1539,86 @@ pub const Runtime = struct {
     pub fn dismissInstallation(self: *Runtime, io: std.Io, id: u64, rejected: bool) bool {
         const value = if (self.installation_request) |*value| value else return false;
         if (id == 0 or value.id != id) return false;
-        if (rejected) {
-            self.installation_notice_task = value.task_id;
-            self.installation_notice_run = value.run_id;
-        }
+        if (rejected) self.request_notice = .{ .task_id = value.task_id, .run_id = value.run_id, .action = .add };
         value.deinit();
         self.installation_request = null;
-        _ = self.installation_mailbox.release(io, id);
-        self.installation_notice = rejected;
+        _ = self.manage_mailbox.release(io, id);
         self.markChanged();
         return true;
+    }
+    fn dismissRequestNoticeFor(self: *Runtime, task_id: u64, run_id: u64) void {
+        const notice = self.request_notice orelse return;
+        if (notice.task_id == task_id and notice.run_id == run_id) self.request_notice = null;
     }
     pub fn closeInstallation(self: *Runtime, io: std.Io) void {
-        self.installation_mailbox.close(io);
+        self.manage_mailbox.close(io);
         if (self.installation_request) |*value| value.deinit();
         self.installation_request = null;
-        self.installation_notice = false;
+        if (self.removal_request) |*value| value.deinit();
+        self.removal_request = null;
+        self.request_notice = null;
     }
     pub fn dismissInstallationNotice(self: *Runtime) bool {
-        if (!self.installation_notice) return false;
-        self.installation_notice = false;
+        if (self.request_notice == null) return false;
+        self.request_notice = null;
         self.markChanged();
         return true;
     }
+
+    /// Republishes the directory ManageMcp callbacks answer from, when the
+    /// state changed since it was last published.
+    pub fn publishDirectory(self: *Runtime, io: std.Io, text: TextProjection) void {
+        if (!self.directory_stale or self.shutting_down) return;
+        var directory = self.buildDirectory(text) catch return;
+        errdefer directory.deinit(self.allocator);
+        self.manage_mailbox.publish(io, directory);
+        self.directory_stale = false;
+    }
+
+    fn buildDirectory(self: *const Runtime, text: TextProjection) (std.mem.Allocator.Error || ViewError)!manage.Directory {
+        const management = if (self.state.management) |*value| value else return error.SnapshotTooLarge;
+        if (management.inspect().health != .ready) return error.SnapshotTooLarge;
+        // No Desired registry yet is the normal empty one.
+        const servers = if (management.desiredRegistry()) |registry| registry.servers else &.{};
+        var directory: manage.Directory = .{};
+        errdefer directory.deinit(self.allocator);
+        const entries = try self.allocator.alloc(manage.Entry, servers.len);
+        var built: usize = 0;
+        errdefer {
+            for (entries[0..built]) |entry| {
+                self.allocator.free(entry.id);
+                self.allocator.free(entry.name);
+            }
+            self.allocator.free(entries);
+        }
+        for (servers, entries) |server, *entry| {
+            const id = try self.allocator.dupe(u8, server.id);
+            errdefer self.allocator.free(id);
+            entry.* = .{
+                .id = id,
+                .name = try self.allocator.dupe(u8, server.display_name),
+                .transport = if (std.mem.eql(u8, server.transport.kind, "stdio")) .stdio else .http,
+                .class = if (server.installation) |operation|
+                    if (operation.phase.active()) .installing else switch (operation.phase) {
+                        .failed, .cancelled, .no_tools => .repairable,
+                        else => .settled,
+                    }
+                else
+                    .settled,
+                .busy = policy.serverOperationBusy(&self.state, server.id),
+            };
+            built += 1;
+        }
+        const list = try self.allocator.alloc(u8, agent.mcp_manage.max_list_bytes);
+        errdefer self.allocator.free(list);
+        var writer = std.Io.Writer.fixed(list);
+        try view.writeModelList(&writer, .{ .state = &self.state, .refresh_job_active = self.refresh_job != null, .text = text });
+        const used = writer.buffered().len;
+        directory.entries = entries;
+        directory.list = self.allocator.realloc(list, used) catch list[0..used];
+        return directory;
+    }
+
     pub fn writeInstallation(self: *const Runtime, writer: *std.Io.Writer, text: TextProjection) ViewError!void {
         writer.writeAll("{\"operations\":[") catch return error.SnapshotTooLarge;
         var count: usize = 0;
@@ -1543,13 +1638,22 @@ pub const Runtime = struct {
                 try view.writeAuthorizationFailure(writer, text, &self.state, server.id)
             else
                 writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"sourceOrigin\":") catch return error.SnapshotTooLarge;
-            try text.write_json_fn(text.context, writer, operation.source_origin);
+            // What the server reaches or runs: an HTTP origin, or a STDIO
+            // executable, both already public on the MCP page.
             writer.writeAll(",\"targetOrigin\":") catch return error.SnapshotTooLarge;
-            if (server.transport.sensitive_endpoint) |endpoint| try text.write_json_fn(text.context, writer, endpoint.origin) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+            if (std.mem.eql(u8, server.transport.kind, "stdio")) {
+                writer.writeAll("null,\"command\":") catch return error.SnapshotTooLarge;
+                if (server.transport.command) |command| try text.write_json_fn(text.context, writer, command) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+            } else {
+                if (configuration.transportOrigin(server.transport, 4096)) |origin|
+                    try text.write_json_fn(text.context, writer, origin)
+                else
+                    writer.writeAll("null") catch return error.SnapshotTooLarge;
+                writer.writeAll(",\"command\":null") catch return error.SnapshotTooLarge;
+            }
             writer.print(",\"canCancel\":{},\"missingCredentials\":[", .{operation.phase.active()}) catch return error.SnapshotTooLarge;
             var missing: usize = 0;
-            for (operation.credentials) |slot| if (slot.manual and slot.credential_ref == null) {
+            if (operation.phase == .needs_credentials) for (installationSlots(server)) |slot| if (slot.credential_ref == null) {
                 if (missing != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
                 missing += 1;
                 try text.write_json_fn(text.context, writer, slot.name);
@@ -1557,7 +1661,7 @@ pub const Runtime = struct {
             writer.writeAll("]}") catch return error.SnapshotTooLarge;
         };
         writer.writeAll("],\"notice\":") catch return error.SnapshotTooLarge;
-        if (self.installation_notice) writer.print("{{\"taskId\":\"{d}\",\"runId\":\"{d}\"}}", .{ self.installation_notice_task, self.installation_notice_run }) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        if (self.request_notice) |notice| writer.print("{{\"taskId\":\"{d}\",\"runId\":\"{d}\",\"action\":\"{s}\"}}", .{ notice.task_id, notice.run_id, @tagName(notice.action) }) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     }
 
@@ -1608,9 +1712,6 @@ pub const Runtime = struct {
 
     pub const InstallationAction = union(enum) {
         none,
-        confirm,
-        fetch_credentials,
-        prepare_connection,
         authorize_oauth,
         advance: configuration.InstallationPhase,
         fail: configuration.InstallationFailure,
@@ -1627,10 +1728,6 @@ pub const Runtime = struct {
         phase: configuration.InstallationPhase,
         active_elapsed_ms: u32,
         stop_pending: bool,
-        source_origin: []const u8,
-        endpoint_origin: ?[]const u8,
-        request_refs: []const []const u8,
-        credentials: []const configuration.InstallationCredentialWire,
         source_available: bool = false,
         can_replace: bool,
         connection_phase: configuration.InstallationPhase,
@@ -1650,6 +1747,9 @@ pub const Runtime = struct {
                     .needs_oauth
                 else
                     .connecting;
+            const missing = for (installationSlots(server)) |slot| {
+                if (slot.credential_ref == null) break true;
+            } else false;
             return .{
                 .generation = registry.generation,
                 .server_id = server.id[0..configuration.created_identity_bytes].*,
@@ -1659,16 +1759,12 @@ pub const Runtime = struct {
                 .phase = operation.phase,
                 .active_elapsed_ms = operation.active_elapsed_ms,
                 .stop_pending = operation.stop_pending,
-                .source_origin = operation.source_origin,
-                .endpoint_origin = if (server.transport.sensitive_endpoint) |endpoint| endpoint.origin else null,
-                .request_refs = operation.request_refs,
-                .credentials = operation.credentials,
-                .can_replace = operation.phase.active() and operation.phase != .needs_authorization and operation.phase != .connecting,
+                .can_replace = operation.phase.active() and operation.phase != .connecting,
                 .connection_phase = connection_phase,
                 .action = switch (operation.phase) {
-                    .needs_authorization => .confirm,
-                    .acquiring_credentials => .{ .fail = .credential_request_interrupted },
-                    .preparing, .needs_credentials => pendingInstallationAction(operation),
+                    // The user types each missing value on the card.
+                    .preparing => if (missing) .{ .advance = .needs_credentials } else .{ .advance = connection_phase },
+                    .needs_credentials => if (missing) .none else .{ .advance = connection_phase },
                     .needs_oauth => if (connection_phase == .connecting) .{ .advance = .connecting } else .authorize_oauth,
                     .connecting => if (self.installationConnectionFailed(server.id)) .{ .fail = .connection_failed } else .finish,
                     else => .none,
@@ -1678,81 +1774,99 @@ pub const Runtime = struct {
         return null;
     }
 
-    fn pendingInstallationAction(operation: configuration.InstallationWire) InstallationAction {
-        var missing_manual = false;
-        for (operation.credentials) |slot| {
-            if (slot.credential_ref != null) continue;
-            if (!slot.manual) return .fetch_credentials;
-            missing_manual = true;
+    /// What an add of `request` comes to now: a new server, a repair of the
+    /// one failed server of its name, or a refusal. Main's check, made again
+    /// when it takes the request; names compare byte for byte.
+    pub fn installationTarget(self: *const Runtime, request: agent.mcp_manage.Add) union(enum) { new, repair: [configuration.created_identity_bytes]u8, refused: agent.mcp_manage.Refusal } {
+        const management = if (self.state.management) |*value| value else return .{ .refused = .unavailable };
+        const registry = management.desiredRegistry() orelse return .new;
+        const transport: manage.Transport = switch (request.transport) {
+            .http => .http,
+            .stdio => .stdio,
+        };
+        var found: ?configuration.ServerWire = null;
+        for (registry.servers) |server| {
+            if (!std.mem.eql(u8, server.display_name, request.name)) continue;
+            if (found != null) return .{ .refused = .ambiguous };
+            found = server;
         }
-        if (missing_manual) return if (operation.phase == .needs_credentials) .none else .{ .advance = .needs_credentials };
-        return if (operation.phase == .needs_credentials) .{ .advance = .preparing } else .prepare_connection;
-    }
-
-    pub const InstallationRetryCandidate = struct {
-        server_id: [configuration.created_identity_bytes]u8,
-        request_refs: []const []const u8,
-    };
-
-    pub fn nextInstallationRetryCandidate(self: *const Runtime, task_id: u64, index: *usize) Error!?InstallationRetryCandidate {
-        const management = if (self.state.management) |*value| value else return null;
-        const inspection = management.inspect();
-        if (inspection.desired_generation == null) return null;
-        if (inspection.health != .ready) return error.McpManagementUnavailable;
-        const registry = management.desiredRegistry() orelse return null;
-        while (index.* < registry.servers.len) {
-            const server = registry.servers[index.*];
-            index.* += 1;
-            const operation = server.installation orelse continue;
-            if (operation.task_id != task_id or operation.phase.active() or operation.phase == .ready) continue;
-            return .{ .server_id = server.id[0..configuration.created_identity_bytes].*, .request_refs = operation.request_refs };
-        }
-        return null;
+        const server = found orelse return .new;
+        const operation = server.installation orelse return .{ .refused = .exists };
+        if (operation.phase.active()) return .{ .refused = .busy };
+        // Only an identity Product created can be repaired in place.
+        if (server.id.len != configuration.created_identity_bytes) return .{ .refused = .exists };
+        return switch (operation.phase) {
+            .failed, .cancelled, .no_tools => if ((transport == .stdio) == std.mem.eql(u8, server.transport.kind, "stdio"))
+                .{ .repair = server.id[0..configuration.created_identity_bytes].* }
+            else
+                .{ .refused = .exists },
+            else => .{ .refused = .exists },
+        };
     }
 
     /// The tool call that submitted the request already carries the user's
     /// authorization for this installation under the Task's approval mode.
-    /// Only a cross-origin credential transfer asks the Host again.
-    pub fn startPendingInstallation(self: *Runtime, id: u64, request: agent.McpInstallRequest, existing: ?[]const u8) Error!configuration.CreateResult {
+    pub fn startPendingInstallation(self: *Runtime, id: u64, request: agent.mcp_manage.Add, existing: ?[]const u8) Error!configuration.CreateResult {
         const pending = self.pendingInstallation() orelse return .{ .outcome = .rejected };
         if (pending.id != id) return .{ .outcome = .rejected };
-        const d = request.connection;
-        const source_url = std.mem.sliceTo(request.sourceUrl, '#');
-        const origin = configuration.endpointOrigin(source_url, 4096) orelse return .{ .outcome = .rejected };
-        var needs_authorization = false;
-        const destination = if (d.endpoint) |endpoint| configuration.endpointOrigin(endpoint, 4096) orelse return .{ .outcome = .rejected } else null;
-        var slots: [16]configuration.InstallationCredentialWire = undefined;
-        for (request.credentials, 0..) |plan, i| {
-            slots[i] = .{ .name = plan.slot, .manual = plan.kind == .user_input };
-            if (plan.url) |url| {
-                const credential_origin = configuration.endpointOrigin(url, 4096) orelse return .{ .outcome = .rejected };
-                if (!std.mem.eql(u8, credential_origin, origin) or (destination != null and !std.mem.eql(u8, credential_origin, destination.?))) needs_authorization = true;
-            }
-        }
-        const connection: configuration.InstallationConnection = if (std.mem.eql(u8, d.transport, "stdio")) .{ .stdio = .{
-            .display_name = d.displayName,
-            .command = d.command.?,
-            .arguments = d.arguments,
-            .cwd = d.cwd,
-            .auth_mode = if (std.mem.eql(u8, d.authMode, "static")) .static else .none,
-            .environment_names = d.environmentNames,
-        } } else if (std.mem.eql(u8, d.authMode, "oauth")) .{ .oauth = .{ .display_name = d.displayName, .url = d.endpoint.?, .client = .dynamic_registration } } else .{ .http = .{
-            .display_name = d.displayName,
-            .url = d.endpoint.?,
-            .auth_mode = if (std.mem.eql(u8, d.authMode, "static")) .static else .none,
-            .header_names = d.headerNames,
-        } };
+        var names: [agent.mcp_manage.max_entries][]const u8 = undefined;
+        var prefixes: [agent.mcp_manage.max_entries]configuration.InstallationPrefixWire = undefined;
+        var prefix_count: usize = 0;
+        var secrets: [agent.mcp_manage.max_entries]configuration.InstallationSecret = undefined;
+        var secret_count: usize = 0;
+        var composed: [agent.mcp_manage.max_entries]?[]u8 = @splat(null);
+        defer for (composed) |value| if (value) |bytes| {
+            std.crypto.secureZero(u8, bytes);
+            self.allocator.free(bytes);
+        };
+        const connection: configuration.InstallationConnection = switch (request.transport) {
+            .stdio => |stdio| blk: {
+                for (stdio.env, 0..) |entry, i| {
+                    names[i] = entry.name;
+                    if (entry.value) |value| {
+                        secrets[secret_count] = .{ .name = entry.name, .value = value };
+                        secret_count += 1;
+                    }
+                }
+                break :blk .{ .stdio = .{
+                    .display_name = request.name,
+                    .command = stdio.command,
+                    .arguments = stdio.args,
+                    .auth_mode = if (stdio.env.len != 0) .static else .none,
+                    .environment_names = names[0..stdio.env.len],
+                } };
+            },
+            .http => |http| blk: {
+                if (http.oauth) break :blk .{ .oauth = .{ .display_name = request.name, .url = http.url, .client = .dynamic_registration } };
+                for (http.headers, 0..) |entry, i| {
+                    names[i] = entry.name;
+                    if (entry.prefix.len != 0) {
+                        prefixes[prefix_count] = .{ .name = entry.name, .prefix = entry.prefix };
+                        prefix_count += 1;
+                    }
+                    if (entry.value) |value| {
+                        const framed = try std.mem.concat(self.allocator, u8, &.{ entry.prefix, std.mem.trim(u8, value, " \t") });
+                        composed[i] = framed;
+                        secrets[secret_count] = .{ .name = entry.name, .value = framed };
+                        secret_count += 1;
+                    }
+                }
+                break :blk .{ .http = .{
+                    .display_name = request.name,
+                    .url = http.url,
+                    .auth_mode = if (http.headers.len != 0) .static else .none,
+                    .header_names = names[0..http.headers.len],
+                } };
+            },
+        };
         const management = if (self.state.management) |*value| value else return .{ .outcome = .rejected };
         const inspection = management.inspect();
         return self.startInstallation(inspection.desired_generation orelse 0, connection, .{
             .task_id = pending.task_id,
             .run_id = pending.run_id,
-            .source_message_id = pending.run_id,
-            .source_origin = origin,
-            .phase = if (needs_authorization) .needs_authorization else .preparing,
-            .request = pending.json,
-            .existing_server_id = request.serverId orelse existing,
-            .credentials = slots[0..request.credentials.len],
+            .existing_server_id = existing,
+            .header_prefixes = prefixes[0..prefix_count],
+            .secrets = secrets[0..secret_count],
         });
     }
 
@@ -1775,10 +1889,10 @@ pub const Runtime = struct {
         return .{ .outcome = outcome, .server_id = if (outcome == .saved or outcome == .saved_recovery_required) id else null };
     }
 
-    pub fn captureInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) Error!configuration.ManagementOutcome {
+    pub fn captureInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, secret: []u8) Error!configuration.ManagementOutcome {
         defer std.crypto.secureZero(u8, secret);
         const management = self.mutableManagement(generation, server_id) orelse return self.generationOutcome(generation);
-        var preparation = try management.prepareCaptureInstallationCredential(generation, server_id, name, manual, secret);
+        var preparation = try management.prepareCaptureInstallationCredential(generation, server_id, name, secret);
         return self.commitPreparedMutation(&preparation);
     }
 
@@ -3370,6 +3484,58 @@ fn testRetainOauthTaskReference(runtime: *Runtime) !void {
     runtime.updateMemberReferenceCounts();
 }
 
+test "ManageMcp list publishes public facts only and repairs only a failed server of the same name" {
+    const Text = struct {
+        fn contains(_: *const anyopaque, value: []const u8) bool {
+            return std.mem.indexOf(u8, value, "known-credential") != null;
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) view.Error!void {
+            std.json.Stringify.value(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+    };
+    var effects: OauthTestEffects = .{};
+    var harness: TestHarness = .{};
+    var runtime = try effects.coldRuntime(&harness, "consent_required");
+    defer runtime.deinit();
+    const created = try runtime.startInstallation(1, .{ .stdio = .{ .display_name = "Files", .command = "npx", .arguments = &.{"--token=private-argument"}, .auth_mode = .static, .environment_names = &.{ "TOKEN", "OTHER" } } }, .{
+        .task_id = 7,
+        .run_id = 9,
+        .secrets = &.{.{ .name = "TOKEN", .value = "pasted-private-value" }},
+    });
+    try std.testing.expectEqual(.saved, created.outcome);
+    const id = created.server_id.?;
+    try std.testing.expectEqual(.saved, try runtime.updateInstallation(2, .{ .server_id = &id, .expected_revision = 1, .phase = .needs_credentials, .active_elapsed_ms = 1 }));
+    var context: u8 = 0;
+    runtime.publishDirectory(std.testing.io, .{ .context = &context, .contains_sensitive_fn = Text.contains, .write_json_fn = Text.write });
+    const capability = runtime.manage_mailbox.input(std.testing.io);
+    const listed = capability.list_fn(capability.context, std.testing.allocator).?;
+    defer std.testing.allocator.free(listed);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, listed, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(false, parsed.value.object.get("truncated").?.bool);
+    const servers = parsed.value.object.get("servers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), servers.len);
+    try std.testing.expectEqualStrings("https://mcp.example.test", servers[0].object.get("origin").?.string);
+    const files = servers[1].object;
+    try std.testing.expectEqualStrings("Files", files.get("name").?.string);
+    try std.testing.expectEqualStrings("npx", files.get("command").?.string);
+    try std.testing.expectEqualStrings("needs_credentials", files.get("install").?.object.get("phase").?.string);
+    const missing = files.get("install").?.object.get("missing").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), missing.len);
+    try std.testing.expectEqualStrings("OTHER", missing[0].string);
+    for ([_][]const u8{ "private-argument", "pasted-private-value", "example.test/mcp" }) |hidden|
+        try std.testing.expect(std.mem.indexOf(u8, listed, hidden) == null);
+    // An installation under way is busy; once failed, the same transport repairs it.
+    const add: @import("metawork_agent_contract").mcp_manage.Add = .{ .name = "Files", .transport = .{ .stdio = .{ .command = "npx", .args = &.{}, .env = &.{} } } };
+    try std.testing.expectEqual(agent.mcp_manage.Refusal.busy, runtime.installationTarget(add).refused);
+    try std.testing.expectEqual(.saved, try runtime.updateInstallation(3, .{ .server_id = &id, .expected_revision = 2, .phase = .failed, .failure = .connection_failed, .active_elapsed_ms = 1 }));
+    try std.testing.expectEqualSlices(u8, &id, &runtime.installationTarget(add).repair);
+    const as_http: @import("metawork_agent_contract").mcp_manage.Add = .{ .name = "Files", .transport = .{ .http = .{ .url = "https://a.test", .headers = &.{}, .oauth = false } } };
+    try std.testing.expectEqual(agent.mcp_manage.Refusal.exists, runtime.installationTarget(as_http).refused);
+    const oauth_name: @import("metawork_agent_contract").mcp_manage.Add = .{ .name = "OAuth", .transport = .{ .http = .{ .url = "https://a.test", .headers = &.{}, .oauth = false } } };
+    try std.testing.expectEqual(agent.mcp_manage.Refusal.exists, runtime.installationTarget(oauth_name).refused);
+}
+
 test "installation Stop persists a veto during apply without waiting for the apply worker" {
     var effects: OauthTestEffects = .{};
     var harness: TestHarness = .{};
@@ -3378,9 +3544,6 @@ test "installation Stop persists a veto during apply without waiting for the app
     const created = try runtime.startInstallation(1, .{ .stdio = .{ .display_name = "Install", .command = "node" } }, .{
         .task_id = 7,
         .run_id = 9,
-        .source_message_id = 8,
-        .source_origin = "https://install.example",
-        .request = "{}",
     });
     try std.testing.expectEqual(.saved, created.outcome);
     const id = created.server_id.?;

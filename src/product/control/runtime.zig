@@ -5924,11 +5924,43 @@ pub const Runtime = struct {
         const runtime = if (self.mcp) |*value| value else return false;
         var changed = runtime.takeInstallation(self.io);
         changed = self.sanitizeMcpInstallation(null) or changed;
-        return runtime.syncInitialHealth() or changed;
+        changed = self.removeRequestedMcpServerNoFail() or changed;
+        changed = runtime.syncInitialHealth() or changed;
+        self.publishMcpDirectoryNoFail();
+        return changed;
     }
     pub fn publishMcpRuntimeChanges(self: *Runtime) void {
         const runtime = if (self.mcp) |*value| value else return;
         if (runtime.takeChanged()) self.bumpRevision();
+        self.publishMcpDirectoryNoFail();
+    }
+
+    /// The servers and list ManageMcp callbacks answer from, as the MCP page
+    /// would show them now.
+    fn publishMcpDirectoryNoFail(self: *Runtime) void {
+        const runtime = if (self.mcp) |*value| value else return;
+        const text = self.liveViewText();
+        runtime.publishDirectory(self.io, .{ .context = &text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback });
+    }
+
+    /// Carries out the removal a Run asked ManageMcp for, as the MCP page's
+    /// Delete does. One that cannot be carried out is shown under its Run.
+    fn removeRequestedMcpServerNoFail(self: *Runtime) bool {
+        const runtime = if (self.mcp) |*value| value else return false;
+        const removal = runtime.pendingRemoval(self.io) orelse return false;
+        // A catalog refresh holds the boundary; its completion wakes us.
+        if (runtime.hasRefreshJob()) return false;
+        const done = done: {
+            if (!self.task_runtime.mcpInstallationSourceAvailable(removal.task_id, removal.run_id)) break :done false;
+            if (self.mcpServerOperationBusy(removal.server_id)) break :done false;
+            const inspection = self.inspectMcpDesiredConfiguration() orelse break :done false;
+            const generation = inspection.desired_generation orelse break :done false;
+            const outcome = self.removeMcpServer(generation, removal.server_id) catch break :done false;
+            break :done outcome == .saved or outcome == .saved_recovery_required or outcome == .unchanged;
+        };
+        runtime.endRemoval(done);
+        self.publishMcpRuntimeChanges();
+        return true;
     }
 
     pub fn pendingMcpInstallation(self: *Runtime) ?control_ports.McpInstallIngress {
@@ -5938,16 +5970,28 @@ pub const Runtime = struct {
         return .{ .id = pending.id, .task_id = pending.task_id, .run_id = pending.run_id, .json = pending.json };
     }
 
-    pub fn startMcpInstallation(self: *Runtime, id: u64, existing: ?[]const u8) control_ports.McpManagementError!mcp_configuration.CreateResult {
+    pub fn startMcpInstallation(self: *Runtime, id: u64) control_ports.McpManagementError!mcp_configuration.CreateResult {
         self.reconcileMcpInstallation(null);
         const runtime = if (self.mcp) |*value| value else return .{ .outcome = .rejected };
         if (runtime.hasRefreshJob()) return error.McpManagementBusy;
         const pending = runtime.pendingInstallation() orelse return .{ .outcome = .rejected };
         if (pending.id != id or !self.task_runtime.mcpInstallationSourceAvailable(pending.task_id, pending.run_id)) return .{ .outcome = .rejected };
-        var parsed = lifecycle.parseMcpInstallRequest(self.allocator, pending.json) catch return .{ .outcome = .rejected };
+        var problem: lifecycle.mcp_manage.Problem = .malformed;
+        var parsed = lifecycle.parseMcpManage(self.allocator, pending.json, &problem) catch return .{ .outcome = .rejected };
         defer parsed.deinit();
+        const add = switch (parsed.request) {
+            .add => |value| value,
+            else => return .{ .outcome = .rejected },
+        };
+        // The Run's callback checked the name against the published servers;
+        // Product checks again against the current ones.
+        const existing: ?[mcp_configuration.created_identity_bytes]u8 = switch (runtime.installationTarget(add)) {
+            .new => null,
+            .repair => |server_id| server_id,
+            .refused => return .{ .outcome = .rejected },
+        };
         defer self.publishMcpRuntimeChanges();
-        return runtime.startPendingInstallation(id, parsed.parsed.value, existing) catch |err| return err;
+        return runtime.startPendingInstallation(id, add, if (existing) |*server_id| server_id else null) catch |err| return err;
     }
 
     pub fn observeMcpInstallation(self: *Runtime, id: ?[]const u8) ?control_ports.McpInstallObservation {
@@ -5962,23 +6006,12 @@ pub const Runtime = struct {
         defer self.publishMcpRuntimeChanges();
         return runtime.updateInstallation(generation, input) catch |err| return err;
     }
-    pub fn captureMcpInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
+    pub fn captureMcpInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, secret: []u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         defer std.crypto.secureZero(u8, secret);
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureInstallationCredential(generation, server_id, name, manual, secret) catch |err| return err;
+        return runtime.captureInstallationCredential(generation, server_id, name, secret) catch |err| return err;
     }
-    pub fn replaceMcpInstallation(self: *Runtime, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
-        const observed = self.observeMcpInstallation(id) orelse return .rejected;
-        if (!observed.source_available or observed.revision != revision or observed.generation != generation or !observed.can_replace)
-            return .rejected;
-        return switch (connection) {
-            .http => |value| try self.updateMcpHttpConnection(generation, .{ .server_id = id, .display_name = value.display_name, .negotiation = value.negotiation, .timeout_ms = value.timeout_ms, .url = value.url, .sensitive_endpoint = true, .endpoint_parts = value.endpoint_parts, .auth_mode = value.auth_mode, .header_names = value.header_names }),
-            .oauth => |value| try self.updateMcpOauthHttpConnection(generation, .{ .server_id = id, .display_name = value.display_name, .negotiation = value.negotiation, .timeout_ms = value.timeout_ms, .url = value.url, .sensitive_endpoint = true, .endpoint_parts = value.endpoint_parts, .client = value.client }),
-            .stdio => |value| try self.updateMcpStdioConnection(generation, .{ .server_id = id, .display_name = value.display_name, .negotiation = value.negotiation, .timeout_ms = value.timeout_ms, .command = value.command, .arguments = value.arguments, .cwd = value.cwd, .auth_mode = value.auth_mode, .environment_names = value.environment_names }),
-        };
-    }
-
     pub fn finishMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64, elapsed: u32) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
@@ -7779,7 +7812,7 @@ pub const Runtime = struct {
 
     pub fn taskRuntimeOperationEffects(self: *Runtime) task_runtime.OperationEffects {
         return .{
-            .mcp_installation = if (self.mcp) |*runtime| runtime.installationInput(self.io) else null,
+            .mcp_manage = if (self.mcp) |*runtime| runtime.manageInput(self.io) else null,
             .run_clock = self.run_clock,
             .text = self.taskRuntimeTextProjection(),
             .release = self.taskRuntimeReleaseEffects(),
@@ -23623,18 +23656,20 @@ test "MCP pending installation rejects newly known credentials and stale sources
     const Submit = struct {
         fn proposal(control: *Runtime, task_id: u64, json: []const u8) !u64 {
             const mcp = &control.mcp.?;
-            const input = mcp.installation_mailbox.input(control.io);
-            var draft: lifecycle.McpInstallationRequest = .{
+            // No Desired registry here: publish an empty directory by hand.
+            mcp.manage_mailbox.publish(control.io, .{});
+            const input = mcp.manage_mailbox.input(control.io);
+            var draft: lifecycle.McpManageSubmission = .{ .add = .{
                 .allocator = control.allocator,
-                .json = try control.allocator.dupe(u8, json),
-            };
-            const result = input.try_put_fn(input.context, task_id, 7, 1, draft);
-            if (result != .submitted) {
+                .bytes = try control.allocator.dupe(u8, json),
+            } };
+            const answer = input.submit_fn(input.context, .{ .task_id = task_id, .run_id = 7, .generation = 1 }, draft);
+            if (answer != .accepted) {
                 draft.deinit();
                 return error.InstallationSlotUnavailable;
             }
             try std.testing.expect(mcp.takeInstallation(control.io));
-            return result.submitted;
+            return mcp.pendingInstallation().?.id;
         }
     };
     var control = try testRuntime();
@@ -23662,18 +23697,18 @@ test "MCP pending installation rejects newly known credentials and stale sources
         .host_capabilities = .{},
     });
 
-    const learned = try Submit.proposal(&control, 3, "{\"name\":\"\\u006cate-credential\"}");
+    const learned = try Submit.proposal(&control, 3, "{\"action\":\"add\",\"name\":\"\\u006cate-credential\",\"command\":\"node\"}");
     try std.testing.expectEqual(learned, control.pendingMcpInstallation().?.id);
     try std.testing.expect(!control.containsKnownCredential("late-credential"));
     control.learnProjectionCredential("late-credential");
     try std.testing.expect(control.mcp.?.pendingInstallation() == null);
-    try std.testing.expectEqual(.rejected, (try control.startMcpInstallation(learned, null)).outcome);
+    try std.testing.expectEqual(.rejected, (try control.startMcpInstallation(learned)).outcome);
 
-    _ = try Submit.proposal(&control, 3, "{\"name\":\"SECRET-KEY\"}");
+    _ = try Submit.proposal(&control, 3, "{\"action\":\"add\",\"name\":\"x\",\"command\":\"node\",\"env\":[{\"name\":\"KEY\",\"value\":\"SECRET-KEY\"}]}");
     try std.testing.expect(control.pendingMcpInstallation() == null);
-    _ = try Submit.proposal(&control, 99, "{}");
+    _ = try Submit.proposal(&control, 99, "{\"action\":\"add\",\"name\":\"x\",\"command\":\"node\"}");
     try std.testing.expect(control.pendingMcpInstallation() == null);
-    _ = try Submit.proposal(&control, 3, "{}");
+    _ = try Submit.proposal(&control, 3, "{\"action\":\"add\",\"name\":\"x\",\"command\":\"node\"}");
     try std.testing.expect(control.pendingMcpInstallation() != null);
 }
 

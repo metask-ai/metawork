@@ -27,7 +27,7 @@ const image_tool = contract.generate_image;
 const video_tool = contract.generate_video;
 const vision_tool = contract.view_image;
 const delivery_tool = @import("agent_file_delivery");
-const mcp_install = contract.mcp_install;
+const mcp_manage = contract.mcp_manage;
 // Intentional same-module cycle with session.zig; Runtime and Session retain
 // direct typed references without introducing a speculative context layer.
 const root = @import("../session.zig");
@@ -376,11 +376,11 @@ pub const Runtime = struct {
         var mcp_descriptor = std.mem.zeroes(wire.HostToolV1);
         mcp_descriptor.struct_size = @sizeOf(wire.HostToolV1);
         mcp_descriptor.ctx = self;
-        mcp_descriptor.name = sdk.bytesView(mcp_install.name);
-        mcp_descriptor.description = sdk.bytesView(mcp_install.description);
-        mcp_descriptor.input_schema_json = sdk.bytesView(mcp_install.schema);
-        mcp_descriptor.execute = Session.executeMcpInstallation;
-        mcp_descriptor.release_result = Session.releaseMcpInstallationResult;
+        mcp_descriptor.name = sdk.bytesView(mcp_manage.name);
+        mcp_descriptor.description = sdk.bytesView(mcp_manage.description);
+        mcp_descriptor.input_schema_json = sdk.bytesView(mcp_manage.schema);
+        mcp_descriptor.execute = Session.executeMcpManage;
+        mcp_descriptor.release_result = Session.releaseMcpManageResult;
         var video_descriptor = std.mem.zeroes(wire.HostToolV1);
         video_descriptor.struct_size = @sizeOf(wire.HostToolV1);
         video_descriptor.ctx = self;
@@ -467,7 +467,7 @@ pub const Runtime = struct {
     }
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
-        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_install.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_office_dependencies.name };
+        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_office_dependencies.name };
         const views = try self.allocator.alloc(wire.BytesViewV1, capabilities.builtins.len + names.len);
         for (capabilities.builtins, views[0..capabilities.builtins.len]) |tool, *view|
             view.* = sdk.bytesView(capabilities.wireName(tool));

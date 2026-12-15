@@ -373,13 +373,13 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 Product Control 拥有 MCP Desired Registry、connection approval、OAuth consent、credential locator、Runtime Manifest、Admission Authority、mutation/recovery 与 Task admission。Agent 拥有 connector/backend 生命周期、AgentCore descriptor、declarative Runtime apply、Activation、catalog 与 Selection。Application 只执行 child、network、系统 credential、OAuth、HTTP auth snapshot 与跨 owner coordination，不拥有 MCP JSON-RPC、产品状态或 admission policy。Account 与 MCP 不共享 ownership、credential service 或 persistence。
 
-#### 安装请求与首次工具授权
+#### 对话里的添加、列出、删除与首次工具授权
 
-Product MCP 拥有容量一的进程内安装提议信箱与主线程待处理提议；Run admission 冻结窄 capability，Task owner 校验来源 Task/Run 有效性。Agent 在锁外解码有界安装请求，callback 只 try-lock 转移 owner 并保留名额，解锁后 RequiredWake，不等待主线程。主线程取走仍占名额；已知凭据检查在接管及每次投影前执行，拒绝时释放并发布安全提示。协调器按请求 ID 领取安装请求，等待占用事务的目录刷新结束，匹配唯一可修正的目标，再启动持久安装。主线程发布有界状态与回执，原始请求不进入快照。关闭先关 ingress，再取消/join Executor 和 Session，callback 静止后释放 owner，锁不跨唤醒或 join。信箱条目不持久化，不依赖 Tool 展示槽，snapshot 容量独立预留其公开上限及结构开销。
+Product MCP 拥有 `ManageMcp` 的进程内入口：添加、删除各一个容量一的信箱，以及主线程发布、回调线程只读的目录。Run admission 冻结窄 capability，Task owner 校验来源 Task/Run 有效性。Agent 在锁外解码有界请求；callback 只在短锁内按目录检查名称、转移 owner 并保留名额，解锁后 RequiredWake，不等待主线程；列出只复制主线程最近一次发布的列表。目录与列表在 MCP 状态变化后由主线程重新生成，列表沿用 MCP 视图对行的同一组推导（运行状态、新 Task 可用性、认证状态、诊断原因），只含公开事实：名称、传输方式、HTTP origin 或 STDIO 可执行文件、工具数和安装阶段，不含密钥、地址路径与 query、参数和服务端自述文本，并有字节上限。主线程取走添加仍占名额，取走删除即释放名额；已知凭据检查在接管及每次投影前执行，拒绝时释放并在来源 Run 下发布提示。协调器按请求 ID 领取添加，等待占用事务的目录刷新结束，再由 Product 按名称确定新建或修复的目标并启动持久安装。删除由 Product 在主线程执行：校验来源 Task/Run 仍有效，按目录解析出的 server identity 走连接器页面删除的同一事务，刷新占用边界时等待其完成；不能执行时在来源 Run 下发布提示。主线程发布有界状态与回执，原始请求不进入快照。关闭先关 ingress，再取消/join Executor 和 Session，callback 静止后释放 owner，锁不跨唤醒或 join。信箱条目不持久化，不依赖 Tool 展示槽，snapshot 容量独立预留其公开上限及结构开销。
 
-自动安装的 durable operation 绑定精确 server、来源 Task/Run 与其输入消息引用；原始请求只按系统凭据容量分块保存，metadata 保留 origin、引用、revision 和阶段。先提交 disabled 目标，再取得凭据、认证并连接。首次工具集合与一次性授权标记在同一凭据事务中保存，先准备 Admission 再提交，恢复只复用已经保存的精确集合。ready 的首次发布还必须证明当前正式成员、目录和新 Task Admission 有效；完成后保留安装历史，当前可用性独立取正常 Admission，不因停用或过期把完成历史改成连接中。Stop 的取消 marker 可在 Core apply 未结束时独立提交，不等待 worker；它立刻否决新加载和新准入，后续再对账停用配置。marker 不改变 descriptor 或 credential 引用、不推进 desired generation；正常 target 变更仍推进 generation，取消与完成都按 operation revision 拒绝迟到结果。
+自动安装的 durable operation 绑定精确 server 与来源 Task/Run；metadata 只保留 revision、阶段、失败分类、请求头前缀与首次授权标记，不保存原始请求或来源。启动在一次凭据事务中提交完整的最终连接（HTTP 地址按敏感地址保存）和请求带来的静态凭据值，服务先保持 disabled；缺少的值由安装卡写入该服务自己的静态槽（请求头去掉首尾空白后接在前缀后），再认证并连接。首次工具集合与一次性授权标记在同一凭据事务中保存，先准备 Admission 再提交，恢复只复用已经保存的精确集合。ready 的首次发布还必须证明当前正式成员、目录和新 Task Admission 有效；完成后保留安装历史，当前可用性独立取正常 Admission，不因停用或过期把完成历史改成连接中。Stop 的取消 marker 可在 Core apply 未结束时独立提交，不等待 worker；它立刻否决新加载和新准入，后续再对账停用配置。marker 不改变 descriptor 或 credential 引用、不推进 desired generation；正常 target 变更仍推进 generation，取消与完成都按 operation revision 拒绝迟到结果。
 
-安装授权取自该 Task 的 `InstallMcpServer` 工具调用；Host 校验来源 Task/Run 仍有效。仅凭据计划的跨来源传递需要额外的安装确认，服务的 OAuth 同意单独处理。唯一失败目标按同 Task 与完整来源匹配，修复保留 server identity，不能按显示名或域名猜测。首次发现为空且允许列表仍为空的 `no_tools` 目标，在用户显式重试安装时可重新完成首次工具授权；重试时仍非空的允许列表保持原边界，目录刷新不得自动扩权。目录刷新占用 mutation 边界时保留已接纳的安装请求，由刷新完成事件继续推进；阶段提交后需继续结算的安装必须主动唤醒主线程，不能依赖来源 Run 或其他无关事件。OAuth 授权取消或未授权结束将本次安装结算为取消或失败，不自动重新打开浏览器；网络阶段消耗执行预算，人工确认和浏览器等待不消耗。
+安装授权取自该 Task 的 `ManageMcp` 添加调用；Host 校验来源 Task/Run 仍有效，不再有额外的安装确认，服务的 OAuth 同意单独处理。修复的目标按名称确定：显示名逐字节相同的服务只有一个、其安装记录为失败、已取消或没有工具、传输方式相同且 identity 由 Product 创建时，修复保留该 server identity，可以来自任何 Task；同名服务能用、手动添加、正在安装或有多个时拒绝，不按域名或来源猜测。首次发现为空且允许列表仍为空的 `no_tools` 目标，在用户显式重试安装时可重新完成首次工具授权；重试时仍非空的允许列表保持原边界，目录刷新不得自动扩权。目录刷新占用 mutation 边界时保留已接纳的安装请求，由刷新完成事件继续推进；阶段提交后需继续结算的安装必须主动唤醒主线程，不能依赖来源 Run 或其他无关事件。OAuth 授权取消或未授权结束将本次安装结算为取消或失败，不自动重新打开浏览器；网络阶段消耗执行预算，用户输入、人工确认和浏览器等待不消耗。
 
 #### 连接配置、凭据与持久化
 
@@ -391,11 +391,11 @@ Renderer 可以提交公开配置，并通过普通 password input 临时采集�
 
 未知 URL path/query 凭据没有可靠通用识别，不建立站点或名称猜测规则来决定哪些部分是凭据。
 
-Host 从 `<MetaWork data dir>/mcp/registry.json` schema 3 恢复稳定 identity/namespace、transport、auth mode、connection approval、OAuth consent/registration/grant 的非 secret 事实、credential locator、启停、timeout、协商策略、显式 tool allowlist，以及 nullable 顶层 `oauth_operation` marker；marker kind 只允许 `dynamic_registration | code_exchange | refresh`。
+Host 从 `<MetaWork data dir>/mcp/registry.json` schema 4 恢复稳定 identity/namespace、transport、auth mode、connection approval、OAuth consent/registration/grant 的非 secret 事实、credential locator、启停、timeout、协商策略、显式 tool allowlist，以及 nullable 顶层 `oauth_operation` marker；marker kind 只允许 `dynamic_registration | code_exchange | refresh`。
 
 Host 分别生成外部稳定 server identity 与 AgentCore namespace：identity 使用 `mcp-<20 位小写 hex>`，namespace 使用 `mcp_<20 位小写 hex>`，namespace 必须以 ASCII 字母开头且其余字符只允许 ASCII 字母、数字或 `_`，不能把 identity 直接复用为 namespace。
 
-旧 registry 中结构可恢复但不满足运行时语法的 namespace 只使对应 server 进入 `invalid_catalog`，不得污染整个 registry 或进入 Agent Runtime；用户删除后重新创建服务即可获得新 namespace。schema 1 只迁移既有 identity/config/allowlist/locator，并统一落为 disabled + unapproved；schema 2 单向迁移保留既有批准、工具选择和凭据引用，不因升级自动扩权；它的删除条件见[过渡兼容](transition-compatibility.md#mcp-配置-schema-2-迁移)。
+旧 registry 中结构可恢复但不满足运行时语法的 namespace 只使对应 server 进入 `invalid_catalog`，不得污染整个 registry 或进入 Agent Runtime；用户删除后重新创建服务即可获得新 namespace。schema 1 只迁移既有 identity/config/allowlist/locator，并统一落为 disabled + unapproved；schema 2 单向迁移保留既有批准、工具选择和凭据引用，不因升级自动扩权；schema 3 单向迁移去掉各服务的安装记录、保留服务本身，并经凭据 journal 退休这些记录引用的请求副本与中间凭据。两者的删除条件见[过渡兼容](transition-compatibility.md#mcp-配置-schema-2-迁移)。
 
 Registry 保持单一全局 desired generation、单一 credential transaction journal 和全 registry locator 引用差分，不保存 secret、token、authorization code 或 PKCE verifier。写入/清除 operation marker 是同一 registry 文件上的 operation-state commit，不推进 desired generation；只有 server target 变化才推进 generation。
 
@@ -543,6 +543,8 @@ Credential redaction 是 owner 释放协议，而不是 snapshot 时的偶然过
 Account 的 access token 单列：它在装入之前不可能出现在任何产品文本里，每次提交和离开检查之前都按正在检查的 token 清洗内存中的产品文本，没有落盘前置条件；续期只把已经在检查的 token 借给已接纳的执行，之后每次 Schedule 写入照常按全部在用 credential 清洗并检查。
 
 Schedule 的落盘前置条件只对 Task 取得和释放的 credential 成立：已加载计划内容命中它时才建立；未命中时不得读取健康度或执行 I/O，也不得阻塞无关 Task。它由实际 credential 安装及释放边界触发，覆盖新 credential 可能命中的既有计划文本及即将释放 credential 的历史；清洗失败或提交结果不确定时保留必要 owned credential 与恢复证据，禁止该次未完成保护的安装或释放。Models 纯偏好提交与该过程无关。
+
+用户要求在对话里添加 MCP 服务时，模型交给 `ManageMcp` 的带 key 的完整 HTTP 地址，以及用户已贴在对话里的请求头与环境变量值，随这次工具调用进入对话、工具记录、审批卡片与 checkpoint，暴露范围与用户原消息相同；Host 收下后只存入系统凭据库，不写进日志、公开投影或持久化 metadata。
 
 Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 codepoint 边界；多个 credential 前缀重叠时采用最长匹配，不能因替换 secret 产生非法 UTF-8 产品事实。除 Custom Provider create/replace 与 MCP captureSecret command 的调用期手动凭据外，credential 不进入 Bridge 或 Renderer；credential、locator、Authorization header 和可重建 secret 的 metadata 永远不进入 projection、result、event、日志、产品历史或 checkpoint record。
 

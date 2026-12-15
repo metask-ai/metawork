@@ -1280,19 +1280,44 @@ fn performCallback(
             if (now_closing) generation.closeConnection(connection);
             return rpc.encodeOk(method, allocator, {});
         },
-        .mcp_install_put => {
-            const installation = installationOf(generation, handle) orelse
-                return rpc.encodeOk(method, allocator, .unavailable);
-            // The Host's own copy, in the allocator its capability names.
-            const json = installation.allocator.dupe(u8, request.json) catch
-                return rpc.encodeOk(method, allocator, .unavailable);
-            const draft: contract.McpInstallationRequest = .{ .allocator = installation.allocator, .json = json };
-            const result = installation.try_put_fn(installation.context, request.task_id, request.run_id, request.generation, draft);
-            if (result != .submitted) {
-                var refused = draft;
-                refused.deinit();
+        .mcp_manage => {
+            const capability = mcpManageOf(generation, handle) orelse return rpc.encodeOk(method, allocator, switch (request) {
+                .list => .{ .list = null },
+                .add, .remove => .{ .answer = .{ .refused = .unavailable } },
+            });
+            switch (request) {
+                .list => {
+                    const list = capability.list_fn(capability.context, allocator);
+                    defer if (list) |bytes| allocator.free(bytes);
+                    return rpc.encodeOk(method, allocator, .{ .list = list });
+                },
+                .add, .remove => {
+                    var run: contract.McpManageRunIdentity = undefined;
+                    var bytes: []const u8 = undefined;
+                    switch (request) {
+                        .add => |add| {
+                            run = .{ .task_id = add.task_id, .run_id = add.run_id, .generation = add.generation };
+                            bytes = add.json;
+                        },
+                        .remove => |remove| {
+                            run = .{ .task_id = remove.task_id, .run_id = remove.run_id, .generation = remove.generation };
+                            bytes = remove.name;
+                        },
+                        .list => unreachable,
+                    }
+                    // The Host's own copy, in the allocator its capability names.
+                    const copy = capability.allocator.dupe(u8, bytes) catch
+                        return rpc.encodeOk(method, allocator, .{ .answer = .{ .refused = .unavailable } });
+                    const owned: contract.mcp_manage.OwnedBytes = .{ .allocator = capability.allocator, .bytes = copy };
+                    const submission: contract.McpManageSubmission = if (request == .add) .{ .add = owned } else .{ .remove = owned };
+                    const answer = capability.submit_fn(capability.context, run, submission);
+                    if (answer != .accepted) {
+                        var refused = submission;
+                        refused.deinit();
+                    }
+                    return rpc.encodeOk(method, allocator, .{ .answer = answer });
+                },
             }
-            return rpc.encodeOk(method, allocator, result);
         },
         .mcp_connection_lost => {
             generation.calls_mutex.lockUncancelable(io);
@@ -1311,8 +1336,8 @@ fn performCallback(
             if (member.transport().connection_lost) |lost| lost.notify();
             return rpc.encodeOk(method, allocator, {});
         },
-        .mcp_install_wake => {
-            if (installationOf(generation, handle)) |installation| installation.wake_fn(installation.context);
+        .mcp_manage_wake => {
+            if (mcpManageOf(generation, handle)) |capability| capability.wake_fn(capability.context);
             return rpc.encodeOk(method, allocator, {});
         },
         .office_read => {
@@ -1533,15 +1558,15 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
     } } });
 }
 
-/// The installation capability the Session named by `handle` gave its Runs.
+/// The ManageMcp capability the Session named by `handle` gave its Runs.
 /// A Session released meanwhile has none, and its Run is told the Host is
 /// unavailable, as the capability itself says once it is closed.
-fn installationOf(generation: *Generation, handle: u64) ?contract.McpInstallationInput {
+fn mcpManageOf(generation: *Generation, handle: u64) ?contract.McpManageInput {
     const owner = generation.owner;
     owner.mutex.lockUncancelable(owner.io);
     defer owner.mutex.unlock(owner.io);
     for (generation.sessions.items) |remote| {
-        if (remote.handle == handle) return remote.installation;
+        if (remote.handle == handle) return remote.mcp_manage;
     }
     return null;
 }
@@ -1659,9 +1684,9 @@ const RemoteSession = struct {
     refs: u32 = 0,
     closing: bool = false,
     workspace_root: ?[]u8 = null,
-    /// The MCP installation capability its Runs were last given, which a
-    /// Run's request reaches by calling back. Under `owner.mutex`.
-    installation: ?contract.McpInstallationInput = null,
+    /// The ManageMcp capability its Runs were last given, which a Run's call
+    /// reaches by calling back. Under `owner.mutex`.
+    mcp_manage: ?contract.McpManageInput = null,
     /// The skill catalog it is bound with, held for as long as it is: in
     /// process the Session holds its lease the same way.
     skill_lease: ?*RemoteLease = null,
@@ -2554,7 +2579,7 @@ fn sessionRequestTermination(context: ?*anyopaque, run_id: u64, signal: control.
 fn sessionPrepareRun(context: ?*anyopaque, input: surface.RunInput) Allocating!u64 {
     return sessionCall(remoteOf(context), .prepare_run, Allocating, .{
         .input = input,
-        .mcp_installation = null,
+        .mcp_manage = null,
         .image = null,
         .video = null,
         .delivery = false,
@@ -2583,17 +2608,17 @@ fn sessionPrepareRunWithTools(
     input: surface.RunInput,
     image: ?surface.ImageGenerationRunInput,
     delivery: ?contract.FileDeliveryInput,
-    mcp: ?contract.McpInstallationInput,
+    mcp: ?contract.McpManageInput,
     video: ?contract.VideoGenerationRunInput,
     vision: ?contract.view_image.Input,
     office: ?contract.read_office.Input,
 ) Allocating!u64 {
     const remote = remoteOf(context);
     const owner = remote.generation.owner;
-    if (mcp) |installation| {
+    if (mcp) |capability| {
         owner.mutex.lockUncancelable(owner.io);
         defer owner.mutex.unlock(owner.io);
-        remote.installation = installation;
+        remote.mcp_manage = capability;
     }
     const has_effects = image != null or video != null or delivery != null or vision != null or office != null;
     if (has_effects) {
@@ -2603,7 +2628,7 @@ fn sessionPrepareRunWithTools(
     }
     const run_id = try sessionCall(remote, .prepare_run, Allocating, .{
         .input = input,
-        .mcp_installation = if (mcp) |installation| .{ .task_id = installation.task_id } else null,
+        .mcp_manage = if (mcp) |capability| .{ .task_id = capability.task_id } else null,
         .image = if (image) |value| .{
             .endpoint = value.binding.endpoint,
             .source = value.binding.source,

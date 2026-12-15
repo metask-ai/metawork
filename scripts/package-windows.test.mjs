@@ -122,6 +122,25 @@ test("Windows executable resources come from the Native SDK", () => {
   );
 });
 
+test("the Native SDK writes the publisher, the one the retirement checks signatures against", () => {
+  // app.zon's .publisher becomes the uninstall entry's Publisher and the
+  // executables' CompanyName; MW_PUBLISHER stays for the identity retirement,
+  // which checks an old uninstaller's signature against it. Both name the
+  // code signing certificate's organization.
+  const manifest = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
+  const publisher = manifest.match(/^\s*\.publisher = "([^"]+)",$/mu)?.[1];
+  assert.equal(publisher, "Hangzhou Yuan Renwu Technology Co., Ltd.");
+  const migration = readFileSync(
+    new URL("../packaging/windows/migration.nsh", import.meta.url),
+    "utf8",
+  );
+  assert.equal(
+    migration.match(/^!define MW_PUBLISHER "([^"]+)"$/mu)?.[1],
+    publisher,
+  );
+  assert.doesNotMatch(migration, /WriteRegStr[^\n]*"Publisher"/u);
+});
+
 test("installer hooks start Windows PowerShell without an inherited module path", () => {
   // An installer started from PowerShell 7 inherits 7's PSModulePath, whose
   // Utility module shadows Windows PowerShell's and loses Get-FileHash.
