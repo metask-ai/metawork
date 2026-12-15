@@ -5477,6 +5477,82 @@ test "a loss names only the member the Runtime holds at that source" {
     try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
 }
 
+// What a server's row says to the person in each state the harness can
+// reach, as Product writes it today. Pinned before PR 5 (S11) turns these
+// sentences into reason codes the Renderer words in the person's language.
+test "Product ownership: what a server's diagnostic says in each state (S11 table)" {
+    const Setup = enum { not_observed, ready, unreachable_server, executable_missing, invalid_catalog, uncertain, schedule_failed, paused, catalog_aged, lost, lost_after_stdio_closed };
+    const rows = [_]struct { setup: Setup, status: []const u8, diagnostic: []const u8 }{
+        .{ .setup = .not_observed, .status = "not_loaded", .diagnostic = "No current tool catalog observation" },
+        .{ .setup = .ready, .status = "ready", .diagnostic = "" },
+        .{ .setup = .unreachable_server, .status = "unreachable", .diagnostic = "Server is unavailable" },
+        .{ .setup = .executable_missing, .status = "unreachable", .diagnostic = "The executable was not found. Check the command, installation and search path." },
+        .{ .setup = .invalid_catalog, .status = "invalid_catalog", .diagnostic = "Configuration or catalog is invalid" },
+        .{ .setup = .uncertain, .status = "not_loaded", .diagnostic = "Runtime configuration outcome is unknown." },
+        .{ .setup = .schedule_failed, .status = "ready", .diagnostic = "Automatic refresh could not be scheduled." },
+        .{ .setup = .paused, .status = "ready", .diagnostic = "Tool catalog refresh paused after repeated failures." },
+        // The server's own catalog outlived its time: not loaded, unobserved.
+        .{ .setup = .catalog_aged, .status = "not_loaded", .diagnostic = "No current tool catalog observation" },
+        .{ .setup = .lost, .status = "disconnected", .diagnostic = "" },
+        .{ .setup = .lost_after_stdio_closed, .status = "disconnected", .diagnostic = "The process started, then its STDIO closed. Check its arguments and dependencies." },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("diagnostic row {s}\n", .{@tagName(row.setup)});
+        var t: ConnectionLossTest = .{};
+        try t.init("stdio");
+        defer t.deinit();
+        var observation: configuration.ProcessObservation = .{ .server_id = test_server_id, .source = t.source, .attempt = 1, .fact = .spawned };
+        switch (row.setup) {
+            .not_observed => {},
+            .unreachable_server => {
+                try std.testing.expect(try t.runtime.requestRefresh(false));
+                try t.refresh(.unavailable);
+            },
+            .executable_missing => {
+                observation.fact = .pending;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                observation.fact = .executable_missing;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                try std.testing.expect(try t.runtime.requestRefresh(false));
+                try t.refresh(.unavailable);
+            },
+            .invalid_catalog => {
+                try std.testing.expect(try t.runtime.requestRefresh(false));
+                try t.refresh(.degraded);
+            },
+            .lost_after_stdio_closed => {
+                observation.fact = .pending;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                observation.fact = .spawned;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                try t.firstCatalog();
+            },
+            else => try t.firstCatalog(),
+        }
+        switch (row.setup) {
+            .uncertain => t.runtime.state.runtime_uncertain = true,
+            .schedule_failed => t.runtime.state.refresh_schedule_failed = true,
+            .paused => t.runtime.state.refresh_paused = true,
+            .catalog_aged => t.harness.now_ms += 2 * std.time.ms_per_hour,
+            .lost => try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source)),
+            .lost_after_stdio_closed => {
+                observation.fact = .stdio_closed;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+            },
+            else => {},
+        }
+        var bytes: [16 * 1024]u8 = undefined;
+        var parsed = try t.parsedProjection(&bytes);
+        defer parsed.deinit();
+        const server = parsed.value.object.get("servers").?.array.items[0].object;
+        try std.testing.expectEqualStrings(row.status, server.get("runtimeStatus").?.string);
+        try std.testing.expectEqualStrings(row.diagnostic, server.get("safeDiagnostic").?.string);
+        // A loss's reconnecting refresh ends before the harness does.
+        if (row.setup == .lost or row.setup == .lost_after_stdio_closed) try t.refresh(.ready);
+    }
+}
+
 test "a STDIO crash shows the process cause on the lost connection and refreshes once" {
     var t: ConnectionLossTest = .{};
     try t.init("stdio");

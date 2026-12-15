@@ -25376,6 +25376,109 @@ test "MCP pending installation rejects newly known credentials and stale sources
     try std.testing.expect(control.pendingMcpInstallation() != null);
 }
 
+// A rename's display name against the credentials Product knows (S11 table,
+// pinned before PR 5): every other write path refuses a public text holding
+// one; a rename does not look and saves it.
+test "Product ownership: a rename's display name and the known credentials (S11 table)" {
+    const ManagementEffects = struct {
+        fn journal(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn registry(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn clear(_: ?*anyopaque) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn probe(_: ?*anyopaque, _: []const u8) mcp_configuration.CredentialPresence {
+            return .missing;
+        }
+        fn create(_: ?*anyopaque, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+        fn delete(_: ?*anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn fill(_: ?*anyopaque, output: *[16]u8) bool {
+            @memset(output, 0xcd);
+            return true;
+        }
+    };
+    var preparation = try mcp_configuration.prepare(
+        std.testing.allocator,
+        null,
+        true,
+        false,
+        .{},
+        .{
+            .max_servers = 8,
+            .max_tools_per_server = 32,
+            .max_namespace_bytes = 128,
+            .max_credential_locators = 64,
+            .max_runtime_secrets_per_server = 128,
+            .max_runtime_secret_bytes_per_server = 16 * 1024,
+        },
+    );
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    var runtime_manifest = (try mcp_configuration.RuntimeManifest.candidate(
+        std.testing.allocator,
+        &preparation,
+    )).?;
+    var runtime_manifest_owned = true;
+    defer if (runtime_manifest_owned) runtime_manifest.deinit();
+    var control: Runtime = undefined;
+    try initTestRuntimeWithLimits(
+        &control,
+        testLimits(),
+        .{ .mcp = .{
+            .preparation = &preparation,
+            .management = .{
+                .persistence = .{
+                    .available = true,
+                    .commit_journal_fn = ManagementEffects.journal,
+                    .commit_registry_fn = ManagementEffects.registry,
+                    .clear_journal_fn = ManagementEffects.clear,
+                },
+                .credentials = .{
+                    .available = true,
+                    .probe_fn = ManagementEffects.probe,
+                    .create_fn = ManagementEffects.create,
+                    .delete_fn = ManagementEffects.delete,
+                },
+                .identity_generator = .{
+                    .available = true,
+                    .fill_fn = ManagementEffects.fill,
+                },
+                .limits = .{
+                    .max_servers = 8,
+                    .max_tools_per_server = 32,
+                    .max_namespace_bytes = 128,
+                    .max_credential_locators = 64,
+                    .max_runtime_secrets_per_server = 128,
+                    .max_runtime_secret_bytes_per_server = 16 * 1024,
+                },
+                .runtime_manifest = &runtime_manifest,
+            },
+        } },
+    );
+    preparation_owned = false;
+    runtime_manifest_owned = false;
+    defer control.deinit();
+    const created = try control.createMcpHttpServer(0, .{ .display_name = "Remote", .url = "https://mcp.example.test/rpc" });
+    try std.testing.expectEqual(.saved, created.outcome);
+    const created_id = created.server_id.?;
+    const Credential = struct {
+        fn visit(_: *anyopaque, context: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+            try callback(context, "SYNTHETIC-MCP-CREDENTIAL");
+        }
+    };
+    control.account_credentials = .{ .context = &control, .visit_fn = Credential.visit };
+    defer control.account_credentials = null;
+    try std.testing.expectEqual(.saved, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "SYNTHETIC-MCP-CREDENTIAL" }));
+    try std.testing.expectEqualStrings("SYNTHETIC-MCP-CREDENTIAL", mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].display_name);
+}
+
 test "empty MCP startup commits a proven manageable runtime" {
     const ManagementEffects = struct {
         fn journal(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
