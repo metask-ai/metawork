@@ -586,6 +586,8 @@ function AppContent() {
       rename: taskList.rename.editor !== null,
       deletion: taskList.deletion.open,
       feedback: feedbackDialog !== null,
+      quickModel: showQuickModel,
+      mediaViewer: attachmentViewer !== null,
     },
   });
   function manageModels() {

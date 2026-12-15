@@ -19,6 +19,8 @@ export type ConversationCovers = {
     rename: boolean;
     deletion: boolean;
     feedback: boolean;
+    quickModel: boolean;
+    mediaViewer: boolean;
   };
 };
 
