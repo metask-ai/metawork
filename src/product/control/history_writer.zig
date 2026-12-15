@@ -1,5 +1,5 @@
-//! Product Control's history writer (docs/plans/product-owner-architecture.md
-//! §1.5). The owner of a fact decides what is written and how strictly; the
+//! Product Control's history writer (docs/product-architecture.md
+//! §4.1). The owner of a fact decides what is written and how strictly; the
 //! writer decides when a write may start, merges ordinary writes, orders
 //! confirmed writes before projections, and handles a write whose outcome is
 //! unknown. It is a component of Control, not an aggregate: Task history and

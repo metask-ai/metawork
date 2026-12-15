@@ -1,4 +1,4 @@
-//! The Task protocol (docs/plans/product-owner-architecture.md §1.2).
+//! The Task protocol (docs/product-architecture.md §1.1).
 //!
 //! Task returns what it needs from other owners (`Step.need`); Control
 //! executes it and hands back only what happened (`Outcome`); what that

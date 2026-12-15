@@ -13,7 +13,7 @@ Agent 位于 Product 之外，拥有 MetaWork 对 AgentCore Runtime、Session、
 
 Application 必须分别组装 Account coordinator 与 Models coordinator。前者编排 Account Runtime terminal commit，并拥有授权查询、当次 credential 的唯一出口与已接纳执行的换凭据交付。后者是 Models 的效应执行者：发目录请求（一份当次凭据、一个线程）、按 Models 给的时刻排定时器、转交前台切换与 Account 的授权发布，并把 Account 的当次凭据出口适配成 Models 的凭据端口，另外绑定 credential vault、Agent-owned model probe 与 Models 管理生命周期；它只用授权发布、当次凭据与 401 上报（`UnauthorizedReport`：只说某一代凭据被网关拒绝，怎么处理由 Account 判断）这三个 Account 出口，不读 Account 内部状态，不把 Models 结果写回 Account，也不决定何时请求、是否重试、结果是否可见。Account commit 后，Application 先把 Account fact 交给 Product Control，再交付换凭据，再把授权状态交给 Models coordinator，最后重排定时任务并发布；这个跨 owner 顺序只在此处定义。用户在桌面 Renderer 中显式填写的 Custom Provider API Key 只经专用 create/replace typed command 调用期转交 Models credential mutation；Bridge 不保留副本，Models 立即将其写入 credential vault，canonical metadata、projection、result、event、日志和历史均不得包含该值。Models 来源提交、实际 credential 的 Schedule scrub 和 Task-owned execution 安装属于 Product Control 内部事务，不得由 Application coordinator 重新拼装。
 
-Models、Workspace、Task、Schedule、Skill、MCP、Update 与 Inbox 是 Product Control 持有的 aggregate，不形成新的顶层 Product owner。各 aggregate 独占自身状态机、局部事务与持久化 policy；Product Control 只拥有必须同时观察多个 aggregate、execution、publication 或生命周期事实的不变量。组合层——Product Control 与 Application coordinator——都不能吸收局部 policy；coordinator 只执行 aggregate 给出的 effect（线程、定时器、HTTP、平台信号）。
+Models、Workspace、Task、Schedule、Skill、MCP、Attachment、Update、Inbox 与 Office 组件是 Product Control 持有的 aggregate，不形成新的顶层 Product owner。权限评审与用户指令没有自己的状态：评审的状态与接纳归 Task，评审调用（`src/product/permission/review.zig`）与指令文件的路径规则和读取（`src/product/instructions/`）是 Product Control 调用的无状态模块，各自拥有自己的规则。各 aggregate 独占自身状态机、局部事务与持久化 policy；Product Control 只拥有必须同时观察多个 aggregate、execution、publication 或生命周期事实的不变量。组合层——Product Control 与 Application coordinator——都不能吸收局部 policy；coordinator 只执行 aggregate 给出的 effect（线程、定时器、HTTP、平台信号）。
 
 Product 事务只使用三种机制：
 
@@ -22,6 +22,42 @@ Product 事务只使用三种机制：
 3. **asynchronous reconciliation**：worker 只持 owned payload、窄 effect capability 和不可变或 atomic facts，完成回到主线程后按完整 authority token 重新校验，stale 结果只销毁、不安装、不自动重放。
 
 Product 不建立统一事务引擎、通用 command bus 或 Product event bus。跨边界 capability 必须按用例裁剪，不得暴露完整 Runtime、内部 aggregate、可变状态指针或 raw getter；其具体语言表示和 leaf module 由代码与 build graph 决定。
+
+### 1.1 Task 与 Product Control 之间的协议
+
+四条通则：
+
+1. **事实与判断归 owner。** 一件事由谁的状态决定，就由谁判断；需要别的 owner 的事实时，Product Control 按值交进来，判断仍在 owner 内完成。
+2. **结果只陈述事实。** 外部作业的结果类型只含该事实 owner 的词汇（例如 Account 的 `authorization_wait(epoch)`），不含 Task 的等待原因、失败原因或处置；Product Control 因此不能替 aggregate 说「等」或「败」。
+3. **等待必须有唤醒。** 每个等待原因在 owner 的穷举表里登记唤醒来源（Task 的是 `src/product/task/policy.zig`）；只能靠「做点什么」结束的等待，由等待者或被等事实的 owner 把这件事作为作业提出来。
+4. **持久化分两层。** 写什么、多严格由事实的 owner 决定；何时写、怎样合并、结果未知后怎样回读由历史写入器决定（§4.1）。
+
+协议的类型在 `src/product/task/protocol.zig`，不 import Product Control、Agent Runtime 或任何 Runtime。Task 的入口只有 `unitsWithWork`（所有未结束的单元，含在等的）、`step` 与 `settle`：
+
+- `step(task_id, facts, leaves)` 返回 `idle`（本轮无可做）、`progressed`（Task 自己完成了一次转换）或 `need`（需要外部作业；单元等在 ticket 上，不借出任何指针）。单元有 `input`、`continuation`、`approval`、`model_intent`、`recovery`、`deletion`、`credential_retirement`、`initial_catalog`。
+- `Work` 是封闭集合：`prepare_skills`、`prepare_mcp_reference`、`resolve_binding`、`gather_run_resources`、`gather_restore_inputs`、`persist`、`commit_removal`、`retire_credential`、`prepare_initial_catalog`；每个 `Work` 一个只含事实的 `Outcome`。
+- `settle(ticket, outcome, leaves)` 是 Product Control 执行的需求唯一的交回入口，返回 `Settled{ changes, effects }`：`changes` 报告 durable 变化，`effects` 是封闭的叶子 effect 集合（安装或丢弃 MCP 引用、目录装入后的投影字节、提交或释放 Run 资源、立即提交历史、Task 已移除、删除 Task 存储、凭据已退休等），由 Product Control 在 `settle` 返回后执行，不回到 Task。`Ticket` 带 Task、单元、binding epoch 与序号；任何一项变了，`settle` 只释放资源、不转换状态。
+- `TaskFacts` 在每次 `step` 前由 Product Control 为这一个 Task 按值计算：Workspace、绑定、历史、MCP 应用、目录、移除、评审与初始目录等事实。投影用同一份事实，所以「界面上能不能发」与「命令能不能接」是同一条规则。处置在 Task 的纯表里（`policy.zig` 的 `dispose`，对封闭结果穷举）。
+
+需求与 Task 自己的动作这样划界：执行需求时 Product Control 只做**不改 Task 状态**的外部作业，并把结果作为 owned 事实交回；开 Run、开始恢复、让出 Session、向当前 Run 追加输入、续期凭据、装入目录等改 Task 自己状态的动作，由 Task 在 `step`/`settle` 中用它持有的叶子能力完成。Task 自己发起的作业（Run worker、恢复作业、关闭 worker、审批 checkpoint 作业）不是需求，完成由 Task 在 `step` 里收。
+
+驱动在 `src/product/control/task_driver.zig`。每个驱动 pass 标为 `// guard: reentry-root`，入口有一个深度标志的绊线（Zig 不能静态检查经函数指针的调用，它只是最后一道检查，不是机制）；一个 Task 在一次 pass 内最多走 `Limits.max_task_steps_per_pass` 步，预算用完本身就请求下一次唤醒。要等后台作业的需求（确认提交与回读）返回 `persist = queued`，作业完成由 notifier 唤醒，驱动再把结果 `settle` 回去。执行表的函数标为 `// guard: exec-table`，只经不透明句柄（`exec_resources.zig`）调用其他 owner、写入器、执行器与 Task 的 `*const` 查询，拿不到 Task 的 Port，也到不了 `step`、`settle`、驱动、生命周期同步或 Bridge 命令入口。
+
+另一个 owner 在**自己的转换途中**调进 Product Control 时，Product Control 只登记请求并唤醒，不当场执行跨 aggregate 事务；Application 主循环的 coordinator 排空与 Bridge 命令是顶层入口，不在此列。Schedule 的启动按此分两段：Schedule 的 claim 返回后，同一个顶层调用里再建 Task、开 Run，并把结果交回 `settleLaunch`（§2.3）。
+
+Product Control 持有的 Task Port 由 `src/product/control/ownership.zig` 的 `task_port` 逐个列出，分为命令、`*const` 查询、协议入口与迁移余项（尚未归入前三类、逐个登记的方法）；Task 交给 Product Control 的回调标为 `// guard: owner-callback`。`scripts/product-ownership.test.mjs` 按语法与类型检查这些规则：Port 清单、Task 内部类型不外泄、回调与能力结构清单、执行表的可达性、Product Control 读取 aggregate 私有字段的行、Product Control 字段的类别登记、结果类型的词汇来源与重入根。
+
+### 1.2 Product Control 的职责
+
+Product Control 拥有：
+
+- **命令入口**：校验请求形状（长度、是否含已知凭据等），交给 owner，调用驱动，提交，发布 revision；入口不做领域判断。
+- **驱动与执行表**（§1.1）。
+- **跨 aggregate 不变量**：Task↔Workspace 授权与文件身份解析、Workspace↔Skill 身份绑定、安全代次与已知凭据集合、canonical 投影、revision 与快照读取、执行 generation 分配、关闭顺序、各执行 lane（Run、审批、预览、附件、文件变更、权限评审）、Renderer 订阅的发布状态，以及消息交接事务（Inbox 已验证的 MetaTeam 任务 → 本地 Task）。
+- **历史写入器**（§4.1）：它是 Product Control 内的执行组件，不是 aggregate。
+- **上限**：`src/product/control/limits.zig` 的 `Limits`、Session 的 durable 预算、恢复接纳的上限与内部快照的字节预算。
+
+Product Control 不得：在 `Runtime` 上散放 aggregate 的状态（每个字段在 `ownership.zig` 登记类别）；决定 aggregate 的状态转换、等待、失败或重试；把错误映射成 aggregate 的原因词汇；替 aggregate 选择持久化严格度；比较 aggregate 的内部事实；在别的 owner 的回调里当场执行跨 aggregate 事务，或替 aggregate 执行改它自己状态的动作。这些不变量留在 Product Control 而不另建 owner，是因为它们必须同时观察多个 aggregate、执行或发布事实，只在主线程、只在 Product 内部成立。
 
 ## 2. 跨边界事务
 
@@ -127,7 +163,6 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 
 Models 退役格式硬切把原文件原样另存后装上空的当前格式，不恢复旧 Provider、模型、偏好或执行 authority。用户显式重置当前或未知 schema 解不开的文件时，同样先原样另存（读得了的复制，超出字节上限的不读、直接改名）再装空。被另存的文件所指的 Key 一律保留在系统凭据库，内存里随它一起丢弃的 Provider 的 Key 也保留：修好另存的副本时 Key 仍可用。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。显式重置另存了文件时以 `credentials_retained` 说明原文件所指的 Key 仍在系统凭据库；空文件按缺失处理，此时内存里 Provider 的 Key 照旧排进删除队列。
 
-
 看图在 Run 准备时按主模型来源冻结。Metask 首选支持图片输入的对话模型 `DeepSeek-V4.1-Flash-1017`，其次取目录顺序中首个明确支持图片的对话模型。自定义服务取同一实例中用户标为支持图片的首个模型。无合格模型时返回不可用，每次调用只发送一次请求。
 
 生图与生视频的默认模型和正式服务 target 由 [Models 值合同](../src/product/models/contract.zig)拥有。每次 Run preparation 优先采用当前目录中具备对应资格的默认模型，缺失或不合格时按已发布目录的顺序采用第一个具备对应资格的成员。没有合格成员时返回不可用。模型解析仅在请求发送前发生。
@@ -140,12 +175,13 @@ Models persistence health 精确区分：当前 canonical 可用为 `ready`；fi
 
 Provider 删除先提交 credential cleanup tombstone，再删除系统 credential，最后原子清除 tombstone；创建先提交目标 id tombstone，再写 credential，最后一次 registry commit 替换为完整 Provider。credential 替换先持久撤销 readiness，再覆盖同一稳定 credential locator，最后以新的 provider/source generation 恢复为待测试状态；写入或最终提交失败保持 `missing/configuring`。确认 credential 缺失时持久化 `credential_status = missing`，安全存储暂时不可读不能误写为已确认缺失。上述操作不改写起始偏好；失效身份继续可见，执行消费者独立校验来源与具体模型。启动和后续 mutation 排空 tombstone，单个 vault 失败不阻塞其他 ID。
 
-
 ### 2.2 Workspace 与 Task admission
 
 Workspace 是 Product Control-owned 产品对象；产品语义和用户操作以[产品需求](requirements.md)为准，wire 以[Renderer Bridge 合同](renderer-bridge-contract.md)为准。本节只定义 Workspace、Task、ExecutionConfig 与 Agent Session 之间的 admission 和提交关系。
 
 Manual Workspace 的项目入口状态由 Workspace owner 独立持有，并进入 Product history；它不具有执行授权语义。入口使用正向 `project_entry`，满足有入口必有目录登记；已登记目录可以没有入口。目录登记与显式添加项目共用 canonical identity，但目录选择不建立或恢复入口。移除入口不改变 Workspace epoch、授权或 Task/Session；撤销目录授权则沿实际 Workspace 收口 Session，成功时在同一次状态转换中移除登记与入口，失败保持当时有效状态。未登记 Manual record 不投影，引用只保护 Host 内的稳定身份。
+
+Workspace 回答 Task 与 Product Control 要用的授权问题：`taskCreateAuthority`、`taskRunAuthority`、`recoveryAuthority`、`filePreviewAuthorized`；目录是否由用户在这里管理（`directoryManageable`：manual、可见、授权可用，用于 Skill 管理、Skill 目录与打开目录）；一个 Workspace 能否作为 Task 的项目（`projectAvailable`：manual、可见、有项目入口）；以及哪些 Workspace 的移除在等 Task 收尾（`removingAt`）。调用方只按各自顺序核对 epoch 并把回答映射成自己的错误，不复写这些规则。
 
 Task owner 独立持有 nullable `project_id`，非空时引用 Manual record，实际执行、目录 Skill、权限和恢复继续使用 `workspace_id`。整理按主线程接纳顺序后写生效，不改执行绑定、排序或完成提醒；入口移除、目录撤销和归档都保留归属。创建在同一 Task candidate 中同时建立归属与实际 Workspace。按工作目录建立项目的请求校验 Workspace authority，并由 Workspace owner 复用或建立入口；新增入口与 Task 进入同一历史候选，创建回滚时一并撤下新增入口。归属变化先登记 history dirty，再进入普通 best-effort 提交，后台旧候选只能收口自身操作，后续提交从当前 Task 重建。Workspace 退休必须同时检查 Task 的实际目录与项目引用，不能因记录未投影而复用其身份。Manual 目录登记在持久化前按快照编码器计量整个 workspaces 块，包含本次新增或恢复可见的摘要。身份、目录名和路径按实际 JSON 编码计量，并为已有行的版本、排序、项目标记、脱敏标记、授权、移除失败原因及任务信号预留可增长的编码宽度。达到登记预算后，移除项目入口、重选原目录或更新任务状态仍可发布完整快照。超出区块字节上限时回滚本次登记。已有目录、项目关系和 Task 继续可用。
 
@@ -287,6 +323,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 组件身份由目标架构、组装布局和所选上游输入摘要决定。应用升级而输入不变时复用原代次。安装失败保留原来的已发布目录；重新安装产生新代次。
 
 职责按「更新」的拆法分两层：
+
 - **Product**（`src/product/office_component.zig` 的 `Runtime`）：管阶段、原因、revision、当前作业和用户动作，只在主线程运行，不做 I/O。它和更新的 Runtime 一样由 Product Control 持有，状态变化的日志也由 Product Control 写；Application 经 `office_component.Management` 的 recover、request、report 三个入口调用它。动作按 revision 提交，通过后交给 Application 一个作业：恢复、安装或取消，每个作业有自己的 id。Application 的汇报按作业 id 认领，不是当前作业的汇报一律丢弃。重复的安装请求共享正在运行的作业；作业结束后才到的取消不接受，状态也不退回。
 - **Application**（`src/app/office_component.zig` 的 `Installer`）：只跑作业，不判断状态。它在一个 worker 上逐文件下载、核对长度与摘要、在本机组装、验证清单及导入后原子发布，并经主线程唤醒汇报各阶段、进度和结果；进度每秒最多唤醒几次。Application 的 `Coordinator` 只把命令交给 `Installer`、把汇报交回 Product，自己不持有状态。
 - 取消与切换当前代次在同一提交边界排序：替换 `current` 之前收到的取消使作业结束为已取消，之后收到的不再生效。
@@ -294,6 +331,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 下载规则由组件自己的模块（`src/app/office_component_download.zig`）负责。调用方只交出锁定的输入和来源，不交出地址。自家下载站与更新一样不跟随跳转；只有上游 GitHub 的运行时归档允许跳转一次，并且只能跳到 `release-assets.githubusercontent.com`。下载站可用时，上游一个请求都不发；下载站不可达或字节不符时，才读同一文件的锁定上游地址。
 
 组件保存在数据目录的 `components` 下，该目录与其他状态目录一样对 built-in Write/Edit 关闭。启动时组件先显示校验中，由 worker 在安装锁内完成恢复后再报告结果：
+
 - 收拾未提交的 staging；
 - 把带产品归属标记、空闲的旧代次先改名为退役名再删除，删除中断留下的退役目录在下次启动时删除；
 - 检查已发布的代次，全部通过才是就绪：`current` 指向有效；归属标记和清单的摘要与锁一致；清单里每个文件都存在，大小与组装时记录在清单旁的一致；没有清单外的文件。这一步只取文件元数据，不读内容；
@@ -302,6 +340,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 启动线程不等待这些工作。完整的内容摘要只在这几个时机计算：组装完成、发布之前；修复时；安装时复用已有代次之前。修复和安装都先对已发布的代次做一次完整校验，通过就重写清单旁的记账文件、直接就绪，不再下载；失败才重新下载组装。记账文件整份替换写入，内容不变就不写。安装后内容被改动但大小不变的情况，启动时有意不检查，留给使用解释器时发现。Shell 启动的解释器仍在使用旧代次，或宿主无法确认代次空闲时，须保留整个目录到后续启动。解释器自己写在 `__pycache__/` 下的 `.pyc`（包括写入中断留下的 `.pyc.<数字>` 临时文件）不在清单内也不算损坏，其他额外文件仍判为需要修复。运行时归档自带的 `__pycache__/` 字节码不解包、不进清单：它头部记的是构建机上的源文件时间，解包后必然过期，解释器不带 `-B` 运行时会原地重写，若在清单内就会被判为损坏。下载地址、解释器路径、文件内容均由 Host 持有。
 
 发布时 staging 改名为代次若被扫描或索引程序暂时占用而拒绝，有限次退避重试，总时长有上限；只有替换 `current` 才是提交。失败原因按发生的步骤区分：
+
 - 下载失败为 network；
 - 本机步骤超时为 timeout；
 - 系统拒绝运行解释器为 blocked；
@@ -664,6 +703,19 @@ Product aggregate 独占产品事实、局部事务和执行资格。Product Con
 
 待处理的审批意图只约束对应 Task。普通历史投影可合并到后台 writer；需要确认的提交按实际 writer 和未决结果准入。writer 释放后先推进已就绪的确认型事务，再补写未被已确认快照覆盖的普通投影。Task 删除遇到尚未尝试写入的暂忙时保留删除状态和资源，在 writer 恢复后继续；暂忙不发布持久化失败，也不登记投影变化。
 
+**历史写入器。** 历史库同时存 Workspace 与 Task，schema、提交、跨记录校验与健康归 Product Control 的历史写入器（`src/product/control/history_writer.zig`）。它拥有健康、脏标记（含「本轮事件排空已跨过 durable 边界」，一轮只提交一次）、主线程写入的未知 token、审批 lane 上写入的未知 token、消息交接事务、慢提交日志、回读计时器与退避（1 s 起倍增，封顶 60 s）和审批 lane 上的单个回读。某种写入现在能否开始只由 `Writer.gate` 回答（`open`、`not_configured`、`busy`、`outcome_unknown`、`unavailable`），调用方只把回答映射成自己的错误。owner 决定写什么、多严格（Task：模型意图、审批切换与恢复绑定要确认提交；Schedule occurrence 与删除收尾是 required；交互 mutation 是普通投影）；写入器决定何时写、怎样合并、顺序（确认先于投影）与回读。普通投影不是需求：aggregate 在返回值里报告 durable 变化，写入器合并后择时写。
+
+| 写入类别                                   | 未知结果的处置                                                         | 谁发起回读                                           | 回读之前冻结什么                                                        |
+| ------------------------------------------ | ---------------------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------- |
+| 普通投影                                   | 内存不回滚，健康 `outcome_unknown`                                     | 写入器自动（后台单飞、退避）；显式恢复动作也可以     | 确认型提交；普通投影只记脏                                              |
+| required（occurrence、删除收尾、评审决定） | 发起方当场按自己的合同处置，候选不保留                                 | 写入器自动                                           | 同上                                                                    |
+| 消息交接（确认提交）                       | 回读后完成或放弃交接                                                   | 写入器自动                                           | 同上，另加新的交接                                                      |
+| 模型意图、审批切换、恢复绑定（采纳事务）   | 保留精确候选与原状态，不重试写入、不丢候选、不推测；回读仍未知保持冻结 | 写入器自动（单飞、退避）；显式「恢复历史」可立即再试 | 该 Task 的新 Run 与再次选择、审批与恢复；恢复绑定冻结其他历史写入与恢复 |
+
+主线程不做回读（Store 的回读要关库重开）；只有关闭时，主线程写入的未知结果在 lane 已停止后回读一次，Task 自己的采纳事务留到下次启动。Store 的凭据集合用独立的小锁，主线程取凭据不等后台落盘。
+
+增量提交是契约、按条件实现：改变 durable 事实的 aggregate 在返回值里报出改了哪些记录（`DurableChanges`，今天只报「有没有变化」）；任何报不出精确集合的变化都让本次提交按全量处理，测试构建中每次提交另做一次全量比较，实际变了却未报出即失败。启用条件是 #530 给出的重新评估条件之一成立：真实用户的提交中位数到约 25 ms、Windows 上历史到约 10 MiB，或审批闭环的等待在 Run 时长里可见；条件不成立就不做。增量之后仍是 O(全部历史) 的（历史投影、整份校验、凭据集合变化时的整库扫描）要一并改成按集合处理或如实写明，一次改多个 Task 的路径（顺序重排、全部投影清洗）必须报全或按全量。
+
 具体格式演进、迁移、恢复单位和 replace transaction 只由各 aggregate 的既有章节与实现拥有；本节不建立跨 owner 的通用恢复算法。尚未形成一致合同或真实能力的机制登记在[验证规范](validation.md)中，不得从本节推导新的 wire、磁盘布局或用户操作。
 
 ### 4.2 Durable history 与 runtime attachment
@@ -710,7 +762,6 @@ Task 删除是跨持久化、checkpoint、event、Session 和 worker reference �
 
 Agent worker 只在预留的 Run execution owner 中写入有界回执尾部，并随 terminal release publication 交给主线程。主线程在该 Session 队列消费完后，按稳定身份去重并接纳回执，再发布 Product 终态；worker 不直接修改 durable Task。其槽位、路径及原 Tool 关联不依赖展示事件队列，Task 删除与 Run retirement 遵循同一静止和释放屏障。
 
-
 `<MetaWork data dir>/workbench/workbench-history.sqlite` 是 Workspace 与 Task 产品历史的唯一 canonical store。Application 在 restore 前取得进程级 OS writer lock，拥有具体 Storage Database 和文件生命周期；Product Control 拥有 schema、逐行增量提交、跨记录校验与健康状态。普通业务提交不得写回旧 framed store，不双写。所有借用和历史 worker 收口后才关闭 Database。
 
 Run 模型错误作为可空 typed 附属值与该 Run 的终态在同一历史事务保存；保留安全文本、执行来源、typed 分类、请求重试事实及上游/Host 清洗截断事实。旧 SQL 和首次导入的旧 Run 缺少该值时恢复为 null，不从诊断文本重建。恢复只重建观察，不执行登录、支付、请求或工具；当前操作资格不得从历史错误继承。字段继续参与 SQL、只读/保留 payload 和候选的统一 credential 检查与再清洗，实际清洗须保留 Host redacted 事实。持久化通过追加迁移扩展已发布身份，不改写既有迁移。
@@ -744,6 +795,7 @@ completion receipt 是上述 best-effort Task projection 的低频视图事实�
 旧 framed 导入源仍遵守其原有读取边界，正式 SQL 不继承整库 16 MiB 上限。普通提交通过 SQL 原子事务确认，区分 `committed | failed | outcome_unknown`；临时候选仅用于首次导入及显式恢复，关闭后同目录发布。具体额度、帧布局与 SQL 字段由唯一实现与测试拥有，不在本文镜像。
 
 Task 授权保存的是用户在审批卡片上选择「记住」的结果（判断顺序见 [architecture §6](architecture.md#6-安全边界)）。
+
 - **归属与生效**：授权归 Task 所有，只对这个 Task 生效。当前进程内的真源是内存里的 Runtime：判断只读内存，新授权在回答 AgentCore 之前就已生效。持久化与其他交互式 mutation 一样是 best-effort；没提交成功的授权，重启后丢失，用户会被再问一次。
 - **存储**：存在 `task_permission_grants`，一行一个授权，payload 是带 rule schema 版本的 typed JSON。删 Task 时在同一事务里显式删除，外键延迟检查、不级联。
 - **记录内容**：
@@ -796,10 +848,12 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 持久化 JSON 的结构、枚举域或接受语义发生版本变化时，必须同步推进唯一 migration identity；即使没有 DDL 也须有标记迁移，使旧版本在解码前以 `VersionUnknown` 拒绝写入和替换。验证须覆盖允许持久化的枚举全集及未知值拒绝，不将运行时专用状态误当作持久化能力。
 
 迁移 0024（`task_permission_grants`）做两件事：
+
 - 新建 Task 授权表；
 - 作为 ui_history payload 两处变化的 migration identity：`answered_by` 增加 `policy`，记录增加 `grant_id`。
 
 迁移 0025（`permission_reads_and_fetches`）不改 DDL，作为下面这些 typed JSON 变化的 migration identity：
+
 - 授权 payload 增加 kind `sensitive_read`（带 `place` 和 `access`）和 `domain`；
 - ui_history 记录增加 `policy_basis`；
 - 审核审计的 cause 增加 `sensitive_location` 和 `unverifiable_target`。
@@ -807,6 +861,7 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 0024 写下的 `answered_by=policy` 记录只有两种：带 `grant_id` 的授权答复和不带 `grant_id` 的硬限制拒绝。0025 按这一点给它们补上 `policy_basis`（`grant` 或 `hard_limit`），严格解码才能继续接受这些 Task；不补的话，整个历史库会读失败，所有 Task 都打不开。此后旧版本会在解码前拒绝这个库。
 
 迁移 0027（`unattended_approval`）做三件事：
+
 - 把 `tasks_delegated_permission` 换成只要求 `permission_profile='approval_required'`：定时任务的自动审批模式也委托审核，委托不再要求 Task 是 interactive；
 - 作为 ui_history 状态 `unanswered` 的 migration identity（`answered_by` 为 null，所属 Run 必须是 `noninteractive`）；
 - 作为 `runs.permission_interaction` 含义变化的 migration identity：它改为每个 Run 自己的事实，只有定时任务触发记录开出的 Run 是 `noninteractive`。取值域不变；交互式 Task 的 Run 必须是 `interactive`，定时任务 Task 的 Run 两种都可以，所以以前写下的定时任务 Task（每个 Run 都是 `noninteractive`）照常读取。
@@ -892,7 +947,7 @@ Agent terminal fact 将当前 attachment 标记为 poisoned 后，Product 必须
 
 ### 4.7 Composer 草稿
 
-Composer 草稿是用户写下还没发送的内容，由 Product Control 保存（`src/product/drafts.zig`），与 Task 历史分开：不进入历史库，不加历史迁移，坏掉的草稿只影响它自己。草稿按历史库身份分目录，存在 `<data>/drafts/<store>/`，`<store>` 是历史库的身份（32 位小写十六进制）。Task 与 Workspace id 只在它们所属的历史中有意义，所以换了历史库就换目录；其他历史的目录不读、不删。
+Composer 草稿是用户写下还没发送的内容，由 Product 的草稿存储（`src/product/drafts.zig`）保存，Application 的草稿协调器持有它；Product Control 只在 Task 删除提交后经 `DraftsPort` 让它删除该 Task 的草稿，并回答启动清理要用的 Task 与 Workspace 集合（`draftsLive`）。草稿与 Task 历史分开：不进入历史库，不加历史迁移，坏掉的草稿只影响它自己。草稿按历史库身份分目录，存在 `<data>/drafts/<store>/`，`<store>` 是历史库的身份（32 位小写十六进制）。Task 与 Workspace id 只在它们所属的历史中有意义，所以换了历史库就换目录；其他历史的目录不读、不删。
 
 每个槽位一个文件，`schema` 为 1，严格解码：未知或缺少的键、重复的键、类型不符或超过上限都算解不开。
 

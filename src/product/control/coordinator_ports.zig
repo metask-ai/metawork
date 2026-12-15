@@ -1,5 +1,5 @@
 //! The ports Product Control hands Application's coordinators
-//! (docs/plans/product-owner-architecture.md §5.2): Account's commit sink,
+//! (docs/product-architecture.md §1.2): Account's commit sink,
 //! Models management, the Agent event consumer, MCP management and OAuth,
 //! and the Schedule host, each with its one-line adapters into Control.
 

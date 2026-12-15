@@ -168,8 +168,7 @@ fn pendingAgentEvents(context: *anyopaque, session_id: u64, through: ?u64) usize
 /// What a restore refusal becomes when the user, or a queued message on the
 /// user's behalf, asked for the restore.
 
-// Today's dispositions, pinned in S0 (docs/plans/product-owner-architecture.md
-// §4.2) and since PR 2a answered by Task's `dispose`. A row that changes is an
+// Today's dispositions, pinned in S0 of the Product owner refactor and since PR 2a answered by Task's `dispose`. A row that changes is an
 // intended behavior change and is listed in the PR that changes it.
 const task_policy_testing = product_task.testing.policy_module;
 const input_admission_dispositions = struct {
@@ -328,8 +327,8 @@ test "Product ownership: restore refusal dispositions by caller are pinned (S0 t
 
 // What each consumer answers for one Account sample and the Models answer for
 // the account it follows, pinned before PR 3 (S6) moves the Metask facts and
-// the binding plan into their owners (docs/plans/product-owner-architecture.md
-// §2.3, common issue 2). A row that changes is an intended behavior change and
+// the binding plan into their owners (docs/product-architecture.md
+// §1.2). A row that changes is an intended behavior change and
 // is listed in that PR. A Task message's reason is Task's own table
 // ("Product ownership: a Metask message's reason by gate ...").
 const metask_gate_dispositions = struct {
@@ -2315,7 +2314,7 @@ pub const Runtime = struct {
     }
 
     // File identity, actions, preview, file-change diffs and attachment
-    // references: control/files.zig (docs/plans/product-owner-architecture.md §5.2).
+    // references: control/files.zig (docs/product-architecture.md §1.2).
     const resolveFileTarget = control_files.resolveFileTarget;
     const resolveDirectory = control_files.resolveDirectory;
     const requireFileAuthority = control_files.requireFileAuthority;
@@ -13434,7 +13433,7 @@ fn beginTestControlWait(control: *const Runtime) TestControlWakes.Wait {
 }
 
 // What the history writer does after each kind of write ends with an unknown
-// outcome (docs/plans/product-owner-architecture.md §1.5), pinned before S1
+// outcome (docs/product-architecture.md §4.1), pinned before S1
 // moves the writer into its own component. A row that changes is an intended
 // behavior change and is listed in that PR.
 const history_unknown_dispositions = struct {

@@ -1,5 +1,5 @@
 //! An Automatic Task's first Skill catalog
-//! (docs/plans/product-owner-architecture.md §1.4.6): once its Session is
+//! (docs/product-architecture.md §2.4): once its Session is
 //! up, Task asks Skill to query the Workspace, waits while Skill loads the
 //! catalog, and installs it when it is ready. Control's initial-catalog
 //! pass steps it with what the Workspace and Skill say now

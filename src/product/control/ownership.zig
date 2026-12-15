@@ -1,5 +1,5 @@
 //! Product ownership guards that are types (G1, G6, G7 of
-//! docs/plans/product-owner-architecture.md §4.3). The guards that read
+//! docs/product-architecture.md §1.1). The guards that read
 //! syntax trees are build_support/product_ownership.zig, run by
 //! scripts/product-ownership.test.mjs.
 //!

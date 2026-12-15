@@ -77,7 +77,7 @@ pub fn thumbnailPixelBudget(width: u32, height: u32) usize {
 pub const ReceiveFile = struct { display_name: []const u8, size_bytes: usize };
 /// Where a draft's bytes come from when it references a Workspace file or a
 /// Task's retained original rather than an upload
-/// (docs/plans/product-owner-architecture.md §1.4.7). The draft owns it from
+/// (docs/product-architecture.md §2.6). The draft owns it from
 /// the reference's start until its memory is freed; whether the source
 /// still holds is the composition's to say, and is asked before the draft
 /// is published ready and again before it is sent.

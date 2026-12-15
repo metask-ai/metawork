@@ -1,4 +1,4 @@
-//! Task's recovery and rebind (docs/plans/product-owner-architecture.md §5.1):
+//! Task's recovery and rebind (docs/product-architecture.md §4.6):
 //! a restore's admission and start, and settling what its bounded job
 //! found -- a rebind's baseline export, confirmation and close, the
 //! candidate's adoption or rejection, and the one restore of the original
@@ -1200,7 +1200,7 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
 
 // ---------------------------------------------------------------- an attempt's result
 // A recovery job's completion comes back to Task in Control's lifecycle pass,
-// as before (docs/plans/product-owner-architecture.md §1.2), now through the
+// as before (docs/product-architecture.md §1.1), now through the
 // protocol: Task asks what the Workspace, Models, Account and the capability
 // filters say now (`gather_restore_inputs.recheck`) and takes one transition
 // of the job's result against that in `settle`; a rebind's baseline and a
@@ -1498,8 +1498,7 @@ pub fn releaseAttemptOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort
 }
 
 // ---------------------------------------------------------------- admission
-// A restore's one admission (docs/plans/product-owner-architecture.md §4.2,
-// PR 2b): the checks the restore and rebind entries made in Control, here,
+// A restore's one admission (docs/product-architecture.md §4.6): the checks the restore and rebind entries made in Control, here,
 // with what other owners hold coming in as facts and needs. A queued
 // message, a continuation and a compaction run it inside their own
 // admission; the user's restore and an approval change's run it as a

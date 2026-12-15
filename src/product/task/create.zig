@@ -1,4 +1,4 @@
-//! Task creation (docs/plans/product-owner-architecture.md §5.1, S7): a
+//! Task creation (docs/product-architecture.md §2.2): a
 //! new Task's candidate, its Session and its record, and the prepared
 //! create Control commits or rolls back.
 //!

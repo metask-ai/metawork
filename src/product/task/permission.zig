@@ -1,5 +1,5 @@
-//! Task's permission requests (docs/plans/product-owner-architecture.md
-//! §5.1): answering a request from the Task's policy and remembered grants,
+//! Task's permission requests (docs/product-architecture.md
+//! §2.2): answering a request from the Task's policy and remembered grants,
 //! a person's answer, the automatic review's preparation and acceptance, and
 //! the request records and grants they leave. The approval mode they answer
 //! under is `approval.zig`'s.

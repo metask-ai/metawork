@@ -90,7 +90,7 @@ test("Task owns deletion start and rejects lifecycle reentry in release builds",
   );
   // Task's input advance has no reentry flag of its own: Control's driver is
   // the one caller of `step` and `settle`, and its entry keeps the tripwire
-  // (docs/plans/product-owner-architecture.md §1.2).
+  // (docs/product-architecture.md §1.1).
   for (const file of zigFiles("src/product/task/")) {
     assert.doesNotMatch(
       read(file),

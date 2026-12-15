@@ -54,7 +54,7 @@ pub const Notifier = struct {
 };
 
 /// What a Run's file readers are prepared from, gathered by Product Control
-/// for the call (docs/plans/product-owner-architecture.md §1.4.7): the
+/// for the call (docs/product-architecture.md §2.6): the
 /// owners' answers and the handles the readers keep. No reader reaches
 /// Control or another owner's state.
 pub const Sources = struct {

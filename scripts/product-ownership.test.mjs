@@ -1,4 +1,4 @@
-// Product ownership guards (docs/plans/product-owner-architecture.md §4.3).
+// Product ownership guards (docs/product-architecture.md §1.1).
 //
 // These guards read source as syntax trees through
 // build_support/product_ownership.zig: they ask what a node is and where it

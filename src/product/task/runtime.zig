@@ -1723,7 +1723,7 @@ pub const Runtime = struct {
     }
 
     // ------------------------------------------------------------ protocol
-    // docs/plans/product-owner-architecture.md §1.2. Control's driver is the
+    // docs/product-architecture.md §1.1. Control's driver is the
     // only caller of `step` and `settle`.
 
     /// Every Task with input work that has not ended, waiting work

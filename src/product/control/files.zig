@@ -1,4 +1,4 @@
-//! Files in Product Control (docs/plans/product-owner-architecture.md §5.2):
+//! Files in Product Control (docs/product-architecture.md §1.2):
 //! a Workspace file's identity resolved to a location, file actions and
 //! saves, previews and media thumbnails, file-change diffs, and the
 //! attachment references and staging that read Workspace files or a
@@ -420,7 +420,7 @@ pub fn beginPreparedAttachmentStaging(self: *Runtime, completion_id: u64, id: u6
 /// Where a referenced draft's bytes come from, as Control judges it. The
 /// draft owns it through Attachment's `DraftSource` from the reference's
 /// start until the draft is gone; Control only says whether it still holds
-/// (docs/plans/product-owner-architecture.md §1.4.7).
+/// (docs/product-architecture.md §2.6).
 pub const ReferenceInput = struct {
     control: *const Runtime,
     /// The Task the reference was chosen in; the draft goes out only with

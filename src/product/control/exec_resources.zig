@@ -1,5 +1,5 @@
 //! The only place an execution-table handle turns back into Control
-//! (docs/plans/product-owner-architecture.md §1.2, G4).
+//! (docs/product-architecture.md §1.1).
 //!
 //! The driver's execution table (task_driver.zig) holds Control only as an
 //! opaque handle, so it cannot call `step`, `settle`, the driver, lifecycle

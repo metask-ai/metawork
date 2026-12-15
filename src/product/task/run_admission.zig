@@ -1,5 +1,5 @@
 //! How a Task's Run or compaction is prepared, reserved and started
-//! (docs/plans/product-owner-architecture.md §5.1): the input it compiles,
+//! (docs/product-architecture.md §2.2): the input it compiles,
 //! the budget it checks and the record it reserves.
 
 const std = @import("std");
@@ -1142,7 +1142,7 @@ pub fn applyModelIntent(
 // ---------------------------------------------------------------- protocol
 
 // How a queued message, a continuation or an explicit command gets its Run
-// (docs/plans/product-owner-architecture.md §1.2, S3). Control executes the
+// (docs/product-architecture.md §1.1). Control executes the
 // needs; every transition of Task's state happens here, in `step` or
 // `settle`. An admission begins and ends inside one pass of the driver: it
 // holds nothing of another owner's between passes.

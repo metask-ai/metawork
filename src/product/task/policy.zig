@@ -565,8 +565,8 @@ const SendInputReason = task_state.SendInputReason;
 const InputWaitReason = task_state.InputWaitReason;
 
 /// An owner's refusal of a queued message's, a continuation's or a command's
-/// Run, as Task's dispositions know it (docs/plans/product-owner-architecture.md
-/// §1.2). Naming an error is not a decision: one no row names is
+/// Run, as Task's dispositions know it (docs/product-architecture.md
+/// §1.1). Naming an error is not a decision: one no row names is
 /// `Unclassified`, and each disposition decides about that explicitly.
 pub const AdmissionError = error{
     RunChanged,
@@ -729,7 +729,7 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
 }
 
 /// Who ends a wait, and how the wake reaches the driver
-/// (docs/plans/product-owner-architecture.md §1.2, the wait table).
+/// (docs/product-architecture.md §1.1).
 pub const Wake = enum {
     /// Run adoption and terminal events: the event pump wakes the drain.
     agent_events,

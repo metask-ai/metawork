@@ -1282,7 +1282,7 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
     }
 }
 
-// S13 table (docs/plans/product-owner-architecture.md §1.4.8): a request
+// S13 table (docs/product-architecture.md §2.2): a request
 // whose arguments name a known credential where it cannot be redacted (a
 // key) is never sent to the reviewer, and goes to the person. Since PR 6
 // its review log tells it apart from an unavailable reviewer
@@ -17135,7 +17135,7 @@ fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
 
 // What an approval mode change comes to for each outcome of its confirmed
 // write, and of the readback an unknown one waits for, pinned before PR 3
-// (S5, docs/plans/product-owner-architecture.md §4.2) moves the approval
+// (S5 of the Product owner refactor) moves the approval
 // switch onto Task's protocol. A row that changes is an intended behavior
 // change and is listed in that PR.
 const approval_write_dispositions = struct {
@@ -17811,7 +17811,7 @@ test "a lost Session fails only that turn, a busy one defers it, and later turns
 
 // ---------------------------------------------------------------- PA §4.6
 // Recovery as a transaction: one test for each transaction the owner plan
-// names for PR 2b (docs/plans/product-owner-architecture.md §4.2, the
+// names for PR 2b of the Product owner refactor (the
 // recovery transactions), against `docs/product-architecture.md` §4.6. Each
 // pins what Product does today; where that departs from the contract the
 // test says so.
@@ -18604,7 +18604,7 @@ test "recovery contract: a failure before the target is confirmed keeps the inte
     try std.testing.expect(task.durable.runs[2] == null);
 }
 
-/// S7 (docs/plans/product-owner-architecture.md §4.2, PR 4): what a
+/// S7 of the Product owner refactor (PR 4): what a
 /// creation request becomes, in the order the rows run, so each row's
 /// default is what the rows before it left. A person's new Task remembers
 /// its mode; a noninteractive create (a scheduled occurrence's) neither
@@ -18679,7 +18679,7 @@ test "Product ownership: Task creation admission by request is pinned (S7 table)
     try std.testing.expectEqual(.auto_review, control.defaultApprovalMode());
 }
 
-/// S8 (docs/plans/product-owner-architecture.md §4.2, PR 4): what a Task's
+/// S8 of the Product owner refactor (PR 4): what a Task's
 /// deletion leaves for each outcome of the history write that removes its
 /// record. The first deletion releases the Session and commits once the
 /// close settles; a failed deletion is asked again with the Session gone, so

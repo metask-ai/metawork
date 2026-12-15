@@ -105,7 +105,7 @@ pub const RestoreCapabilities = runtime.RestoreCapabilities;
 pub const ModelIntentAuthority = runtime.ModelIntentAuthority;
 pub const LifecycleEffects = runtime.LifecycleEffects;
 
-/// The Task protocol (docs/plans/product-owner-architecture.md §1.2): the
+/// The Task protocol (docs/product-architecture.md §1.1): the
 /// needs Task returns, the facts Control hands back, and the leaf
 /// capabilities Task is lent for a `step` or a `settle`.
 pub const protocol = runtime.protocol;

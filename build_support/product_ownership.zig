@@ -1,6 +1,6 @@
 //! Product ownership guards that read source as syntax trees.
 //!
-//! The rules are §4.3 of docs/plans/product-owner-architecture.md. They do
+//! The rules are in docs/product-architecture.md §1.1. They do
 //! not match how a violation is spelled: they ask what a syntax node is (a
 //! function type, a field read, a call) and where it sits (which container,
 //! which function, which owner's record it reads). Names appear only in the

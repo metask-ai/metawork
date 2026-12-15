@@ -1,5 +1,5 @@
 //! The Task driver and its execution table
-//! (docs/plans/product-owner-architecture.md §1.2, §5.2).
+//! (docs/product-architecture.md §1.1).
 //!
 //! `drive` is the only caller of Task's `step` and `settle`. Before each
 //! step it computes the Task's facts by value; for a need it runs the
@@ -156,8 +156,7 @@ fn admitRestore(self: *Runtime, task_id: u64) product_task.CommandResult {
     }
 }
 
-/// Control's approval pass (docs/plans/product-owner-architecture.md §1.2,
-/// S5): reaps the approval lane, hands the history writer what is its own,
+/// Control's approval pass (docs/product-architecture.md §1.1): reaps the approval lane, hands the history writer what is its own,
 /// then steps each Task's approval change until it waits, ends or has taken
 /// its steps for this pass. A detached Task's change admits its restore in
 /// the same pass, through the restore's one admission. True when something

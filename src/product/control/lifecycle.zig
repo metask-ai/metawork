@@ -1,5 +1,5 @@
-//! Product Control's lifecycle pass (docs/plans/product-owner-architecture.md
-//! §5.2): what one wake reconciles, and in which order each owner moves on
+//! Product Control's lifecycle pass (docs/product-architecture.md
+//! §1.2): what one wake reconciles, and in which order each owner moves on
 //! once the others' facts have changed. The order is cross-aggregate: a
 //! finished history write can confirm a restore candidate, settled restores
 //! release Sessions, Task's reconciliation unblocks approval changes, and

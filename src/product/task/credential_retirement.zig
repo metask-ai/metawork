@@ -1,5 +1,5 @@
 //! A Task's retired credential, let go through the protocol
-//! (docs/plans/product-owner-architecture.md §1.2, S8): scrubbed first,
+//! (docs/product-architecture.md §1.1): scrubbed first,
 //! released last. While Task holds it the value stays known, so every
 //! projection keeps masking it; Control has Schedule prepare to let it go and
 //! scrubs what lies outside Task (`retire_credential`); in `settle` Task
