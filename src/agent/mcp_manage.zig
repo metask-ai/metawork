@@ -320,7 +320,7 @@ pub fn writeResult(writer: *std.Io.Writer, action: ?Action, server: ?[]const u8,
                 "{\"status\":\"unavailable\",\"message\":\"MCP settings are not available right now.\"}"
             else
                 "{\"status\":\"unavailable\"}"),
-            .exists => return named(writer, "exists", server, "A server with this name already works or was added by hand. Remove it first to replace it, or use another name."),
+            .exists => return named(writer, "exists", server, "A server with this name already exists (it works, was added by hand, or uses another transport). Remove it first to replace it, or use another name."),
             .not_found => return named(writer, "not_found", server, "No server has this name; list shows the names."),
             .ambiguous => return named(writer, "ambiguous", server, "Several servers have this name; ask the user to remove the extra ones on the MCP page."),
             .busy => if (action == .remove)
@@ -408,6 +408,9 @@ test "ManageMcp results name the server and carry no secret field" {
     writer = std.Io.Writer.fixed(&buffer);
     try writeResult(&writer, .remove, "files", .{ .refused = .busy });
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "signing in") != null);
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeResult(&writer, .add, "files", .{ .refused = .exists });
+    try std.testing.expectEqualStrings("{\"status\":\"exists\",\"name\":\"files\",\"message\":\"A server with this name already exists (it works, was added by hand, or uses another transport). Remove it first to replace it, or use another name.\"}", writer.buffered());
     writer = std.Io.Writer.fixed(&buffer);
     try writeResult(&writer, null, null, .{ .invalid = .add_shape });
     try std.testing.expectEqualStrings("{\"status\":\"invalid_arguments\",\"message\":\"add needs name and exactly one of url or command\"}", writer.buffered());
