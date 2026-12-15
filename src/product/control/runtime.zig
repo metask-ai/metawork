@@ -1993,8 +1993,6 @@ pub const Runtime = struct {
     /// The Office Python component's state. Application's installer runs
     /// the jobs it starts and reports back through `officeComponentManagement`.
     office_python: office_component.Runtime = .{},
-    /// When the current installation began, for the state log.
-    office_python_started_ms: ?u64 = null,
     /// Application's port to the component's jobs; null until Application
     /// attaches its installer, and while it has none.
     office_jobs: ?office_component.Jobs = null,
@@ -9468,16 +9466,13 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down and action != .cancel) return .{ .accepted = false };
         const before = self.office_python.snapshot();
-        const answer = self.office_python.request(revision, action);
+        const answer = self.office_python.requestAt(now_ms, revision, action);
         if (answer.accepted) if (self.log_sink) |sink| sink.record(.info, .@"component.requested", .{
             .component = product_log.literal("office-python"),
             .target = product_log.literal(office_component.target),
             .version = product_log.Version.init(before.version),
             .action = action,
         });
-        if (answer.command) |command| if (command == .install) {
-            self.office_python_started_ms = now_ms;
-        };
         self.recordOfficeComponentChange(before, now_ms);
         return answer;
     }
@@ -9510,12 +9505,11 @@ pub const Runtime = struct {
             .target = product_log.literal(office_component.target),
             .version = product_log.Version.init(after.version),
             .stage = after.phase,
-            .elapsed_ms = if (self.office_python_started_ms) |started| @as(i64, @intCast(now_ms -| started)) else @as(i64, 0),
-            .origin = if (after.reason) |why| @as(product_log.Origin, switch (why) {
-                .network, .archive => .external_service,
-                .checksum => if (after.phase == .repair_required) .environment else .external_service,
-                .no_space, .storage, .imports, .blocked, .timeout => .environment,
-            }) else @as(?product_log.Origin, null),
+            .elapsed_ms = self.office_python.installElapsedMs(now_ms),
+            .origin = if (after.failureSource()) |source| @as(?product_log.Origin, switch (source) {
+                .service => .external_service,
+                .environment => .environment,
+            }) else null,
             .reason = after.reason,
             .bytes = after.received,
         });

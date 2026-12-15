@@ -54,7 +54,6 @@ pub const Field = struct {
 const control_fields = [_]Field{
     .{ .name = "updates", .type_name = "update.Runtime", .category = .facade },
     .{ .name = "office_python", .type_name = "office_component.Runtime", .category = .facade },
-    .{ .name = "office_python_started_ms", .type_name = "?u64", .category = .aggregate_state },
     .{ .name = "office_jobs", .type_name = "?office_component.Jobs", .category = .component },
     .{ .name = "office_handoff", .type_name = "office_handoff.Mailbox", .category = .lane },
     .{ .name = "inbox", .type_name = "inbox.Runtime", .category = .facade },
@@ -135,7 +134,7 @@ const control_fields = [_]Field{
 
 /// Control fields in the categories that must reach 0. Ratchet: it only
 /// falls, and each PR lowers it by what it moves out.
-const misplaced_control_fields = 2;
+const misplaced_control_fields = 1;
 
 /// What a Task method Control calls is (G1, G8). Control holds Task's
 /// `Runtime`; its public methods are the Port. Execution-time mutations of
