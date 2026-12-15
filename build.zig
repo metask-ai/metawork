@@ -64,13 +64,6 @@ pub fn build(b: *std.Build) void {
     const automatic_update_checks = b.option(bool, "automatic-update-check", "Enable periodic official version checks for this distribution artifact") orelse false;
     if (artifact == .automation and automatic_update_checks)
         @panic("automation artifacts must not enable official update checks");
-    // Include the ICO in the generated resource path's cache identity.
-    const windows_resources = b.addWriteFiles();
-    _ = windows_resources.addCopyFile(b.path("assets/icons/app-icon.ico"), "app-icon.ico");
-    artifacts.exe.root_module.addWin32ResourceFile(.{
-        .file = windows_resources.addCopyFile(b.path("packaging/windows/metawork.rc"), "metawork.rc"),
-        .include_paths = &.{b.path("assets/icons")},
-    });
     const frontend_dist = b.option([]const u8, "frontend-dist", "Built Renderer assets for this artifact");
     const frontend_assets = b.addInstallDirectory(.{
         .source_dir = if (frontend_dist) |path| .{ .cwd_relative = path } else b.path("frontend/dist"),
