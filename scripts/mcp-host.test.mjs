@@ -129,7 +129,7 @@ const github = {
   runtimeStatus: "ready",
   connectionRecovery: null,
   newTaskAccess: "available",
-  safeDiagnostic: "",
+  diagnostic: null,
   connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
   authorizationFailure: null,
   tools: [

@@ -2198,6 +2198,33 @@ export const mcpRuntimeStatusValues = [
   "disconnected",
 ] as const;
 export const mcpConnectionRecoveryValues = ["reconnecting", "stopped"] as const;
+/**
+ * Why an MCP server's row needs the person, in Product's terms; the
+ * Renderer words each code (`mcp.diagnostic.<code>`). Product writes no
+ * sentence. `__fixtures__/mcp-diagnostics.fixture` lists every code Product
+ * writes; both ends test against it.
+ */
+export const mcpDiagnosticValues = [
+  "runtime_outcome_unknown",
+  "authorization_recovery_pending",
+  "connection_capacity_full",
+  "process_handshake_incomplete",
+  "executable_missing",
+  "executable_access_denied",
+  "executable_invalid",
+  "process_spawn_failed",
+  "host_resources_unavailable",
+  "process_stdio_closed",
+  "refresh_not_scheduled",
+  "refresh_paused",
+  "catalog_expired",
+  "configuration_not_applied",
+  "catalog_unavailable",
+  "catalog_not_observed",
+  "credential_unavailable",
+  "server_unavailable",
+  "configuration_or_catalog_invalid",
+] as const;
 export const mcpNewTaskAccessValues = [
   "available",
   "not_allowed",
@@ -2355,7 +2382,7 @@ export type McpManagementView = {
     /** Automatic reconnection of a `disconnected` server; null otherwise. */
     connectionRecovery: (typeof mcpConnectionRecoveryValues)[number] | null;
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
-    safeDiagnostic: string;
+    diagnostic: (typeof mcpDiagnosticValues)[number] | null;
     connectionTest: {
       status: "untested" | "testing" | "connected" | "failed";
       toolCount: number;

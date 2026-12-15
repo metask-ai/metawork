@@ -230,6 +230,8 @@ Schedule definition 固定自己的审批模式；每个 occurrence 在 launch �
 
 Schedule 只持久化已提交的 occurrence 与 Task identity，不持有 Product Control capability、可变 Task 指针、API credential 或 live Session。Task launch 的明确失败按 occurrence transaction 收口；结果不确定时不得重放可能已经创建 Task 的 launch。 已确认持久化的启动拒绝只影响该定义，其他到期计划继续由共享 timer 调度。真实 Task 一旦已经创建，其 identity 必须先保留在 Schedule 的 live candidate；后续 Schedule commit 失败时保留该 candidate 并关闭 timer，显式 recovery 可提交当前真相，进程重启则由 durable `claimed` fact 收口为 `host_interrupted`，两条路径都不得重复 launch。Task 仍存在但未 terminal 时跳过，Task 已永久不可用时把该 occurrence 收口为 `unavailable`；单条不可用记录不得阻塞后续 occurrence reconciliation，也不得伪装成 Task 执行失败并发送失败通知。系统通知只消费已提交的 occurrence/Task terminal fact，通知失败不能回滚产品事实或伪造 Run cause。
 
+触发分两步。Schedule 在自己的事务里只做准入判断、预检与持久 claim，把这次 occurrence 记成内存里待启动的 claim 后返回，事务中途不建 Task、不开 Run。Product Control 在 Schedule 的调用返回之后、同一个顶层调用里执行启动：定时触发紧跟 `onTimer`，立即运行紧跟 `runNow`，所以立即运行仍然回答它开出的 Task。启动由 Task 自己建 Task、决定绑定计划与续期、开 Run，Control 做 required 提交，再用 `settleLaunch` 把结果交回 Schedule 收口；claim 与收口之间崩溃，按上文的 `host_interrupted` 收口。Schedule 给 Control 的回调只有查询与一次登记（上一轮的 Run 在等审批时登记其计划已到期），预检结果是封闭的 `ready | wait | retry | out_of_memory`；启动失败的原因由 Control 保留，Schedule 只记 occurrence 的原因。定义的标题与指令规则（去首尾空白、上限、标题不含控制字符）和上限都在 Schedule：Store 在 create、update 时规范化并检查，restore 用同一规则检查，不合规则的磁盘定义与其他非法条目一样使整个 store 进入显式恢复。
+
 Schedule 的可执行定义保存 `ModelRef + source_generation + protocol`。Product Control 在每次 mutation 的明确改选及 occurrence 前按该项来源、模型、source generation、目录 membership、授权与 protocol 校验并 resolve；不比较起始偏好、不保存 Product execution generation。更新请求的 modelSelection 必填但可为 null，null 精确表示保留该 item epoch 下的原绑定；创建必须为非空目标。绑定由 Product Control 的一个判断回答：一次 Account 采样（只读 `Use`）加当前目录，给出 `run{目录代次} | wait | hold{signed_out | other_account} | skip | stop`；Models 只报目录事实（不可用、来源已变、模型不在、在且带协议），Metask 来源已变即账号不符，Custom Provider 来源已变即永久失效。Schedule 只在到点、立即运行或用户命令点名某项时按结论转换；Models 与 Account 的提交只重排定时器（hold 不排），不写盘。改变 Custom Provider 来源身份的命令（换 Key、改地址或协议、删除、重置 Models 库）提交时只对该来源判 stop，`update`/`setEnabled` 只判本项。认领后的启动按判断给出的目录代次解析，不再判第二次；Task 自己的准入照旧读 Account。同一结论按项投影给 Renderer，不落盘。timer readiness 按每项计算，失效项不阻塞其他项。
 
 完整 resolve 的瞬态拒绝只为该计划设置进程内重试时间，既不推进游标、写入 occurrence 或使定义失效，也不阻塞其他计划。Host timer 自动重试仍符合准入条件的计划，恢复后按既有规则仅接纳最新的到期点。来源或授权事实刷新、明确编辑可清除重试等待。共享 Task 历史 writer 暂不可写时，自动触发在 claim 前等待 writer 恢复，不消费到期点或重置其他准入退避；立即运行返回暂忙，由用户显式重试。claim 提交前必须完成启动后结果收口所需的内存预留。occurrence 结果只观察它创建的 Task 的初始 Run；后续用户 Run 不得替换待提交的结果。中断恢复必须处理全部未收口 claim；恢复准备失败也不得重新开放 timer。
@@ -377,6 +379,8 @@ Static credential locator 只在接收目标未改变时按同名 slot 沿用：
 Product Control 在 MCP 全部创建和替换连接入口复用 Host 已知凭据 predicate，在持久化与 effect 前拒绝敏感公开字段；不以名称、熵值或全部 env 值扩展凭据集合，也不改写既有记录。创建回执在 preparation 释放前持有确认 target 的稳定 identity，只有确定保存结果可以返回它；后续凭据捕获仍由当前 generation、server、auth mode 与 slot 校验，不通过 snapshot 猜测 identity。
 
 STDIO 启动诊断由 Application 的具体 transport owner 发布有界安全事实，绑定公开 server id、连接来源指纹与本次正式 apply attempt；引用计数保护其跨 worker/transport 生命周期，callback 只写原子事实并非阻塞唤醒，不持有或修改 Product。主线程通过窄 MCP port 接纳，与当前 Desired source 和已开始的 attempt 不符的晚到事实拒绝，隔离测试不进入正式诊断。Product 按成员保留事实，配置变化使旧事实失效；不把原始 stderr、系统错误文本或未确认退出码写入 snapshot、历史或 registry。EOF 仅证明 STDIO 关闭，不为取得诊断等待仍运行的 child；既有 Core failure ABI 与进程关闭协议不变。
+
+MCP server 行的诊断是 Product 的封闭原因码（`diagnostic`，见 Renderer–Bridge 合同），由 MCP 视图在一处按固定顺序选出；Product 不写自然语言句子，Renderer 按原因码给出当前语言的文案。安装请求释放时是否算被拒、授权 operation id 的生成、server 写入里哪些字段是公开文本，都归 MCP；Control 只借出已知凭据的判断。管理与 OAuth 端口返回 MCP 自己的封闭错误集合。
 
 #### 配置应用、工具目录与新 Task 准入
 
