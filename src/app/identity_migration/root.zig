@@ -1,10 +1,9 @@
 //! Transition T3, registered as 正式版身份迁移 in
 //! docs/transition-compatibility.md: a release build's one-time move of a
 //! 0.3.x installation's data and credentials from the identity those
-//! releases ran as (legacy.zig) to the release identity. Only release
-//! builds of the switched identity run it, from the one row of
-//! `startup_migrations` in src/app.zig: a release build compiled before the
-//! switch must not move the installed 0.3.x's data or mark it migrated.
+//! releases ran as (legacy.zig) to the release identity. Only the release
+//! build runs it, from the one row of `startup_migrations` in src/app.zig:
+//! development and automation builds have identities of their own.
 //! Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
 //! the release that switches to the release identity.
 //! Upgrading from 0.3.x after removal: install <V+2> and open it once first.

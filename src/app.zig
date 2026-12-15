@@ -42,14 +42,13 @@ const startup_migration = @import("app/startup_migration.zig");
 /// One-time startup migrations, in the order they run at each point of
 /// startup (app/startup_migration.zig). The storage layout migration joins
 /// this list.
-const startup_migrations = startupMigrationsFor(app_identity.artifact_kind, app_identity.switched_to_release_identity);
+const startup_migrations = startupMigrationsFor(app_identity.artifact_kind);
 
-fn startupMigrationsFor(comptime kind: app_identity.ArtifactKind, comptime switched: bool) []const startup_migration.Migration {
-    // Transition T3 (docs/transition-compatibility.md): only a release build
-    // of the switched identity migrates. Before the switch a release build
-    // compiles and runs its tests, but a local run must not move the data
-    // and credentials of the installed 0.3.x or mark them migrated.
-    return if (kind == .release and switched) &.{
+fn startupMigrationsFor(comptime kind: app_identity.ArtifactKind) []const startup_migration.Migration {
+    // Transition T3 (docs/transition-compatibility.md): only the release
+    // build migrates. Development and automation builds keep their own
+    // identities and never take over what 0.3.x left.
+    return if (kind == .release) &.{
         @import("app/identity_migration/root.zig").migration,
     } else &.{};
 }
@@ -82,10 +81,10 @@ const app_settings = @import("app/settings.zig");
 const legacy_preferences_import = @import("app/legacy_preferences_import.zig");
 const fs_clients = @import("app/fs_clients.zig");
 /// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
-/// credentials the identity migration left for the user. Only a release
-/// build of the release identity on macOS can have any.
+/// credentials the identity migration left for the user. Only the release
+/// build on macOS can have any.
 const legacy_credentials = @import("app/identity_migration/legacy_import.zig");
-const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release and app_identity.switched_to_release_identity;
+const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release;
 const drafts_coordinator = @import("app/drafts_coordinator.zig");
 const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
@@ -1605,7 +1604,7 @@ pub fn run(init: std.process.Init) !void {
     // runner has a window, and this one must never have one.
     if (execution_host.requested(init.minimal.args, init.gpa)) runExecutionHalf(init);
     var log_path: [4096]u8 = undefined;
-    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName(@import("builtin").os.tag) }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
+    const log_dir = native_sdk.app_dirs.resolveOne(.{ .name = app_paths.dataDirectoryName() }, native_sdk.app_dirs.currentPlatform(), native_sdk.debug.envFromMap(init.environ_map), .logs, &log_path) catch null;
     const launch: ?logging.Launch = if (log_dir) |dir| .{ .directory = dir, .session = logging.newSession(init.io) } else null;
     var launch_report: instance.LaunchReport = .{};
     var log_arbitration_failure = true;
@@ -2125,21 +2124,18 @@ test "identity migration Application test roots" {
     _ = @import("app/identity_migration/root.zig");
 }
 
-test "identity migration offers its import only in a release build of the switched identity on macOS" {
-    try std.testing.expectEqual(builtin.os.tag == .macos and app_identity.artifact_kind == .release and app_identity.switched_to_release_identity, legacy_credentials_enabled);
+test "identity migration offers its import only in the release build on macOS" {
+    try std.testing.expectEqual(builtin.os.tag == .macos and app_identity.artifact_kind == .release, legacy_credentials_enabled);
     // The host compiles on every target, though only that build installs it.
     _ = &App.runLegacyCredentials;
 }
 
-test "identity migration runs only in a release build of the switched identity" {
-    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.release, false).len);
-    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.development, true).len);
-    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.automation, true).len);
-    try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release, true).len);
-    // This build's own list follows the same rule; until app.zon switches,
-    // every build's list is empty.
-    try std.testing.expectEqual(app_identity.artifact_kind == .release and app_identity.switched_to_release_identity, startup_migrations.len == 1);
-    if (!app_identity.switched_to_release_identity) try std.testing.expectEqual(@as(usize, 0), startup_migrations.len);
+test "identity migration runs only in the release build" {
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.development).len);
+    try std.testing.expectEqual(@as(usize, 0), startupMigrationsFor(.automation).len);
+    try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release).len);
+    // This build's own list follows the same rule.
+    try std.testing.expectEqual(app_identity.artifact_kind == .release, startup_migrations.len == 1);
 }
 
 test "Windows window chrome Application test roots" {

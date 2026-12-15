@@ -982,7 +982,7 @@ test("artifact identities preserve development and isolate automation namespaces
     /comptime accountCredentialServiceFor\(tag\) \+\+ "\.custom-providers"/,
   );
   assert.match(app, /\.bundle_id = app_identity\.runnerBundleId\(\)/);
-  assert.match(paths, /app_identity\.dataDirectoryName\(os_tag\)/);
+  assert.match(paths, /app_identity\.dataDirectoryName\(\)/);
   assert.match(paths, /app_identity\.dataRootSubdirectory\(builtin\.os\.tag\)/);
   assert.doesNotMatch(paths, /@import\("build_options"\)/);
   assert.match(
@@ -994,8 +994,32 @@ test("artifact identities preserve development and isolate automation namespaces
     build,
     /const ArtifactOption = enum \{[\s\S]*development,[\s\S]*release,[\s\S]*automation/,
   );
-  // -Dartifact=release compiles; nothing packages it before the switch.
-  assert.doesNotMatch(build, /release identity is not configured/);
+  // app.zon names the release identity, and nothing can name another one.
+  assert.match(read("app.zon"), /^ {4}\.id = "com\.metask\.metawork",$/mu);
+  assert.match(
+    identity,
+    /if \(!std\.mem\.eql\(u8, bundle_id, release_bundle_id\)\)\s*@compileError\("app\.zon \.id must be the release Bundle ID"\);/,
+  );
+  // The release build is the installed distribution: no separate switch
+  // can make a distribution of another identity.
+  assert.match(build, /const distribution = artifact == \.release;/);
+  for (const file of [
+    "build.zig",
+    "scripts/build.mjs",
+    "scripts/package-windows.mjs",
+    "scripts/run-tests.mjs",
+  ])
+    assert.doesNotMatch(
+      read(file),
+      /-Ddistribution|"distribution", "Build/,
+      file,
+    );
+  assert.match(read("scripts/package-windows.mjs"), /"-Dartifact=release",/);
+  assert.match(
+    read("scripts/build.mjs"),
+    /automaticUpdateCheck\s*\?\s*"release"/,
+  );
+  assert.match(read("scripts/run-tests.mjs"), /"-Dartifact=release",/);
 });
 
 test("the root test entry discovers Node tests and reaches the Native graph", () => {
@@ -4353,6 +4377,11 @@ test("Application arbitrates single-instance ownership before business owners", 
   const launches = app.indexOf("instance.Launches.open(");
   const frontend = app.indexOf("frontend.resolveAssetRoot(");
   const stores = app.indexOf("stores_state.initRelocating(");
+  // A startup migration that moves the data root (the macOS identity
+  // migration) finishes before Paths creates it and the SDK claims it.
+  const moveRoot = app.indexOf("migration.before_data_root");
+  const pathsInit = app.indexOf("paths_state.init(");
+  assert.ok(moveRoot >= 0 && pathsInit > moveRoot && claim > pathsInit);
   assert.ok(claim >= 0 && lease > claim && launches > lease);
   assert.ok(frontend > launches);
   assert.ok(stores > launches);
@@ -5110,9 +5139,6 @@ const legacyIdentityModules = new Set([
   identityRetireModule,
   identityRetireScenario,
 ]);
-const legacyIdentityTemporary = new Map([
-  ["app.zon", "the release identity switch"],
-]);
 // The retired Bundle ID with what is made from it, but not the automation
 // identity derived from today's development one, and the retired macOS data
 // directory name.
@@ -5159,8 +5185,7 @@ function zigLiteralText(source) {
 }
 
 function legacyIdentityViolations(file, source) {
-  if (legacyIdentityModules.has(file) || legacyIdentityTemporary.has(file))
-    return [];
+  if (legacyIdentityModules.has(file)) return [];
   const text = file.endsWith(".zig") ? zigLiteralText(source) : source;
   return [...text.matchAll(legacyIdentityValue())].map(
     ([value]) => `${file}: ${value}`,
@@ -5176,13 +5201,6 @@ test("transition T3 spells the retired identity only in its legacy module", () =
   for (const file of legacyIdentityScanFiles())
     assert.deepEqual(legacyIdentityViolations(file, read(file)), [], file);
   assert.match(read(legacyIdentityModule), /"com\.metask\.metawork\.dev"/u);
-  // A temporary entry goes with the change that stops it spelling the value.
-  for (const [file, until] of legacyIdentityTemporary)
-    assert.match(
-      read(file),
-      legacyIdentityValue(),
-      `${file} no longer spells the retired identity: remove its entry (${until})`,
-    );
   for (const [file, source] of [
     [
       "src/product/account/credential_store.zig",
@@ -5215,6 +5233,7 @@ test("transition T3 spells the retired identity only in its legacy module", () =
     ],
     [identityRetireWorker, "$legacyKey = 'Uninstall\\com.metask.metawork.dev'"],
     ["scripts/ci/windows-migration.ps1", "$id = 'com.metask.metawork.dev'"],
+    ["app.zon", '.{\n    .id = "com.metask.metawork.dev",\n}\n'],
   ])
     assert.notDeepEqual(
       legacyIdentityViolations(file, source),
@@ -5238,7 +5257,6 @@ test("transition T3 spells the retired identity only in its legacy module", () =
     [identityRetireModule, '!define MW_LEGACY_ID "com.metask.metawork.dev"'],
     [identityRetireScenario, "$legacyId = 'com.metask.metawork.dev'"],
     ["scripts/dev.mjs", 'const name = "MetaWork Devices";'],
-    ["app.zon", '.id = "com.metask.metawork.dev",'],
     // A join through a name is out of the rule's reach (zigLiteralText).
     [
       "src/app/identity.zig",
@@ -5267,11 +5285,11 @@ test("transition T3 is reached only from one row of Application's startup migrat
   );
   assert.match(
     startup,
-    /const startup_migrations = startupMigrationsFor\(app_identity\.artifact_kind, app_identity\.switched_to_release_identity\);/u,
+    /const startup_migrations = startupMigrationsFor\(app_identity\.artifact_kind\);/u,
   );
   assert.match(
     startup,
-    /return if \(kind == \.release and switched\) &\.\{\s*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
+    /return if \(kind == \.release\) &\.\{\s*@import\("app\/identity_migration\/root\.zig"\)\.migration,\s*\} else &\.\{\};/u,
   );
 
   assert.doesNotMatch(read("build.zig"), /identity_migration\//u);
@@ -5448,7 +5466,7 @@ test("transition T4's import of what was left for the user has one command and o
   );
   assert.match(
     app,
-    /const legacy_credentials_enabled = builtin\.os\.tag == \.macos and app_identity\.artifact_kind == \.release and app_identity\.switched_to_release_identity;/u,
+    /const legacy_credentials_enabled = builtin\.os\.tag == \.macos and app_identity\.artifact_kind == \.release;/u,
   );
   assert.match(
     app,
@@ -5614,15 +5632,18 @@ test("development and automation identities are derived, never spelled", () => {
 test("an installed distribution runs as the Bundle ID its installer and signature carry", () => {
   const identity = read("src/app/identity.zig");
   const build = read("build.zig");
-  // Runtime: a distribution's runner id must equal app.zon's id.
+  // Runtime: the installed distribution is the release build, whose
+  // runner id is the release id, which app.zon must name.
+  assert.match(identity, /\.release => \.distribution,/);
+  assert.match(identity, /\.release => release_bundle_id,/);
   assert.match(
     identity,
-    /if \(artifact_options\.distribution and !std\.mem\.eql\(u8, runnerBundleIdFor\(artifact_kind\), bundle_id\)\)\s*@compileError\("an installed distribution must run as the Bundle ID app\.zon gives its installer and signature"\)/,
+    /if \(!std\.mem\.eql\(u8, bundle_id, release_bundle_id\)\)\s*@compileError\("app\.zon \.id must be the release Bundle ID"\);/,
   );
-  // That refusal is proven: a release distribution before the switch.
+  // That refusal is proven: a manifest naming another identity.
   assert.match(
     build,
-    /unswitched_release_options\.addOption\(\[\]const u8, "kind", "release"\);[\s\S]*unswitched_release_options\.addOption\(bool, "distribution", true\);[\s\S]*unswitched_release_check\.expect_errors = \.\{ \.contains = "an installed distribution must run as the Bundle ID app\.zon gives its installer and signature" \};/,
+    /other_manifest_identity\.addImport\("app_manifest_zon", b\.createModule\(\.\{ \.root_source_file = other_manifest \}\)\);[\s\S]*other_manifest_check\.expect_errors = \.\{ \.contains = "app\.zon \.id must be the release Bundle ID" \};/,
   );
   // Signature and installer: both carry app.zon's id, checked at packaging.
   assert.match(

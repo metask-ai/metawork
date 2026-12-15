@@ -53,7 +53,7 @@ pub const Paths = struct {
         self.* = .{ .allocator = allocator };
 
         const resolved_directory = try native_sdk.app_dirs.resolveOne(
-            .{ .name = dataDirectoryName(builtin.os.tag) },
+            .{ .name = dataDirectoryName() },
             native_sdk.app_dirs.currentPlatform(),
             native_sdk.debug.envFromMap(env_map),
             .data,
@@ -175,8 +175,8 @@ pub const Paths = struct {
     }
 };
 
-pub fn dataDirectoryName(os_tag: @TypeOf(builtin.os.tag)) []const u8 {
-    return app_identity.dataDirectoryName(os_tag);
+pub fn dataDirectoryName() []const u8 {
+    return app_identity.dataDirectoryName();
 }
 
 /// The automatic Workspace system root's name inside the data directory.
@@ -282,21 +282,14 @@ test "every state directory Paths makes is protected; the automatic Workspace ro
 }
 
 test "product and automation data roots are compile-time isolated" {
-    try std.testing.expectEqualStrings(
-        "com.metask.metawork.dev",
-        app_identity.bundle_id,
-    );
-    for ([_]@TypeOf(builtin.os.tag){ .macos, .windows }) |os| try std.testing.expectEqualStrings(
-        app_identity.dataDirectoryNameFor(app_identity.artifact_kind, os, app_identity.switched_to_release_identity),
-        dataDirectoryName(os),
-    );
-    if (app_identity.artifact_kind == .automation) {
-        try std.testing.expectEqualStrings("MetaWork Automation", dataDirectoryName(.macos));
-        try std.testing.expectEqualStrings("MetaWork Automation", dataDirectoryName(.windows));
-    } else {
-        try std.testing.expectEqualStrings("MetaWork Dev", dataDirectoryName(.macos));
-        try std.testing.expectEqualStrings("MetaWork", dataDirectoryName(.windows));
-    }
+    try std.testing.expectEqualStrings("com.metask.metawork", app_identity.bundle_id);
+    try std.testing.expectEqualStrings(app_identity.dataDirectoryNameFor(app_identity.artifact_kind), dataDirectoryName());
+    // No build shares another kind's data directory, on any platform.
+    try std.testing.expectEqualStrings(switch (app_identity.artifact_kind) {
+        .release => "MetaWork",
+        .development => "MetaWork Dev",
+        .automation => "MetaWork Automation",
+    }, dataDirectoryName());
 }
 
 test "canonical user home keeps its sentinel allocation through release" {
