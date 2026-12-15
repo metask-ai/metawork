@@ -3716,7 +3716,8 @@ fn expectProductAtomicApplyFailure(healthy_loaded: bool) !void {
     try std.testing.expectEqualStrings("not_loaded", servers[1].object.get("runtimeStatus").?.string);
     for (servers, 0..) |server, index| {
         try std.testing.expectEqualStrings(if (healthy_loaded) (if (index == 0) "available" else "not_allowed") else "restart_required", server.object.get("newTaskAccess").?.string);
-        try std.testing.expect(!std.mem.eql(u8, "Server is unavailable", server.object.get("safeDiagnostic").?.string));
+        const diagnostic = server.object.get("diagnostic").?;
+        try std.testing.expect(diagnostic == .null or !std.mem.eql(u8, "server_unavailable", diagnostic.string));
     }
     // A disabled bad descriptor is omitted from the complete candidate. The
     // same atomic apply route can then accept the remaining healthy server.
@@ -5291,7 +5292,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
                 defer decoded.deinit();
                 const projected = decoded.value.object.get("mcp").?.object.get("servers").?.array.items[0].object;
                 try std.testing.expectEqualStrings("not_loaded", projected.get("runtimeStatus").?.string);
-                try std.testing.expectEqualStrings(if (paused) "Tool catalog refresh paused after repeated failures." else "Tool catalog expired", projected.get("safeDiagnostic").?.string);
+                try std.testing.expectEqualStrings(if (paused) "refresh_paused" else "catalog_expired", projected.get("diagnostic").?.string);
             }
         }
         state.refresh_paused = false;

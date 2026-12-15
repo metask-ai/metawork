@@ -2492,7 +2492,7 @@ test("MCP management is capability-gated and identity checked", () => {
         runtimeStatus: "ready",
         connectionRecovery: null,
         newTaskAccess: "available",
-        safeDiagnostic: "",
+        diagnostic: null,
         connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
         authorizationFailure: null,
         tools: [
@@ -2530,7 +2530,7 @@ test("MCP management is capability-gated and identity checked", () => {
         runtimeStatus: "needs_authentication",
         connectionRecovery: null,
         newTaskAccess: "unavailable",
-        safeDiagnostic: "Sign in again.",
+        diagnostic: "credential_unavailable",
         connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
         authorizationFailure: null,
         tools: [],
@@ -2538,6 +2538,27 @@ test("MCP management is capability-gated and identity checked", () => {
     ],
   };
   assert.deepEqual(decodeAppSnapshot(withMcp), withMcp);
+  // Every reason code Product writes decodes: the Zig MCP tests check that
+  // Product writes exactly the codes of this shared fixture. A sentence, as
+  // Product wrote before PR 5, never does.
+  const diagnostics = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.ok(diagnostics.length >= 19);
+  for (const diagnostic of diagnostics) {
+    const coded = clone(withMcp);
+    coded.mcp.servers[1].diagnostic = diagnostic;
+    assert.deepEqual(decodeAppSnapshot(coded), coded);
+  }
+  const sentence = clone(withMcp);
+  sentence.mcp.servers[1].diagnostic = "Server is unavailable";
+  assert.throws(() => decodeAppSnapshot(sentence), /diagnostic/);
 
   for (const limit of [
     undefined,

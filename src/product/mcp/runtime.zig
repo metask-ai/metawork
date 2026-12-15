@@ -17,12 +17,16 @@ const refresh_job = @import("product_mcp_refresh_job");
 const view = @import("product_mcp_view");
 const installation = @import("installation.zig");
 
-pub const Error = agent.Error || std.mem.Allocator.Error || error{
+/// What MCP's own operations fail with, its writers' output buffer among
+/// them.
+pub const Error = agent.Error || std.mem.Allocator.Error || std.Io.Writer.Error || error{
     ExecutorShuttingDown,
     QueueFull,
     CatalogLoading,
     CatalogUnavailable,
     McpManagementUnavailable,
+    /// A management mutation met a running catalog refresh.
+    McpManagementBusy,
     McpOauthScopeCapacity,
     RecoveryUnavailable,
     CatalogRequestGenerationExhausted,
@@ -1477,6 +1481,23 @@ pub const Runtime = struct {
         const value = self.installation_request orelse return null;
         return .{ .id = value.id, .task_id = value.task_id, .run_id = value.run_id, .json = value.draft.json };
     }
+    /// Ends the pending installation `id` the coordinator is done with.
+    /// It was rejected unless the desired registry holds a server it
+    /// installed for its Task and Run. False when `id` is not pending.
+    pub fn releaseInstallation(self: *Runtime, io: std.Io, id: u64) bool {
+        const pending = self.pendingInstallation() orelse return false;
+        if (pending.id != id) return false;
+        var exists = false;
+        if (self.state.management) |*management| if (management.desiredRegistry()) |registry| for (registry.servers) |server| {
+            if (server.installation) |operation| if (operation.task_id == pending.task_id and operation.run_id == pending.run_id) {
+                exists = true;
+                break;
+            };
+        };
+        _ = self.dismissInstallation(io, id, !exists);
+        return true;
+    }
+
     pub fn dismissInstallation(self: *Runtime, io: std.Io, id: u64, rejected: bool) bool {
         const value = if (self.installation_request) |*value| value else return false;
         if (id == 0 or value.id != id) return false;
@@ -2379,6 +2400,22 @@ pub const Runtime = struct {
         self.rearmRefreshTimer();
         self.markChanged();
         return result;
+    }
+
+    /// Begins an authorization under an operation id MCP mints from the
+    /// Host's entropy; null when none is available.
+    pub fn beginAuthorizationOperation(
+        self: *Runtime,
+        io: std.Io,
+        expected_generation: u64,
+        server_id: []const u8,
+    ) Error!?state_module.McpAuthorizationStart {
+        var entropy: [16]u8 = undefined;
+        std.Io.randomSecure(io, &entropy) catch return null;
+        const hex = std.fmt.bytesToHex(entropy, .lower);
+        var operation_storage: [25]u8 = undefined;
+        const operation_id = std.fmt.bufPrint(&operation_storage, "mcp-auth-{s}", .{hex[0..16]}) catch unreachable;
+        return self.beginAuthorization(expected_generation, server_id, operation_id);
     }
 
     pub fn canBeginAuthorization(
@@ -5477,6 +5514,102 @@ test "a loss names only the member the Runtime holds at that source" {
     try std.testing.expect(!try t.runtime.observeConnectionLoss(test_server_id, t.source));
 }
 
+// What a server's row says to the person in each state the harness can
+// reach: its status and the reason code Product writes (PR 5, S11), which
+// the Renderer words in the person's language. Before PR 5 Product wrote an
+// English sentence here.
+test "Product ownership: what a server's diagnostic says in each state (S11 table)" {
+    const Setup = enum { not_observed, ready, unreachable_server, executable_missing, invalid_catalog, uncertain, schedule_failed, paused, catalog_aged, lost, lost_after_stdio_closed };
+    const rows = [_]struct { setup: Setup, status: []const u8, diagnostic: ?[]const u8 }{
+        .{ .setup = .not_observed, .status = "not_loaded", .diagnostic = "catalog_not_observed" },
+        .{ .setup = .ready, .status = "ready", .diagnostic = null },
+        .{ .setup = .unreachable_server, .status = "unreachable", .diagnostic = "server_unavailable" },
+        .{ .setup = .executable_missing, .status = "unreachable", .diagnostic = "executable_missing" },
+        .{ .setup = .invalid_catalog, .status = "invalid_catalog", .diagnostic = "configuration_or_catalog_invalid" },
+        .{ .setup = .uncertain, .status = "not_loaded", .diagnostic = "runtime_outcome_unknown" },
+        .{ .setup = .schedule_failed, .status = "ready", .diagnostic = "refresh_not_scheduled" },
+        .{ .setup = .paused, .status = "ready", .diagnostic = "refresh_paused" },
+        // The server's own catalog outlived its time: not loaded, unobserved.
+        .{ .setup = .catalog_aged, .status = "not_loaded", .diagnostic = "catalog_not_observed" },
+        .{ .setup = .lost, .status = "disconnected", .diagnostic = null },
+        .{ .setup = .lost_after_stdio_closed, .status = "disconnected", .diagnostic = "process_stdio_closed" },
+    };
+    const fixture = try std.json.parseFromSlice([]const []const u8, std.testing.allocator, @import("mcp_diagnostic_fixture").mcp_diagnostics, .{});
+    defer fixture.deinit();
+    for (rows) |row| {
+        errdefer std.debug.print("diagnostic row {s}\n", .{@tagName(row.setup)});
+        var t: ConnectionLossTest = .{};
+        try t.init("stdio");
+        defer t.deinit();
+        var observation: configuration.ProcessObservation = .{ .server_id = test_server_id, .source = t.source, .attempt = 1, .fact = .spawned };
+        switch (row.setup) {
+            .not_observed => {},
+            .unreachable_server => {
+                try std.testing.expect(try t.runtime.requestRefresh(false));
+                try t.refresh(.unavailable);
+            },
+            .executable_missing => {
+                observation.fact = .pending;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                observation.fact = .executable_missing;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                try std.testing.expect(try t.runtime.requestRefresh(false));
+                try t.refresh(.unavailable);
+            },
+            .invalid_catalog => {
+                try std.testing.expect(try t.runtime.requestRefresh(false));
+                try t.refresh(.degraded);
+            },
+            .lost_after_stdio_closed => {
+                observation.fact = .pending;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                observation.fact = .spawned;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                try t.firstCatalog();
+            },
+            else => try t.firstCatalog(),
+        }
+        switch (row.setup) {
+            .uncertain => t.runtime.state.runtime_uncertain = true,
+            .schedule_failed => t.runtime.state.refresh_schedule_failed = true,
+            .paused => t.runtime.state.refresh_paused = true,
+            .catalog_aged => t.harness.now_ms += 2 * std.time.ms_per_hour,
+            .lost => try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source)),
+            .lost_after_stdio_closed => {
+                observation.fact = .stdio_closed;
+                try std.testing.expect(try t.runtime.observeProcess(observation));
+                try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+            },
+            else => {},
+        }
+        var bytes: [16 * 1024]u8 = undefined;
+        var parsed = try t.parsedProjection(&bytes);
+        defer parsed.deinit();
+        const server = parsed.value.object.get("servers").?.array.items[0].object;
+        try std.testing.expectEqualStrings(row.status, server.get("runtimeStatus").?.string);
+        const written = server.get("diagnostic").?;
+        if (row.diagnostic) |code| {
+            try std.testing.expectEqualStrings(code, written.string);
+            // A code the Renderer's contract and wording are tested against.
+            for (fixture.value) |listed| {
+                if (std.mem.eql(u8, listed, written.string)) break;
+            } else return error.DiagnosticNotInFixture;
+        } else try std.testing.expect(written == .null);
+        // A loss's reconnecting refresh ends before the harness does.
+        if (row.setup == .lost or row.setup == .lost_after_stdio_closed) try t.refresh(.ready);
+    }
+}
+
+// The codes Product can write are exactly the ones the Renderer's contract
+// lists and words, in the same order: the fixture both ends test against.
+test "Product ownership: every MCP diagnostic code is the shared fixture's (S11)" {
+    const fixture = try std.json.parseFromSlice([]const []const u8, std.testing.allocator, @import("mcp_diagnostic_fixture").mcp_diagnostics, .{});
+    defer fixture.deinit();
+    const codes = std.meta.fieldNames(view.Diagnostic);
+    try std.testing.expectEqual(codes.len, fixture.value.len);
+    for (codes, fixture.value) |code, listed| try std.testing.expectEqualStrings(code, listed);
+}
+
 test "a STDIO crash shows the process cause on the lost connection and refreshes once" {
     var t: ConnectionLossTest = .{};
     try t.init("stdio");
@@ -5500,8 +5633,8 @@ test "a STDIO crash shows the process cause on the lost connection and refreshes
     {
         var parsed = try t.parsedProjection(&bytes);
         defer parsed.deinit();
-        const diagnostic = parsed.value.object.get("servers").?.array.items[0].object.get("safeDiagnostic").?.string;
-        try std.testing.expect(std.mem.indexOf(u8, diagnostic, "STDIO closed") != null);
+        const diagnostic = parsed.value.object.get("servers").?.array.items[0].object.get("diagnostic").?.string;
+        try std.testing.expectEqualStrings("process_stdio_closed", diagnostic);
     }
     // The replacement process starts and the refresh proves the connection.
     observation.fact = .spawned;

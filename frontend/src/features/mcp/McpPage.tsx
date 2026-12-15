@@ -1712,7 +1712,9 @@ export function McpPage({
         >
           {t("mcp.next.disconnected.action")}
         </Button>,
-        server.safeDiagnostic ? <p>{server.safeDiagnostic}</p> : undefined,
+        server.diagnostic ? (
+          <p>{t(`mcp.diagnostic.${server.diagnostic}`)}</p>
+        ) : undefined,
       );
 
     if (server.runtimeStatus !== "ready") {
@@ -1720,10 +1722,7 @@ export function McpPage({
         server.runtimeStatus === "not_loaded" &&
         ["pending", "rejected", "failed"].includes(server.applyStatus);
       const diagnostic =
-        server.safeDiagnostic ===
-        "Configuration changes were not applied. Retry the connection."
-          ? t("mcp.next.apply_failed.body")
-          : server.safeDiagnostic;
+        server.diagnostic && t(`mcp.diagnostic.${server.diagnostic}`);
       return nextActionCard(
         t(`mcp.status.${server.runtimeStatus}`),
         server.runtimeStatus === "invalid_catalog"
@@ -2537,10 +2536,10 @@ export function McpPage({
                     </p>
                   )}
 
-                {!nextAction && selected.safeDiagnostic && (
+                {!nextAction && selected.diagnostic && (
                   <section className="mcp-diagnostic">
                     <h3>{t("mcp.detail.diagnostic")}</h3>
-                    <p>{selected.safeDiagnostic}</p>
+                    <p>{t(`mcp.diagnostic.${selected.diagnostic}`)}</p>
                   </section>
                 )}
                 {management.redacted && (

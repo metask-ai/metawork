@@ -2131,9 +2131,17 @@ pub const Runtime = struct {
         return input_queue.mergeInputContinuation(self, run, max);
     }
 
-    /// A scheduled occurrence's Task takes its title and starts its Run in
-    /// one Task command. Registered exception (§4.2, PR 2a): Schedule's
-    /// launch still reaches it synchronously until PR 5 makes it two steps.
+    /// The binding a scheduled occurrence's Task starts its Run on: Models'
+    /// and the Account's facts, and the candidate Control resolved when
+    /// the plan installs one.
+    pub const OccurrenceBinding = struct {
+        facts: BindingFacts,
+        candidate: ?models_contract.SourceCandidateInput,
+    };
+
+    /// A scheduled occurrence's Task decides its binding plan and any
+    /// renewal, takes its title and starts its Run in one Task command.
+    /// Control calls it once Schedule's trigger has returned (§4.2, PR 5).
     pub fn startOccurrence(
         self: *Runtime,
         task_id: u64,
@@ -2142,11 +2150,35 @@ pub const Runtime = struct {
         max_title_bytes: usize,
         input: RunInput,
         trigger: RunTrigger,
+        binding: OccurrenceBinding,
         workspace: WorkspaceOrderEffect,
         effects: OperationEffects,
     ) (MutationError || RunError)!PreparedRun {
+        var run_effects = effects;
+        run_effects.model_target = try self.adoptOccurrenceBinding(task_id, binding, effects);
         try self.renameTask(task_id, title, max_title_bytes, effects.text);
-        return run_admission.startOccurrenceRun(self, task_id, expected_binding_epoch, input, trigger, workspace, effects);
+        return run_admission.startOccurrenceRun(self, task_id, expected_binding_epoch, input, trigger, workspace, run_effects);
+    }
+
+    /// The model target an occurrence's Run installs, if any: the plan's
+    /// candidate once Task has taken it, or none when the plan keeps the
+    /// installed binding.
+    fn adoptOccurrenceBinding(self: *Runtime, task_id: u64, binding: OccurrenceBinding, effects: OperationEffects) RunError!?models_contract.SourceCandidateInput {
+        const plan = self.bindingPlan(task_id, binding.facts);
+        switch (plan) {
+            .blocked => |reason| return switch (reason) {
+                .unknown_task => error.UnknownTask,
+                .intent_unconfirmed => error.TaskPersistenceOutcomeUnknown,
+                .authorization, .model_unavailable => error.ExecutionUnavailable,
+            },
+            .keep => return null,
+            .renew, .set_model, .rebind, .restore => {},
+        }
+        const candidate = binding.candidate orelse return error.ExecutionUnavailable;
+        return switch (try model_binding.adoptCandidate(self, task_id, plan, candidate, effects)) {
+            .keep => null,
+            .install => candidate,
+        };
     }
 
     const RunTrigger = run_admission.RunTrigger;

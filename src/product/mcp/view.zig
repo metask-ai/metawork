@@ -300,18 +300,70 @@ fn mcpProjectionRedacted(
     return false;
 }
 
+/// Why a server's row needs the person, in Product's terms: the wire value
+/// of a server's `diagnostic`. The Renderer words each code; every code is
+/// listed in the fixture both ends test against
+/// (frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture).
+pub const Diagnostic = enum {
+    runtime_outcome_unknown,
+    authorization_recovery_pending,
+    connection_capacity_full,
+    process_handshake_incomplete,
+    executable_missing,
+    executable_access_denied,
+    executable_invalid,
+    process_spawn_failed,
+    host_resources_unavailable,
+    process_stdio_closed,
+    refresh_not_scheduled,
+    refresh_paused,
+    catalog_expired,
+    configuration_not_applied,
+    catalog_unavailable,
+    catalog_not_observed,
+    credential_unavailable,
+    server_unavailable,
+    configuration_or_catalog_invalid,
+};
+
+/// A server row's diagnostic: the first that holds, in this order.
+fn serverDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire, status: McpRuntimeStatus, apply_status: McpApplyStatus) ?Diagnostic {
+    if (mcp.runtime_uncertain) return .runtime_outcome_unknown;
+    if (apply_status == .waiting_auth) return .authorization_recovery_pending;
+    if (apply_status == .capacity) return .connection_capacity_full;
+    if (status == .disconnected) return connectionLossDiagnostic(mcp, server);
+    if (status == .@"unreachable" or (status == .not_loaded and (apply_status == .failed or apply_status == .rejected)))
+        if (processDiagnostic(mcp, server)) |diagnostic| return diagnostic;
+    if (mcp.refresh_schedule_failed) return .refresh_not_scheduled;
+    if (mcp.refresh_paused) return .refresh_paused;
+    if (mcp.admission == .ready and !mcp.admissionFresh()) return .catalog_expired;
+    return switch (status) {
+        .not_loaded => if (apply_status == .failed or apply_status == .rejected)
+            .configuration_not_applied
+        else if (mcp.activation_failed)
+            .catalog_unavailable
+        else
+            .catalog_not_observed,
+        .ready, .disabled => null,
+        .needs_authentication => .credential_unavailable,
+        .@"unreachable" => .server_unavailable,
+        .invalid_catalog => .configuration_or_catalog_invalid,
+        .disconnected => unreachable,
+    };
+}
+
 /// A lost connection names its cause when the member's process reported one;
 /// a process that merely started says nothing about the loss. The phase of
 /// reconnection travels in `connectionRecovery`.
-fn connectionLossDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) []const u8 {
+fn connectionLossDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?Diagnostic {
     for (mcp.process_observations.items) |value| {
         if (!std.mem.eql(u8, value.server_id, server.id) or !std.mem.eql(u8, &value.source, &mcp_configuration.runtimeDescriptorFingerprint(server))) continue;
         switch (value.fact) {
             .pending, .spawned => {},
-            else => if (processDiagnostic(mcp, server)) |text| return text,
+            else => if (processDiagnostic(mcp, server)) |diagnostic| return diagnostic,
         }
     }
-    return "";
+    return null;
 }
 
 fn connectionRecovery(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire, status: McpRuntimeStatus) []const u8 {
@@ -321,18 +373,18 @@ fn connectionRecovery(mcp: *const mcp_state.McpProductState, server: mcp_configu
     return if (loss.exhausted or mcp.refresh_paused) "\"stopped\"" else "\"reconnecting\"";
 }
 
-fn processDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?[]const u8 {
+fn processDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?Diagnostic {
     for (mcp.process_observations.items) |value| {
         if (!std.mem.eql(u8, value.server_id, server.id) or !std.mem.eql(u8, &value.source, &mcp_configuration.runtimeDescriptorFingerprint(server))) continue;
         return switch (value.fact) {
             .pending => null,
-            .spawned => "The process started but did not complete the MCP handshake. Check its arguments and dependencies.",
-            .executable_missing => "The executable was not found. Check the command, installation and search path.",
-            .access_denied => "Permission to start the executable was denied. Check file and directory access.",
-            .invalid_executable => "The executable format is invalid for this platform. Check the selected program.",
-            .spawn_failed => "The process could not be started. Check the program and working directory.",
-            .host_resource_unavailable => "Host resources for the process are unavailable. Free resources and retry the connection.",
-            .stdio_closed => "The process started, then its STDIO closed. Check its arguments and dependencies.",
+            .spawned => .process_handshake_incomplete,
+            .executable_missing => .executable_missing,
+            .access_denied => .executable_access_denied,
+            .invalid_executable => .executable_invalid,
+            .spawn_failed => .process_spawn_failed,
+            .host_resource_unavailable => .host_resources_unavailable,
+            .stdio_closed => .process_stdio_closed,
         };
     }
     return null;
@@ -689,7 +741,7 @@ pub fn writeProjection(
             connection_safe,
             projected_auth_mode,
         );
-        writer.print(",\"approvalStatus\":\"{s}\",\"authorizationStatus\":\"{s}\",\"canAuthorize\":{},\"desiredEnabled\":{},\"runtimeStatus\":\"{s}\",\"connectionRecovery\":{s},\"newTaskAccess\":\"{s}\",\"safeDiagnostic\":", .{
+        writer.print(",\"approvalStatus\":\"{s}\",\"authorizationStatus\":\"{s}\",\"canAuthorize\":{},\"desiredEnabled\":{},\"runtimeStatus\":\"{s}\",\"connectionRecovery\":{s},\"newTaskAccess\":\"{s}\",\"diagnostic\":", .{
             if (!connection_safe or server.connection_approval == null)
                 "unapproved"
             else
@@ -704,35 +756,12 @@ pub fn writeProjection(
             connectionRecovery(mcp, server, status),
             mcpNewTaskAccess(mcp, server.id),
         }) catch return error.SnapshotTooLarge;
-        try input.text.writeJson(writer, if (mcp.runtime_uncertain)
-            "Runtime configuration outcome is unknown."
-        else if (apply_status == .waiting_auth)
-            "Authorization recovery is pending. The connection will retry automatically."
-        else if (apply_status == .capacity)
-            "MCP connection capacity is full."
-        else if (status == .disconnected)
-            connectionLossDiagnostic(mcp, server)
-        else if ((status == .@"unreachable" or (status == .not_loaded and (apply_status == .failed or apply_status == .rejected))) and processDiagnostic(mcp, server) != null)
-            processDiagnostic(mcp, server).?
-        else if (mcp.refresh_schedule_failed)
-            "Automatic refresh could not be scheduled."
-        else if (mcp.refresh_paused)
-            "Tool catalog refresh paused after repeated failures."
-        else if (mcp.admission == .ready and !mcp.admissionFresh())
-            "Tool catalog expired"
-        else switch (status) {
-            .not_loaded => if (apply_status == .failed or apply_status == .rejected)
-                "Configuration changes were not applied."
-            else if (mcp.activation_failed)
-                "Tool catalog is unavailable."
-            else
-                "No current tool catalog observation",
-            .ready, .disabled => "",
-            .needs_authentication => "Credential is unavailable",
-            .@"unreachable" => "Server is unavailable",
-            .invalid_catalog => "Configuration or catalog is invalid",
-            .disconnected => unreachable,
-        });
+        // A reason code the Renderer words in the person's language, or
+        // null: Product writes no sentence (docs/renderer-bridge-contract.md).
+        if (serverDiagnostic(mcp, server, status, apply_status)) |diagnostic|
+            writer.print("\"{s}\"", .{@tagName(diagnostic)}) catch return error.SnapshotTooLarge
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
         const connection_test = if (mcp.connection_test) |test_state|
             if (std.mem.eql(u8, test_state.serverId(), server.id)) test_state else null
         else

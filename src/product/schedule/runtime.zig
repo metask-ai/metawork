@@ -50,6 +50,10 @@ pub const Error = state.Error || persistence.Error || error{
 pub const Limits = struct {
     max_items: usize,
     max_projection_bytes: usize,
+    /// A definition's title and instruction (`Definition.normalizedTitle`,
+    /// `normalizedInstruction`), applied by the Store on create and update.
+    max_title_bytes: usize = std.math.maxInt(usize),
+    max_input_bytes: usize = std.math.maxInt(usize),
 };
 
 pub const PersistenceCommit = enum { committed, failed, environment_failed, outcome_unknown };
@@ -347,6 +351,11 @@ const Claim = struct {
     }
 };
 
+const PendingLaunch = struct {
+    claim: Claim,
+    trigger: Trigger,
+};
+
 const PendingCompletion = struct {
     scheduled_task_id: u64,
     planned_at_unix_seconds: u64,
@@ -360,9 +369,10 @@ const CompletionResolution = struct {
     unapproved_steps: bool = false,
 };
 
-/// Callback-scoped access to the Task aggregate. Schedule owns occurrence
-/// transaction order; Product Control retains authority checks and the real
-/// Task effects behind this opaque capability. Runtime never retains it.
+/// What Product Control's preflight judges and its launch starts: the
+/// claimed occurrence's definition and the binding the due-time judgment
+/// admitted. Schedule owns the occurrence's order; it never opens a Task
+/// itself.
 pub const TaskLaunch = struct {
     source: OccurrenceSource,
     title: []const u8,
@@ -389,26 +399,59 @@ pub const TaskObservation = union(enum) {
     terminal: TaskTerminal,
 };
 
-pub const TaskLaunchFailure = struct {
-    cause: anyerror,
+/// A claimed occurrence's launch that started no Run: why, in Schedule's
+/// terms, and the Task it left (0 for none). The launcher keeps its own
+/// cause.
+pub const TaskLaunchRejection = struct {
     reason: FailureReason,
     task_id: u64,
 };
 
+/// What Product Control's launch of a claimed occurrence came to, handed
+/// back with `settleLaunch`.
 pub const TaskLaunchOutcome = union(enum) {
     submitted: u64,
-    rejected: TaskLaunchFailure,
+    rejected: TaskLaunchRejection,
 };
 
-/// Causes are returned to the caller unchanged; Schedule branches only on
-/// these admission categories, never on another aggregate's error names.
-pub const TaskPreflight = union(enum) { ready, wait, retry: anyerror, rejected: anyerror };
+/// What Product Control's preflight found before the claim, as the closed
+/// set Schedule acts on. Schedule never sees another aggregate's error.
+pub const TaskPreflight = union(enum) {
+    ready,
+    /// Task history cannot take the launch's required write now.
+    wait,
+    /// Not now: try again at the next retry point.
+    retry: PreflightRetry,
+    /// Judging the launch ran out of memory; the due point is spent.
+    out_of_memory,
+};
 
+pub const PreflightRetry = enum {
+    /// The execution cannot run now.
+    unavailable,
+    /// The model's route changed since the due-time judgment.
+    execution_changed,
+};
+
+/// What a trigger reports when it starts nothing: Schedule's own errors and
+/// the preflight's categories. A launch Product Control makes after the
+/// claim reports through `settleLaunch` instead.
+pub const TriggerError = Error || error{
+    /// Task history cannot take a required write now; a timed due point
+    /// waits for the history writer to release it.
+    ScheduleAdmissionWaiting,
+    ScheduledTaskPreflightUnavailable,
+    ScheduledTaskExecutionChanged,
+};
+
+/// Callback-scoped access to the Task aggregate within Schedule's calls:
+/// queries, and one registration. None changes a Task while Schedule's
+/// transaction is open; Product Control launches a claimed occurrence once
+/// the trigger has returned. Runtime never retains it.
 pub const TaskEffects = struct {
     context: *anyopaque,
     has_active_fn: *const fn (*anyopaque, u64) bool,
     preflight_fn: *const fn (*anyopaque, TaskLaunch) TaskPreflight,
-    launch_fn: *const fn (*anyopaque, TaskLaunch) TaskLaunchOutcome,
     observe_fn: *const fn (*anyopaque, u64) TaskObservation,
     /// Query: the Task's active Run is still its occurrence's own Run, the
     /// one nobody may be watching (not a Run the user started there).
@@ -443,10 +486,6 @@ pub const TaskEffects = struct {
         self.successor_due_fn(self.context, task_id);
     }
 
-    fn launch(self: TaskEffects, input: TaskLaunch) TaskLaunchOutcome {
-        return self.launch_fn(self.context, input);
-    }
-
     fn observe(self: TaskEffects, task_id: u64) TaskObservation {
         return self.observe_fn(self.context, task_id);
     }
@@ -464,6 +503,12 @@ pub const Runtime = struct {
     changed: bool = false,
     /// Result of this reconciliation pass, including failures before persistence.
     completion_confirmation_failed_task: ?u64 = null,
+    /// An occurrence claimed durably and not launched yet: a trigger only
+    /// claims and registers it, Product Control launches it once Schedule's
+    /// call has returned and settles the result back (`settleLaunch`).
+    /// In memory only: a claim a crash leaves is interrupted at the next
+    /// start (`recoverInterruptedNoFail`).
+    pending_launch: ?PendingLaunch = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -473,6 +518,8 @@ pub const Runtime = struct {
         const state_limits: state.Limits = .{
             .max_items = limits.max_items,
             .max_projection_bytes = limits.max_projection_bytes,
+            .max_title_bytes = limits.max_title_bytes,
+            .max_input_bytes = limits.max_input_bytes,
         };
         var health: PersistenceHealth =
             if (configuration.persistence.enabled) .ready else .unavailable;
@@ -498,6 +545,7 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Runtime) void {
         self.timer.cancelCurrent();
+        if (self.pending_launch) |*pending| pending.claim.deinit();
         self.store.deinit();
         self.* = undefined;
     }
@@ -515,8 +563,24 @@ pub const Runtime = struct {
         return input.resolve(now_unix_seconds, previous);
     }
 
+    /// A definition's title as the Store keeps it, within its limit.
+    pub fn normalizedTitle(self: *const Runtime, value: []const u8) error{InvalidTaskTitle}![]const u8 {
+        return Definition.normalizedTitle(value, self.store.max_title_bytes);
+    }
+
+    /// A definition's instruction as the Store keeps it, within its limit.
+    pub fn normalizedInstruction(self: *const Runtime, value: []const u8) error{InvalidScheduledTaskInput}![]const u8 {
+        return Definition.normalizedInstruction(value, self.store.max_input_bytes);
+    }
+
     pub fn timerEnabled(self: *const Runtime) bool {
         return self.timer.enabled;
+    }
+
+    /// Whether plans can run here now: a timer, a ready store and the
+    /// background wake.
+    pub fn canRun(self: *const Runtime) bool {
+        return self.timer.enabled and self.persistence_health == .ready and self.background_available;
     }
 
     fn setPersistenceHealth(self: *Runtime, health: PersistenceHealth, origin: log.Origin) void {
@@ -693,10 +757,10 @@ pub const Runtime = struct {
         binding: ExecutionBinding,
         redaction: Redaction,
         tasks: TaskEffects,
-    ) anyerror!u64 {
+    ) TriggerError!void {
         try self.validateManual(id, expected_epoch);
         const current = self.timer.now() orelse return error.ScheduleTimerUnavailable;
-        return self.triggerOccurrence(.{
+        const launch = self.triggerOccurrence(.{
             .id = id,
             .planned_at_unix_seconds = current,
             .triggered_at_unix_seconds = current,
@@ -706,37 +770,120 @@ pub const Runtime = struct {
                 self.stopForOccurrenceCapacity(id, redaction);
             return err;
         };
+        // A manual run that starts nothing reports why.
+        std.debug.assert(launch);
     }
 
+    /// Triggers what is due now. True when it claimed an occurrence whose
+    /// launch is pending: `settleLaunch` then rearms the timer.
     pub fn onTimer(
         self: *Runtime,
         binding: ExecutionBinding,
         redaction: Redaction,
         tasks: TaskEffects,
-    ) void {
-        const due = self.dueNow(binding, redaction) orelse return;
-        _ = self.triggerOccurrence(due, binding, tasks, redaction) catch |err| {
+    ) bool {
+        const due = self.dueNow(binding, redaction) orelse return false;
+        const launch = self.triggerOccurrence(due, binding, tasks, redaction) catch |err| {
             if (err == error.ScheduledOccurrenceCapacity) {
                 self.stopForOccurrenceCapacity(due.id, redaction);
             } else if (err == error.ScheduleAdmissionWaiting) {
                 self.store.find(due.id).?.waiting_for_task_history = true;
-            } else {
-                const item = self.store.find(due.id).?;
-                const rejected = if (item.last_occurrence) |occurrence|
-                    occurrence.result == .rejected and occurrence.source == .timer and
-                        occurrence.planned_at_unix_seconds == due.planned_at_unix_seconds
-                else
-                    false;
-                // A confirmed rejection consumed this occurrence. Rearm for
-                // other definitions, but never replay an unclaimed due point.
-                if (self.persistence_health != .ready or
-                    (!rejected and item.preflight_retry_at_unix_seconds == null))
-                {
-                    self.timer.cancelCurrent();
-                    return;
-                }
-            }
+            } else if (!self.timerGoesOnAfterFailure(due)) return false;
+            _ = self.rearmNoFail(binding, redaction);
+            return false;
         };
+        if (launch) return true;
+        _ = self.rearmNoFail(binding, redaction);
+        return false;
+    }
+
+    /// After a timed due point started nothing: a confirmed rejection
+    /// consumed it, so the timer goes on for the other definitions, but an
+    /// unclaimed due point is never replayed.
+    fn timerGoesOnAfterFailure(self: *Runtime, due: Trigger) bool {
+        const item = self.store.find(due.id).?;
+        const rejected = if (item.last_occurrence) |occurrence|
+            occurrence.result == .rejected and occurrence.source == .timer and
+                occurrence.planned_at_unix_seconds == due.planned_at_unix_seconds
+        else
+            false;
+        if (self.persistence_health != .ready or
+            (!rejected and item.preflight_retry_at_unix_seconds == null))
+        {
+            self.timer.cancelCurrent();
+            return false;
+        }
+        return true;
+    }
+
+    /// The claimed occurrence whose launch is pending, borrowed until
+    /// `settleLaunch`.
+    pub fn pendingLaunch(self: *const Runtime) ?TaskLaunch {
+        const pending = &(self.pending_launch orelse return null);
+        const claim = &pending.claim;
+        return .{
+            .source = claim.source,
+            .title = claim.title,
+            .input = claim.input,
+            .model_ref = .{ .source_id = claim.source_id, .model_id = claim.model_id },
+            .source_generation = claim.source_generation,
+            .catalog_generation = claim.catalog_generation,
+            .protocol = claim.protocol,
+            .permission_profile = claim.permission_profile,
+        };
+    }
+
+    /// Records what the pending launch came to and persists it with the
+    /// state reserved at the claim; a timed launch then rearms the timer.
+    pub fn settleLaunch(
+        self: *Runtime,
+        outcome: TaskLaunchOutcome,
+        binding: ExecutionBinding,
+        redaction: Redaction,
+    ) void {
+        const pending = self.pending_launch.?;
+        self.pending_launch = null;
+        var claim = pending.claim;
+        defer claim.deinit();
+        const trigger = pending.trigger;
+        const id = claim.id;
+        const completion = &claim.completion.?;
+        switch (outcome) {
+            .submitted => |task_id| {
+                completion.finalizeClaimSubmitted(
+                    completion.find(claim.id) orelse unreachable,
+                    claim.planned_at_unix_seconds,
+                    claim.source,
+                    task_id,
+                ) catch unreachable;
+                _ = self.retainExternalResult(completion, redaction);
+                claim.completion = null;
+                trigger.record(self.log_sink, .submitted, null, task_id, null);
+                if (trigger.source == .timer and trigger.catch_up.?.recurrence == .once) {
+                    if (self.log_sink) |sink| sink.record(.info, .@"schedule.completed", .{ .schedule_id = id });
+                }
+            },
+            .rejected => |failure| {
+                completion.finalizeClaimRejected(
+                    completion.find(claim.id) orelse unreachable,
+                    claim.planned_at_unix_seconds,
+                    claim.source,
+                    failure.reason,
+                    failure.task_id,
+                ) catch unreachable;
+                trigger.record(self.log_sink, .rejected, failure.reason, failure.task_id, failure.reason.origin());
+                const committed = self.retainExternalResult(completion, redaction);
+                claim.completion = null;
+                if (committed) _ = self.notifier.notify(.{
+                    .scheduled_task_id = claim.id,
+                    .task_id = failure.task_id,
+                    .title = self.store.find(claim.id).?.title,
+                    .kind = .needs_attention,
+                });
+            },
+        }
+        if (trigger.source != .timer) return;
+        if (outcome == .rejected and !self.timerGoesOnAfterFailure(trigger)) return;
         _ = self.rearmNoFail(binding, redaction);
     }
 
@@ -1114,7 +1261,8 @@ pub const Runtime = struct {
         authority: ExecutionBinding,
         tasks: TaskEffects,
         redaction: Redaction,
-    ) anyerror!u64 {
+    ) TriggerError!bool {
+        std.debug.assert(self.pending_launch == null);
         const id = trigger.id;
         const source = trigger.source;
         const planned_at_unix_seconds = trigger.planned_at_unix_seconds;
@@ -1142,8 +1290,10 @@ pub const Runtime = struct {
                     if (item.enabled and item.health == .ready) {
                         // A skip cannot end the plan. Stop without spending its only run.
                         const point = if (source == .timer) triggered_at_unix_seconds else item.next_run_at_unix_seconds.?;
-                        if (admission == .stop or (try item.recurrence.firstStrictlyAfter(point)) == null)
-                            return self.stopUnspent(trigger, origin, redaction);
+                        if (admission == .stop or (try item.recurrence.firstStrictlyAfter(point)) == null) {
+                            _ = try self.stopUnspent(trigger, origin, redaction);
+                            return false;
+                        }
                     }
                     // A manual run never moves the plan; the due point
                     // records its own skip.
@@ -1151,7 +1301,8 @@ pub const Runtime = struct {
                         trigger.record(self.log_sink, .rejected, .execution_changed, 0, origin);
                         return error.ScheduledTaskBindingGone;
                     }
-                    return self.skipOccurrence(trigger, 0, redaction);
+                    _ = try self.skipOccurrence(trigger, 0, redaction);
+                    return false;
                 },
             }
             // Control resolves the complete source authority before the
@@ -1171,16 +1322,19 @@ pub const Runtime = struct {
                     self.recordDeferral(item, .task_history, triggered_at_unix_seconds);
                     return error.ScheduleAdmissionWaiting;
                 },
-                .retry => |cause| {
+                .retry => |retry| {
                     self.recordDeferral(item, .preflight_retry, triggered_at_unix_seconds);
                     item.preflight_retry_at_unix_seconds = triggered_at_unix_seconds +| preflight_retry_seconds;
-                    return cause;
+                    return switch (retry) {
+                        .unavailable => error.ScheduledTaskPreflightUnavailable,
+                        .execution_changed => error.ScheduledTaskExecutionChanged,
+                    };
                 },
-                .rejected => |cause| {
+                .out_of_memory => {
                     item.deferral = null;
-                    trigger.record(self.log_sink, .rejected, .task_start_failed, 0, if (cause == error.OutOfMemory) .internal else .unknown);
+                    trigger.record(self.log_sink, .rejected, .task_start_failed, 0, .internal);
                     item.preflight_retry_at_unix_seconds = null;
-                    return cause;
+                    return error.OutOfMemory;
                 },
             }
         } else {
@@ -1218,9 +1372,11 @@ pub const Runtime = struct {
         item.preflight_retry_at_unix_seconds = null;
         item.successor_of_task_id = 0;
         // No run of a plan overlaps another: this due point is skipped.
-        if (blocking_task_id != 0)
-            return self.skipOccurrence(trigger, blocking_task_id, redaction);
-        var claim = self.beginOccurrence(
+        if (blocking_task_id != 0) {
+            _ = try self.skipOccurrence(trigger, blocking_task_id, redaction);
+            return false;
+        }
+        const claim = self.beginOccurrence(
             id,
             planned_at_unix_seconds,
             triggered_at_unix_seconds,
@@ -1231,63 +1387,16 @@ pub const Runtime = struct {
             trigger.recordHistoryFailure(self.log_sink, err);
             return err;
         };
-        defer claim.deinit();
-        const completion = &claim.completion.?;
-        const launch = tasks.launch(.{
-            .source = source,
-            .title = claim.title,
-            .input = claim.input,
-            .model_ref = .{
-                .source_id = claim.source_id,
-                .model_id = claim.model_id,
-            },
-            .source_generation = claim.source_generation,
-            .catalog_generation = claim.catalog_generation,
-            .protocol = claim.protocol,
-            .permission_profile = claim.permission_profile,
-        });
-        switch (launch) {
-            .submitted => |task_id| {
-                completion.finalizeClaimSubmitted(
-                    completion.find(claim.id) orelse unreachable,
-                    claim.planned_at_unix_seconds,
-                    claim.source,
-                    task_id,
-                ) catch unreachable;
-                _ = self.retainExternalResult(completion, redaction);
-                claim.completion = null;
-                trigger.record(self.log_sink, .submitted, null, task_id, null);
-                if (source == .timer and trigger.catch_up.?.recurrence == .once) {
-                    if (self.log_sink) |sink| sink.record(.info, .@"schedule.completed", .{ .schedule_id = id });
-                }
-                return task_id;
-            },
-            .rejected => |failure| {
-                completion.finalizeClaimRejected(
-                    completion.find(claim.id) orelse unreachable,
-                    claim.planned_at_unix_seconds,
-                    claim.source,
-                    failure.reason,
-                    failure.task_id,
-                ) catch unreachable;
-                trigger.record(self.log_sink, .rejected, failure.reason, failure.task_id, failure.reason.origin());
-                const committed = self.retainExternalResult(completion, redaction);
-                claim.completion = null;
-                if (committed) _ = self.notifier.notify(.{
-                    .scheduled_task_id = claim.id,
-                    .task_id = failure.task_id,
-                    .title = self.store.find(claim.id).?.title,
-                    .kind = .needs_attention,
-                });
-                return failure.cause;
-            },
-        }
+        // Registered, not launched: Product Control launches it once this
+        // call has returned, outside this transaction, and settles back.
+        self.pending_launch = .{ .claim = claim, .trigger = trigger };
+        return true;
     }
 
     /// Stops the definition for the user to edit without spending the due
     /// point it was judged at: its source is gone for good, or skipping would
     /// have ended it.
-    fn stopUnspent(self: *Runtime, trigger: Trigger, origin: log.Origin, redaction: Redaction) anyerror!u64 {
+    fn stopUnspent(self: *Runtime, trigger: Trigger, origin: log.Origin, redaction: Redaction) Error!u64 {
         const id = trigger.id;
         var candidate = try self.store.clone(self.allocator);
         var owned = true;
@@ -1875,18 +1984,18 @@ const TestTasks = struct {
     unavailable_task_id: u64 = 0,
     terminal_task_id: u64 = 0,
     active_task_id: u64 = 0,
-    preflight_error: ?anyerror = null,
+    preflight_error: ?PreflightRetry = null,
     preflight_result: TaskPreflight = .ready,
     preflight_blocked_title: ?[]const u8 = null,
-    rejection: ?TaskLaunchFailure = null,
+    rejection: ?TestRejection = null,
     launch_effects: ?*TestEffects = null,
     launch_commit: PersistenceCommit = .committed,
 
     fn preflight(context: *anyopaque, input: TaskLaunch) TaskPreflight {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (self.preflight_blocked_title) |title|
-            if (std.mem.eql(u8, title, input.title)) return .{ .retry = error.ExecutionUnavailable };
-        if (self.preflight_error) |err| return .{ .retry = err };
+            if (std.mem.eql(u8, title, input.title)) return .{ .retry = .unavailable };
+        if (self.preflight_error) |retry| return .{ .retry = retry };
         return self.preflight_result;
     }
 
@@ -1895,14 +2004,20 @@ const TestTasks = struct {
         return self.active_task_id != 0 and self.active_task_id == id;
     }
 
-    fn launch(context: *anyopaque, input: TaskLaunch) TaskLaunchOutcome {
-        const self: *TestTasks = @ptrCast(@alignCast(context));
+    /// The launch Product Control makes once the trigger has returned, and
+    /// its settlement; the rejection's cause is what the launcher reports.
+    fn launchPending(self: *TestTasks, runtime: *Runtime, binding: ExecutionBinding, redaction: Redaction) anyerror!u64 {
+        const input = runtime.pendingLaunch().?;
         if (self.launch_effects) |value| value.commit_result = self.launch_commit;
-        if (self.rejection) |failure| return .{ .rejected = failure };
+        if (self.rejection) |failure| {
+            runtime.settleLaunch(.{ .rejected = .{ .reason = failure.reason, .task_id = failure.task_id } }, binding, redaction);
+            return failure.cause;
+        }
         self.launched_profile = input.permission_profile;
         const task_id = self.next_task_id;
         self.next_task_id += 1;
-        return .{ .submitted = task_id };
+        runtime.settleLaunch(.{ .submitted = task_id }, binding, redaction);
+        return task_id;
     }
 
     fn observe(context: *anyopaque, task_id: u64) TaskObservation {
@@ -1946,7 +2061,6 @@ const TestTasks = struct {
             .context = self,
             .has_active_fn = hasActive,
             .preflight_fn = preflight,
-            .launch_fn = launch,
             .observe_fn = observe,
             .unattended_run_fn = unattendedRun,
             .awaiting_approval_fn = awaitingApproval,
@@ -1955,6 +2069,28 @@ const TestTasks = struct {
         };
     }
 };
+
+const TestRejection = struct {
+    cause: anyerror,
+    reason: FailureReason,
+    task_id: u64,
+};
+
+/// Both steps of a manual trigger, as Product Control makes them: the claim,
+/// then the launch and its settlement.
+fn testRunNow(runtime: *Runtime, id: u64, expected_epoch: u64, binding: ExecutionBinding, redaction: Redaction, tasks: TaskEffects) anyerror!u64 {
+    try runtime.runNow(id, expected_epoch, binding, redaction, tasks);
+    const harness: *TestTasks = @ptrCast(@alignCast(tasks.context));
+    return harness.launchPending(runtime, binding, redaction);
+}
+
+/// Both steps of a timed trigger; the launch's own failure is recorded, not
+/// returned, as on the timer.
+fn testOnTimer(runtime: *Runtime, binding: ExecutionBinding, redaction: Redaction, tasks: TaskEffects) void {
+    if (!runtime.onTimer(binding, redaction, tasks)) return;
+    const harness: *TestTasks = @ptrCast(@alignCast(tasks.context));
+    _ = harness.launchPending(runtime, binding, redaction) catch {};
+}
 
 fn noRedaction(_: *anyopaque, _: MutableProjection, _: []const u8) bool {
     return false;
@@ -2031,7 +2167,7 @@ test "schedule logs the final outcome of timer and manual attempts with their ac
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     records.count = 0;
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try records.expect(0, .@"schedule.occurrence", .info, .{
         .schedule_id = id,
         .source = "timer",
@@ -2042,7 +2178,7 @@ test "schedule logs the final outcome of timer and manual attempts with their ac
         .task_id = 42,
     });
     tasks.active_task_id = 42;
-    try std.testing.expectError(error.PreviousTaskActive, runtime.runNow(id, try runtime.epoch(id), testBinding(), redaction, tasks.effects()));
+    try std.testing.expectError(error.PreviousTaskActive, testRunNow(&runtime, id, try runtime.epoch(id), testBinding(), redaction, tasks.effects()));
     try records.expect(1, .@"schedule.occurrence", .@"error", .{
         .schedule_id = id,
         .source = "manual",
@@ -2054,7 +2190,7 @@ test "schedule logs the final outcome of timer and manual attempts with their ac
         .origin = "user",
     });
     effects.now = 387; // Skip 260 and 320, then judge the point at 380.
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try records.expect(2, .@"schedule.occurrence", .warn, .{
         .schedule_id = id,
         .source = "timer",
@@ -2067,7 +2203,7 @@ test "schedule logs the final outcome of timer and manual attempts with their ac
     });
     tasks.active_task_id = 0;
     tasks.rejection = .{ .cause = error.WorkspaceUnavailable, .reason = .workspace_unavailable, .task_id = 43 };
-    try std.testing.expectError(error.WorkspaceUnavailable, runtime.runNow(id, try runtime.epoch(id), testBinding(), redaction, tasks.effects()));
+    try std.testing.expectError(error.WorkspaceUnavailable, testRunNow(&runtime, id, try runtime.epoch(id), testBinding(), redaction, tasks.effects()));
     try records.expect(3, .@"schedule.occurrence", .@"error", .{
         .schedule_id = id,
         .source = "manual",
@@ -2094,10 +2230,10 @@ test "schedule logs one time completion only for the submitted timer run" {
     const id = try runtime.create(testDefinition("private-log-sentinel", "private-log-sentinel"), testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     records.count = 0;
-    _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    _ = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
     effects.now = 205;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try records.expect(0, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "manual", .result = "submitted", .task_id = 42, .reason = null, .late_s = 0, .missed_points = 0 });
     try records.expect(1, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "timer", .result = "submitted", .task_id = 43, .reason = null, .late_s = 5, .missed_points = 0 });
     try records.expect(2, .@"schedule.completed", .info, .{ .schedule_id = id });
@@ -2122,7 +2258,7 @@ test "schedule deferral logs span retries and reason changes and reset after sub
     _ = runtime.setBackgroundAvailable(true, admission.binding(), redaction);
     for (0..61) |minute| {
         effects.now = 200 + minute * 60;
-        runtime.onTimer(admission.binding(), redaction, tasks.effects());
+        testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
         if (minute == 5) {
             var other = testDefinition("other", "other");
             other.recurrence = .{ .once = .{ .at_unix_seconds = 9000 } };
@@ -2132,25 +2268,25 @@ test "schedule deferral logs span retries and reason changes and reset after sub
     try records.expect(0, .@"schedule.deferred", .info, .{ .schedule_id = id, .admission = "wait", .deferred_s = 0 });
     try std.testing.expectEqual(1, records.count); // Exactly one hour.
     effects.now += 60;
-    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
     effects.now += 60;
-    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
     try records.expect(1, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "wait", .deferred_s = 3660 });
     admission.value = .catalog_loading;
     effects.now += 60;
-    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
     try records.expect(2, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "catalog_loading", .deferred_s = 3780 });
     admission.value = .{ .run = 1 };
-    tasks.preflight_result = .{ .retry = error.ExecutionInUse };
+    tasks.preflight_result = .{ .retry = .unavailable };
     effects.now += 60;
-    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
     try records.expect(3, .@"schedule.deferred", .warn, .{ .schedule_id = id, .admission = "preflight_retry", .deferred_s = 3840 });
     tasks.preflight_result = .ready;
     effects.now += 60;
-    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
     admission.value = .wait;
     effects.now += 60;
-    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
     try records.expect(4, .@"schedule.deferred", .info, .{ .schedule_id = id, .admission = "wait", .deferred_s = 0 });
     try std.testing.expectEqual(5, records.count);
 }
@@ -2210,7 +2346,7 @@ test "a hold that clears before the first due point is not a deferral" {
     try std.testing.expectEqual(@as(?u64, 7200), effects.armed_at);
     try std.testing.expectEqual(@as(u64, 42), tasks.next_task_id);
     effects.now = 7200;
-    runtime.onTimer(binding, redaction, tasks.effects());
+    testOnTimer(&runtime, binding, redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
 
     try std.testing.expectEqual(2, records.count);
@@ -2250,7 +2386,7 @@ test "a hold observed before the due point warns on the first overdue observatio
     _ = runtime.refreshAdmissionNoFail(binding, redaction);
     try std.testing.expectEqual(@as(?u64, 200), effects.armed_at);
     try std.testing.expectEqual(@as(u64, 42), tasks.next_task_id);
-    runtime.onTimer(binding, redaction, tasks.effects());
+    testOnTimer(&runtime, binding, redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
 
     try std.testing.expectEqual(3, records.count);
@@ -2304,7 +2440,7 @@ test "capacity rejection has an occurrence and an attention event" {
     }
     records.count = 0;
     effects.now = 207;
-    runtime.onTimer(binding, redaction, tasks.effects());
+    testOnTimer(&runtime, binding, redaction, tasks.effects());
     try std.testing.expectEqual(FailureReason.capacity_reached, runtime.store.find(id).?.failure_reason.?);
     try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
     try std.testing.expectEqual(@as(u64, 42), tasks.next_task_id);
@@ -2341,7 +2477,7 @@ test "the highest Task number an occurrence names is known only from readable re
     _ = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(?u64, 42), runtime.highestOccurrenceTaskId());
 
     const limits: Limits = .{ .max_items = 1, .max_projection_bytes = 8192 };
@@ -2583,13 +2719,13 @@ test "consecutive skips retain the active Task and pending completion beyond his
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     tasks.active_task_id = 42;
     for (1..state.max_occurrence_history * 2) |n| {
         effects.now = 200 + @as(u64, @intCast(n)) * 60;
-        runtime.onTimer(testBinding(), redaction, tasks.effects());
+        testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
         try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
-        try std.testing.expectError(error.PreviousTaskActive, runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+        try std.testing.expectError(error.PreviousTaskActive, testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()));
     }
     const item = runtime.store.find(id).?;
     try std.testing.expectEqual(state.max_occurrence_history, item.occurrence_count);
@@ -2600,12 +2736,12 @@ test "consecutive skips retain the active Task and pending completion beyond his
     // A previously valid empty skipped Task id must not erase the retained blocker.
     item.occurrence_history[item.occurrence_count - 1].task_id = 0;
     item.last_occurrence.?.task_id = 0;
-    try std.testing.expectError(error.PreviousTaskActive, runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectError(error.PreviousTaskActive, testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()));
     tasks.active_task_id = 0;
     tasks.terminal = .{ .outcome = .completed };
     _ = runtime.reconcileNoFail(testBinding(), redaction, tasks.effects());
     try std.testing.expect(!runtime.hasPendingSubmittedOccurrence(42));
-    try std.testing.expectEqual(@as(u64, 43), try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectEqual(@as(u64, 43), try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()));
 }
 
 test "full protected history stops without eviction or an overdue timer retry" {
@@ -2625,7 +2761,7 @@ test "full protected history stops without eviction or an overdue timer retry" {
             try runtime.store.claim(item, 101 + @as(u64, @intCast(n)), 101 + @as(u64, @intCast(n)), .manual);
         effects.commit_result = result;
         effects.now = 200;
-        runtime.onTimer(testBinding(), redaction, tasks.effects());
+        testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
         try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
         try std.testing.expectEqual(@as(u64, 42), tasks.next_task_id);
         const retained = runtime.store.find(id).?;
@@ -2643,8 +2779,8 @@ test "full protected history stops without eviction or an overdue timer retry" {
     }
 }
 
-test "preflight policy follows admission categories rather than opaque causes" {
-    for ([_]TaskPreflight{ .wait, .{ .retry = error.OpaqueAdmissionFailure }, .{ .rejected = error.OpaqueAdmissionFailure } }) |result| {
+test "preflight policy follows the preflight's closed categories" {
+    for ([_]TaskPreflight{ .wait, .{ .retry = .unavailable }, .{ .retry = .execution_changed }, .out_of_memory }) |result| {
         var effects: TestEffects = .{};
         var tasks: TestTasks = .{ .preflight_result = result };
         var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence() });
@@ -2654,13 +2790,13 @@ test "preflight policy follows admission categories rather than opaque causes" {
         _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
         effects.now = 200;
         const commits = effects.commits;
-        runtime.onTimer(testBinding(), redaction, tasks.effects());
+        testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
         try std.testing.expectEqual(commits, effects.commits);
         try std.testing.expectEqual(@as(usize, 0), runtime.store.find(id).?.occurrence_count);
         switch (result) {
             .wait => try std.testing.expect(runtime.hasTaskHistoryWaits()),
             .retry => try std.testing.expectEqual(@as(?u64, 260), effects.armed_at),
-            .rejected => try std.testing.expectEqual(@as(?u64, null), effects.armed_at),
+            .out_of_memory => try std.testing.expectEqual(@as(?u64, null), effects.armed_at),
             .ready => unreachable,
         }
     }
@@ -2668,7 +2804,7 @@ test "preflight policy follows admission categories rather than opaque causes" {
 
 test "transient preflight failure retries without a claim and runs only the latest due occurrence" {
     var effects: TestEffects = .{};
-    var tasks: TestTasks = .{ .preflight_error = error.ExecutionUnavailable };
+    var tasks: TestTasks = .{ .preflight_error = .unavailable };
     var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{
         .timer = effects.timer(),
         .persistence = effects.persistence(),
@@ -2681,23 +2817,23 @@ test "transient preflight failure retries without a claim and runs only the late
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     const commits = effects.commits;
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(?u64, 260), effects.armed_at);
     effects.now = 259;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(?u64, 260), effects.armed_at);
     effects.now = 260;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(?u64, 320), effects.armed_at);
     try std.testing.expectEqual(commits, effects.commits);
     try std.testing.expectEqual(@as(usize, 0), runtime.store.find(id).?.occurrence_count);
     try std.testing.expectEqual(Health.ready, runtime.store.find(id).?.health);
-    try std.testing.expectError(error.ExecutionUnavailable, runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectError(error.ScheduledTaskPreflightUnavailable, testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()));
     try std.testing.expectEqual(commits, effects.commits);
     tasks.preflight_error = null;
     effects.now = 382;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
     const item = runtime.store.find(id).?;
     try std.testing.expectEqual(@as(usize, 1), item.occurrence_count);
@@ -2722,7 +2858,7 @@ test "unavailable binding cancels an armed timer without invalidating a due defi
     _ = runtime.refreshAdmissionNoFail(unavailable, redaction);
     try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
     effects.now = 200;
-    runtime.onTimer(unavailable, redaction, tasks.effects());
+    testOnTimer(&runtime, unavailable, redaction, tasks.effects());
     try std.testing.expectEqual(commits, effects.commits);
     try std.testing.expectEqual(Health.ready, runtime.store.find(id).?.health);
     try std.testing.expectEqual(@as(usize, 0), runtime.store.find(id).?.occurrence_count);
@@ -2742,13 +2878,13 @@ test "late timer claims only the latest due interval and advances past wake time
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 399;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     const item = runtime.store.find(id).?;
     try std.testing.expectEqual(@as(usize, 1), item.occurrence_count);
     try std.testing.expectEqual(@as(u64, 380), item.last_occurrence.?.planned_at_unix_seconds);
     try std.testing.expectEqual(@as(u64, 399), item.last_occurrence.?.triggered_at_unix_seconds);
     try std.testing.expectEqual(@as(?u64, 440), effects.armed_at);
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
 }
 
@@ -2769,7 +2905,7 @@ test "attention requires editing while enable acknowledgements describe reconcil
     const epoch = try runtime.epoch(id);
     try std.testing.expectError(error.ScheduledTaskNeedsAttention, runtime.setEnabled(id, epoch, false, changed, redaction));
     try std.testing.expectError(error.ScheduledTaskNeedsAttention, runtime.setEnabled(id, epoch, true, changed, redaction));
-    try std.testing.expectError(error.ScheduledTaskNeedsAttention, runtime.runNow(id, epoch, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectError(error.ScheduledTaskNeedsAttention, testRunNow(&runtime, id, epoch, testBinding(), redaction, tasks.effects()));
     try std.testing.expectEqual(@as(u64, 42), tasks.next_task_id);
     try runtime.update(id, epoch, testDefinition("confirmed", "inspect"), testBinding(), redaction);
     try std.testing.expectEqual(Health.ready, runtime.store.find(id).?.health);
@@ -2904,7 +3040,7 @@ test "submitted Task identity remains in memory when Schedule commit fails" {
 
     try std.testing.expectEqual(
         @as(u64, 42),
-        try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()),
+        try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()),
     );
     try std.testing.expectEqual(PersistenceHealth.write_failed, runtime.persistenceHealth());
     const occurrence = testing.item(&runtime, id).?.last_occurrence.?;
@@ -2948,11 +3084,11 @@ test "unavailable Task does not block later Schedule completion reconciliation" 
     );
     try std.testing.expectEqual(
         @as(u64, 41),
-        try runtime.runNow(first, 1, testBinding(), redaction, tasks.effects()),
+        try testRunNow(&runtime, first, 1, testBinding(), redaction, tasks.effects()),
     );
     try std.testing.expectEqual(
         @as(u64, 42),
-        try runtime.runNow(second, 1, testBinding(), redaction, tasks.effects()),
+        try testRunNow(&runtime, second, 1, testBinding(), redaction, tasks.effects()),
     );
     tasks.unavailable_task_id = 41;
     tasks.terminal_task_id = 42;
@@ -3018,7 +3154,7 @@ test "an occurrence's Task cause is read from its Task when projected, and none 
     defer runtime.deinit();
     const redaction = testRedaction(&effects);
     const id = try runtime.create(testDefinition("breaker", "inspect"), testBinding(), redaction);
-    try std.testing.expectEqual(@as(u64, 42), try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectEqual(@as(u64, 42), try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()));
     tasks.terminal = .{ .outcome = .failed, .cause = .environment_unavailable };
     try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
     try std.testing.expectEqual(OccurrenceTaskOutcome.failed, testing.item(&runtime, id).?.last_occurrence.?.task_outcome.?);
@@ -3041,7 +3177,7 @@ test "a run with a step nobody approved completes, says so, and leaves its plan 
     var definition = testDefinition("unattended", "inspect");
     definition.permission_profile = .auto_review;
     const id = try runtime.create(definition, testBinding(), redaction);
-    try std.testing.expectEqual(@as(u64, 42), try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectEqual(@as(u64, 42), try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()));
     try std.testing.expectEqual(PermissionProfile.auto_review, tasks.launched_profile.?);
     tasks.terminal = .{ .outcome = .completed, .unapproved_steps = true };
     try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
@@ -3061,7 +3197,7 @@ test "a failed run with a step nobody approved is announced as failed" {
     defer runtime.deinit();
     const redaction = testRedaction(&effects);
     const id = try runtime.create(testDefinition("unattended", "inspect"), testBinding(), redaction);
-    _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    _ = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
     tasks.terminal = .{ .outcome = .failed, .unapproved_steps = true };
     try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
     try std.testing.expectEqual(NotificationKind.failed, effects.notification_kind.?);
@@ -3077,7 +3213,7 @@ test "an older run stopped for permission still reads back and keeps its plan ne
     defer runtime.deinit();
     const redaction = testRedaction(&effects);
     const id = try runtime.create(testDefinition("scheduled", "inspect"), testBinding(), redaction);
-    _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    _ = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
     tasks.terminal = .{ .outcome = .stopped };
     try std.testing.expect(runtime.reconcileNoFail(testBinding(), redaction, tasks.effects()));
     // What a run that stopped for permission left before this version.
@@ -3111,14 +3247,14 @@ test "a due point whose previous run waits on an approval waits for that run ins
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
     tasks.active_task_id = 42;
     tasks.awaiting_task_id = 42;
     // Due again while the first run's step waits on a person: that wait is
     // registered as over, nothing is skipped, and a retry is armed.
     effects.now = 3800;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqualSlices(u64, &.{42}, tasks.successorDueIds());
     try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
     try std.testing.expectEqual(@as(usize, 0), effects.notifications);
@@ -3129,7 +3265,7 @@ test "a due point whose previous run waits on an approval waits for that run ins
     tasks.awaiting_task_id = 0;
     tasks.unattended_task_id = 42;
     effects.now = 3860;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqualSlices(u64, &.{ 42, 42 }, tasks.successorDueIds());
     try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
     try std.testing.expectEqual(@as(usize, 0), effects.notifications);
@@ -3137,7 +3273,7 @@ test "a due point whose previous run waits on an approval waits for that run ins
     tasks.active_task_id = 0;
     tasks.unattended_task_id = 0;
     effects.now = 3920;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 44), tasks.next_task_id);
     const item = runtime.store.find(id).?;
     try std.testing.expectEqual(@as(u64, 3800), item.last_occurrence.?.planned_at_unix_seconds);
@@ -3156,12 +3292,12 @@ test "a due point skips as before when the previous run is busy, not waiting on 
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     // Still running, or running a Run the user started (an attended Run
     // never answers that it awaits an approval nobody may give).
     tasks.active_task_id = 42;
     effects.now = 3800;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(usize, 0), tasks.successor_due_len);
     const item = runtime.store.find(id).?;
     try std.testing.expectEqual(state.OccurrenceResult.skipped, item.last_occurrence.?.result);
@@ -3170,7 +3306,7 @@ test "a due point skips as before when the previous run is busy, not waiting on 
     // A manual run while the first is busy is refused as before, even when
     // that run waits on an approval: the user is right there to answer it.
     tasks.awaiting_task_id = 42;
-    try std.testing.expectError(error.PreviousTaskActive, runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+    try std.testing.expectError(error.PreviousTaskActive, testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()));
     try std.testing.expectEqual(@as(usize, 0), tasks.successor_due_len);
 }
 
@@ -3185,18 +3321,18 @@ test "a due point that waited for an occurrence's run is skipped once a run the 
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     tasks.active_task_id = 42;
     tasks.awaiting_task_id = 42;
     effects.now = 3800;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 42), runtime.store.find(id).?.successor_of_task_id);
     // The occurrence's run ended; the user goes on in the same Task and
     // leaves that run's card unanswered. Nothing bounds an attended wait, so
     // the point no longer waits for it: it is skipped, and says so.
     tasks.awaiting_task_id = 0;
     effects.now = 3860;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqualSlices(u64, &.{42}, tasks.successorDueIds());
     const item = runtime.store.find(id).?;
     try std.testing.expectEqual(@as(u64, 0), item.successor_of_task_id);
@@ -3216,11 +3352,11 @@ test "pausing a plan forgets which run its due point was waiting for" {
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     tasks.active_task_id = 42;
     tasks.awaiting_task_id = 42;
     effects.now = 3800;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 42), runtime.store.find(id).?.successor_of_task_id);
     _ = try runtime.setEnabled(id, 1, false, testBinding(), redaction);
     try std.testing.expectEqual(@as(u64, 0), runtime.store.find(id).?.successor_of_task_id);
@@ -3233,7 +3369,7 @@ test "a running occurrence projects whether its run waits on a person" {
     defer runtime.deinit();
     const redaction = testRedaction(&effects);
     const id = try runtime.create(testDefinition("waiting", "inspect"), testBinding(), redaction);
-    _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    _ = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
     tasks.waiting_on_user_task_id = 42;
     const Text = struct {
         fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) ViewError!void {
@@ -3255,8 +3391,8 @@ test "input continuation gate includes submitted occurrences skipped after earli
     const redaction = testRedaction(&effects);
     const first = try runtime.create(testDefinition("first", "first"), testBinding(), redaction);
     const second = try runtime.create(testDefinition("second", "second"), testBinding(), redaction);
-    _ = try runtime.runNow(first, 1, testBinding(), redaction, tasks.effects());
-    _ = try runtime.runNow(second, 1, testBinding(), redaction, tasks.effects());
+    _ = try testRunNow(&runtime, first, 1, testBinding(), redaction, tasks.effects());
+    _ = try testRunNow(&runtime, second, 1, testBinding(), redaction, tasks.effects());
     tasks.terminal = .{ .outcome = .completed };
     effects.fail_commit_at = effects.commits + 1;
     _ = runtime.reconcileNoFail(testBinding(), redaction, tasks.effects());
@@ -3281,7 +3417,7 @@ test "input continuation observes completion allocation failure even when persis
         defer runtime.deinit();
         const redaction = testRedaction(&effects);
         const id = try runtime.create(testDefinition("source", "source"), testBinding(), redaction);
-        _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+        _ = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
         tasks.terminal = .{ .outcome = .completed };
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = failure_index });
         runtime.allocator = failing.allocator();
@@ -3316,10 +3452,10 @@ test "an invalid plan cannot block a valid plan timer" {
     try std.testing.expect(!runtime.refreshAdmissionNoFail(testBinding(), redaction));
     try std.testing.expectEqual(Health.ready, runtime.store.find(invalid_id).?.health);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(Health.needs_attention, runtime.store.find(invalid_id).?.health);
     try std.testing.expectEqual(@as(?u64, 200), effects.armed_at);
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(usize, 0), runtime.store.find(invalid_id).?.occurrence_count);
     try std.testing.expectEqual(@as(usize, 1), runtime.store.find(valid_id).?.occurrence_count);
     try std.testing.expectEqual(@as(u64, 42), runtime.store.find(valid_id).?.last_occurrence.?.task_id);
@@ -3342,9 +3478,9 @@ test "waiting and held schedules preserve their cursor and later run only their 
         try std.testing.expectEqual(@as(?u64, if (waits) 200 else null), effects.armed_at);
         const commits = effects.commits;
         effects.now = 200;
-        runtime.onTimer(admission.binding(), redaction, tasks.effects());
+        testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
         try std.testing.expectEqual(@as(?u64, if (waits) 260 else null), effects.armed_at);
-        try std.testing.expectError(error.ScheduledTaskBindingWaiting, runtime.runNow(id, 1, admission.binding(), redaction, tasks.effects()));
+        try std.testing.expectError(error.ScheduledTaskBindingWaiting, testRunNow(&runtime, id, 1, admission.binding(), redaction, tasks.effects()));
         try std.testing.expectEqual(commits, effects.commits);
         try std.testing.expectEqual(@as(usize, 0), effects.notifications);
         try std.testing.expectEqual(@as(usize, 0), runtime.store.find(id).?.occurrence_count);
@@ -3353,7 +3489,7 @@ test "waiting and held schedules preserve their cursor and later run only their 
         admission.value = .{ .run = 1 };
         effects.now = 399;
         _ = runtime.refreshAdmissionNoFail(admission.binding(), redaction);
-        runtime.onTimer(admission.binding(), redaction, tasks.effects());
+        testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
         try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
         try std.testing.expectEqual(@as(u64, 380), runtime.store.find(id).?.last_occurrence.?.planned_at_unix_seconds);
         try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
@@ -3372,11 +3508,11 @@ test "a recurring schedule skips a gone model, stays enabled and says so once" {
     const id = try runtime.create(definition, admission.binding(), redaction);
     _ = runtime.setBackgroundAvailable(true, admission.binding(), redaction);
     // A manual run neither records nor moves the plan.
-    try std.testing.expectError(error.ScheduledTaskBindingGone, runtime.runNow(id, 1, admission.binding(), redaction, tasks.effects()));
+    try std.testing.expectError(error.ScheduledTaskBindingGone, testRunNow(&runtime, id, 1, admission.binding(), redaction, tasks.effects()));
     try std.testing.expectEqual(@as(usize, 0), runtime.store.find(id).?.occurrence_count);
     for ([_]u64{ 200, 260 }) |now| {
         effects.now = now;
-        runtime.onTimer(admission.binding(), redaction, tasks.effects());
+        testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
         const item = runtime.store.find(id).?;
         try std.testing.expect(item.enabled and item.health == .ready);
         try std.testing.expectEqual(Occurrence{ .planned_at_unix_seconds = now, .triggered_at_unix_seconds = now, .source = .timer, .result = .skipped, .reason = .execution_changed }, item.last_occurrence.?);
@@ -3387,11 +3523,11 @@ test "a recurring schedule skips a gone model, stays enabled and says so once" {
     }
     admission.value = .{ .run = 1 };
     effects.now = 320;
-    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
     admission.value = .skip;
     effects.now = 380;
-    runtime.onTimer(admission.binding(), redaction, tasks.effects());
+    testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(usize, 2), effects.notifications);
     try std.testing.expectEqual(NotificationKind.model_unavailable, effects.notification_kind.?);
 }
@@ -3414,9 +3550,9 @@ test "a schedule that cannot run as bound stops without spending its run" {
         switch (source) {
             .timer => {
                 effects.now = 200;
-                runtime.onTimer(admission.binding(), redaction, tasks.effects());
+                testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
             },
-            .manual => try std.testing.expectError(error.ScheduledTaskBindingGone, runtime.runNow(id, 1, admission.binding(), redaction, tasks.effects())),
+            .manual => try std.testing.expectError(error.ScheduledTaskBindingGone, testRunNow(&runtime, id, 1, admission.binding(), redaction, tasks.effects())),
         }
         const item = runtime.store.find(id).?;
         try std.testing.expect(!item.enabled);
@@ -3433,7 +3569,7 @@ test "a schedule that cannot run as bound stops without spending its run" {
         edited.recurrence = .{ .once = .{ .at_unix_seconds = 300 } };
         try runtime.update(id, item.epoch, edited, admission.binding(), redaction);
         effects.now = 300;
-        runtime.onTimer(admission.binding(), redaction, tasks.effects());
+        testOnTimer(&runtime, admission.binding(), redaction, tasks.effects());
         try std.testing.expectEqual(@as(u64, 300), runtime.store.find(id).?.last_occurrence.?.planned_at_unix_seconds);
         try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
     };
@@ -3447,15 +3583,15 @@ test "a one-time plan waits for a run still going instead of skipping its only r
     const redaction = testRedaction(&effects);
     const id = try runtime.create(testDefinition("once", "inspect"), testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
-    tasks.active_task_id = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    tasks.active_task_id = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expect(runtime.store.find(id).?.health == .ready and runtime.store.find(id).?.occurrence_count == 1);
     try std.testing.expectEqual(@as(?u64, 260), effects.armed_at);
     try std.testing.expectEqual(@as(usize, 0), effects.notifications);
     tasks.active_task_id = 0;
     effects.now = 260;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 200), runtime.store.find(id).?.last_occurrence.?.planned_at_unix_seconds);
     try std.testing.expectEqual(@as(u64, 44), tasks.next_task_id);
 }
@@ -3473,7 +3609,7 @@ test "running a paused plan by hand reports a binding that cannot run and change
         admission.value = gone;
         effects.now = 300;
         const commits = effects.commits;
-        try std.testing.expectError(error.ScheduledTaskBindingGone, runtime.runNow(id, 2, admission.binding(), redaction, tasks.effects()));
+        try std.testing.expectError(error.ScheduledTaskBindingGone, testRunNow(&runtime, id, 2, admission.binding(), redaction, tasks.effects()));
         try std.testing.expectEqual(Health.paused, runtime.store.find(id).?.health);
         try std.testing.expectEqual(commits, effects.commits);
         try std.testing.expectEqual(@as(usize, 0), effects.notifications);
@@ -3562,10 +3698,10 @@ test "preflight failure isolates one plan across lifecycle wakes and store repla
     const valid = try runtime.create(testDefinition("valid", "inspect"), testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(?u64, 200), effects.armed_at);
     _ = runtime.reconcileNoFail(testBinding(), redaction, tasks.effects());
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
     try std.testing.expectEqual(@as(usize, 1), runtime.store.find(valid).?.occurrence_count);
     try std.testing.expectEqual(@as(usize, 0), runtime.store.find(blocked).?.occurrence_count);
@@ -3573,7 +3709,7 @@ test "preflight failure isolates one plan across lifecycle wakes and store repla
     try std.testing.expectEqual(@as(?u64, 260), effects.armed_at);
     tasks.preflight_blocked_title = null;
     effects.now = 260;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 44), tasks.next_task_id);
 }
 
@@ -3588,7 +3724,7 @@ test "allocation failure before launch never strands a committed claim" {
         const id = try runtime.create(testDefinition("allocation", "inspect"), testBinding(), redaction);
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
         runtime.allocator = failing.allocator();
-        const result = runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+        const result = testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
         runtime.allocator = std.testing.allocator;
         if (result) |_| {} else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
@@ -3599,7 +3735,7 @@ test "allocation failure before launch never strands a committed claim" {
         if (tasks.next_task_id == 42) {
             try std.testing.expectEqual(@as(usize, 0), runtime.store.find(id).?.occurrence_count);
             try std.testing.expectEqual(PersistenceHealth.ready, runtime.persistenceHealth());
-            _ = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+            _ = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
         } else {
             try std.testing.expectEqual(@as(u64, 42), runtime.store.find(id).?.occurrences()[0].task_id);
         }
@@ -3618,13 +3754,13 @@ test "only a confirmed launch rejection rearms the timer for another due schedul
         const second = try runtime.create(testDefinition("second", "inspect"), testBinding(), redaction);
         _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
         effects.now = 200;
-        runtime.onTimer(testBinding(), redaction, tasks.effects());
+        testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
         try std.testing.expectEqual(@as(usize, 0), runtime.store.find(second).?.occurrence_count);
         if (commit == .committed) {
             try std.testing.expectEqual(Health.needs_attention, runtime.store.find(first).?.health);
             try std.testing.expectEqual(@as(?u64, 200), effects.armed_at);
             tasks.rejection = null;
-            runtime.onTimer(testBinding(), redaction, tasks.effects());
+            testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
             try std.testing.expectEqual(@as(u64, 42), runtime.store.find(second).?.last_occurrence.?.task_id);
         } else {
             try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
@@ -3641,7 +3777,7 @@ test "rejected launch notification follows a confirmed Schedule commit" {
         defer runtime.deinit();
         const redaction = testRedaction(&effects);
         const id = try runtime.create(testDefinition("rejected", "inspect"), testBinding(), redaction);
-        try std.testing.expectError(error.QueueFull, runtime.runNow(id, 1, testBinding(), redaction, tasks.effects()));
+        try std.testing.expectError(error.QueueFull, testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects()));
         try std.testing.expectEqual(@as(usize, if (commit == .committed) 1 else 0), effects.notifications);
         if (commit == .committed) try std.testing.expectEqual(@as(u64, 42), effects.notification_task_id);
         try std.testing.expectEqual(@as(u64, 42), runtime.store.find(id).?.occurrences()[0].task_id);
@@ -3655,8 +3791,8 @@ test "same-second manual occurrences reconcile by their actual Task identity" {
     defer runtime.deinit();
     const redaction = testRedaction(&effects);
     const id = try runtime.create(testDefinition("manual", "inspect"), testBinding(), redaction);
-    const first = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
-    const second = try runtime.runNow(id, 1, testBinding(), redaction, tasks.effects());
+    const first = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
+    const second = try testRunNow(&runtime, id, 1, testBinding(), redaction, tasks.effects());
     tasks.terminal = .{ .outcome = .completed };
     tasks.terminal_task_id = first;
     _ = runtime.reconcileNoFail(testBinding(), redaction, tasks.effects());
@@ -3714,11 +3850,11 @@ test "backward wall-clock movement cannot replay a consumed timer occurrence" {
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     effects.now = 100;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
     try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
     try std.testing.expectEqual(@as(?u64, 260), effects.armed_at);
@@ -3760,7 +3896,7 @@ test "restart never replays a launched occurrence after a failed or indeterminat
         };
         _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
         effects.now = 200;
-        runtime.onTimer(testBinding(), redaction, tasks.effects());
+        testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
         try std.testing.expectEqual(@as(u64, 42), runtime.store.find(id).?.occurrences()[0].task_id);
         try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
         runtime.deinit();
@@ -3771,7 +3907,7 @@ test "restart never replays a launched occurrence after a failed or indeterminat
         _ = restored.recoverInterruptedNoFail(redaction);
         _ = restored.setBackgroundAvailable(true, testBinding(), redaction);
         effects.now = 400;
-        restored.onTimer(testBinding(), redaction, tasks.effects());
+        testOnTimer(&restored, testBinding(), redaction, tasks.effects());
         try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
         const occurrence = restored.store.find(id).?.occurrences()[0];
         if (scenario.landed) {
@@ -3809,13 +3945,13 @@ test "late calendar wake selects one latest local occurrence and advances past t
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 1_793_513_400; // Second 01:10, after the first 01:30 has passed.
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try records.expect(0, .@"schedule.occurrence", .info, .{ .schedule_id = id, .source = "timer", .result = "submitted", .late_s = 2400, .missed_points = 1, .task_id = 42 });
     try std.testing.expectEqual(1, records.count);
     const occurrence = runtime.store.find(id).?.occurrences()[0];
     try std.testing.expectEqual(@as(u64, 1_793_511_000), occurrence.planned_at_unix_seconds);
     try std.testing.expectEqual(@as(?u64, 1_793_601_000), effects.armed_at);
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
 }
 
@@ -3847,12 +3983,12 @@ test "title-only edit must not replay a consumed timer occurrence" {
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     tasks.terminal = .{ .outcome = .completed };
     _ = runtime.reconcileNoFail(testBinding(), redaction, tasks.effects());
     definition.title = "after";
     try runtime.update(id, 1, definition, testBinding(), redaction);
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
 }
@@ -3868,14 +4004,14 @@ test "pause and resume after clock rollback must not replay a consumed point" {
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     tasks.terminal = .{ .outcome = .completed };
     _ = runtime.reconcileNoFail(testBinding(), redaction, tasks.effects());
     _ = try runtime.setEnabled(id, 1, false, testBinding(), redaction);
     effects.now = 150;
     _ = try runtime.setEnabled(id, 2, true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
 }
@@ -3890,7 +4026,7 @@ test "consumed one-time schedules stay completed after editing and enabling" {
     const id = try runtime.create(definition, testBinding(), redaction);
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     effects.now = 150;
     definition.title = "renamed";
     try runtime.update(id, 1, definition, testBinding(), redaction);
@@ -3898,7 +4034,7 @@ test "consumed one-time schedules stay completed after editing and enabling" {
     try std.testing.expectEqual(Health.completed, runtime.store.find(id).?.health);
     try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
 }
 
@@ -3915,7 +4051,7 @@ test "calendar edits and resume respect the consumed absolute boundary" {
     try std.testing.expectEqual(@as(u64, 1), try runtime.epoch(id));
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     definition.title = "renamed";
     try runtime.update(id, 1, definition, testBinding(), redaction);
     try std.testing.expectEqual(@as(?u64, 86600), effects.armed_at);
@@ -3924,7 +4060,7 @@ test "calendar edits and resume respect the consumed absolute boundary" {
     _ = try runtime.setEnabled(id, 3, true, testBinding(), redaction);
     try std.testing.expectEqual(@as(?u64, 86600), effects.armed_at);
     effects.now = 200;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(u64, 43), tasks.next_task_id);
     // An explicit rule change also cannot reuse an already consumed identity.
     definition.recurrence = .{ .interval = .{ .start_at_unix_seconds = 199, .every_seconds = 60 } };
@@ -3947,7 +4083,7 @@ test "multiple weekdays admit only the latest due occurrence and keep the consum
     _ = runtime.setBackgroundAvailable(true, testBinding(), redaction);
     try std.testing.expectEqual(@as(?u64, 1793692800), effects.armed_at);
     effects.now = 1793952000;
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     const item = runtime.store.find(id).?;
     try std.testing.expectEqual(@as(usize, 1), item.occurrence_count);
     try std.testing.expectEqual(@as(?u64, 1793865600), item.last_timer_planned_at_unix_seconds);
@@ -3958,6 +4094,6 @@ test "multiple weekdays admit only the latest due occurrence and keep the consum
     effects.now = 1793692800;
     _ = try runtime.setEnabled(id, 2, true, testBinding(), redaction);
     try std.testing.expectEqual(@as(?u64, 1794297600), runtime.store.find(id).?.next_run_at_unix_seconds);
-    runtime.onTimer(testBinding(), redaction, tasks.effects());
+    testOnTimer(&runtime, testBinding(), redaction, tasks.effects());
     try std.testing.expectEqual(@as(usize, 1), runtime.store.find(id).?.occurrence_count);
 }

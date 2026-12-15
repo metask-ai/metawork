@@ -1370,6 +1370,59 @@ test "Schedule decoder rejects cursors outside the saved recurrence" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Decode.check, .{bytes});
 }
 
+// What a definition on disk that Product Control never writes comes back as
+// (PR 5, S10): restore applies the Store's rule within Control's limits, so
+// an overlong title or instruction, or a title with a control character,
+// leaves the whole store for the explicit recovery any other invalid entry
+// takes. White space around the text is left as it was written.
+test "Product ownership: a restored definition Control never writes (S10 table)" {
+    const long_title = "t" ** 600;
+    const long_input = "i" ** 100;
+    const rows = [_]struct { title: []const u8, input: []const u8, restored: bool, wire_title: ?[]const u8 = null }{
+        .{ .title = long_title, .input = "inspect", .restored = false },
+        // Written with a stand-in, then the file says what the stand-in hid.
+        .{ .title = "Bell?", .input = "inspect", .restored = false, .wire_title = "Bell\\u0007" },
+        .{ .title = "trimmed", .input = long_input, .restored = false },
+        .{ .title = "  padded  ", .input = "inspect", .restored = true },
+        .{ .title = "trimmed", .input = "  inspect\n", .restored = true },
+    };
+    const limits: scheduled.Limits = .{ .max_items = 1, .max_projection_bytes = 8192, .max_title_bytes = 512, .max_input_bytes = 64 };
+    for (rows) |row| {
+        var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 });
+        defer store.deinit();
+        // As a hand-edited file would hold it: restored, not created.
+        const id: u64 = 1;
+        try store.restoreItem(.{
+            .id = id,
+            .epoch = 1,
+            .definition = .{
+                .title = row.title,
+                .binding = .{ .model_ref = .{ .source_id = "metask:test", .model_id = "model" }, .source_generation = 1, .protocol = .anthropic_messages },
+                .permission_profile = .approval_required,
+                .input = row.input,
+                .recurrence = .{ .once = .{ .at_unix_seconds = 200 } },
+            },
+            .enabled = true,
+            .health = .ready,
+            .failure_reason = null,
+            .next_run_at_unix_seconds = 200,
+            .occurrences = &.{},
+        });
+        var output: [max_store_bytes]u8 = undefined;
+        const encoded = try encode(&output, &store);
+        const bytes = if (row.wire_title) |wire| try std.mem.replaceOwned(u8, std.testing.allocator, encoded, row.title, wire) else try std.testing.allocator.dupe(u8, encoded);
+        defer std.testing.allocator.free(bytes);
+        if (!row.restored) {
+            try std.testing.expectError(error.ScheduledTaskStoreCorrupt, decode(std.testing.allocator, bytes, limits));
+            continue;
+        }
+        var restored = try decode(std.testing.allocator, bytes, limits);
+        defer restored.deinit();
+        try std.testing.expectEqualStrings(row.title, restored.find(id).?.title);
+        try std.testing.expectEqualStrings(row.input, restored.find(id).?.input.borrowed());
+    }
+}
+
 test "calendar definition and cursor round trip without changing fixed interval semantics" {
     var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 });
     defer store.deinit();

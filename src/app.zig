@@ -2694,21 +2694,21 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
             const self: *@This() = @ptrCast(@alignCast(raw));
             return .{ .server_id = "waiting-grant", .expires_at_unix_ms = 0, .runtime_loaded = self.loaded };
         }
-        fn begin(raw: *anyopaque, _: []const u8) anyerror!mcp.McpOauthRefreshBeginOutcome {
+        fn begin(raw: *anyopaque, _: []const u8) control_ports.McpManagementError!mcp.McpOauthRefreshBeginOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.maintenances += 1;
             // Reject before any effect. The next due grant still competes
             // with candidates after the ordinary retry floor.
             return .rejected;
         }
-        fn complete(_: *anyopaque, _: mcp_configuration.CompleteRefreshInput, _: mcp.McpOauthRuntimeCommit) anyerror!mcp_configuration.ManagementOutcome {
-            return error.UnexpectedCall;
+        fn complete(_: *anyopaque, _: mcp_configuration.CompleteRefreshInput, _: mcp.McpOauthRuntimeCommit) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
+            return error.InvalidMutation;
         }
-        fn reauth(_: *anyopaque, _: mcp.McpRuntimeAuthorizationFailure) anyerror!mcp.McpRuntimeAuthorizationFailureOutcome {
-            return error.UnexpectedCall;
+        fn reauth(_: *anyopaque, _: mcp.McpRuntimeAuthorizationFailure) control_ports.McpManagementError!mcp.McpRuntimeAuthorizationFailureOutcome {
+            return error.InvalidMutation;
         }
-        fn oauthClear(_: *anyopaque, _: []const u8) anyerror!mcp_configuration.ManagementOutcome {
-            return error.UnexpectedCall;
+        fn oauthClear(_: *anyopaque, _: []const u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
+            return error.InvalidMutation;
         }
         fn waitForApply(composition: *App) !void {
             const pending = composition.mcp_management.?.configuration_apply_job.?;
@@ -2721,7 +2721,7 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
         fn waiting(_: *anyopaque) ?mcp_configuration.ManagementInspection {
             return .{ .health = .ready, .desired_generation = 3, .runtime_alignment = .current, .server_count = 3, .authorization_recovery_pending = true };
         }
-        fn noStep(_: *anyopaque, _: u64, _: mcp_configuration.RuntimeApplyIntent) anyerror!?mcp_configuration.RuntimeApplyStep {
+        fn noStep(_: *anyopaque, _: u64, _: mcp_configuration.RuntimeApplyIntent) control_ports.McpManagementError!?mcp_configuration.RuntimeApplyStep {
             return null;
         }
     };

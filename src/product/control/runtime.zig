@@ -13,6 +13,8 @@ const history_writer = @import("history_writer.zig");
 const task_driver = @import("task_driver.zig");
 const lifecycle_sync = @import("lifecycle.zig");
 const snapshot_view = @import("snapshot.zig");
+const schedule_bridge = @import("schedule_bridge.zig");
+const coordinator_ports = @import("coordinator_ports.zig");
 pub const HandoffAction = handoff.Action;
 pub const HandoffSource = struct { binding: u64, account: []const u8, referenced: []const u8, canonical: []const u8 };
 const lifecycle = @import("metawork_agent_contract");
@@ -534,6 +536,69 @@ test "Product ownership: a Task's binding plan by Models and renewal facts is pi
         try std.testing.expectEqual(row.situation == .renewal_refused, task.runtime.credential_update_failed);
         try std.testing.expectEqual(row.situation == .renewal_deferred, task.runtime.credential_renewal_deferred);
     }
+}
+
+// The same rows for a scheduled occurrence's start (PR 5, S10): Control
+// resolves only the candidate the plan asks for, and Task's
+// `startOccurrence` decides the plan and the renewal as `prepareTaskBinding`
+// does for a compaction. The fixture Task is interactive, so a start whose
+// binding goes through ends at the occurrence's own check (`InvalidInput`).
+test "Product ownership: a scheduled occurrence's start takes the binding plan as a compaction does (S10)" {
+    for (binding_plan_dispositions.rows) |row| {
+        errdefer std.debug.print("binding plan row {s}\n", .{@tagName(row.situation)});
+        var control = try testRuntime();
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        _ = try control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model"));
+        task.runtime.execution().?.model_intent_revision = task.durable.model_intent.?.revision;
+        var account: TestAccount = .{ .value = TestAccount.available(17) };
+        switch (row.situation) {
+            .unchanged => {},
+            .renewal_refused, .renewal_deferred, .renewal_unrelated => control.setAccountAuthorization(account.query()),
+            .protocol_changed => {
+                const principal = control.modelsView().providers[0].principal_ref;
+                const owned = try std.testing.allocator.dupe(u8, principal);
+                defer std.testing.allocator.free(owned);
+                try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, owned, binding_plan_dispositions.responses_catalog));
+            },
+            .model_removed => try TestSupport.replaceMetaskCatalog(&control, &.{.{ .id = "fixture-model-2", .display_name = "Second" }}, "fixture-model-2"),
+        }
+        switch (row.situation) {
+            .renewal_deferred => task.runtime.active_operation = .{ .compact = 1 },
+            .renewal_unrelated => task.runtime.close_requested = true,
+            else => {},
+        }
+        defer {
+            task.runtime.active_operation = .none;
+            task.runtime.close_requested = false;
+        }
+        const started = startFixtureOccurrence(&control);
+        switch (row.prepared) {
+            .plan => try std.testing.expectError(error.InvalidInput, started),
+            .refused => |err| try std.testing.expectError(err, started),
+        }
+        try std.testing.expectEqual(row.situation == .renewal_refused, task.runtime.credential_update_failed);
+        try std.testing.expectEqual(row.situation == .renewal_deferred, task.runtime.credential_renewal_deferred);
+    }
+}
+
+/// The fixture Task 3's occurrence start as the scheduled launch makes it,
+/// from the binding on: the candidate Control resolves, then Task's command.
+fn startFixtureOccurrence(control: *Runtime) Error!void {
+    var binding = try schedule_bridge.gatherOccurrenceBinding(control, 3);
+    defer binding.deinit();
+    var run = try control.task_runtime.startOccurrence(
+        3,
+        control.task_runtime.taskBindingEpoch(3).?,
+        "Occurrence",
+        control.limits.max_task_title_bytes,
+        .{ .text = "Check status" },
+        .timer,
+        binding.forTask(),
+        .{ .context = control, .manual = false, .recent_order = 0, .apply_fn = Runtime.ignoreTaskWorkspaceOrder, .rollback_fn = Runtime.ignoreTaskWorkspaceOrder },
+        control.taskRuntimeOperationEffects(),
+    );
+    run.rollback();
 }
 
 // What a Scheduled Task's binding is admitted to as Models' facts about its
@@ -1123,7 +1188,7 @@ const ui_record_snapshot_overhead: usize = 1024;
 const tool_route_digest_bytes = if (builtin.is_test) task_test_state.tool_route_digest_bytes else 0;
 const ToolState = if (builtin.is_test) task_test_state.ToolState else void;
 const RunPhase = if (builtin.is_test) task_test_state.RunPhase else void;
-const RunOutcome = product_task.RunOutcome;
+pub const RunOutcome = product_task.RunOutcome;
 const CompactPhase = if (builtin.is_test) task_test_state.CompactPhase else void;
 const CompactCause = if (builtin.is_test) task_test_state.CompactCause else void;
 const ActiveOperation = if (builtin.is_test) task_test_state.ActiveOperation else void;
@@ -1146,21 +1211,21 @@ pub const TaskWorkspaceOrderContext = struct {
     preparation: *product_workspace.OrderPreparation,
 };
 
-const PreparedTaskCreate = struct {
+pub const PreparedTaskCreate = struct {
     task: task_runtime.PreparedCreate,
     order: product_workspace.OrderPreparation,
 
-    fn id(self: *const PreparedTaskCreate) u64 {
+    pub fn id(self: *const PreparedTaskCreate) u64 {
         return self.task.id();
     }
 
-    fn complete(self: *PreparedTaskCreate, control: *Runtime) u64 {
+    pub fn complete(self: *PreparedTaskCreate, control: *Runtime) u64 {
         const task_id = self.task.complete();
         if (self.order.isActive()) control.workspace.commitOrder(&self.order);
         return task_id;
     }
 
-    fn rollback(self: *PreparedTaskCreate, control: *Runtime) void {
+    pub fn rollback(self: *PreparedTaskCreate, control: *Runtime) void {
         const task_id = self.id();
         self.task.rollback();
         if (control.mcp) |*mcp| mcp.releaseTaskReference(task_id);
@@ -1174,22 +1239,22 @@ pub const HandoffTransaction = struct {
     workspace: ?u64 = null,
 };
 
-const PreparedAutomaticBinding = struct {
+pub const PreparedAutomaticBinding = struct {
     workspace: product_workspace.PreparedAutomaticWorkspace,
 
-    fn id(self: *const PreparedAutomaticBinding) u64 {
+    pub fn id(self: *const PreparedAutomaticBinding) u64 {
         return self.workspace.id();
     }
 
-    fn facts(self: *const PreparedAutomaticBinding, control: *const Runtime) product_workspace.Facts {
+    pub fn facts(self: *const PreparedAutomaticBinding, control: *const Runtime) product_workspace.Facts {
         return control.workspace.preparedAutomaticFacts(&self.workspace);
     }
 
-    fn complete(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn complete(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.workspace.completeAutomatic(&self.workspace);
     }
 
-    fn rollback(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn rollback(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.unregisterPreparedAutomaticSkillNoFail(self.id());
         _ = control.workspace.rollbackPreparedAutomatic(
             &self.workspace,
@@ -1197,51 +1262,12 @@ const PreparedAutomaticBinding = struct {
         );
     }
 
-    fn abandon(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn abandon(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.unregisterPreparedAutomaticSkillNoFail(self.id());
         control.workspace.abandonPreparedAutomatic(
             &self.workspace,
             control.workspaceStorage(),
         );
-    }
-};
-
-const PreparedScheduledAdmission = struct {
-    control: *Runtime,
-    workspace: PreparedAutomaticBinding,
-    task: PreparedTaskCreate,
-    run: task_runtime.PreparedRun,
-    active: bool = true,
-
-    fn taskId(self: *const PreparedScheduledAdmission) u64 {
-        return self.task.id();
-    }
-
-    fn rollback(self: *PreparedScheduledAdmission) void {
-        std.debug.assert(self.active);
-        self.run.rollback();
-        self.task.rollback(self.control);
-        self.workspace.rollback(self.control);
-        self.active = false;
-    }
-
-    fn abandon(self: *PreparedScheduledAdmission) void {
-        std.debug.assert(self.active);
-        self.run.rollback();
-        self.task.rollback(self.control);
-        self.workspace.abandon(self.control);
-        self.active = false;
-    }
-
-    fn submit(
-        self: *PreparedScheduledAdmission,
-    ) error{ ExecutorShuttingDown, QueueFull }!u64 {
-        std.debug.assert(self.active);
-        const task_id = self.task.complete(self.control);
-        self.workspace.complete(self.control);
-        self.active = false;
-        _ = try self.run.submit();
-        return task_id;
     }
 };
 
@@ -2185,6 +2211,8 @@ pub const Runtime = struct {
         var schedule = try product_schedule.Runtime.init(allocator, .{
             .max_items = limits.max_scheduled_tasks,
             .max_projection_bytes = limits.max_scheduled_task_projection_bytes,
+            .max_title_bytes = limits.max_task_title_bytes,
+            .max_input_bytes = limits.max_user_message_bytes,
         }, .{
             .log_sink = configuration.log_sink,
             .timer = configuration.schedule_timer,
@@ -3840,7 +3868,7 @@ pub const Runtime = struct {
 
     /// A credential Product Control acquires outside the Task protocol:
     /// both halves at once, then a Schedule change is published.
-    fn prepareTaskCredential(self: *Runtime, credential: []const u8) Error!void {
+    pub fn prepareTaskCredential(self: *Runtime, credential: []const u8) Error!void {
         defer self.publishScheduleChangesNoFail();
         try self.registerTaskCredential(credential);
         _ = self.finishLearningCredentials(&.{credential});
@@ -3906,7 +3934,7 @@ pub const Runtime = struct {
 
     /// Models or Account facts changed. Schedule rearms on them and judges
     /// nothing: no observation stops or records a definition.
-    fn publishAdmissionChangesNoFail(self: *Runtime) void {
+    pub fn publishAdmissionChangesNoFail(self: *Runtime) void {
         const authority = self.scheduleAuthority();
         self.publishAdmission(&authority);
     }
@@ -4862,7 +4890,7 @@ pub const Runtime = struct {
     /// A working directory on an unreachable network share therefore holds
     /// this call until the file system answers; see
     /// `product-architecture.md` 2.9.
-    fn prepareRunInstructions(
+    pub fn prepareRunInstructions(
         self: *Runtime,
         task_id: u64,
         workspace: product_workspace.TaskAuthority,
@@ -5280,7 +5308,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn prepareTaskInWorkspaceInternal(
+    pub fn prepareTaskInWorkspaceInternal(
         self: *Runtime,
         workspace_id: u64,
         expected_workspace_epoch: u64,
@@ -5448,74 +5476,6 @@ pub const Runtime = struct {
         automatic.complete(self);
         _ = self.syncInitialAutomaticCatalogsNoFail();
         return task_id;
-    }
-
-    fn prepareScheduledAdmission(
-        self: *Runtime,
-        input: product_schedule.TaskLaunch,
-    ) Error!PreparedScheduledAdmission {
-        if (!self.task_runtime.hasCapacity()) return error.TaskCapacity;
-        if (!self.workspace.automaticCapacityAvailable())
-            return error.WorkspaceCapacity;
-        var automatic = try self.prepareAutomaticWorkspace();
-        var automatic_live = true;
-        errdefer if (automatic_live) automatic.rollback(self);
-        const workspace = automatic.facts(self);
-        // The catalog generation the due-time judgment admitted, under the
-        // Task's own admission.
-        const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true, .schedule);
-        var task_live = true;
-        errdefer if (task_live) task.rollback(self);
-        self.workspace.setAutomaticOwner(workspace.id, task.id());
-        const binding_epoch = self.task_runtime.taskBindingEpoch(task.id()) orelse
-            unreachable;
-        var binding = try self.prepareTaskBinding(task.id());
-        defer binding.deinit();
-        var run_effects = self.taskRuntimeOperationEffects();
-        const image_workspace = try self.workspace.taskRunAuthority(workspace.id, workspace.epoch);
-        var image = self.prepareRunImage(image_workspace);
-        defer if (image) |*value| value.deinit();
-        var delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(image_workspace) else null;
-        defer if (delivery) |*value| value.deinit();
-        run_effects.image_execution = &image;
-        run_effects.file_delivery = &delivery;
-        run_effects.file_readers = self.taskFileReaders(image_workspace.canonical_root);
-        run_effects.model_target = binding.modelTarget();
-        run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
-        // A scheduled Task always runs in its own Automatic Workspace, so only
-        // the global file applies. The occurrence's Run is unattended.
-        var instructions = try self.prepareRunInstructions(task.id(), image_workspace, true);
-        defer instructions.deinit();
-        run_effects.instructions = &instructions;
-        var run = try self.task_runtime.startOccurrence(
-            task.id(),
-            binding_epoch,
-            input.title,
-            self.limits.max_task_title_bytes,
-            .{ .text = input.input },
-            switch (input.source) {
-                .manual => .user,
-                .timer => .timer,
-            },
-            .{
-                .context = self,
-                .manual = false,
-                .recent_order = 0,
-                .apply_fn = ignoreTaskWorkspaceOrder,
-                .rollback_fn = ignoreTaskWorkspaceOrder,
-            },
-            run_effects,
-        );
-        errdefer run.rollback();
-        task_live = false;
-        automatic_live = false;
-        return .{
-            .control = self,
-            .workspace = automatic,
-            .task = task,
-            .run = run,
-        };
     }
 
     /// The Task whose failed Session close blocks capacity, for the Bridge
@@ -6208,7 +6168,7 @@ pub const Runtime = struct {
     }
 
     /// The effort Models remembers for the model a Task's next Run uses.
-    fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
+    pub fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
         return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
     }
@@ -6654,18 +6614,21 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         const authority = self.scheduleAuthority();
-        return self.schedule.runNow(
+        self.schedule.runNow(
             id,
             expected_epoch,
             authority.binding(),
             self.scheduleRedaction(),
             self.scheduleTaskEffects(),
-        ) catch |err| switch (err) {
+        ) catch |err| return switch (err) {
             error.PreviousTaskActive, error.ScheduleAdmissionWaiting => error.TaskBusy,
-            error.ScheduledTaskBindingWaiting => error.ExecutionUnavailable,
-            error.ScheduledTaskBindingGone => error.ExecutionGenerationMismatch,
-            else => return @errorCast(err),
+            error.ScheduledTaskBindingWaiting, error.ScheduledTaskPreflightUnavailable => error.ExecutionUnavailable,
+            error.ScheduledTaskBindingGone, error.ScheduledTaskExecutionChanged => error.ExecutionGenerationMismatch,
+            else => |other| other,
         };
+        // Claimed and registered: launched now that Schedule's call has
+        // returned.
+        return schedule_bridge.launchPendingOccurrence(self, &authority);
     }
 
     pub fn onScheduledTaskTimer(self: *Runtime) void {
@@ -7239,7 +7202,7 @@ pub const Runtime = struct {
         changed = self.sanitizeMcpInstallation(null) or changed;
         return runtime.syncInitialHealth() or changed;
     }
-    fn publishMcpRuntimeChanges(self: *Runtime) void {
+    pub fn publishMcpRuntimeChanges(self: *Runtime) void {
         const runtime = if (self.mcp) |*value| value else return;
         if (runtime.takeChanged()) self.bumpRevision();
     }
@@ -7251,7 +7214,7 @@ pub const Runtime = struct {
         return .{ .id = pending.id, .task_id = pending.task_id, .run_id = pending.run_id, .json = pending.json };
     }
 
-    pub fn startMcpInstallation(self: *Runtime, id: u64, existing: ?[]const u8) Error!mcp_configuration.CreateResult {
+    pub fn startMcpInstallation(self: *Runtime, id: u64, existing: ?[]const u8) control_ports.McpManagementError!mcp_configuration.CreateResult {
         self.reconcileMcpInstallation(null);
         const runtime = if (self.mcp) |*value| value else return .{ .outcome = .rejected };
         if (runtime.hasRefreshJob()) return error.McpManagementBusy;
@@ -7260,7 +7223,7 @@ pub const Runtime = struct {
         var parsed = lifecycle.parseMcpInstallRequest(self.allocator, pending.json) catch return .{ .outcome = .rejected };
         defer parsed.deinit();
         defer self.publishMcpRuntimeChanges();
-        return runtime.startPendingInstallation(id, parsed.parsed.value, existing) catch |err| return @errorCast(err);
+        return runtime.startPendingInstallation(id, parsed.parsed.value, existing) catch |err| return err;
     }
 
     pub fn observeMcpInstallation(self: *Runtime, id: ?[]const u8) ?control_ports.McpInstallObservation {
@@ -7270,18 +7233,18 @@ pub const Runtime = struct {
         return observed;
     }
 
-    pub fn updateMcpInstallation(self: *Runtime, generation: u64, input: mcp_configuration.InstallationUpdate) Error!mcp_configuration.ManagementOutcome {
+    pub fn updateMcpInstallation(self: *Runtime, generation: u64, input: mcp_configuration.InstallationUpdate) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateInstallation(generation, input) catch |err| return @errorCast(err);
+        return runtime.updateInstallation(generation, input) catch |err| return err;
     }
-    pub fn captureMcpInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) Error!mcp_configuration.ManagementOutcome {
+    pub fn captureMcpInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         defer std.crypto.secureZero(u8, secret);
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureInstallationCredential(generation, server_id, name, manual, secret) catch |err| return @errorCast(err);
+        return runtime.captureInstallationCredential(generation, server_id, name, manual, secret) catch |err| return err;
     }
-    pub fn replaceMcpInstallation(self: *Runtime, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) Error!mcp_configuration.ManagementOutcome {
+    pub fn replaceMcpInstallation(self: *Runtime, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const observed = self.observeMcpInstallation(id) orelse return .rejected;
         if (!observed.source_available or observed.revision != revision or observed.generation != generation or !observed.can_replace)
             return .rejected;
@@ -7292,15 +7255,15 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn finishMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64, elapsed: u32) Error!mcp_configuration.ManagementOutcome {
+    pub fn finishMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64, elapsed: u32) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.finishInstallation(server_id, revision, elapsed) catch |err| return @errorCast(err);
+        return runtime.finishInstallation(server_id, revision, elapsed) catch |err| return err;
     }
-    pub fn cancelMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64) Error!mcp_configuration.ManagementOutcome {
+    pub fn cancelMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.cancelInstallation(server_id, revision) catch |err| return @errorCast(err);
+        return runtime.cancelInstallation(server_id, revision) catch |err| return err;
     }
 
     pub fn inspectMcpDesiredConfiguration(
@@ -7316,7 +7279,7 @@ pub const Runtime = struct {
         self: *const Runtime,
         expected_generation: u64,
         output: []u8,
-    ) Error![]const u8 {
+    ) control_ports.McpManagementError![]const u8 {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.writeDesiredConfiguration(expected_generation, output) catch |err|
             return @errorCast(err);
@@ -7325,17 +7288,17 @@ pub const Runtime = struct {
     pub fn beginMcpConnectionTest(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!void {
+    ) control_ports.McpManagementError!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
-        _ = runtime.beginConnectionTest(server_id) catch |err| return @errorCast(err);
+        _ = runtime.beginConnectionTest(server_id) catch |err| return err;
         self.bumpRevision();
     }
 
     pub fn beginMcpConfigurationApply(
         self: *Runtime,
         expected_generation: u64,
-    ) Error!void {
+    ) control_ports.McpManagementError!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         _ = runtime.beginConfigurationApply(expected_generation) catch |err|
@@ -7343,7 +7306,7 @@ pub const Runtime = struct {
         self.bumpRevision();
     }
 
-    pub fn prepareMcpConfigurationStep(self: *Runtime, generation: u64, intent: mcp_configuration.RuntimeApplyIntent) Error!?mcp_configuration.RuntimeApplyStep {
+    pub fn prepareMcpConfigurationStep(self: *Runtime, generation: u64, intent: mcp_configuration.RuntimeApplyIntent) control_ports.McpManagementError!?mcp_configuration.RuntimeApplyStep {
         const mcp = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         defer self.publishMcpRuntimeChanges();
         return mcp.prepareConfigurationStep(generation, intent);
@@ -7352,16 +7315,16 @@ pub const Runtime = struct {
     /// Installs the exact Runtime preparation and authority produced by one
     /// successful declarative AgentCore apply. Every pointer remains owned by
     /// the caller when the generation no longer matches.
-    pub fn observeMcpProcess(self: *Runtime, observation: mcp_configuration.ProcessObservation) Error!bool {
+    pub fn observeMcpProcess(self: *Runtime, observation: mcp_configuration.ProcessObservation) control_ports.McpManagementError!bool {
         const runtime = if (self.mcp) |*value| value else return false;
-        const changed = runtime.observeProcess(observation) catch |err| return @errorCast(err);
+        const changed = runtime.observeProcess(observation) catch |err| return err;
         if (changed) self.bumpRevision();
         return changed;
     }
 
-    pub fn observeMcpConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) Error!bool {
+    pub fn observeMcpConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) control_ports.McpManagementError!bool {
         const runtime = if (self.mcp) |*value| value else return false;
-        const changed = runtime.observeConnectionLoss(server_id, source) catch |err| return @errorCast(err);
+        const changed = runtime.observeConnectionLoss(server_id, source) catch |err| return err;
         if (changed) self.bumpRevision();
         return changed;
     }
@@ -7431,35 +7394,22 @@ pub const Runtime = struct {
     pub fn requireMcpOauthReauthorization(
         self: *Runtime,
         failure: McpRuntimeAuthorizationFailure,
-    ) Error!McpRuntimeAuthorizationFailureOutcome {
+    ) control_ports.McpManagementError!McpRuntimeAuthorizationFailureOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.requireOauthReauthorization(failure) catch |err| return @errorCast(err);
+        return runtime.requireOauthReauthorization(failure) catch |err| return err;
     }
 
     pub fn beginMcpAuthorization(
         self: *Runtime,
         expected_generation: u64,
         server_id: []const u8,
-    ) Error!?McpAuthorizationStart {
+    ) control_ports.McpManagementError!?McpAuthorizationStart {
         if (self.shutting_down) return null;
         const runtime = if (self.mcp) |*value| value else return null;
         if (!runtime.canBeginAuthorization(expected_generation, server_id)) return null;
-        var entropy: [16]u8 = undefined;
-        std.Io.randomSecure(self.io, &entropy) catch return null;
-        const hex = std.fmt.bytesToHex(entropy, .lower);
-        var operation_storage: [25]u8 = undefined;
-        const operation_id = std.fmt.bufPrint(
-            &operation_storage,
-            "mcp-auth-{s}",
-            .{hex[0..16]},
-        ) catch unreachable;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginAuthorization(
-            expected_generation,
-            server_id,
-            operation_id,
-        ) catch |err| return @errorCast(err);
+        return runtime.beginAuthorizationOperation(self.io, expected_generation, server_id) catch |err| return err;
     }
 
     pub fn advanceMcpAuthorization(
@@ -7488,7 +7438,7 @@ pub const Runtime = struct {
         expected_generation: u64,
         server_id: []const u8,
         output: []u8,
-    ) ![]const u8 {
+    ) control_ports.McpManagementError![]const u8 {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.writeConnectionApprovalDetails(
             expected_generation,
@@ -7502,7 +7452,7 @@ pub const Runtime = struct {
         expected_generation: u64,
         server_id: []const u8,
         target: McpSecretCaptureTarget,
-    ) !void {
+    ) control_ports.McpManagementError!void {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.validateSecretCapture(
             expected_generation,
@@ -7519,53 +7469,53 @@ pub const Runtime = struct {
     pub fn authorizeMcpOauth(
         self: *Runtime,
         plan: McpOauthAuthorizationPlan,
-    ) Error!McpOauthAuthorizationOutcome {
+    ) control_ports.McpManagementError!McpOauthAuthorizationOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.authorizeOauth(plan) catch |err| return @errorCast(err);
+        return runtime.authorizeOauth(plan) catch |err| return err;
     }
 
     pub fn beginMcpOauthDynamicRegistration(
         self: *Runtime,
         consent: mcp_configuration.OauthConsentInput,
-    ) Error!McpOauthOperationBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthOperationBeginOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthDynamicRegistration(consent) catch |err| return @errorCast(err);
+        return runtime.beginOauthDynamicRegistration(consent) catch |err| return err;
     }
 
     pub fn completeMcpOauthDynamicRegistration(
         self: *Runtime,
         input: mcp_configuration.CompleteDynamicRegistrationInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             if (input.client_secret) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthDynamicRegistration(input) catch |err| return @errorCast(err);
+        return runtime.completeOauthDynamicRegistration(input) catch |err| return err;
     }
 
     pub fn beginMcpOauthCodeExchange(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!McpOauthCodeExchangeBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthCodeExchangeBeginOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthCodeExchange(server_id) catch |err| return @errorCast(err);
+        return runtime.beginOauthCodeExchange(server_id) catch |err| return err;
     }
 
     pub fn completeMcpOauthCodeExchange(
         self: *Runtime,
         input: mcp_configuration.CompleteCodeExchangeInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.access_token);
             if (input.refresh_token) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthCodeExchange(input) catch |err| return @errorCast(err);
+        return runtime.completeOauthCodeExchange(input) catch |err| return err;
     }
 
     /// Borrowed until the next Product MCP mutation. Application stores only
@@ -7578,43 +7528,43 @@ pub const Runtime = struct {
     pub fn beginMcpOauthRefresh(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!McpOauthRefreshBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthRefreshBeginOutcome {
         self.syncLifecycle();
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthRefresh(server_id) catch |err| return @errorCast(err);
+        return runtime.beginOauthRefresh(server_id) catch |err| return err;
     }
 
     pub fn completeMcpOauthRefresh(
         self: *Runtime,
         input: mcp_configuration.CompleteRefreshInput,
         runtime_commit: McpOauthRuntimeCommit,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.access_token);
             if (input.refresh_token) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthRefresh(input, runtime_commit) catch |err| return @errorCast(err);
+        return runtime.completeOauthRefresh(input, runtime_commit) catch |err| return err;
     }
 
     pub fn clearMcpOauthOperation(
         self: *Runtime,
         operation_id: []const u8,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.clearOauthOperation(operation_id) catch |err| return @errorCast(err);
+        return runtime.clearOauthOperation(operation_id) catch |err| return err;
     }
 
     pub fn recoverMcpOauthOperation(
         self: *Runtime,
         operation_id: []const u8,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.recoverOauthOperation(operation_id) catch |err| return @errorCast(err);
+        return runtime.recoverOauthOperation(operation_id) catch |err| return err;
     }
     pub fn prepareMcpHttpDraft(self: *Runtime, expected_generation: u64, display_name: []const u8, endpoint: []const u8) Error!?mcp_configuration.Preparation {
         const input: mcp_configuration.CreateHttpServerInput = .{ .display_name = display_name, .url = endpoint };
@@ -7635,8 +7585,8 @@ pub const Runtime = struct {
         return runtime.prepareHttpDraftCreate(generation, name, endpoint, headers) catch |err| return @errorCast(err);
     }
 
-    fn controlMcpCommitHttpDraft(context: *anyopaque, generation: u64, draft: *mcp_configuration.MutationPreparation) anyerror!mcp_configuration.CreateResult {
-        const self = controlOwner(context);
+    pub fn controlMcpCommitHttpDraft(context: *anyopaque, generation: u64, draft: *mcp_configuration.MutationPreparation) control_ports.McpManagementError!mcp_configuration.CreateResult {
+        const self = coordinator_ports.controlOwner(context);
         const runtime = if (self.mcp) |*value| value else {
             draft.deinit();
             return .{ .outcome = .rejected };
@@ -7685,53 +7635,44 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateHttpConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateHttpConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateHttpConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn updateMcpOauthHttpConnection(
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateOauthHttpConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateOauthHttpConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateOauthHttpConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn updateMcpStdioConnection(
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateStdioConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateStdioConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateStdioConnection(expected_generation, input) catch |err| return err;
     }
 
+    /// Which of a server write's fields are public text is MCP's; which
+    /// texts are credentials is the composition's.
     fn mcpPublicInputContainsSensitive(self: *const Runtime, input: anytype) bool {
-        if (self.containsKnownCredential(input.display_name) or self.containsKnownCredential(input.negotiation)) return true;
-        if (@hasField(@TypeOf(input), "command")) {
-            if (self.containsKnownCredential(input.command)) return true;
-            if (input.cwd) |cwd| if (self.containsKnownCredential(cwd)) return true;
-            for (input.arguments) |value| if (self.containsKnownCredential(value)) return true;
-            for (input.environment_names) |value| if (self.containsKnownCredential(value)) return true;
-        } else {
-            const private_endpoint = if (@hasField(@TypeOf(input), "sensitive_endpoint")) input.sensitive_endpoint else false;
-            if (!private_endpoint and self.containsKnownCredential(input.url)) return true;
-            if (@hasField(@TypeOf(input), "header_names")) {
-                for (input.header_names) |value| if (self.containsKnownCredential(value)) return true;
-            } else switch (input.client) {
-                .pre_registered => |client| if (self.containsKnownCredential(client.client_id) or self.containsKnownCredential(client.token_endpoint_auth_method)) return true,
-                .dynamic_registration => {},
-            }
-        }
-        return false;
+        return mcp_configuration.publicTextContains(input, .{ .context = self, .contains_fn = knownCredentialIn });
+    }
+
+    fn knownCredentialIn(context: *const anyopaque, value: []const u8) bool {
+        const self: *const Runtime = @ptrCast(@alignCast(context));
+        return self.containsKnownCredential(value);
     }
 
     /// Accepts the Host-owned copy of a manually entered secret forwarded by
@@ -7741,13 +7682,13 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.CaptureStaticSecretInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureStaticSecret(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureStaticSecret(expected_generation, input) catch |err| return err;
     }
 
     /// The same owned-copy boundary for a manually entered, pre-registered OAuth
@@ -7756,20 +7697,20 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.CaptureOauthClientSecretInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureOauthClientSecret(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureOauthClientSecret(expected_generation, input) catch |err| return err;
     }
 
-    pub fn captureMcpOauthResource(self: *Runtime, expected_generation: u64, input: mcp_configuration.CaptureOauthResourceInput) Error!mcp_configuration.CaptureOauthResourceResult {
+    pub fn captureMcpOauthResource(self: *Runtime, expected_generation: u64, input: mcp_configuration.CaptureOauthResourceInput) control_ports.McpManagementError!mcp_configuration.CaptureOauthResourceResult {
         defer std.crypto.secureZero(u8, input.resource);
         const runtime = if (self.mcp) |*value| value else return .{ .outcome = .rejected };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureOauthResource(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureOauthResource(expected_generation, input) catch |err| return err;
     }
 
     pub fn renameMcpServer(
@@ -7777,6 +7718,8 @@ pub const Runtime = struct {
         expected_generation: u64,
         input: mcp_configuration.RenameServerInput,
     ) Error!mcp_configuration.ManagementOutcome {
+        // A rename's display name is public text like every other write's.
+        if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
         return runtime.renameServer(expected_generation, input) catch |err| return @errorCast(err);
@@ -7786,10 +7729,10 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.ApproveConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.approveConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.approveConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn setMcpServerEnabled(
@@ -7915,8 +7858,7 @@ pub const Runtime = struct {
             self.task_runtime.retainedTaskCount(),
             permission_profiles_available,
             self.automaticWorkspacesAvailable(),
-            self.schedule.timerEnabled() and schedule_persistence_ready and
-                background_schedule_wake,
+            self.schedule.canRun(),
             schedule_persistence_ready,
             @tagName(self.schedule.persistenceHealth()),
             self.scheduledTaskRecoveryAvailable(),
@@ -8327,14 +8269,14 @@ pub const Runtime = struct {
 
     /// What resolving a model reports: an allocation failure, or the model
     /// is not available now. Every Models error is named.
-    fn resolveError(result: models_aggregate.ResolveError!?models_contract.OwnedSourceCandidate) Error!?models_contract.OwnedSourceCandidate {
+    pub fn resolveError(result: models_aggregate.ResolveError!?models_contract.OwnedSourceCandidate) Error!?models_contract.OwnedSourceCandidate {
         return result catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidProvider, error.CredentialStoreUnavailable, error.ProtocolChanged => error.ExecutionUnavailable,
         };
     }
 
-    fn taskModelIntentAuthority(self: *Runtime, task_id: u64) ?task_runtime.ModelIntentAuthority {
+    pub fn taskModelIntentAuthority(self: *Runtime, task_id: u64) ?task_runtime.ModelIntentAuthority {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
         const intent = facts.intent orelse return null;
         // Metask use requires a current Account authorization.
@@ -8360,16 +8302,16 @@ pub const Runtime = struct {
         plan: task_runtime.Runtime.BindingPlan,
         candidate: ?models_contract.OwnedSourceCandidate = null,
 
-        fn deinit(self: *PreparedBinding) void {
+        pub fn deinit(self: *PreparedBinding) void {
             if (self.candidate) |*value| value.deinit();
         }
 
-        fn modelTarget(self: *const PreparedBinding) ?models_contract.SourceCandidateInput {
+        pub fn modelTarget(self: *const PreparedBinding) ?models_contract.SourceCandidateInput {
             return if (self.candidate) |*value| value.input() else null;
         }
     };
 
-    fn prepareTaskBinding(self: *Runtime, task_id: u64) Error!PreparedBinding {
+    pub fn prepareTaskBinding(self: *Runtime, task_id: u64) Error!PreparedBinding {
         const plan = self.taskBindingPlan(task_id, self.metaskUse());
         switch (plan) {
             .blocked => |reason| return switch (reason) {
@@ -8462,7 +8404,7 @@ pub const Runtime = struct {
 
     /// A submitted choice exactly as Models has it now; the generations are
     /// Models' to judge, the shape of the request is Control's.
-    fn exactSelection(self: *Runtime, selection: NewTaskModelSelectionInput) ?models_aggregate.Present {
+    pub fn exactSelection(self: *Runtime, selection: NewTaskModelSelectionInput) ?models_aggregate.Present {
         if (!selection.target.valid()) return null;
         return self.custom_providers.exact(selection.target, selection.expected_source_generation, selection.expected_catalog_generation);
     }
@@ -8477,270 +8419,26 @@ pub const Runtime = struct {
             return error.ExecutionUnavailable;
     }
 
-    /// One Account sample for one Schedule call: every definition it judges,
-    /// the timer it arms and the projection it writes see the same
-    /// authorization. A run then meets the Task's own admission, which reads
-    /// the Account again.
-    pub const ScheduleAuthority = struct {
-        control: *Runtime,
-        use: ?account_contract.Authorization.Use,
-
-        pub fn binding(self: *const ScheduleAuthority) product_schedule.ExecutionBinding {
-            return .{
-                .available = !self.control.shutting_down and self.control.skill.identitySourceTrusted(),
-                .automatic_workspace_available = self.control.automaticWorkspacesAvailable(),
-                .context = self,
-                .admit_fn = admit,
-            };
-        }
-
-        fn admit(context: ?*const anyopaque, binding_value: product_schedule.ModelBinding) product_schedule.Admission {
-            const self: *const ScheduleAuthority = @ptrCast(@alignCast(context.?));
-            return self.control.scheduleAdmission(self.use, binding_value);
-        }
-    };
+    pub const ScheduleAuthority = schedule_bridge.ScheduleAuthority;
 
     pub fn scheduleAuthority(self: *Runtime) ScheduleAuthority {
-        return .{ .control = self, .use = self.metaskUse() };
+        return schedule_bridge.scheduleAuthority(self);
     }
 
-    /// What one Scheduled Task binding allows now. Reads only `Use`, so the
-    /// Account states behind it are mapped in one place, `Authorization.use`.
-    fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Use, binding: product_schedule.ModelBinding) product_schedule.Admission {
-        // The one composition of the Account sample and the Models answer for
-        // the account it follows; what it means for a plan is Schedule's.
-        if (std.mem.eql(u8, binding.model_ref.source_id, models_contract.metask_source_id)) {
-            if (self.metaskGate(use)) |gate| switch (gate) {
-                .stop => return .{ .hold = .signed_out },
-                .account_wait => return .wait,
-                // Without a catalog for this account its content says
-                // nothing yet; a renewal leaves the catalog as it is.
-                .catalog_loading, .catalog_failed, .absent => return .catalog_loading,
-                .ready => {},
-            };
-            if (self.shutting_down) return .catalog_loading;
-        }
-        return switch (self.custom_providers.lookup(binding.model_ref, .{ .route = .{ .source_generation = binding.source_generation, .protocol = binding.protocol } })) {
-            .not_ready => .catalog_loading,
-            // Models says whether the source's new identity lasts: then the
-            // plan stops; otherwise it holds for the bound one to return.
-            .source_changed => if (models_aggregate.Runtime.sourceChangeLasts(binding.model_ref)) .stop else .{ .hold = .other_account },
-            // Gone, or now on another wire dialect.
-            .missing => .skip,
-            .present => |found| .{ .run = found.catalog_generation },
-        };
-    }
-
-    /// The launch resolves what the due-time judgment admitted, without
-    /// judging again.
-    fn validateScheduledLaunch(self: *Runtime, input: product_schedule.TaskLaunch) Error!void {
-        var candidate = (self.custom_providers.resolveRoute(input.model_ref, .{ .source_generation = input.source_generation, .protocol = input.protocol }, input.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ProtocolChanged => return error.ExecutionGenerationMismatch,
-            error.InvalidProvider, error.CredentialStoreUnavailable => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
-        defer candidate.deinit();
+    pub fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Use, binding: product_schedule.ModelBinding) product_schedule.Admission {
+        return schedule_bridge.scheduleAdmission(self, use, binding);
     }
 
     pub fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
-        return .{
-            .context = self,
-            .has_active_fn = scheduleTaskHasActive,
-            .preflight_fn = scheduleTaskPreflight,
-            .launch_fn = scheduleTaskLaunch,
-            .observe_fn = scheduleTaskObservation,
-            .unattended_run_fn = scheduleTaskUnattendedRun,
-            .awaiting_approval_fn = scheduleTaskAwaitingApproval,
-            .waiting_on_user_fn = scheduleTaskWaitingOnUser,
-            .successor_due_fn = scheduleTaskSuccessorDue,
-        };
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskUnattendedRun(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.unattendedRunActive(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskAwaitingApproval(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.awaitingUnattendedApproval(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskWaitingOnUser(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.unattendedWaitingOnUser(task_id);
-    }
-
-    /// Called inside Schedule's trigger transaction: it registers the fact
-    /// and wakes the composition, and never changes the Task here. Task
-    /// takes it in the next lifecycle pass. A registration lost to memory
-    /// pressure comes again with Schedule's next retry.
-    // guard: owner-callback
-    fn scheduleTaskSuccessorDue(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (std.mem.indexOfScalar(u64, self.successor_due_tasks.items, task_id) == null)
-            self.successor_due_tasks.append(self.allocator, task_id) catch return;
-        _ = self.change_notifier.notify();
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskHasActive(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.taskHasActiveOperation(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskPreflight(context: *anyopaque, input: product_schedule.TaskLaunch) product_schedule.TaskPreflight {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.history_writer.requiredBlocked()) return .wait;
-        if (self.shutting_down or !self.skill.identitySourceTrusted()) return .{ .retry = error.ExecutionUnavailable };
-        self.validateScheduledLaunch(input) catch |err| return switch (err) {
-            error.ExecutionUnavailable, error.ExecutionInUse, error.ExecutionGenerationMismatch => .{ .retry = err },
-            else => .{ .rejected = err },
-        };
-        return .ready;
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskLaunch(
-        context: *anyopaque,
-        input: product_schedule.TaskLaunch,
-    ) product_schedule.TaskLaunchOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        // The same main-thread occurrence already resolved its exact Models
-        // authority in preflight, before Schedule committed its claim.
-        var prepared = self.prepareScheduledAdmission(input) catch |err| return .{ .rejected = .{
-            .cause = err,
-            .reason = scheduledFailure(err),
-            .task_id = 0,
-        } };
-        const task_id = prepared.taskId();
-        switch (self.commitPreparedScheduleCandidate()) {
-            .committed => {},
-            .failed => {
-                prepared.rollback();
-                return .{ .rejected = .{
-                    .cause = error.TaskPersistenceFailed,
-                    .reason = .task_start_failed,
-                    .task_id = 0,
-                } };
-            },
-            .outcome_unknown => {
-                // The canonical replace may already reference this automatic
-                // directory. Roll back only the in-memory candidate and
-                // preserve the physical root until recovery proves its fate.
-                prepared.abandon();
-                return .{ .rejected = .{
-                    .cause = error.TaskPersistenceOutcomeUnknown,
-                    .reason = .task_start_failed,
-                    .task_id = 0,
-                } };
-            },
-        }
-        _ = prepared.submit() catch |err| {
-            self.history_writer.commitProjection();
-            self.bumpRevision();
-            return .{ .rejected = .{
-                .cause = err,
-                .reason = scheduledFailure(err),
-                .task_id = task_id,
-            } };
-        };
-        self.bumpRevision();
-        return .{ .submitted = task_id };
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskObservation(
-        context: *anyopaque,
-        task_id: u64,
-    ) product_schedule.TaskObservation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (!self.task_runtime.taskExists(task_id)) return .unavailable;
-        const terminal = self.task_runtime.initialRunTerminalSummary(task_id) orelse
-            return .pending;
-        return .{ .terminal = .{
-            .outcome = scheduledTaskOutcome(terminal.outcome),
-            .cause = if (terminal.cause) |cause| scheduledTaskCause(cause) else null,
-            .unapproved_steps = terminal.unapproved_steps,
-        } };
+        return schedule_bridge.scheduleTaskEffects(self);
     }
 
     pub fn scheduleRedaction(self: *Runtime) product_schedule.Redaction {
-        return .{
-            .context = self,
-            .redact_fn = redactScheduleProjection,
-            .contains_fn = scheduleProjectionContainsCredential,
-        };
+        return schedule_bridge.scheduleRedaction(self);
     }
 
-    fn redactScheduleProjection(
-        context: *anyopaque,
-        projection: product_schedule.MutableProjection,
-        additional_credential: []const u8,
-    ) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        var changed = false;
-        const title_changed = self.redactWithKnownCredentialsNoFail(projection.title);
-        const model_changed = self.redactWithKnownCredentialsNoFail(projection.binding_model);
-        const input_changed = self.redactWithKnownCredentialsNoFail(projection.input);
-        projection.title_redacted.* = projection.title_redacted.* or title_changed;
-        projection.input_redacted.* = projection.input_redacted.* or input_changed;
-        changed = changed or title_changed or model_changed or input_changed;
-        if (additional_credential.len != 0) {
-            const additional_title_changed = redactFixedWidthNoFail(
-                projection.title,
-                additional_credential,
-            );
-            const additional_model_changed = redactFixedWidthNoFail(
-                projection.binding_model,
-                additional_credential,
-            );
-            const additional_input_changed = redactFixedWidthNoFail(
-                projection.input,
-                additional_credential,
-            );
-            projection.title_redacted.* = projection.title_redacted.* or
-                additional_title_changed;
-            projection.input_redacted.* = projection.input_redacted.* or
-                additional_input_changed;
-            changed = changed or additional_title_changed or
-                additional_model_changed or additional_input_changed;
-        }
-        return changed;
-    }
-
-    fn scheduleProjectionContainsCredential(
-        context: *anyopaque,
-        bytes: []const u8,
-    ) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.containsKnownCredential(bytes);
-    }
-
-    fn scheduledTaskDefinition(
-        self: *Runtime,
-        input: ScheduledTaskDefinitionInput,
-        retained: ?ScheduledTaskBindingInput,
-        id: ?u64,
-    ) Error!product_schedule.Definition {
-        const binding: ScheduledTaskBindingInput = if (input.model_selection) |selection| selected: {
-            const found = self.exactSelection(selection) orelse return error.ModelSelectionChanged;
-            try self.checkMetaskAuthorization(selection.target.source_id);
-            break :selected .{ .model_ref = selection.target, .source_generation = selection.expected_source_generation, .protocol = found.target.protocol };
-        } else retained orelse return error.InvalidScheduledTaskInput;
-        const title = try product_schedule.Definition.normalizedTitle(input.title, self.limits.max_task_title_bytes);
-        if (!self.workspace.automaticRootAvailable()) return error.WorkspaceUnavailable;
-        const recurrence = if (input.local_recurrence) |local| resolved: {
-            if (input.recurrence != null) return error.InvalidSchedule;
-            break :resolved try self.schedule.resolveLocalRecurrence(local, id);
-        } else input.recurrence orelse return error.InvalidSchedule;
-        try recurrence.validate();
-        const instruction = try product_schedule.Definition.normalizedInstruction(input.input, self.limits.max_user_message_bytes);
-        return .{ .title = title, .binding = binding, .permission_profile = scheduledPermissionProfile(input.approval_mode), .input = instruction, .recurrence = recurrence, .timezone = input.timezone };
+    fn scheduledTaskDefinition(self: *Runtime, input: ScheduledTaskDefinitionInput, retained: ?ScheduledTaskBindingInput, id: ?u64) Error!product_schedule.Definition {
+        return schedule_bridge.scheduledTaskDefinition(self, input, retained, id);
     }
 
     pub fn taskPersistenceLimits(self: *const Runtime) task_persistence.Limits {
@@ -9122,14 +8820,6 @@ pub const Runtime = struct {
         };
     }
 
-    fn commitPreparedScheduleCandidate(self: *Runtime) task_runtime.DurableCommit {
-        self.history_writer.commitWith(null, .required) catch |err| return switch (err) {
-            error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
-            else => .failed,
-        };
-        return .committed;
-    }
-
     fn commitTaskRuntimeCheckpoint(
         context: *anyopaque,
         checkpoint_override: ?task_persistence.CheckpointPersistenceOverride,
@@ -9252,7 +8942,7 @@ pub const Runtime = struct {
     }
 
     // guard: owner-callback
-    fn ignoreTaskWorkspaceOrder(_: *anyopaque, _: u64) void {}
+    pub fn ignoreTaskWorkspaceOrder(_: *anyopaque, _: u64) void {}
 
     pub fn ignoredWorkspaceOrder(self: *Runtime) task_runtime.WorkspaceOrderEffect {
         return .{ .context = self, .manual = false, .recent_order = 0, .apply_fn = ignoreTaskWorkspaceOrder, .rollback_fn = ignoreTaskWorkspaceOrder };
@@ -9444,7 +9134,7 @@ pub const Runtime = struct {
 
     const HistoryWritePurpose = history_writer.HistoryWritePurpose;
 
-    fn prepareAutomaticWorkspace(self: *Runtime) Error!PreparedAutomaticBinding {
+    pub fn prepareAutomaticWorkspace(self: *Runtime) Error!PreparedAutomaticBinding {
         const had_root = self.workspace.automaticRootAvailable();
         var preparation = self.workspace.prepareAutomatic(
             "",
@@ -10360,7 +10050,7 @@ pub const Runtime = struct {
         return self.knownCredentialEndAtCodepoint(value, start);
     }
 
-    fn containsKnownCredential(self: *const Runtime, value: []const u8) bool {
+    pub fn containsKnownCredential(self: *const Runtime, value: []const u8) bool {
         if (builtin.is_test and self.assembling_snapshot) @panic("snapshot assembly used live text projection");
         if (self.ownerCredentialQuery(.{ .value = value, .kind = .contains }).matched != 0) return true;
         return self.task_runtime.containsExecutionCredential(value);
@@ -10378,7 +10068,7 @@ pub const Runtime = struct {
         return false;
     }
 
-    fn redactWithKnownCredentialsNoFail(
+    pub fn redactWithKnownCredentialsNoFail(
         self: *const Runtime,
         value: []u8,
     ) bool {
@@ -10582,11 +10272,7 @@ pub const Runtime = struct {
     }
 
     pub fn accountCommitSink(self: *Runtime) control_ports.AccountCommitSink {
-        return .{
-            .context = self,
-            .commit_fn = controlCommitAccountChange,
-            .settle_fn = controlSettleAccountChange,
-        };
+        return coordinator_ports.accountCommitSink(self);
     }
 
     pub fn setAccountAuthorization(self: *Runtime, query: account_contract.AuthorizationQuery) void {
@@ -10673,7 +10359,7 @@ pub const Runtime = struct {
     const MetaskGate = product_task.protocol.MetaskGate;
 
     /// Null only when no Account governs the use.
-    fn metaskGate(self: *Runtime, use: ?account_contract.Authorization.Use) ?MetaskGate {
+    pub fn metaskGate(self: *Runtime, use: ?account_contract.Authorization.Use) ?MetaskGate {
         return switch (use orelse return null) {
             .wait => |epoch| .{ .account_wait = epoch },
             .stop => .stop,
@@ -10686,7 +10372,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn checkMetaskAuthorization(self: *Runtime, provider_id: []const u8) Error!void {
+    pub fn checkMetaskAuthorization(self: *Runtime, provider_id: []const u8) Error!void {
         if (!std.mem.eql(u8, provider_id, models_contract.metask_source_id)) return;
         _ = self.admittedMetaskGeneration(self.metaskUse()) orelse return error.ExecutionUnavailable;
     }
@@ -10732,7 +10418,7 @@ pub const Runtime = struct {
         self.file_delivery_preparation = preparation;
     }
 
-    fn prepareRunImage(self: *Runtime, workspace: product_workspace.TaskAuthority) ?product_task.OwnedImageExecution {
+    pub fn prepareRunImage(self: *Runtime, workspace: product_workspace.TaskAuthority) ?product_task.OwnedImageExecution {
         const preparation = self.image_run_preparation orelse return null;
         var image = preparation.prepare(workspace) orelse return null;
         // Scrub facts written before this newly acquired credential was known.
@@ -10744,96 +10430,23 @@ pub const Runtime = struct {
     }
 
     pub fn modelsManagement(self: *Runtime) control_ports.ModelsManagement {
-        return .{
-            .context = self,
-            .prepare_media_candidate_fn = controlPrepareMediaCandidate,
-            .start_custom_providers_fn = controlStartCustomProviders,
-            .start_custom_providers_unavailable_fn = controlStartCustomProvidersUnavailable,
-            .stop_custom_providers_fn = controlStopCustomProviders,
-            .reset_model_store_fn = controlResetModelStore,
-            .create_custom_provider_fn = controlCreateCustomProvider,
-            .create_builtin_provider_fn = controlCreateBuiltinProvider,
-            .update_builtin_provider_base_url_fn = controlUpdateBuiltinProviderBaseUrl,
-            .replace_custom_provider_credential_fn = controlReplaceCustomProviderCredential,
-            .submit_custom_provider_fn = controlSubmitCustomProvider,
-            .begin_custom_provider_probe_fn = controlBeginCustomProviderProbe,
-            .complete_custom_model_test_fn = controlCompleteCustomModelTest,
-            .follow_metask_principal_fn = controlFollowMetaskPrincipal,
-            .set_metask_catalog_active_fn = controlSetMetaskCatalogActive,
-            .metask_catalog_next_fn = controlMetaskCatalogNext,
-            .metask_catalog_due_fn = controlMetaskCatalogDue,
-            .begin_metask_catalog_request_fn = controlBeginMetaskCatalogRequest,
-            .join_metask_catalog_request_fn = controlJoinMetaskCatalogRequest,
-            .complete_metask_catalog_request_fn = controlCompleteMetaskCatalogRequest,
-            .fail_metask_catalog_request_fn = controlFailMetaskCatalogRequest,
-        };
+        return coordinator_ports.modelsManagement(self);
     }
 
     pub fn agentEventConsumer(self: *Runtime) control_ports.AgentEventConsumer {
-        return .{ .context = self, .drain_fn = controlDrainAgentEvents };
+        return coordinator_ports.agentEventConsumer(self);
     }
 
     pub fn mcpManagementPort(self: *Runtime) control_ports.McpManagementPort {
-        return .{
-            .context = self,
-            .installation_request_fn = controlMcpInstallationRequest,
-            .start_installation_fn = controlMcpStartInstallation,
-            .observe_installation_fn = controlMcpObserveInstallation,
-            .next_installation_retry_candidate_fn = controlMcpNextInstallationRetryCandidate,
-            .update_installation_fn = controlMcpUpdateInstallation,
-            .capture_installation_fn = controlMcpCaptureInstallation,
-            .replace_installation_fn = controlMcpReplaceInstallation,
-            .finish_installation_fn = controlMcpFinishInstallation,
-            .cancel_installation_fn = controlMcpCancelInstallation,
-            .release_installation_fn = controlMcpReleaseInstallation,
-            .observe_process_fn = controlMcpObserveProcess,
-            .observe_connection_loss_fn = controlMcpObserveConnectionLoss,
-            .inspect_fn = controlMcpInspect,
-            .write_desired_fn = controlMcpWriteDesired,
-            .commit_http_draft_fn = controlMcpCommitHttpDraft,
-            .begin_connection_test_fn = controlMcpBeginConnectionTest,
-            .complete_connection_test_fn = controlMcpCompleteConnectionTest,
-            .begin_apply_fn = controlMcpBeginApply,
-            .prepare_apply_fn = controlMcpPrepareApply,
-            .complete_apply_fn = controlMcpCompleteApply,
-            .fail_apply_fn = controlMcpFailApply,
-            .authorization_operation_fn = controlMcpAuthorizationOperation,
-            .begin_authorization_fn = controlMcpBeginAuthorization,
-            .advance_authorization_fn = controlMcpAdvanceAuthorization,
-            .finish_authorization_fn = controlMcpFinishAuthorization,
-            .write_approval_fn = controlMcpWriteApproval,
-            .approve_connection_fn = controlMcpApproveConnection,
-            .validate_secret_capture_fn = controlMcpValidateSecretCapture,
-            .capture_static_secret_fn = controlMcpCaptureStaticSecret,
-            .capture_oauth_client_secret_fn = controlMcpCaptureOauthClientSecret,
-            .capture_oauth_resource_fn = controlMcpCaptureOauthResource,
-            .begin_dynamic_registration_fn = controlMcpBeginDynamicRegistration,
-            .complete_dynamic_registration_fn = controlMcpCompleteDynamicRegistration,
-            .begin_code_exchange_fn = controlMcpBeginCodeExchange,
-            .complete_code_exchange_fn = controlMcpCompleteCodeExchange,
-            .authorize_oauth_fn = controlMcpAuthorizeOauth,
-            .clear_oauth_operation_fn = controlMcpClearOauthOperation,
-            .recover_oauth_operation_fn = controlMcpRecoverOauthOperation,
-        };
+        return coordinator_ports.mcpManagementPort(self);
     }
 
     pub fn mcpOauthPort(self: *Runtime) control_ports.McpOauthPort {
-        return .{
-            .context = self,
-            .next_expiry_fn = controlMcpNextOauthExpiry,
-            .begin_refresh_fn = controlMcpBeginOauthRefresh,
-            .complete_refresh_fn = controlMcpCompleteOauthRefresh,
-            .require_reauthorization_fn = controlMcpRequireReauthorization,
-            .clear_operation_fn = controlMcpClearOauthOperation,
-            .recover_operation_fn = controlMcpRecoverOauthOperation,
-        };
+        return coordinator_ports.mcpOauthPort(self);
     }
 
     pub fn scheduleHost(self: *Runtime) control_ports.ScheduleHost {
-        return .{
-            .context = self,
-            .set_background_available_fn = controlSetScheduleBackgroundAvailable,
-        };
+        return coordinator_ports.scheduleHost(self);
     }
 
     /// A Schedule change from inside another owner's transition (a release
@@ -11671,227 +11284,6 @@ pub const TestSupport = if (builtin.is_test) struct {
     }
 } else struct {};
 
-fn controlOwner(context: *anyopaque) *Runtime {
-    return @ptrCast(@alignCast(context));
-}
-
-fn controlCommitAccountChange(
-    context: *anyopaque,
-    commit: control_ports.AccountCommit,
-) void {
-    controlOwner(context).commitAccountChangeNoFail(commit);
-}
-fn controlSettleAccountChange(context: *anyopaque) void {
-    controlOwner(context).publishAdmissionChangesNoFail();
-}
-fn controlStartCustomProviders(context: *anyopaque, directory: []const u8, vault: models_ports.CredentialVault) anyerror!void {
-    try controlOwner(context).startCustomProviders(directory, vault);
-}
-fn controlStartCustomProvidersUnavailable(context: *anyopaque) void {
-    controlOwner(context).startCustomProvidersUnavailable();
-}
-fn controlStopCustomProviders(context: *anyopaque) void {
-    controlOwner(context).stopCustomProviders();
-}
-fn controlResetModelStore(context: *anyopaque, expected_revision: u64) models_contract.CommandResult {
-    return controlOwner(context).resetModelsStore(expected_revision);
-}
-fn controlPrepareMediaCandidate(context: *anyopaque, kind: models_contract.MediaKind) models_contract.MediaPreparation {
-    return controlOwner(context).custom_providers.prepareMediaCandidate(kind);
-}
-fn controlCreateCustomProvider(context: *anyopaque, secret: []const u8, spec: models_contract.CustomProviderSpec) models_contract.CommandResult {
-    return controlOwner(context).createCustomProviderWithCredential(secret, spec);
-}
-fn controlCreateBuiltinProvider(context: *anyopaque, secret: []const u8, provider_id: models_contract.BuiltinProviderId, base_url: []const u8, initial_model: ?models_contract.CustomModelInput) models_contract.CommandResult {
-    return controlOwner(context).createBuiltinProviderWithCredential(secret, provider_id, base_url, initial_model);
-}
-fn controlUpdateBuiltinProviderBaseUrl(context: *anyopaque, selection: models_contract.CustomProviderSelectionCommand, base_url: []const u8) models_contract.CommandResult {
-    return controlOwner(context).updateBuiltinProviderBaseUrl(selection, base_url);
-}
-fn controlReplaceCustomProviderCredential(context: *anyopaque, secret: []const u8, selection: models_contract.CustomProviderSelectionCommand) models_contract.CommandResult {
-    return controlOwner(context).replaceCustomProviderCredential(secret, selection);
-}
-fn controlSubmitCustomProvider(context: *anyopaque, command: models_contract.CustomProviderCommand) models_contract.CommandResult {
-    return controlOwner(context).submitCustomProviderCommand(command);
-}
-fn controlBeginCustomProviderProbe(context: *anyopaque, command: models_contract.CustomModelTestCommand) models_contract.Preparation {
-    return controlOwner(context).beginCustomProviderProbe(command);
-}
-fn controlCompleteCustomModelTest(context: *anyopaque, command: models_contract.CustomModelTestCommand, succeeded: bool) models_contract.CommandResult {
-    return controlOwner(context).completeCustomModelTest(command, succeeded);
-}
-fn controlFollowMetaskPrincipal(context: *anyopaque, principal_ref: ?[]const u8, generation: u64) models_contract.MetaskFollow {
-    return controlOwner(context).followMetaskPrincipal(principal_ref, generation);
-}
-fn controlSetMetaskCatalogActive(context: *anyopaque, active: bool) void {
-    controlOwner(context).setMetaskCatalogActive(active);
-}
-fn controlMetaskCatalogNext(context: *anyopaque) ?u64 {
-    return controlOwner(context).metaskCatalogNext();
-}
-fn controlMetaskCatalogDue(context: *anyopaque, now_ms: u64) bool {
-    return controlOwner(context).metaskCatalogDue(now_ms);
-}
-fn controlBeginMetaskCatalogRequest(context: *anyopaque, kind: models_contract.CatalogRequestKind, credential: models_contract.CatalogCredential, now_ms: u64) models_contract.CatalogRequestStart {
-    return controlOwner(context).beginMetaskCatalogRequest(kind, credential, now_ms);
-}
-fn controlJoinMetaskCatalogRequest(context: *anyopaque) bool {
-    return controlOwner(context).joinMetaskCatalogRequest();
-}
-fn controlCompleteMetaskCatalogRequest(context: *anyopaque, id: u64, completion: *models_ports.OwnedCatalogCompletion, now_ms: u64) bool {
-    return controlOwner(context).completeMetaskCatalogRequest(id, completion, now_ms);
-}
-fn controlFailMetaskCatalogRequest(context: *anyopaque, id: u64, failure: models_contract.CatalogFailure, now_ms: u64) bool {
-    return controlOwner(context).failMetaskCatalogRequest(id, failure, now_ms);
-}
-fn controlDrainAgentEvents(context: *anyopaque) anyerror!void {
-    return controlOwner(context).drainAgentEvents();
-}
-
-fn controlMcpInstallationRequest(context: *anyopaque) ?control_ports.McpInstallIngress {
-    return controlOwner(context).pendingMcpInstallation();
-}
-fn controlMcpStartInstallation(context: *anyopaque, id: u64, existing: ?[]const u8) !mcp_configuration.CreateResult {
-    return controlOwner(context).startMcpInstallation(id, existing);
-}
-fn controlMcpObserveInstallation(context: *anyopaque, id: ?[]const u8) ?control_ports.McpInstallObservation {
-    return controlOwner(context).observeMcpInstallation(id);
-}
-fn controlMcpNextInstallationRetryCandidate(context: *anyopaque, task_id: u64, index: *usize) !?product_mcp.InstallationRetryCandidate {
-    const self = controlOwner(context);
-    const runtime = if (self.mcp) |*value| value else return null;
-    return runtime.nextInstallationRetryCandidate(task_id, index);
-}
-fn controlMcpUpdateInstallation(context: *anyopaque, generation: u64, input: mcp_configuration.InstallationUpdate) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).updateMcpInstallation(generation, input);
-}
-fn controlMcpCaptureInstallation(context: *anyopaque, generation: u64, id: []const u8, name: []const u8, manual: bool, secret: []u8) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).captureMcpInstallationCredential(generation, id, name, manual, secret);
-}
-fn controlMcpReplaceInstallation(context: *anyopaque, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).replaceMcpInstallation(generation, id, revision, connection);
-}
-fn controlMcpFinishInstallation(context: *anyopaque, id: []const u8, revision: u64, elapsed: u32) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).finishMcpInstallation(id, revision, elapsed);
-}
-fn controlMcpCancelInstallation(context: *anyopaque, id: []const u8, revision: u64) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).cancelMcpInstallation(id, revision);
-}
-fn controlMcpReleaseInstallation(context: *anyopaque, id: u64) void {
-    const owner = controlOwner(context);
-    const runtime = if (owner.mcp) |*value| value else return;
-    const pending = runtime.pendingInstallation() orelse return;
-    if (pending.id != id) return;
-    var exists = false;
-    if (runtime.state.management) |*management| if (management.desiredRegistry()) |registry| for (registry.servers) |server| {
-        if (server.installation) |operation| if (operation.task_id == pending.task_id and operation.run_id == pending.run_id) {
-            exists = true;
-            break;
-        };
-    };
-    _ = runtime.dismissInstallation(owner.io, id, !exists);
-    owner.publishMcpRuntimeChanges();
-}
-
-fn controlMcpInspect(context: *anyopaque) ?mcp_configuration.ManagementInspection {
-    return controlOwner(context).inspectMcpDesiredConfiguration();
-}
-fn controlMcpWriteDesired(context: *anyopaque, generation: u64, output: []u8) anyerror![]const u8 {
-    return controlOwner(context).writeMcpDesiredConfiguration(generation, output);
-}
-fn controlMcpBeginConnectionTest(context: *anyopaque, server_id: []const u8) anyerror!void {
-    return controlOwner(context).beginMcpConnectionTest(server_id);
-}
-fn controlMcpCompleteConnectionTest(context: *anyopaque, server_id: []const u8, outcome: McpConnectionTestOutcome, tools: u32, issues: u32) void {
-    controlOwner(context).completeMcpConnectionTest(server_id, outcome, tools, issues);
-}
-fn controlMcpBeginApply(context: *anyopaque, generation: u64) anyerror!void {
-    return controlOwner(context).beginMcpConfigurationApply(generation);
-}
-fn controlMcpPrepareApply(context: *anyopaque, generation: u64, intent: mcp_configuration.RuntimeApplyIntent) anyerror!?mcp_configuration.RuntimeApplyStep {
-    return controlOwner(context).prepareMcpConfigurationStep(generation, intent);
-}
-fn controlMcpObserveProcess(context: *anyopaque, observation: mcp_configuration.ProcessObservation) !bool {
-    return controlOwner(context).observeMcpProcess(observation);
-}
-fn controlMcpObserveConnectionLoss(context: *anyopaque, server_id: []const u8, source: [32]u8) !bool {
-    return controlOwner(context).observeMcpConnectionLoss(server_id, source);
-}
-fn controlMcpCompleteApply(context: *anyopaque, generation: u64, preparation: *mcp_configuration.Preparation, manifest: *mcp_configuration.RuntimeManifest, activation: ?*lifecycle.McpActivation, selection: ?*lifecycle.McpSelection, activation_failed: bool) bool {
-    return controlOwner(context).completeMcpConfigurationApply(generation, preparation, manifest, activation, selection, activation_failed);
-}
-fn controlMcpFailApply(context: *anyopaque, generation: u64, reason: mcp_configuration.RuntimeApplyFailure) void {
-    controlOwner(context).failMcpConfigurationApply(generation, reason);
-}
-fn controlMcpAuthorizationOperation(context: *anyopaque) ?McpAuthorizationOperationView {
-    return controlOwner(context).mcpAuthorizationOperation();
-}
-fn controlMcpBeginAuthorization(context: *anyopaque, generation: u64, server_id: []const u8) anyerror!?McpAuthorizationStart {
-    return controlOwner(context).beginMcpAuthorization(generation, server_id);
-}
-fn controlMcpAdvanceAuthorization(context: *anyopaque, operation_id: []const u8, phase: McpAuthorizationPhase) bool {
-    return controlOwner(context).advanceMcpAuthorization(operation_id, phase);
-}
-fn controlMcpFinishAuthorization(context: *anyopaque, operation_id: []const u8, failure: ?McpAuthorizationFailure) bool {
-    return controlOwner(context).finishMcpAuthorization(operation_id, failure);
-}
-fn controlMcpWriteApproval(context: *anyopaque, generation: u64, server_id: []const u8, output: []u8) anyerror![]const u8 {
-    return controlOwner(context).writeMcpConnectionApprovalDetails(generation, server_id, output);
-}
-fn controlMcpApproveConnection(context: *anyopaque, generation: u64, input: mcp_configuration.ApproveConnectionInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).approveMcpConnection(generation, input);
-}
-fn controlMcpValidateSecretCapture(context: *anyopaque, generation: u64, server_id: []const u8, target: McpSecretCaptureTarget) anyerror!void {
-    return controlOwner(context).validateMcpSecretCapture(generation, server_id, target);
-}
-fn controlMcpCaptureStaticSecret(context: *anyopaque, generation: u64, input: mcp_configuration.CaptureStaticSecretInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).captureMcpStaticSecret(generation, input);
-}
-fn controlMcpCaptureOauthClientSecret(context: *anyopaque, generation: u64, input: mcp_configuration.CaptureOauthClientSecretInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).captureMcpOauthClientSecret(generation, input);
-}
-fn controlMcpCaptureOauthResource(context: *anyopaque, generation: u64, input: mcp_configuration.CaptureOauthResourceInput) anyerror!mcp_configuration.CaptureOauthResourceResult {
-    return controlOwner(context).captureMcpOauthResource(generation, input);
-}
-fn controlMcpBeginDynamicRegistration(context: *anyopaque, input: mcp_configuration.OauthConsentInput) anyerror!McpOauthOperationBeginOutcome {
-    return controlOwner(context).beginMcpOauthDynamicRegistration(input);
-}
-fn controlMcpCompleteDynamicRegistration(context: *anyopaque, input: mcp_configuration.CompleteDynamicRegistrationInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).completeMcpOauthDynamicRegistration(input);
-}
-fn controlMcpBeginCodeExchange(context: *anyopaque, server_id: []const u8) anyerror!McpOauthCodeExchangeBeginOutcome {
-    return controlOwner(context).beginMcpOauthCodeExchange(server_id);
-}
-fn controlMcpCompleteCodeExchange(context: *anyopaque, input: mcp_configuration.CompleteCodeExchangeInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).completeMcpOauthCodeExchange(input);
-}
-fn controlMcpAuthorizeOauth(context: *anyopaque, plan: McpOauthAuthorizationPlan) anyerror!McpOauthAuthorizationOutcome {
-    return controlOwner(context).authorizeMcpOauth(plan);
-}
-fn controlMcpClearOauthOperation(context: *anyopaque, operation_id: []const u8) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).clearMcpOauthOperation(operation_id);
-}
-fn controlMcpRecoverOauthOperation(context: *anyopaque, operation_id: []const u8) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).recoverMcpOauthOperation(operation_id);
-}
-
-fn controlMcpNextOauthExpiry(context: *anyopaque) ?McpOauthExpiry {
-    return controlOwner(context).nextMcpOauthExpiry();
-}
-fn controlMcpBeginOauthRefresh(context: *anyopaque, server_id: []const u8) anyerror!McpOauthRefreshBeginOutcome {
-    return controlOwner(context).beginMcpOauthRefresh(server_id);
-}
-fn controlMcpCompleteOauthRefresh(context: *anyopaque, input: mcp_configuration.CompleteRefreshInput, commit: McpOauthRuntimeCommit) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).completeMcpOauthRefresh(input, commit);
-}
-fn controlMcpRequireReauthorization(context: *anyopaque, failure: McpRuntimeAuthorizationFailure) anyerror!McpRuntimeAuthorizationFailureOutcome {
-    return controlOwner(context).requireMcpOauthReauthorization(failure);
-}
-
-fn controlSetScheduleBackgroundAvailable(context: *anyopaque, available: bool) void {
-    controlOwner(context).setScheduleBackgroundAvailableNoFail(available);
-}
-
 const cancelPreparedRunOrPanic = taskWorkerCancelPreparedRun;
 const cancelPreparedCompactOrPanic = taskWorkerCancelPreparedCompact;
 fn taskWorkerCancelPreparedRun(
@@ -11942,66 +11334,6 @@ fn commitCompactProductTerminal(
 
 fn noChangeNotification(_: ?*anyopaque) bool {
     return true;
-}
-
-fn scheduledPermissionProfile(
-    mode: ApprovalMode,
-) product_schedule.PermissionProfile {
-    return switch (mode) {
-        .manual => .approval_required,
-        .auto_review => .auto_review,
-        .full_access => .full_access,
-    };
-}
-
-fn taskModeFromSchedule(
-    profile: product_schedule.PermissionProfile,
-) ApprovalMode {
-    return switch (profile) {
-        .approval_required => .manual,
-        .auto_review => .auto_review,
-        .full_access => .full_access,
-    };
-}
-
-fn scheduledTaskOutcome(
-    outcome: RunOutcome,
-) product_schedule.TaskOutcome {
-    return switch (outcome) {
-        .completed => .completed,
-        .stopped => .stopped,
-        .cancelled => .cancelled,
-        .interrupted => .interrupted,
-        .failed => .failed,
-        .dependency_contract_failure => .dependency_contract_failure,
-    };
-}
-
-/// Schedule keeps its own copy of the Task causes; each maps by name, so a
-/// Task cause Schedule does not name fails to compile.
-fn scheduledTaskCause(cause: product_task.RunCause) product_schedule.TaskCause {
-    return switch (cause) {
-        inline else => |tag| @field(product_schedule.TaskCause, @tagName(tag)),
-    };
-}
-
-fn scheduledFailure(err: anyerror) product_schedule.FailureReason {
-    return switch (err) {
-        error.ExecutionGenerationMismatch,
-        => .execution_changed,
-        error.UnknownWorkspace,
-        error.WorkspaceUnavailable,
-        error.WorkspaceRemovalInProgress,
-        => .workspace_unavailable,
-        error.TaskCapacity,
-        error.WorkspaceCapacity,
-        error.RunCapacity,
-        error.CompactCapacity,
-        error.ExecutorShuttingDown,
-        error.QueueFull,
-        => .capacity_reached,
-        else => .task_start_failed,
-    };
 }
 
 fn sameModelRef(
@@ -12218,7 +11550,7 @@ fn redactWorkspaceBytesNoFail(
 }
 
 // guard: owner-callback
-fn redactFixedWidthNoFail(storage: []u8, credential: []const u8) bool {
+pub fn redactFixedWidthNoFail(storage: []u8, credential: []const u8) bool {
     if (credential.len == 0 or storage.len < credential.len) return false;
     var cursor: usize = 0;
     var redacted = false;
@@ -16574,6 +15906,121 @@ test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
         SchedulePersistenceHealth.write_failed,
         control.schedule.persistenceHealth(),
     );
+}
+
+// What a Scheduled Task's definition is checked against on create and
+// update, what is stored for it, and which error a request with several
+// faults reports. Pinned before PR 5 (S10) moves the rule and its limits
+// into Schedule's Store.
+test "Product ownership: a Scheduled Task definition's checks and their order on create and update (S10 table)" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var automatic_tmp = std.testing.tmpDir(.{});
+    defer automatic_tmp.cleanup();
+    var automatic_root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const automatic_root_len = try automatic_tmp.dir.realPath(std.testing.io, &automatic_root_storage);
+    var automatic_root = try product_workspace.AutomaticRoot.open(std.testing.io, std.testing.allocator, automatic_root_storage[0..automatic_root_len]);
+    defer automatic_root.deinit();
+    var clock: TestScheduleClock = .{ .now = 1_000 };
+    const persistence_storage = try std.testing.allocator.alloc(u8, product_schedule.testing.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence: TestSchedulePersistence = .{ .storage = persistence_storage };
+    product_schedule.testing.configure(&control.schedule, clock.timer(), persistence.capability(), .ready);
+    defer product_schedule.testing.configure(&control.schedule, .{}, .{}, .unavailable);
+    const selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control));
+    const long_title = try std.testing.allocator.alloc(u8, control.limits.max_task_title_bytes + 1);
+    defer std.testing.allocator.free(long_title);
+    @memset(long_title, 't');
+    const long_input = try std.testing.allocator.alloc(u8, control.limits.max_user_message_bytes + 1);
+    defer std.testing.allocator.free(long_input);
+    @memset(long_input, 'i');
+    const once: ScheduledTaskRecurrence = .{ .once = .{ .at_unix_seconds = 2_000 } };
+    const too_often: ScheduledTaskRecurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 30 } };
+    const local: ScheduledTaskLocalRecurrence = .{ .timezone = .@"America/New_York", .minute = 540, .frequency = .daily, .days = 0 };
+    const Row = struct {
+        title: []const u8 = "Review",
+        input: []const u8 = "Check status",
+        recurrence: ?ScheduledTaskRecurrence = once,
+        local: ?ScheduledTaskLocalRecurrence = null,
+        selection: bool = true,
+        expect: ?anyerror = null,
+        stored_title: []const u8 = "Review",
+        stored_input: []const u8 = "Check status",
+    };
+    // Without the Automatic Workspace root: the title is checked before the
+    // root, the recurrence and the instruction after it.
+    const rootless = [_]Row{
+        .{ .title = "   ", .expect = error.InvalidTaskTitle },
+        .{ .recurrence = too_often, .expect = error.WorkspaceUnavailable },
+        .{ .input = " ", .expect = error.WorkspaceUnavailable },
+        .{ .selection = false, .title = "   ", .expect = error.InvalidScheduledTaskInput },
+    };
+    const rows = [_]Row{
+        .{ .title = "  Padded title \t", .input = "  Check status\n ", .stored_title = "Padded title" },
+        .{ .input = "line one\x01\nline two", .stored_input = "line one\x01\nline two" },
+        .{ .title = "   ", .expect = error.InvalidTaskTitle },
+        .{ .title = "Bell\x07", .expect = error.InvalidTaskTitle },
+        .{ .title = long_title, .expect = error.InvalidTaskTitle },
+        .{ .title = long_title[0..control.limits.max_task_title_bytes], .stored_title = long_title[0..control.limits.max_task_title_bytes] },
+        .{ .input = " \n ", .expect = error.InvalidScheduledTaskInput },
+        .{ .input = long_input, .expect = error.InvalidScheduledTaskInput },
+        .{ .recurrence = once, .local = local, .expect = error.InvalidSchedule },
+        .{ .recurrence = null, .expect = error.InvalidSchedule },
+        .{ .recurrence = too_often, .expect = error.InvalidSchedule },
+        .{ .selection = false, .expect = error.InvalidScheduledTaskInput },
+        // Several faults: the title, then the recurrence, then the instruction.
+        .{ .title = "   ", .input = " ", .recurrence = too_often, .expect = error.InvalidTaskTitle },
+        .{ .input = " ", .recurrence = too_often, .expect = error.InvalidSchedule },
+    };
+    inline for (.{ rootless, rows }, 0..) |table, pass| {
+        if (pass == 1) product_workspace.testing.installAutomaticRoot(&control.workspace, &automatic_root);
+        for (table) |row| {
+            const commits = persistence.commits;
+            const definition: ScheduledTaskDefinitionInput = .{
+                .title = row.title,
+                .model_selection = if (row.selection) selection else null,
+                .approval_mode = .manual,
+                .input = row.input,
+                .recurrence = row.recurrence,
+                .local_recurrence = row.local,
+            };
+            const created = control.createScheduledTask(definition);
+            if (row.expect) |expected| {
+                try std.testing.expectError(expected, created);
+                try std.testing.expectEqual(commits, persistence.commits);
+                continue;
+            }
+            const id = try created;
+            const item = product_schedule.testing.item(&control.schedule, id).?;
+            try std.testing.expectEqualStrings(row.stored_title, item.title);
+            try std.testing.expectEqualStrings(row.stored_input, item.input);
+            try control.deleteScheduledTask(id, item.epoch);
+        }
+    }
+    // An update checks the same; without a selection it keeps its binding.
+    const id = try control.createScheduledTask(.{ .title = "Review", .model_selection = selection, .approval_mode = .manual, .input = "Check status", .recurrence = once });
+    for (rows ++ [_]Row{.{ .selection = false }}) |row| {
+        if (!row.selection and row.expect != null) continue;
+        const epoch = product_schedule.testing.item(&control.schedule, id).?.epoch;
+        const commits = persistence.commits;
+        const updated = control.updateScheduledTask(id, epoch, .{
+            .title = row.title,
+            .model_selection = if (row.selection) selection else null,
+            .approval_mode = .manual,
+            .input = row.input,
+            .recurrence = row.recurrence,
+            .local_recurrence = row.local,
+        });
+        if (row.expect) |expected| {
+            try std.testing.expectError(expected, updated);
+            try std.testing.expectEqual(commits, persistence.commits);
+            continue;
+        }
+        try updated;
+        const item = product_schedule.testing.item(&control.schedule, id).?;
+        try std.testing.expectEqualStrings(row.stored_title, item.title);
+        try std.testing.expectEqualStrings(row.stored_input, item.input);
+    }
 }
 
 test "Scheduled Task ignores Product binding generation drift for stable source authority" {
@@ -25876,6 +25323,111 @@ test "MCP pending installation rejects newly known credentials and stale sources
     try std.testing.expect(control.pendingMcpInstallation() == null);
     _ = try Submit.proposal(&control, 3, "{}");
     try std.testing.expect(control.pendingMcpInstallation() != null);
+}
+
+// A rename's display name against the credentials Product knows (S11 table):
+// like every other write path, a rename refuses a public text holding one
+// (PR 5); before, it did not look and saved it.
+test "Product ownership: a rename's display name and the known credentials (S11 table)" {
+    const ManagementEffects = struct {
+        fn journal(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn registry(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn clear(_: ?*anyopaque) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn probe(_: ?*anyopaque, _: []const u8) mcp_configuration.CredentialPresence {
+            return .missing;
+        }
+        fn create(_: ?*anyopaque, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+        fn delete(_: ?*anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn fill(_: ?*anyopaque, output: *[16]u8) bool {
+            @memset(output, 0xcd);
+            return true;
+        }
+    };
+    var preparation = try mcp_configuration.prepare(
+        std.testing.allocator,
+        null,
+        true,
+        false,
+        .{},
+        .{
+            .max_servers = 8,
+            .max_tools_per_server = 32,
+            .max_namespace_bytes = 128,
+            .max_credential_locators = 64,
+            .max_runtime_secrets_per_server = 128,
+            .max_runtime_secret_bytes_per_server = 16 * 1024,
+        },
+    );
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    var runtime_manifest = (try mcp_configuration.RuntimeManifest.candidate(
+        std.testing.allocator,
+        &preparation,
+    )).?;
+    var runtime_manifest_owned = true;
+    defer if (runtime_manifest_owned) runtime_manifest.deinit();
+    var control: Runtime = undefined;
+    try initTestRuntimeWithLimits(
+        &control,
+        testLimits(),
+        .{ .mcp = .{
+            .preparation = &preparation,
+            .management = .{
+                .persistence = .{
+                    .available = true,
+                    .commit_journal_fn = ManagementEffects.journal,
+                    .commit_registry_fn = ManagementEffects.registry,
+                    .clear_journal_fn = ManagementEffects.clear,
+                },
+                .credentials = .{
+                    .available = true,
+                    .probe_fn = ManagementEffects.probe,
+                    .create_fn = ManagementEffects.create,
+                    .delete_fn = ManagementEffects.delete,
+                },
+                .identity_generator = .{
+                    .available = true,
+                    .fill_fn = ManagementEffects.fill,
+                },
+                .limits = .{
+                    .max_servers = 8,
+                    .max_tools_per_server = 32,
+                    .max_namespace_bytes = 128,
+                    .max_credential_locators = 64,
+                    .max_runtime_secrets_per_server = 128,
+                    .max_runtime_secret_bytes_per_server = 16 * 1024,
+                },
+                .runtime_manifest = &runtime_manifest,
+            },
+        } },
+    );
+    preparation_owned = false;
+    runtime_manifest_owned = false;
+    defer control.deinit();
+    const created = try control.createMcpHttpServer(0, .{ .display_name = "Remote", .url = "https://mcp.example.test/rpc" });
+    try std.testing.expectEqual(.saved, created.outcome);
+    const created_id = created.server_id.?;
+    const Credential = struct {
+        fn visit(_: *anyopaque, context: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+            try callback(context, "SYNTHETIC-MCP-CREDENTIAL");
+        }
+    };
+    control.account_credentials = .{ .context = &control, .visit_fn = Credential.visit };
+    defer control.account_credentials = null;
+    try std.testing.expectEqual(.rejected, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "SYNTHETIC-MCP-CREDENTIAL" }));
+    try std.testing.expectEqualStrings("Remote", mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].display_name);
+    // A name holding none is saved as before.
+    try std.testing.expectEqual(.saved, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "Renamed" }));
 }
 
 test "empty MCP startup commits a proven manageable runtime" {

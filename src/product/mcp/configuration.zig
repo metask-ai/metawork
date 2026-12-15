@@ -5819,6 +5819,47 @@ fn validEndpointHost(host: []const u8) bool {
 }
 
 /// Product text accepted into the canonical MCP registry and safe projection.
+/// What says whether a text must not be published: the Host's known
+/// credentials, lent for one check.
+pub const SensitiveText = struct {
+    context: *const anyopaque,
+    contains_fn: *const fn (*const anyopaque, []const u8) bool,
+
+    fn contains(self: SensitiveText, value: []const u8) bool {
+        return self.contains_fn(self.context, value);
+    }
+};
+
+/// Whether a server write's public text holds a sensitive one. Which fields
+/// are public is MCP's: the display name and negotiation, a STDIO command,
+/// working directory, arguments and environment names, an endpoint unless
+/// it is marked sensitive, header names, and a pre-registered OAuth client.
+pub fn publicTextContains(input: anytype, sensitive: SensitiveText) bool {
+    const Input = @TypeOf(input);
+    if (sensitive.contains(input.display_name)) return true;
+    if (@hasField(Input, "negotiation")) {
+        if (sensitive.contains(input.negotiation)) return true;
+    }
+    if (@hasField(Input, "command")) {
+        if (sensitive.contains(input.command)) return true;
+        if (input.cwd) |cwd| if (sensitive.contains(cwd)) return true;
+        for (input.arguments) |value| if (sensitive.contains(value)) return true;
+        for (input.environment_names) |value| if (sensitive.contains(value)) return true;
+    }
+    if (@hasField(Input, "url")) {
+        const private_endpoint = if (@hasField(Input, "sensitive_endpoint")) input.sensitive_endpoint else false;
+        if (!private_endpoint and sensitive.contains(input.url)) return true;
+    }
+    if (@hasField(Input, "header_names")) {
+        for (input.header_names) |value| if (sensitive.contains(value)) return true;
+    }
+    if (@hasField(Input, "client")) switch (input.client) {
+        .pre_registered => |client| if (sensitive.contains(client.client_id) or sensitive.contains(client.token_endpoint_auth_method)) return true,
+        .dynamic_registration => {},
+    };
+    return false;
+}
+
 /// Field-specific byte limits are checked by the caller; this predicate owns
 /// the shared UTF-8, control-character, and non-blank semantics.
 pub fn publishableProductText(value: []const u8) bool {

@@ -626,18 +626,18 @@ test "MCP auth failure delivery survives allocation failure without waiting for 
         fn next(_: *anyopaque) ?mcp_types.McpOauthExpiry {
             return null;
         }
-        fn begin(_: *anyopaque, _: []const u8) anyerror!mcp_types.McpOauthRefreshBeginOutcome {
-            return error.UnexpectedCall;
+        fn begin(_: *anyopaque, _: []const u8) control_ports.McpManagementError!mcp_types.McpOauthRefreshBeginOutcome {
+            return error.InvalidMutation;
         }
-        fn complete(_: *anyopaque, _: mcp_types.contract.CompleteRefreshInput, _: mcp_types.McpOauthRuntimeCommit) anyerror!mcp_types.contract.ManagementOutcome {
-            return error.UnexpectedCall;
+        fn complete(_: *anyopaque, _: mcp_types.contract.CompleteRefreshInput, _: mcp_types.McpOauthRuntimeCommit) control_ports.McpManagementError!mcp_types.contract.ManagementOutcome {
+            return error.InvalidMutation;
         }
-        fn clear(_: *anyopaque, _: []const u8) anyerror!mcp_types.contract.ManagementOutcome {
-            return error.UnexpectedCall;
+        fn clear(_: *anyopaque, _: []const u8) control_ports.McpManagementError!mcp_types.contract.ManagementOutcome {
+            return error.InvalidMutation;
         }
-        fn reauth(raw: *anyopaque, failure: mcp_types.McpRuntimeAuthorizationFailure) anyerror!mcp_types.McpRuntimeAuthorizationFailureOutcome {
+        fn reauth(raw: *anyopaque, failure: mcp_types.McpRuntimeAuthorizationFailure) control_ports.McpManagementError!mcp_types.McpRuntimeAuthorizationFailureOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try std.testing.expectEqualStrings("server", failure.server_id);
+            std.testing.expectEqualStrings("server", failure.server_id) catch return error.InvalidMutation;
             self.deliveries += 1;
             return .applied;
         }
@@ -742,7 +742,7 @@ test "MCP OAuth maintenance respects backoff membership and disabled deletion bo
             const self: *@This() = @ptrCast(@alignCast(raw));
             return self.runtime.?.nextOauthExpiry();
         }
-        fn begin(raw: *anyopaque, id: []const u8) anyerror!mcp_types.McpOauthRefreshBeginOutcome {
+        fn begin(raw: *anyopaque, id: []const u8) control_ports.McpManagementError!mcp_types.McpOauthRefreshBeginOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.attempts[self.count] = id[0];
             self.count += 1;
@@ -755,14 +755,14 @@ test "MCP OAuth maintenance respects backoff membership and disabled deletion bo
             defer server.auth.oauth.?.grant.?.refresh_token_ref = reference;
             return self.runtime.?.beginOauthRefresh(id);
         }
-        fn complete(_: *anyopaque, _: config.CompleteRefreshInput, _: mcp_types.McpOauthRuntimeCommit) anyerror!config.ManagementOutcome {
-            return error.UnexpectedCall;
+        fn complete(_: *anyopaque, _: config.CompleteRefreshInput, _: mcp_types.McpOauthRuntimeCommit) control_ports.McpManagementError!config.ManagementOutcome {
+            return error.InvalidMutation;
         }
-        fn reauth(_: *anyopaque, _: mcp_types.McpRuntimeAuthorizationFailure) anyerror!mcp_types.McpRuntimeAuthorizationFailureOutcome {
-            return error.UnexpectedCall;
+        fn reauth(_: *anyopaque, _: mcp_types.McpRuntimeAuthorizationFailure) control_ports.McpManagementError!mcp_types.McpRuntimeAuthorizationFailureOutcome {
+            return error.InvalidMutation;
         }
-        fn clear(_: *anyopaque, _: []const u8) anyerror!config.ManagementOutcome {
-            return error.UnexpectedCall;
+        fn clear(_: *anyopaque, _: []const u8) control_ports.McpManagementError!config.ManagementOutcome {
+            return error.InvalidMutation;
         }
         fn enqueue(_: *anyopaque, _: mcp_types.Job) error{ ExecutorShuttingDown, QueueFull }!void {
             return error.QueueFull;
@@ -952,20 +952,20 @@ test "MCP OAuth token commit distinguishes matching and retained descriptors wit
         fn next(_: *anyopaque) ?mcp_types.McpOauthExpiry {
             return null;
         }
-        fn begin(_: *anyopaque, _: []const u8) anyerror!mcp_types.McpOauthRefreshBeginOutcome {
-            return error.UnexpectedCall;
+        fn begin(_: *anyopaque, _: []const u8) control_ports.McpManagementError!mcp_types.McpOauthRefreshBeginOutcome {
+            return error.InvalidMutation;
         }
-        fn complete(raw: *anyopaque, input: mcp_types.contract.CompleteRefreshInput, commit: mcp_types.McpOauthRuntimeCommit) anyerror!mcp_types.contract.ManagementOutcome {
+        fn complete(raw: *anyopaque, input: mcp_types.contract.CompleteRefreshInput, commit: mcp_types.McpOauthRuntimeCommit) control_ports.McpManagementError!mcp_types.contract.ManagementOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try std.testing.expectEqualStrings("new-access-token", input.access_token);
+            std.testing.expectEqualStrings("new-access-token", input.access_token) catch return error.InvalidMutation;
             commit.commit();
             self.commits += 1;
             return .saved;
         }
-        fn reauth(_: *anyopaque, _: mcp_types.McpRuntimeAuthorizationFailure) anyerror!mcp_types.McpRuntimeAuthorizationFailureOutcome {
-            return error.UnexpectedCall;
+        fn reauth(_: *anyopaque, _: mcp_types.McpRuntimeAuthorizationFailure) control_ports.McpManagementError!mcp_types.McpRuntimeAuthorizationFailureOutcome {
+            return error.InvalidMutation;
         }
-        fn clear(raw: *anyopaque, _: []const u8) anyerror!mcp_types.contract.ManagementOutcome {
+        fn clear(raw: *anyopaque, _: []const u8) control_ports.McpManagementError!mcp_types.contract.ManagementOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.recoveries += 1;
             return .saved;

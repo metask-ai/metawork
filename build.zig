@@ -3205,6 +3205,12 @@ fn wireAgentCore(
     product_mcp_runtime.addImport("product_mcp_view", product_mcp_view);
     product_mcp_runtime.addImport("product_mcp_ports", product_mcp_ports);
     product_mcp_runtime.addImport("product_mcp_refresh_job", product_mcp_refresh_job);
+    // Every reason code Product writes for an MCP server's row, shared with
+    // the Renderer's contract and wording tests so both ends hold the same
+    // codes. Only the module's tests read it.
+    const mcp_diagnostic_fixture = b.addOptions();
+    mcp_diagnostic_fixture.addOption([]const u8, "mcp_diagnostics", @embedFile("frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture"));
+    product_mcp_runtime.addOptions("mcp_diagnostic_fixture", mcp_diagnostic_fixture);
     product_mcp.addImport("product_mcp_ports", product_mcp_ports);
     product_mcp.addImport("product_mcp_runtime", product_mcp_runtime);
     const product_control_account_projection = b.createModule(.{
