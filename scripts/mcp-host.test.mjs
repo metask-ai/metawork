@@ -164,8 +164,8 @@ const operation = {
   phase: "connecting",
   failure: null,
   authorizationFailure: null,
-  sourceOrigin: "https://source.example",
   targetOrigin: null,
+  command: "node",
   canCancel: true,
   missingCredentials: [],
 };

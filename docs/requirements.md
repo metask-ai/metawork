@@ -359,9 +359,9 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 
 **手动添加。** 连接器页面提供 HTTP 添加表单，STDIO 服务由 Agent 接入，已有服务可在详情中管理。用户提交连接配置即授权 Host 使用该连接。HTTP 先在草稿中检测地址和认证方式，公开访问或请求头认证在最终验证通过后保存；OAuth 可先保存，再从详情登录。STDIO 使用可执行文件和参数，需要的静态凭据仅注入用户指定的环境变量；HTTP 静态凭据仅发往指定请求头。首次添加默认启用服务，工具初始均未获准。用户可以逐项选择或一次放行当前已发现的工具，后来发现的工具仍需另行授权。
 
-**从 Task 安装。** Agent 可依安装说明调用 `InstallMcpServer`。该次工具调用按 Task 的人工审批、自动审批或完全访问模式取得授权，非交互 Task 需要人工回答时停止且不执行。网页内容不能授权安装。完整 HTTP endpoint 可以直接交给 Host，按敏感地址保存。凭据计划可选，Host 按计划获取凭据或通过专用密码框接收；跨来源传递凭据须明确确认，OAuth 沿服务授权流程处理。安装卡展示实际进度和结果。首次发现的精确工具集合随成功安装放行，就绪后从下一轮 Run 起对所有 Task 生效，包括发起安装的 Task；之后新增的工具须另行选择。显式 Stop 取消未完成安装，Run 正常结束可继续安装。同一 Task 重试时只修正与完整来源唯一匹配的失败目标。
+**在对话里添加、列出、删除。** Agent 用 `ManageMcp` 添加、列出和删除服务。添加与删除的每次调用按 Task 的人工审批、自动审批或完全访问模式取得授权，非交互 Task 需要人工回答时停止且不执行；列出只读取连接器页面已经公开的状态，任何模式都不询问。网页内容不能授权添加或删除。添加接收名称，以及 HTTP 地址或 STDIO 的命令与参数；完整 HTTP 地址可以带 key，原样交给 Host，按敏感地址保存。请求头与环境变量的值由用户在对话里贴出时随调用交给 Host，存入该服务自己的凭据槽；未给出的值由用户在安装卡的密码框里填写，请求头可带固定前缀（如 `Bearer `）由 Host 拼接。OAuth 沿服务授权流程处理。安装卡展示实际进度和结果。首次发现的精确工具集合随成功安装放行，就绪后从下一轮 Run 起对所有 Task 生效，包括发起添加的 Task；之后新增的工具须另行选择。显式 Stop 取消未完成安装，Run 正常结束可继续安装。名称按字节完全相同匹配：同名服务上一次安装失败、被取消或没有发现工具，且传输方式相同时，再次添加修复该服务并保留其身份；同名服务已能使用、由用户手动添加或有多个时，添加被拒绝。列出返回每个服务的名称、传输方式、HTTP origin 或 STDIO 可执行文件、启用与连接状态、认证状态、诊断原因与工具数，不含密钥、带路径或 query 的地址、参数和服务端自述文本。删除按名称进行，与连接器页面的删除语义相同，名称不存在或重名时拒绝；不能执行时在该 Run 下说明。
 
-**使用与恢复。** 服务启用意图、连接健康和已允许的工具分别显示。缺少认证、连接中或失败时，普通 Task 仍可创建。每轮 Run 开始时，Task 使用此刻已启用服务中已放行且可用的工具集合，与新建 Task 相同；进行中的 Run 不受影响。配置保存后自动应用，失败可重试。测试连接只诊断选定服务，工具刷新只读取当前目录；两者都不提交配置或授予工具权限。停用、删除或撤销工具授权从下一轮 Run 起对所有 Task 生效，进行中的 Run 可以用到结束。停用期间的编辑在重新启用时连接。删除后停止 OAuth 续期，进行中的 Run 只能使用现有 access token 至到期；停用的服务只在仍有进行中的 Run 使用它时续期。旧版未批准配置需明确批准；不可识别的配置保留供恢复，读取或隔离失败时显示实际问题。
+**使用与恢复。** 服务启用意图、连接健康和已允许的工具分别显示。缺少认证、连接中或失败时，普通 Task 仍可创建。每轮 Run 开始时，Task 使用此刻已启用服务中已放行且可用的工具集合，与新建 Task 相同；进行中的 Run 不受影响。配置保存后自动应用，失败可重试。测试连接只诊断选定服务，工具刷新只读取当前目录；两者都不提交配置或授予工具权限。停用、删除（包括 Agent 在对话里删除）或撤销工具授权从下一轮 Run 起对所有 Task 生效，进行中的 Run 可以用到结束。停用期间的编辑在重新启用时连接。删除后停止 OAuth 续期，进行中的 Run 只能使用现有 access token 至到期；停用的服务只在仍有进行中的 Run 使用它时续期。旧版未批准配置需明确批准；不可识别的配置保留供恢复，读取或隔离失败时显示实际问题。
 
 **授权与诊断。** OAuth 同意绑定具体服务、授权服务器、资源与 scopes。取消、授权被拒和授权结果未知分别处理，可能已生效的远端操作不能自动重放。动态客户端注册结果未知时，提示再次尝试可能新建远端客户端。用户可查看授权失败的步骤、原因和状态，对需要重新授权的服务显式登录。编辑、诊断和工具选择仅显示允许公开的配置。消息收件箱只按 MetaTeam 规定的 endpoint 格式识别其设备凭据，仅向同一服务 base 发送该凭据。详见[消息收件箱合同](product-architecture.md#210-消息收件箱)。Marketplace、publisher trust、按 Task 或 Workspace 覆盖配置、多账号、远程 token 撤销与进行中 Run 的即时撤权均不在本期范围。
 
@@ -407,6 +407,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 校验来源、payload、Workspace、Task/Run 归属和权限；
 - production 执行配置只由 Models 的 Metask provider 或 custom source registry 解析，并经主线程一致性提交链安装到 Product Control；禁止环境默认值、Renderer 临时字段或 Bridge payload 直接注入 Run。Renderer 可以通过 Custom Provider typed mutation提交 protocol、Base URL 与一次性 API Key，但 Models 必须重新校验、写入 registry/vault，并只从已提交 authority 生成执行配置；
 - 除用户显式填写的 Custom Provider API Key 与 MCP static/client secret 可以短暂存在于本地 Renderer password form 和各自专用 typed Bridge command 外，API credential 不得进入 Renderer 或 Bridge；任何 API credential 都不得进入日志、事件、view snapshot、response、产品历史或持久化 metadata；
+- 例外：用户要求在对话里添加 MCP 服务时，模型交给 `ManageMcp` 的带 key 的完整 HTTP 地址，以及用户已贴在对话里的请求头与环境变量值，随这次工具调用进入对话、工具记录、审批卡片与 checkpoint，暴露范围与用户原消息相同；Host 收下后只存入系统凭据库，不写进日志、公开投影或持久化 metadata；
 - Host 接收后的 OAuth token、PKCE verifier、authorization code、完整 API Key 和 Authorization header 必须进入对应单 owner secret buffer；除调用期 Renderer/Bridge 用户输入凭据的 byte view 无法承诺原地清零外，所有 owned copy 在失败、取消、过期 completion、replacement 和 shutdown 路径都先不可消除地清零再释放；
 - Host 必须在形成产品 projection 前移除已知 Host-held credential 和 schema 标记的 secret 字段，并对命令与工具输出设置明确上限和 truncation 状态；不得把秘密过滤责任推给 Renderer；
 - 文件访问、进程启动和高风险工具最终必须经过能力控制；

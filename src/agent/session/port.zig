@@ -24,7 +24,7 @@ const event_pump = @import("event_pump");
 const delivery = @import("agent_file_delivery");
 const sdk = @import("metask_agentcore");
 const generate_video = @import("../generate_video.zig");
-const mcp_install = @import("../mcp_install.zig");
+const mcp_manage = @import("../mcp_manage.zig");
 
 const Error = surface.Error;
 const Allocating = Error || std.mem.Allocator.Error;
@@ -300,7 +300,7 @@ pub const SessionPort = struct {
             surface.RunInput,
             ?surface.ImageGenerationRunInput,
             ?delivery.Input,
-            ?mcp_install.Input,
+            ?mcp_manage.Input,
             ?generate_video.Input,
             ?@import("../view_image.zig").Input,
             ?@import("../read_office.zig").Input,
@@ -438,17 +438,17 @@ pub const SessionPort = struct {
         input: surface.RunInput,
         image_input: ?surface.ImageGenerationRunInput,
         delivery_input: ?delivery.Input,
-        mcp_input: ?mcp_install.Input,
+        mcp_input: ?mcp_manage.Input,
         video_input: ?generate_video.Input,
     ) Allocating!u64 {
         return self.prepareRunWithVision(input, image_input, delivery_input, mcp_input, video_input, null);
     }
 
-    pub fn prepareRunWithVision(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_install.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input) Allocating!u64 {
+    pub fn prepareRunWithVision(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input) Allocating!u64 {
         return self.prepareRunWithReaders(input, image_input, delivery_input, mcp_input, video_input, vision, null);
     }
 
-    pub fn prepareRunWithReaders(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_install.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input) Allocating!u64 {
+    pub fn prepareRunWithReaders(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input) Allocating!u64 {
         return self.vtable.prepare_run_with_tools(
             self.context,
             input,

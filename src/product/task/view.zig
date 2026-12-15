@@ -1439,7 +1439,7 @@ pub const ProcessEntry = union(enum) {
     }
 };
 
-const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, mcp, other };
+const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, manage_mcp, mcp, other };
 
 fn toolKind(name: []const u8) ToolKind {
     const builtins = std.StaticStringMap(ToolKind).initComptime(.{
@@ -1458,6 +1458,7 @@ fn toolKind(name: []const u8) ToolKind {
         .{ "GenerateVideo", .generate_video },
         .{ "DeliverFile", .deliver_file },
         .{ "Skill", .skill },
+        .{ "ManageMcp", .manage_mcp },
     });
     if (builtins.get(name)) |kind| return kind;
     return if (std.mem.startsWith(u8, name, "mcp__")) .mcp else .other;
@@ -1486,6 +1487,8 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         .web_search => parse(WebSearchInput, "query", allocator, tool),
         .web_fetch => parse(WebFetchInput, "url", allocator, tool),
         .skill => parse(struct { skill: []const u8 }, "skill", allocator, tool),
+        // The server an add or a remove names; a list names none.
+        .manage_mcp => parse(struct { name: ?[]const u8 = null }, "name", allocator, tool),
         .other, .mcp => tool.name,
         .generate_image, .generate_video => null,
     };

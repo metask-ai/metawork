@@ -860,17 +860,25 @@ const server = createServer(async (request, response) => {
             ),
       );
     }
-    if (mode === "mcp-installation") {
-      const tool = payload.tools.find(
-        (entry) => entry.name === "InstallMcpServer",
-      );
-      if (!tool || tool.input_schema.additionalProperties !== false)
-        throw Error("proposal schema");
+    // A Session that offered the earlier InstallMcpServer calls it once; the
+    // same conversation, restored under ManageMcp, then only answers.
+    if (mode === "mcp-legacy-name") {
+      const offered = payload.tools.map((entry) => entry.name);
+      trace({
+        kind: "legacy-name",
+        offered,
+        history: messages.flatMap((message) =>
+          Array.isArray(message.content)
+            ? message.content
+                .filter((part) => part.type === "tool_use")
+                .map((part) => part.name)
+            : [],
+        ),
+      });
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
-        results.length
-          ? protocolTextSse("anthropic", "proposal fixture completed")
-          : protocolToolSse(
+        offered.includes("InstallMcpServer") && !results.length
+          ? protocolToolSse(
               "anthropic",
               payload.messages.length,
               "InstallMcpServer",
@@ -880,9 +888,30 @@ const server = createServer(async (request, response) => {
                   displayName: "Fixture MCP",
                   transport: "stdio",
                   command: "node",
-                  arguments: ["--filter=$HOME", ""],
                   authMode: "none",
                 },
+              },
+            )
+          : protocolTextSse("anthropic", "legacy fixture completed"),
+      );
+    }
+    if (mode === "mcp-installation") {
+      const tool = payload.tools.find((entry) => entry.name === "ManageMcp");
+      if (!tool || tool.input_schema.additionalProperties !== false)
+        throw Error("ManageMcp schema");
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        results.length
+          ? protocolTextSse("anthropic", "ManageMcp fixture completed")
+          : protocolToolSse(
+              "anthropic",
+              payload.messages.length,
+              "ManageMcp",
+              {
+                action: "add",
+                name: "Fixture MCP",
+                command: "node",
+                args: ["--filter=$HOME", ""],
               },
             ),
       );

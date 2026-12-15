@@ -135,10 +135,13 @@ pub const Callback = enum(u16) {
     /// The execution half no longer reaches the server through this
     /// transport. Names the transport.
     mcp_release = 5,
-    /// A Run's MCP installation request, for the Host to carry out. Names
-    /// the Session whose Run made it.
-    mcp_install_put = 6,
-    mcp_install_wake = 7,
+    /// A Run's ManageMcp call: an add or a remove for the Host to carry
+    /// out, or a list for it to answer. Names the Session whose Run made it.
+    /// Named mcp_install_put, and carried only an installation, until
+    /// revision 17.
+    mcp_manage = 6,
+    /// Named mcp_install_wake until revision 17.
+    mcp_manage_wake = 7,
     /// A Run's file delivery, image and video effects, which stay with the
     /// Host. Each names the Session and carries the Run.
     delivery_inspect = 8,
@@ -228,10 +231,24 @@ pub const HttpOutcome = struct {
     },
 };
 
-/// That a Run may ask the Host to install an MCP server, for this Task. The
-/// capability itself stays with the UI half.
-pub const McpInstallation = struct {
+/// That a Run may ask the Host to add, list or remove MCP servers, for this
+/// Task. The capability itself stays with the UI half.
+pub const McpManage = struct {
     task_id: u64,
+};
+
+/// One ManageMcp call as it crosses to the UI half.
+pub const McpManageCall = union(enum) {
+    add: struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
+    remove: struct { task_id: u64, run_id: u64, generation: u64, name: []const u8 },
+    list: Empty,
+};
+
+/// The UI half's answer: whether it took an add or a remove on, or its
+/// current list (null when it has none).
+pub const McpManageReply = union(enum) {
+    answer: contract.McpManageAnswer,
+    list: ?[]const u8,
 };
 
 /// One MCP member as the execution half stands in for it: the transport the
@@ -415,8 +432,8 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_open => struct { purpose: mcp_connector.Purpose, era: mcp_connector.Era, timeout_ms: u32 },
         .mcp_request => struct { bytes: []const u8, timeout_ms: u32, tool: bool },
         .mcp_notify => struct { bytes: []const u8, timeout_ms: u32 },
-        .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => Empty,
-        .mcp_install_put => struct { task_id: u64, run_id: u64, generation: u64, json: []const u8 },
+        .mcp_close, .mcp_release, .mcp_manage_wake, .mcp_connection_lost => Empty,
+        .mcp_manage => McpManageCall,
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
         .office_dependencies => struct { run_id: u64 },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
@@ -432,8 +449,8 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_open => McpOpened,
         .mcp_request => McpExchanged,
         .mcp_notify => ?mcp_connector.Failure,
-        .mcp_close, .mcp_release, .mcp_install_wake, .mcp_connection_lost => void,
-        .mcp_install_put => contract.McpInstallationResult,
+        .mcp_close, .mcp_release, .mcp_manage_wake, .mcp_connection_lost => void,
+        .mcp_manage => McpManageReply,
         .office_read => contract.read_office.Outcome,
         .office_dependencies => ?contract.load_office_dependencies.Outcome,
         .vision_read => contract.view_image.Read,
@@ -470,7 +487,7 @@ fn MethodRequest(comptime method: Method) type {
         .request_termination => struct { run_id: u64, signal: control.TerminationSignal },
         .prepare_run => struct {
             input: surface.RunInput,
-            mcp_installation: ?McpInstallation,
+            mcp_manage: ?McpManage,
             image: ?ImageRun,
             video: ?VideoRun,
             delivery: bool,
@@ -847,7 +864,7 @@ test "a Run's selected Skill crosses with its parts" {
     for ([_]?surface.SelectedSkill{ .{ .skill_id = skill_id, .invocation_name = "xlsx" }, null }) |selected| {
         const bytes = try encodeRequest(.prepare_run, testing.allocator, 9, .{
             .input = .{ .multimodal = .{ .parts = &parts, .selected_skill = selected } },
-            .mcp_installation = null,
+            .mcp_manage = null,
             .image = null,
             .video = null,
             .delivery = false,

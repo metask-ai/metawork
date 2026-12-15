@@ -351,13 +351,13 @@ pub fn build(b: *std.Build) void {
     video_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
     const video_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-generate-video-unit", .root_module = video_unit }));
     b.step("test-generate-video-unit", "Run GenerateVideo model-facing contract tests").dependOn(&video_unit_run.step);
-    const mcp_install_unit = b.createModule(.{
-        .root_source_file = b.path("src/agent/mcp_install.zig"),
+    const mcp_manage_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/mcp_manage.zig"),
         .target = test_modules.agent.resolved_target,
         .optimize = test_modules.agent.optimize,
     });
-    const mcp_install_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-installation", .root_module = mcp_install_unit }));
-    b.step("test-mcp-installation", "Run structured MCP installation request tests").dependOn(&mcp_install_tests.step);
+    const mcp_manage_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-manage", .root_module = mcp_manage_unit }));
+    b.step("test-mcp-manage", "Run ManageMcp model-facing contract tests").dependOn(&mcp_manage_tests.step);
     const read_office_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/read_office.zig"),
         .target = test_modules.agent.resolved_target,

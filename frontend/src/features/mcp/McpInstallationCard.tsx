@@ -95,15 +95,11 @@ export function McpInstallationCard({
           failure={operation.authorizationFailure}
         />
       )}
-      <p>
-        <code>{operation.sourceOrigin}</code>
-        {operation.targetOrigin && (
-          <>
-            {" "}
-            → <code>{operation.targetOrigin}</code>
-          </>
-        )}
-      </p>
+      {(operation.targetOrigin ?? operation.command) && (
+        <p>
+          <code>{operation.targetOrigin ?? operation.command}</code>
+        </p>
+      )}
       {slot && (
         <form
           onSubmit={(event) => {

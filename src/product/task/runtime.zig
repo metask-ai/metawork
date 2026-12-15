@@ -493,7 +493,7 @@ pub const OperationEffects = struct {
     image_execution: ?*?task_state.OwnedImageExecution = null,
     video_execution: ?*?task_state.OwnedVideoExecution = null,
     file_delivery: ?*?task_state.OwnedFileDelivery = null,
-    mcp_installation: ?agent.McpInstallationInput = null,
+    mcp_manage: ?agent.McpManageInput = null,
     /// Borrowed only during prepareRun; never retained by PreparedRun or a worker.
     model_target: ?models_contract.SourceCandidateInput = null,
     /// The effort Models remembers for the model this Run uses, while the

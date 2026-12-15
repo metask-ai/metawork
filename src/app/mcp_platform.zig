@@ -1204,7 +1204,7 @@ fn serverSecrets(
     server: mcp_configuration.ServerWire,
     preparation: *const mcp_configuration.Preparation,
 ) BuildError![]const []const u8 {
-    const count = server.transport.environment.len + server.transport.headers.len + if (server.installation) |operation| operation.credentials.len else @as(usize, 0);
+    const count = server.transport.environment.len + server.transport.headers.len;
     const values = try allocator.alloc([]const u8, count);
     var write: usize = 0;
     for (server.transport.environment) |entry| {
@@ -1225,13 +1225,6 @@ fn serverSecrets(
             write += 1;
         }
     }
-    if (server.installation) |operation| for (operation.credentials) |slot| if (slot.credential_ref) |locator| {
-        const secret = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
-        if (!containsSecret(values[0..write], secret)) {
-            values[write] = secret;
-            write += 1;
-        }
-    };
     return values[0..write];
 }
 
@@ -2158,7 +2151,8 @@ fn createHttpOwner(
     };
     errdefer std.crypto.secureZero(u8, @constCast(context.url));
     context.custom_headers = try owned.alloc(std.http.Header, server.transport.headers.len);
-    const installation_secret_count = if (server.installation) |operation| operation.credentials.len else @as(usize, 0);
+    // An installation's header prefix, such as `Bearer `, frames the token.
+    const installation_secret_count = if (server.installation) |operation| operation.header_prefixes.len else @as(usize, 0);
     const private_secret_count = if (server.transport.sensitive_endpoint) |endpoint| 1 + endpoint.secret_parts.len else 0;
     var secrets = try std.ArrayList([]u8).initCapacity(owned, server.transport.headers.len + private_secret_count + installation_secret_count);
     errdefer for (secrets.items) |secret| std.crypto.secureZero(u8, secret);
@@ -2182,16 +2176,15 @@ fn createHttpOwner(
             .value = header_value,
         };
     }
-    if (server.installation) |operation| for (operation.credentials) |slot| {
-        const locator = slot.credential_ref orelse return error.InvalidConfig;
-        const value = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
-        // An installation may frame a stored token with a prefix and suffix.
-        // Protect the token itself if the server echoes it without that framing.
-        const token = std.mem.trim(u8, value, " \t");
-        const guarded = for (context.custom_headers) |header| {
-            if (token.len != 0 and std.mem.indexOf(u8, header.value, token) != null) break token;
-        } else value;
-        secrets.appendAssumeCapacity(try owned.dupe(u8, guarded));
+    if (server.installation) |operation| for (operation.header_prefixes) |entry| {
+        // Protect the token itself if the server echoes it without the
+        // prefix the installation put before it.
+        for (context.custom_headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, entry.name) or !std.mem.startsWith(u8, header.value, entry.prefix)) continue;
+            const token = std.mem.trim(u8, header.value[entry.prefix.len..], " \t");
+            if (token.len != 0) secrets.appendAssumeCapacity(try owned.dupe(u8, token));
+            break;
+        }
     };
     context.secret_values = secrets.items;
     if (server.auth.oauth) |oauth| {

@@ -140,8 +140,8 @@ pub fn prepareRun(
     const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
-    var mcp_installation = effects.mcp_installation;
-    if (mcp_installation) |*value| value.task_id = task.durable.id;
+    var mcp_manage = effects.mcp_manage;
+    if (mcp_manage) |*value| value.task_id = task.durable.id;
     // The Session is idle here and stays so until the Run is prepared, so
     // this is the one place where the Conversation this input is about to
     // enter can be named. Both numbers come from one read.
@@ -200,7 +200,7 @@ pub fn prepareRun(
     };
     var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
-    const run_id = try access.prepareRunWithReaders(agent_input, image, delivery, mcp_installation, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null);
+    const run_id = try access.prepareRunWithReaders(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null);
     var prepared = true;
     errdefer if (prepared)
         task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -995,7 +995,7 @@ pub fn cleanRunEffects(effects: OperationEffects) OperationEffects {
     clean.video_execution = null;
     clean.file_readers = null;
     clean.file_delivery = null;
-    clean.mcp_installation = null;
+    clean.mcp_manage = null;
     return clean;
 }
 

@@ -220,6 +220,8 @@ pub const Request = struct {
     command_place: ?sensitive.Id = null,
     /// An MCP tool.
     mcp: ?Mcp = null,
+    /// What a ManageMcp call does, when its arguments decode.
+    manage_mcp: ?agent.mcp_manage.Action = null,
 };
 
 pub const Facts = struct {
@@ -239,8 +241,8 @@ pub const Facts = struct {
 pub const Source = union(enum) {
     hard_limit,
     grant: u64,
-    /// A read that reaches no sensitive place, or a fetch in full access:
-    /// what AgentCore itself would have allowed without MetaWork.
+    /// A read that reaches no sensitive place, a fetch in full access, or
+    /// ManageMcp's list, which reads only what the MCP page shows.
     routine,
     /// A fetch of a host the user wrote in this Task.
     user_named_host,
@@ -288,6 +290,14 @@ pub fn decide(request: Request, facts: Facts) Outcome {
     }
     for (facts.grants) |grant| if (grant.effect == .deny and matches(grant, request)) return .{ .deny = .{ .grant = grant.id } };
     if (request.read) |read| return decideRead(read, facts);
+    if (request.manage_mcp) |action| switch (action) {
+        .list => return .{ .allow = .routine },
+        // A removal retires the server's credentials and grants; it is
+        // asked about every time, like a tool its server declares
+        // destructive.
+        .remove => return .{ .ask = .{ .rememberable = false } },
+        .add => {},
+    };
     if (request.fetch) |fetch| return decideFetch(fetch, facts);
     // A person decides, in every mode, what a command or an MCP tool's
     // arguments name.
@@ -553,6 +563,24 @@ test "a remembered allow answers only the same tool with the same arguments" {
     empty.arguments_digest = "";
     const empty_grant = [_]Grant{testGrant(8, .allow, .exact_call, "Bash", "")};
     try testing.expectEqual(asked, decide(empty, .{ .mode = .approval_required, .grants = &empty_grant }));
+}
+
+test "ManageMcp's list is answered in every mode and a remove is asked every time" {
+    var list = testRequest(agent.mcp_manage.name, "d1");
+    list.tool_namespace = .host;
+    list.manage_mcp = .list;
+    for ([_]Mode{ .approval_required, .full_access }) |mode|
+        try testing.expectEqual(Outcome{ .allow = .routine }, decide(list, .{ .mode = mode }));
+    var remove = list;
+    remove.manage_mcp = .remove;
+    const grants = [_]Grant{testGrant(1, .allow, .exact_call, agent.mcp_manage.name, "d1")};
+    var granted = grants;
+    granted[0].tool_namespace = .host;
+    const removal = decide(remove, .{ .mode = .approval_required, .grants = &granted });
+    try testing.expect(removal == .ask and !removal.ask.rememberable);
+    var add = list;
+    add.manage_mcp = .add;
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(add, .{ .mode = .approval_required, .grants = &granted }));
 }
 
 test "a file grant answers the same tool on the same file, whatever the arguments" {

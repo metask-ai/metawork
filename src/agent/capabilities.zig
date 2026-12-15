@@ -9,7 +9,7 @@ const sdk = @import("metask_agentcore");
 const generate_image = @import("generate_image.zig");
 const generate_video = @import("generate_video.zig");
 const deliver_file = @import("agent_file_delivery");
-const mcp_install = @import("mcp_install.zig");
+const mcp_manage = @import("mcp_manage.zig");
 
 /// Trusted effects for the fixed Host tool, independent of model arguments.
 /// A same-named MCP or built-in tool does not inherit this description.
@@ -22,7 +22,7 @@ pub fn hostToolPermissionContext(namespace: sdk.protocol.PermissionToolNamespace
     if (std.mem.eql(u8, name, generate_image.name)) return generate_image.description;
     if (std.mem.eql(u8, name, generate_video.name)) return generate_video.description;
     if (std.mem.eql(u8, name, deliver_file.name)) return deliver_file.description;
-    if (std.mem.eql(u8, name, mcp_install.name)) return mcp_install.description;
+    if (std.mem.eql(u8, name, mcp_manage.name)) return mcp_manage.description;
     return null;
 }
 

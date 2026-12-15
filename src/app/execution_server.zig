@@ -287,9 +287,9 @@ const Entry = struct {
     /// control is the Session's control block plus the Run's identity, so
     /// one value serves every Run of the Session.
     control: ?contract.port.RunControl = null,
-    /// What a Run of this Session hands the Host an MCP installation
-    /// through, by calling back. Lives as long as the Session.
-    installation: Installation = undefined,
+    /// What a Run of this Session reaches the Host's MCP settings through,
+    /// by calling back. Lives as long as the Session.
+    mcp_manage: McpManage = undefined,
     /// The file delivery and media stand-ins of prepared Runs, until the Run
     /// is over. Under the registry's lock.
     effects: std.AutoHashMapUnmanaged(u64, *RunEffects) = .empty,
@@ -297,49 +297,62 @@ const Entry = struct {
     removed: bool = false,
 };
 
-/// The MCP installation capability a Run is given, standing in for the
-/// Host's: a request goes to the UI half, which owns the capability.
-const Installation = struct {
+/// The ManageMcp capability a Run is given, standing in for the Host's: each
+/// call goes to the UI half, which owns the capability.
+const McpManage = struct {
     server: *Server,
     handle: u64,
 
-    fn input(self: *Installation, task_id: u64) contract.McpInstallationInput {
+    fn input(self: *McpManage, task_id: u64) contract.McpManageInput {
         return .{
             .context = self,
             .allocator = self.server.allocator,
             .task_id = task_id,
-            .try_put_fn = tryPut,
+            .submit_fn = submit,
+            .list_fn = list,
             .wake_fn = wake,
         };
     }
 
-    fn tryPut(
+    fn submit(
         context: *anyopaque,
-        task_id: u64,
-        run_id: u64,
-        generation: u64,
-        draft: contract.McpInstallationRequest,
-    ) contract.McpInstallationResult {
-        const self: *Installation = @ptrCast(@alignCast(context));
-        var answer = callBack(self.server, .mcp_install_put, self.handle, .{
-            .task_id = task_id,
-            .run_id = run_id,
-            .generation = generation,
-            .json = draft.json,
-        }, null) orelse return .unavailable;
+        run: contract.McpManageRunIdentity,
+        submission: contract.McpManageSubmission,
+    ) contract.McpManageAnswer {
+        const self: *McpManage = @ptrCast(@alignCast(context));
+        const call: rpc.McpManageCall = switch (submission) {
+            .add => |owned| .{ .add = .{ .task_id = run.task_id, .run_id = run.run_id, .generation = run.generation, .json = owned.bytes } },
+            .remove => |owned| .{ .remove = .{ .task_id = run.task_id, .run_id = run.run_id, .generation = run.generation, .name = owned.bytes } },
+        };
+        var answer = callBack(self.server, .mcp_manage, self.handle, call, null) orelse return .{ .refused = .unavailable };
         defer answer.deinit();
-        // Submitted, the request is the Host's now, as its own copy; this
-        // one is released here, since the caller no longer holds it.
-        if (answer.value == .submitted) {
-            var sent = draft;
+        const value: contract.McpManageAnswer = switch (answer.value) {
+            .answer => |value| value,
+            .list => .{ .refused = .unavailable },
+        };
+        // Accepted, the request is the Host's now, as its own copy; this one
+        // is released here, since the caller no longer holds it.
+        if (value == .accepted) {
+            var sent = submission;
             sent.deinit();
         }
-        return answer.value;
+        return value;
+    }
+
+    fn list(context: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
+        const self: *McpManage = @ptrCast(@alignCast(context));
+        var answer = callBack(self.server, .mcp_manage, self.handle, rpc.McpManageCall{ .list = .{} }, null) orelse return null;
+        defer answer.deinit();
+        const bytes = switch (answer.value) {
+            .list => |value| value orelse return null,
+            .answer => return null,
+        };
+        return allocator.dupe(u8, bytes) catch null;
     }
 
     fn wake(context: *anyopaque) void {
-        const self: *Installation = @ptrCast(@alignCast(context));
-        if (callBack(self.server, .mcp_install_wake, self.handle, .{}, null)) |answer| {
+        const self: *McpManage = @ptrCast(@alignCast(context));
+        if (callBack(self.server, .mcp_manage_wake, self.handle, .{}, null)) |answer| {
             var value = answer;
             value.deinit();
         }
@@ -366,7 +379,7 @@ const Registry = struct {
         defer self.mutex.unlock(self.io);
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         self.next += 1;
-        entry.installation = .{ .server = half, .handle = self.next };
+        entry.mcp_manage = .{ .server = half, .handle = self.next };
         self.entries.putAssumeCapacity(self.next, entry);
         return self.next;
     }
@@ -850,12 +863,12 @@ fn answerSession(
         .update_credential => reply(self, method, session.updateCredential(request.credential)),
         .request_termination => reply(self, method, session.requestTermination(request.run_id, request.signal)),
         .prepare_run => prepared: {
-            const installation: ?contract.McpInstallationInput = if (request.mcp_installation) |value|
-                entry.installation.input(value.task_id)
+            const mcp_manage: ?contract.McpManageInput = if (request.mcp_manage) |value|
+                entry.mcp_manage.input(value.task_id)
             else
                 null;
             if (request.image == null and request.video == null and !request.delivery and request.vision == null and !request.office) {
-                break :prepared reply(self, method, if (installation) |value|
+                break :prepared reply(self, method, if (mcp_manage) |value|
                     session.prepareRunWithTools(request.input, null, null, value, null)
                 else
                     session.prepareRun(request.input));
@@ -865,7 +878,7 @@ fn answerSession(
                 request.input,
                 if (request.image != null) effects.imageInput() else null,
                 if (request.delivery) effects.deliveryInput() else null,
-                installation,
+                mcp_manage,
                 if (request.video != null) effects.videoInput() else null,
                 if (request.vision != null) effects.visionInput() else null,
                 if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .dependencies_fn = RunEffects.loadOfficeDependencies } else null,
@@ -1361,7 +1374,7 @@ const RunEffects = struct {
     fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun, vision: ?rpc.VisionRun) std.mem.Allocator.Error!*RunEffects {
         const self = try half.allocator.create(RunEffects);
         errdefer half.allocator.destroy(self);
-        self.* = .{ .server = half, .handle = entry.installation.handle, .arena = .init(half.allocator) };
+        self.* = .{ .server = half, .handle = entry.mcp_manage.handle, .arena = .init(half.allocator) };
         errdefer self.arena.deinit();
         self.image_side.effects = self;
         self.video_side.effects = self;
