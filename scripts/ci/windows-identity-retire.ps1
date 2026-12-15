@@ -10,9 +10,18 @@
 # unsigned, so the old installation's own uninstaller is refused and the
 # hooks remove it themselves; one scenario injects a trusted signature into a
 # fixture copy to cover the path that runs the old uninstaller. Production
-# accepts no failure-injection switches. Interactive installs (the welcome
-# page's retirement and GUIINIT's folder) need a desktop and stay on the
-# hardware checklist.
+# accepts no failure-injection switches.
+#
+# The released 0.3.7 and 0.3.8 packages, downloaded and pinned like
+# windows-migration.ps1 pins 0.3.4, then cover what users have: a signed
+# installation whose signed uninstaller the hooks run in place. The last
+# scenario runs a used 0.3.8, retires it and launches the release build once,
+# the first run of its startup migration against a real data root and the
+# real Credential Manager, with Account's and the feedback service's hosts
+# pointed nowhere and automatic reports off, so nothing reaches production.
+# Interactive installs (the welcome page's
+# retirement and GUIINIT's folder) need a desktop and stay on the hardware
+# checklist.
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Requires a hosted Windows runner' }
 if (-not $env:METAWORK_MAKENSIS) { throw 'Requires the pinned NSIS compiler (scripts/ci/install-nsis.ps1)' }
@@ -50,6 +59,25 @@ $taskbar = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User
 $pin = Join-Path $taskbar 'Identity retire test.lnk'
 $otherPin = Join-Path $taskbar 'Identity retire unrelated.lnk'
 $data = Join-Path $env:LOCALAPPDATA 'MetaWork\Data'
+$logs = Join-Path $env:LOCALAPPDATA 'MetaWork\Logs'
+# The released packages of the retired identity, as users have them. 0.3.8
+# writes the Publisher into its uninstall entry; 0.3.7 does not.
+$released = @(
+    @{ Version = '0.3.7'; Url = 'https://downloads.metask-ai.com/metawork/v0.3.7/metawork-0.3.7-windows-x64.exe'; Bytes = 11423320; Hash = '57e33bd19b2ee1b18f6033b9e8e0a162de02aa3139e33c90943cfa76cbeeb567'; Publisher = $false },
+    @{ Version = '0.3.8'; Url = 'https://downloads.metask-ai.com/metawork/v0.3.8/metawork-0.3.8-windows-x64.exe'; Bytes = 11715392; Hash = '322189fcc07a7d76b95942ce43b79b4ea9ba8c4d25d20f784b09d18d354a16a7'; Publisher = $true }
+)
+# Account's credentials, under the retired and the release services.
+$legacyAccountService = "$legacyId.account"
+$releaseAccountService = "$releaseId.account"
+$accountNames = @('metask-refresh-token', 'metask-refresh-in-flight')
+# What the release build would reach on its own during its first launch:
+# Account's token refresh, with the stand-in token below, and the automatic
+# report of the previous run, which this script ends by force. Both stay on
+# this VM. The update check (metawork.metask-ai.com, a read-only GET after
+# 30 s) and downloads.metask-ai.com stay reachable.
+$hostsFile = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
+$blockedHosts = @('www.metask-ai.com', 'support.metask-ai.com')
+$hostsBytes = $null
 $links = New-Object -ComObject WScript.Shell
 $shell = New-Object -ComObject Shell.Application
 
@@ -178,11 +206,11 @@ function Check-Link($Path, $Root, $Id) {
 # An installation of the retired identity as 0.3.x users have it: a desktop
 # shortcut from the finish page, a pinned taskbar shortcut, a notification
 # registration, and the WebView2 profile and window state under its id.
-function Install-Old($Root) {
-    Run-Setup $old $(if ($Root -eq $defaultRoot) { '/S' } else { "/S /D=$Root" })
+function Install-Old($Root, $Installer = $old, [switch]$NoPublisher) {
+    Run-Setup $Installer $(if ($Root -eq $defaultRoot) { '/S' } else { "/S /D=$Root" })
     $entry = Get-ItemProperty -LiteralPath $legacyKey
     Check ($entry.InstallLocation -eq $Root) 'Wrong legacy InstallLocation'
-    Check ($entry.Publisher -ceq $publisher) 'Legacy uninstall entry has the wrong Publisher'
+    if (-not $NoPublisher) { Check ($entry.Publisher -ceq $publisher) 'Legacy uninstall entry has the wrong Publisher' }
     Run-Setup "$Root\metawork.exe" "--installer-helper shortcut `"$Root`" `"$desktop`""
     Set-ItemProperty -LiteralPath $legacyKey -Name NativeSdkDesktopShortcut -Value $desktop
     New-Item $legacyToast -Force | Out-Null
@@ -265,7 +293,7 @@ function Uninstall-New($Root) {
     }
     Check-Data
     # Each scenario starts from an old installation's own state.
-    Remove-Item -LiteralPath $pin, $otherPin -Force
+    foreach ($link in @($pin, $otherPin)) { if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force } }
     foreach ($dir in @($legacyData, $releaseData)) { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
 }
 
@@ -288,6 +316,129 @@ function Start-StandIn($Path, $Arguments) {
 
 function Select-RetireLog($Pattern) {
     Check (Select-String -LiteralPath "$releaseData\identity-retire.log" -SimpleMatch $Pattern) "Missing log line: $Pattern"
+}
+
+# A released package, downloaded on this disposable VM and pinned.
+function Get-Released($Package) {
+    $path = Join-Path $work "metawork-$($Package.Version)-released.exe"
+    curl.exe --fail --silent --show-error --location --retry 3 --output $path $Package.Url
+    Check ($LASTEXITCODE -eq 0 -and (Get-Item -LiteralPath $path).Length -eq $Package.Bytes -and
+        (Get-FileHash -LiteralPath $path).Hash -eq $Package.Hash) "Released $($Package.Version) installer failed verification"
+    return $path
+}
+
+# Ends whatever runs from $Root and the WebView2 processes holding one of
+# $Profiles, and waits until they are gone.
+function Stop-Installed($Root, [string[]]$Profiles, $Seconds = 30) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        $holders = @(Get-CimInstance Win32_Process | Where-Object {
+            $process = $_
+            ($process.ExecutablePath -and $process.ExecutablePath.StartsWith("$Root\", [StringComparison]::OrdinalIgnoreCase)) -or
+            ($process.Name -eq 'msedgewebview2.exe' -and $process.CommandLine -and
+                @($Profiles | Where-Object { $process.CommandLine.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count)
+        })
+        if (-not $holders.Count) { return }
+        Check ((Get-Date) -lt $deadline) "Still running after $Seconds s: $(($holders | ForEach-Object { "$($_.Name) $($_.ProcessId)" }) -join ', ')"
+        foreach ($holder in $holders) { Stop-Process -Id $holder.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+# A file another process replaces can be briefly unreadable: that counts as
+# not yet.
+function Wait-For($Condition, $Seconds, $Message) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while (-not $(try { & $Condition } catch { $false })) {
+        Check ((Get-Date) -lt $deadline) $Message
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+# Generic credentials as the Native SDK keeps them (its credentialTarget in
+# platform/windows/webview2_host.cpp): `native-sdk:<service length>:<service><account>`,
+# the secret's UTF-8 bytes as the blob, persisted for the user on this machine.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class IdentityRetireCredentials {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Credential {
+        public uint Flags; public uint Type; public string TargetName; public string Comment;
+        public long LastWritten; public uint CredentialBlobSize; public IntPtr CredentialBlob;
+        public uint Persist; public uint AttributeCount; public IntPtr Attributes;
+        public string TargetAlias; public string UserName;
+    }
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredWriteW(ref Credential credential, uint flags);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredReadW(string target, uint type, uint flags, out IntPtr credential);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredDeleteW(string target, uint type, uint flags);
+    [DllImport("advapi32.dll")]
+    static extern void CredFree(IntPtr buffer);
+    const uint Generic = 1, LocalMachine = 2, NotFound = 1168;
+    static string Target(string service, string account) {
+        return "native-sdk:" + service.Length + ":" + service + account;
+    }
+    public static void Write(string service, string account, string secret) {
+        byte[] bytes = Encoding.UTF8.GetBytes(secret);
+        IntPtr blob = Marshal.AllocHGlobal(bytes.Length);
+        try {
+            Marshal.Copy(bytes, 0, blob, bytes.Length);
+            Credential credential = new Credential { Type = Generic, TargetName = Target(service, account), CredentialBlobSize = (uint)bytes.Length, CredentialBlob = blob, Persist = LocalMachine, UserName = account };
+            if (!CredWriteW(ref credential, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        } finally {
+            Marshal.FreeHGlobal(blob);
+        }
+    }
+    public static bool Exists(string service, string account) {
+        IntPtr credential;
+        if (CredReadW(Target(service, account), Generic, 0, out credential)) {
+            CredFree(credential);
+            return true;
+        }
+        int error = Marshal.GetLastWin32Error();
+        if (error == NotFound) return false;
+        throw new Win32Exception(error);
+    }
+    public static void Delete(string service, string account) {
+        if (CredDeleteW(Target(service, account), Generic, 0)) return;
+        int error = Marshal.GetLastWin32Error();
+        if (error != NotFound) throw new Win32Exception(error);
+    }
+}
+'@
+
+# Points the blocked services at 0.0.0.0 in the hosts file, which the
+# release build's resolver reads before asking DNS, and checks that names
+# now resolve there. Restore-Services puts the file back.
+function Block-Services {
+    $script:hostsBytes = [IO.File]::ReadAllBytes($hostsFile)
+    $text = [Text.Encoding]::ASCII.GetString($script:hostsBytes).TrimEnd()
+    $entries = ($blockedHosts | ForEach-Object { "0.0.0.0 $_" }) -join "`r`n"
+    [IO.File]::WriteAllText($hostsFile, "$text`r`n$entries`r`n", [Text.Encoding]::ASCII)
+    ipconfig.exe /flushdns | Out-Null
+    foreach ($name in $blockedHosts) {
+        $addresses = @([Net.Dns]::GetHostAddresses($name) | ForEach-Object { $_.ToString() })
+        Check ($addresses.Count -eq 1 -and $addresses[0] -eq '0.0.0.0') "$name still resolves to $($addresses -join ', ')"
+    }
+}
+
+function Restore-Services {
+    if ($null -eq $script:hostsBytes) { return }
+    [IO.File]::WriteAllBytes($hostsFile, $script:hostsBytes)
+    $script:hostsBytes = $null
+    ipconfig.exe /flushdns | Out-Null
+}
+
+# The app.identity_migration records of the logs' sessions so far.
+function Read-MigrationLog {
+    @(Get-ChildItem -LiteralPath $logs -Filter 'ui*.log' -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-Content -LiteralPath $_.FullName | Where-Object { $_ -match '"event":"app\.identity_migration"' } | ForEach-Object { ($_ | ConvertFrom-Json).fields }
+    })
 }
 
 $fakes = @()
@@ -414,7 +565,70 @@ try {
     Check-Retired $newRoot $otherRoot -RegistrationOnly -OldInventory $inventory
     Uninstall-New $newRoot
     Remove-Item -LiteralPath $otherRoot -Recurse -Force
+
+    foreach ($package in $released) {
+        $package.Path = Get-Released $package
+        Write-Host "Released $($package.Version): a silent upgrade into its folder stops at the Native SDK folder check"
+        Install-Old $defaultRoot -Installer $package.Path -NoPublisher:(-not $package.Publisher)
+        Check ((Get-ItemProperty -LiteralPath $legacyKey).DisplayVersion -eq $package.Version) "The released installer did not register $($package.Version)"
+        Run-Setup $new '/S' 1
+        Check-Old $defaultRoot
+
+        Write-Host "Released $($package.Version): its own signed uninstaller retires it, then the entries follow the new installation"
+        Run-Setup $new "/S /D=$newRoot"
+        Select-RetireLog 'Legacy uninstaller exited 0.'
+        Check-Retired $newRoot $defaultRoot
+        Uninstall-New $newRoot
+    }
+
+    Write-Host 'Released 0.3.8, used and running, then the release build''s first launch'
+    Block-Services
+    $package = $released[-1]
+    Run-Setup $package.Path '/S'
+    Start-Process -FilePath "$defaultRoot\metawork.exe" | Out-Null
+    Wait-For { Test-Path -LiteralPath "$data\.metawork-instance.lock" } 60 '0.3.8 did not start'
+    Start-Sleep -Seconds 5
+    Run-Setup $new "/S /D=$newRoot" 2
+    Check ((Get-ItemProperty -LiteralPath $legacyKey).InstallLocation -eq $defaultRoot) 'Retired a running installation'
+    Check (-not (Test-Path -LiteralPath $releaseKey)) 'Installed beside a running installation'
+    Stop-Installed $defaultRoot @("$legacyData\WebView2")
+    # The old release wrote its data; the retirement must leave it as it is.
+    $dataInventory = Read-DataInventory
+    foreach ($account in $accountNames) { [IdentityRetireCredentials]::Write($legacyAccountService, $account, "identity-retire-$account") }
+    Run-Setup $new "/S /D=$newRoot"
+    Select-RetireLog 'Legacy uninstaller exited 0.'
+    Check-Data
+    # A user who turned automatic reports off: the Host refuses the crash
+    # report of the run ended above before any request, whatever the network.
+    New-Item -ItemType Directory "$data\settings" -Force | Out-Null
+    [IO.File]::WriteAllText("$data\settings\settings.json", '{"schema":1,"automatic_error_reports":false}')
+    Start-Process -FilePath "$newRoot\metawork.exe" | Out-Null
+    $record = Join-Path $data '.metawork-identity.json'
+    Wait-For { (Test-Path -LiteralPath $record) -and (Get-Content -LiteralPath $record -Raw | ConvertFrom-Json).completed } 90 'The release build did not complete its identity migration'
+    $progress = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+    Write-Host "Identity migration record: $($progress | ConvertTo-Json -Compress)"
+    Check ($null -eq $progress.old_root -and $progress.paths -eq 'not_needed' -and $progress.settings -eq 'not_needed') 'The Windows data root moved'
+    Check ($progress.account -eq 'done' -and $progress.models -eq 'done' -and $progress.mcp -eq 'done') 'Not every owner finished'
+    foreach ($account in $accountNames) {
+        Check (-not [IdentityRetireCredentials]::Exists($legacyAccountService, $account)) "The old $account was left under $legacyAccountService"
+    }
+    $steps = Read-MigrationLog
+    Check (@($steps | Where-Object { $_.step -eq 'account' -and $_.outcome -eq 'done' -and $_.moved -eq 2 }).Count -eq 1) "The log does not show Account's two credentials moved: $($steps | ConvertTo-Json -Compress)"
+    Check (Test-Path -LiteralPath "$data\.metawork-instance.lock") 'The release build did not use the Windows data root'
+    Check (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$newRoot\", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) 'The release build exited after its first launch'
+    Stop-Installed $newRoot @("$releaseData\WebView2", "$legacyData\WebView2")
+    Restore-Services
+    $dataInventory = Read-DataInventory
+    Uninstall-New $newRoot
 } finally {
+    # Nothing launched here outlives the blocked services.
+    foreach ($root in @($newRoot, $defaultRoot)) {
+        try { Stop-Installed $root @("$releaseData\WebView2", "$legacyData\WebView2") } catch { Write-Host $_ }
+    }
+    Restore-Services
+    foreach ($service in @($legacyAccountService, $releaseAccountService)) {
+        foreach ($account in $accountNames) { try { [IdentityRetireCredentials]::Delete($service, $account) } catch { Write-Host "Could not delete ${service} ${account}: $_" } }
+    }
     foreach ($fake in $fakes) { if (-not $fake.HasExited) { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue } }
     [IO.File]::WriteAllBytes($manifest, $manifestBytes)
     foreach ($key in @($releaseKey, $legacyKey)) {

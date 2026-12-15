@@ -5384,8 +5384,8 @@ test("transition T2 is reached only from the installer hooks' four places", () =
           ),
         ].length,
     ),
-    [1, 0],
-    "one CI step runs the T2 scenario",
+    [1, 1],
+    "one step in each workflow runs the T2 scenario",
   );
   for (const [file, source] of [
     [
