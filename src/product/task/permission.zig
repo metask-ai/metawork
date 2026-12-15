@@ -58,6 +58,16 @@ pub const ReviewSubReason = enum {
     commit_failed,
     commit_outcome_unknown,
     delivery_failed,
+    /// Not a defect: a known credential is an argument's key or a number,
+    /// so the request was not sent to the reviewer. Its cause stays
+    /// `unavailable`; this tells it apart in the log only.
+    sensitive_arguments,
+
+    /// A step of taking the reviewer's answer failed, as opposed to a
+    /// request MetaWork chose not to send.
+    fn defect(self: ReviewSubReason) bool {
+        return self != .sensitive_arguments;
+    }
 };
 
 pub const ReviewLogResult = struct {
@@ -67,7 +77,7 @@ pub const ReviewLogResult = struct {
     http_status: ?u16 = null,
 
     fn origin(self: @This()) ?log.Origin {
-        if (self.sub_reason != null) return .internal;
+        if (self.sub_reason) |sub| if (sub.defect()) return .internal;
         return switch (self.cause orelse return null) {
             .reviewer_concern, .rejection_limit => null,
             .context_incomplete, .capacity => .internal,
@@ -493,7 +503,8 @@ pub fn permissionReviewCurrent(self: *const Runtime, identity: PermissionReviewI
 
 pub fn recordReview(self: *const Runtime, task_id: u64, run_id: u64, observation: ReviewState.Observation, result: ReviewLogResult) void {
     const sink = self.log_sink orelse return;
-    const level: log.Level = if (result.sub_reason != null) .@"error" else switch (result.outcome) {
+    const defect = if (result.sub_reason) |sub| sub.defect() else false;
+    const level: log.Level = if (defect) .@"error" else switch (result.outcome) {
         .allow_once, .deny, .needs_user, .abandoned, .skipped => .info,
         .failed, .not_started => .warn,
     };
@@ -521,11 +532,13 @@ pub fn cancelPreparedPermissionReview(self: *Runtime, prepared: *const PreparedP
 /// it holds the credentials); what that means for the request is Task's.
 /// It never answers or expires the Agent request.
 pub fn failPermissionReviewPreparation(self: *Runtime, identity: PermissionReviewIdentity, failure: permission_review.PreparationFailure) bool {
-    return finishPermissionReview(self, identity, .{ .cause = switch (failure) {
-        .capacity => .capacity,
-        .input_limit => .context_incomplete,
-        .sensitive_arguments, .unavailable => .unavailable,
-    } });
+    return switch (failure) {
+        .capacity => finishPermissionReview(self, identity, .{ .cause = .capacity }),
+        .input_limit => finishPermissionReview(self, identity, .{ .cause = .context_incomplete }),
+        // The person sees the same cause; the log says why.
+        .sensitive_arguments => settleReview(self, identity, .{ .cause = .unavailable }, .sensitive_arguments, null),
+        .unavailable => finishPermissionReview(self, identity, .{ .cause = .unavailable }),
+    };
 }
 
 /// For capacity rejection/cancellation before a worker was started as well

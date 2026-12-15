@@ -1284,8 +1284,9 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
 
 // S13 table (docs/plans/product-owner-architecture.md §1.4.8): a request
 // whose arguments name a known credential where it cannot be redacted (a
-// key) is never sent to the reviewer, and goes to the person. Pinned
-// before PR 6 records it apart from an unavailable reviewer.
+// key) is never sent to the reviewer, and goes to the person. Since PR 6
+// its review log tells it apart from an unavailable reviewer
+// (`sub_reason`); the person sees the same cause.
 test "Product ownership: a review whose arguments name a known credential is not sent (S13 table)" {
     fake_core.reset();
     // Escaped, so only the decoded key names it: the projection's text
@@ -1318,7 +1319,7 @@ test "Product ownership: a review whose arguments name a known credential is not
         .cause = "unavailable",
         .origin = "unknown",
         .http_status = null,
-        .sub_reason = null,
+        .sub_reason = "sensitive_arguments",
         .tool_namespace = "builtin",
     });
 }
