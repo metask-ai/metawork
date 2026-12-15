@@ -4144,49 +4144,28 @@ test("only the typed logging contract submits fields to the sink", () => {
   );
 });
 
-test("Native compatibility seams have exact owners and symbol allowlists", () => {
-  const compatFiles = existsSync(new URL("src/native_sdk_compat/", root))
-    ? zigFiles("src/native_sdk_compat/")
-    : [];
-  const compatSource = compatFiles.map(read).join("\n");
-  assert.doesNotMatch(
-    compatSource + read("src/app/window.zig"),
-    /system_webview_drag_region|startWindowDrag/,
-  );
+test("Native SDK use needs no compatibility seam", () => {
+  // Every former seam became a Native SDK path or moved to the owner that
+  // needs it: the compatibility directory and its build wiring are gone.
+  assert.ok(!existsSync(new URL("src/native_sdk_compat/", root)));
+  assert.doesNotMatch(read("build.zig"), /native_sdk_compat|_compat"/);
   const window = read("src/app/window.zig");
-  for (const path of [
-    "src/native_sdk_compat/system_webview_resize.zig",
-    "src/native_sdk_compat/system_webview_resize/windows.zig",
-    "src/native_sdk_compat/system_webview_startup_window.zig",
-    "src/native_sdk_compat/system_webview_startup_window/windows.zig",
-  ])
-    assert.ok(!existsSync(new URL(path, root)), `retired window seam: ${path}`);
+  assert.doesNotMatch(window, /system_webview_drag_region|startWindowDrag/);
   assert.doesNotMatch(
-    compatSource + window + read("src/app/platform.zig"),
+    window + read("src/app/platform.zig"),
     /system_webview_resize|system_webview_startup_window|SetWindowsHookEx|SetWindowSubclass/,
   );
   // Single instance is the Native SDK's ownership, scoped to the data root,
-  // with Application's own lease and texts; the platform seam and MetaWork's
-  // own launch protocol are gone.
+  // with Application's own lease and texts; MetaWork's own launch protocol is
+  // gone.
   for (const path of [
-    "src/native_sdk_compat/app_single_instance.zig",
-    "src/native_sdk_compat/app_single_instance/windows.zig",
-    "src/native_sdk_compat/app_single_instance/macos.zig",
     "src/app/single_instance.zig",
     "src/app/single_instance_coordinator.zig",
   ])
-    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
-  assert.doesNotMatch(
-    read("build.zig"),
-    /metawork_app_single_instance_compat|test-installed-host/,
-  );
+    assert.ok(!existsSync(new URL(path, root)), `retired: ${path}`);
+  assert.doesNotMatch(read("build.zig"), /test-installed-host/);
   // HTML outputs go to the default browser through Runtime.defaultApp and
-  // Runtime.openPath; the platform code that did it is gone.
-  assert.ok(
-    !existsSync(
-      new URL("src/native_sdk_compat/output_browser_handoff.zig", root),
-    ),
-  );
+  // Runtime.openPath.
   const platformAdapter = read("src/app/platform.zig");
   assert.doesNotMatch(
     platformAdapter,
@@ -4202,23 +4181,15 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
   );
   assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
   // The WebView engine comes from the SDK, no process reads the system
-  // language and ⌘Q is an ordinary shutdown: both logging seams are gone.
-  for (const path of [
-    "src/native_sdk_compat/logging_windows.zig",
-    "src/native_sdk_compat/logging_macos.m",
-  ])
-    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
+  // language, and ⌘Q is an ordinary shutdown.
   assert.doesNotMatch(
-    zigFiles("src/").map(read).join("\n") + read("build.zig"),
-    /windows_logging|GetUserPreferredUILanguages|logging_macos|MenuQuit|menu_quit/,
+    zigFiles("src/").map(read).join("\n"),
+    /windows_logging|GetUserPreferredUILanguages|preferredLanguages|WebView2Loader|MenuQuit|menu_quit/,
   );
+  assert.match(read("src/app.zig"), /native_runtime\.webEngine\(&buffer\)/);
   // The MCP process tree's Windows Job is part of Application's MCP
   // platform, beside the POSIX process group: four Job calls, and spawn and
   // pipes stay with std.
-  assert.ok(
-    !existsSync(new URL("src/native_sdk_compat/mcp_process.zig", root)),
-  );
-  assert.doesNotMatch(read("build.zig"), /metawork_mcp_process_compat/);
   const mcpPlatform = read("src/app/mcp_platform.zig");
   const windowsJob = mcpPlatform.match(
     /\nconst WindowsJob = struct \{[\s\S]*?\n\};\n/,
@@ -4235,16 +4206,11 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /extern "kernel32" fn (?:CreateProcess|CreatePipe|ReadFile|WriteFile)/,
   );
   // MCP quarantine is an exclusive rename through Application's Foundation
-  // fs engine, not a compatibility seam. Office resource publication is gone:
-  // the built-in Office Skill ships with the application.
-  for (const path of [
-    "src/native_sdk_compat/office_resource_publish.zig",
-    "src/native_sdk_compat/mcp_quarantine.zig",
-  ])
-    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
+  // fs engine. Office resource publication is gone: the built-in Office
+  // Skill ships with the application.
   assert.ok(!existsSync(new URL("src/app/office_skills.zig", root)));
   assert.doesNotMatch(
-    read("src/app/mcp_platform.zig"),
+    mcpPlatform,
     /renameatx_np|renamePreserve\(|\.rename\(|\.hardLink\(|\.copyFile\(/,
   );
   assert.doesNotMatch(
@@ -4252,7 +4218,7 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /renameatx_np|renamePreserve\(/,
   );
   assert.match(
-    read("src/app/mcp_platform.zig"),
+    mcpPlatform,
     /files\.move\(io, source, request\.sourceName\(\), target, request\.targetName\(&storage\), \.exclusive, null\)/,
   );
   assert.match(
@@ -4260,20 +4226,8 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /store\.quarantine_move = mcp_platform\.quarantineMove\(&self\.mcp_quarantine_files\)/,
   );
 
-  assert.doesNotMatch(compatSource + window, /system_webview_window_controls/);
-  assert.ok(
-    !existsSync(
-      new URL("src/native_sdk_compat/system_webview_window_controls.zig", root),
-    ),
-  );
-  assert.ok(
-    !existsSync(
-      new URL(
-        "src/native_sdk_compat/system_webview_window_controls/windows.zig",
-        root,
-      ),
-    ),
-  );
+  // Window controls are Runtime calls.
+  assert.doesNotMatch(window, /system_webview_window_controls/);
   assert.doesNotMatch(window, /\b(?:ShowWindow|IsZoomed|PostMessageW)\b/);
   for (const method of [
     "maximizeWindow",
@@ -4283,20 +4237,8 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     assert.match(window, new RegExp(`runtime\\.${method}\\(window_id\\)`));
   }
   assert.doesNotMatch(
-    compatSource,
-    /@import\("(?:bridge|workbench|account|agent)(?:\.zig|\/)|\.context\b/,
-  );
-  assert.doesNotMatch(
     zigFiles("src/").map(read).join("\n"),
     /(?:services|platform_services)\.context\b|native_sdk\.platform\.windows/,
-  );
-  assert.deepEqual(
-    compatFiles
-      .filter((file) =>
-        read(file).includes("native_sdk.platform.PlatformServices"),
-      )
-      .sort(),
-    [],
   );
 
   assert.doesNotMatch(

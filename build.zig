@@ -440,7 +440,7 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{ "window", "Window", "titlebar", "resize", "disconnect", "refresh" },
     });
-    const window_chrome_step = b.step("test-window-chrome", "Run Application window-chrome, compatibility and Bridge tests");
+    const window_chrome_step = b.step("test-window-chrome", "Run Application window-chrome and Bridge tests");
     window_chrome_step.dependOn(&b.addRunArtifact(window_chrome_tests).step);
     const window_chrome_bridge_tests = b.addTest(.{
         .name = "metawork-window-chrome-bridge",
