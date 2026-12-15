@@ -764,7 +764,7 @@ function useHostRead<T>(options: HostReadOptions<T>): HostReadState<T>;
 | 12 | **12-14 已做，形状提议见 §10.19。** 形状提议（只写文档） | 输入框、提交引擎、Run、收件箱交接四者的边界。清点显示：`submitRun`、`localSubmissions`、对账、`cancelRun` 被输入框和 Run 共用；`ComposerFooter` 有 70 个 props；交接要经过 4 个功能。先定 owner 再搬。结论：两个 owner，Run 归 tasks，其余三块归 composer | 0 |
 | 13 | **12-14 已做，实施记录见 §10.20。** Run 和任务内容 → `features/tasks` | §10.19 | −450（实际 −437：4,576 → 4,139） |
 | 14 | **12-15 已做，实施记录见 §10.21。** 输入框 → `features/composer` | §10.19；13–15 按 PR 12 的结论改了顺序（原为收件箱交接 → Run 和任务内容 → 输入框和提交），共 3 个 PR | −1,400（实际 −1,257：4,139 → 2,882） |
-| 15 | **12-15 已做，实施记录见 §10.22。** 提交、停止和收件箱交接 → `features/composer` | 交接归 composer，所以放在提交引擎那一步 | −1,050（实际 −1,285：2,882 → 1,597；§10.19 重估；13–15 原估 −420 / −1,000 / −1,300） |
+| 15 | **12-15 已做，实施记录见 §10.22。** 提交、停止和收件箱交接 → `features/composer` | 交接归 composer，所以放在提交引擎那一步 | −1,050（实际 −1,285：2,882 → 1,597，合入 Office PR 1 后 1,610；§10.19 重估；13–15 原估 −420 / −1,000 / −1,300） |
 
 合计约 −6,200 ~ −6,900 行，另有新增的接线和组合。App.tsx 最后预计在 1k–1.5k 行。剩下的是：provider 组装、外壳的 slot 组装、页面切换、覆盖层、视图范围，以及快照接纳中枢里跨功能的部分。
 
@@ -3211,7 +3211,7 @@ App.tsx 4,139 → 2,882（−1,257，方案估 −1,400）：提交 4 −933，�
 6. `test(renderer): pin what the mutation check found untested in the submission and the handoff`：变异核对发现没有用例经过的 7 处，6 个用例，都在 main 的前端上通过（见「变异核对」）。
 7. 本节、§3.3、§9 的 R7 和 R10、§10.1 第 15 行。
 
-App.tsx 2,882 → 1,597（−1,285，方案估 −1,050）：全在提交 4；提交 2 只改调用名，行数不变。
+App.tsx 2,882 → 1,597（−1,285，方案估 −1,050）：全在提交 4；提交 2 只改调用名，行数不变。合入 main（Office PR 1）后是 1,610：Run 下方补充卡片那段多组合了 Office 卡片（+13）。
 
 **结构**：
 
@@ -3303,9 +3303,16 @@ App.tsx 2,882 → 1,597（−1,285，方案估 −1,050）：全在提交 4；�
 - 提交 1：用例在 main 的前端上 1/1。
 - 提交 6：`composer-submission`、`composer-host` 整个文件 112/112；钉住 main 的 7 个在 `2b69d1b2` 的前端上 7/7。
 - 完整 `npm run test:node`：提交 5 的代码 2,245 个，2,235 通过、10 跳过、0 失败，用时 172 秒；提交 6 的代码 2,251 个，2,241 通过、10 跳过、0 失败，用时 113 秒。
-- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。SDK 检查生成的 `.zig-cache`、`zig-pkg/` 用完已删，删前确认过里面没有 junction。
-- `git diff --stat 2b69d1b2..HEAD`：没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件、`CHANGELOG.md` 的改动。
-- 这期间 main 合入了 Office PR 1（#581）和 #584（`40eb2ed7`）。`git merge-tree` 显示和本分支没有文本冲突；Office 在 App 里只改了 Run 下方补充卡片那段 `useMemo`（本 PR 没碰），没有加 `client.` 成员，合并后 R10 仍是 6。按 §10.19.5，后合并的一方要在合并后重跑渲染整个 App 的套件和 `task-panel`。
+- `npm run check`（wire 检查、`tsc --noEmit`、SDK 检查）、`npm run format:check`：通过。第一次 SDK 检查生成的 `.zig-cache`、`zig-pkg/` 用完删了，删前确认过里面没有 junction；12-15 起照新规矩，`.zig-cache` 留到分支推送之后再删。
+- `git diff --stat 2b69d1b2..ac35ebe3`（合入 main 之前）和 `git diff --stat 40eb2ed7..HEAD`（之后）：都没有 CSS、`i18n/`、`contracts/`（含 `__fixtures__/`）、`build.zig`、Zig 文件、`CHANGELOG.md` 的改动。
+- **合入 main**（12-15 主会话定）：`40eb2ed7`（Office PR 1 #581、#584）merge 进来，合并提交 `1d4e752c`，没有冲突，不 rebase。#581 在前端加的东西逐个核对过，都在该在的层，不用搬：
+  - `features/office/`：卡片和 `hooks.ts`，Host 访问在 hook 里（R7）；
+  - `services/requests/office.ts`：`client.office`（D13 的写法）；
+  - `stores/store.ts`：reducer 复用 `officeComponent` 和 `taskPage.officeRequest`；
+  - App：只在 Run 下方补充卡片那段 `useMemo` 里多组合一张卡片，这段按 §10.19.5 归 app；没有新的 `client.` 成员，R10 仍是 6，R7 不变。
+  - Office 卡片的禁用读 `TaskContent` 的 `requestingStop`（`!synchronized || requestingStop`），这个值现在来自提交引擎，值不变。
+- 合并后：渲染整个 App 的套件加 `task-panel`、`inbox` 和 Office 的两个套件，21 个文件 780/780，用时 137 秒；完整 `npm run test:node` 2,267 个，2,257 通过、10 跳过、0 失败，用时 125 秒（开跑时另有会话在跑 Zig，`test:node` 不在 native 锁的约束里）；`npm run check`、`npm run format:check` 通过；`tsc` 和两个边界套件 97/97。
+- 合并之后 main 又合入了 #587（Product PR 5，`785a8554`）：它在前端只改 MCP 页面、合同和 i18n，不碰 App、`services/`、composer、inbox、stores，`git merge-tree` 显示和本分支没有冲突，这次没有合入。
 
 **留给后面的**：
 - 任务对话一簇（13–15）搬完。App.tsx 剩下外壳、设置、插件页、收件箱页、头部的组合和快照接纳中枢、视图范围。
