@@ -1807,6 +1807,7 @@ pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: 
         .run_resources => |result| if (result == .ready) out.effect(.release_run_resources),
         .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
         .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
-        .skills => {},
+        // Neither holds anything to release.
+        .skills, .removal, .retirement => {},
     }
 }

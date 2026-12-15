@@ -1113,7 +1113,7 @@ test("Product maps admitted protocols to Agent at one exhaustive boundary", () =
     "src/app/models_coordinator.zig",
     "src/product/task/execution.zig",
     "src/product/task/recovery_job.zig",
-    "src/product/task/runtime.zig",
+    "src/product/task/create.zig",
   ];
 
   assert.match(build, /src\/product\/agent_protocol_adapter\.zig/);

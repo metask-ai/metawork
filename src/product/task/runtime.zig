@@ -10,6 +10,10 @@ const approval = @import("approval.zig");
 const task_permission = @import("permission.zig");
 const model_binding = @import("model_binding.zig");
 const run_admission = @import("run_admission.zig");
+const task_create = @import("create.zig");
+const deletion_runtime = @import("deletion_runtime.zig");
+const task_session = @import("session.zig");
+const credential_retirement = @import("credential_retirement.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
 const std = @import("std");
@@ -38,7 +42,6 @@ const owned_task_execution = @import("product_task_execution_binding");
 const product_skill = @import("metawork_product_skill");
 const recovery_job = @import("product_task_recovery_job");
 pub const approval_job = @import("product_task_approval_job");
-const agent_protocol = @import("product_agent_protocol_adapter");
 const permission_review = @import("product_permission_review");
 const permission_decision = @import("product_permission_decision");
 /// The sensitive places table, for Composition to resolve.
@@ -384,7 +387,7 @@ pub const WorkspaceOrderEffect = struct {
         if (self.manual) self.apply_fn(self.context, self.recent_order);
     }
 
-    fn rollback(self: WorkspaceOrderEffect) void {
+    pub fn rollback(self: WorkspaceOrderEffect) void {
         if (self.manual) self.rollback_fn(self.context, self.recent_order);
     }
 };
@@ -522,6 +525,11 @@ pub const Leaves = struct {
     /// approval pass, where Task steps its approval changes and the
     /// restores they admit.
     approval_lane: ?ApprovalLane = null,
+    /// Control's deletion pass: Task steps its deletions and nothing else.
+    deletions: bool = false,
+    /// Control's retirement pass: Task steps its retired credentials and
+    /// nothing else.
+    retirements: bool = false,
 };
 
 /// The approval lane: where an approval change's checkpoint exports, a
@@ -669,109 +677,54 @@ pub const MutationError = std.mem.Allocator.Error || error{
     TaskPersistenceOutcomeUnknown,
 };
 
-pub const DeletionError = error{
-    TaskBusy,
-    UnknownTask,
-    TaskReadOnly,
-    TaskPersistenceFailed,
-    TaskPersistenceOutcomeUnknown,
-};
+pub const DeletionError = deletion_runtime.DeletionError;
 
-pub const DeletionSync = struct {
-    changed: bool = false,
-    failed_task_id: ?u64 = null,
-    failed_commit: ?DurableCommit = null,
-};
+pub const DeletionSync = deletion_runtime.DeletionSync;
 
-pub const CreateCandidate = struct {
-    execution_generation: u64,
-    execution_protocol: task_state.Protocol,
-    execution_model: []u8,
-    model_intent: ?task_state.ModelIntent = null,
-    permission_profile: task_state.PermissionProfile,
-    permission_review_delegated: bool = false,
-    permission_interaction: task_state.PermissionInteraction,
-    workspace_id: u64,
-    workspace_epoch: u64,
-    workspace_root: []u8,
-    title: []u8,
-    binding: task_agent_session.Binding,
-    execution: owned_task_execution.OwnedTaskExecution,
-    pinned_catalog: ?product_skill.catalog.Snapshot,
-    mcp_authority: task_attachment.McpAuthority,
-    mcp_digest: [32]u8,
-};
+pub const CreateCandidate = task_create.CreateCandidate;
 
-pub const CreateWorkspaceTrust = union(enum) {
-    explicitly_trusted,
-    temporary: []const u8,
-};
+pub const CreateWorkspaceTrust = task_create.CreateWorkspaceTrust;
 
-pub const CreateTaskInput = struct {
-    durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
-    agent_runtime: agent.RuntimePort,
-    execution: models_contract.ConfigInput,
-    protocol: task_state.Protocol,
-    model: []const u8,
-    model_ref: ?models_contract.ModelRef = null,
-    source_generation: u64 = 0,
-    credential_generation: u64 = 0,
-    permission_profile: task_state.PermissionProfile,
-    permission_review_delegated: bool = false,
-    permission_interaction: task_state.PermissionInteraction,
-    workspace_id: u64,
-    workspace_epoch: u64,
-    workspace_root: []const u8,
-    workspace_trust: CreateWorkspaceTrust,
-    canonical_user_home: []const u8,
-    skill_catalog: ?*agent.CatalogLease,
-    granted_skill_ids: []const []const u8,
-    mcp_selection: ?*const agent.McpSelection,
-    mcp_authority: task_attachment.McpAuthority,
-    /// Membership digest of `mcp_selection`, from Product MCP.
-    mcp_digest: [32]u8,
-    pinned_catalog: *?product_skill.catalog.Snapshot,
-    max_workspace_bytes: usize,
-    max_title_bytes: usize,
-    max_model_id_bytes: usize,
-    max_runs: usize,
-    max_compacts: usize,
-    max_ui_history: usize,
-    workspace_order: WorkspaceOrderEffect,
-    text: TextProjection,
-    release: ReleaseEffects,
-};
+pub const CreateTaskInput = task_create.CreateTaskInput;
 
-pub const CreateTaskError = CreateError || agent.Error || error{
-    ProjectionCapacity,
-};
+pub const CreateTaskError = task_create.CreateTaskError;
+pub const CreateReport = task_create.CreateReport;
+pub const ApprovalRequest = task_create.ApprovalRequest;
+pub const CreateEntry = task_create.CreateEntry;
 
-pub const CreateError = std.mem.Allocator.Error || error{
-    InvalidTaskModel,
-    TaskCapacity,
-    TaskIdentityExhausted,
-    TaskPersistenceFailed,
-    TaskPersistenceOutcomeUnknown,
-};
+pub const CreateError = task_create.CreateError;
 
 pub const LifecycleSync = struct {
     changed: bool = false,
     durable_changed: bool = false,
 };
 
+/// What Task is lent to let go of what it holds. A credential Task lets go
+/// is scrubbed from every Task by Task itself (`Runtime.retireCredential`);
+/// Control scrubs what lies outside Task. Not every field is a pure leaf:
+/// Schedule's release preparation commits Schedule's store and publishes a
+/// revision, and the retirement outside Task syncs the history store, whose
+/// credential maintenance scrubs Task's preserved history with Task's own
+/// function (G3 counts both; G4 `history_scrub`).
 pub const ReleaseEffects = struct {
     context: *anyopaque,
+    /// Schedule prepares to let a credential go. False: Task keeps it.
     prepare_credential_release_fn: *const fn (*anyopaque, []const u8) bool,
-    redact_all_fn: *const fn (*anyopaque, []const u8) void,
+    /// Every projection outside Task is scrubbed of a credential Task has
+    /// already scrubbed itself of, what was shown is revoked when anything
+    /// was rewritten, and the history store learns the set without it.
+    retire_outside_task_fn: *const fn (*anyopaque, []const u8, protocol.CredentialsScrubbed) void,
     release_projection_bytes_fn: *const fn (*anyopaque, usize) void,
     discard_retry_attachment_fn: ?*const fn (*anyopaque, u64, u64) void = null,
+    /// What Task scrubs its own projections with.
+    redaction: RedactionEffects,
 
-    pub fn redactAll(self: ReleaseEffects, credential: []const u8) void {
-        self.redact_all_fn(self.context, credential);
+    pub fn prepareCredentialRelease(self: ReleaseEffects, credential: []const u8) bool {
+        return self.prepare_credential_release_fn(self.context, credential);
     }
 
-    fn prepareCredentialRelease(self: ReleaseEffects, credential: []const u8) bool {
-        return self.prepare_credential_release_fn(self.context, credential);
+    fn retireOutsideTask(self: ReleaseEffects, credential: []const u8, scrubbed: protocol.CredentialsScrubbed) void {
+        self.retire_outside_task_fn(self.context, credential, scrubbed);
     }
 
     pub fn releaseProjectionBytes(self: ReleaseEffects, bytes: usize) void {
@@ -781,51 +734,7 @@ pub const ReleaseEffects = struct {
 
 const PreparedModelIntent = model_binding.PreparedModelIntent;
 
-pub const PreparedCreate = struct {
-    runtime: *Runtime,
-    slot: usize,
-    task_id: u64,
-    previous_next_recent_order: u64,
-    release: ReleaseEffects,
-    active: bool = true,
-
-    /// Keep an unconfirmed create alive and reserve its slot without publishing it.
-    pub fn conceal(self: *PreparedCreate) void {
-        std.debug.assert(self.runtime.held_create == null);
-        self.runtime.held_create = .{ .slot = self.slot, .task = self.runtime.tasks[self.slot].? };
-        self.runtime.tasks[self.slot] = null;
-    }
-
-    pub fn reveal(self: *PreparedCreate) void {
-        const held = self.runtime.held_create.?;
-        std.debug.assert(held.slot == self.slot and self.runtime.tasks[self.slot] == null);
-        self.runtime.tasks[self.slot] = held.task;
-        self.runtime.held_create = null;
-    }
-
-    pub fn id(self: *const PreparedCreate) u64 {
-        return self.task_id;
-    }
-
-    pub fn complete(self: *PreparedCreate) u64 {
-        std.debug.assert(self.active);
-        self.runtime.noteSearchChange();
-        self.active = false;
-        return self.task_id;
-    }
-
-    pub fn rollback(self: *PreparedCreate) void {
-        std.debug.assert(self.active);
-        const removed = self.runtime.tasks[self.slot].?;
-        self.runtime.tasks[self.slot] = null;
-        if (self.runtime.next_task_id == self.task_id + 1) self.runtime.next_task_id = self.task_id;
-        if (self.runtime.next_recent_order == self.previous_next_recent_order + 1)
-            self.runtime.next_recent_order = self.previous_next_recent_order;
-        deinitTask(self.runtime, removed, self.release);
-        self.runtime.allocator.destroy(removed);
-        self.active = false;
-    }
-};
+pub const PreparedCreate = task_create.PreparedCreate;
 
 pub const PreparedRun = struct {
     runtime: *Runtime,
@@ -1108,55 +1017,12 @@ pub const CheckpointEffects = struct {
     }
 };
 
-pub const SessionReleaseOutcome = enum { unchanged, started, failed };
-
-pub const SessionReleaseEffect = struct {
-    context: *anyopaque,
-    release_fn: *const fn (*anyopaque, u64) SessionReleaseOutcome,
-
-    fn release(self: SessionReleaseEffect, task_id: u64) SessionReleaseOutcome {
-        return self.release_fn(self.context, task_id);
-    }
-};
-
 pub const ExecutorCancellation = struct {
     context: *anyopaque,
     cancel_fn: *const fn (*anyopaque, *anyopaque) bool,
 
     fn cancel(self: ExecutorCancellation, identity: *anyopaque) bool {
         return self.cancel_fn(self.context, identity);
-    }
-};
-
-pub const DeletionEffects = struct {
-    context: *anyopaque,
-    release_session_fn: *const fn (*anyopaque, u64) SessionReleaseOutcome,
-    commit_without_task_fn: *const fn (*anyopaque, u64) error{TaskBusy}!DurableCommit,
-    resources_quiescent_fn: ?*const fn (*anyopaque, u64, u64) bool = null,
-    task_deleted_fn: ?*const fn (*anyopaque, u64) void = null,
-    delete_checkpoint_task_fn: *const fn (*anyopaque, u64) void,
-    delete_file_change_task_fn: *const fn (*anyopaque, u64) void,
-    delete_attachment_task_fn: *const fn (*anyopaque, u64) void,
-    release: ReleaseEffects,
-
-    fn releaseSession(self: DeletionEffects, task_id: u64) SessionReleaseOutcome {
-        return self.release_session_fn(self.context, task_id);
-    }
-
-    fn commitWithoutTask(self: DeletionEffects, workspace_id: u64) error{TaskBusy}!DurableCommit {
-        return self.commit_without_task_fn(self.context, workspace_id);
-    }
-
-    fn deleteCheckpointTask(self: DeletionEffects, task_id: u64) void {
-        self.delete_checkpoint_task_fn(self.context, task_id);
-    }
-
-    fn deleteFileChangeTask(self: DeletionEffects, task_id: u64) void {
-        self.delete_file_change_task_fn(self.context, task_id);
-    }
-
-    fn deleteAttachmentTask(self: DeletionEffects, task_id: u64) void {
-        self.delete_attachment_task_fn(self.context, task_id);
     }
 };
 
@@ -1266,6 +1132,7 @@ pub const HistoryFrames = struct {
     next_task_id: u64,
     next_recent_order: u64,
     owned_task_floor: u64,
+    default_approval_mode: task_state.ApprovalMode,
 
     pub fn deinit(self: *HistoryFrames) void {
         task_persistence.deinitTaskWires(self.allocator, self.tasks);
@@ -1325,6 +1192,20 @@ pub const MetaskUnauthorizedSink = struct {
     context: *anyopaque,
     report_fn: *const fn (*anyopaque, u64, ?[]const u8) void,
 };
+
+/// For task/create.zig: a slot for the new Task and the id it takes, the
+/// same way Runtime's own code does, without widening what Control sees.
+pub fn reserveCreateSlot(self: *Runtime) std.mem.Allocator.Error!usize {
+    return self.reserveTaskSlot();
+}
+
+pub fn takeCreateTaskId(self: *Runtime) error{TaskIdentityExhausted}!u64 {
+    return self.takeTaskId();
+}
+
+pub fn peekCreateTaskId(self: *const Runtime) error{TaskIdentityExhausted}!u64 {
+    return self.peekTaskId();
+}
 
 /// For the Task modules split out of this file: they find a Task record
 /// without Runtime handing one to anyone else.
@@ -1392,6 +1273,14 @@ pub const Runtime = struct {
     /// may judge.
     metask_unauthorized: ?MetaskUnauthorizedSink = null,
     held_create: ?struct { slot: usize, task: *task_state.Task } = null,
+    /// The approval mode a person's new Task starts in when they choose
+    /// none: the mode of the last one they created (task/create.zig).
+    default_approval_mode: task_state.ApprovalMode = .auto_review,
+    /// A deleting Task's record, out of the collection while history is
+    /// written without it (task/deletion_runtime.zig).
+    held_removal: ?struct { slot: usize, task: *task_state.Task, serial: u64 } = null,
+    removal_serial: u64 = 0,
+    retirement_serial: u64 = 0,
     /// Key of MetaWork's own data directory. A built-in Write or Edit into
     /// it is denied however the Task answers (permission hard limit). Null
     /// when Composition named none or the path cannot be keyed.
@@ -1724,229 +1613,23 @@ pub const Runtime = struct {
         return self.next_task_id != std.math.maxInt(u64);
     }
 
-    pub fn openTask(
-        self: *Runtime,
-        input: CreateTaskInput,
-    ) CreateTaskError!PreparedCreate {
-        var model_intent = if (input.model_ref) |model|
-            task_state.ModelIntent.init(self.allocator, model, 1) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidModelIntent => return error.InvalidTaskModel,
-            }
-        else
-            null;
-        var intent_live = true;
-        errdefer if (intent_live) if (model_intent) |*intent| intent.deinit(self.allocator);
-        const execution_model = (try input.text.project(
-            input.model,
-            input.max_model_id_bytes,
-            &.{},
-            0,
-        )).value;
-        var model_live = true;
-        errdefer if (model_live) input.text.discardCandidate(execution_model);
-        const projected_workspace = try input.text.project(
-            input.workspace_root,
-            input.max_workspace_bytes,
-            &.{input.execution.projectedKey()},
-            0,
-        );
-        var workspace_live = true;
-        errdefer if (workspace_live)
-            input.text.discardCandidate(projected_workspace.value);
-        const title = (try input.text.project(
-            "",
-            input.max_title_bytes,
-            &.{},
-            0,
-        )).value;
-        var title_live = true;
-        errdefer if (title_live) input.text.discardCandidate(title);
-        var execution = try owned_task_execution.OwnedTaskExecution.clone(
-            self.allocator,
-            input.execution,
-        );
-        execution.source_generation = input.source_generation;
-        execution.credential_generation = input.credential_generation;
-        execution.model_intent_revision = if (input.source_generation != 0)
-            if (model_intent) |intent| intent.revision else 0
-        else
-            0;
-        errdefer execution.deinit();
-        var epoch_storage: [32]u8 = undefined;
-        const epoch_token = std.fmt.bufPrint(
-            &epoch_storage,
-            "{d}",
-            .{input.workspace_epoch},
-        ) catch unreachable;
-        const permission = agentSessionPermission(input.permission_profile);
-        // Read, not taken. A Session now carries the Task it belongs to, so
-        // the identity has to exist before the Session does -- but *taking*
-        // it here would burn an id whenever opening the Session fails, and
-        // Task ids are durable and user-visible, so they would start
-        // skipping for a reason nobody could see. `create` still takes it,
-        // and asserts it got the one the Session was opened with: nothing
-        // else can take an id in between, and that is now checked rather
-        // than assumed.
-        const task_id = try self.peekTaskId();
-        var model_declarations: [models_contract.max_model_declarations]agent.ModelDeclaration = undefined;
-        std.debug.assert(input.execution.target.model_declarations.len <= model_declarations.len);
-        for (input.execution.target.model_declarations, 0..) |entry, index| model_declarations[index] = .{ .model = entry.model, .image_input = entry.facts.image_input, .max_input_tokens = entry.facts.max_input_tokens, .max_output_tokens = entry.facts.max_output_tokens };
-        var binding = try task_agent_session.Binding.open(input.agent_runtime, .{
-            .durable_budget = input.durable_budget,
-            .task_id = task_id,
-            // A fresh Task starts at the durable default, and this is the one
-            // place that has to agree with it.
-            .binding_epoch = task_state.DurableTaskRecord.initial_binding_epoch,
-            .model_binding = .{
-                .model_declarations = model_declarations[0..input.execution.target.model_declarations.len],
-                .target = .{
-                    .provider_id = input.execution.target.provider_id,
-                    .protocol = agent_protocol.toAgent(input.execution.target.protocol),
-                    .base_url = input.execution.target.base_url,
-                    .model = input.model,
-                },
-                .credential = input.execution.api_key,
-            },
-            .permission_mode = permission.mode,
-            .shell_policy = permission.shell,
-            .workspace = .{
-                .canonical_root = input.workspace_root,
-                .trust = switch (input.workspace_trust) {
-                    .explicitly_trusted => .explicitly_trusted,
-                    .temporary => |root| .{ .temporary = root },
-                },
-            },
-            .canonical_user_home = input.canonical_user_home,
-            .workspace_epoch = if (input.canonical_user_home.len != 0)
-                epoch_token
-            else
-                "",
-            .skill_catalog = input.skill_catalog,
-            .skill_policy = if (input.skill_catalog != null) .{
-                .granted_skill_ids = input.granted_skill_ids,
-            } else null,
-            .mcp_selection = input.mcp_selection,
-        });
-        var pinned: ?product_skill.catalog.Snapshot = input.pinned_catalog.*;
-        input.pinned_catalog.* = null;
-        var candidate = CreateCandidate{
-            .execution_generation = input.execution.execution_generation,
-            .execution_protocol = input.protocol,
-            .execution_model = execution_model,
-            .model_intent = model_intent,
-            .permission_profile = input.permission_profile,
-            .permission_review_delegated = input.permission_review_delegated,
-            .permission_interaction = input.permission_interaction,
-            .workspace_id = input.workspace_id,
-            .workspace_epoch = input.workspace_epoch,
-            .workspace_root = projected_workspace.value,
-            .title = title,
-            .binding = binding.take(),
-            .execution = execution.take(),
-            .pinned_catalog = pinned,
-            .mcp_authority = input.mcp_authority,
-            .mcp_digest = input.mcp_digest,
-        };
-        model_live = false;
-        intent_live = false;
-        workspace_live = false;
-        title_live = false;
-        pinned = null;
-        input.workspace_order.apply();
-        const result = self.create(
-            &candidate,
-            task_id,
-            input.max_runs,
-            input.max_compacts,
-            input.max_ui_history,
-            input.release,
-        ) catch |err| {
-            input.workspace_order.rollback();
-            return err;
-        };
-        return result;
+    pub fn openTask(self: *Runtime, input: CreateTaskInput, report: *CreateReport) CreateTaskError!PreparedCreate {
+        return task_create.openTask(self, input, report);
     }
 
-    /// Takes every owned field in `candidate` on entry. Failure closes the
-    /// fresh Session and releases all candidate resources; success publishes a
-    /// fully formed Task as a prepared candidate for the composition-owned
-    /// durable decision.
-    pub fn create(
-        self: *Runtime,
-        candidate: *CreateCandidate,
-        task_id: u64,
-        max_runs: usize,
-        max_compacts: usize,
-        max_ui_history: usize,
-        release: ReleaseEffects,
-    ) CreateError!PreparedCreate {
-        var owned = candidate.*;
-        candidate.* = undefined;
-        var owned_live = true;
-        errdefer if (owned_live) deinitCreateCandidate(self, &owned, release);
-        const slot = try self.reserveTaskSlot();
-        const runs = try self.allocator.alloc(?task_state.RunRecord, max_runs);
-        var runs_owned = true;
-        errdefer if (runs_owned) self.allocator.free(runs);
-        @memset(runs, null);
-        const compacts = try self.allocator.alloc(?task_state.CompactRecord, max_compacts);
-        var compacts_owned = true;
-        errdefer if (compacts_owned) self.allocator.free(compacts);
-        @memset(compacts, null);
-        const ui_history = try self.allocator.alloc(?task_state.UiRecord, max_ui_history);
-        var ui_history_owned = true;
-        errdefer if (ui_history_owned) self.allocator.free(ui_history);
-        @memset(ui_history, null);
-        // The Session was opened for this id, so the two must be the same id.
-        // Checked rather than trusted: the gap between the read and the take
-        // is where a second taker would show up.
-        const taken = try self.takeTaskId();
-        std.debug.assert(taken == task_id);
-        const previous_next_recent_order = self.next_recent_order;
-        const record = try self.allocator.create(task_state.Task);
-        record.* = .{
-            .durable = .{
-                .id = task_id,
-                .recent_order = self.takeRecentOrder(),
-                .execution_generation = owned.execution_generation,
-                .execution_protocol = owned.execution_protocol,
-                .execution_model = owned.execution_model,
-                .model_intent = owned.model_intent,
-                .permission_profile = owned.permission_profile,
-                .permission_review_delegated = owned.permission_review_delegated,
-                .permission_interaction = owned.permission_interaction,
-                .workspace_id = owned.workspace_id,
-                .workspace_epoch = owned.workspace_epoch,
-                .workspace_root = owned.workspace_root,
-                .title = owned.title,
-                .runs = runs,
-                .compacts = compacts,
-                .ui_history = ui_history,
-            },
-            .runtime = .{
-                .mcp_authority = owned.mcp_authority,
-                .mcp_digest = owned.mcp_digest,
-                .attachment = .{ .attached = .{
-                    .binding = owned.binding.take(),
-                    .execution = owned.execution.take(),
-                    .pinned_catalog = owned.pinned_catalog,
-                } },
-            },
-        };
-        self.tasks[slot] = record;
-        runs_owned = false;
-        compacts_owned = false;
-        ui_history_owned = false;
-        owned_live = false;
-        owned = undefined;
-        return .{
-            .runtime = self,
-            .slot = slot,
-            .task_id = task_id,
-            .previous_next_recent_order = previous_next_recent_order,
-            .release = release,
-        };
+    /// The approval mode a person's new Task starts in when they choose none.
+    pub fn defaultApprovalMode(self: *const Runtime) task_state.ApprovalMode {
+        return self.default_approval_mode;
+    }
+
+    /// The remembered default as history recovered it: a preference, so an
+    /// unreadable value falls back rather than failing the restore.
+    pub fn restoreApprovalDefault(self: *Runtime, mode: task_state.ApprovalMode) void {
+        self.default_approval_mode = mode;
+    }
+
+    pub fn create(self: *Runtime, candidate: *CreateCandidate, task_id: u64, max_runs: usize, max_compacts: usize, max_ui_history: usize, release: ReleaseEffects) CreateError!PreparedCreate {
+        return task_create.create(self, candidate, task_id, max_runs, max_compacts, max_ui_history, release);
     }
 
     pub fn receiveInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: RunInput, effects: OperationEffects) RunError!Submission {
@@ -1988,6 +1671,11 @@ pub const Runtime = struct {
         /// The Tasks with an approval change or a permission observation
         /// to consume instead, for the approval pass.
         approvals: bool = false,
+        /// The Tasks being deleted instead, for the deletion pass.
+        deletes: bool = false,
+        /// The Tasks holding a retired credential instead, for the
+        /// retirement pass.
+        retires: bool = false,
 
         pub fn restoring(self: TaskIdIterator) TaskIdIterator {
             return .{ .runtime = self.runtime, .restores = true };
@@ -1995,6 +1683,14 @@ pub const Runtime = struct {
 
         pub fn approving(self: TaskIdIterator) TaskIdIterator {
             return .{ .runtime = self.runtime, .approvals = true };
+        }
+
+        pub fn deleting(self: TaskIdIterator) TaskIdIterator {
+            return .{ .runtime = self.runtime, .deletes = true };
+        }
+
+        pub fn retiring(self: TaskIdIterator) TaskIdIterator {
+            return .{ .runtime = self.runtime, .retires = true };
         }
 
         pub fn next(self: *TaskIdIterator) ?u64 {
@@ -2006,6 +1702,10 @@ pub const Runtime = struct {
                     if (task.runtime.restore_job != null) return task.durable.id;
                 } else if (self.approvals) {
                     if (approval.hasApprovalWork(task)) return task.durable.id;
+                } else if (self.deletes) {
+                    if (task.deletion == .deleting) return task.durable.id;
+                } else if (self.retires) {
+                    if (retiredCredentialOf(task) != null) return task.durable.id;
                 } else if (input_queue.hasInputWork(self.runtime, task)) return task.durable.id;
             }
             return null;
@@ -2026,6 +1726,8 @@ pub const Runtime = struct {
 
     /// The one way Task's input units advance.
     pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
+        if (leaves.deletions) return deletion_runtime.step(self, task_id, facts, leaves);
+        if (leaves.retirements) return credential_retirement.step(self, task_id, facts);
         // A restore attempt's result settles only in the lifecycle pass.
         if (leaves.settle_restores != null) return recovery_runtime.attemptStep(self, task_id, facts);
         if (self.restore_command) |*command| if (command.admission.task_id == task_id)
@@ -2053,6 +1755,8 @@ pub const Runtime = struct {
             if (recovery_runtime.attemptSettle(self, ticket, outcome, leaves)) |settled| return settled;
         }
         if (ticket.unit == .approval) return approval.settle(self, ticket, outcome, leaves);
+        if (ticket.unit == .deletion) return deletion_runtime.settle(self, ticket, outcome, leaves);
+        if (ticket.unit == .credential_retirement) return credential_retirement.settle(self, ticket, outcome, leaves);
         var out: run_admission.Out = .{};
         const admission = run_admission.admissionFor(self, ticket.task_id);
         if (admission == null or admission.?.awaiting == null or admission.?.awaiting.?.serial != ticket.serial) {
@@ -2626,127 +2330,16 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Pressure release uses the ordinary close owner, but never cancels work.
-    /// The caller retries admission after completion; no operation is replayed.
     pub fn releaseIdleSession(self: *Runtime, except_task_id: ?u64, notifier: task_execution.Notifier) (agent.Error || std.mem.Allocator.Error || std.Thread.SpawnError)!bool {
-        if (self.sessionCloseBlockers().closing != null) return false;
-        var candidate: ?*task_state.Task = null;
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            if (except_task_id == task.durable.id or !idleSessionReleasable(task)) continue;
-            if (candidate == null or task.durable.recent_order < candidate.?.durable.recent_order)
-                candidate = task;
-        }
-        const task = candidate orelse return false;
-        var access = try task.runtime.acquireAccess();
-        const capabilities = access.captureRestoreInputs() catch |err| {
-            access.deinit();
-            return err;
-        };
-        access.deinit();
-        task.runtime.parked_capabilities = capabilities;
-        const attached = task.runtime.attached().?;
-        task.runtime.restore_catalog = attached.pinned_catalog;
-        attached.pinned_catalog = null;
-        startCloseWorker(task, notifier, false) catch |err| {
-            task.runtime.attached().?.pinned_catalog = task.runtime.restore_catalog;
-            task.runtime.restore_catalog = null;
-            task.runtime.parked_capabilities.?.release() catch {};
-            task.runtime.parked_capabilities = null;
-            return err;
-        };
-        return true;
+        return task_session.releaseIdleSession(self, except_task_id, notifier);
     }
 
     pub fn retryFailedSessionClose(self: *Runtime, task_id: u64, expected_binding_epoch: u64, effects: OperationEffects) CloseError!bool {
-        const task = self.find(task_id) orelse return false;
-        if (task.durable.binding_epoch != expected_binding_epoch or !canRetryFailedSessionClose(task)) return false;
-        return self.beginDetach(task_id, effects);
+        return task_session.retryFailedSessionClose(self, task_id, expected_binding_epoch, effects);
     }
 
-    pub fn beginDetach(
-        self: *Runtime,
-        task_id: u64,
-        effects: OperationEffects,
-    ) CloseError!bool {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (task.runtime.close_requested or task.runtime.close_thread != null)
-            return error.CloseInProgress;
-        const retrying = task.runtime.close_failed and
-            task.runtime.hasClosingSession();
-        if (task.runtime.live() == null) return false;
-        _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
-        if (task.runtime.active_operation == .compact) {
-            const compact_id = switch (task.runtime.active_operation) {
-                .compact => |id| id,
-                else => unreachable,
-            };
-            const compact = task_state.findCompact(
-                task.durable.compacts,
-                compact_id,
-            ) orelse return error.NoSuchCompact;
-            _ = try cancelCompactRecord(
-                task,
-                compact,
-                .session_close,
-                effects,
-            );
-        }
-        var observation_access = task.runtime.acquireAccess() catch null;
-        defer if (observation_access) |*access| access.deinit();
-        const cancelled_ui = if (task.runtime.pending_ui_request_id != 0 and
-            observation_access != null)
-            prepareCancelledUiRecord(
-                self,
-                task,
-                &observation_access.?,
-                task.runtime.active_run_id,
-                if (task_state.findRun(
-                    task.durable.runs,
-                    task.runtime.active_run_id,
-                )) |run_record|
-                    run_record.redactionSecrets()
-                else if (task.runtime.execution()) |execution|
-                    &.{execution.projectedSecret()}
-                else
-                    &.{},
-            )
-        else
-            null;
-        try ensureCancellationHistory(self.allocator, task, cancelled_ui);
-        if (task_state.findRun(
-            task.durable.runs,
-            task.runtime.active_run_id,
-        )) |run_record| {
-            const dispatch = requestRunTermination(self.log_sink, task.durable.id, run_record, .session_close);
-            if (effects.executor.cancel(run_record)) {
-                run_record.terminal_observed = true;
-            } else if (task_policy.dispatchedControlStale(dispatch)) {
-                std.debug.panic(
-                    "active Task Run {d} published a stale RunControl",
-                    .{run_record.id},
-                );
-            }
-        }
-        task.runtime.cancel_requested = task.runtime.active_operation == .run;
-        if (task_state.findRun(
-            task.durable.runs,
-            task.runtime.active_run_id,
-        )) |run_record| {
-            if (!task_state.isTerminalPhase(task_state.runPhase(run_record)))
-                _ = task_state.setActivePhase(run_record, .stopping);
-        }
-        task.runtime.close_requested = true;
-        task.runtime.permission_review.invalidate();
-        if (closeReady(task))
-            try startCloseWorker(task, effects.worker.notifier, retrying);
-        if (cancelled_ui) |record| switch (pushUiRecord(task, record)) {
-            .inserted => self.recordPermissionAnswer(task.durable.id, &record),
-            .already_resolved => {},
-            .identity_collision => if (observation_access) |*access|
-                failUiRequestIdentityCollision(task, access, record.run_id),
-        };
-        return true;
+    pub fn beginDetach(self: *Runtime, task_id: u64, effects: OperationEffects) CloseError!bool {
+        return task_session.beginDetach(self, task_id, effects);
     }
 
     pub fn taskExists(self: *const Runtime, task_id: u64) bool {
@@ -2999,15 +2592,23 @@ pub const Runtime = struct {
     /// can borrow it has quiesced. Control separately joins independent reviews.
     pub fn retiredCredential(self: *Runtime, task_id: u64) ?[]u8 {
         const task = self.find(task_id) orelse return null;
+        return retiredCredentialOf(task);
+    }
+
+    fn retiredCredentialOf(task: *const task_state.Task) ?[]u8 {
         if (task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) return null;
         for (task.durable.runs) |entry| if (entry) |run| if (run.execution != null) return null;
         for (task.durable.compacts) |entry| if (entry) |compact| {
             if (compact.redaction_secret.len != 0 and !compact.event_stream_finalized) return null;
         };
-        const execution = task.runtime.execution() orelse return null;
+        const execution = task.runtime.executionConst() orelse return null;
         return if (execution.retired_credentials.items.len != 0) execution.retired_credentials.items[0] else null;
     }
 
+    /// Releases the retired credential `retiredCredential` named. In the
+    /// retirement pass only after Control scrubbed every projection outside
+    /// Task of it and Task its own (task/credential_retirement.zig; its
+    /// order is pinned by tests, not by this signature).
     pub fn releaseRetiredCredential(self: *Runtime, task_id: u64) void {
         const task = self.find(task_id) orelse unreachable;
         const execution = task.runtime.execution() orelse unreachable;
@@ -3026,17 +2627,13 @@ pub const Runtime = struct {
         }
     }
 
-    pub fn retireQuiescentCredentials(self: *Runtime, effects: ReleaseEffects, reviewing: *const fn (*anyopaque, u64) bool) void {
-        for (self.tasks) |entry| if (entry) |task| {
-            const id = task.durable.id;
-            if (reviewing(effects.context, id)) continue;
-            while (self.retiredCredential(id)) |value| {
-                if (!effects.prepareCredentialRelease(value)) break;
-                effects.redactAll(value);
-                // Unfinished history maintenance owns its own secret copy.
-                self.releaseRetiredCredential(id);
-            }
-        };
+    /// Lets go of a credential Task no longer holds: every Task scrubs its
+    /// projections and preserved history of it, then Control scrubs what is
+    /// outside Task. The caller releases it after.
+    pub fn retireCredential(self: *Runtime, effects: ReleaseEffects, credential: []const u8) void {
+        if (credential.len == 0) return;
+        const scrubbed = self.noteCredentialsLearned(.{ .values = &.{credential} }, effects.redaction);
+        effects.retireOutsideTask(credential, scrubbed);
     }
 
     pub fn runExecutionIdentity(
@@ -3636,113 +3233,14 @@ pub const Runtime = struct {
             task.read_only_history == null;
     }
 
-    pub const DeletionStart = union(enum) { unchanged, requested, stop_failed: ControlError };
-
-    pub fn beginDeletion(self: *Runtime, task_id: u64, effects: OperationEffects) DeletionError!DeletionStart {
-        if (!try self.requestDeletion(task_id)) return .unchanged;
-        self.stopOperation(task_id, effects) catch |err| {
-            self.find(task_id).?.deletion = .failed;
-            return .{ .stop_failed = err };
-        };
-        return .requested;
-    }
+    pub const DeletionStart = deletion_runtime.DeletionStart;
 
     fn requestDeletion(self: *Runtime, task_id: u64) DeletionError!bool {
-        const task = self.find(task_id) orelse return error.UnknownTask;
-        if (deleteBlocker(task)) |blocker| switch (blocker) {
-            .history_read_only => return error.TaskReadOnly,
-            .deleting => return false,
-            else => return error.TaskBusy,
-        };
-        task.runtime.permission_review.invalidate();
-        task.deletion = .deleting;
-        _ = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
-        _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
-        return true;
+        return deletion_runtime.requestDeletion(self, task_id);
     }
 
-    /// Advances accepted Task deletion intents. The Runtime owns the state
-    /// machine and removes the Task candidate before the shared history commit;
-    /// composition may remove an automatic Workspace in that same callback.
-    pub fn syncDeletions(
-        self: *Runtime,
-        checkpoint_store_available: bool,
-        effects: DeletionEffects,
-    ) DeletionSync {
-        var result: DeletionSync = .{};
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            if (task.deletion != .deleting) continue;
-            const session: task_deletion.Session = if (task.runtime.hasAttachedSession())
-                .attached
-            else if (task.runtime.hasClosingSession())
-                if (task.runtime.close_failed) .retryable_close_failure else .closing
-            else
-                .detached;
-            const decision = task_deletion.decide(task.deletion, .{
-                .checkpoint_pending = checkpoint_store_available and
-                    task.runtime.worker_leases.hasLive(),
-                // A requested close may still be waiting for worker leases;
-                // deletion must not issue a second detach in that interval.
-                .close_operation_running = sessionState(task) == .closing,
-                .unfinalized_terminal_events = task_state.hasUnfinalizedTerminalEvents(task),
-                .session = session,
-                .has_live_workers = task.runtime.worker_leases.hasLive(),
-            });
-            switch (decision) {
-                .wait => {},
-                .cancel_checkpoint => cancelTaskCheckpoints(task),
-                .release_session => switch (effects.releaseSession(task.durable.id)) {
-                    .unchanged, .started => result.changed = true,
-                    .failed => {
-                        task.deletion = .failed;
-                        result.changed = true;
-                        result.failed_task_id = task.durable.id;
-                    },
-                },
-                .commit_record_deletion => {
-                    if (effects.resources_quiescent_fn) |quiescent|
-                        if (!quiescent(effects.context, task.durable.id, task.durable.workspace_id)) continue;
-                    const task_id = task.durable.id;
-                    const workspace_id = task.durable.workspace_id;
-                    const removed = task;
-                    entry.* = null;
-                    const commit = effects.commitWithoutTask(workspace_id) catch {
-                        entry.* = removed;
-                        continue;
-                    };
-                    switch (commit) {
-                        .committed => {
-                            if (effects.task_deleted_fn) |deleted| deleted(effects.context, task_id);
-                            if (self.ownsTaskStorage(task_id)) {
-                                effects.deleteCheckpointTask(task_id);
-                                effects.deleteFileChangeTask(task_id);
-                                effects.deleteAttachmentTask(task_id);
-                            }
-                            deinitTask(self, removed, effects.release);
-                            self.allocator.destroy(removed);
-                            self.noteSearchChange();
-                            result.changed = true;
-                        },
-                        .failed => {
-                            entry.* = removed;
-                            entry.*.?.deletion = .failed;
-                            result.changed = true;
-                            result.failed_task_id = task_id;
-                            result.failed_commit = .failed;
-                        },
-                        .outcome_unknown => {
-                            entry.* = removed;
-                            entry.*.?.deletion = .failed;
-                            result.changed = true;
-                            result.failed_task_id = task_id;
-                            result.failed_commit = .outcome_unknown;
-                        },
-                    }
-                },
-            }
-        }
-        return result;
+    pub fn beginDeletion(self: *Runtime, task_id: u64, effects: OperationEffects) DeletionError!DeletionStart {
+        return deletion_runtime.beginDeletion(self, task_id, effects);
     }
 
     pub fn projectHasTasks(self: *const Runtime, project_id: u64) bool {
@@ -3758,20 +3256,8 @@ pub const Runtime = struct {
         return false;
     }
 
-    pub fn releaseWorkspaceSessions(
-        self: *Runtime,
-        workspace_id: u64,
-        effect: SessionReleaseEffect,
-    ) bool {
-        for (self.tasks) |*entry| {
-            const task = entry.* orelse continue;
-            if (task.durable.workspace_id != workspace_id) continue;
-            _ = self.cancelWaitingInputs(task.durable.id, .workspace_removing, .all);
-            _ = self.cancelInputContinuation(task.durable.id, null, .workspace_removing);
-            if (!task.runtime.hasAttachedSession()) continue;
-            if (effect.release(task.durable.id) == .failed) return false;
-        }
-        return true;
+    pub fn releaseWorkspaceSessions(self: *Runtime, workspace_id: u64, effects: OperationEffects) bool {
+        return task_session.releaseWorkspaceSessions(self, workspace_id, effects);
     }
 
     pub fn hasActiveOperation(self: *const Runtime, workspace_id: ?u64) bool {
@@ -4109,6 +3595,7 @@ pub const Runtime = struct {
             .next_task_id = self.next_task_id,
             .next_recent_order = self.next_recent_order,
             .owned_task_floor = self.owned_task_floor,
+            .default_approval_mode = self.default_approval_mode,
         };
     }
 
@@ -4144,17 +3631,33 @@ pub const Runtime = struct {
     /// the one whose need it was, scrubs its projections and preserved
     /// history of them before anything of the pass is published or captured
     /// for history.
-    pub fn noteCredentialsLearned(self: *Runtime, credentials: []const []const u8, redaction: RedactionEffects) protocol.CredentialsScrubbed {
-        var scrubbed: protocol.CredentialsScrubbed = .{};
-        for (credentials) |credential| {
-            if (credential.len == 0) continue;
-            self.redactPreservedHistory(credential) catch {
-                scrubbed.history_write_failed = true;
-            };
-            if (self.redactProjectionsNoFail(credential, redaction)) scrubbed.rewrote = true;
+    pub fn noteCredentialsLearned(self: *Runtime, credentials: protocol.LearnedCredentials, redaction: RedactionEffects) protocol.CredentialsScrubbed {
+        var scrub: CredentialScrubPass = .{ .runtime = self, .redaction = redaction };
+        switch (credentials) {
+            .values => |values| for (values) |credential| scrub.scrub(credential),
+            .source => |source| source.visit_fn(source.context, &scrub, CredentialScrubPass.visit) catch unreachable,
         }
-        return scrubbed;
+        return scrub.scrubbed;
     }
+
+    const CredentialScrubPass = struct {
+        runtime: *Runtime,
+        redaction: RedactionEffects,
+        scrubbed: protocol.CredentialsScrubbed = .{},
+
+        fn scrub(self: *CredentialScrubPass, credential: []const u8) void {
+            if (credential.len == 0) return;
+            self.runtime.redactPreservedHistory(credential) catch {
+                self.scrubbed.history_write_failed = true;
+            };
+            if (self.runtime.redactProjectionsNoFail(credential, self.redaction)) self.scrubbed.rewrote = true;
+        }
+
+        fn visit(context: *anyopaque, credential: []const u8) std.mem.Allocator.Error!void {
+            const self: *CredentialScrubPass = @ptrCast(@alignCast(context));
+            self.scrub(credential);
+        }
+    };
 
     pub fn redactPreservedHistory(self: *Runtime, credential: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -6224,7 +5727,7 @@ pub const Runtime = struct {
                     task.runtime.closingWorkerBinding().?.state() == .released,
                 );
                 var live = task.runtime.detach(.released);
-                releaseExecutionValueNoFail(task, &live.execution, effects);
+                releaseExecutionValueNoFail(self, task, &live.execution, effects);
                 if (live.pinned_catalog) |*snapshot| {
                     effects.releaseProjectionBytes(snapshot.projected_bytes);
                     snapshot.deinit();
@@ -7052,13 +6555,14 @@ pub fn redactTrackedTextSecrets(target: *task_state.TrackedText, secrets: []cons
 }
 
 fn releaseExecutionValueNoFail(
+    self: *Runtime,
     task: *task_state.Task,
     execution: anytype,
     effects: ReleaseEffects,
 ) void {
     const credential = execution.projectedSecret();
-    effects.redactAll(credential);
-    for (execution.retired_credentials.items) |value| effects.redactAll(value);
+    self.retireCredential(effects, credential);
+    for (execution.retired_credentials.items) |value| self.retireCredential(effects, value);
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         run.initial_credentials[0] = &.{};
@@ -7078,14 +6582,14 @@ fn prepareMediaCredentialRelease(effects: ReleaseEffects, candidate: *const mode
 
 fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: ReleaseEffects) void {
     if (run.image_execution) |*image| {
-        effects.redactAll(image.candidate.input().bearer);
-        for (image.authorization.versions.items) |value| effects.redactAll(value);
+        self.retireCredential(effects, image.candidate.input().bearer);
+        for (image.authorization.versions.items) |value| self.retireCredential(effects, value);
         image.deinit();
         run.image_execution = null;
     }
     if (run.video_execution) |*video| {
-        effects.redactAll(video.candidate.input().bearer);
-        for (video.authorization.versions.items) |value| effects.redactAll(value);
+        self.retireCredential(effects, video.candidate.input().bearer);
+        for (video.authorization.versions.items) |value| self.retireCredential(effects, value);
         video.deinit();
         run.video_execution = null;
     }
@@ -7102,49 +6606,13 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
     run.initial_credentials = @splat(&.{});
 }
 
-fn releaseProjectedSlice(
+pub fn releaseProjectedSlice(
     self: *Runtime,
     effects: ReleaseEffects,
     value: []u8,
 ) void {
     effects.releaseProjectionBytes(value.len);
     self.allocator.free(value);
-}
-
-fn deinitCreateCandidate(
-    self: *Runtime,
-    candidate: *CreateCandidate,
-    effects: ReleaseEffects,
-) void {
-    switch (candidate.binding.state()) {
-        .owned => {
-            switch (candidate.binding.closeOutcome(.session_close)) {
-                .closed => {},
-                .failure => @panic("fresh Task Session close failed during create rollback"),
-            }
-            candidate.binding.releaseClosed() catch |err| {
-                if (err == error.RuntimeShuttingDown)
-                    candidate.binding.abandonForRuntimeDeinit()
-                else
-                    @panic("fresh Task Session release failed during create rollback");
-            };
-        },
-        .closed => candidate.binding.releaseClosed() catch
-            candidate.binding.abandonForRuntimeDeinit(),
-        .released, .relinquished, .moved, .fixture, .abandoned => {},
-    }
-    const credential = candidate.execution.projectedSecret();
-    effects.redactAll(credential);
-    candidate.execution.deinit();
-    if (candidate.model_intent) |*intent| intent.deinit(self.allocator);
-    if (candidate.pinned_catalog) |*catalog| {
-        effects.releaseProjectionBytes(catalog.projected_bytes);
-        catalog.deinit();
-    }
-    releaseProjectedSlice(self, effects, candidate.execution_model);
-    releaseProjectedSlice(self, effects, candidate.workspace_root);
-    releaseProjectedSlice(self, effects, candidate.title);
-    candidate.* = undefined;
 }
 
 fn releaseTrackedText(
@@ -7245,7 +6713,7 @@ fn releaseAutomaticTitle(title: *task_state.AutomaticTitle) void {
     title.state.store(.settled, .release);
 }
 
-fn cancelTaskCheckpoints(task: *task_state.Task) void {
+pub fn cancelTaskCheckpoints(task: *task_state.Task) void {
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         switch (run.checkpoint.state.load(.acquire)) {
@@ -7411,7 +6879,7 @@ fn dispatchStops(dispatch: task_state.RunTerminationDispatch) bool {
     };
 }
 
-fn requestRunTermination(
+pub fn requestRunTermination(
     log_sink: ?log.Sink,
     task_id: u64,
     run: *task_state.RunRecord,
@@ -7526,7 +6994,7 @@ fn archiveBlocker(task: *const task_state.Task) ?task_view.ActionBlocker {
     return null;
 }
 
-fn deleteBlocker(task: *const task_state.Task) ?task_view.ActionBlocker {
+pub fn deleteBlocker(task: *const task_state.Task) ?task_view.ActionBlocker {
     if (task.read_only_history != null) return .history_read_only;
     if (task.model_intent_prepared or task.approval_change != null) return .busy;
     if (task.runtime.restore_job) |job| {
@@ -7609,7 +7077,7 @@ fn searchSource(task: *const task_state.Task, run_slot: usize, part: usize) ?Sea
     return null;
 }
 
-fn idleSessionReleasable(task: *const task_state.Task) bool {
+pub fn idleSessionReleasable(task: *const task_state.Task) bool {
     const attached = task.runtime.attachedConst() orelse return false;
     if (attached.health != .available or !closeReady(task) or
         task.runtime.close_failed or task.runtime.close_requested or task.runtime.close_thread != null or
@@ -7628,14 +7096,14 @@ fn idleSessionReleasable(task: *const task_state.Task) bool {
     return true;
 }
 
-fn canRetryFailedSessionClose(task: *const task_state.Task) bool {
+pub fn canRetryFailedSessionClose(task: *const task_state.Task) bool {
     return task.runtime.close_failed and task.runtime.liveConst() != null and
         task.runtime.close_thread == null and !task.runtime.close_requested and
         task.deletion == .idle and task.read_only_history == null and !task.durable.archived and
         !task.model_intent_prepared and task.approval_change == null and closeReady(task);
 }
 
-fn closeReady(task: *const task_state.Task) bool {
+pub fn closeReady(task: *const task_state.Task) bool {
     if (task.runtime.active_operation != .none or
         task_state.hasUnfinalizedTerminalEvents(task) or
         task.runtime.worker_leases.hasLive())
@@ -7709,7 +7177,7 @@ fn closeWorker(
     notifier.notify();
 }
 
-fn cancelCompactRecord(
+pub fn cancelCompactRecord(
     task: *task_state.Task,
     compact: *task_state.CompactRecord,
     pending: task_state.PendingInterruption,
@@ -7905,7 +7373,7 @@ const sourceGrant = task_permission.sourceGrant;
 
 const policyBasis = task_permission.policyBasis;
 
-const prepareCancelledUiRecord = task_permission.prepareCancelledUiRecord;
+pub const prepareCancelledUiRecord = task_permission.prepareCancelledUiRecord;
 
 const fillUiRecord = task_permission.fillUiRecord;
 
@@ -7915,11 +7383,11 @@ const classifyUiRecordIdentity = task_permission.classifyUiRecordIdentity;
 
 pub const ensureUiHistory = task_permission.ensureUiHistory;
 
-const ensureCancellationHistory = task_permission.ensureCancellationHistory;
+pub const ensureCancellationHistory = task_permission.ensureCancellationHistory;
 
 pub const notePendingApprovalGroupChange = task_permission.notePendingApprovalGroupChange;
 
-const pushUiRecord = task_permission.pushUiRecord;
+pub const pushUiRecord = task_permission.pushUiRecord;
 
 const rollbackUiRecord = task_permission.rollbackUiRecord;
 
@@ -8036,14 +7504,24 @@ fn releaseAttachmentNoFail(
         },
         .released, .relinquished, .moved, .fixture, .abandoned => {},
     }
-    releaseExecutionValueNoFail(task, &live.execution, effects);
+    releaseExecutionValueNoFail(self, task, &live.execution, effects);
     if (live.pinned_catalog) |*snapshot| {
         effects.releaseProjectionBytes(snapshot.projected_bytes);
         snapshot.deinit();
     }
 }
 
-fn deinitTask(
+/// Task's own leaf capability for the history store's credential
+/// maintenance (`task_persistence.CredentialScrub`, context: the Task
+/// Runtime): the store scrubs Task's preserved history of each credential it
+/// knows with it. Control only hands it to the store.
+pub fn scrubPreservedHistory(context: ?*anyopaque, credential: []const u8) bool {
+    const self: *Runtime = @ptrCast(@alignCast(context.?));
+    self.redactPreservedHistory(credential) catch return false;
+    return true;
+}
+
+pub fn deinitTask(
     self: *Runtime,
     task: *task_state.Task,
     effects: ReleaseEffects,
@@ -8191,6 +7669,9 @@ test "a rejected restore candidate is scrubbed of its credential, then loses it,
         redactions: usize = 0,
         saw_credential: bool = false,
         saw_handover: bool = false,
+        fn retireOutside(context: *anyopaque, credential: []const u8, _: protocol.CredentialsScrubbed) void {
+            redact(context, credential);
+        }
         fn redact(context: *anyopaque, credential: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.redactions += 1;
@@ -8217,7 +7698,7 @@ test "a rejected restore candidate is scrubbed of its credential, then loses it,
     var observer: Observer = .{ .task = &task };
     var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
     var operation = projection.effects();
-    operation.release = .{ .context = &observer, .redact_all_fn = Observer.redact, .release_projection_bytes_fn = Observer.releaseBytes, .prepare_credential_release_fn = Observer.prepareRelease };
+    operation.release = .{ .context = &observer, .retire_outside_task_fn = Observer.retireOutside, .redaction = .{ .context = &observer, .redact_fn = Observer.ignoreRedaction, .release_projection_bytes_fn = Observer.releaseBytes }, .release_projection_bytes_fn = Observer.releaseBytes, .prepare_credential_release_fn = Observer.prepareRelease };
     const port = agent.RuntimePort.testUnreachableBorrow();
     const leaves: Leaves = .{
         .operation = operation,
@@ -8309,6 +7790,9 @@ test "a restore attempt that ends gives back its Task's quiescent Run effects as
         redactions: usize = 0,
         saw_credential: bool = false,
         saw_handover: bool = false,
+        fn retireOutside(context: *anyopaque, credential: []const u8, _: protocol.CredentialsScrubbed) void {
+            redact(context, credential);
+        }
         fn redact(context: *anyopaque, credential: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.redactions += 1;
@@ -8347,7 +7831,7 @@ test "a restore attempt that ends gives back its Task's quiescent Run effects as
     var observer: Observer = .{ .task = &task };
     var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
     var operation = projection.effects();
-    operation.release = .{ .context = &observer, .redact_all_fn = Observer.redact, .release_projection_bytes_fn = Observer.releaseBytes, .prepare_credential_release_fn = Observer.prepareRelease };
+    operation.release = .{ .context = &observer, .retire_outside_task_fn = Observer.retireOutside, .redaction = .{ .context = &observer, .redact_fn = Observer.ignoreRedaction, .release_projection_bytes_fn = Observer.releaseBytes }, .release_projection_bytes_fn = Observer.releaseBytes, .prepare_credential_release_fn = Observer.prepareRelease };
     const port = agent.RuntimePort.testUnreachableBorrow();
     const leaves: Leaves = .{
         .operation = operation,
@@ -9347,7 +8831,10 @@ const InputTestProjection = struct {
         self.charged += bytes;
         return result;
     }
-    fn redact(_: *anyopaque, _: []const u8) void {}
+    fn retireOutside(_: *anyopaque, _: []const u8, _: protocol.CredentialsScrubbed) void {}
+    fn ignoreRedaction(_: []u8, _: []const u8) bool {
+        return false;
+    }
     fn prepareRelease(_: *anyopaque, _: []const u8) bool {
         return true;
     }
@@ -9357,7 +8844,7 @@ const InputTestProjection = struct {
     fn effects(self: *InputTestProjection) OperationEffects {
         return .{
             .text = .{ .context = self, .project_fn = project, .project_receipt_fn = projectReceipt, .discard_candidate_fn = discard, .discard_previous_fn = discard, .restore_previous_fn = restore, .allocate_capacity_fn = allocate, .reserve_bytes_fn = reserve, .release_bytes_fn = release },
-            .release = .{ .context = self, .redact_all_fn = redact, .release_projection_bytes_fn = release, .prepare_credential_release_fn = prepareRelease },
+            .release = .{ .context = self, .retire_outside_task_fn = retireOutside, .release_projection_bytes_fn = release, .prepare_credential_release_fn = prepareRelease, .redaction = .{ .context = self, .redact_fn = ignoreRedaction, .release_projection_bytes_fn = release } },
             .executor = undefined,
             .worker = undefined,
             .limits = .{ .max_user_message_bytes = 1024, .max_pending_inputs_per_task = 4, .max_catalog_projection_bytes = 1024, .max_tool_field_bytes = 1024, .max_terminal_diagnostic_bytes = 128, .max_commentary_segments_per_run = 1, .max_skill_arguments = 8, .max_task_title_bytes = 128, .max_model_id_bytes = 128 },
@@ -9627,11 +9114,6 @@ test "Task owned input preserves Skill and media slices across caller release an
 }
 
 test "Task authority removal ends waiting input even when the Session is detached" {
-    const NeverRelease = struct {
-        fn release(_: *anyopaque, _: u64) SessionReleaseOutcome {
-            unreachable;
-        }
-    };
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
     var task_fixture = testModelIntentTask();
@@ -9639,7 +9121,8 @@ test "Task authority removal ends waiting input even when the Session is detache
     var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
     defer projection.clear(&runtime);
     _ = try runtime.receiveInput(1, "detached-intent", .{ .text = "pending restore" }, projection.effects());
-    try std.testing.expect(runtime.releaseWorkspaceSessions(1, .{ .context = &projection, .release_fn = NeverRelease.release }));
+    // Detached: no Session to release, only the waiting input to end.
+    try std.testing.expect(runtime.releaseWorkspaceSessions(1, projection.effects()));
     const record = runtime.find(1).?.input_submissions.items[0];
     try std.testing.expectEqual(.failed, record.state);
     try std.testing.expectEqual(.workspace_removing, record.reason.?);
@@ -11387,5 +10870,271 @@ test "a remembered allow is offered only for what the card can state, judged wit
         };
         // A request the reviewer judged a deny is never remembered as allowed.
         try std.testing.expect(!try rememberAllowAvailable(std.testing.allocator, text, request, true));
+    }
+}
+
+test "a create whose MCP selection is refused opens once more without it, and Session capacity is Task's answer (S7)" {
+    const Port = struct {
+        var calls: usize = 0;
+        var with_selection: [4]bool = @splat(false);
+        /// A refusal of a create without a selection too.
+        var refuse_without: bool = false;
+        const Create = @typeInfo(@typeInfo(@TypeOf(agent.RuntimePort.quiet.vtable.create_session_route)).pointer.child).@"fn";
+        fn create(_: ?*anyopaque, options: Create.params[1].type.?) Create.return_type.? {
+            with_selection[calls] = options.mcp_selection != null;
+            calls += 1;
+            if (options.mcp_selection != null or refuse_without) return error.StaleMcpSelection;
+            return error.CoreCallFailed;
+        }
+        const vtable = blk: {
+            var copy = agent.RuntimePort.quiet.vtable.*;
+            copy.create_session_route = create;
+            break :blk copy;
+        };
+        fn order(_: *anyopaque, _: u64) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    const effects = projection.effects();
+    var provider_id = "custom_provider:service-a".*;
+    const selection: *const agent.McpSelection = @ptrFromInt(0x10000);
+    for ([_]struct {
+        port: agent.RuntimePort,
+        selection: ?*const agent.McpSelection,
+        refuse_without: bool = false,
+        failure: anyerror,
+        opens: []const bool,
+        dropped: bool,
+    }{
+        .{ .port = .{ .context = null, .vtable = &Port.vtable }, .selection = selection, .failure = error.CoreCallFailed, .opens = &.{ true, false }, .dropped = true },
+        .{ .port = .{ .context = null, .vtable = &Port.vtable }, .selection = selection, .refuse_without = true, .failure = error.StaleMcpSelection, .opens = &.{ true, false }, .dropped = true },
+        .{ .port = .{ .context = null, .vtable = &Port.vtable }, .selection = null, .refuse_without = true, .failure = error.StaleMcpSelection, .opens = &.{false}, .dropped = false },
+        // No Session is free and none may be released: Task says so.
+        .{ .port = .quiet, .selection = selection, .failure = error.SessionCapacity, .opens = &.{}, .dropped = false },
+    }) |case| {
+        Port.calls = 0;
+        Port.refuse_without = case.refuse_without;
+        var pinned: ?product_skill.catalog.Snapshot = null;
+        var report: CreateReport = .{};
+        const next_task_id = runtime.next_task_id;
+        try std.testing.expectError(case.failure, runtime.openTask(.{
+            .agent_runtime = case.port,
+            .execution = .{
+                .target = .{ .provider_id = &provider_id, .protocol = .anthropic_messages, .model = "model", .base_url = "https://example.test/v1/messages" },
+                .api_key = "fixture-secret",
+                .execution_generation = 7,
+            },
+            .protocol = .anthropic_messages,
+            .model = "model",
+            .approval = .{ .interactive = null },
+            .entry = .new_task,
+            .workspace_id = 1,
+            .workspace_epoch = 1,
+            .workspace_root = "/tmp/metawork-test",
+            .workspace_trust = .explicitly_trusted,
+            .canonical_user_home = "",
+            .skill_catalog = null,
+            .granted_skill_ids = &.{},
+            .mcp_selection = case.selection,
+            .mcp_authority = .unavailable,
+            .mcp_digest = @splat(1),
+            .empty_mcp_digest = @splat(0),
+            .pinned_catalog = &pinned,
+            .max_workspace_bytes = 1024,
+            .max_title_bytes = 128,
+            .max_model_id_bytes = 128,
+            .max_runs = 1,
+            .max_compacts = 1,
+            .max_ui_history = 1,
+            .workspace_order = .{ .context = &runtime, .manual = false, .recent_order = 0, .apply_fn = Port.order, .rollback_fn = Port.order },
+            .text = effects.text,
+            .release = effects.release,
+        }, &report));
+        try std.testing.expectEqual(case.opens.len, Port.calls);
+        try std.testing.expectEqualSlices(bool, case.opens, Port.with_selection[0..Port.calls]);
+        try std.testing.expectEqual(case.dropped, report.mcp_dropped);
+        try std.testing.expect(!report.session_release_started);
+        // Nothing of the refused create stays: no Task, no id, no charge.
+        try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
+        try std.testing.expectEqual(next_task_id, runtime.next_task_id);
+        try std.testing.expectEqual(@as(usize, 0), projection.charged);
+        try std.testing.expectEqual(.auto_review, runtime.defaultApprovalMode());
+    }
+}
+
+test "a retired credential is scrubbed from every Task while still known, released only after, and held when Schedule defers (S8)" {
+    const Leaf = struct {
+        var runtime: *Runtime = undefined;
+        /// Whether Task still held the credential at every scrub.
+        var known_at_scrub: bool = true;
+        var scrubs: usize = 0;
+        fn redact(value: []u8, credential: []const u8) bool {
+            scrubs += 1;
+            known_at_scrub = known_at_scrub and runtime.containsExecutionCredential(credential);
+            const at = std.mem.indexOf(u8, value, credential) orelse return false;
+            @memset(value[at..][0..credential.len], '*');
+            return true;
+        }
+        fn ignoreBytes(_: *anyopaque, _: usize) void {}
+        fn ignoreOrder(_: *anyopaque, _: u64) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 2);
+    defer runtime.deinitStorage();
+    Leaf.runtime = &runtime;
+    Leaf.known_at_scrub = true;
+    Leaf.scrubs = 0;
+    var holder = testModelIntentTask();
+    holder.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .pinned_catalog = null,
+        .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+            .execution_generation = 7,
+            .target = .{ .provider_id = models_contract.metask_source_id, .protocol = .openai_responses, .model = "installed-model", .base_url = "https://synthetic.invalid/v1" },
+            .api_key = "synthetic-old-key",
+        }),
+    } };
+    const execution = holder.runtime.execution().?;
+    defer execution.deinit();
+    execution.installCredential(try execution.prepareCredential("synthetic-new-key"), 2);
+    // Another Task shows the retired value: every Task scrubs, not only the
+    // one that held it.
+    var other = testModelIntentTask();
+    other.durable.id = 2;
+    var title = "seen synthetic-old-key".*;
+    other.durable.title = &title;
+    runtime.tasks[0] = &holder;
+    runtime.tasks[1] = &other;
+    defer runtime.tasks[0] = null;
+    defer runtime.tasks[1] = null;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    var unused: u8 = 0;
+    const redaction: RedactionEffects = .{ .context = &unused, .redact_fn = Leaf.redact, .release_projection_bytes_fn = Leaf.ignoreBytes };
+    var operation = projection.effects();
+    operation.release.redaction = redaction;
+    const leaves: Leaves = .{
+        .operation = operation,
+        .redaction = redaction,
+        .workspace_order = .{ .context = &unused, .manual = false, .recent_order = 0, .apply_fn = Leaf.ignoreOrder, .rollback_fn = Leaf.ignoreOrder },
+        .retirements = true,
+    };
+    var facts: protocol.TaskFacts = .{
+        .shutting_down = false,
+        .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+        .binding = null,
+        .workspace = .available,
+        .history_blocked = false,
+        .checkpoint_detach_open = true,
+        .workspace_catalog = .{ .refused = error.CatalogUnavailable },
+        .permission_review_pending = true,
+    };
+    // A permission review of the Task may borrow it: nothing is asked.
+    try std.testing.expect(runtime.step(1, &facts, leaves) == .idle);
+    facts.permission_review_pending = false;
+    var unit = runtime.unitsWithWork().retiring();
+    try std.testing.expectEqual(@as(?u64, 1), unit.next());
+    try std.testing.expectEqual(@as(?u64, null), unit.next());
+
+    // Schedule cannot let it go yet: held, scrubbed of nothing.
+    const first = runtime.step(1, &facts, leaves).need;
+    try std.testing.expectEqualStrings("synthetic-old-key", first.work.retire_credential.value);
+    const deferred = runtime.settle(first.ticket, .{ .retirement = .deferred }, leaves);
+    try std.testing.expect(deferred.pass_done);
+    try std.testing.expectEqual(@as(usize, 0), deferred.effects.len);
+    try std.testing.expect(runtime.containsExecutionCredential("synthetic-old-key"));
+    try std.testing.expectEqualStrings("seen synthetic-old-key", other.durable.title);
+    try std.testing.expectEqual(@as(usize, 0), Leaf.scrubs);
+
+    // Scrubbed outside Task: Task scrubs every Task while it still holds the
+    // value, then releases it.
+    const second = runtime.step(1, &facts, leaves).need;
+    const retired = runtime.settle(second.ticket, .{ .retirement = .{ .scrubbed_outside_task = .{ .rewrote = false } } }, leaves);
+    try std.testing.expect(Leaf.scrubs != 0);
+    try std.testing.expect(Leaf.known_at_scrub);
+    try std.testing.expect(std.mem.indexOf(u8, other.durable.title, "synthetic-old-key") == null);
+    try std.testing.expect(!runtime.containsExecutionCredential("synthetic-old-key"));
+    try std.testing.expect(runtime.containsExecutionCredential("synthetic-new-key"));
+    try std.testing.expectEqual(@as(usize, 1), retired.effects.len);
+    try std.testing.expect(retired.effects[0].credential_retired.rewrote);
+    try std.testing.expect(runtime.step(1, &facts, leaves) == .idle);
+}
+
+test "a person's create remembers its mode only once it is open, and its rollback puts the default back (S7)" {
+    const Port = struct {
+        const Create = @typeInfo(@typeInfo(@TypeOf(agent.RuntimePort.quiet.vtable.create_session_route)).pointer.child).@"fn";
+        const Release = @typeInfo(@typeInfo(@TypeOf(agent.RuntimePort.quiet.vtable.release_closed_session)).pointer.child).@"fn";
+        const Close = @typeInfo(@typeInfo(@FieldType(agent.SessionPort.VTable, "close_outcome")).pointer.child).@"fn";
+        var session_vtable: agent.SessionPort.VTable = undefined;
+        var next_route: u64 = 1;
+        fn create(_: ?*anyopaque, _: Create.params[1].type.?) Create.return_type.? {
+            next_route += 1;
+            return .{ .id = next_route, .session = .{ .context = null, .vtable = &session_vtable } };
+        }
+        fn release(_: ?*anyopaque, _: Release.params[1].type.?) Release.return_type.? {}
+        fn close(_: ?*anyopaque, _: Close.params[1].type.?) Close.return_type.? {
+            return .closed;
+        }
+        const vtable = blk: {
+            var copy = agent.RuntimePort.quiet.vtable.*;
+            copy.create_session_route = create;
+            copy.release_closed_session = release;
+            break :blk copy;
+        };
+        fn order(_: *anyopaque, _: u64) void {}
+    };
+    Port.session_vtable.close_outcome = Port.close;
+    var runtime = try Runtime.init(std.testing.allocator, 2);
+    defer runtime.deinitStorage();
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    const effects = projection.effects();
+    var provider_id = "custom_provider:service-a".*;
+    for ([_]struct { approval: ApprovalRequest, entry: CreateEntry, opened: task_state.ApprovalMode, rolled_back: task_state.ApprovalMode }{
+        // A person's new Task: its mode is the default while it is open,
+        // and the old one again once it is rolled back.
+        .{ .approval = .{ .interactive = .full_access }, .entry = .new_task, .opened = .full_access, .rolled_back = .auto_review },
+        // A handed-over task and a schedule's never touch it.
+        .{ .approval = .{ .interactive = .full_access }, .entry = .handoff, .opened = .auto_review, .rolled_back = .auto_review },
+        .{ .approval = .{ .noninteractive = .manual }, .entry = .schedule, .opened = .auto_review, .rolled_back = .auto_review },
+    }) |case| {
+        var pinned: ?product_skill.catalog.Snapshot = null;
+        var report: CreateReport = .{};
+        var prepared = try runtime.openTask(.{
+            .agent_runtime = .{ .context = null, .vtable = &Port.vtable },
+            .execution = .{
+                .target = .{ .provider_id = &provider_id, .protocol = .anthropic_messages, .model = "model", .base_url = "https://example.test/v1/messages" },
+                .api_key = "fixture-secret",
+                .execution_generation = 7,
+            },
+            .protocol = .anthropic_messages,
+            .model = "model",
+            .approval = case.approval,
+            .entry = case.entry,
+            .workspace_id = 1,
+            .workspace_epoch = 1,
+            .workspace_root = "/tmp/metawork-test",
+            .workspace_trust = .explicitly_trusted,
+            .canonical_user_home = "",
+            .skill_catalog = null,
+            .granted_skill_ids = &.{},
+            .mcp_selection = null,
+            .mcp_authority = .unavailable,
+            .mcp_digest = @splat(0),
+            .empty_mcp_digest = @splat(0),
+            .pinned_catalog = &pinned,
+            .max_workspace_bytes = 1024,
+            .max_title_bytes = 128,
+            .max_model_id_bytes = 128,
+            .max_runs = 1,
+            .max_compacts = 1,
+            .max_ui_history = 1,
+            .workspace_order = .{ .context = &runtime, .manual = false, .recent_order = 0, .apply_fn = Port.order, .rollback_fn = Port.order },
+            .text = effects.text,
+            .release = effects.release,
+        }, &report);
+        try std.testing.expectEqual(case.opened, runtime.defaultApprovalMode());
+        prepared.rollback();
+        try std.testing.expectEqual(case.rolled_back, runtime.defaultApprovalMode());
+        try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
+        try std.testing.expectEqual(@as(usize, 0), projection.charged);
     }
 }
