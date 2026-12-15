@@ -2360,7 +2360,7 @@ const RunExchange = memo(function RunExchange({
   return (
     <section className="ai-exchange" data-run-id={run.id}>
       {showRoot && renderRunInput(readingInputRun(run))}
-      <div className="run-reading-flow">
+      <div className="run-reading-flow" data-active={presentation.active}>
         {presentation.active &&
           run.elapsedMs != null &&
           snapshotReceivedAt != null && (
