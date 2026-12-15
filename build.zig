@@ -1994,8 +1994,15 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    if (target.result.os.tag == .macos)
+    if (target.result.os.tag == .macos) {
+        // The module carries the SDK's framework path itself, so an artifact
+        // that imports it without the app module, such as the instance tests
+        // and their fixture, still finds CoreFoundation.
+        if (b.sysroot) |sysroot| metawork_system_alert.addSystemFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
         metawork_system_alert.linkFramework("CoreFoundation", .{});
+    }
     const app_instance = b.createModule(.{
         .root_source_file = b.path("src/app/instance.zig"),
         .target = target,
