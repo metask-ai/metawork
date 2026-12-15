@@ -15,6 +15,11 @@ import { pathToFileURL } from "node:url";
 
 import { buildFrontend, nativeCli, repositoryRoot } from "./build.mjs";
 import { readNativePackageManifest } from "./package-metadata.mjs";
+import {
+  readUpdateConfig,
+  releaseArchive,
+  requireReleaseUpdateKeys,
+} from "./update-config.mjs";
 import { runChild } from "./run-child-process.mjs";
 import { verifyNativeAutomationIsolation } from "./verify-native-automation-isolation.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
@@ -74,6 +79,11 @@ export function windowsDistributionForArchitecture(
     );
   }
   const installerArtifactName = `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${architecture}.exe`;
+  const updateArchive = releaseArchive(
+    `windows-${policy.sdkArchitecture}`,
+    manifest.metadata.version,
+    manifest.identity.executableName,
+  );
   return Object.freeze({
     architecture,
     installerArtifactName,
@@ -84,6 +94,15 @@ export function windowsDistributionForArchitecture(
       installerArtifactName,
     ),
     sdkInstallerName: `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${policy.sdkArchitecture}-setup.exe`,
+    // The SDK's update archive, renamed to the download host's name for it.
+    sdkUpdateArchiveName: `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${policy.sdkArchitecture}-update.zip`,
+    updateArchiveName: updateArchive.fileName,
+    updateArchivePath: path.join(
+      root,
+      "zig-out",
+      "package",
+      updateArchive.fileName,
+    ),
     peMachine: policy.peMachine,
     releaseBuildPath: path.join(
       root,
@@ -408,6 +427,18 @@ export function verifyWindowsRuntimeStage(
   }
 }
 
+export function verifyWindowsUpdateArchive(archivePath) {
+  requireRegularFile(archivePath);
+  const bytes = readFileSync(archivePath);
+  if (
+    bytes.length < 100_000 ||
+    bytes.toString("latin1", 0, 4) !== "PK\x03\x04"
+  ) {
+    throw new Error("Windows update archive is not a ZIP of the install image");
+  }
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
 export function verifyWindowsInstaller(installerPath) {
   requireRegularFile(installerPath);
   const bytes = readFileSync(installerPath);
@@ -454,7 +485,10 @@ export function buildWindowsInstaller(
       "package",
       "--target",
       "windows",
+      // One signed install image, written as the installer for new installs
+      // and as the update archive the SDK updater installs from.
       "--installer",
+      "--update-archive",
       "--manifest",
       path.join(root, "app.zon"),
       ...(signing === "required" ? [] : ["--no-sign"]),
@@ -481,6 +515,11 @@ async function packageWindows() {
   const options = parseWindowsPackageArguments(process.argv.slice(2));
   const distribution = windowsDistributionForArchitecture(options.architecture);
   const signing = windowsSigningConfiguration(options);
+  if (signing)
+    requireReleaseUpdateKeys(
+      readUpdateConfig(repositoryRoot),
+      "A signed Windows package",
+    );
 
   const bundle = await resolveAgentCorePackage(repositoryRoot, {
     targetId: distribution.targetId,
@@ -514,6 +553,7 @@ async function packageWindows() {
 
   rmSync(distribution.runtimeStagePath, { recursive: true, force: true });
   rmSync(distribution.installerArtifactPath, { force: true });
+  rmSync(distribution.updateArchivePath, { force: true });
   stageWindowsTrayIcon(distribution.runtimeStagePath);
   stageWindowsWindowIcon(distribution.runtimeStagePath);
   const bin = path.join(distribution.runtimeStagePath, "bin");
@@ -550,6 +590,19 @@ async function packageWindows() {
   const bytes = statSync(distribution.installerArtifactPath).size;
   console.log(
     `built ${signing ? "signed" : "unsigned"} Windows ${distribution.architecture} installer with NSIS: ${distribution.installerArtifactPath} (sha256=${digest}, ${bytes} bytes)`,
+  );
+  renameSync(
+    path.join(
+      path.dirname(distribution.updateArchivePath),
+      distribution.sdkUpdateArchiveName,
+    ),
+    distribution.updateArchivePath,
+  );
+  const archiveDigest = verifyWindowsUpdateArchive(
+    distribution.updateArchivePath,
+  );
+  console.log(
+    `built ${signing ? "signed" : "unsigned"} Windows ${distribution.architecture} update archive: ${distribution.updateArchivePath} (sha256=${archiveDigest}, ${statSync(distribution.updateArchivePath).size} bytes)`,
   );
 }
 

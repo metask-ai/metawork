@@ -59,6 +59,17 @@ test("Windows distributions derive exact target and artifact identities", () => 
     `${artifactStem}-windows-x86_64-setup.exe`,
   );
   assert.equal(x64.installerArtifactName, `${artifactStem}-windows-x64.exe`);
+  // The SDK's update archive is renamed to the download host's name for it.
+  assert.equal(
+    x64.sdkUpdateArchiveName,
+    `${artifactStem}-windows-x86_64-update.zip`,
+  );
+  assert.equal(x64.updateArchiveName, `${artifactStem}-windows-x64.zip`);
+  assert.equal(
+    arm64.sdkUpdateArchiveName,
+    `${artifactStem}-windows-aarch64-update.zip`,
+  );
+  assert.equal(arm64.updateArchiveName, `${artifactStem}-windows-arm64.zip`);
   assert.equal(arm64.targetId, "aarch64-windows-msvc");
   assert.equal(arm64.peMachine, 0xaa64);
   assert.equal(

@@ -293,6 +293,26 @@ jobs:
         run: |
           npm run "$PACKAGE_SCRIPT" -- "$ARCHITECTURE" --signing none 2>&1 | tee package.log
 
+      # The archive the SDK updater installs from must pass the SDK's own
+      # signing checks before a release depends on it. A key made for this
+      # check signs it and is thrown away; no release key is ever here.
+      - name: Check the update archive against the SDK signer
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          case "$ARCHITECTURE" in
+            x64) target=windows-x86_64 ;;
+            arm64) target=windows-aarch64 ;;
+          esac
+          archives=(zig-out/package/metawork-*-windows-"$ARCHITECTURE".zip)
+          if [[ ${#archives[@]} -ne 1 || ! -f "${archives[0]}" ]]; then
+            echo "::error::Expected one Windows $ARCHITECTURE update archive, found ${archives[*]}"
+            exit 1
+          fi
+          node scripts/sign-update.mjs check "${archives[0]}" "$target"
+
       - name: Verify Windows x64 installation and migration
         if: runner.os == 'Windows' && (needs.pr-check-plan.outputs.migration == 'true' || github.event.label.name == 'unsigned-package')
         shell: pwsh
@@ -319,9 +339,9 @@ jobs:
         run: |
           {
             printf '### %s\n\n' "$LEG"
-            line=$(grep -E '^built unsigned ' package.log 2>/dev/null | tail -1 || true)
-            if [[ -n "$line" ]]; then
-              printf -- '- %s\n' "${line#built }"
+            lines=$(grep -E '^built unsigned ' package.log 2>/dev/null || true)
+            if [[ -n "$lines" ]]; then
+              while IFS= read -r line; do printf -- '- %s\n' "${line#built }"; done <<< "$lines"
             else
               printf -- '- No packaging result was produced; the run did not reach the end.\n'
             fi
