@@ -4211,14 +4211,16 @@ test("Native compatibility seams have exact owners and symbol allowlists", () =>
     /runtime\.defaultApp\("https", &browser\)[\s\S]*runtime\.openPath\(path, app\)/,
   );
   assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
-  // The WebView engine comes from the SDK and no process reads the system
-  // language: the Windows logging seam is gone.
-  assert.ok(
-    !existsSync(new URL("src/native_sdk_compat/logging_windows.zig", root)),
-  );
+  // The WebView engine comes from the SDK, no process reads the system
+  // language and ⌘Q is an ordinary shutdown: both logging seams are gone.
+  for (const path of [
+    "src/native_sdk_compat/logging_windows.zig",
+    "src/native_sdk_compat/logging_macos.m",
+  ])
+    assert.ok(!existsSync(new URL(path, root)), `retired seam: ${path}`);
   assert.doesNotMatch(
     zigFiles("src/").map(read).join("\n") + read("build.zig"),
-    /windows_logging|GetUserPreferredUILanguages/,
+    /windows_logging|GetUserPreferredUILanguages|logging_macos|MenuQuit|menu_quit/,
   );
   const mcpProcess = "src/native_sdk_compat/mcp_process.zig";
   assert.deepEqual(externSymbols(read(mcpProcess), ["kernel32"]), [

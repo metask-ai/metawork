@@ -925,8 +925,9 @@ const App = struct {
         self.recovery_pending = false;
         self.log_deadline = logging.deadline(self.io, execution_host.stop_grace_ms);
         // The SDK can terminate the process as soon as this callback returns.
-        // It delivers a generic shutdown for both session end and normal quit.
-        if (logging.nativeMenuQuit()) self.exit_reason = .user_quit;
+        // It delivers a generic shutdown for both session end and normal quit,
+        // macOS's Quit menu item (⌘Q) among them; only MetaWork's own quit
+        // entries record user_quit.
         logging.record(.@"app.shutdown_received", .{ .source = self.exit_reason });
         defer {
             logging.record(.@"app.exited", .{ .reason = self.exit_reason });
@@ -1756,8 +1757,6 @@ pub fn run(init: std.process.Init) !void {
 
     if (launch) |config| logging.install(.ui, config);
     app.log_launch = launch;
-    const quit_observer = logging.observeMenuQuit();
-    defer logging.endMenuObservation(quit_observer);
     if (claim == .standalone or !launches.started)
         logging.warn(.@"app.instance_handoff", .{ .decision = .unavailable, .stage = @as(enum { claim, source }, if (claim == .standalone) .claim else .source), .origin = .environment });
     defer {

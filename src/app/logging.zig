@@ -28,22 +28,6 @@ pub fn newSession(io: std.Io) log.Session {
     return session;
 }
 
-extern fn metawork_observe_menu_quit() ?*anyopaque;
-extern fn metawork_end_menu_observation(?*anyopaque) void;
-extern fn metawork_native_menu_quit() bool;
-
-pub fn observeMenuQuit() ?*anyopaque {
-    return if (builtin.os.tag == .macos) metawork_observe_menu_quit() else null;
-}
-
-pub fn endMenuObservation(token: ?*anyopaque) void {
-    if (builtin.os.tag == .macos) metawork_end_menu_observation(token);
-}
-
-pub fn nativeMenuQuit() bool {
-    return builtin.os.tag == .macos and metawork_native_menu_quit();
-}
-
 fn startupHeader(process: log.Process, process_number: ?u64) log.Fields {
     var version_buffer: [96]u8 = undefined;
     const core_version = log.literal(core.version);
