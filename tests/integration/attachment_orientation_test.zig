@@ -1,6 +1,11 @@
-//! Decodes Exif-oriented JPEG through the Application attachment decoder
-//! with the platform's own decoder (WIC on Windows, ImageIO on macOS).
-//! Whichever side applies the orientation, Product must get upright pixels.
+//! Decodes Exif-oriented JPEG, PNG and WebP through the Application
+//! attachment decoder with the platform's own decoder (WIC on Windows,
+//! ImageIO on macOS). The Native SDK turns the pixels upright, and the
+//! Application must not turn them again.
+//!
+//! One known gap: WIC does not report a PNG eXIf orientation, so on Windows
+//! the SDK hands such a PNG on as stored. The test pins that, so it fails
+//! the day the SDK turns those upright too.
 const std = @import("std");
 const builtin = @import("builtin");
 const sdk = @import("native_sdk");
@@ -36,16 +41,57 @@ fn displayed(orientation: u8, x: usize, y: usize) [2]usize {
     };
 }
 
-/// APP1 Exif with a big-endian IFD0 holding only Orientation.
-fn exif(orientation: u8) [36]u8 {
-    var segment: [36]u8 = undefined;
-    @memcpy(segment[0..10], "\xff\xe1\x00\x22Exif\x00\x00");
-    @memcpy(segment[10..36], "MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00");
-    segment[29] = orientation;
-    return segment;
+/// A big-endian TIFF IFD0 holding only Orientation: the payload of JPEG's
+/// APP1 after its identifier, of PNG's eXIf and of WebP's EXIF.
+fn tiff(orientation: u8) [26]u8 {
+    var bytes: [26]u8 = "MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00".*;
+    bytes[19] = orientation;
+    return bytes;
 }
 
-test "attachment decode hands Product upright pixels for every Exif orientation" {
+/// The quadrants as a lossless WebP in the simple format (one VP8L chunk),
+/// made once with libwebp (`ffmpeg -c:v libwebp -lossless 1`) from the same
+/// RGBA pixels. Foundation has no WebP encoder.
+const plain_webp = "\x52\x49\x46\x46\x48\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c\x3b\x00\x00\x00\x2f\x3f\xc0\x07\x00\x1f\x20\x24\x20\xba\x31\x36\x9b\x68\x8e\x42\xb6\x11\xa0\xb1\x9d\x3f\xca\x8b\x20\x10\x20\x8e\x94\x68\xd6\x24\x61\xfe\xe3\x5f\x03\x25\x04\x22\x01\x12\x4f\x7a\xd2\x93\x26\x32\x35\xa2\xff\x13\x50\x3c\xfa\x1a\x06\x7d\x01\x00";
+
+const Format = enum { jpeg, png, webp };
+
+/// `jpeg` with an APP1 Exif segment after its JFIF APP0.
+fn orientedJpeg(a: std.mem.Allocator, jpeg: []const u8, orientation: u8) ![]u8 {
+    // Foundation's JPEG starts with SOI and a 16-byte JFIF APP0; Exif follows.
+    try std.testing.expectEqualSlices(u8, "\xff\xd8\xff\xe0\x00\x10JFIF\x00", jpeg[0..11]);
+    return std.mem.concat(a, u8, &.{ jpeg[0..20], "\xff\xe1\x00\x22Exif\x00\x00", &tiff(orientation), jpeg[20..] });
+}
+
+/// `png` with an eXIf chunk right after IHDR, before IDAT as PNG-3 requires.
+fn orientedPng(a: std.mem.Allocator, png: []const u8, orientation: u8) ![]u8 {
+    try std.testing.expectEqualSlices(u8, "IHDR", png[12..16]);
+    const after_ihdr = 8 + 12 + 13;
+    var chunk: [12 + 26]u8 = undefined;
+    std.mem.writeInt(u32, chunk[0..4], 26, .big);
+    @memcpy(chunk[4..8], "eXIf");
+    chunk[8..34].* = tiff(orientation);
+    std.mem.writeInt(u32, chunk[34..38], std.hash.Crc32.hash(chunk[4..34]), .big);
+    return std.mem.concat(a, u8, &.{ png[0..after_ihdr], &chunk, png[after_ihdr..] });
+}
+
+/// The plain WebP in the extended format: VP8X announcing Exif, the image,
+/// then an EXIF chunk of bare TIFF, as libwebp's muxer writes it.
+fn orientedWebp(a: std.mem.Allocator, orientation: u8) ![]u8 {
+    var vp8x: [18]u8 = "VP8X\x0a\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00".*;
+    std.mem.writeInt(u24, vp8x[12..15], width - 1, .little);
+    std.mem.writeInt(u24, vp8x[15..18], height - 1, .little);
+    const image = plain_webp[12..];
+    var exif_chunk: [8 + 26]u8 = undefined;
+    @memcpy(exif_chunk[0..4], "EXIF");
+    std.mem.writeInt(u32, exif_chunk[4..8], 26, .little);
+    exif_chunk[8..34].* = tiff(orientation);
+    var header: [12]u8 = "RIFF\x00\x00\x00\x00WEBP".*;
+    std.mem.writeInt(u32, header[4..8], @intCast(4 + vp8x.len + image.len + exif_chunk.len), .little);
+    return std.mem.concat(a, u8, &.{ &header, &vp8x, image, &exif_chunk });
+}
+
+test "attachment decode hands Product upright pixels for every Exif orientation of JPEG, PNG and WebP" {
     const a = std.testing.allocator;
     const headless = try a.create(sdk.platform.NullPlatform);
     defer a.destroy(headless);
@@ -58,31 +104,40 @@ test "attachment decode hands Product upright pixels for every Exif orientation"
         const colour = quadrants[quadrant(x, y)];
         stored[(y * width + x) * 4 ..][0..4].* = .{ colour[0], colour[1], colour[2], 255 };
     };
-    const jpeg = try encode.encode(a, try pixels.Image.init(&stored, .{ .width = width, .height = height }), .{ .jpeg = .{ .quality = 95 } });
+    const image = try pixels.Image.init(&stored, .{ .width = width, .height = height });
+    const jpeg = try encode.encode(a, image, .{ .jpeg = .{ .quality = 95 } });
     defer a.free(jpeg);
-    // Foundation's JPEG starts with SOI and a 16-byte JFIF APP0; Exif follows.
-    try std.testing.expectEqualSlices(u8, "\xff\xd8\xff\xe0\x00\x10JFIF\x00", jpeg[0..11]);
+    const png = try encode.encode(a, image, .{ .png = .{} });
+    defer a.free(png);
 
-    for (1..9) |raw| {
+    for (std.enums.values(Format)) |format| for (1..9) |raw| {
         const orientation: u8 = @intCast(raw);
-        const file = try std.mem.concat(a, u8, &.{ jpeg[0..20], &exif(orientation), jpeg[20..] });
+        const file = switch (format) {
+            .jpeg => try orientedJpeg(a, jpeg, orientation),
+            .png => try orientedPng(a, png, orientation),
+            .webp => try orientedWebp(a, orientation),
+        };
         defer a.free(file);
         var buffer: [width * height * 4]u8 = undefined;
         const size = try app.testDecodeAttachmentImage(std.testing.io, services, file, &buffer, width * height);
-        const expected: pixels.Size = if (orientation >= 5) .{ .width = height, .height = width } else .{ .width = width, .height = height };
-        try std.testing.expectEqual(expected, size);
+        const applied: u8 = if (format == .png and builtin.os.tag == .windows) 1 else orientation;
+        const expected: pixels.Size = if (applied >= 5) .{ .width = height, .height = width } else .{ .width = width, .height = height };
+        if (!std.meta.eql(expected, size)) {
+            std.debug.print("{s} {s} orientation {d}: decoded {d}x{d}, want {d}x{d}\n", .{ @tagName(builtin.os.tag), @tagName(format), orientation, size.width, size.height, expected.width, expected.height });
+            return error.TestUnexpectedResult;
+        }
         // The centre of each stored quadrant must show its colour where the
         // orientation puts it.
         for ([_][2]usize{ .{ 16, 8 }, .{ 48, 8 }, .{ 16, 24 }, .{ 48, 24 } }) |centre| {
-            const at = displayed(orientation, centre[0], centre[1]);
+            const at = displayed(applied, centre[0], centre[1]);
             const pixel = buffer[(at[1] * size.width + at[0]) * 4 ..][0..3];
             const colour = quadrants[quadrant(centre[0], centre[1])];
             for (pixel, colour) |got, want| {
                 if (@abs(@as(i16, got) - want) > 24) {
-                    std.debug.print("{s} orientation {d}: quadrant at {any} shows {any}, want {any}\n", .{ @tagName(builtin.os.tag), orientation, at, pixel.*, colour });
+                    std.debug.print("{s} {s} orientation {d}: quadrant at {any} shows {any}, want {any}\n", .{ @tagName(builtin.os.tag), @tagName(format), orientation, at, pixel.*, colour });
                     return error.TestUnexpectedResult;
                 }
             }
         }
-    }
+    };
 }
