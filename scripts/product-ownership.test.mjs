@@ -67,8 +67,9 @@ const RATCHET = {
   // moved the new-Task default approval mode into the Task collection
   // (78 -> 77). The Office request PR added Application's port to the
   // component's jobs (a component) and the handoff of the requests Runs
-  // raise on their tool callback's thread (a lane) (77 -> 79).
-  controlFields: 79,
+  // raise on their tool callback's thread (a lane) (77 -> 79). PR 6 (S12)
+  // moved the reference side table into Attachment's drafts (79 -> 78).
+  controlFields: 78,
   // G1: the Task Port by category: every Task method Control calls is
   // registered in `task_port` (src/product/control/ownership.zig) as a
   // command, a query, a protocol entry or the migration remainder `other`.

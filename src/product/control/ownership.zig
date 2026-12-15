@@ -126,7 +126,6 @@ const control_fields = [_]Field{
     .{ .name = "account_unauthorized", .type_name = "?contract.UnauthorizedReport", .category = .component },
     .{ .name = "file_delivery_preparation", .type_name = "?ports.FileDeliveryPreparation", .category = .component },
     .{ .name = "file_actions", .type_name = "file_action.Lane", .category = .lane },
-    .{ .name = "reference_inputs", .type_name = "[128]?files.ReferenceInput", .category = .aggregate_state },
     .{ .name = "file_effects", .type_name = "?ports.FileEffects", .category = .component },
     .{ .name = "file_save", .type_name = "?ports.FileSave", .category = .component },
     .{ .name = "pending_file_saves", .type_name = "[2]?runtime.Runtime__struct_#", .category = .lane },
@@ -136,7 +135,7 @@ const control_fields = [_]Field{
 
 /// Control fields in the categories that must reach 0. Ratchet: it only
 /// falls, and each PR lowers it by what it moves out.
-const misplaced_control_fields = 3;
+const misplaced_control_fields = 2;
 
 /// What a Task method Control calls is (G1, G8). Control holds Task's
 /// `Runtime`; its public methods are the Port. Execution-time mutations of

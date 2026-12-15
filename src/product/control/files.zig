@@ -417,27 +417,63 @@ pub fn beginPreparedAttachmentStaging(self: *Runtime, completion_id: u64, id: u6
     if (self.shutting_down) return error.ExecutorShuttingDown;
     return self.attachment_lane.beginPreparedPaths(&self.attachments, completion_id, id, path_count, paths);
 }
+/// Where a referenced draft's bytes come from, as Control judges it. The
+/// draft owns it through Attachment's `DraftSource` from the reference's
+/// start until the draft is gone; Control only says whether it still holds
+/// (docs/plans/product-owner-architecture.md §1.4.7).
 pub const ReferenceInput = struct {
-    completion_id: u64,
-    attachment_id: ?u64 = null,
+    control: *const Runtime,
+    /// The Task the reference was chosen in; the draft goes out only with
+    /// a message to it.
     task_id: u64,
+    /// The Workspace file's absolute path, in the Host's separator, which
+    /// the Agent's file tools are pointed at.
+    workspace_path: ?[]u8 = null,
     source: union(enum) {
         workspace: file_action.Input,
         message: struct { target: MessageAttachment, original: [32]u8 },
     },
 
     pub fn deinit(input: *ReferenceInput, allocator: std.mem.Allocator) void {
+        if (input.workspace_path) |path| allocator.free(path);
         switch (input.source) {
             .workspace => |*file| file.deinit(),
             .message => |m| if (m.target.message == .submission) allocator.free(m.target.message.submission),
         }
     }
+
+    pub fn draftSource(input: *ReferenceInput) product_attachment.DraftSource {
+        return .{ .context = input, .workspace_path = input.workspace_path, .holds_fn = holdsFn, .deinit_fn = deinitFn };
+    }
+
+    fn holdsFn(context: *anyopaque, use: product_attachment.DraftSource.Use) bool {
+        const input: *const ReferenceInput = @ptrCast(@alignCast(context));
+        return switch (use) {
+            .kept => input.current(),
+            // Sending decides whether the Workspace file is still there,
+            // not the Renderer's check before the send: a resend never
+            // runs that check, and the model is pointed at this very file.
+            .sent => |task_id| input.task_id == task_id and input.current() and switch (input.source) {
+                .workspace => |file| referencedFilePresent(input.control, file.location),
+                .message => true,
+            },
+        };
+    }
+
+    fn deinitFn(context: *anyopaque) void {
+        const input: *ReferenceInput = @ptrCast(@alignCast(context));
+        const allocator = input.control.allocator;
+        input.deinit(allocator);
+        allocator.destroy(input);
+    }
+
     /// Judged under the current security epoch, not the one the file was
     /// chosen under. The staged bytes are the draft's own, as an upload's
     /// are, so a new epoch reads the reference again rather than losing
     /// it; only a source that no longer resolves, or now shows a known
     /// credential, refuses.
-    pub fn current(input: *const ReferenceInput, control: *const Runtime) bool {
+    pub fn current(input: *const ReferenceInput) bool {
+        const control = input.control;
         if (control.projection_security_epoch == 0) return false;
         switch (input.source) {
             .workspace => |*file| revalidateFileLocation(control, file) catch return false,
@@ -455,24 +491,20 @@ pub const ReferenceTarget = union(enum) { file: FileTarget, message: MessageAtta
 
 pub fn beginAttachmentReference(self: *Runtime, completion: u64, id: u64, target: ReferenceTarget) !void {
     try requireFileAuthority(self);
-    for (&self.reference_inputs) |*slot| if (slot.*) |*entry| {
-        if (entry.attachment_id) |value| if (!self.attachments.hasEntry(value)) {
-            entry.deinit(self.allocator);
-            slot.* = null;
-        };
-    };
-    const slot = for (&self.reference_inputs) |*entry| {
-        if (entry.* == null) break entry;
-    } else return error.Capacity;
     var scratch: [file_target.max_path_bytes]u8 = undefined;
     var source: attachment_staging.ReferenceSource = undefined;
-    var input: ReferenceInput = .{ .completion_id = completion, .task_id = undefined, .source = undefined };
+    const input = try self.allocator.create(ReferenceInput);
+    var owned = true;
+    errdefer if (owned) self.allocator.destroy(input);
+    input.* = .{ .control = self, .task_id = undefined, .source = undefined };
     switch (target) {
         .file => |file| {
             const location = try resolveFileTarget(self, file, &scratch);
             input.task_id = switch (file) {
                 inline else => |v| v.task_id,
             };
+            input.workspace_path = try referencedWorkspacePath(self.allocator, location);
+            errdefer self.allocator.free(input.workspace_path.?);
             input.source = .{ .workspace = try file_action.Input.init(self.allocator, .{ .file = .{ .target = file, .action = .check_current } }, location, self.projection_security_epoch) };
             source = .{ .root = location.root, .relative = location.relative, .display_name = std.fs.path.basename(location.relative), .in_place = true, .open_fn = openReferenceSource };
         },
@@ -492,9 +524,14 @@ pub fn beginAttachmentReference(self: *Runtime, completion: u64, id: u64, target
             source = .{ .root = kept.directory, .relative = kept.relative, .display_name = record.display_name, .expected_size = record.size_bytes, .open_fn = openReferenceSource };
         },
     }
-    errdefer input.deinit(self.allocator);
+    {
+        errdefer input.deinit(self.allocator);
+        try self.attachments.referenceFrom(id, input.draftSource());
+    }
+    // The draft owns the source from here: the lane cancels a reference
+    // that does not begin, and the source goes with its preparation.
+    owned = false;
     try self.attachment_lane.beginReference(&self.attachments, completion, id, source);
-    slot.* = input;
 }
 
 /// Whether the Workspace file a reference names is still there as a
@@ -515,11 +552,10 @@ pub fn referencedFilePresent(self: *const Runtime, location: file_target.Locatio
 /// The Agent's file tools take absolute paths, so a referenced Workspace
 /// file is named by its root and relative path joined in the Host's own
 /// separator.
-pub fn bindReferencedWorkspacePath(self: *Runtime, id: u64, location: file_target.Location) !void {
-    const absolute = try std.fs.path.join(self.allocator, &.{ location.root, location.relative });
-    defer self.allocator.free(absolute);
+pub fn referencedWorkspacePath(allocator: std.mem.Allocator, location: file_target.Location) ![]u8 {
+    const absolute = try std.fs.path.join(allocator, &.{ location.root, location.relative });
     if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, absolute, '/', '\\');
-    try self.attachments.bindWorkspacePath(id, absolute);
+    return absolute;
 }
 
 pub fn openReferenceSource(io: std.Io, root_path: []const u8, relative: []const u8) !product_attachment.store.Source {
@@ -556,36 +592,7 @@ pub fn cancelAttachmentStaging(self: *Runtime, completion_id: u64) bool {
 }
 pub fn drainAttachmentStagingCompletions(self: *Runtime, sink: AttachmentStagingSink) void {
     defer self.pruneInputRetries();
-    const Forward = struct {
-        control: *Runtime,
-        sink: AttachmentStagingSink,
-        fn complete(context: *anyopaque, id: u64, result: attachment_staging.Result) void {
-            const f: *@This() = @ptrCast(@alignCast(context));
-            var answer = result;
-            for (&f.control.reference_inputs) |*slot| if (slot.*) |*entry| {
-                if (entry.completion_id != id or entry.attachment_id != null) continue;
-                if (result == .ready) {
-                    const resource = result.ready[0].id;
-                    var valid = entry.current(f.control);
-                    if (valid and entry.source == .workspace) bindReferencedWorkspacePath(f.control, resource, entry.source.workspace.location) catch {
-                        valid = false;
-                    };
-                    if (valid) {
-                        entry.attachment_id = resource;
-                        break;
-                    }
-                    const released = f.control.releaseAttachmentChecked(resource) catch false;
-                    answer = .{ .rejected = if (released) .stale_transfer else .cleanup_failed };
-                }
-                entry.deinit(f.control.allocator);
-                slot.* = null;
-                break;
-            };
-            f.sink.complete_fn(f.sink.context, id, answer);
-        }
-    };
-    var forward: Forward = .{ .control = self, .sink = sink };
-    self.attachment_lane.drainCompletions(&self.attachments, .{ .context = &forward, .complete_fn = Forward.complete });
+    self.attachment_lane.drainCompletions(&self.attachments, sink);
 }
 
 /// Performs only bounded identity/authority work on the main thread and
@@ -630,10 +637,7 @@ pub fn queueFilePreview(self: *Runtime, completion_id: u64, mode: file_preview.M
 /// A draft that came from a conversation file reference still counts only
 /// while its source does; any other draft is not asked.
 pub fn attachmentReferenceCurrent(self: *const Runtime, attachment_id: u64) bool {
-    for (self.reference_inputs) |slot| if (slot) |entry| {
-        if (entry.attachment_id == attachment_id) return entry.current(self);
-    };
-    return true;
+    return self.attachments.sourceHolds(attachment_id);
 }
 
 /// The draft still has to own this exact staged original, at delivery and

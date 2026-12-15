@@ -2091,7 +2091,6 @@ pub const Runtime = struct {
     account_unauthorized: ?account_contract.UnauthorizedReport = null,
     file_delivery_preparation: ?control_ports.FileDeliveryPreparation = null,
     file_actions: file_action.Lane = .{},
-    reference_inputs: [product_attachment.record_capacity]?ReferenceInput = @splat(null),
     file_effects: ?control_ports.FileEffects = null,
     file_save: ?control_ports.FileSave = null,
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
@@ -2484,7 +2483,6 @@ pub const Runtime = struct {
     pub const beginPreparedAttachmentStaging = control_files.beginPreparedAttachmentStaging;
     pub const beginAttachmentReference = control_files.beginAttachmentReference;
     const referencedFilePresent = control_files.referencedFilePresent;
-    const bindReferencedWorkspacePath = control_files.bindReferencedWorkspacePath;
     const openReferenceSource = control_files.openReferenceSource;
     pub const beginPreparedAttachmentBytes = control_files.beginPreparedAttachmentBytes;
     pub const appendAttachmentBytes = control_files.appendAttachmentBytes;
@@ -5102,15 +5100,11 @@ pub const Runtime = struct {
                     multimodal.attachment_ids.len > self.limits.max_attachments_per_draft)
                     return error.TooManyFiles;
                 var referenced = [_]bool{false} ** lifecycle.multimodal_input_limits.max_parts;
-                for (self.reference_inputs) |slot| if (slot) |entry| {
-                    const id = entry.attachment_id orelse continue;
-                    if (std.mem.indexOfScalar(u64, multimodal.attachment_ids, id)) |index| {
-                        if (entry.task_id != task_id or !entry.current(self)) return error.UnknownAttachment;
-                        if (entry.source == .workspace and !self.referencedFilePresent(entry.source.workspace.location))
-                            return error.UnknownAttachment;
-                        referenced[index] = true;
-                    }
-                };
+                for (multimodal.attachment_ids, 0..) |id, index| {
+                    const source = self.attachments.draftSource(id) orelse continue;
+                    if (!source.holds(.{ .sent = task_id })) return error.UnknownAttachment;
+                    referenced[index] = true;
+                }
                 staged.borrow = if (retrying)
                     try self.attachments.borrowRetry(multimodal.attachment_ids, &staged.parts, &staged.indices, task_id)
                 else
@@ -6855,7 +6849,6 @@ pub const Runtime = struct {
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
-        for (&self.reference_inputs) |*slot| if (slot.*) |*entry| entry.deinit(self.allocator);
         self.attachments.deinit();
         for (0..self.workspace.slotCount()) |index| {
             const workspace = self.workspace.factsAt(index) orelse continue;
@@ -22397,7 +22390,9 @@ test "a conversation attachment reference that loses authority while staging rel
     try std.testing.expectEqual(@as(?attachment_staging.Rejection, .stale_transfer), capture.rejection);
     try std.testing.expectEqual(@as(usize, 0), control.attachments.used_bytes);
     for (control.attachments.slots) |slot| try std.testing.expect(slot == null);
-    for (control.reference_inputs) |slot| try std.testing.expect(slot == null);
+    // The reference's source went with its copy; the testing allocator
+    // reports it if it did not.
+    try std.testing.expect(!control.attachments.sourcePending());
 }
 
 test "a cancelled conversation attachment reference frees its slot" {
@@ -22419,7 +22414,7 @@ test "a cancelled conversation attachment reference frees its slot" {
     var capture: ReferenceTestCapture = .{};
     try capture.wait(control);
     try std.testing.expect(capture.cancelled);
-    for (control.reference_inputs) |slot| try std.testing.expect(slot == null);
+    try std.testing.expect(!control.attachments.sourcePending());
     for (control.attachments.slots) |slot| try std.testing.expect(slot == null);
     try std.testing.expect(try stageTestConversationReference(control, target) != 0);
 }
