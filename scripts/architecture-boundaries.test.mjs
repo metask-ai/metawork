@@ -2514,7 +2514,11 @@ test("Product Workspace owns the bounded registry without owning the shared comm
   assert.match(control, /workspace\.taskCreateAuthority/);
   assert.match(control, /workspace\.taskRunAuthority/);
   assert.match(control, /workspace\.recoveryAuthority/);
-  assert.match(control, /workspace\.filePreviewAuthorized/);
+  // File identity moved into control/files.zig (PR 6, S12).
+  assert.match(
+    control + read("src/product/control/files.zig"),
+    /workspace\.filePreviewAuthorized/,
+  );
   assert.match(control, /workspace\.facts\(project\.workspace_id\)/);
   assert.match(control, /product_workspace\.copyProjections/);
   assert.match(control, /product_workspace\.writeProjectionList/);
