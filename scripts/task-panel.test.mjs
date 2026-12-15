@@ -9547,13 +9547,13 @@ test("The balance prompt requires the current live run, the first-party reason a
     failedRunWithError(id, modelError, { ...feedback, ...extra });
   const view = render(prompt(live("1")));
   view.rerender(prompt(failed("1", { reason: null })));
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   view.rerender(prompt(live("2")));
   view.rerender(prompt(failed("2", { guidance: "account_settings" })));
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   view.rerender(prompt(live("3")));
   view.rerender(prompt(failed("3"), live("4")));
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   view.rerender(prompt(failed("4")));
   const dialog = await screen.findByRole("dialog", { name: "U 币余额不足" });
   assert.ok(within(dialog).getByRole("button", { name: "去充值" }));
@@ -9562,9 +9562,11 @@ test("The balance prompt requires the current live run, the first-party reason a
       name: translate("zh-CN", "common.close"),
     }),
   );
-  await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
   view.rerender(prompt(failed("4")));
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
 });
 
 async function publishBalanceFailure(fixture, index = 0) {
@@ -9615,14 +9617,16 @@ test("App balance prompt opens the account checkout once and leaves the original
   );
   assert.equal(requests.mock.callCount(), 0);
   await user.click(within(dialog).getByRole("button", { name: "Top up" }));
-  await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
   assert.equal(requests.mock.callCount(), 1);
   assert.deepEqual(requests.mock.calls[0].arguments, []);
   fireEvent(window, new window.Event("blur"));
   fireEvent(window, new window.Event("focus"));
   await publishAppFixture(fixture);
-  assert.equal(screen.queryByRole("dialog"), null);
-  assert.equal(screen.getByRole("combobox", { name: "" }), composer);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  assert.ok(screen.getByRole("combobox", { name: "" }) === composer);
   await waitFor(() => assert.ok(document.activeElement === composer));
   assert.equal(composer.value, "Keep my unsent draft");
   assert.match(
@@ -9646,7 +9650,7 @@ test("App balance prompt never replays a historical failure and respects an in-f
   );
   await publishBalanceFailure(fixture);
   await selectRecentTask(/First task/);
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   fireEvent.click(screen.getByRole("button", { name: "Recharge" }));
   assert.equal(requests.mock.callCount(), 1);
   await selectRecentTask(/Second task/);
@@ -9661,9 +9665,11 @@ test("App balance prompt never replays a historical failure and respects an in-f
   await act(async () => pending.reject(new Error("Checkout unavailable")));
   await waitFor(() => assert.equal(topUp.disabled, false));
   fireEvent.click(within(dialog).getByRole("button", { name: "Not now" }));
-  await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
   await publishAppFixture(fixture);
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   assert.ok(screen.getByRole("button", { name: "Recharge" }));
   assert.match(
     document.querySelector(".commandbar-alert").textContent,
@@ -9677,10 +9683,10 @@ test("App balance prompt stays closed when the task failed behind another page",
   await selectRecentTask(/First task/);
   fireEvent.click(screen.getByRole("button", { name: "Plugins" }));
   await publishBalanceFailure(fixture);
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   fireEvent.click(screen.getByRole("button", { name: "Workbench" }));
   assert.ok(await screen.findByRole("button", { name: "Recharge" }));
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
 });
 
 test("The balance prompt waits under a cover and asks nothing about an end it did not see", async (ctx) => {
