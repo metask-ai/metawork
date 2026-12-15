@@ -1368,7 +1368,7 @@ test("task controls keep draft choice separate from default session and verified
   const { InboxHandoffProvider, HandoffControls, MessageAttachment } =
     await vite.ssrLoadModule("/src/features/inbox/InboxHandoff.tsx");
   const { newHandoffDraft, matchingDrafts, quoteMessage } =
-    await vite.ssrLoadModule("/src/features/inbox/handoff-drafts.ts");
+    await vite.ssrLoadModule("/src/stores/handoff-drafts.ts");
   const account = "a".repeat(64),
     storeId = "c".repeat(32);
   const source = { binding: "1", account, referenced: "old", canonical: "new" };

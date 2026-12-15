@@ -23,7 +23,7 @@ import {
   newHandoffDraft,
   restoredHandoffDraft,
   type HandoffDraft,
-} from "../features/inbox/handoff-drafts.ts";
+} from "../stores/handoff-drafts.ts";
 import type { WireOriginalMessage } from "../contracts/drafts.ts";
 import { useHostDrafts } from "./host-drafts.ts";
 import type {
@@ -44,7 +44,7 @@ import { AppShell } from "./AppShell.tsx";
 import {
   TaskStopFeedbackController,
   type TaskStopFeedback,
-} from "./task-stop-feedback.ts";
+} from "../features/composer/task-stop-feedback.ts";
 import {
   documentHasAttention,
   subscribeDocumentAttention,

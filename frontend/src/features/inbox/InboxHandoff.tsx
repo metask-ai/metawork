@@ -21,7 +21,10 @@ import { Icon } from "../../components/ui/Icon.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { HandoffSessionPicker } from "./HandoffSessionPicker.tsx";
-import { matchingDrafts, type HandoffDraft } from "./handoff-drafts.ts";
+import {
+  matchingDrafts,
+  type HandoffDraft,
+} from "../../stores/handoff-drafts.ts";
 
 type Actions = {
   client: { tasks: Pick<TaskRequests, "handoffSessions" | "changeHandoff"> };

@@ -1660,10 +1660,7 @@ test("the handoff drafts import keeps the old draft keys and its call in one mod
     `${legacyHandoffModule} is registered but missing`,
   );
   for (const [path, source] of [
-    [
-      "features/inbox/handoff-drafts.ts",
-      'const prefix = "metawork.handoff.v1.";',
-    ],
+    ["stores/handoff-drafts.ts", 'const prefix = "metawork.handoff.v1.";'],
     [
       "features/composer/drafts.ts",
       'const newTaskPrefix = "metawork.new-task-project-draft.v1.";',
