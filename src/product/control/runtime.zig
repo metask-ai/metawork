@@ -16310,6 +16310,121 @@ test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
     );
 }
 
+// What a Scheduled Task's definition is checked against on create and
+// update, what is stored for it, and which error a request with several
+// faults reports. Pinned before PR 5 (S10) moves the rule and its limits
+// into Schedule's Store.
+test "Product ownership: a Scheduled Task definition's checks and their order on create and update (S10 table)" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var automatic_tmp = std.testing.tmpDir(.{});
+    defer automatic_tmp.cleanup();
+    var automatic_root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const automatic_root_len = try automatic_tmp.dir.realPath(std.testing.io, &automatic_root_storage);
+    var automatic_root = try product_workspace.AutomaticRoot.open(std.testing.io, std.testing.allocator, automatic_root_storage[0..automatic_root_len]);
+    defer automatic_root.deinit();
+    var clock: TestScheduleClock = .{ .now = 1_000 };
+    const persistence_storage = try std.testing.allocator.alloc(u8, product_schedule.testing.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence: TestSchedulePersistence = .{ .storage = persistence_storage };
+    product_schedule.testing.configure(&control.schedule, clock.timer(), persistence.capability(), .ready);
+    defer product_schedule.testing.configure(&control.schedule, .{}, .{}, .unavailable);
+    const selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control));
+    const long_title = try std.testing.allocator.alloc(u8, control.limits.max_task_title_bytes + 1);
+    defer std.testing.allocator.free(long_title);
+    @memset(long_title, 't');
+    const long_input = try std.testing.allocator.alloc(u8, control.limits.max_user_message_bytes + 1);
+    defer std.testing.allocator.free(long_input);
+    @memset(long_input, 'i');
+    const once: ScheduledTaskRecurrence = .{ .once = .{ .at_unix_seconds = 2_000 } };
+    const too_often: ScheduledTaskRecurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 30 } };
+    const local: ScheduledTaskLocalRecurrence = .{ .timezone = .@"America/New_York", .minute = 540, .frequency = .daily, .days = 0 };
+    const Row = struct {
+        title: []const u8 = "Review",
+        input: []const u8 = "Check status",
+        recurrence: ?ScheduledTaskRecurrence = once,
+        local: ?ScheduledTaskLocalRecurrence = null,
+        selection: bool = true,
+        expect: ?anyerror = null,
+        stored_title: []const u8 = "Review",
+        stored_input: []const u8 = "Check status",
+    };
+    // Without the Automatic Workspace root: the title is checked before the
+    // root, the recurrence and the instruction after it.
+    const rootless = [_]Row{
+        .{ .title = "   ", .expect = error.InvalidTaskTitle },
+        .{ .recurrence = too_often, .expect = error.WorkspaceUnavailable },
+        .{ .input = " ", .expect = error.WorkspaceUnavailable },
+        .{ .selection = false, .title = "   ", .expect = error.InvalidScheduledTaskInput },
+    };
+    const rows = [_]Row{
+        .{ .title = "  Padded title \t", .input = "  Check status\n ", .stored_title = "Padded title" },
+        .{ .input = "line one\x01\nline two", .stored_input = "line one\x01\nline two" },
+        .{ .title = "   ", .expect = error.InvalidTaskTitle },
+        .{ .title = "Bell\x07", .expect = error.InvalidTaskTitle },
+        .{ .title = long_title, .expect = error.InvalidTaskTitle },
+        .{ .title = long_title[0..control.limits.max_task_title_bytes], .stored_title = long_title[0..control.limits.max_task_title_bytes] },
+        .{ .input = " \n ", .expect = error.InvalidScheduledTaskInput },
+        .{ .input = long_input, .expect = error.InvalidScheduledTaskInput },
+        .{ .recurrence = once, .local = local, .expect = error.InvalidSchedule },
+        .{ .recurrence = null, .expect = error.InvalidSchedule },
+        .{ .recurrence = too_often, .expect = error.InvalidSchedule },
+        .{ .selection = false, .expect = error.InvalidScheduledTaskInput },
+        // Several faults: the title, then the recurrence, then the instruction.
+        .{ .title = "   ", .input = " ", .recurrence = too_often, .expect = error.InvalidTaskTitle },
+        .{ .input = " ", .recurrence = too_often, .expect = error.InvalidSchedule },
+    };
+    inline for (.{ rootless, rows }, 0..) |table, pass| {
+        if (pass == 1) product_workspace.testing.installAutomaticRoot(&control.workspace, &automatic_root);
+        for (table) |row| {
+            const commits = persistence.commits;
+            const definition: ScheduledTaskDefinitionInput = .{
+                .title = row.title,
+                .model_selection = if (row.selection) selection else null,
+                .approval_mode = .manual,
+                .input = row.input,
+                .recurrence = row.recurrence,
+                .local_recurrence = row.local,
+            };
+            const created = control.createScheduledTask(definition);
+            if (row.expect) |expected| {
+                try std.testing.expectError(expected, created);
+                try std.testing.expectEqual(commits, persistence.commits);
+                continue;
+            }
+            const id = try created;
+            const item = product_schedule.testing.item(&control.schedule, id).?;
+            try std.testing.expectEqualStrings(row.stored_title, item.title);
+            try std.testing.expectEqualStrings(row.stored_input, item.input);
+            try control.deleteScheduledTask(id, item.epoch);
+        }
+    }
+    // An update checks the same; without a selection it keeps its binding.
+    const id = try control.createScheduledTask(.{ .title = "Review", .model_selection = selection, .approval_mode = .manual, .input = "Check status", .recurrence = once });
+    for (rows ++ [_]Row{.{ .selection = false }}) |row| {
+        if (!row.selection and row.expect != null) continue;
+        const epoch = product_schedule.testing.item(&control.schedule, id).?.epoch;
+        const commits = persistence.commits;
+        const updated = control.updateScheduledTask(id, epoch, .{
+            .title = row.title,
+            .model_selection = if (row.selection) selection else null,
+            .approval_mode = .manual,
+            .input = row.input,
+            .recurrence = row.recurrence,
+            .local_recurrence = row.local,
+        });
+        if (row.expect) |expected| {
+            try std.testing.expectError(expected, updated);
+            try std.testing.expectEqual(commits, persistence.commits);
+            continue;
+        }
+        try updated;
+        const item = product_schedule.testing.item(&control.schedule, id).?;
+        try std.testing.expectEqualStrings(row.stored_title, item.title);
+        try std.testing.expectEqualStrings(row.stored_input, item.input);
+    }
+}
+
 test "Scheduled Task ignores Product binding generation drift for stable source authority" {
     var control = try testRuntime();
     defer control.deinit();

@@ -7616,6 +7616,89 @@ const ScheduledApproval = struct {
     }
 };
 
+// What a scheduled occurrence's trigger answers and records for each launch
+// outcome, run by hand and by the timer. Pinned before PR 5 (S10) makes the
+// trigger two steps: Schedule claims and registers the launch, Control
+// launches once Schedule has returned and settles the result back.
+test "Product ownership: what a scheduled trigger answers and records for each launch outcome (S10 table)" {
+    const Setup = enum { none, sessions_full, history_fails, previous_running };
+    const Row = struct {
+        timer: bool,
+        setup: Setup,
+        expect: ?anyerror = null,
+        result: []const u8,
+        reason: ?[]const u8 = null,
+        /// The occurrence's Task: the one this trigger started, the one still
+        /// running before it, or none.
+        task: enum { started, previous, none },
+        health: []const u8 = "ready",
+    };
+    const rows = [_]Row{
+        .{ .timer = false, .setup = .none, .result = "submitted", .task = .started },
+        .{ .timer = false, .setup = .sessions_full, .expect = error.SessionCapacity, .result = "rejected", .reason = "task_start_failed", .task = .none, .health = "needs_attention" },
+        .{ .timer = false, .setup = .history_fails, .expect = error.TaskPersistenceFailed, .result = "rejected", .reason = "task_start_failed", .task = .none, .health = "needs_attention" },
+        .{ .timer = false, .setup = .previous_running, .expect = error.TaskBusy, .result = "submitted", .task = .previous },
+        .{ .timer = true, .setup = .none, .result = "submitted", .task = .started },
+        .{ .timer = true, .setup = .sessions_full, .result = "rejected", .reason = "task_start_failed", .task = .none, .health = "needs_attention" },
+        .{ .timer = true, .setup = .history_fails, .result = "rejected", .reason = "task_start_failed", .task = .none, .health = "needs_attention" },
+        .{ .timer = true, .setup = .previous_running, .result = "skipped", .reason = "previous_task_running", .task = .previous },
+    };
+    for (rows) |row| {
+        var scenario: ScheduledApproval = undefined;
+        try scenario.init(.{ .plan = .controlled });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        scenario.control.setScheduleBackgroundAvailableNoFail(true);
+        const schedule_id = try scenario.control.createScheduledTask(.{
+            .title = "Hourly",
+            .model_selection = try product_control.TestSupport.fixtureModelSelection(&scenario.control),
+            .approval_mode = .manual,
+            .input = "Summarize current work",
+            .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 3_600 } },
+        });
+        var previous_task: u64 = 0;
+        switch (row.setup) {
+            .none => {},
+            // Two Tasks hold both Sessions the composition has.
+            .sessions_full => for (0..2) |_| {
+                _ = try scenario.control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&scenario.control), null, null, .{ .interactive = null });
+            },
+            .history_fails => scenario.task_persistence.result = .failed,
+            .previous_running => {
+                if (row.timer) {
+                    scenario.schedule_support.now = 2_000;
+                    scenario.control.onScheduledTaskTimer();
+                    previous_task = scenario.control.schedule.store.find(schedule_id).?.last_occurrence.?.task_id;
+                } else previous_task = try scenario.control.runScheduledTaskNow(schedule_id, 1);
+                try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+            },
+        }
+        var started: u64 = 0;
+        if (row.timer) {
+            scenario.schedule_support.now = if (row.setup == .previous_running) 5_600 else 2_000;
+            scenario.control.onScheduledTaskTimer();
+            started = scenario.control.schedule.store.find(schedule_id).?.last_occurrence.?.task_id;
+        } else if (row.expect) |expected| {
+            try std.testing.expectError(expected, scenario.control.runScheduledTaskNow(schedule_id, 1));
+        } else started = try scenario.control.runScheduledTaskNow(schedule_id, 1);
+        const item = scenario.control.schedule.store.find(schedule_id).?;
+        const occurrence = item.last_occurrence.?;
+        try std.testing.expectEqualStrings(if (row.timer) "timer" else "manual", @tagName(occurrence.source));
+        try std.testing.expectEqualStrings(row.result, @tagName(occurrence.result));
+        if (row.reason) |reason| try std.testing.expectEqualStrings(reason, @tagName(occurrence.reason.?)) else try std.testing.expect(occurrence.reason == null);
+        switch (row.task) {
+            .started => {
+                try std.testing.expect(started != 0);
+                try std.testing.expectEqual(started, occurrence.task_id);
+                try std.testing.expect(scenario.control.testTask(started) != null);
+            },
+            .previous => try std.testing.expectEqual(previous_task, occurrence.task_id),
+            .none => try std.testing.expectEqual(@as(u64, 0), occurrence.task_id),
+        }
+        try std.testing.expectEqualStrings(row.health, @tagName(item.health));
+    }
+}
+
 test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {
     var scenario: ScheduledApproval = undefined;
     try scenario.init(.{});

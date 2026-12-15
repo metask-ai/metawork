@@ -1370,6 +1370,36 @@ test "Schedule decoder rejects cursors outside the saved recurrence" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Decode.check, .{bytes});
 }
 
+// What a definition on disk that Product Control never writes comes back as:
+// a title over Control's 512-byte limit, one with a control character or
+// surrounding white space, an instruction with surrounding white space.
+// Pinned before PR 5 (S10) moves the definition rule into Schedule's Store.
+test "Product ownership: a restored definition Control never writes (S10 table)" {
+    const long_title = "t" ** 600;
+    const rows = [_]struct { title: []const u8, input: []const u8 }{
+        .{ .title = long_title, .input = "inspect" },
+        .{ .title = "Bell\x07", .input = "inspect" },
+        .{ .title = "  padded  ", .input = "inspect" },
+        .{ .title = "trimmed", .input = "  inspect\n" },
+    };
+    for (rows) |row| {
+        var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 });
+        defer store.deinit();
+        const id = try store.create(.{
+            .title = row.title,
+            .binding = .{ .model_ref = .{ .source_id = "metask:test", .model_id = "model" }, .source_generation = 1, .protocol = .anthropic_messages },
+            .permission_profile = .approval_required,
+            .input = row.input,
+            .recurrence = .{ .once = .{ .at_unix_seconds = 200 } },
+        }, 100);
+        var output: [max_store_bytes]u8 = undefined;
+        var restored = try decode(std.testing.allocator, try encode(&output, &store), .{ .max_items = 1, .max_projection_bytes = 8192 });
+        defer restored.deinit();
+        try std.testing.expectEqualStrings(row.title, restored.find(id).?.title);
+        try std.testing.expectEqualStrings(row.input, restored.find(id).?.input.borrowed());
+    }
+}
+
 test "calendar definition and cursor round trip without changing fixed interval semantics" {
     var store = try scheduled.Store.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 });
     defer store.deinit();
