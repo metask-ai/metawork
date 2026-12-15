@@ -3312,7 +3312,7 @@ App.tsx 2,882 → 1,597（−1,285，方案估 −1,050）：全在提交 4；�
   - App：只在 Run 下方补充卡片那段 `useMemo` 里多组合一张卡片，这段按 §10.19.5 归 app；没有新的 `client.` 成员，R10 仍是 6，R7 不变。
   - Office 卡片的禁用读 `TaskContent` 的 `requestingStop`（`!synchronized || requestingStop`），这个值现在来自提交引擎，值不变。
 - 合并后：渲染整个 App 的套件加 `task-panel`、`inbox` 和 Office 的两个套件，21 个文件 780/780，用时 137 秒；完整 `npm run test:node` 2,267 个，2,257 通过、10 跳过、0 失败，用时 125 秒（开跑时另有会话在跑 Zig，`test:node` 不在 native 锁的约束里）；`npm run check`、`npm run format:check` 通过；`tsc` 和两个边界套件 97/97。
-- 合并之后 main 又合入了 #587（Product PR 5，`785a8554`）：它在前端只改 MCP 页面、合同和 i18n，不碰 App、`services/`、composer、inbox、stores，`git merge-tree` 显示和本分支没有冲突，这次没有合入。
+- 推送前再合入 `785a8554`（#587，Product PR 5），没有冲突：它在前端只改 MCP 页面、合同和 i18n，不碰 App、`services/`、composer、inbox、stores。合完跑了 `mcp-page`、`mcp-host`（70/70）、`tsc`、`npm run format:check`，都通过（主会话定只跑这三样）。
 
 **留给后面的**：
 - 任务对话一簇（13–15）搬完。App.tsx 剩下外壳、设置、插件页、收件箱页、头部的组合和快照接纳中枢、视图范围。
