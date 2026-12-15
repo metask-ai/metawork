@@ -6,6 +6,9 @@
 //! One known gap: WIC does not report a PNG eXIf orientation, so on Windows
 //! the SDK hands such a PNG on as stored. The test pins that, so it fails
 //! the day the SDK turns those upright too.
+//!
+//! A system without a WebP decoder, such as Windows Server, skips the WebP
+//! group and says so; JPEG and PNG always run.
 const std = @import("std");
 const builtin = @import("builtin");
 const sdk = @import("native_sdk");
@@ -111,7 +114,11 @@ test "attachment decode hands Product upright pixels for every Exif orientation 
     defer a.free(png);
 
     // Whether this system decodes each format at all, from the same image
-    // without any orientation. Diagnostic only: it decides nothing.
+    // without any orientation. JPEG and PNG must always decode. Not every
+    // system has a WebP decoder (Windows Server ships none for WIC), so the
+    // WebP group is skipped, with the reason printed, only when its image
+    // without orientation fails as undecodable; any other failure fails.
+    var decodable = std.EnumArray(Format, bool).initFill(true);
     for (std.enums.values(Format)) |format| {
         const plain: []const u8 = switch (format) {
             .jpeg => jpeg,
@@ -119,13 +126,18 @@ test "attachment decode hands Product upright pixels for every Exif orientation 
             .webp => plain_webp,
         };
         var buffer: [width * height * 4]u8 = undefined;
-        if (app.testDecodeAttachmentImage(std.testing.io, services, plain, &buffer, width * height)) |size|
-            std.debug.print("{s} {s} without orientation decodes to {d}x{d}\n", .{ @tagName(builtin.os.tag), @tagName(format), size.width, size.height })
-        else |err|
+        if (app.testDecodeAttachmentImage(std.testing.io, services, plain, &buffer, width * height)) |size| {
+            std.debug.print("{s} {s} without orientation decodes to {d}x{d}\n", .{ @tagName(builtin.os.tag), @tagName(format), size.width, size.height });
+        } else |err| {
             std.debug.print("{s} {s} without orientation does not decode: {s}\n", .{ @tagName(builtin.os.tag), @tagName(format), @errorName(err) });
+            if (format != .webp or err != error.ImageDecodeFailed) return err;
+            std.debug.print("{s}: skipping the WebP orientations, this system has no WebP decoder\n", .{@tagName(builtin.os.tag)});
+            decodable.set(format, false);
+        }
     }
 
     for (std.enums.values(Format)) |format| for (1..9) |raw| {
+        if (!decodable.get(format)) continue;
         const orientation: u8 = @intCast(raw);
         const file = switch (format) {
             .jpeg => try orientedJpeg(a, jpeg, orientation),
