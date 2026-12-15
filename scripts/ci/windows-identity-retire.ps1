@@ -412,18 +412,35 @@ public static class IdentityRetireCredentials {
 }
 '@
 
-# Points the blocked services at 0.0.0.0 in the hosts file, which the
-# release build's resolver reads before asking DNS, and checks that names
-# now resolve there. Restore-Services puts the file back.
+# The addresses Windows resolves $Name to. A hosts entry of 0.0.0.0 is no
+# address to it: it answers WSANO_DATA, which counts as none.
+function Resolve-System($Name) {
+    try {
+        return @([Net.Dns]::GetHostAddresses($Name) | ForEach-Object { $_.ToString() })
+    } catch {
+        $socket = $_.Exception
+        while ($socket -and $socket -isnot [Net.Sockets.SocketException]) { $socket = $socket.InnerException }
+        Check ($null -ne $socket -and $socket.SocketErrorCode -in @('NoData', 'HostNotFound')) "Could not resolve ${Name}: $($_.Exception.Message)"
+        return @()
+    }
+}
+
+# Points the blocked services at 0.0.0.0 in the hosts file and checks that
+# neither name reaches a real address any more. The release build's own
+# resolver reads the hosts file before asking DNS and gets 0.0.0.0, to
+# which Windows refuses to connect; the system resolver answers with no
+# address at all. Restore-Services puts the file back.
 function Block-Services {
     $script:hostsBytes = [IO.File]::ReadAllBytes($hostsFile)
     $text = [Text.Encoding]::ASCII.GetString($script:hostsBytes).TrimEnd()
     $entries = ($blockedHosts | ForEach-Object { "0.0.0.0 $_" }) -join "`r`n"
     [IO.File]::WriteAllText($hostsFile, "$text`r`n$entries`r`n", [Text.Encoding]::ASCII)
     ipconfig.exe /flushdns | Out-Null
+    $written = [IO.File]::ReadAllLines($hostsFile)
     foreach ($name in $blockedHosts) {
-        $addresses = @([Net.Dns]::GetHostAddresses($name) | ForEach-Object { $_.ToString() })
-        Check ($addresses.Count -eq 1 -and $addresses[0] -eq '0.0.0.0') "$name still resolves to $($addresses -join ', ')"
+        Check ($written -contains "0.0.0.0 $name") "The hosts file does not point $name at 0.0.0.0"
+        $addresses = @(Resolve-System $name)
+        Check (@($addresses | Where-Object { $_ -ne '0.0.0.0' }).Count -eq 0) "$name still resolves to $($addresses -join ', ')"
     }
 }
 
