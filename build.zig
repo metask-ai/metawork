@@ -1989,27 +1989,22 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    const metawork_system_alert = b.createModule(.{
-        .root_source_file = b.path("src/foundation/system_alert.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
-    if (target.result.os.tag == .macos) {
-        // The module carries the SDK's framework path itself, so an artifact
-        // that imports it without the app module, such as the instance tests
-        // and their fixture, still finds CoreFoundation.
-        if (b.sysroot) |sysroot| metawork_system_alert.addSystemFrameworkPath(.{
-            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
-        });
-        metawork_system_alert.linkFramework("CoreFoundation", .{});
-    }
     const app_instance = b.createModule(.{
         .root_source_file = b.path("src/app/instance.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     app_instance.addImport("native_sdk", existingImport(root_module, "native_sdk"));
-    app_instance.addImport("metawork_system_alert", metawork_system_alert);
+    if (target.result.os.tag == .macos) {
+        // instance_alert.zig shows its notice through CoreFoundation. The
+        // module carries the SDK's framework path itself, so an artifact
+        // that imports it without the app module, such as the instance tests
+        // and their fixture, still finds the framework.
+        if (b.sysroot) |sysroot| app_instance.addSystemFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
+        });
+        app_instance.linkFramework("CoreFoundation", .{});
+    }
     const metawork_storage_sql = b.createModule(.{
         .root_source_file = b.path("src/foundation/storage/sql.zig"),
         .target = target,

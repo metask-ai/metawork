@@ -305,7 +305,6 @@ const foundationEngines = [
   "metawork_oauth_loopback_transport",
   "metawork_select_start",
   "metawork_storage_sqlite",
-  "metawork_system_alert",
 ];
 
 /**
@@ -447,17 +446,6 @@ const foundationSystemSymbols = new Map([
     },
   ],
   ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
-  [
-    "src/foundation/system_alert.zig",
-    {
-      CoreFoundation: [
-        "CFRelease",
-        "CFStringCreateWithBytes",
-        "CFUserNotificationDisplayNotice",
-      ],
-      user32: ["MessageBoxW"],
-    },
-  ],
 ]);
 
 /** `extern "<library>" fn <name>` declarations, grouped and sorted. */
@@ -4403,6 +4391,27 @@ test("Application arbitrates single-instance ownership before business owners", 
   assert.match(
     instance,
     /native_sdk\.single_instance\.claim\(io, gpa, args, \.\{ \.root = canonical_data_root \}\)/u,
+  );
+  // The startup boxes are Application's own: one file beside instance.zig
+  // with the four system calls they need, imported by instance.zig alone.
+  assert.ok(!existsSync(new URL("src/foundation/system_alert.zig", root)));
+  assert.deepEqual(
+    externSymbols(read("src/app/instance_alert.zig"), [
+      "user32",
+      "CoreFoundation",
+    ]),
+    [
+      "CFRelease",
+      "CFStringCreateWithBytes",
+      "CFUserNotificationDisplayNotice",
+      "MessageBoxW",
+    ],
+  );
+  assert.deepEqual(
+    zigFiles("src/").filter((file) =>
+      read(file).includes('@import("instance_alert.zig")'),
+    ),
+    ["src/app/instance.zig"],
   );
   assert.doesNotMatch(instance, /\.app = /u);
   // The runner never claims a second, bundle-scoped ownership.

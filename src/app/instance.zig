@@ -18,7 +18,7 @@
 
 const std = @import("std");
 const native_sdk = @import("native_sdk");
-const system_alert = @import("metawork_system_alert");
+const instance_alert = @import("instance_alert.zig");
 
 pub const NotifyResult = native_sdk.single_instance.NotifyResult;
 
@@ -138,7 +138,7 @@ pub fn failureMessage(failure: Failure) []const u8 {
 
 /// A system message box, for a launch that has no window.
 pub fn showFailure(failure: Failure) void {
-    system_alert.showError("MetaWork", failureMessage(failure));
+    instance_alert.showError("MetaWork", failureMessage(failure));
 }
 
 /// Why a startup migration stopped a launch before its claim.

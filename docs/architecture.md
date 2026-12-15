@@ -168,7 +168,7 @@ HTML 成果走 Runtime 正常路径交给默认浏览器。用户从文件菜单
 - 后来的启动由 SDK 把工作目录与参数交给 owner 后退出：交付时退出码为 0，否则按 SDK 的结果退出码退出，交互启动另以系统消息框说明「正在运行的 MetaWork 没有响应」。`metawork://` 链接同样经此交给 owner；owner 不读取启动内容，只在主线程显示并聚焦主窗口；
 - owner 在认领并取得 lease 后、Runtime 启动前打开 Effects 通道源 `native-sdk.app.launches`；Runtime 启动后绑定 SDK 平台服务，期间的启动在通道中等待，不丢失。stop 回调在平台服务仍存活时关闭通道，此后 SDK 以 closing 回答后来的启动；
 - 取得 lease 时最多等待 3 秒，以容纳正在退出的前一个 owner；仍被占用即视为较旧版本在运行，交互启动提示先从托盘退出它；
-- 启动前的系统消息框由 Foundation 提供，文字由 Application 给出，只有启动失败、较旧版本占用、owner 无响应和身份迁移移动数据失败四种。
+- 启动前的系统消息框由单实例模块旁的 `src/app/instance_alert.zig` 显示（Windows `MessageBoxW`，macOS `CFUserNotificationDisplayNotice`），文字由 `instance.zig` 给出，固定用中文：这时还没有 Renderer，也就没有用户选的显示语言。只有启动失败、较旧版本占用、owner 无响应和身份迁移移动数据失败四种。
 
 Compatibility 的 module root 与依赖方向由[工程结构与所有权](project-structure.md)映射，machine allowlist 和 architecture guard 强制实现边界，平台证据与未闭合验收由[验证规范](validation.md)维护。未在本节登记的低层调用不构成兼容能力。
 
