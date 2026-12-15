@@ -301,7 +301,6 @@ const permissionCallbackOutcomes = [
 ] as const;
 const permissionChoices = [
   "deny_once",
-  "deny_session",
   "allow_once",
   "allow_session",
 ] as const satisfies readonly PermissionChoice[];
@@ -4361,12 +4360,10 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       `${path}.availableChoices`,
       (choice, choicePath) => enumValue(choice, choicePath, permissionChoices),
     );
+    const rememberedAllow = availableChoices.includes("allow_session");
     if (
       "previousPolicy" in item &&
-      (item.previousPolicy !== true ||
-        availableChoices.some(
-          (choice) => choice === "allow_session" || choice === "deny_session",
-        ))
+      (item.previousPolicy !== true || rememberedAllow)
     )
       fail(
         path,
@@ -4425,18 +4422,15 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       item.toolNamespace,
       item.tool,
     );
-    const sessionChoices = availableChoices.filter(
-      (choice) => choice === "allow_session" || choice === "deny_session",
-    );
-    if (candidate === null && remember === null && sessionChoices.length > 0)
+    if (candidate === null && remember === null && rememberedAllow)
       fail(
         `${path}.availableChoices`,
         "Session choices require a permission candidate",
       );
-    if (remember !== null && sessionChoices.length !== 2)
+    if (remember !== null && !rememberedAllow)
       fail(
         `${path}.availableChoices`,
-        "a remembered scope offers both Session choices",
+        "a remembered scope offers the Session choice",
       );
     const reason = decodePermissionReason(item.reason, `${path}.reason`);
     return {

@@ -794,7 +794,8 @@ Task 授权保存的是用户在审批卡片上选择「记住」的结果（判
 - **MCP 工具的匹配**：MCP 工具按 server/schema binding 区分。工具因为服务断连暂时离开选择、之后以同一个 binding 回来时，授权仍然命中；binding 一变，授权就不再命中。
 - **容量**：每个 Task 最多 64 条，满了以后卡片不再提供「记住」。
 - **谁能产生**：只有用户在卡片上的选择能产生授权；自动审核只给「这一次」。hard-to-undo 的请求、上一个审批策略下提出的请求，以及目标或主机无法核对的读取和抓取，都不提供「记住」。
-- **只有卡片能说明放行范围时，才提供 `allow_session`**（`rememberAllowAvailable`，卡片和对回答的校验用同一个判断；绕过卡片送来的 `allow_session` 被拒绝）。以下三类请求的记忆选项只有 `deny_session`，因为拒绝只会收窄范围。
+- **卡片只提供记住允许**：`availableChoices` 里没有 `deny_session`，不论 AgentCore 是否给出它的会话拒绝（`task/view.zig` 的 `writePendingUi`）。Bridge 和 `prepareUiRecord` 仍接受送来的 `deny_session`，照旧记下一条 deny 授权，因为拒绝只会收窄范围；已经记下的 deny 授权照常生效。
+- **只有卡片能说明放行范围时，才提供 `allow_session`**（`rememberAllowAvailable`，卡片和对回答的校验用同一个判断；绕过卡片送来的 `allow_session` 被拒绝）。以下三类请求不提供「记住」，卡片也不带 `remember` 范围。
   - 审核判 deny、转给用户的请求：审核已经认为它有风险，用户可以允许这一次，但不能一键变成以后都放行。依据是 Task 当前请求的审核审计（判定 `deny`），切换审批模式后保留的审计也算；
   - 卡片要遮住请求的任何部分：工具名、原样的参数、参数解码后（转义还原）的任何键和字符串、候选目标里带着 Control 已知的凭据；参数解码不了也算。判断用卡片绘制时的同一个投影：回答经 `respondUi` 带着 Control 当时的投影过来，不带投影的回答（审核器自己的一次性回答）一律不能记住允许；
   - Bash 命令会执行文件或命令自身文字里的代码：命令里任何一个程序在 Product 的程序表上（解释器、shell、运行项目脚本的包管理和构建工具、测试运行器、容器、启动别的程序的启动器，`src/product/permission/command_programs.zig`），或者按路径、按脚本扩展名运行文件，或者带着运行代码的参数（`find -exec`、`awk -f`、`sed -f`），或者程序位置上是变量（`$CMD`），或者有命令替换、转义的引号，或者分不出词。shell 关键字（`if`、`then`、`do`、`else`、`while` 等）后面的词按程序算；PowerShell 赋值（`$r = node x.js`）右边按命令算。同一条命令以后执行的是文件那时的内容，而人工审批下 Agent 改工作区文件不用问，所以记住它等于以后放进去的代码都能跑。没有 `command` 字符串的参数什么也不运行（AgentCore 拒绝它），不受此限。

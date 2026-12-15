@@ -2042,7 +2042,6 @@ export const enUS = {
   "approval.deny": "Deny",
   "approval.allow_once": "Allow once",
   "approval.allow_session": "Always allow",
-  "approval.deny_session": "Always deny",
   "approval.scope_session_available":
     "Only for identical operations in this task.",
   "approval.scope_command_session":

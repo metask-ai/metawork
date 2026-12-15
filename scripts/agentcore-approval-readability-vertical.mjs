@@ -315,15 +315,13 @@ export async function runApprovalReadabilityVertical({
       allow_once: "approval.allow_once",
       deny_once: "approval.deny",
       allow_session: "approval.allow_session",
-      deny_session: "approval.deny_session",
     };
     assert.deepEqual(
       view.buttons.map((button) => button.choice).sort(),
       [...task.pendingUi.availableChoices].sort(),
     );
-    const remembered = task.pendingUi.availableChoices.some(
-      (choice) => choice === "allow_session" || choice === "deny_session",
-    );
+    const remembered =
+      task.pendingUi.availableChoices.includes("allow_session");
     assert.equal(
       view.scope,
       remembered

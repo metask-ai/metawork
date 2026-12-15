@@ -4050,6 +4050,13 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     scope: "exact_arguments",
   };
   assert.doesNotThrow(() => decodeAppSnapshot(sessionPermission));
+  // No card offers a remembered denial: a Host that published one broke the contract.
+  const deniedSession = clone(sessionPermission);
+  deniedSession.tasks[0].pendingUi.availableChoices.push("deny_session");
+  assert.throws(
+    () => decodeAppSnapshot(deniedSession),
+    /pendingUi\.availableChoices\[3\]/,
+  );
 
   const filePermission = clone(sessionPermission);
   Object.assign(filePermission.tasks[0].pendingUi, {
@@ -4494,7 +4501,7 @@ test("a sensitive read fixture matches the Host pending serializer and its remem
     [(value) => (value.remember.place = "anywhere"), /place/],
     [
       (value) => (value.availableChoices = ["deny_once", "allow_once"]),
-      /both Session choices/,
+      /the Session choice/,
     ],
     [
       (value) => (value.remember = { kind: "domain", host: "example.com" }),

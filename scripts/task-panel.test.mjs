@@ -6973,14 +6973,8 @@ test("permission actions expose all and only Host choices without granting on re
     deny_once: "Deny",
     allow_once: "Allow once",
     allow_session: "Always allow",
-    deny_session: "Always deny",
   };
-  for (const sessionChoices of [
-    [],
-    ["allow_session"],
-    ["deny_session"],
-    ["allow_session", "deny_session"],
-  ]) {
+  for (const sessionChoices of [[], ["allow_session"]]) {
     const responses = [];
     const availableChoices = ["deny_once", "allow_once", ...sessionChoices];
     const view = render(
@@ -7059,8 +7053,8 @@ test("permission actions expose all and only Host choices without granting on re
 });
 
 test("the card offers exactly the choices the Host publishes, and judges none itself", () => {
-  // The Host hides a remembered allow the card cannot state, keeping the
-  // remembered denial; the card does not second-guess what it publishes.
+  // The Host hides a remembered allow the card cannot state; the card does
+  // not second-guess what it publishes.
   for (const [candidate, availableChoices] of [
     [
       { ruleId: "rule-1", scope: "exact_arguments" },
@@ -7068,14 +7062,10 @@ test("the card offers exactly the choices the Host publishes, and judges none it
     ],
     [
       { ruleId: "rule-1", scope: "exact_arguments" },
-      ["deny_once", "allow_once", "deny_session"],
-    ],
-    [
-      { ruleId: "rule-1", scope: "exact_arguments" },
-      ["deny_once", "allow_once", "deny_session", "allow_session"],
+      ["deny_once", "allow_once", "allow_session"],
     ],
     // Whatever the request carries, the Host's choices are the card's.
-    [null, ["deny_once", "allow_once", "deny_session"]],
+    [null, ["deny_once", "allow_once", "allow_session"]],
   ]) {
     const view = render(
       localizedView(
@@ -7108,7 +7098,7 @@ test("the card offers exactly the choices the Host publishes, and judges none it
     );
     assert.equal(
       view.container.querySelector(".approval-session-scope") !== null,
-      availableChoices.includes("deny_session"),
+      availableChoices.includes("allow_session"),
     );
     cleanup();
   }
@@ -7402,12 +7392,7 @@ test("permission intervention exposes Session scope before deciding and explains
     policyGeneration: "1",
     canonicalArgumentsDigest: "digest-1",
     candidate: { ruleId: "rule-1", scope: "exact_arguments" },
-    availableChoices: [
-      "deny_once",
-      "deny_session",
-      "allow_once",
-      "allow_session",
-    ],
+    availableChoices: ["deny_once", "allow_once", "allow_session"],
     unattendedDeadlineUnixMs: null,
   };
   const previous = {
@@ -7463,7 +7448,6 @@ test("permission intervention exposes Session scope before deciding and explains
   assert.ok(screen.getByRole("button", { name: "Deny" }));
   assert.ok(screen.getByRole("button", { name: "Allow once" }));
   assert.ok(screen.getByRole("button", { name: "Always allow" }));
-  assert.ok(screen.getByRole("button", { name: "Always deny" }));
   assert.ok(
     screen.getByText(translate("en-US", "approval.scope_command_session")),
   );
@@ -7502,12 +7486,7 @@ test("permission actions disable every decision while sending or awaiting Host c
             presentation: null,
             args: "{}",
             candidate: { ruleId: "image-rule", scope: "exact_arguments" },
-            availableChoices: [
-              "deny_once",
-              "allow_once",
-              "allow_session",
-              "deny_session",
-            ],
+            availableChoices: ["deny_once", "allow_once", "allow_session"],
           },
           task: {
             uiHistory: [],
@@ -7523,12 +7502,12 @@ test("permission actions disable every decision while sending or awaiting Host c
     const buttons = [
       ...view.container.querySelectorAll("button.approval-choice"),
     ];
-    assert.equal(buttons.length, 4);
+    assert.equal(buttons.length, 3);
     for (const button of buttons) {
       assert.equal(button.disabled, disabled);
       fireEvent.click(button);
     }
-    assert.equal(responses.length, disabled ? 0 : 4);
+    assert.equal(responses.length, disabled ? 0 : 3);
     cleanup();
   }
 });
@@ -11686,12 +11665,7 @@ test("file Session approval names the tool and target in both locales and submit
         scope: "file_target",
         target: "C:/work/long-folder/output.txt",
       },
-      availableChoices: [
-        "deny_once",
-        "deny_session",
-        "allow_once",
-        "allow_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
     });
     const decisions = [];
     render(
@@ -11731,15 +11705,6 @@ test("file Session approval names the tool and target in both locales and submit
     assert.deepEqual(decisions, [
       { kind: "permission", permission: "allow_session" },
     ]);
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(locale, "approval.deny_session"),
-      }),
-    );
-    assert.deepEqual(decisions[1], {
-      kind: "permission",
-      permission: "deny_session",
-    });
     cleanup();
   }
 });
@@ -11755,7 +11720,6 @@ test("same-operation Session approval says on the card that it stays with this t
     source.uiHistory = [];
     source.pendingUi.availableChoices = [
       "deny_once",
-      "deny_session",
       "allow_once",
       "allow_session",
     ];
@@ -11826,12 +11790,7 @@ test("short and long requests use one scope sentence for the same operation", ()
               presentation,
               args,
               candidate: { ruleId: "rule-1", scope: "exact_arguments" },
-              availableChoices: [
-                "deny_once",
-                "allow_once",
-                "deny_session",
-                "allow_session",
-              ],
+              availableChoices: ["deny_once", "allow_once", "allow_session"],
             },
             task: {
               uiHistory: [],
@@ -11852,13 +11811,12 @@ test("short and long requests use one scope sentence for the same operation", ()
         locale === "zh-CN" ? /当前任务/ : /this task/,
       );
       assert.equal(view.container.querySelector("pre"), null);
-      for (const name of locale === "zh-CN"
-        ? ["始终允许", "始终拒绝"]
-        : ["Always allow", "Always deny"]) {
-        assert.ok(
-          screen.getByRole("button", { name, description: scope.textContent }),
-        );
-      }
+      assert.ok(
+        screen.getByRole("button", {
+          name: locale === "zh-CN" ? "始终允许" : "Always allow",
+          description: scope.textContent,
+        }),
+      );
       cleanup();
     }
   }
@@ -11903,12 +11861,7 @@ test("a sensitive read names the place and remembers only that location for the 
     const source = sensitivePermissionSource({
       tool: "Read",
       presentation: { kind: "read", target: "~/.ssh/config" },
-      availableChoices: [
-        "deny_once",
-        "allow_once",
-        "allow_session",
-        "deny_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
       remember: {
         kind: "sensitive_read",
         place: "ssh",
@@ -11936,14 +11889,8 @@ test("a sensitive read names the place and remembers only that location for the 
         name: translate(locale, "approval.allow_session"),
       }),
     );
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(locale, "approval.deny_session"),
-      }),
-    );
     assert.deepEqual(decisions, [
       { kind: "permission", permission: "allow_session" },
-      { kind: "permission", permission: "deny_session" },
     ]);
     cleanup();
   }
@@ -11960,12 +11907,7 @@ test("a remembered location says whether it covers listing names or searching co
         sensitivePermissionSource({
           tool,
           args: '{"pattern":"*","path":"C:/Users/me/.ssh"}',
-          availableChoices: [
-            "deny_once",
-            "allow_once",
-            "allow_session",
-            "deny_session",
-          ],
+          availableChoices: ["deny_once", "allow_once", "allow_session"],
           remember: {
             kind: "sensitive_read",
             place: "ssh",
@@ -12049,12 +11991,7 @@ test("a fetch remembers its host for the task and says the host's redirects come
     const source = sensitivePermissionSource({
       tool: "WebFetch",
       presentation: { kind: "web_fetch", target: "https://docs.example.com/a" },
-      availableChoices: [
-        "deny_once",
-        "allow_once",
-        "allow_session",
-        "deny_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
       remember: { kind: "domain", host: "docs.example.com" },
       reason: null,
     });

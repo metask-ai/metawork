@@ -51,8 +51,7 @@ export function ApprovalPanel({
   // The Host decides what may be remembered (it hides a remembered allow
   // the card cannot state in full); the card shows exactly what it offers.
   const choices = new Set(pending.availableChoices);
-  const sessionChoiceAvailable =
-    choices.has("allow_session") || choices.has("deny_session");
+  const sessionChoiceAvailable = choices.has("allow_session");
   const fileCandidate =
     pending.candidate?.scope === "file_target" ? pending.candidate : null;
   const searchTool =
@@ -117,7 +116,6 @@ export function ApprovalPanel({
     allow_once: t("approval.allow_once"),
     allow_session: t("approval.allow_session"),
     deny_once: t("approval.deny"),
-    deny_session: t("approval.deny_session"),
   };
   const [layout, setLayout] = useState<ApprovalLayout>("compact");
   const [optionWidth, setOptionWidth] = useState(220);
@@ -158,8 +156,8 @@ export function ApprovalPanel({
 
   const order: PermissionChoice[] =
     layout === "compact"
-      ? ["allow_once", "deny_once", "deny_session", "allow_session"]
-      : ["allow_session", "allow_once", "deny_once", "deny_session"];
+      ? ["allow_once", "deny_once", "allow_session"]
+      : ["allow_session", "allow_once", "deny_once"];
   const orderedChoices = order.filter((choice) => choices.has(choice));
 
   const respondPermission = (permission: PermissionChoice) =>
@@ -302,9 +300,7 @@ export function ApprovalPanel({
               disabled={actionDisabled}
               title={labels[choice]}
               aria-describedby={
-                choice === "allow_session" || choice === "deny_session"
-                  ? scopeId
-                  : undefined
+                choice === "allow_session" ? scopeId : undefined
               }
               onClick={() => respondPermission(choice)}
             >

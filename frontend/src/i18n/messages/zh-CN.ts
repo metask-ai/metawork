@@ -1811,7 +1811,6 @@ export const zhCN: Record<MessageId, string> = {
   "approval.deny": "拒绝",
   "approval.allow_once": "允许一次",
   "approval.allow_session": "始终允许",
-  "approval.deny_session": "始终拒绝",
   "approval.scope_session_available": "仅限当前任务中的相同操作。",
   "approval.scope_command_session":
     "仅限当前任务中命令和 Agent 说明都相同的操作。",

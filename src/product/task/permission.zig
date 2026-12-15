@@ -984,7 +984,9 @@ pub fn prepareUiRecord(
         .allow_session, .deny_session => {
             const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
             // The same judgement the card was drawn with: an allow it did not
-            // offer to remember is refused, however it arrives.
+            // offer to remember is refused, however it arrives. No card offers
+            // a remembered denial any more; one that still arrives is taken,
+            // as it only narrows.
             if (response.permission == .allow_session) {
                 const text = remember_text orelse return error.InvalidUiResponse;
                 const reviewer_denied = task.runtime.permission_review.reviewerDenied(run_id, request_id);
@@ -1036,8 +1038,8 @@ pub fn rememberAvailable(
 /// whose text the card would hide (its tool name, its arguments as sent or
 /// any string they decode to, its candidate target) or whose arguments do
 /// not decode, nor for a command that runs code from a file or from its own
-/// text, whose effect is whatever that code becomes. A remembered denial
-/// only narrows, so this never withholds one.
+/// text, whose effect is whatever that code becomes. Without it the card
+/// offers nothing to remember.
 pub fn rememberAllowAvailable(
     allocator: std.mem.Allocator,
     text: task_view.TextProjection,

@@ -1380,8 +1380,12 @@ export type PermissionRemember =
 export type PermissionReason =
   | { kind: "sensitive_location" | "sensitive_command"; place: SensitivePlace }
   | { kind: "unverifiable_path" | "unverifiable_url" };
-export type PermissionChoice =
-  "deny_once" | "deny_session" | "allow_once" | "allow_session";
+/**
+ * A choice a permission card offers. No card offers a remembered denial
+ * (`deny_session`): the Bridge still accepts one, but the Renderer never
+ * sends it.
+ */
+export type PermissionChoice = "deny_once" | "allow_once" | "allow_session";
 export type PermissionReviewCause =
   | "unavailable"
   | "reviewer_concern"

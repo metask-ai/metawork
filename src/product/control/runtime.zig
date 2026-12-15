@@ -19650,8 +19650,9 @@ test "permission pending projection follows responses and candidate scope" {
     const candidate_json = candidate_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_tool") == null);
-    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_session") != null);
-    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") != null);
+    // Core offers both Session choices; the card offers only the remembered allow.
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") == null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         candidate_json,
@@ -19677,6 +19678,12 @@ test "permission pending projection follows responses and candidate scope" {
         candidate_json,
         "\"candidate\":{\"ruleId\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\"}",
     ) != null);
+
+    // An allow the Task runtime cannot state leaves nothing to remember.
+    var unstated_storage: [4096]u8 = undefined;
+    var unstated_writer = std.Io.Writer.fixed(&unstated_storage);
+    try task_test_view.writePendingUi(&unstated_writer, control.liveViewText().task(), 1, 1, 1, with_candidate, .{});
+    try std.testing.expect(std.mem.indexOf(u8, unstated_writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
 
     var file_request = with_candidate;
     file_request.tool.name = "Write";
