@@ -3546,6 +3546,8 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     app.addImport("no_follow_file", no_follow_file);
+    // The system time zone reader (src/app/system_time_zone.zig).
+    app.addImport("tempora", b.dependency("tempora", .{ .target = target, .optimize = root_module.optimize }).module("tempora"));
     // The fs engine Application composes and injects (docs/filesystem.md).
     // It never has step-boundary fault points; only the family's own tests
     // and fixture link an engine that does.

@@ -944,6 +944,7 @@ pub const Configuration = struct {
     change_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
+    system_time_zone: SystemTimeZone = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// The history writer's readback backoff (history_writer.zig).
     history_readback_timer: history_writer.ReadbackTimer = .{},
@@ -1386,6 +1387,24 @@ fn productSkillPorts(
 }
 
 pub const ScheduleTimer = product_schedule.Timer;
+
+/// The system's IANA time zone name, which Application reads each time:
+/// a scheduled task made from a conversation without a zone uses it.
+pub const SystemTimeZone = struct {
+    context: ?*anyopaque = null,
+    read_fn: *const fn (?*anyopaque, []u8) ?[]const u8 = unknownSystemTimeZone,
+
+    fn unknownSystemTimeZone(_: ?*anyopaque, _: []u8) ?[]const u8 {
+        return null;
+    }
+
+    /// The zone, when the system names one in the pinned IANA set.
+    pub fn zone(self: SystemTimeZone) ?product_schedule.TimeZone {
+        var buffer: [128]u8 = undefined;
+        const name = self.read_fn(self.context, &buffer) orelse return null;
+        return std.meta.stringToEnum(product_schedule.TimeZone, name);
+    }
+};
 
 /// A one-shot wall-clock timer for unattended approval waits, armed at a
 /// unix time in milliseconds. Not the schedule's timer: a wait still ends
@@ -1885,6 +1904,7 @@ pub const Runtime = struct {
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
+    system_time_zone: SystemTimeZone = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -2211,6 +2231,7 @@ pub const Runtime = struct {
             .schedule = schedule,
             .skill = skill,
             .change_notifier = configuration.change_notifier,
+            .system_time_zone = configuration.system_time_zone,
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },

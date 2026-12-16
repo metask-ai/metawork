@@ -8,6 +8,10 @@ pub const TimeZone = calendar.Zone;
 pub const CalendarFrequency = calendar.Frequency;
 pub const calendarDayMask = calendar.dayMask;
 pub const localMinute = calendar.localMinute;
+pub const LocalParts = calendar.LocalParts;
+pub const localInstant = calendar.localInstant;
+pub const localParts = calendar.localParts;
+pub const daysInMonth = calendar.daysInMonth;
 
 pub const minimum_interval_seconds: u64 = 60;
 pub const max_occurrence_history: usize = 16;
@@ -1210,6 +1214,30 @@ test "daily calendar recurrence skips DST gaps and selects the first fold instan
     try std.testing.expectEqual(@as(?u64, 1_793_511_000), try autumn.lastAtOrBefore(1_793_514_600));
     // During the second 01:10, today's first 01:30 is already in the past.
     try std.testing.expectEqual(@as(?u64, 1_793_511_000), try autumn.lastAtOrBefore(1_793_513_400));
+}
+
+test "a local date and time resolves in its zone, skipping gaps and taking the earlier fold" {
+    try std.testing.expectEqual(@as(?u64, 1_797_469_200), localInstant(.@"Asia/Shanghai", 2026, 12, 17, 9 * 60));
+    try std.testing.expectEqual(@as(?u64, 1_772_868_600), localInstant(.@"America/New_York", 2026, 3, 7, 150));
+    // 02:30 does not exist on the day the clock springs forward.
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"America/New_York", 2026, 3, 8, 150));
+    try std.testing.expectEqual(@as(?u64, 1_773_037_800), localInstant(.@"America/New_York", 2026, 3, 9, 150));
+    try std.testing.expectEqual(@as(?u64, 1_793_511_000), localInstant(.@"America/New_York", 2026, 11, 1, 90));
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"Asia/Shanghai", 2027, 2, 29, 0));
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"Asia/Shanghai", 2026, 13, 1, 0));
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"Asia/Shanghai", 2026, 1, 1, 1440));
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"Asia/Shanghai", 1969, 12, 31, 0));
+    try std.testing.expect(localInstant(.@"Asia/Shanghai", 2028, 2, 29, 0) != null);
+    try std.testing.expectEqual(@as(u8, 29), daysInMonth(2000, 2));
+    try std.testing.expectEqual(@as(u8, 28), daysInMonth(1900, 2));
+
+    try std.testing.expectEqual(LocalParts{ .year = 2026, .month = 12, .day = 17, .minute = 540, .offset_seconds = 8 * 3600 }, localParts(.@"Asia/Shanghai", 1_797_469_200));
+    try std.testing.expectEqual(LocalParts{ .year = 2026, .month = 11, .day = 1, .minute = 90, .offset_seconds = -4 * 3600 }, localParts(.@"America/New_York", 1_793_511_000));
+    try std.testing.expectEqual(LocalParts{ .year = 2026, .month = 11, .day = 1, .minute = 90, .offset_seconds = -5 * 3600 }, localParts(.@"America/New_York", 1_793_511_000 + 3600));
+    for ([_]u64{ 34_560_000, 951_782_400, 1_797_469_200, 4_107_542_400 }) |instant| {
+        const parts = localParts(.@"Europe/London", instant);
+        try std.testing.expectEqual(@as(?u64, instant - instant % 60), localInstant(.@"Europe/London", parts.year, parts.month, parts.day, parts.minute));
+    }
 }
 
 test "calendar rules survive date-line gaps and use future POSIX transitions" {

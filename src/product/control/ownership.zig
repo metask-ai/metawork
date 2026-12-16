@@ -79,6 +79,7 @@ const control_fields = [_]Field{
     .{ .name = "skill_reader_versions", .type_name = "[2]u64", .category = .publication },
     .{ .name = "change_notifier", .type_name = "runtime.ChangeNotifier", .category = .component },
     .{ .name = "run_notifier", .type_name = "runtime.RunNotifier", .category = .component },
+    .{ .name = "system_time_zone", .type_name = "runtime.SystemTimeZone", .category = .component },
     .{ .name = "unattended_wait_timer", .type_name = "runtime.UnattendedWaitTimer", .category = .component },
     .{ .name = "unattended_wait_armed_at", .type_name = "?u64", .category = .loose_component_state },
     .{ .name = "successor_due_tasks", .type_name = "array_list.Aligned(u64,null)", .category = .cross_aggregate },
