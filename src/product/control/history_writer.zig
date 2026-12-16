@@ -494,7 +494,7 @@ pub const Writer = struct {
 
     /// One record of a recovery the user asked for that failed: the step,
     /// the error where the step returned one, and who acts on it.
-    fn recordRecoveryFailed(c: *const Runtime, stage: enum { readback, projection, build, credential, recover }, err: ?anyerror, origin: product_log.Origin) void {
+    fn recordRecoveryFailed(c: *const Runtime, stage: enum { readback, projection, build, credential, store }, err: ?anyerror, origin: product_log.Origin) void {
         const sink = c.log_sink orelse return;
         sink.record(.@"error", .@"storage.recovery_failed", .{
             .store = product_log.Store.history,
@@ -554,7 +554,7 @@ pub const Writer = struct {
                 break :recovered .recovered;
             },
             .failed => failed: {
-                recordRecoveryFailed(c, .recover, null, candidate.failure_origin);
+                recordRecoveryFailed(c, .store, null, candidate.failure_origin);
                 break :failed .failed;
             },
             .outcome_unknown => unknown: {

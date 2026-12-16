@@ -609,7 +609,7 @@ pub const Runtime = struct {
 
     /// One record of a recovery the user asked for that failed: the step,
     /// the error where the step returned one, and who acts on it.
-    fn recordRecoveryFailed(self: *const Runtime, stage: enum { clone, allocate, encode, credential, recover }, err: ?anyerror, origin: log.Origin) void {
+    fn recordRecoveryFailed(self: *const Runtime, stage: enum { clone, allocate, encode, credential, store }, err: ?anyerror, origin: log.Origin) void {
         const sink = self.log_sink orelse return;
         sink.record(.@"error", .@"storage.recovery_failed", .{
             .store = log.Store.schedules,
@@ -654,7 +654,7 @@ pub const Runtime = struct {
                 return .recovered;
             },
             .failed, .environment_failed => |result| {
-                self.recordRecoveryFailed(.recover, null, if (result == .environment_failed) .environment else .unknown);
+                self.recordRecoveryFailed(.store, null, if (result == .environment_failed) .environment else .unknown);
                 return .failed;
             },
             .outcome_unknown => {
@@ -3105,7 +3105,7 @@ test "explicit Schedule recovery preserves memory and only reopens committed per
     );
     runtime.log_sink = null;
     try std.testing.expectEqual(@as(usize, 1), records.count);
-    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "schedules", .stage = "recover", .origin = "unknown" });
+    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "schedules", .stage = "store", .origin = "unknown" });
     try std.testing.expectEqual(PersistenceHealth.corrupt, runtime.persistenceHealth());
     try std.testing.expect(testing.item(&runtime, id) != null);
 

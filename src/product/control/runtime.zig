@@ -13171,7 +13171,7 @@ test "a Task history recovery the store refused is recorded once" {
     control.history_writer.health = .corrupt;
     try std.testing.expectEqual(PersistenceRecoveryOutcome.failed, control.recoverTaskHistory(control.currentRevision()));
     try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "history", .stage = "recover", .origin = "unknown" });
+    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "history", .stage = "store", .origin = "unknown" });
 }
 
 test "explicit Task history recovery is revision bound and preserves live Product state" {
