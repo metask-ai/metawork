@@ -169,9 +169,14 @@ const terminal_diagnostic_capacity = 512;
 const host_worker_count = 16;
 
 const FrozenFileDelivery = struct {
+    const ErrorCode = std.meta.Int(.unsigned, @bitSizeOf(anyerror));
+
     io: std.Io,
     main_thread_id: std.Thread.Id,
     root: []u8,
+    /// A Run may inspect through one delivery from two workers; only the
+    /// file actions, which inspect once per delivery, read this back.
+    last_error: std.atomic.Value(ErrorCode) = .init(0),
 
     fn prepare(io: std.Io, main_thread_id: std.Thread.Id, root: []const u8) ?product_task.OwnedFileDelivery {
         if (std.Thread.getCurrentId() != main_thread_id) return null;
@@ -182,7 +187,13 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError };
+    }
+
+    fn lastError(context: *anyopaque) ?anyerror {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        const code = self.last_error.load(.acquire);
+        return if (code == 0) null else @errorFromInt(code);
     }
 
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
@@ -191,13 +202,16 @@ const FrozenFileDelivery = struct {
             .workspace_root = self.root,
             .relative_path = path,
             .main_thread_id = self.main_thread_id,
-        }, cancelled) catch |err| return .{ .failed = switch (err) {
-            error.Cancelled, error.Canceled => .cancelled,
-            error.FileNotFound => .missing,
-            error.OutputTooLarge => .too_large,
-            error.OutputChanged => .changed,
-            error.InvalidOutputPath, error.InvalidWorkspaceRoot, error.NotRegularOutput, error.AccessDenied, error.SymLinkLoop, error.MainThreadFileEffect => .restricted,
-            else => .read_failed,
+        }, cancelled) catch |err| return .{ .failed = failed: {
+            self.last_error.store(@intFromError(err), .release);
+            break :failed switch (err) {
+                error.Cancelled, error.Canceled => .cancelled,
+                error.FileNotFound => .missing,
+                error.OutputTooLarge => .too_large,
+                error.OutputChanged => .changed,
+                error.InvalidOutputPath, error.InvalidWorkspaceRoot, error.NotRegularOutput, error.AccessDenied, error.SymLinkLoop, error.MainThreadFileEffect => .restricted,
+                else => .read_failed,
+            };
         } };
         return .{ .verified = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 } };
     }

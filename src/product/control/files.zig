@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const product_log = @import("metawork_log_contract");
 const runtime_module = @import("runtime.zig");
 const Runtime = runtime_module.Runtime;
 const Error = runtime_module.Error;
@@ -135,25 +136,179 @@ pub fn workspaceLocation(self: *const Runtime, target: FileTarget.Workspace, all
 
 pub const FileActionAdmission = union(enum) { choosing, queued, immediate: FileActionState };
 
+/// A file operation the user asked for, as its one failure record names it.
+pub const FileOperation = enum { open, reveal, copy_path, check_current, save, check, register };
+
+/// Numeric identities only: a reference or output id, a change id and every
+/// path are text and stay out of the record. The completion id is new for
+/// every request, so each retry has its own.
+const FileOperationIds = struct {
+    completion_id: u64,
+    task_id: ?u64 = null,
+    run_id: ?u64 = null,
+    workspace_id: ?u64 = null,
+};
+
+fn targetIds(completion_id: u64, target: FileTarget) FileOperationIds {
+    return switch (target) {
+        .reference => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
+        .output => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
+        .workspace => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .workspace_id = value.workspace_id },
+    };
+}
+
+fn actionIds(completion_id: u64, input: *const file_action.Input) FileOperationIds {
+    var ids: FileOperationIds = switch (input.subject) {
+        .file => |value| targetIds(completion_id, value.target),
+        .registration => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
+    };
+    ids.workspace_id = input.location.workspace_id;
+    return ids;
+}
+
+fn actionOperation(action: FileAction) FileOperation {
+    return switch (action) {
+        .open => .open,
+        .reveal => .reveal,
+        .copy_path => .copy_path,
+        .check_current => .check_current,
+        .save => .save,
+        .check => .check,
+    };
+}
+
+fn inputOperation(input: *const file_action.Input) FileOperation {
+    return switch (input.subject) {
+        .file => |value| actionOperation(value.action),
+        .registration => .register,
+    };
+}
+
+/// Whether the state a file action ends in is a failure the log keeps, and
+/// how loud. The other states answer the request, and say how themselves:
+/// the user cancelled, the file or the target changed, it is gone, too
+/// large or of a kind nothing opens, the lane is full, or what the user may
+/// see changed. A refusal by Product's own rule is an answer too; the
+/// system's refusal is not.
+fn fileActionFailureLevel(state: FileActionState, failure: ?file_action.Failure) ?product_log.Level {
+    const err = if (failure) |value| value.err else null;
+    return switch (state) {
+        .ready, .revealed, .saved, .registered, .opened, .path_copied => null,
+        .cancelled, .target_changed, .busy, .stale_security, .changed, .missing, .too_large, .open_unsupported => null,
+        .restricted => if (err != null and refusedBySystem(err.?)) .@"error" else null,
+        // Shutting down ends whatever is still running.
+        .failed => if (err != null and shuttingDown(err.?)) null else .@"error",
+        // The file was saved or discarded; only its temporary copy remains.
+        .cleanup_failed => .warn,
+        .open_failed, .copy_failed, .save_failed, .timed_out, .unavailable => .@"error",
+    };
+}
+
+/// Product's own rules refuse links, names it does not write, the source as
+/// its own target, and files that are not regular. Any other refusal comes
+/// from the system: permissions, a lock, the device.
+fn refusedBySystem(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidOutputPath,
+        error.InvalidWorkspaceRoot,
+        error.InvalidOutputDestination,
+        error.SameOutputDestination,
+        error.NotRegularOutput,
+        error.RestrictedOutput,
+        error.SymLinkLoop,
+        error.IsDir,
+        => false,
+        else => true,
+    };
+}
+
+fn shuttingDown(err: anyerror) bool {
+    return err == error.ShuttingDown or err == error.ExecutorShuttingDown;
+}
+
+/// Who acts on a failed file operation. Product's faults, and a platform
+/// that never had the service, are internal; the platform declining an
+/// effect, and the device, filesystem or permissions behind any stage, are
+/// the user's environment.
+fn fileFailureOrigin(err: ?anyerror, unbound: bool) product_log.Origin {
+    const value = err orelse return if (unbound) .internal else .unknown;
+    return switch (value) {
+        error.OutOfMemory,
+        error.MainThreadFileEffect,
+        error.InvalidThread,
+        error.WrongThread,
+        error.RuntimeUnavailable,
+        error.InvalidDialogResult,
+        error.InvalidCompletion,
+        => .internal,
+        error.FileOpenFailed,
+        error.ClipboardWriteFailed,
+        error.UnsupportedService,
+        error.DialogFailed,
+        error.OutputCleanupFailed,
+        => .environment,
+        else => product_log.storageFailureOrigin(value),
+    };
+}
+
+/// Traits of the Workspace-relative path, never its text.
+fn workspacePathFeatures(location: file_target.Location) product_log.PathFeatures {
+    return .init(location.relative, .workspace, location.root.len + 1 + location.relative.len >= std.Io.Dir.max_path_bytes);
+}
+
+/// The one record a failed file operation leaves. Callers decide the level
+/// from the state the user is shown, and call this once per request.
+fn recordFileFailure(self: *const Runtime, level: product_log.Level, operation: FileOperation, stage: anytype, state: anytype, err: ?anyerror, origin: product_log.Origin, ids: FileOperationIds, path: ?product_log.PathFeatures) void {
+    const sink = self.log_sink orelse return;
+    sink.record(level, .@"file.operation_failed", .{
+        .operation = operation,
+        .stage = stage,
+        .state = state,
+        .@"error" = err,
+        .origin = origin,
+        .completion_id = ids.completion_id,
+        .task_id = ids.task_id,
+        .run_id = ids.run_id,
+        .workspace_id = ids.workspace_id,
+        .path = path,
+    });
+}
+
+fn recordFileActionFailure(self: *const Runtime, operation: FileOperation, state: FileActionState, failure: ?file_action.Failure, ids: FileOperationIds, location: ?file_target.Location) void {
+    const level = fileActionFailureLevel(state, failure) orelse return;
+    const err = if (failure) |value| value.err else null;
+    recordFileFailure(self, level, operation, if (failure) |value| value.stage else null, state, err, fileFailureOrigin(err, state == .unavailable), ids, if (location) |value| workspacePathFeatures(value) else null);
+}
+
+/// An action that ends at admission, with what stopped it.
+fn refuseFileAction(self: *const Runtime, operation: FileOperation, ids: FileOperationIds, location: ?file_target.Location, state: FileActionState, failure: ?file_action.Failure) FileActionAdmission {
+    recordFileActionFailure(self, operation, state, failure, ids, location);
+    return .{ .immediate = state };
+}
+
 /// Main-loop admission only: no file I/O. The operation keeps an owned copy
 /// of what the target resolved to, and nothing else.
 pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, action: FileAction) FileActionAdmission {
-    if (self.shutting_down or self.file_actions.stopping) return .{ .immediate = .failed };
-    if (!action.accepts(target)) return .{ .immediate = .restricted };
+    const operation = actionOperation(action);
+    var ids = targetIds(completion_id, target);
+    if (self.shutting_down or self.file_actions.stopping)
+        return refuseFileAction(self, operation, ids, null, .failed, .{ .stage = .admission, .err = error.ShuttingDown });
+    if (!action.accepts(target)) return refuseFileAction(self, operation, ids, null, .restricted, null);
     var scratch: [file_target.max_path_bytes]u8 = undefined;
     const location = resolveFileTarget(self, target, &scratch) catch |err|
-        return .{ .immediate = fileActionAuthorityState(err) };
+        return refuseFileAction(self, operation, ids, null, fileActionAuthorityState(err), .{ .stage = .authority, .err = err });
+    ids.workspace_id = location.workspace_id;
     if (action == .open) {
-        const effects = self.file_effects orelse return .{ .immediate = .unavailable };
-        if (effects.open_kind_fn(effects.context, location.relative) == null) return .{ .immediate = .open_unsupported };
+        const effects = self.file_effects orelse return refuseFileAction(self, operation, ids, location, .unavailable, .{ .stage = .admission });
+        if (effects.open_kind_fn(effects.context, location.relative) == null) return refuseFileAction(self, operation, ids, location, .open_unsupported, null);
     }
-    var input = file_action.Input.init(self.allocator, .{ .file = .{ .target = target, .action = action } }, location, self.projection_security_epoch) catch
-        return .{ .immediate = .failed };
+    var input = file_action.Input.init(self.allocator, .{ .file = .{ .target = target, .action = action } }, location, self.projection_security_epoch) catch |err|
+        return refuseFileAction(self, operation, ids, location, .failed, .{ .stage = .admission, .err = err });
     var input_owned = true;
     defer if (input_owned) input.deinit();
     if (action == .save) {
-        const save = self.file_save orelse return .{ .immediate = .unavailable };
-        save.validate_path_fn(location.relative) catch return .{ .immediate = .restricted };
+        const save = self.file_save orelse return refuseFileAction(self, operation, ids, location, .unavailable, .{ .stage = .admission });
+        save.validate_path_fn(location.relative) catch |err| return refuseFileAction(self, operation, ids, location, .restricted, .{ .stage = .admission, .err = err });
         var total: usize = 0;
         for (self.pending_file_saves) |pending| if (pending != null) {
             total += 1;
@@ -161,13 +316,13 @@ pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, a
         for (self.file_actions.jobs) |job| if (job != null) {
             total += 1;
         };
-        if (total >= file_action.max_in_flight) return .{ .immediate = .busy };
+        if (total >= file_action.max_in_flight) return refuseFileAction(self, operation, ids, location, .busy, null);
         for (&self.pending_file_saves) |*slot| if (slot.* == null) {
             slot.* = .{ .id = completion_id, .input = input };
             input_owned = false;
             return .choosing;
         };
-        return .{ .immediate = .busy };
+        return refuseFileAction(self, operation, ids, location, .busy, null);
     }
     const result = queueFileAction(self, completion_id, input);
     if (result == .queued) input_owned = false;
@@ -191,12 +346,14 @@ pub fn registrationLocation(self: *const Runtime, registration: file_action.Subj
 }
 
 pub fn beginOutputRegistration(self: *Runtime, completion_id: u64, task_id: u64, run_id: u64, change_id: []const u8) FileActionAdmission {
-    if (self.history_writer.requiredBlocked()) return .{ .immediate = .busy };
+    var ids: FileOperationIds = .{ .completion_id = completion_id, .task_id = task_id, .run_id = run_id };
+    if (self.history_writer.requiredBlocked()) return refuseFileAction(self, .register, ids, null, .busy, null);
     const registration: file_action.Subject.Registration = .{ .task_id = task_id, .run_id = run_id, .change_id = change_id };
     const location = registrationLocation(self, registration) catch |err|
-        return .{ .immediate = fileActionAuthorityState(err) };
-    var input = file_action.Input.init(self.allocator, .{ .registration = registration }, location, self.projection_security_epoch) catch
-        return .{ .immediate = .failed };
+        return refuseFileAction(self, .register, ids, null, fileActionAuthorityState(err), .{ .stage = .authority, .err = err });
+    ids.workspace_id = location.workspace_id;
+    var input = file_action.Input.init(self.allocator, .{ .registration = registration }, location, self.projection_security_epoch) catch |err|
+        return refuseFileAction(self, .register, ids, location, .failed, .{ .stage = .admission, .err = err });
     const result = queueFileAction(self, completion_id, input);
     if (result != .queued) input.deinit();
     return result;
@@ -235,36 +392,50 @@ pub fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.In
             .save => unreachable,
         },
     };
+    const operation = inputOperation(&input);
+    const ids = actionIds(completion_id, &input);
     var work: file_action.Work = if (effect) |kind| prepared: {
-        const effects = self.file_effects orelse return .{ .immediate = .unavailable };
+        const effects = self.file_effects orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare });
         break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, input.location.relative, kind) catch |err|
-            return .{ .immediate = file_action.effectFailure(err) } };
+            return refuseFileAction(self, operation, ids, input.location, file_action.effectFailure(err), .{ .stage = .prepare, .err = err }) };
     } else prepared: {
-        const preparation = self.file_delivery_preparation orelse return .{ .immediate = .unavailable };
+        const preparation = self.file_delivery_preparation orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare });
         const workspace = self.workspace.recoveryBinding(input.location.workspace_id) orelse unreachable;
-        break :prepared .{ .inspect = preparation.prepare(workspace) orelse return .{ .immediate = .unavailable } };
+        break :prepared .{ .inspect = preparation.prepare(workspace) orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare }) };
     };
     var work_owned = true;
     defer if (work_owned) work.deinit();
-    revalidateFileAction(self, &input) catch |err| return .{ .immediate = fileActionAuthorityState(err) };
+    revalidateFileAction(self, &input) catch |err|
+        return refuseFileAction(self, operation, ids, input.location, fileActionAuthorityState(err), .{ .stage = .authority, .err = err });
     self.file_actions.begin(self.io, self.allocator, .{
         .context = self.change_notifier.context,
         .wake_fn = self.change_notifier.wake,
     }, completion_id, input, work) catch |err|
-        return .{ .immediate = if (err == error.Capacity) .busy else .failed };
+        return refuseFileAction(self, operation, ids, input.location, if (err == error.Capacity) .busy else .failed, .{ .stage = .admission, .err = err });
     work_owned = false;
     return .queued;
 }
 
-pub fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, inspected: file_target.Delivered) FileActionState {
+/// Records an inspected file as one of the Run's outputs. A failure also
+/// says where it stopped, for the caller's one record of the operation.
+pub fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, inspected: file_target.Delivered, failure: *?file_action.Failure) FileActionState {
     if (self.history_writer.requiredBlocked()) return .busy;
-    revalidateFileAction(self, input) catch |err| return fileActionAuthorityState(err);
+    revalidateFileAction(self, input) catch |err| {
+        failure.* = .{ .stage = .authority, .err = err };
+        return fileActionAuthorityState(err);
+    };
     const target = input.subject.registration;
     var id: [16]u8 = undefined;
-    std.Io.randomSecure(self.io, &id) catch return .failed;
+    std.Io.randomSecure(self.io, &id) catch |err| {
+        failure.* = .{ .stage = .register, .err = err };
+        return .failed;
+    };
+    // A locator no receipt can hold is refused by rule, not by the system.
     const receipt = lifecycle.FileDeliveryReceipt.init(id, input.location.relative, inspected.size_bytes, inspected.sha256) catch return .restricted;
-    const added = self.task_runtime.addUserOutput(target.task_id, target.run_id, &receipt, self.taskEventEffects()) catch |err|
+    const added = self.task_runtime.addUserOutput(target.task_id, target.run_id, &receipt, self.taskEventEffects()) catch |err| {
+        failure.* = .{ .stage = .register, .err = err };
         return if (err == error.ToolCapacity) .busy else .failed;
+    };
     if (!added and self.history_writer.health == .ready) return .registered;
     self.history_writer.commitIfConfigured(.required) catch |err| {
         if (added and err != error.TaskPersistenceOutcomeUnknown) {
@@ -272,6 +443,7 @@ pub fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, 
         }
         self.bumpRevision();
         _ = self.change_notifier.notify();
+        failure.* = .{ .stage = .commit, .err = err };
         return if (err == error.TaskBusy) .busy else .failed;
     };
     if (added) {
@@ -312,17 +484,20 @@ pub fn completeFileSave(self: *Runtime, id: u64, result: FileSavePort.Result) Fi
         slot.* = null;
         var input_owned = true;
         defer if (input_owned) input.deinit();
+        const ids = actionIds(id, &input);
         switch (result) {
             .cancelled => return .{ .immediate = .cancelled },
-            .failed => |err| return .{ .immediate = switch (err) {
+            .failed => |err| return refuseFileAction(self, .save, ids, input.location, switch (err) {
                 error.UnsupportedService, error.RuntimeUnavailable => .unavailable,
                 error.UnknownFile, error.RestrictedFile, error.UnsupportedFile, error.StaleSecurityEpoch, error.ShuttingDown => |authority| fileActionAuthorityState(authority),
                 else => .save_failed,
-            } },
+            }, .{ .stage = .dialog, .err = err }),
             .selected => {},
         }
-        revalidateFileAction(self, &input) catch |err| return .{ .immediate = fileActionAuthorityState(err) };
-        self.file_actions.begin(self.io, self.allocator, .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake }, id, input, .{ .save = result.selected }) catch |err| return .{ .immediate = if (err == error.Capacity) .busy else .failed };
+        revalidateFileAction(self, &input) catch |err|
+            return refuseFileAction(self, .save, ids, input.location, fileActionAuthorityState(err), .{ .stage = .authority, .err = err });
+        self.file_actions.begin(self.io, self.allocator, .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake }, id, input, .{ .save = result.selected }) catch |err|
+            return refuseFileAction(self, .save, ids, input.location, if (err == error.Capacity) .busy else .failed, .{ .stage = .admission, .err = err });
         input_owned = false;
         effect_owned = false;
         return .queued;
@@ -353,13 +528,26 @@ pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
         self.file_actions.decide(publication, state);
     }
     while (self.file_actions.take(self.io)) |taken| {
-        var state = if (taken.committed or taken.state == .cleanup_failed) taken.state else if (!sink.request_active_fn(sink.context, taken.completion_id)) FileActionState.cancelled else if (revalidateFileAction(self, taken.input)) |_| taken.state else |err| fileActionAuthorityState(err);
+        var state = taken.state;
+        var failure = taken.failure;
+        if (!taken.committed and taken.state != .cleanup_failed) {
+            if (!sink.request_active_fn(sink.context, taken.completion_id)) {
+                state = .cancelled;
+                failure = null;
+            } else if (revalidateFileAction(self, taken.input)) |_| {} else |err| {
+                state = fileActionAuthorityState(err);
+                failure = .{ .stage = .authority, .err = err };
+            }
+        }
         if (state == .ready) state = switch (taken.input.subject) {
-            .registration => registerInspectedOutput(self, taken.input, taken.job.inspected.?),
+            .registration => registerInspectedOutput(self, taken.input, taken.job.inspected.?, &failure),
             .file => |value| performed: {
                 if (taken.job.work == .effect) {
                     const effect = taken.job.work.effect;
-                    effect.perform_fn(effect.context) catch |err| break :performed file_action.effectFailure(err);
+                    effect.perform_fn(effect.context) catch |err| {
+                        failure = .{ .stage = .perform, .err = err };
+                        break :performed file_action.effectFailure(err);
+                    };
                 }
                 break :performed switch (value.action) {
                     .open => .opened,
@@ -371,6 +559,7 @@ pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
             },
         };
         const completion_id = taken.completion_id;
+        recordFileActionFailure(self, inputOperation(taken.input), state, failure, actionIds(completion_id, taken.input), taken.input.location);
         self.file_actions.release(taken);
         sink.complete_fn(sink.context, .{ .completion_id = completion_id, .state = state, .committed = taken.committed });
     }

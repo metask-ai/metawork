@@ -25906,6 +25906,8 @@ const FileActionHarness = struct {
     reveals: usize = 0,
     copies: usize = 0,
     copy_error: ?anyerror = null,
+    /// The error the delivery reports behind a failed inspection.
+    delivery_error: ?anyerror = null,
     opens: usize = 0,
     results: [32]?FileActionResult = @splat(null),
     count: usize = 0,
@@ -25915,7 +25917,12 @@ const FileActionHarness = struct {
         std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id);
         std.debug.assert(workspace.id == self.workspace_id and workspace.epoch == 1);
         self.prepares += 1;
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError };
+    }
+
+    fn lastError(context: *anyopaque) ?anyerror {
+        const self: *FileActionHarness = @ptrCast(@alignCast(context));
+        return self.delivery_error;
     }
 
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) lifecycle.FileDeliveryInspection {
@@ -26407,6 +26414,9 @@ const FileSaveHarness = struct {
     completion: ?*const FileSavePort.Completion = null,
     operation: u64 = 0,
     publish_error: bool = false,
+    /// Errors the copy and the replacement return instead of succeeding.
+    stage_failure: ?anyerror = null,
+    publish_failure: ?anyerror = null,
     fn prepare(context: *anyopaque, input: control_ports.FileSaveInput) !?control_ports.OwnedFileSave {
         const self: *FileSaveHarness = @ptrCast(@alignCast(context));
         try std.testing.expectEqual(self.main_thread_id, std.Thread.getCurrentId());
@@ -26418,6 +26428,7 @@ const FileSaveHarness = struct {
         const self: *FileSaveHarness = @ptrCast(@alignCast(context));
         try std.testing.expect(std.Thread.getCurrentId() != self.main_thread_id);
         if (cancelled.load(.acquire)) return error.Cancelled;
+        if (self.stage_failure) |err| return err;
         self.stage_entered.store(true, .release);
     }
     fn publish(context: *anyopaque) !void {
@@ -26426,6 +26437,7 @@ const FileSaveHarness = struct {
         self.publish_entered.store(true, .release);
         while (self.publishing_blocked.load(.acquire)) std.Thread.yield() catch {};
         if (self.publish_error) return error.AccessDenied;
+        if (self.publish_failure) |err| return err;
         _ = self.published.fetchAdd(1, .acq_rel);
     }
     fn discard(context: *anyopaque) !void {
@@ -26589,6 +26601,88 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
     try std.testing.expectEqual(@as(usize, 2), save.discarded.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), save.published.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), save.releases);
+}
+
+/// The traits the log may keep of the delivered output the save tests use.
+const test_output_path_features = .{ .bytes = "results/年度报告.docx".len, .non_ascii = true, .spaces = false, .location = "workspace", .over_limit = false };
+
+test "Save As records each failure once with the stage and error, and nothing for a cancelled save" {
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    var requester: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var save: FileSaveHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "results/年度报告.docx");
+    save.bind(&control);
+    // The same state, three stages: the dialog, writing the copy, and
+    // replacing the target. Each request is its own record.
+    try std.testing.expect(control.beginFileAction(1, testOutput(@splat(3)), .save) == .choosing);
+    try std.testing.expectEqual(FileActionState.save_failed, control.completeFileSave(1, .{ .failed = error.DialogFailed }).immediate);
+    save.stage_failure = error.NoSpaceLeft;
+    try std.testing.expect((try save.begin(&control, 2)) == .queued);
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.save_failed, requester.lastState());
+    save.stage_failure = null;
+    save.publish_failure = error.FileBusy;
+    try std.testing.expect((try save.begin(&control, 3)) == .queued);
+    try FileSaveHarness.waitApproval(&control);
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.save_failed, requester.lastState());
+    save.publish_failure = null;
+    // The user cancels in the dialog, and while the copy waits.
+    try std.testing.expect(control.beginFileAction(4, testOutput(@splat(3)), .save) == .choosing);
+    try std.testing.expectEqual(FileActionState.cancelled, control.completeFileSave(4, .cancelled).immediate);
+    try std.testing.expect((try save.begin(&control, 5)) == .queued);
+    try FileSaveHarness.waitApproval(&control);
+    try std.testing.expectEqual(FileActionCancel.job_cancelling, control.cancelFileAction(5));
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.cancelled, requester.lastState());
+
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "dialog", .state = "save_failed", .@"error" = "DialogFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });
+    try records.expect(1, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "stage", .state = "save_failed", .@"error" = "NoSpaceLeft", .origin = "environment", .completion_id = 2, .path = test_output_path_features });
+    try records.expect(2, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "publish", .state = "save_failed", .@"error" = "FileBusy", .origin = "environment", .completion_id = 3, .path = test_output_path_features });
+}
+
+test "File actions record what the system refused, and not what Product's rule or the user decided" {
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "results/年度报告.docx");
+    harness.bind(&control);
+    const target = testOutput(@splat(3));
+    // The clipboard refused the path.
+    harness.copy_error = error.ClipboardWriteFailed;
+    try std.testing.expect(control.beginFileAction(1, target, .copy_path) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.copy_failed, harness.lastState());
+    harness.copy_error = null;
+    // The system denied access; a link is refused by Product's own rule.
+    harness.locate_error = error.AccessDenied;
+    try std.testing.expect(control.beginFileAction(2, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.restricted, harness.lastState());
+    harness.locate_error = error.SymLinkLoop;
+    try std.testing.expect(control.beginFileAction(3, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.restricted, harness.lastState());
+    harness.locate_error = error.Cancelled;
+    try std.testing.expect(control.beginFileAction(4, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.cancelled, harness.lastState());
+    harness.locate_error = null;
+    // A check whose read failed names the error behind it.
+    harness.outcome = .{ .failed = .read_failed };
+    harness.delivery_error = error.InputOutput;
+    try std.testing.expect(control.beginFileAction(5, target, .check) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.failed, harness.lastState());
+
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "copy_path", .stage = "perform", .state = "copy_failed", .@"error" = "ClipboardWriteFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });
+    try records.expect(1, .@"file.operation_failed", .@"error", .{ .operation = "reveal", .stage = "inspect", .state = "restricted", .@"error" = "AccessDenied", .origin = "environment", .completion_id = 2, .path = test_output_path_features });
+    try records.expect(2, .@"file.operation_failed", .@"error", .{ .operation = "check", .stage = "inspect", .state = "failed", .@"error" = "InputOutput", .origin = "environment", .completion_id = 5, .path = test_output_path_features });
 }
 
 test {
