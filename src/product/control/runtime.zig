@@ -13160,6 +13160,20 @@ test "Task persistence restore failure remains diagnostic while product mutation
     try std.testing.expectEqual(TaskPersistenceHealth.read_failed, control.history_writer.health);
 }
 
+test "a Task history recovery the store refused is recorded once" {
+    const persistence_storage = try std.testing.allocator.alloc(u8, task_persistence.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence = TestTaskPersistence{ .storage = persistence_storage, .result = .failed };
+    var records: TestRunLog = .{ .only = .@"storage.recovery_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.task_persistence = persistence.capability(null);
+    control.history_writer.health = .corrupt;
+    try std.testing.expectEqual(PersistenceRecoveryOutcome.failed, control.recoverTaskHistory(control.currentRevision()));
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "history", .stage = "recover", .origin = "unknown" });
+}
+
 test "explicit Task history recovery is revision bound and preserves live Product state" {
     const persistence_storage = try std.testing.allocator.alloc(
         u8,

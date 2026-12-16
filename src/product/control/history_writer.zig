@@ -492,6 +492,18 @@ pub const Writer = struct {
         };
     }
 
+    /// One record of a recovery the user asked for that failed: the step,
+    /// the error where the step returned one, and who acts on it.
+    fn recordRecoveryFailed(c: *const Runtime, stage: enum { readback, projection, build, credential, recover }, err: ?anyerror, origin: product_log.Origin) void {
+        const sink = c.log_sink orelse return;
+        sink.record(.@"error", .@"storage.recovery_failed", .{
+            .store = product_log.Store.history,
+            .stage = stage,
+            .@"error" = err,
+            .origin = origin,
+        });
+    }
+
     /// The user's "recover history".
     pub fn recover(self: *Writer, expected_revision: u64) PersistenceRecoveryOutcome {
         const c = self.control();
@@ -503,12 +515,18 @@ pub const Writer = struct {
         // never quarantine or rewrite it.
         if (self.readbackTarget()) |target| {
             if (self.readback != null) return .outcome_unknown;
-            self.startReadback(target) catch return .unavailable;
+            self.startReadback(target) catch |err| {
+                recordRecoveryFailed(c, .readback, err, .internal);
+                return .unavailable;
+            };
             c.bumpRevision();
             return .outcome_unknown;
         }
         if (self.dirty and !self.blocked() and self.health == .write_failed) {
-            self.queueProjection() catch return .unavailable;
+            self.queueProjection() catch |err| {
+                recordRecoveryFailed(c, .projection, err, .internal);
+                return .unavailable;
+            };
             c.bumpRevision();
             return .outcome_unknown;
         }
@@ -517,9 +535,16 @@ pub const Writer = struct {
             .ready, .degraded => .not_required,
             else => .unavailable,
         };
-        var scratch = c.buildTaskStateWire() catch return .failed;
+        var scratch = c.buildTaskStateWire() catch |err| {
+            recordRecoveryFailed(c, .build, err, .internal);
+            return .failed;
+        };
         defer scratch.deinit();
-        if (c.containsKnownHistoryCredential(scratch.state, scratch.preserved)) return .failed;
+        // The history to write names a credential: refused, never written.
+        if (c.containsKnownHistoryCredential(scratch.state, scratch.preserved)) {
+            recordRecoveryFailed(c, .credential, null, .internal);
+            return .failed;
+        }
         var candidate: task_persistence.Candidate = .{ .value = scratch.state, .preserved = scratch.preserved };
         return switch (c.task_persistence.recover(&candidate)) {
             .committed => recovered: {
@@ -528,7 +553,10 @@ pub const Writer = struct {
                 c.bumpRevision();
                 break :recovered .recovered;
             },
-            .failed => .failed,
+            .failed => failed: {
+                recordRecoveryFailed(c, .recover, null, candidate.failure_origin);
+                break :failed .failed;
+            },
             .outcome_unknown => unknown: {
                 // No token: the store could not settle a write of its own
                 // first, and wrote nothing of this one.
