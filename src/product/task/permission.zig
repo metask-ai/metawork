@@ -242,7 +242,7 @@ pub fn answerFromPolicy(
 }
 
 /// Why MetaWork answered, as the log names it.
-pub const LogBasis = enum { routine, grant, hard_limit, user_named_host, read_only_tool };
+pub const LogBasis = enum { routine, grant, hard_limit, user_named_host, read_only_tool, routine_host_tool };
 
 pub fn logBasis(source: permission_decision.Source) LogBasis {
     return switch (source) {
@@ -251,6 +251,7 @@ pub fn logBasis(source: permission_decision.Source) LogBasis {
         .hard_limit => .hard_limit,
         .user_named_host => .user_named_host,
         .read_only_tool => .read_only_tool,
+        .routine_host_tool => .routine_host_tool,
     };
 }
 
@@ -269,7 +270,7 @@ pub fn recordPolicyAnswer(
     const latency_ms: ?u64 = if (observation.raised_boot_ms == 0) null else if (self.log_clock.now()) |now| now -| observation.raised_boot_ms else null;
     // Answers the history does not record are logged at debug.
     const recorded = switch (basis) {
-        .routine, .read_only_tool => false,
+        .routine, .read_only_tool, .routine_host_tool => false,
         .grant, .hard_limit, .user_named_host => true,
     };
     sink.record(if (recorded) .info else .debug, .@"permission.answered", .{
@@ -1539,7 +1540,7 @@ pub fn policyHandoffCause(ask: permission_decision.Ask) ReviewState.Cause {
 
 pub fn sourceGrant(source: permission_decision.Source) ?u64 {
     return switch (source) {
-        .hard_limit, .routine, .user_named_host, .read_only_tool => null,
+        .hard_limit, .routine, .user_named_host, .read_only_tool, .routine_host_tool => null,
         .grant => |id| id,
     };
 }
@@ -1549,7 +1550,7 @@ pub fn policyBasis(source: permission_decision.Source) ?task_state.UiRecord.Poli
         .hard_limit => .hard_limit,
         .grant => .grant,
         .user_named_host => .user_named_host,
-        .routine, .read_only_tool => null,
+        .routine, .read_only_tool, .routine_host_tool => null,
     };
 }
 

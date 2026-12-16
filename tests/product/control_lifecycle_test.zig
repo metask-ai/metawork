@@ -1252,8 +1252,9 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
             1 => "mcp",
             else => "host",
         };
+        // A Host tool MetaWork still asks about: GenerateImage is routine.
         if (case == 2) {
-            fake_core.permission_tool_name = "GenerateImage";
+            fake_core.permission_tool_name = "GenerateVideo";
             fake_core.permission_session_choices = false;
         }
         fake_core.setNextPlan(.ui_wait);
@@ -2516,6 +2517,44 @@ test "a routine read is answered at adoption with no card and no record" {
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
     try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
     try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_asks);
+}
+
+test "MetaWork's routine tools are answered at adoption in manual and automatic review: no card, no record, no review" {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "DeliverFile", "LoadOfficeDependencies", "GenerateImage" }) |name| {
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+        var transport: ReviewerTransport = .{};
+        var configuration = productControlConfiguration();
+        // Answers the history does not record are logged at debug.
+        var sink = records.sink();
+        sink.include_debug = true;
+        configuration.log_sink = sink;
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, mode, "\"currentRunPhase\"", .{ .tool_name = name, .tool_namespace = "host", .arguments_json = "{\"path\":\"report.pdf\"}" });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try waitPermissionAnswers(&scenario.control, 1);
+        try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+        try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_asks);
+        try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
+        try records.expect(0, .@"permission.answered", .debug, .{ .answered_by = "policy", .choice = "allow_once", .tool_namespace = "host", .policy_basis = "routine_host_tool" });
+    };
+}
+
+test "GenerateVideo, and a same-named tool outside the Host, still go to a person" {
+    for ([_]struct { namespace: []const u8, name: []const u8 }{
+        .{ .namespace = "host", .name = "GenerateVideo" },
+        .{ .namespace = "mcp", .name = "GenerateImage" },
+        .{ .namespace = "builtin", .name = "DeliverFile" },
+    }) |case| {
+        const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .tool_name = case.name, .tool_namespace = case.namespace });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try std.testing.expect(task.runtime.pending_ui_request_id != 0);
+        try std.testing.expectEqual(@as(?fixture.sdk.protocol.PermissionChoice, null), lastPermissionAnswer());
+        try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .deny_once });
+    }
 }
 
 test "a sensitive read goes to a person with its place, and a remembered location answers the next read" {
@@ -7815,6 +7854,28 @@ test "Product ownership: what a scheduled trigger answers and records for each l
         }
         try std.testing.expectEqualStrings(row.health, @tagName(item.health));
     }
+}
+
+test "an unattended Run's routine MetaWork tool runs at once: nobody is waited on" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.permission_tool_namespace = "host";
+    fake_core.permission_tool_name = "GenerateImage";
+    fake_core.permission_arguments_json = "{\"prompt\":\"a forest\"}";
+    const task_id = try scenario.runNow(.manual);
+    const task = scenario.control.testTask(task_id).?;
+    try waitPermissionAnswers(&scenario.control, 1);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    const run = task_state.findRun(task.durable.runs, task.runtime.active_run_id).?;
+    try std.testing.expectEqual(task_state.PermissionInteraction.noninteractive, run.permission_interaction);
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expectEqual(@as(?u64, null), scenario.clock.armed_at);
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(usize, 0), scenario.approvals_announced);
+    try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
 }
 
 test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {
@@ -16476,11 +16537,12 @@ test "MCP applying between a pass's facts and its restore reaches Task as MCP's 
     try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, policy.dispose(.queued_restore, policy.admissionError(error.McpRestoreBusy)).wait.?);
 }
 
-test "image permission review carries Host cost facts without trusting a same-named tool" {
+test "video permission review carries Host cost facts without trusting a same-named tool" {
+    // GenerateImage is routine and never reviewed; GenerateVideo still is.
     const cases = .{
-        .{ "host", "GenerateImage", true },
-        .{ "builtin", "GenerateImage", false },
-        .{ "mcp", "GenerateImage", false },
+        .{ "host", "GenerateVideo", true },
+        .{ "builtin", "GenerateVideo", false },
+        .{ "mcp", "GenerateVideo", false },
         .{ "host", "OtherTool", false },
     };
     inline for (cases) |case| {
@@ -16509,8 +16571,8 @@ test "image permission review carries Host cost facts without trusting a same-na
         var prepared = (try control.task_runtime.preparePermissionReview(task_id, product_control.TestSupport.taskPermissionReviewText(&control))).?;
         defer prepared.deinit();
         try std.testing.expectEqualStrings(case[1], prepared.input.request.tool_name);
-        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "may be charged") != null);
-        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "do not automatically retry") != null);
+        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "be charged") != null);
+        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "Do not automatically submit another generation") != null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.host.constraints, "Never create Session grants") != null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.request.arguments_json, image.secret) == null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.user_intent, image.secret) == null);
