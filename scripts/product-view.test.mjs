@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { processToolKinds } from "../frontend/src/contracts/contracts.ts";
+import {
+  processToolsFixture,
+  withToolSummary,
+} from "./test-support/run-tools-fixture.mjs";
 import {
   decodeViewScope,
   decodeAppSnapshot,
@@ -24,6 +29,31 @@ test("Product view decodes the exact Host fixture without reconstructing missing
   assert.equal(view.skillManagement.availability, "unavailable");
   assert.equal(view.mcp, null);
   assert.equal(view.scheduledTasks, null);
+});
+
+test("process groups accept every Host tool kind, including ManageMcp in flight", () => {
+  const { kinds, segment } = processToolsFixture;
+  const view = structuredClone(fixture);
+  const process = view.taskPage.task.runs[0].process;
+  process.segments = [segment];
+  assert.deepEqual(
+    decodeAppSnapshot(view).taskPage.task.runs[0].process.segments,
+    [segment],
+  );
+  assert.deepEqual(new Set(processToolKinds), new Set(Object.values(kinds)));
+  for (const [name, kind] of Object.entries(kinds)) {
+    const { process: summary } = withToolSummary({
+      tools: [{ name, state: "running", fileRefs: [] }],
+    });
+    process.segments = summary.segments;
+    const [group] =
+      decodeAppSnapshot(view).taskPage.task.runs[0].process.segments;
+    assert.deepEqual(group.tools, { [kind]: 1 });
+    assert.equal(group.firstTool.kind, kind);
+    assert.equal(group.running.kind, kind);
+  }
+  process.segments = [{ ...segment, tools: { future_tool: 2 } }];
+  assert.throws(() => decodeAppSnapshot(view), /unexpected value for enum/);
 });
 
 test("archived reply time decodes from the Host summary and requires an archived task", () => {
@@ -187,7 +217,7 @@ test("Run manifest carries the Run's own submission time and a bounded folded ex
   }
 });
 
-test("a history page Run must carry its manifest submission time", () => {
+test("a history page Run keeps completed MCP groups and must carry its manifest submission time", () => {
   const view = structuredClone(fixture);
   const older = {
     ...structuredClone(view.taskPage.task.runs[0]),
@@ -209,6 +239,9 @@ test("a history page Run must carry its manifest submission time", () => {
       modelError: null,
     },
   };
+  older.process.segments = [
+    { ...processToolsFixture.segment, runningCount: 0, running: null },
+  ];
   view.taskPage.runManifest.unshift({
     ...structuredClone(view.taskPage.runManifest[0]),
     id: "6",
@@ -222,10 +255,9 @@ test("a history page Run must carry its manifest submission time", () => {
   view.scope.beforeRunId = "7";
   view.taskPage.nextBeforeRunId = "7";
   view.historyPage = { beforeRunId: "7", nextBeforeRunId: null, runs: [older] };
-  assert.equal(
-    decodeAppSnapshot(view).historyPage.runs[0].submittedAtUnixMs,
-    "1700000000000",
-  );
+  const decoded = decodeAppSnapshot(view).historyPage.runs[0];
+  assert.equal(decoded.submittedAtUnixMs, "1700000000000");
+  assert.deepEqual(decoded.process.segments, older.process.segments);
   view.taskPage.runManifest[0].submittedAtUnixMs = "1700000000009";
   assert.throws(() => decodeAppSnapshot(view), /history Run manifest mismatch/);
 });

@@ -729,7 +729,7 @@ pub fn build(b: *std.Build) void {
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_target })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_media_source })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_runtime, .filters = &.{ "file preview", "File Preview" } })).step);
-    for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_task_runtime, test_modules.product_control_runtime }) |module| {
+    for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_task_view, test_modules.product_task_runtime, test_modules.product_control_runtime }) |module| {
         product_views_step.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = module,
             .filters = &.{ "Product view", "Product Control snapshot serializer matches" },
@@ -3132,6 +3132,7 @@ fn wireAgentCore(
     task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture"));
     task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/contracts/__fixtures__/permission-sensitive-read.fixture"));
     task_view_fixture.addOption([]const u8, "permission_policy_records", @embedFile("frontend/src/contracts/__fixtures__/permission-policy-records.fixture"));
+    task_view_fixture.addOption([]const u8, "process_tools", @embedFile("frontend/src/contracts/__fixtures__/process-tools.fixture"));
     task_view_fixture.addOption([]const u8, "archived_task_summary", @embedFile("frontend/src/contracts/__fixtures__/archived-task-summary.fixture"));
     const task_view_fixture_module = task_view_fixture.createModule();
     task_view.addImport("task_view_fixture", task_view_fixture_module);
