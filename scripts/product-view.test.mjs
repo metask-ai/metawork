@@ -265,8 +265,25 @@ test("a history page Run keeps completed MCP groups and must carry its manifest 
     () => decodeAppSnapshot(corrupt, view.scope),
     TaskDetailContractError,
   );
-  view.taskPage.runManifest[0].submittedAtUnixMs = "1700000000009";
-  assert.throws(() => decodeAppSnapshot(view), /history Run manifest mismatch/);
+  const badManifest = structuredClone(view);
+  badManifest.taskPage.runManifest[0].excerpt = "two\nlines";
+  assert.throws(() => decodeAppSnapshot(badManifest), TaskDetailContractError);
+  for (const candidate of [view, corrupt, badManifest]) {
+    candidate.taskPage.runManifest[0].submittedAtUnixMs = "1700000000009";
+    assert.throws(
+      () => decodeAppSnapshot(candidate),
+      (error) =>
+        !(error instanceof TaskDetailContractError) &&
+        /history Run manifest mismatch/.test(error.message),
+    );
+  }
+  corrupt.historyPage.runs[0].id = "5";
+  assert.throws(
+    () => decodeAppSnapshot(corrupt),
+    (error) =>
+      !(error instanceof TaskDetailContractError) &&
+      /missing or unexpected Run page/.test(error.message),
+  );
 });
 
 test("Product consumer scope is closed and bounded", () => {

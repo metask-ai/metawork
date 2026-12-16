@@ -64,10 +64,7 @@ test("only bound Task content errors are local and no block from the rejected vi
   const scope = structuredClone(wire.scope);
   const cache = new ViewCache();
   const known = cache.capture(scope).known;
-  wire.taskPage.task.runs[0].process.segments = [
-    { ...processToolsFixture.segment, tools: { future_tool: 2 } },
-  ];
-  const read = (value) => {
+  const read = (value, requested = scope) => {
     const source = Buffer.from(JSON.stringify(value));
     return fetchAppSnapshot(
       async (command) =>
@@ -79,10 +76,30 @@ test("only bound Task content errors are local and no block from the rejected vi
               bytes: source.length,
               data: encoded(source),
             },
-      scope,
+      requested,
       cache,
     );
   };
+  for (const mutate of [
+    (entry) => (entry.excerpt = "two\nlines"),
+    (entry) => delete entry.excerpt,
+    (entry) => (entry.terminal = { outcome: "unknown" }),
+    (entry) => (entry.submittedAtUnixMs = "0"),
+  ]) {
+    const candidate = structuredClone(wire);
+    mutate(candidate.taskPage.runManifest[0]);
+    await assert.rejects(
+      read(candidate),
+      (error) =>
+        error instanceof TaskDetailContractError &&
+        error.taskId === scope.taskId &&
+        error.revision === wire.revision &&
+        error.securityEpoch === wire.securityEpoch,
+    );
+  }
+  wire.taskPage.task.runs[0].process.segments = [
+    { ...processToolsFixture.segment, tools: { future_tool: 2 } },
+  ];
   await assert.rejects(
     read(wire),
     (error) =>
@@ -92,10 +109,27 @@ test("only bound Task content errors are local and no block from the rejected vi
       error.securityEpoch === wire.securityEpoch &&
       !error.message.includes("future_tool"),
   );
+  const globalFault = (error) =>
+    error instanceof RendererBridgeContractError &&
+    !(error instanceof TaskDetailContractError);
   for (const mutate of [
     (v) => v.scope.runLimit++,
     (v) => (v.taskPage.task.id = "999"),
     (v) => (v.taskPage.task.runs[0].id = "999"),
+    (v) => (v.taskPage.runManifest[0].contentVersion = "0"),
+    (v) => (v.taskPage.runManifest[0].id = "0"),
+    (v) => v.taskPage.runManifest.push(v.taskPage.runManifest[0]),
+    (v) =>
+      v.taskPage.runManifest.push({ ...v.taskPage.runManifest[0], id: "6" }),
+    (v) => (v.taskPage.runManifest[0].submittedAtUnixMs = "12345"),
+    (v) => {
+      v.taskPage.runManifest[0].phase = "future";
+      v.taskPage.runManifest[0].permissionInteraction = "noninteractive";
+    },
+    (v) => (v.taskPage.task.activeOperation.id = "999"),
+    (v) => (v.taskPage.officeRequest = { runId: "999" }),
+    (v) =>
+      (v.historyPage = { beforeRunId: "7", nextBeforeRunId: null, runs: [] }),
     (v) => (v.taskPage.nextBeforeRunId = "999"),
     (v) => (v.taskPage.task.title = "mismatched"),
     (v) => v.taskIndex.push(v.taskIndex[0]),
@@ -107,12 +141,20 @@ test("only bound Task content errors are local and no block from the rejected vi
   ]) {
     const candidate = structuredClone(wire);
     mutate(candidate);
-    await assert.rejects(
-      read(candidate),
-      (error) =>
-        error instanceof RendererBridgeContractError &&
-        !(error instanceof TaskDetailContractError),
-    );
+    await assert.rejects(read(candidate), globalFault);
+    candidate.taskPage.runManifest[0].excerpt = "two\nlines";
+    await assert.rejects(read(candidate), globalFault);
+  }
+  const requested = { ...scope, beforeRunId: "7" };
+  for (const historyPage of [
+    null,
+    { beforeRunId: "999", nextBeforeRunId: null, runs: [] },
+    { beforeRunId: "7", nextBeforeRunId: "7", runs: [] },
+    { beforeRunId: "7", nextBeforeRunId: null, runs: [{ id: "6" }] },
+  ]) {
+    const candidate = { ...wire, scope: requested, historyPage };
+    await assert.rejects(read(candidate, requested), globalFault);
+    assert.deepEqual(cache.capture(requested).known, known);
   }
   assert.deepEqual(cache.capture(scope).known, known);
 });
