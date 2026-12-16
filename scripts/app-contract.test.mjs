@@ -9,6 +9,10 @@ import {
   decodeRunToolsFixture,
 } from "./test-support/decode-product-state-fixture.mjs";
 import { decodeSendInputResult } from "../frontend/src/contracts/decode-contracts.ts";
+import {
+  decodeScheduledTasksPermissionPresentation,
+  decodeScheduledTasksToolResult,
+} from "../frontend/src/contracts/scheduled-tasks-tool.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -1190,6 +1194,150 @@ test("typed Bash presentation rejects contradictory or malformed detail", () => 
     mutate(invalid.tasks[0].runs[0].tools[0]);
     assert.throws(() => decodeAppSnapshot(invalid));
   }
+});
+
+test("ManageScheduledTasks presentations carry the Host's preview and result text", () => {
+  const plan = {
+    id: "7",
+    title: "AI news",
+    instruction: "Summarize the news.",
+    schedule: { kind: "weekly", time: "09:00", weekdays: [1, 3] },
+    timezone: "Asia/Shanghai",
+    nextRun: "2026-12-17T09:00+08:00",
+    model: "DeepSeek V3",
+    approvalMode: "auto_review",
+  };
+  const update = decodeScheduledTasksPermissionPresentation(
+    {
+      kind: "scheduled_tasks",
+      action: "update",
+      task: plan,
+      after: {
+        schedule: { kind: "daily", time: "10:00" },
+        timezone: "Asia/Shanghai",
+        nextRun: "2026-12-17T10:00+08:00",
+      },
+    },
+    "pendingUi.presentation",
+    "host",
+    "ManageScheduledTasks",
+  );
+  assert.equal(update.action, "update");
+  assert.deepEqual(update.task.schedule.weekdays, [1, 3]);
+  assert.equal(update.after.schedule.time, "10:00");
+  assert.equal(update.after.title, null);
+  const refusal = decodeScheduledTasksPermissionPresentation(
+    { kind: "scheduled_tasks", action: "update", refusal: "too_wide" },
+    "pendingUi.presentation",
+    "host",
+    "ManageScheduledTasks",
+  );
+  assert.equal(refusal.refusal, "too_wide");
+  // Only the Host's own tool carries the preview.
+  assert.throws(() =>
+    decodeScheduledTasksPermissionPresentation(
+      { kind: "scheduled_tasks", action: "list" },
+      "pendingUi.presentation",
+      "mcp",
+      "ManageScheduledTasks",
+    ),
+  );
+  assert.throws(() =>
+    decodeScheduledTasksPermissionPresentation(
+      {
+        kind: "scheduled_tasks",
+        action: "create",
+        task: { ...plan, extra: 1 },
+      },
+      "pendingUi.presentation",
+      "host",
+      "ManageScheduledTasks",
+    ),
+  );
+
+  const item = {
+    id: "7",
+    revision: "3",
+    title: "AI news",
+    instruction: "Summarize the news.",
+    schedule: { kind: "daily", time: "10:00" },
+    timezone: "Asia/Shanghai",
+    nextRun: "2026-12-17T10:00+08:00",
+    state: "active",
+    approvalMode: "auto_review",
+    model: "DeepSeek V3",
+    editableHere: true,
+  };
+  const updated = decodeScheduledTasksToolResult(
+    JSON.stringify({
+      status: "updated",
+      changed: ["schedule"],
+      before: {
+        schedule: { kind: "daily", time: "09:00" },
+        timezone: "Asia/Shanghai",
+      },
+      task: item,
+      message: "Updated.",
+    }),
+    "result",
+  );
+  assert.equal(updated.status, "updated");
+  assert.deepEqual(updated.changed, ["schedule"]);
+  assert.equal(updated.beforeSchedule.time, "09:00");
+  assert.equal(updated.task.nextRun, "2026-12-17T10:00+08:00");
+  assert.deepEqual(
+    decodeScheduledTasksToolResult(
+      '{"status":"refused","reason":"needs_attention","attention":"signed_out","message":"m"}',
+      "result",
+    ),
+    { status: "refused", reason: "needs_attention", message: "m" },
+  );
+  // Text that is not the Host's result shape shows no card.
+  assert.equal(
+    decodeScheduledTasksToolResult("Permission denied", "result"),
+    null,
+  );
+
+  const candidate = clone(fixture);
+  const tool = {
+    afterOutputCount: null,
+    id: "tool-1",
+    order: "1",
+    name: "ManageScheduledTasks",
+    bash: null,
+    presentation: {
+      kind: "scheduled_tasks",
+      action: "create",
+      paused: null,
+      result: JSON.stringify({
+        status: "created",
+        task: item,
+        message: "Created.",
+      }),
+    },
+    errorDetail: null,
+    input: "{}",
+    progress: "",
+    content: "result",
+    state: "completed",
+    isError: false,
+    elapsedMs: "1",
+    inputTruncated: false,
+    progressTruncated: false,
+    contentTruncated: false,
+    redacted: false,
+    fileRefs: [],
+  };
+  candidate.tasks[0].runs[0].tools = [tool];
+  const decoded = decodeAppSnapshot(candidate).tasks[0].runs[0].tools[0];
+  assert.equal(decoded.presentation.result.status, "created");
+  assert.equal(decoded.presentation.result.task.title, "AI news");
+  const running = clone(fixture);
+  running.tasks[0].runs[0].tools = [{ ...tool, state: "running" }];
+  assert.throws(() => decodeAppSnapshot(running));
+  const misnamed = clone(fixture);
+  misnamed.tasks[0].runs[0].tools = [{ ...tool, name: "ManageMcp" }];
+  assert.throws(() => decodeAppSnapshot(misnamed));
 });
 
 test("typed built-in Tool presentations remain identity-bound and terminal-safe", () => {

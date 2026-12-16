@@ -224,6 +224,15 @@ pub const Request = struct {
     mcp: ?Mcp = null,
     /// What a ManageMcp call does, when its arguments decode.
     manage_mcp: ?agent.mcp_manage.Action = null,
+    /// A ManageScheduledTasks call.
+    scheduled_tasks: ?ScheduledTasksCall = null,
+};
+
+pub const ScheduledTasksCall = struct {
+    /// What the call does, when its arguments decode.
+    action: ?agent.scheduled_tasks.Action,
+    /// Raised in a scheduled run, which nobody may be watching.
+    unattended: bool,
 };
 
 pub const Facts = struct {
@@ -314,6 +323,16 @@ pub fn decide(request: Request, facts: Facts) Outcome {
     for (facts.grants) |grant| if (grant.effect == .deny and matches(grant, request)) return .{ .deny = .{ .grant = grant.id } };
     if (routineHostTool(request)) return .{ .allow = .routine_host_tool };
     if (request.read) |read| return decideRead(read, facts);
+    if (request.scheduled_tasks) |call| {
+        // A scheduled run never makes or changes a scheduled task: that
+        // would let a plan copy itself.
+        if (call.unattended) return .{ .deny = .hard_limit };
+        // A list reads only what the Scheduled Tasks page shows. Every other
+        // call makes, changes or removes a plan that later runs unattended:
+        // asked every time, nothing remembered.
+        if (call.action == .list) return .{ .allow = .routine };
+        return .{ .ask = .{ .rememberable = false } };
+    }
     if (request.manage_mcp) |action| switch (action) {
         .list => return .{ .allow = .routine },
         // A removal retires the server's credentials and grants; it is
@@ -614,6 +633,24 @@ test "a remembered allow answers only the same tool with the same arguments" {
     empty.arguments_digest = "";
     const empty_grant = [_]Grant{testGrant(8, .allow, .exact_call, "Bash", "")};
     try testing.expectEqual(asked, decide(empty, .{ .mode = .approval_required, .grants = &empty_grant }));
+}
+
+test "ManageScheduledTasks lists without asking, asks every write and refuses unattended calls" {
+    var list = testRequest(agent.scheduled_tasks.name, "d1");
+    list.tool_namespace = .host;
+    list.scheduled_tasks = .{ .action = .list, .unattended = false };
+    try std.testing.expectEqual(Outcome{ .allow = .routine }, decide(list, .{ .mode = .approval_required }));
+    for ([_]?agent.scheduled_tasks.Action{ .create, .update, .delete, null }) |action| {
+        var write = list;
+        write.scheduled_tasks = .{ .action = action, .unattended = false };
+        const grants = [_]Grant{testGrant(1, .allow, .exact_call, agent.scheduled_tasks.name, "d1")};
+        try std.testing.expectEqual(Outcome{ .ask = .{ .rememberable = false } }, decide(write, .{ .mode = .approval_required, .grants = &grants }));
+    }
+    for ([_]?agent.scheduled_tasks.Action{ .list, .create, .update, .delete, null }) |action| {
+        var unattended = list;
+        unattended.scheduled_tasks = .{ .action = action, .unattended = true };
+        try std.testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(unattended, .{ .mode = .approval_required }));
+    }
 }
 
 test "ManageMcp's list is answered in every mode and a remove is asked every time" {

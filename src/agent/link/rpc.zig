@@ -97,6 +97,9 @@ pub const Method = enum(u16) {
     /// Ends the pending UI request's wait without an answer: AgentCore
     /// then denies the step as one nobody could ask about.
     release_ui_unanswered = 47,
+    /// The Host's result for a Run's ManageScheduledTasks call, which waits
+    /// in the execution half until it comes. Since revision 19.
+    answer_scheduled_tasks = 48,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -158,6 +161,10 @@ pub const Callback = enum(u16) {
     /// A Run's LoadOfficeDependencies: the managed Python's state the Run
     /// started with. Names the Session and carries the Run.
     office_dependencies = 16,
+    /// A Run's ManageScheduledTasks call, for the Host's main thread to
+    /// answer with `answer_scheduled_tasks`. Names the Session and carries
+    /// the Run. Since revision 19.
+    scheduled_tasks = 17,
 };
 
 pub const MediaTool = enum { image, video, vision };
@@ -235,6 +242,22 @@ pub const HttpOutcome = struct {
 /// Task. The capability itself stays with the UI half.
 pub const McpManage = struct {
     task_id: u64,
+};
+
+/// That a Run may ask the Host about scheduled tasks, for this Task. Only
+/// Runs someone is there to answer carry it. The capability itself stays
+/// with the UI half.
+pub const ScheduledTasks = struct {
+    task_id: u64,
+};
+
+/// One ManageScheduledTasks call as it crosses to the UI half.
+pub const ScheduledTasksCall = struct {
+    task_id: u64,
+    run_id: u64,
+    generation: u64,
+    request_id: u64,
+    arguments: []const u8,
 };
 
 /// One ManageMcp call as it crosses to the UI half.
@@ -434,6 +457,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_notify => struct { bytes: []const u8, timeout_ms: u32 },
         .mcp_close, .mcp_release, .mcp_manage_wake, .mcp_connection_lost => Empty,
         .mcp_manage => McpManageCall,
+        .scheduled_tasks => ScheduledTasksCall,
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
         .office_dependencies => struct { run_id: u64 },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
@@ -451,6 +475,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_notify => ?mcp_connector.Failure,
         .mcp_close, .mcp_release, .mcp_manage_wake, .mcp_connection_lost => void,
         .mcp_manage => McpManageReply,
+        .scheduled_tasks => contract.scheduled_tasks.Submitted,
         .office_read => contract.read_office.Outcome,
         .office_dependencies => ?contract.load_office_dependencies.Outcome,
         .vision_read => contract.view_image.Read,
@@ -488,6 +513,7 @@ fn MethodRequest(comptime method: Method) type {
         .prepare_run => struct {
             input: surface.RunInput,
             mcp_manage: ?McpManage,
+            scheduled_tasks: ?ScheduledTasks = null,
             image: ?ImageRun,
             video: ?VideoRun,
             delivery: bool,
@@ -499,6 +525,7 @@ fn MethodRequest(comptime method: Method) type {
         .request_compact_cancellation => struct { operation_id: u64, interruption: control.ExternalInterruption },
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
         .release_ui_unanswered => struct { run_id: u64, request_id: u64 },
+        .answer_scheduled_tasks => struct { run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8 },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
         .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
@@ -534,6 +561,7 @@ fn MethodResponse(comptime method: Method) type {
         .request_compact_cancellation,
         .respond_permission,
         .release_ui_unanswered,
+        .answer_scheduled_tasks,
         .fail_ui_request_identity_contract,
         => void,
         .restore_admission => port.RuntimePort.RestoreAdmission,

@@ -220,16 +220,18 @@ function startHttp() {
           }
           // The install request file holds one ManageMcp call, or an array
           // of calls the Run makes in turn; each result it reads back is
-          // traced as `manage-result`.
+          // traced as `manage-result`. An entry `{tool, input}` calls that
+          // Host tool instead (strict ManageMcp arguments never have both).
           if (payload.model === "install-model") {
             const messages = payload.messages ?? [];
             let userIndex = -1;
             for (let index = messages.length - 1; index >= 0; index -= 1)
               if (
                 messages[index].role === "user" &&
-                !(Array.isArray(messages[index].content)
-                  ? messages[index].content
-                  : []
+                !(
+                  Array.isArray(messages[index].content)
+                    ? messages[index].content
+                    : []
                 ).some((part) => part.type === "tool_result")
               ) {
                 userIndex = index;
@@ -257,14 +259,20 @@ function startHttp() {
             );
             const sequence = Array.isArray(requested) ? requested : [requested];
             response.writeHead(200, { "content-type": "text/event-stream" });
+            const next = sequence[calls];
+            const named =
+              next !== null &&
+              typeof next === "object" &&
+              typeof next.tool === "string" &&
+              next.input !== undefined;
             response.end(
               calls >= sequence.length
                 ? protocolTextSse("anthropic", "ManageMcp request submitted.")
                 : protocolToolSse(
                     "anthropic",
                     messages.length,
-                    "ManageMcp",
-                    sequence[calls],
+                    named ? next.tool : "ManageMcp",
+                    named ? next.input : next,
                   ),
             );
             return;

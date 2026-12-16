@@ -866,6 +866,9 @@ pub const RememberAllow = enum {
 pub const PendingUiChoices = struct {
     /// Raised under the approval policy the Task has since left.
     previous_policy: bool = false,
+    /// A presentation Product wrote for the card, as JSON, already projected:
+    /// a ManageScheduledTasks request's plan. Written as it is.
+    host_presentation: ?[]const u8 = null,
     /// Product may remember the answer for the Task with Core's candidate:
     /// the Task runtime's `rememberAvailable`. Core must still offer its
     /// Session choice.
@@ -933,7 +936,10 @@ pub fn writePendingUi(
     writer.writeAll(",\"args\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (presentation_redacted) "***" else permission.arguments_json);
     writer.writeAll(",\"presentation\":") catch return error.SnapshotTooLarge;
-    try writePermissionPresentation(writer, text, presentation);
+    if (choices.host_presentation) |written|
+        writer.writeAll(written) catch return error.SnapshotTooLarge
+    else
+        try writePermissionPresentation(writer, text, presentation);
     if (previous_policy) writer.writeAll(",\"previousPolicy\":true") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"availableChoices\":[") catch return error.SnapshotTooLarge;
     var wrote_choice = false;
@@ -1481,7 +1487,7 @@ pub const ProcessEntry = union(enum) {
     }
 };
 
-const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, manage_mcp, mcp, other };
+const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, manage_mcp, scheduled_tasks, mcp, other };
 
 fn toolKind(name: []const u8) ToolKind {
     const builtins = std.StaticStringMap(ToolKind).initComptime(.{
@@ -1501,6 +1507,7 @@ fn toolKind(name: []const u8) ToolKind {
         .{ "DeliverFile", .deliver_file },
         .{ "Skill", .skill },
         .{ "ManageMcp", .manage_mcp },
+        .{ "ManageScheduledTasks", .scheduled_tasks },
     });
     if (builtins.get(name)) |kind| return kind;
     return if (std.mem.startsWith(u8, name, "mcp__")) .mcp else .other;
@@ -1531,6 +1538,7 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         .skill => parse(struct { skill: []const u8 }, "skill", allocator, tool),
         // The server an add or a remove names; a list names none.
         .manage_mcp => parse(struct { name: ?[]const u8 = null }, "name", allocator, tool),
+        .scheduled_tasks => parse(struct { title: ?[]const u8 = null }, "title", allocator, tool),
         .other, .mcp => tool.name,
         .generate_image, .generate_video => null,
     };
@@ -1923,6 +1931,11 @@ const WebFetchResult = struct {
     bytes: ?u64 = null,
 };
 
+const ScheduledTasksInput = struct {
+    action: []const u8,
+    paused: ?bool = null,
+};
+
 const ToolErrorEnvelope = struct {
     @"error": struct {
         detail: []const u8,
@@ -2029,7 +2042,7 @@ fn writeToolPresentation(
 
     // Bash has its own presentation; unsupported tools must not initialize
     // the generic parser scratch merely to return a null presentation.
-    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch }, tool.name) orelse {
+    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, ManageScheduledTasks }, tool.name) orelse {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return false;
     };
@@ -2155,6 +2168,23 @@ fn writeToolPresentation(
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }
+    if (kind == .ManageScheduledTasks) {
+        // The card reads the Host's result; the call's own fields say only
+        // what it asked for.
+        const parsed = std.json.parseFromSliceLeaky(ScheduledTasksInput, allocator.allocator(), tool.input, options) catch {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        const action = std.meta.stringToEnum(agent.scheduled_tasks.Action, parsed.action) orelse {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        writer.print("{{\"kind\":\"scheduled_tasks\",\"action\":\"{s}\",\"paused\":", .{@tagName(action)}) catch return error.SnapshotTooLarge;
+        if (parsed.paused) |paused| writer.print("{}", .{paused}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"result\":") catch return error.SnapshotTooLarge;
+        pending_result.* = true;
+        return false;
+    }
     if (kind == .WebFetch) {
         const parsed = std.json.parseFromSliceLeaky(WebFetchInput, allocator.allocator(), tool.input, options) catch {
             writer.writeAll("null") catch return error.SnapshotTooLarge;
@@ -2202,6 +2232,21 @@ fn writeToolPresentationResult(writer: *std.Io.Writer, text: TextProjection, too
                     result_value.stderr_truncated,
                 }) catch return error.SnapshotTooLarge;
             } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        return redacted;
+    }
+    if (std.mem.eql(u8, tool.name, agent.scheduled_tasks.name)) {
+        // The Host's result text, as the model read it: inside AgentCore's
+        // error envelope when the call failed.
+        const usable = tool.state != .running and !tool.content_truncated and tool.content.len != 0 and tool.content.len <= scratch.len;
+        const result: ?[]const u8 = if (!usable) null else if (tool.state == .failed)
+            (if (std.json.parseFromSliceLeaky(ToolErrorEnvelope, allocator.allocator(), tool.content, options)) |envelope| envelope.@"error".detail else |_| null)
+        else
+            tool.content;
+        if (result) |value| {
+            redacted = text.containsSensitive(value);
+            try text.writeJson(writer, value);
         } else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;

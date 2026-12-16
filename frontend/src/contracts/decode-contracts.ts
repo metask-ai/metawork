@@ -36,6 +36,10 @@ import {
   decodeInboxPeopleWire,
 } from "./generated-wire.ts";
 import {
+  decodeScheduledTasksPermissionPresentation,
+  decodeScheduledTasksToolPresentation,
+} from "./scheduled-tasks-tool.ts";
+import {
   exactKeys,
   fail,
   record,
@@ -2565,7 +2569,8 @@ function decodeToolEntry(
   if (
     presentation !== null &&
     (presentation.kind === "bash_output" ||
-      presentation.kind === "web_fetch") &&
+      presentation.kind === "web_fetch" ||
+      presentation.kind === "scheduled_tasks") &&
     presentation.result !== null &&
     (state === "running" || item.contentTruncated === true)
   )
@@ -2636,6 +2641,8 @@ function toolPresentationKind(name: unknown) {
       return "web_search";
     case "WebFetch":
       return "web_fetch";
+    case "ManageScheduledTasks":
+      return "scheduled_tasks";
     default:
       return null;
   }
@@ -2656,8 +2663,11 @@ function decodeToolPresentation(
     "kill_shell",
     "web_search",
     "web_fetch",
+    "scheduled_tasks",
   ] as const);
   switch (kind) {
+    case "scheduled_tasks":
+      return decodeScheduledTasksToolPresentation(value, path);
     case "read": {
       const item = object(value, path, ["kind", "target", "offset", "limit"]);
       return {
@@ -4300,6 +4310,13 @@ function decodePermissionPresentation(
   tool: unknown,
 ): PendingUi["presentation"] {
   if (value === null) return null;
+  if ((value as JsonObject)?.kind === "scheduled_tasks")
+    return decodeScheduledTasksPermissionPresentation(
+      value,
+      path,
+      namespace,
+      tool,
+    );
   const kind = enumValue((value as JsonObject)?.kind, `${path}.kind`, [
     "command",
     "read",

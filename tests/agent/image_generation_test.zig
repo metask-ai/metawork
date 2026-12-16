@@ -18,7 +18,7 @@ const test_binding_epoch: u64 = 1;
 // ReadOffice declaration.
 /// The Host tools this release registers; a checkpoint with fewer is from
 /// an earlier one.
-const current_host_tools = 7;
+const current_host_tools = 8;
 
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
@@ -116,6 +116,8 @@ const CoreProbe = struct {
             host.permission_rules = switch (active.legacy_host_count) {
                 5 => &previous_rules,
                 6 => &six_tool_rules,
+                // The release before ManageScheduledTasks: the same rules.
+                7 => host.permission_rules,
                 else => null,
             };
             host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
@@ -1561,6 +1563,13 @@ test "LoadOfficeDependencies first restore invalidates a six-Host-tool Write gra
     // The release before it registered six Host tools and no allow rule.
     try checkpointTools(6, true, .current);
     try checkpointTools(6, false, .current);
+}
+
+test "ManageScheduledTasks first restore invalidates a seven-Host-tool Write grant once" {
+    // The release before it registered seven Host tools under the same
+    // rules; the allowed tool list alone changes the Session's policy.
+    try checkpointTools(7, true, .current);
+    try checkpointTools(7, false, .current);
 }
 
 test "ReadOffice reads three staged attachments offline with one item per page" {

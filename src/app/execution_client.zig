@@ -1319,6 +1319,24 @@ fn performCallback(
                 },
             }
         },
+        .scheduled_tasks => {
+            const capability = scheduledTasksOf(generation, handle) orelse
+                return rpc.encodeOk(method, allocator, contract.scheduled_tasks.Submitted.unavailable);
+            // The Host's own copy, in the allocator its capability names.
+            const copy = capability.allocator.dupe(u8, request.arguments) catch
+                return rpc.encodeOk(method, allocator, contract.scheduled_tasks.Submitted.unavailable);
+            var submission: contract.scheduled_tasks.Submission = .{
+                .request_id = request.request_id,
+                .arguments = .{ .allocator = capability.allocator, .bytes = copy },
+            };
+            const answer = capability.submit_fn(capability.context, .{
+                .task_id = request.task_id,
+                .run_id = request.run_id,
+                .generation = request.generation,
+            }, submission);
+            if (answer != .queued) submission.arguments.deinit();
+            return rpc.encodeOk(method, allocator, answer);
+        },
         .mcp_connection_lost => {
             generation.calls_mutex.lockUncancelable(io);
             const transport = generation.transports.get(handle) orelse {
@@ -1558,6 +1576,19 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
     } } });
 }
 
+/// The ManageScheduledTasks capability the Session named by `handle` last
+/// gave a Run. Only Runs someone is there to answer carry the call; Product
+/// checks the Run again when its main thread takes the call.
+fn scheduledTasksOf(generation: *Generation, handle: u64) ?contract.ScheduledTasksInput {
+    const owner = generation.owner;
+    owner.mutex.lockUncancelable(owner.io);
+    defer owner.mutex.unlock(owner.io);
+    for (generation.sessions.items) |remote| {
+        if (remote.handle == handle) return remote.scheduled_tasks;
+    }
+    return null;
+}
+
 /// The ManageMcp capability the Session named by `handle` gave its Runs.
 /// A Session released meanwhile has none, and its Run is told the Host is
 /// unavailable, as the capability itself says once it is closed.
@@ -1687,6 +1718,7 @@ const RemoteSession = struct {
     /// The ManageMcp capability its Runs were last given, which a Run's call
     /// reaches by calling back. Under `owner.mutex`.
     mcp_manage: ?contract.McpManageInput = null,
+    scheduled_tasks: ?contract.ScheduledTasksInput = null,
     /// The skill catalog it is bound with, held for as long as it is: in
     /// process the Session holds its lease the same way.
     skill_lease: ?*RemoteLease = null,
@@ -2612,13 +2644,15 @@ fn sessionPrepareRunWithTools(
     video: ?contract.VideoGenerationRunInput,
     vision: ?contract.view_image.Input,
     office: ?contract.read_office.Input,
+    scheduled: ?contract.ScheduledTasksInput,
 ) Allocating!u64 {
     const remote = remoteOf(context);
     const owner = remote.generation.owner;
-    if (mcp) |capability| {
+    if (mcp != null or scheduled != null) {
         owner.mutex.lockUncancelable(owner.io);
         defer owner.mutex.unlock(owner.io);
-        remote.mcp_manage = capability;
+        if (mcp) |capability| remote.mcp_manage = capability;
+        if (scheduled) |capability| remote.scheduled_tasks = capability;
     }
     const has_effects = image != null or video != null or delivery != null or vision != null or office != null;
     if (has_effects) {
@@ -2629,6 +2663,7 @@ fn sessionPrepareRunWithTools(
     const run_id = try sessionCall(remote, .prepare_run, Allocating, .{
         .input = input,
         .mcp_manage = if (mcp) |capability| .{ .task_id = capability.task_id } else null,
+        .scheduled_tasks = if (scheduled) |capability| .{ .task_id = capability.task_id } else null,
         .image = if (image) |value| .{
             .endpoint = value.binding.endpoint,
             .source = value.binding.source,
@@ -2731,6 +2766,15 @@ fn sessionReleaseUiUnanswered(context: ?*anyopaque, run_id: u64, request_id: u64
     });
 }
 
+fn sessionAnswerScheduledTasks(context: ?*anyopaque, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) Allocating!void {
+    return sessionCall(remoteOf(context), .answer_scheduled_tasks, Allocating, .{
+        .run_id = run_id,
+        .request_id = request_id,
+        .succeeded = succeeded,
+        .bytes = bytes,
+    });
+}
+
 fn sessionFailUiRequestIdentityContract(context: ?*anyopaque, run_id: u64) Error!void {
     return sessionCall(remoteOf(context), .fail_ui_request_identity_contract, Error, .{ .run_id = run_id });
 }
@@ -2821,6 +2865,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .request_compact_cancellation = sessionRequestCompactCancellation,
     .respond_permission = sessionRespondPermission,
     .release_ui_unanswered = sessionReleaseUiUnanswered,
+    .answer_scheduled_tasks = sessionAnswerScheduledTasks,
     .fail_ui_request_identity_contract = sessionFailUiRequestIdentityContract,
     .pending_ui_observation = sessionPendingUiObservation,
     .copy_pending_ui_request = sessionCopyPendingUiRequest,

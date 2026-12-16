@@ -10,6 +10,7 @@ import type {
 } from "../../contracts/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { diagnoseRepeatedPermission } from "./permission-diagnostics.ts";
+import { ScheduledTaskApprovalDetails } from "../../components/ScheduledTaskCards.tsx";
 import type { UiResponsePhase } from "./response-state.ts";
 import {
   resolveApprovalLayout,
@@ -103,8 +104,12 @@ export function ApprovalPanel({
   const commandId = `ui-request-${pending.requestId}-command`;
   const description =
     presentation?.kind === "command" ? presentation.description : null;
+  const scheduled =
+    presentation?.kind === "scheduled_tasks" ? presentation : null;
   const target =
-    presentation && presentation.kind !== "command"
+    presentation &&
+    presentation.kind !== "command" &&
+    presentation.kind !== "scheduled_tasks"
       ? presentation.target
       : null;
   const explanation = task.permissionReviewExplanation;
@@ -222,11 +227,15 @@ export function ApprovalPanel({
         title={
           isCommand
             ? t("approval.action.command")
-            : presentation
-              ? t(`approval.action.${presentation.kind}`, {
-                  target: targetName ?? "",
-                })
-              : t("approval.allow_tool", { tool: pending.tool })
+            : scheduled
+              ? t(
+                  `approval.action.scheduled_tasks.${"refusal" in scheduled ? "refused" : scheduled.action}`,
+                )
+              : presentation && presentation.kind !== "scheduled_tasks"
+                ? t(`approval.action.${presentation.kind}`, {
+                    target: targetName ?? "",
+                  })
+                : t("approval.allow_tool", { tool: pending.tool })
         }
         status={status}
       >
@@ -288,6 +297,7 @@ export function ApprovalPanel({
             )}
           </div>
         )}
+        {scheduled && <ScheduledTaskApprovalDetails presentation={scheduled} />}
         {note !== null && (
           <p className="approval-unavailable" role="note">
             {note}

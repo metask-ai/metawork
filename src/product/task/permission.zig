@@ -168,6 +168,20 @@ pub const PolicyAnswer = enum {
     recorded,
 };
 
+/// Keeps a ManageScheduledTasks request's arguments for Control, which
+/// writes what its card and the reviewer show. A copy that cannot be made
+/// leaves the card with the arguments alone.
+fn noteScheduledTasksCall(allocator: std.mem.Allocator, task: *task_state.Task, observation: agent.SessionPort.PendingUiObservation, request: agent.PermissionRequest) void {
+    if (request.tool.namespace != .host or !std.mem.eql(u8, request.tool.name, agent.scheduled_tasks.name)) return;
+    if (task.scheduled_tasks_call) |*previous| {
+        if (previous.matches(observation.run_id, observation.request_id)) return;
+        previous.deinit(allocator);
+        task.scheduled_tasks_call = null;
+    }
+    const arguments = allocator.dupe(u8, request.arguments_json) catch return;
+    task.scheduled_tasks_call = .{ .run_id = observation.run_id, .request_id = observation.request_id, .arguments = arguments };
+}
+
 pub fn answerFromPolicy(
     self: *Runtime,
     task: *task_state.Task,
@@ -204,6 +218,7 @@ pub fn answerFromPolicy(
     const Answer = struct { choice: agent.PermissionChoice, state: task_state.UiRecordState, source: permission_decision.Source };
     const answer: Answer = switch (outcome) {
         .ask => |ask| {
+            noteScheduledTasksCall(self.allocator, task, observation, request);
             // Settled at once so the card shows its reason; review
             // preparation decides again whatever happens here.
             if (!ask.reviewable and reviewTaskEligible(task)) {
@@ -467,6 +482,10 @@ pub fn preparePermissionReview(
     const constraints = if (agent.hostToolPermissionContext(request.tool.namespace, request.tool.name)) |effects| blk: {
         const start = writer.end;
         try writer.print("{s}\n{s}", .{ review_constraints, effects });
+        // What a ManageScheduledTasks call does to which plan, from the
+        // Host's records: the arguments name a plan only by its id.
+        if (task.scheduled_tasks_call) |call| if (call.matches(run.id, pending.request_id)) if (call.review_facts) |facts| if (facts.len != 0)
+            try writer.print("\n{s}", .{facts});
         break :blk writer.buffered()[start..];
     } else review_constraints;
     var input: permission_review.Input = .{
@@ -1242,6 +1261,18 @@ pub const PolicyKeys = struct {
                 error.Invalid => {},
             }
         }
+        if (permission.tool.namespace == .host and std.mem.eql(u8, permission.tool.name, agent.scheduled_tasks.name)) {
+            var problem: agent.scheduled_tasks.Problem = .malformed;
+            const action: ?agent.scheduled_tasks.Action = if (agent.scheduled_tasks.parse(allocator, permission.arguments_json, &problem)) |parsed| action: {
+                var owned = parsed;
+                defer owned.deinit();
+                break :action std.meta.activeTag(owned.request);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Invalid => null,
+            };
+            result.scheduled_tasks = .{ .action = action, .unattended = false };
+        }
         if (permission.tool.namespace == .mcp) result.mcp = permission_decision.mcpRequest(switch (facts.target) {
             .mcp => |mcp| mcp,
             else => null,
@@ -1407,6 +1438,10 @@ pub const PolicyInput = struct {
         facts: agent.PermissionFacts,
     ) std.mem.Allocator.Error!permission_decision.Outcome {
         var request = try self.keys.request(runtime.allocator, task.durable.workspace_root, permission, facts);
+        if (request.scheduled_tasks) |*call| call.unattended = if (task_state.findRunConst(task.durable.runs, permission.run_id)) |run|
+            run.permission_interaction == .noninteractive
+        else
+            true;
         if (request.fetch) |fetch| if (fetch.host != null) self.hosts.collect(task);
         const places: permission_decision.sensitive.Roots = .{
             .roots = runtime.sensitive_places,

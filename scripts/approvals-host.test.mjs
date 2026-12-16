@@ -986,3 +986,52 @@ test("an answer to a request the accepted snapshot no longer has is not sent, ev
   await waitFor(() => assertNotShown(allowOnce(), "the request"));
   assert.deepEqual(app.sent, []);
 });
+
+test("a ManageScheduledTasks card shows the plan the Host previewed, before and after", async (ctx) => {
+  const plan = {
+    id: "7",
+    title: "AI news",
+    instruction: "Summarize the news.",
+    schedule: { kind: "daily", time: "09:00" },
+    timezone: "Asia/Shanghai",
+    nextRun: "2026-12-17T09:00+08:00",
+    model: "DeepSeek V3",
+    approvalMode: "auto_review",
+  };
+  const request = {
+    ...permissionRequest(),
+    toolNamespace: "host",
+    tool: "ManageScheduledTasks",
+    toolBinding: "host:ManageScheduledTasks",
+    args: '{"action":"update"}',
+    presentation: {
+      kind: "scheduled_tasks",
+      action: "update",
+      task: plan,
+      after: {
+        schedule: { kind: "daily", time: "10:00" },
+        timezone: "Asia/Shanghai",
+        nextRun: "2026-12-17T10:00+08:00",
+      },
+    },
+  };
+  const app = await renderApp(ctx, {
+    task: { currentRunPhase: "waiting_ui", pendingUi: request },
+  });
+  Object.assign(app.source.runs[0], {
+    phase: "waiting_ui",
+    activity: { kind: "waiting_user" },
+  });
+  await app.publish();
+  await screen.findByText("Change a scheduled task");
+  const card = document.querySelector(".scheduled-tool-card");
+  assert.ok(card, "the plan is shown");
+  assert.match(card.textContent, /AI news/);
+  assert.match(card.textContent, /09:00 → .*10:00/);
+  assert.match(card.textContent, /2026-12-17 10:00/);
+  assert.match(card.textContent, /DeepSeek V3/);
+  assert.equal(
+    screen.queryByRole("button", { name: /Always allow|for this task/i }),
+    null,
+  );
+});

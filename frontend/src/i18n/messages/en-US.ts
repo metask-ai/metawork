@@ -2847,6 +2847,79 @@ export const enUS = {
   "notification.schedule.needs_attention": "Scheduled task needs attention",
   "notification.run.completed": "Task finished",
   "notification.run.failed": "Task failed",
+  "approval.action.scheduled_tasks.list": "List scheduled tasks",
+  "approval.action.scheduled_tasks.create": "Create a scheduled task",
+  "approval.action.scheduled_tasks.update": "Change a scheduled task",
+  "approval.action.scheduled_tasks.pause": "Pause a scheduled task",
+  "approval.action.scheduled_tasks.resume": "Resume a scheduled task",
+  "approval.action.scheduled_tasks.delete": "Delete a scheduled task",
+  "approval.action.scheduled_tasks.refused": "Manage scheduled tasks",
+  "process.scheduled_tasks.running": "Managing scheduled tasks",
+  "process.scheduled_tasks.completed": "Managed scheduled tasks",
+  "process.scheduled_tasks.failed": "Scheduled task request not done",
+  "process.scheduled_tasks.count": "Managed scheduled tasks {n} times",
+  "process.scheduled_tasks.one": "Managed scheduled tasks {n} time",
+  "scheduled.tool.every_hours": "every {n} h",
+  "scheduled.tool.every_minutes": "every {n} min",
+  "scheduled.tool.every_seconds": "every {n} s",
+  "scheduled.tool.rule_once": "{date} {time} (once)",
+  "scheduled.tool.rule_interval": "{every}, from {start}",
+  "scheduled.tool.listed": "Listed {n} scheduled tasks",
+  "scheduled.tool.created": "Created “{title}”",
+  "scheduled.tool.updated": "Changed “{title}”",
+  "scheduled.tool.paused": "Paused “{title}”",
+  "scheduled.tool.resumed": "Resumed “{title}”",
+  "scheduled.tool.deleted": "Deleted “{title}”",
+  "scheduled.tool.next_run": "next run {time}",
+  "scheduled.tool.open_page": "View in Scheduled Tasks",
+  "scheduled.tool.will_refuse": "Approving does nothing: {reason}",
+  "scheduled.tool.field.title": "Title",
+  "scheduled.tool.field.title_change": "Title",
+  "scheduled.tool.field.schedule": "Time",
+  "scheduled.tool.field.schedule_change": "Time",
+  "scheduled.tool.field.first_run": "First run",
+  "scheduled.tool.field.next_run": "Next run",
+  "scheduled.tool.field.model": "Model",
+  "scheduled.tool.field.approval_mode": "Approval mode",
+  "scheduled.tool.field.instruction": "Instruction",
+  "scheduled.tool.field.instruction_before": "Old instruction",
+  "scheduled.tool.field.instruction_after": "New instruction",
+  "scheduled.tool.note.workspace":
+    "Each run starts in a new automatic workspace and sees neither this project nor this conversation.",
+  "scheduled.tool.note.delete":
+    "This can't be undone; tasks it already ran are kept.",
+  "scheduled.tool.note.mode_kept":
+    "The model and approval mode stay as they are.",
+  "scheduled.tool.note.cut":
+    "The instruction is long; only its start is shown here. The request details have all of it.",
+  "scheduled.tool.refusal.not_available":
+    "A scheduled run can't manage scheduled tasks",
+  "scheduled.tool.refusal.not_found": "That scheduled task doesn't exist",
+  "scheduled.tool.refusal.changed":
+    "That scheduled task changed after the model read it",
+  "scheduled.tool.refusal.too_wide":
+    "Its approval mode is wider than this task's: here it can only be paused or deleted; change or resume it on the Scheduled Tasks page",
+  "scheduled.tool.refusal.needs_attention":
+    "It needs attention on the Scheduled Tasks page first",
+  "scheduled.tool.refusal.no_future_run": "It has no next run time",
+  "scheduled.tool.refusal.passed": "That time has passed",
+  "scheduled.tool.refusal.no_such_time":
+    "That time doesn't exist in this time zone (the clock skips it)",
+  "scheduled.tool.refusal.timezone_unknown": "The system time zone is unknown",
+  "scheduled.tool.refusal.limit_reached": "The scheduled task limit is reached",
+  "scheduled.tool.refusal.model_unavailable":
+    "This task's model can't be used for scheduled tasks",
+  "scheduled.tool.refusal.signed_out":
+    "Not signed in to the account the model needs",
+  "scheduled.tool.refusal.workspace_unavailable":
+    "The folders scheduled runs use can't be prepared right now",
+  "scheduled.tool.refusal.save_failed": "Couldn't save; nothing changed",
+  "scheduled.tool.refusal.busy": "Too many requests at once; try again shortly",
+  "scheduled.tool.refusal.cancelled":
+    "The run stopped; check the Scheduled Tasks page",
+  "scheduled.tool.refusal.unavailable":
+    "Scheduled tasks can't be managed right now",
+  "scheduled.tool.refusal.invalid": "The request's details aren't valid",
   "notification.run.needs_approval": "Task is waiting for your approval",
 } as const;
 export type MessageId = keyof typeof enUS;
