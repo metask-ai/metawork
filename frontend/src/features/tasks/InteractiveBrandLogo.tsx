@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from "react";
-import logoMarkUrl from "../../../../assets/brand/logo-ui-symbol.svg?url";
+import logoMarkUrl from "../../../../assets/brand/logo-mark.svg?url";
 import { useI18n } from "../../i18n/context.ts";
 
 // WebKit draws nothing for a filter whose feImage has no source, so the map
@@ -270,7 +270,7 @@ export function InteractiveBrandLogo() {
       aria-label={t("task.poke_logo")}
     >
       <svg
-        className="new-task-logo new-task-logo-symbol"
+        className="new-task-logo"
         ref={graphic}
         viewBox="0 0 56 56"
         aria-hidden="true"
