@@ -18,6 +18,7 @@ const history_writer = @import("history_writer.zig");
 const lifecycle = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
 const file_preview = @import("product_control_file_preview");
+const file_change_io = @import("product_control_file_change_io");
 const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
@@ -137,7 +138,7 @@ pub fn workspaceLocation(self: *const Runtime, target: FileTarget.Workspace, all
 pub const FileActionAdmission = union(enum) { choosing, queued, immediate: FileActionState };
 
 /// A file operation the user asked for, as its one failure record names it.
-pub const FileOperation = enum { open, reveal, copy_path, check_current, save, check, register };
+pub const FileOperation = enum { open, reveal, copy_path, check_current, save, check, register, preview, describe, list_directory, media_preview, diff };
 
 /// Numeric identities only: a reference or output id, a change id and every
 /// path are text and stay out of the record. The completion id is new for
@@ -278,6 +279,64 @@ fn recordFileActionFailure(self: *const Runtime, operation: FileOperation, state
     const level = fileActionFailureLevel(state, failure) orelse return;
     const err = if (failure) |value| value.err else null;
     recordFileFailure(self, level, operation, if (failure) |value| value.stage else null, state, err, fileFailureOrigin(err, state == .unavailable), ids, if (location) |value| workspacePathFeatures(value) else null);
+}
+
+/// Whether a read the user asked to see ends in a failure the log keeps.
+/// The other states say why nothing is shown: the file is gone, busy, of a
+/// kind or size not shown, changing, or no longer the user's to see. A read
+/// that was cancelled or ran out of time reports no failure.
+fn filePreviewFailureLevel(state: FilePreviewState, failure: ?file_preview.Failure) ?product_log.Level {
+    const value = failure orelse return null;
+    return switch (state) {
+        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .changing => null,
+        .restricted => if (refusedBySystem(value.err)) .@"error" else null,
+        .failed => if (shuttingDown(value.err)) null else .@"error",
+    };
+}
+
+fn previewOperation(mode: file_preview.Mode, subject: file_preview.Subject) FileOperation {
+    if (mode == .describe) return .describe;
+    return switch (subject) {
+        .file => .preview,
+        .directory => .list_directory,
+        .draft_attachment, .task_attachment => .media_preview,
+    };
+}
+
+fn recordFilePreviewFailure(self: *const Runtime, mode: file_preview.Mode, subject: file_preview.Subject, location: file_target.Location, completion_id: u64, state: FilePreviewState, failure: ?file_preview.Failure) void {
+    const level = filePreviewFailureLevel(state, failure) orelse return;
+    const value = failure.?;
+    var ids: FileOperationIds = switch (subject) {
+        .file => |target| targetIds(completion_id, target),
+        .directory => |target| .{ .completion_id = completion_id, .task_id = target.task_id, .workspace_id = target.workspace_id },
+        .draft_attachment => .{ .completion_id = completion_id },
+        .task_attachment => |task_id| .{ .completion_id = completion_id, .task_id = task_id },
+    };
+    // An attachment original lives in Product's own store, under a name
+    // Product chose: its path says nothing about the user's files.
+    const path: ?product_log.PathFeatures = switch (subject) {
+        .file, .directory => path: {
+            ids.workspace_id = location.workspace_id;
+            break :path workspacePathFeatures(location);
+        },
+        .draft_attachment, .task_attachment => null,
+    };
+    recordFileFailure(self, level, previewOperation(mode, subject), value.stage, state, value.err, fileFailureOrigin(value.err, false), ids, path);
+}
+
+/// A stored change that could not be read. A missing artifact is the
+/// answer the view names; a cancelled read reports no error.
+fn fileChangeFailureLevel(state: file_change_io.ReadState, err: ?anyerror) ?product_log.Level {
+    return switch (state) {
+        .ready, .missing => null,
+        .corrupt => .@"error",
+        .failed => if (err) |value| (if (shuttingDown(value)) null else .@"error") else null,
+    };
+}
+
+fn recordFileChangeFailure(self: *const Runtime, read: file_change_io.ReadCompletion) void {
+    const level = fileChangeFailureLevel(read.state, read.err) orelse return;
+    recordFileFailure(self, level, .diff, file_preview.Stage.read, read.state, read.err, fileFailureOrigin(read.err, false), .{ .completion_id = read.completion_id, .task_id = read.identity.task_id }, null);
 }
 
 /// An action that ends at admission, with what stopped it.
@@ -819,7 +878,11 @@ pub fn queueFilePreview(self: *Runtime, completion_id: u64, mode: file_preview.M
         .max_bytes = self.limits.max_file_preview_bytes,
         .max_lines = self.limits.max_file_preview_lines,
         .max_line_bytes = self.limits.max_file_preview_line_bytes,
-    }) catch |err| return .{ .immediate = if (err == error.Capacity) .busy else .failed };
+    }) catch |err| {
+        const state: FilePreviewState = if (err == error.Capacity) .busy else .failed;
+        recordFilePreviewFailure(self, mode, subject, location, completion_id, state, .{ .stage = .allocate, .err = err });
+        return .{ .immediate = state };
+    };
     return .queued;
 }
 
@@ -988,8 +1051,18 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
     while (self.preview_lane.take()) |taken| {
         const raw = taken.completion;
         var state = filePreviewAuthority(self, raw);
-        if (state == .ready) state = raw.state;
-        if (self.shutting_down or self.preview_executor_shutdown or self.preview_lane.wasCancelled(taken)) state = .failed;
+        // The worker's failure is the answer only while the file still
+        // resolves as it did and the request still stands.
+        var failure: ?file_preview.Failure = null;
+        if (state == .ready) {
+            state = raw.state;
+            failure = raw.failure;
+        }
+        if (self.shutting_down or self.preview_executor_shutdown or self.preview_lane.wasCancelled(taken)) {
+            state = .failed;
+            failure = null;
+        }
+        recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, state, failure);
         if (raw.mode == .describe) {
             // Nothing the file holds leaves the lane, so there is nothing
             // to scan: a preview of it still makes its own checks.
@@ -1020,7 +1093,8 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
         }
         if (state == .ready and (raw.image_info != null or raw.video)) {
             if (self.projection_security_epoch == 0) state = .failed else {
-                const overlap = filePreviewCredentialOverlap(self) catch {
+                const overlap = filePreviewCredentialOverlap(self) catch |err| {
+                    recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, .failed, .{ .stage = .allocate, .err = err });
                     self.preview_lane.release(taken);
                     sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .failed, .content = "", .truncated = false, .redacted = false });
                     continue;
@@ -1050,8 +1124,9 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             truncated = raw.truncated or cutoff < raw.content.len;
             redacted = cutoff < raw.content.len;
             if (cutoff != 0) {
-                safe_buffer = self.allocator.alloc(u8, cutoff) catch {
+                safe_buffer = self.allocator.alloc(u8, cutoff) catch |err| {
                     state = .failed;
+                    recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, state, .{ .stage = .allocate, .err = err });
                     self.preview_lane.release(taken);
                     sink.complete_fn(sink.context, .{
                         .completion_id = raw.completion_id,
@@ -1309,6 +1384,7 @@ pub fn drainFileChangeCompletions(
                     } });
                     continue;
                 }
+                recordFileChangeFailure(self, read);
                 switch (read.state) {
                     .ready => {
                         // Artifacts are sanitized when written, but a

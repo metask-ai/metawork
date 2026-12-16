@@ -114,6 +114,16 @@ pub const State = enum {
     failed,
 };
 
+/// Where a read stopped short: opening the Workspace root, opening the
+/// file or directory, its metadata, reading it, holding its bytes, or
+/// listing a directory.
+pub const Stage = enum { open_root, open, stat, read, allocate, list };
+
+/// The stage and error behind a `failed` or `restricted` read, for the
+/// owner's one record of it. A read that was cancelled or ran out of time
+/// has none.
+pub const Failure = struct { stage: Stage, err: anyerror };
+
 /// Delivering a preview and describing the same file are one read and one
 /// judgement. Describing keeps what was found and none of the bytes.
 pub const Mode = enum { deliver, describe };
@@ -152,6 +162,7 @@ pub const Completion = struct {
     entries: []const DirectoryEntry = &.{},
     completion_id: u64,
     state: State,
+    failure: ?Failure = null,
     content: []const u8,
     image_info: ?image_metadata.Metadata = null,
     truncated: bool,
@@ -242,6 +253,7 @@ const Job = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     created_at: std.Io.Timestamp,
     state: State = .failed,
+    failure: ?Failure = null,
     buffer: []u8 = &.{},
     content: []const u8 = &.{},
     truncated: bool = false,
@@ -254,8 +266,16 @@ const Job = struct {
             self.clearContent();
             self.description = null;
             self.state = .failed;
+            self.failure = null;
         }
         self.lane.publish(self);
+    }
+
+    /// Ends this read in `state` because `stage` returned `err`.
+    fn fail(self: *Job, state: State, stage: Stage, err: anyerror) ReadOutcome {
+        self.state = state;
+        self.failure = .{ .stage = stage, .err = err };
+        return .completed;
     }
 
     /// Turns the outcome of the read every preview makes into what was found,
@@ -279,6 +299,7 @@ const Job = struct {
         const self: *Job = @ptrCast(@alignCast(context));
         self.cancelled.store(true, .release);
         self.state = .failed;
+        self.failure = null;
         self.lane.publish(self);
     }
 
@@ -303,6 +324,7 @@ const Job = struct {
     const ReadOutcome = enum { completed, changed };
 
     fn readOnce(self: *Job) ReadOutcome {
+        self.failure = null;
         if (self.cancelled.load(.acquire)) {
             self.state = .failed;
             return .completed;
@@ -310,10 +332,7 @@ const Job = struct {
         var root = std.Io.Dir.openDirAbsolute(self.lane.io, self.location.root, .{
             .access_sub_paths = true,
             .follow_symlinks = false,
-        }) catch {
-            self.state = .restricted;
-            return .completed;
-        };
+        }) catch |err| return self.fail(.restricted, .open_root, err);
         defer root.close(self.lane.io);
         if (self.subject == .directory) return self.readDirectory(root);
         // Every file is reached one component at a time, so no link in the
@@ -324,19 +343,15 @@ const Job = struct {
             return .completed;
         }
         const split = std.mem.lastIndexOfScalar(u8, path, '/');
-        var parent = openWorkspaceDirectory(self.lane.io, root, if (split) |index| path[0..index] else "") catch |err| {
-            self.state = openFailure(err);
-            return .completed;
-        };
+        var parent = openWorkspaceDirectory(self.lane.io, root, if (split) |index| path[0..index] else "") catch |err|
+            return self.fail(openFailure(err), .open, err);
         defer parent.close(self.lane.io);
         const name = path[if (split) |index| index + 1 else 0..];
         // Opening a pipe waits for whoever writes to it and would hold this
         // worker. No Windows directory holds one.
         if (builtin.os.tag != .windows) {
-            const named = parent.statFile(self.lane.io, name, .{ .follow_symlinks = false }) catch |err| {
-                self.state = openFailure(err);
-                return .completed;
-            };
+            const named = parent.statFile(self.lane.io, name, .{ .follow_symlinks = false }) catch |err|
+                return self.fail(openFailure(err), .open, err);
             switch (named.kind) {
                 .file => {},
                 .directory, .sym_link => {
@@ -350,24 +365,16 @@ const Job = struct {
             .allow_directory = false,
             .follow_symlinks = false,
             .resolve_beneath = true,
-        }) catch |err| {
-            self.state = openFailure(err);
-            return .completed;
-        };
+        }) catch |err| return self.fail(openFailure(err), .open, err);
         defer file.close(self.lane.io);
 
-        const before = file.stat(self.lane.io) catch {
-            self.state = .failed;
-            return .completed;
-        };
+        const before = file.stat(self.lane.io) catch |err| return self.fail(.failed, .stat, err);
         if (before.kind != .file) return self.notRegular();
         self.size_bytes = before.size;
         var header: [30]u8 = undefined;
         const header_len: usize = @intCast(@min(before.size, header.len));
-        const header_read = file.readPositionalAll(self.lane.io, header[0..header_len], 0) catch {
-            self.state = .failed;
-            return .completed;
-        };
+        const header_read = file.readPositionalAll(self.lane.io, header[0..header_len], 0) catch |err|
+            return self.fail(.failed, .read, err);
         const kind = classifyHeader(header[0..header_read], before.size, self.subject.video(self.location));
         switch (kind) {
             .image => {},
@@ -416,20 +423,14 @@ const Job = struct {
             self.reserved_image_bytes = wanted;
         }
         if (wanted == 0) {
-            const after = file.stat(self.lane.io) catch {
-                self.state = .failed;
-                return .completed;
-            };
+            const after = file.stat(self.lane.io) catch |err| return self.fail(.failed, .stat, err);
             if (metadataChanged(before, after)) return .changed;
             self.state = .ready;
             self.content = &.{};
             self.truncated = before.size > self.max_bytes;
             return .completed;
         }
-        const bytes = self.lane.allocator.alloc(u8, wanted) catch {
-            self.state = .failed;
-            return .completed;
-        };
+        const bytes = self.lane.allocator.alloc(u8, wanted) catch |err| return self.fail(.failed, .allocate, err);
         self.buffer = bytes;
         self.content = bytes;
         var read: usize = 0;
@@ -440,18 +441,16 @@ const Job = struct {
                 return .completed;
             }
             const amount = @min(wanted - read, 64 * 1024);
-            const count = file.readPositionalAll(self.lane.io, bytes[read..][0..amount], read) catch {
+            const count = file.readPositionalAll(self.lane.io, bytes[read..][0..amount], read) catch |err| {
                 self.clearContent();
-                self.state = .failed;
-                return .completed;
+                return self.fail(.failed, .read, err);
             };
             read += count;
             if (count != amount) break;
         }
-        const after = file.stat(self.lane.io) catch {
+        const after = file.stat(self.lane.io) catch |err| {
             self.clearContent();
-            self.state = .failed;
-            return .completed;
+            return self.fail(.failed, .stat, err);
         };
         if (read != wanted or metadataChanged(before, after)) return .changed;
 
@@ -508,18 +507,13 @@ const Job = struct {
     }
 
     fn readDirectory(self: *Job, root: std.Io.Dir) ReadOutcome {
-        var directory = openWorkspaceDirectory(self.lane.io, root, self.location.relative) catch |err| {
-            self.state = openFailure(err);
-            return .completed;
-        };
+        var directory = openWorkspaceDirectory(self.lane.io, root, self.location.relative) catch |err|
+            return self.fail(openFailure(err), .open, err);
         defer directory.close(self.lane.io);
         var iterator = directory.iterate();
         var visited: usize = 0;
         var bytes: usize = 0;
-        while (iterator.next(self.lane.io) catch {
-            self.state = .failed;
-            return .completed;
-        }) |entry| {
+        while (iterator.next(self.lane.io) catch |err| return self.fail(.failed, .list, err)) |entry| {
             if (self.cancelled.load(.acquire)) {
                 self.state = .failed;
                 return .completed;
@@ -530,10 +524,7 @@ const Job = struct {
                 break;
             }
             if ((entry.kind != .file and entry.kind != .directory) or !validWorkspacePath(entry.name, false) or std.mem.indexOfScalar(u8, entry.name, '/') != null) continue;
-            const name = self.lane.allocator.dupe(u8, entry.name) catch {
-                self.state = .failed;
-                return .completed;
-            };
+            const name = self.lane.allocator.dupe(u8, entry.name) catch |err| return self.fail(.failed, .allocate, err);
             self.entries[self.entry_count] = .{ .name = name, .kind = if (entry.kind == .directory) .directory else .file };
             self.entry_count += 1;
             bytes += name.len;
@@ -704,6 +695,7 @@ pub const Lane = struct {
                 .entries = job.entries[0..job.entry_count],
                 .completion_id = job.completion_id,
                 .state = job.state,
+                .failure = job.failure,
                 .content = job.content,
                 .image_info = job.image_info,
                 .truncated = job.truncated,

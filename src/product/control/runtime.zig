@@ -20550,8 +20550,10 @@ test "Runtime stores credential-safe file change diffs outside task history" {
         root_storage[0..root_len],
     );
     defer store.deinit();
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
     var control = try testRuntimeWith(.{
         .file_change_store = .{ .file_store = &store },
+        .log_sink = records.sink(),
     });
     defer control.deinit();
 
@@ -20716,6 +20718,10 @@ test "Runtime stores credential-safe file change diffs outside task history" {
     }
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
     try std.testing.expectEqual(FileChangeDiffReason.not_recorded, capture.unavailable.?);
+    // Only the stored change that could not be read is a failure; a missing
+    // one and one no longer recorded are what the view says they are.
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "diff", .stage = "read", .state = "corrupt", .@"error" = "BlobMismatch", .origin = "unknown", .completion_id = 11, .task_id = 3 });
 }
 
 test "Runtime re-scrubs file change diffs with credentials learned after write" {
@@ -21293,6 +21299,34 @@ test "file preview opens the trusted generated MP4 reference and rejects malform
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.missing, capture.state);
     try std.testing.expect(!control.hasFilePreviews());
+}
+
+test "file preview records a Workspace root it cannot open, and not a file that is gone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "preview root" });
+    defer std.testing.allocator.free(root);
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try testImagePreviewRuntime(control, root);
+    defer control.deinit();
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    control.log_sink = records.sink();
+    const target: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "notes.txt") };
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(1, target));
+    var capture: PreviewTestCapture = .{};
+    try capture.wait(control);
+    try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
+    try tmp.dir.createDir(std.testing.io, "preview root", .default_dir);
+    capture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(2, target));
+    try capture.wait(control);
+    try std.testing.expectEqual(FilePreviewState.missing, capture.state);
+
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "preview", .stage = "open_root", .state = "restricted", .@"error" = "FileNotFound", .origin = "environment", .completion_id = 1, .task_id = 3, .workspace_id = 2, .path = .{ .bytes = "notes.txt".len, .non_ascii = false, .spaces = false, .location = "workspace", .over_limit = false } });
 }
 
 test "file preview delivers nothing when the same target resolves to another file at completion" {
