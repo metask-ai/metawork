@@ -102,6 +102,7 @@ import {
   type PendingUi,
   type PermissionHistory,
   type PermissionChoice,
+  type PermissionOnceOnly,
   type CatalogRefreshResult,
   type CompactView,
   type RunInputView,
@@ -306,10 +307,14 @@ const permissionCallbackOutcomes = [
 ] as const;
 const permissionChoices = [
   "deny_once",
-  "deny_session",
   "allow_once",
   "allow_session",
 ] as const satisfies readonly PermissionChoice[];
+const permissionOnceOnly = [
+  "reviewer_denied",
+  "hidden_content",
+  "runs_code",
+] as const satisfies readonly PermissionOnceOnly[];
 const permissionInteractions = ["interactive", "noninteractive"] as const;
 const maxCommentarySegmentsPerRun = 256;
 const accountStates = [
@@ -4413,6 +4418,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       "canonicalArgumentsDigest",
       "candidate",
       "remember",
+      "onceOnly",
       "reason",
       "unattendedDeadlineUnixMs",
     ]);
@@ -4421,12 +4427,10 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       `${path}.availableChoices`,
       (choice, choicePath) => enumValue(choice, choicePath, permissionChoices),
     );
+    const rememberedAllow = availableChoices.includes("allow_session");
     if (
       "previousPolicy" in item &&
-      (item.previousPolicy !== true ||
-        availableChoices.some(
-          (choice) => choice === "allow_session" || choice === "deny_session",
-        ))
+      (item.previousPolicy !== true || rememberedAllow)
     )
       fail(
         path,
@@ -4485,19 +4489,36 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       item.toolNamespace,
       item.tool,
     );
-    const sessionChoices = availableChoices.filter(
-      (choice) => choice === "allow_session" || choice === "deny_session",
-    );
-    if (candidate === null && remember === null && sessionChoices.length > 0)
+    if (candidate === null && remember === null && rememberedAllow)
       fail(
         `${path}.availableChoices`,
         "Session choices require a permission candidate",
       );
-    if (remember !== null && sessionChoices.length !== 2)
+    if (remember !== null && !rememberedAllow)
       fail(
         `${path}.availableChoices`,
-        "a remembered scope offers both Session choices",
+        "a remembered scope offers the Session choice",
       );
+    const onceOnly =
+      item.onceOnly === null
+        ? null
+        : enumValue(item.onceOnly, `${path}.onceOnly`, permissionOnceOnly);
+    if (
+      onceOnly !== null &&
+      (rememberedAllow ||
+        remember !== null ||
+        "previousPolicy" in item ||
+        !availableChoices.includes("allow_once"))
+    )
+      fail(
+        `${path}.onceOnly`,
+        "only a card that allows once and offers nothing to remember says why",
+      );
+    if (
+      onceOnly === "runs_code" &&
+      (item.toolNamespace !== "builtin" || item.tool !== "Bash")
+    )
+      fail(`${path}.onceOnly`, "runs_code belongs to built-in Bash");
     const reason = decodePermissionReason(item.reason, `${path}.reason`);
     return {
       presentation: decodePermissionPresentation(
@@ -4533,6 +4554,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       ),
       candidate,
       remember,
+      onceOnly,
       reason,
       unattendedDeadlineUnixMs:
         item.unattendedDeadlineUnixMs === null

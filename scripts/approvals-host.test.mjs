@@ -162,6 +162,7 @@ function permissionRequest(requestId = "11") {
     canonicalArgumentsDigest: "digest",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };

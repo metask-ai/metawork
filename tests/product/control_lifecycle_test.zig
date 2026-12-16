@@ -1252,8 +1252,9 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
             1 => "mcp",
             else => "host",
         };
+        // A Host tool MetaWork still asks about: GenerateImage is routine.
         if (case == 2) {
-            fake_core.permission_tool_name = "GenerateImage";
+            fake_core.permission_tool_name = "GenerateVideo";
             fake_core.permission_session_choices = false;
         }
         fake_core.setNextPlan(.ui_wait);
@@ -1656,7 +1657,7 @@ test "Task permission review submits only a once-only allow and sanitizes review
 }
 
 test "the reviewer never denies: a step it would refuse goes to a person with its reason, who may allow it once but not for the Task" {
-    const Answer = enum { allow_once, deny_session };
+    const Answer = enum { allow_once, deny_once };
     for ([_]product_task.testing.state_module.PermissionInteraction{ .interactive, .noninteractive }) |interaction| for (std.enums.values(Answer)) |answer| {
         var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.review_finished" };
         var configuration = productControlConfiguration();
@@ -1671,10 +1672,10 @@ test "the reviewer never denies: a step it would refuse goes to a person with it
         task.durable.permission_interaction = interaction;
         const run_id = run.id;
         const request_id = task.runtime.pending_ui_request_id;
-        // Without a review the card offers to remember either answer.
+        // Without a review the card offers to remember the allow.
         var output: [512 * 1024]u8 = undefined;
         var view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
-        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
         var preparation = try scenario.prepare();
         defer preparation.deinit();
         var commit = ReviewCommit{};
@@ -1683,25 +1684,26 @@ test "the reviewer never denies: a step it would refuse goes to a person with it
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
         try std.testing.expectEqual(request_id, task.runtime.pending_ui_request_id);
-        // The card shows at once, with the reviewer's reason, and offers no
-        // remembered allow; a remembered denial stays.
+        // The card shows at once, with the reviewer's reason, and offers
+        // nothing to remember.
         try waitControlSnapshot(&scenario.control, "\"permissionReviewExplanation\":{\"cause\":\"reviewer_concern\",\"reason\":\"Sends *** data out.\"}");
         view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
         try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewState\":\"needs_user\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"onceOnly\":\"reviewer_denied\"") != null);
         try std.testing.expectEqual(@as(usize, 0), uiAnsweredCallbacks());
         // The same judgement refuses a remembered allow, however it arrives.
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
         try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = switch (answer) {
             .allow_once => .allow_once,
-            .deny_session => .deny_session,
+            .deny_once => .deny_once,
         } });
         const record = &task.durable.ui_history[0].?;
         try std.testing.expectEqual(.user, record.answered_by.?);
         try std.testing.expectEqual(@as(task_state.UiRecordState, switch (answer) {
             .allow_once => .allowed_once,
-            .deny_session => .denied_session,
+            .deny_once => .denied,
         }), record.state);
         try std.testing.expect(record.reviewReason() == null);
         // The audit keeps the reviewer's verdict; the person's answer is
@@ -1711,7 +1713,7 @@ test "the reviewer never denies: a step it would refuse goes to a person with it
         try std.testing.expectEqual(.reviewer_concern, review.cause.?);
         try std.testing.expectEqualStrings("Sends *** data out.", review.reasonText().?);
         try std.testing.expectEqual(@as(u32, 0), run.permission_auto_allowed);
-        try std.testing.expectEqual(@as(usize, if (answer == .deny_session) 1 else 0), task.durable.permission_grants.items.items.len);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.permission_grants.items.items.len);
         // Product's own history accepts it (the shared fixture's shape is
         // checked where a clock times the review).
         var scratch = try scenario.control.buildTaskStateWire();
@@ -1904,15 +1906,15 @@ test "a person answering while the reviewer holds the request supersedes the rev
 }
 
 test "a card offers to remember an allow only when it can state everything that allow lets through" {
-    const Case = struct { command: []const u8, allow: bool };
+    const Case = struct { command: []const u8, allow: bool, once_only: []const u8 = "null" };
     for ([_]Case{
         .{ .command = "{\"command\":\"git status\"}", .allow = true },
         // The same text runs whatever build.py becomes.
-        .{ .command = "{\"command\":\"python build.py\"}", .allow = false },
-        .{ .command = "{\"command\":\"git pull && npm ci\"}", .allow = false },
-        .{ .command = "{\"command\":\".\\\\deploy.ps1\"}", .allow = false },
+        .{ .command = "{\"command\":\"python build.py\"}", .allow = false, .once_only = "\"runs_code\"" },
+        .{ .command = "{\"command\":\"git pull && npm ci\"}", .allow = false, .once_only = "\"runs_code\"" },
+        .{ .command = "{\"command\":\".\\\\deploy.ps1\"}", .allow = false, .once_only = "\"runs_code\"" },
         // A credential the card hides.
-        .{ .command = "{\"command\":\"echo fixture-secret\"}", .allow = false },
+        .{ .command = "{\"command\":\"echo fixture-secret\"}", .allow = false, .once_only = "\"hidden_content\"" },
     }) |case| {
         const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .arguments_json = case.command });
         defer scenario.deinit();
@@ -1922,14 +1924,18 @@ test "a card offers to remember an allow only when it can state everything that 
         var output: [512 * 1024]u8 = undefined;
         const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
         try std.testing.expect(std.mem.indexOf(u8, view, if (case.allow)
-            "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"]"
+            "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]"
         else
-            "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+            "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        // The card says why it allows only once.
+        var once_only: [64]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, view, try std.fmt.bufPrint(&once_only, "\"onceOnly\":{s}", .{case.once_only})) != null);
         if (case.allow) continue;
         // The same judgement refuses an allow the card never offered.
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
-        // A remembered denial only narrows: still offered and accepted.
+        // No card offers a remembered denial; one that still arrives is
+        // accepted, as it only narrows.
         try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .deny_session });
         try std.testing.expectEqual(task_state.PermissionGrant.Effect.deny, task.durable.permission_grants.items.items[0].effect);
     }
@@ -2301,10 +2307,11 @@ test "a remembered allow refused by the card is refused when answered, for a cre
         const request_id = task.runtime.pending_ui_request_id;
         var output: [512 * 1024]u8 = undefined;
         const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
-        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"onceOnly\":\"hidden_content\"") != null);
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
-        // A remembered denial is still offered and accepted.
+        // A remembered denial is no longer offered, and still accepted.
         try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .deny_session });
     }
 }
@@ -2384,6 +2391,8 @@ fn waitPermissionAnswers(control: *product_control.Runtime, count: usize) !void 
 }
 
 test "a remembered answer stays with the Task: Core answers once and the next identical request needs no card" {
+    // A remembered denial is what a card offered before it stopped doing so:
+    // it still answers the next identical request.
     for ([_]product_control.PermissionChoice{ .allow_session, .deny_session }) |choice| {
         var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
         var configuration = productControlConfiguration();
@@ -2510,6 +2519,44 @@ test "a routine read is answered at adoption with no card and no record" {
     try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_asks);
 }
 
+test "MetaWork's routine tools are answered at adoption in manual and automatic review: no card, no record, no review" {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "DeliverFile", "LoadOfficeDependencies", "GenerateImage" }) |name| {
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+        var transport: ReviewerTransport = .{};
+        var configuration = productControlConfiguration();
+        // Answers the history does not record are logged at debug.
+        var sink = records.sink();
+        sink.include_debug = true;
+        configuration.log_sink = sink;
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, mode, "\"currentRunPhase\"", .{ .tool_name = name, .tool_namespace = "host", .arguments_json = "{\"path\":\"report.pdf\"}" });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try waitPermissionAnswers(&scenario.control, 1);
+        try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+        try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_asks);
+        try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
+        try records.expect(0, .@"permission.answered", .debug, .{ .answered_by = "policy", .choice = "allow_once", .tool_namespace = "host", .policy_basis = "routine_host_tool" });
+    };
+}
+
+test "GenerateVideo, and a same-named tool outside the Host, still go to a person" {
+    for ([_]struct { namespace: []const u8, name: []const u8 }{
+        .{ .namespace = "host", .name = "GenerateVideo" },
+        .{ .namespace = "mcp", .name = "GenerateImage" },
+        .{ .namespace = "builtin", .name = "DeliverFile" },
+    }) |case| {
+        const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .tool_name = case.name, .tool_namespace = case.namespace });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try std.testing.expect(task.runtime.pending_ui_request_id != 0);
+        try std.testing.expectEqual(@as(?fixture.sdk.protocol.PermissionChoice, null), lastPermissionAnswer());
+        try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .deny_once });
+    }
+}
+
 test "a sensitive read goes to a person with its place, and a remembered location answers the next read" {
     const arguments = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
     const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = arguments });
@@ -2523,7 +2570,7 @@ test "a sensitive read goes to a person with its place, and a remembered locatio
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"remember\":{\"kind\":\"sensitive_read\",\"place\":\"ssh\"") != null);
     // MetaWork offers its own scope; Core is answered once.
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\",\"deny_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
     try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session });
     try waitPermissionAnswers(&scenario.control, 2);
     try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
@@ -7807,6 +7854,28 @@ test "Product ownership: what a scheduled trigger answers and records for each l
         }
         try std.testing.expectEqualStrings(row.health, @tagName(item.health));
     }
+}
+
+test "an unattended Run's routine MetaWork tool runs at once: nobody is waited on" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.permission_tool_namespace = "host";
+    fake_core.permission_tool_name = "GenerateImage";
+    fake_core.permission_arguments_json = "{\"prompt\":\"a forest\"}";
+    const task_id = try scenario.runNow(.manual);
+    const task = scenario.control.testTask(task_id).?;
+    try waitPermissionAnswers(&scenario.control, 1);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    const run = task_state.findRun(task.durable.runs, task.runtime.active_run_id).?;
+    try std.testing.expectEqual(task_state.PermissionInteraction.noninteractive, run.permission_interaction);
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expectEqual(@as(?u64, null), scenario.clock.armed_at);
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(usize, 0), scenario.approvals_announced);
+    try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
 }
 
 test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {
@@ -16468,11 +16537,12 @@ test "MCP applying between a pass's facts and its restore reaches Task as MCP's 
     try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, policy.dispose(.queued_restore, policy.admissionError(error.McpRestoreBusy)).wait.?);
 }
 
-test "image permission review carries Host cost facts without trusting a same-named tool" {
+test "video permission review carries Host cost facts without trusting a same-named tool" {
+    // GenerateImage is routine and never reviewed; GenerateVideo still is.
     const cases = .{
-        .{ "host", "GenerateImage", true },
-        .{ "builtin", "GenerateImage", false },
-        .{ "mcp", "GenerateImage", false },
+        .{ "host", "GenerateVideo", true },
+        .{ "builtin", "GenerateVideo", false },
+        .{ "mcp", "GenerateVideo", false },
         .{ "host", "OtherTool", false },
     };
     inline for (cases) |case| {
@@ -16501,8 +16571,8 @@ test "image permission review carries Host cost facts without trusting a same-na
         var prepared = (try control.task_runtime.preparePermissionReview(task_id, product_control.TestSupport.taskPermissionReviewText(&control))).?;
         defer prepared.deinit();
         try std.testing.expectEqualStrings(case[1], prepared.input.request.tool_name);
-        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "may be charged") != null);
-        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "do not automatically retry") != null);
+        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "be charged") != null);
+        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "Do not automatically submit another generation") != null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.host.constraints, "Never create Session grants") != null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.request.arguments_json, image.secret) == null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.user_intent, image.secret) == null);

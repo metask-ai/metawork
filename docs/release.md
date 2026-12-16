@@ -104,7 +104,7 @@ NATIVE_SDK_UPDATES_FEED_URL=http://127.0.0.1:9/{channel}/{target}/native-update.
 
 - **CI：** `scripts/ci/windows-identity-retire.ps1`、`windows-migration.ps1` 和 `windows-update-acceptance.ps1` 在脚本开头设置它，子进程和启动器拉起的 App 都继承；验收脚本指向本机的测试 feed 服务。`windows-identity-retire.ps1` 另在 hosts 里挡住 `downloads.metask-ai.com`（在取得 0.3.7、0.3.8 安装包之后），并要求正式版构建首次启动后的日志出现 `update.state` 的 `state=error`、`error=network`；出现 `up_to_date`、`available` 或校验类错误即失败，说明请求到达了真实的 feed。`scripts/ci-feed-isolation.test.mjs` 钉住这些。
 - **Windows 实机：** 在终端里设好变量，再从同一个终端启动 `<安装目录>\metawork.exe`。
-- **macOS 实机：** 不要用 `open`，LaunchServices 不带终端的环境变量；设好变量后直接运行 `/Applications/MetaWork.app/Contents/MacOS/metawork`。
+- **macOS 实机：** 经 LaunchServices 启动：`open -n --env "NATIVE_SDK_UPDATES_FEED_URL=<地址>" <App 路径>`。SDK 装好新版本后用 `open` 重新打开 App，那一次不带 `--env`，所以先在已登录用户的「终端」里 `launchctl setenv NATIVE_SDK_UPDATES_FEED_URL <地址>`，之后这个会话里打开的 App 都继承它，测完 `launchctl unsetenv`。不要从终端直接运行 `Contents/MacOS/metawork`：这时终端是责任进程，没有「App 管理」权限的终端写不进 App 包，SDK 会把用户可写的安装当成要管理员授权（见 [E-MAC-UPDATE-T2-20261216](validation.md#e-mac-update-t2-20261216)）。
 - 实机上不用 hosts 封锁：下载主机同时托管 Office Python 组件，整站挡掉会让组件检查也失败。
 
 ## Office Python 组件

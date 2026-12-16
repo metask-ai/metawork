@@ -12,26 +12,28 @@
 //!      directory (MetaWork's own data, less the automatic Workspaces kept
 //!      there) is denied, by the path as spelled or as the OS resolves it.
 //!   2. Remembered denials of this Task, in every mode.
-//!   3. Reads (Read, Grep, Glob, ViewImage, ReadOffice), in every mode: a
+//!   3. MetaWork's own routine tools (`routine_host_tools`), in every mode:
+//!      allowed. GenerateVideo and ManageMcp's add and remove still ask.
+//!   4. Reads (Read, Grep, Glob, ViewImage, ReadOffice), in every mode: a
 //!      target MetaWork cannot verify goes to a person; a target in a
 //!      sensitive place (or a search reaching one) is allowed by a remembered
 //!      allow for that path or goes to a person; any other read is allowed.
-//!   4. Fetches: allowed in full access; a URL MetaWork and curl might read
+//!   5. Fetches: allowed in full access; a URL MetaWork and curl might read
 //!      differently goes to a person; a host the user wrote in this Task, or
 //!      one this Task remembered, is allowed; others go to the reviewer or a
 //!      person, who may remember the host for the Task.
-//!   5. Full access: what still asks is Core's own safety ceiling or a
+//!   6. Full access: what still asks is Core's own safety ceiling or a
 //!      command naming a sensitive place, and both stay a person's call.
-//!   6. MCP tools, by what their server's last complete listing declared: a
+//!   7. MCP tools, by what their server's last complete listing declared: a
 //!      tool declared read-only, and declared not destructive or not at all,
 //!      is allowed when AgentCore asked by its own mode and the arguments
 //!      name no sensitive place; one declared destructive is hard to undo.
 //!      Anything else asks as before.
-//!   7. Hard to undo, or a write whose file cannot be keyed: never answered
+//!   8. Hard to undo, or a write whose file cannot be keyed: never answered
 //!      from a remembered allow; one a server declared destructive is not
 //!      remembered either.
-//!   8. Remembered allows of this Task.
-//!   9. Otherwise a person (or the reviewer) decides; a command naming a
+//!   9. Remembered allows of this Task.
+//!  10. Otherwise a person (or the reviewer) decides; a command naming a
 //!      sensitive place always goes to a person.
 
 const std = @import("std");
@@ -253,6 +255,8 @@ pub const Source = union(enum) {
     /// A read that reaches no sensitive place, a fetch in full access, or
     /// ManageMcp's list, which reads only what the MCP page shows.
     routine,
+    /// One of MetaWork's own routine tools (`routine_host_tools`).
+    routine_host_tool,
     /// A fetch of a host the user wrote in this Task.
     user_named_host,
     /// An MCP tool its server declared read-only.
@@ -293,11 +297,31 @@ pub const Outcome = union(enum) {
     ask: Ask,
 };
 
+/// MetaWork's own tools whose effect is routine, allowed in every mode once
+/// no denial applies, with nobody asked:
+/// - DeliverFile hands the person a file the Task already holds;
+/// - LoadOfficeDependencies only reports the Office component's state, and
+///   never starts a download;
+/// - GenerateImage writes a new file into the Workspace, which a Task writes
+///   to without asking in manual approval too, and spends the credit the
+///   person asked it to spend.
+/// GenerateVideo costs far more and runs far longer, and still asks; so do
+/// ManageMcp's add and remove. Only the Host namespace's tools are these: a
+/// same-named MCP or built-in tool is not (as in `hostToolPermissionContext`).
+pub const routine_host_tools = [_][]const u8{ "DeliverFile", "LoadOfficeDependencies", "GenerateImage" };
+
+fn routineHostTool(request: Request) bool {
+    if (request.tool_namespace != .host) return false;
+    for (routine_host_tools) |name| if (std.mem.eql(u8, request.tool_name, name)) return true;
+    return false;
+}
+
 pub fn decide(request: Request, facts: Facts) Outcome {
     for ([_]?[]const u8{ request.write_target_key, request.write_final_key }) |candidate| {
         if (candidate) |key| if (protected(key, facts)) return .{ .deny = .hard_limit };
     }
     for (facts.grants) |grant| if (grant.effect == .deny and matches(grant, request)) return .{ .deny = .{ .grant = grant.id } };
+    if (routineHostTool(request)) return .{ .allow = .routine_host_tool };
     if (request.read) |read| return decideRead(read, facts);
     if (request.scheduled_tasks) |call| {
         // A scheduled run never makes or changes a scheduled task: that
@@ -567,6 +591,33 @@ fn testRequest(name: []const u8, digest: []const u8) Request {
 
 fn testGrant(id: u64, effect: Effect, kind: GrantKind, name: []const u8, key: []const u8) Grant {
     return .{ .id = id, .effect = effect, .kind = kind, .tool_namespace = .builtin, .tool_name = name, .tool_binding = "", .key = key };
+}
+
+test "MetaWork's routine tools run unasked in every mode, after any denial; costlier and same-named tools still ask" {
+    for ([_]Mode{ .approval_required, .full_access }) |mode| for (routine_host_tools) |name| {
+        var request = testRequest(name, "d1");
+        request.tool_namespace = .host;
+        // Even a request Core marks hard to undo: the rule is the tool's.
+        for ([_]bool{ false, true }) |hard_to_undo| {
+            request.hard_to_undo = hard_to_undo;
+            try testing.expectEqual(Outcome{ .allow = .routine_host_tool }, decide(request, .{ .mode = mode }));
+        }
+        request.hard_to_undo = false;
+        // A denial remembered for this call comes first.
+        var grants = [_]Grant{testGrant(3, .deny, .exact_call, name, "d1")};
+        grants[0].tool_namespace = .host;
+        try testing.expectEqual(Outcome{ .deny = .{ .grant = 3 } }, decide(request, .{ .mode = mode, .grants = &grants }));
+        // A same-named built-in or MCP tool is not MetaWork's.
+        for ([_]agent.PermissionToolNamespace{ .builtin, .mcp }) |namespace| {
+            request.tool_namespace = namespace;
+            try testing.expect(decide(request, .{ .mode = mode }) == .ask);
+        }
+    };
+    for ([_][]const u8{ "GenerateVideo", "SomethingElse" }) |name| {
+        var request = testRequest(name, "d1");
+        request.tool_namespace = .host;
+        try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required }));
+    }
 }
 
 test "a remembered allow answers only the same tool with the same arguments" {

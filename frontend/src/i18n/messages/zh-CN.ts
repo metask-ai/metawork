@@ -1805,6 +1805,14 @@ export const zhCN: Record<MessageId, string> = {
   "approval.command_effects": "系统未验证这条命令的完整影响。",
   "approval.command_unavailable":
     "暂时无法显示命令，请展开「请求信息」核对参数。",
+  "approval.command_expand": "显示完整命令",
+  "approval.command_collapse": "收起命令",
+  "approval.once_only.runs_code":
+    "这条命令会执行脚本或文件里的代码，只能允许一次。",
+  "approval.once_only.reviewer_denied":
+    "自动审核判断这一步不该执行，只能由你决定这一次。",
+  "approval.once_only.hidden_content":
+    "卡片无法完整显示这次请求的内容，只能允许一次。",
   "approval.full_request": "请求信息",
   "approval.hide_request": "收起请求信息",
   "approval.handoff.rejection_limit":
@@ -1829,7 +1837,6 @@ export const zhCN: Record<MessageId, string> = {
   "approval.deny": "拒绝",
   "approval.allow_once": "允许一次",
   "approval.allow_session": "始终允许",
-  "approval.deny_session": "始终拒绝",
   "approval.scope_session_available": "仅限当前任务中的相同操作。",
   "approval.scope_command_session":
     "仅限当前任务中命令和 Agent 说明都相同的操作。",

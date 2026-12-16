@@ -1155,6 +1155,15 @@ pub const OwnedFileReaders = struct {
 pub const OwnedFileDelivery = struct {
     input: agent.FileDeliveryInput,
     release_fn: *const fn (*anyopaque) void,
+    /// The error behind the last failed inspection, for the owner's log
+    /// record. The inspection result itself crosses the execution link and
+    /// names only the kind of failure.
+    last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
+
+    pub fn lastError(self: *const OwnedFileDelivery) ?anyerror {
+        const read = self.last_error_fn orelse return null;
+        return read(self.input.context);
+    }
 
     pub fn deinit(self: *OwnedFileDelivery) void {
         self.release_fn(self.input.context);

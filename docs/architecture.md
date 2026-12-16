@@ -246,23 +246,24 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
 - AgentCore 只负责提问。是否放行由 Product 在主线程接住请求的那一点判断：判断函数是纯函数（`src/product/permission/decision.zig`），在登记、排序、通知、投影之前完成；能答的直接回答，答不了的交给审核或卡片。回答 AgentCore 时只用 `allow_once`/`deny_once`，不用 Core 的 Session grant，因为 Core 改规则或运行中切换模式时会把它们清掉。用户在卡片上选择「记住」时，记录的是 Product 自己的授权，存在历史库里，归 Task 所有。判断顺序如下，前面的先生效：
   1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；按字面路径和 OS 解析出的最终路径各查一次；
   2. 记住的拒绝；
-  3. 读取（Read、Grep、Glob，以及 MetaWork 自己的 ViewImage、ReadOffice），所有模式下都适用：
+  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：DeliverFile、LoadOfficeDependencies、GenerateImage，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中；
+  4. 读取（Read、Grep、Glob，以及 MetaWork 自己的 ViewImage、ReadOffice），所有模式下都适用：
      - 目标无法核对（UNC 或网络盘、设备前缀、`::$DATA` 以外的数据流、OS 拒绝解析的路径、解析出的最终路径无法规范化），交给人，不提供「记住」。本地路径经链接解析到网络共享（最终路径是 `\\?\UNC\…`）的同样算网络路径，除非 Workspace 本身就在那个共享上；
      - 目标在敏感位置里，或 Grep、Glob 的搜索根包含敏感位置：本 Task 为这个路径、这种访问方式记住过的就放行，否则交给人，不送审核；
      - 其余直接放行，不写审计记录。这与 AgentCore 原本对读取的处理一致；
-  4. WebFetch：
+  5. WebFetch：
      - 完全访问模式下放行，不写记录；
      - 主机解析不了，即 MetaWork 和 curl 可能读成不同主机的 URL，交给人，不提供「记住」；
      - 主机是用户在本 Task 消息里写过的，或是本 Task 记住的，就放行，并写审计记录；
      - 其余交给审核或卡片，卡片可以按主机记住，范围是本 Task；
-  5. 完全访问模式下，还会回调的只有两类：AgentCore 自身安全上限（Bash/Monitor 提到凭据库），以及命令里写到敏感位置的 Bash。两者在请求里分不出来，都留给人决定；
-  6. MCP 工具，按服务器最近一份列表的声明（Agent 的 connector 旁读 tools/list，见 [AgentCore 接入](agentcore-integration.md)）：声明了 `readOnlyHint: true`、`destructiveHint` 没写或为 `false` 的放行，不写审计记录，只记调试日志；放行还要求 AgentCore 是按模式询问的（请求里有会话选项；安全上限和显式规则发起的询问不由声明回答），且参数解码出的字符串没有写到敏感位置（命令行字面词，或落在敏感位置里或其上的绝对路径）。写到了的不可审核（`reviewable = false`，原因是 `sensitive_location`），参数解码不了或嵌套太深的也不可审核（没有原因，按无法核实交出）；任何模式都交给人，和命令行写到敏感位置一致。显式声明了 `destructiveHint: true` 的当作不可逆，交给审核或卡片，不提供「记住」，也不被记住的允许命中；没有声明、声明不合法、没观察到的，照旧往下判断；请求事实里定义指纹不是 64 位小写十六进制的，按没观察到处理。不下发 Core 的 allow 规则，因为规则只能空闲时更新，更新还会清掉会话授权。注解是服务器自己的声明，MetaWork 不核实；
-  7. `hard_to_undo` 的请求，以及目标文件无法规范化的写入：都不被记住的允许命中；
-  8. 记住的允许；
-  9. 以上都不适用的，交给审核或卡片；命令里写到敏感位置的 Bash 一律交给人，不送审核。
+  6. 完全访问模式下，还会回调的只有两类：AgentCore 自身安全上限（Bash/Monitor 提到凭据库），以及命令里写到敏感位置的 Bash。两者在请求里分不出来，都留给人决定；
+  7. MCP 工具，按服务器最近一份列表的声明（Agent 的 connector 旁读 tools/list，见 [AgentCore 接入](agentcore-integration.md)）：声明了 `readOnlyHint: true`、`destructiveHint` 没写或为 `false` 的放行，不写审计记录，只记调试日志；放行还要求 AgentCore 是按模式询问的（请求里有会话选项；安全上限和显式规则发起的询问不由声明回答），且参数解码出的字符串没有写到敏感位置（命令行字面词，或落在敏感位置里或其上的绝对路径）。写到了的不可审核（`reviewable = false`，原因是 `sensitive_location`），参数解码不了或嵌套太深的也不可审核（没有原因，按无法核实交出）；任何模式都交给人，和命令行写到敏感位置一致。显式声明了 `destructiveHint: true` 的当作不可逆，交给审核或卡片，不提供「记住」，也不被记住的允许命中；没有声明、声明不合法、没观察到的，照旧往下判断；请求事实里定义指纹不是 64 位小写十六进制的，按没观察到处理。不下发 Core 的 allow 规则，因为规则只能空闲时更新，更新还会清掉会话授权。注解是服务器自己的声明，MetaWork 不核实；
+  8. `hard_to_undo` 的请求，以及目标文件无法规范化的写入：都不被记住的允许命中；
+  9. 记住的允许；
+  10. 以上都不适用的，交给审核或卡片；命令里写到敏感位置的 Bash 一律交给人，不送审核。
   请求接住时 Task 若还不能送审核，之后才切到自动审批，送审核前会用同一个判断函数重新判一次：不能送审核的直接交给人；重新判断出错也交给人。
   授权目前只有 Task 范围：精确调用、同一文件、敏感位置里的同一路径和同一种访问方式（读这个文件；列出文件名的搜索，即 Glob；读内容的搜索，即 Grep）、同一主机（只限 WebFetch，不支持通配）。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
-  卡片只在能说清一条「直接允许」会放行什么时才提供它，判断归 Product（`rememberAllowAvailable`），卡片和回答校验用同一个判断，用的是卡片绘制时的同一个投影（Control 已知的全部凭据）：卡片要遮住任何部分的请求（工具名、原样参数、参数解码后的任何字符串、候选目标），参数解码不了的请求，以及会执行文件或命令自身文字里代码的 Bash 命令（Product 的程序表 `src/product/permission/command_programs.zig`），都只留「直接拒绝」。程序表只认命令的字面词，不是保护边界；
+  卡片只在能说清一条「直接允许」会放行什么时才提供它，判断归 Product（`judgeRememberAllow`），卡片和回答校验用同一个判断，用的是卡片绘制时的同一个投影（Control 已知的全部凭据）：卡片要遮住任何部分的请求（工具名、原样参数、参数解码后的任何字符串、候选目标），参数解码不了的请求，以及会执行文件或命令自身文字里代码的 Bash 命令（Product 的程序表 `src/product/permission/command_programs.zig`），都只能允许一次，卡片说明原因（参数解码不了的不说明）。程序表只认命令的字面词，不是保护边界；
 - 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，所有 Session 同一套：
   - 对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
   - 定时任务的 Session 也是这一套：Agent 不再区分交互方式，哪个 Run 没人看着是 Product 记在 Run 上的事实（见下一条）。
