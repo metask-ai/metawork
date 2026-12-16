@@ -199,7 +199,7 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 生图和生视频按创建 POST 的发送事实结算本轮额度。DNS、TCP 或 TLS 失败且尚未取得发送许可时，工具返回 `not_sent` 并归还额度。取得发送许可后丢失响应时，返回 `outcome_unknown` 并保留已用额度。执行进程通过媒体 RPC 接收相同的发送事实；RPC 已入队后失去回执也按结果未知处理。视频后续查询和下载沿用创建结果。
 
-`GenerateVideo` 只接收 `prompt`，每 Run 至多提交一次。Agent 通过冻结的 Metask target 提交 `model`、`input.prompt` 和 `parameters`，校验有界任务 ID，用同一 target 查询终态并从 `/content` 下载。查询遇到瞬时传输错误、HTTP 429 或 5xx 时在同一调用期限内退避重试，收到有效状态后恢复常规轮询间隔。永久错误、无效响应或任务 ID 不一致结束本地等待。每次请求读取当时有效的 Run 凭据副本。只接纳有界的 MP4 响应，使用 Application 的 Workspace 输出 effect 流式写入，提交后返回相对路径、MIME 与大小。Agent 按生图规则精确匹配当次保存回执与成功工具结果，以独立 sideband 将可信路径交给 Product。提交后 Stop 或超时只结束本地等待和下载，远端结果未知时报告 `outcome_unknown`，禁止重发创建请求。已知生成后的下载失败报告 `download_failed`，本地写入或发布失败报告 `output_failed`，无法确认的清理单独报告。响应附带的媒体 URL 不参与请求目标选择。
+`GenerateVideo` 只接收 `prompt`，每 Run 至多提交一次。Agent 通过冻结的 Metask target 提交 `model`、`input.prompt` 和 `parameters`，校验有界任务 ID，用同一 target 查询终态并从 `/content` 下载。查询遇到瞬时传输错误、HTTP 429 或 5xx 时在同一调用期限内退避重试，收到有效状态后恢复常规轮询间隔。永久错误、无效响应或任务 ID 不一致结束本地等待。每次请求读取当时有效的 Run 凭据副本。只接纳有界的 MP4 响应，使用 Application 的 Workspace 输出 effect 流式写入，提交后返回相对路径、MIME 与大小。Agent 按生图规则精确匹配当次保存回执与成功工具结果，以独立 sideband 将可信路径交给 Product。提交后 Stop 或超时只结束本地等待和下载，远端结果未知时报告 `outcome_unknown`，禁止重发创建请求。已知生成后，重新下载不会新建任务，也不再计费：遇到 HTTP 409、429、5xx 或传输错误（DNS、连接、TLS、读写）时，从查询的初始间隔起翻倍退避，最多再下载 3 次（默认等待 5、10、20 秒）。这些等待可被 Stop 或关闭取消，也受同一调用期限约束。其他状态码、内容类型或文件头不符时不再下载。重试用尽或不再下载时报告 `download_failed`，本地写入或发布失败报告 `output_failed`，无法确认的清理单独报告。响应附带的媒体 URL 不参与请求目标选择。
 
 图片 binding 可携带 Host 提供的独立凭据读取 capability，其 context 与 output 一样由 Host 持有到 Run quiescence。Agent 每次图片请求准备时复制到有界请求缓冲区，读取失败不使用初始 key；Agent 不查询 Account、Models 或 Product aggregate。授权、续期资格与旧副本退役由 [Product 架构](product-architecture.md)拥有。
 
@@ -213,7 +213,7 @@ Run 没有可用图片配置时仍可执行普通对话；若模型调用图片�
 
 旧工具集合 checkpoint 的迁移、真实服务与目标平台验收以[验证规范](validation.md#generateimage-工具集合迁移的恢复缺口)为准；不合法的 report 继续 fail closed，不以 SDK patch、checkpoint 改写或另一套旧工具 Runtime 绕过。
 
-图片执行 client 消费 Host 已解析的来源、target、model、credential 与输出能力。只有 Metask 来源的请求在顶层 JSON 传入 `"watermark": true`，请求服务商添加可见水印。正式输入只接受有界 HTTPS URL，拒绝 userinfo、query、fragment、控制字符及不安全结构，不在 Agent 复制 Models 的正式地址政策。隔离 fixture 入口只接受固定 loopback Images Generation 目标，不能借该入口访问正式服务。图片 codec、deadline、发送额度、固定并发槽和 owned buffer 预算由 Agent 统一约束，生产与缩小测试预算使用同一校验；working reservation 包含响应解析 scratch、解码图片与发送前预分配的结果，不增加等待队列或自动重发。请求发出但没有 saved receipt 时，即使服务拒绝、响应无效或落盘失败，也不能承诺未生成或未计费；工具说明须覆盖这些失败的禁止自动重试语义。
+图片执行 client 消费 Host 已解析的来源、target、model、credential 与输出能力。请求体只有 `model`、`prompt`、`n` 与 `response_format`，任何来源都不传 `watermark`；该字段是 Metask 网关的扩展，缺省为 `false`，即不开启服务商的可见水印。正式输入只接受有界 HTTPS URL，拒绝 userinfo、query、fragment、控制字符及不安全结构，不在 Agent 复制 Models 的正式地址政策。隔离 fixture 入口只接受固定 loopback Images Generation 目标，不能借该入口访问正式服务。图片 codec、deadline、发送额度、固定并发槽和 owned buffer 预算由 Agent 统一约束，生产与缩小测试预算使用同一校验；working reservation 包含响应解析 scratch、解码图片与发送前预分配的结果，不增加等待队列或自动重发。请求发出但没有 saved receipt 时，即使服务拒绝、响应无效或落盘失败，也不能承诺未生成或未计费；工具说明须覆盖这些失败的禁止自动重试语义。
 
 图片 output port 借用已识别格式及原始编码字节，Application 按实际格式生成扩展名；committed receipt 的 MIME 必须与该格式一致，不要求服务端统一返回 PNG，也不转码或在 callback 中等待 Native 主线程解码。此校验约束编码容器结构和像素尺寸，不替代后续查看图片时的完整像素解码。图片 output port 每次返回独立的 committed receipt 或有界分类失败，不通过任意 error 文本、共享错误槽或借用调用栈字符串传递文件事实。清理不完整的 attempted path 必须以 owned value 交付；即使取消同时发生，也不能丢弃该事实或把它当作 saved。输出取消只依赖共享取消 token，不要求 HTTP transport 提供文件 I/O 的唤醒。成功及失败 metadata 都必须装入发送前预留的结果容量，release 仍遵循原有 owned result 合同。
 

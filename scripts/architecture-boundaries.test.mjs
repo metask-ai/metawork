@@ -4909,7 +4909,16 @@ test("execution logging owners only emit classified failures, identifiers and me
     ],
     "agent.runtime_shutdown_failed": ["origin", "reason"],
     "app.timer_gap": ["observer", "gap_ms"],
-    "host_tool.failed": ["task_id", "run_id", "tool", "reason", "origin"],
+    "host_tool.failed": [
+      "task_id",
+      "run_id",
+      "tool",
+      "reason",
+      "origin",
+      "http_status",
+      "transport_error",
+      "attempts",
+    ],
   };
   const seen = new Set();
   for (const file of [

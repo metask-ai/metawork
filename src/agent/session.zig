@@ -3181,7 +3181,8 @@ pub const Session = struct {
         const allocation = runtime.allocator.create(VideoResultBuffer) catch return self.toolFailed(raw_run.?.run_id, @as(generate_video.Failure, .capacity));
         defer if (!transferred) runtime.allocator.destroy(allocation);
 
-        const outcome = self.performVideo(arguments);
+        var download: generate_video.DownloadEvidence = .{};
+        const outcome = self.performVideo(arguments, &download);
         const encoded = generate_video.result(allocation, outcome) catch {
             result_out.* = emptyOwnedBytes();
             return self.failHostCallback();
@@ -3193,7 +3194,31 @@ pub const Session = struct {
         }
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .saved) wire.HOST_OK else self.toolFailed(raw_run.?.run_id, outcome.failed);
+        return if (outcome == .saved) wire.HOST_OK else self.videoToolFailed(raw_run.?.run_id, outcome.failed, download);
+    }
+
+    /// Once a content request was made, the failure also names what the last
+    /// one got: its HTTP status or its transport error class, never its URL.
+    /// An error status from the gateway makes a download failure the
+    /// external service's.
+    fn videoToolFailed(self: *Session, run_id: u64, reason: generate_video.Failure, download: generate_video.DownloadEvidence) u32 {
+        if (download.attempts == 0) return self.toolFailed(run_id, reason);
+        const log = @import("metawork_log_contract");
+        const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
+        const tool = generate_video.name;
+        const answered = download.http_status != null and download.transport_error == null;
+        const origin: log.Origin = if (reason == .download_failed and answered) .external_service else reason.origin();
+        sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
+            .task_id = self.task_id,
+            .run_id = run_id,
+            .tool = log.literal(tool),
+            .reason = std.meta.activeTag(reason),
+            .origin = origin,
+            .http_status = download.http_status,
+            .transport_error = download.transport_error,
+            .attempts = download.attempts,
+        });
+        return wire.HOST_FAILED;
     }
 
     pub fn releaseVideoResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
@@ -3208,7 +3233,7 @@ pub const Session = struct {
         result_out.* = emptyOwnedBytes();
     }
 
-    fn performVideo(self: *Session, arguments: wire.BytesViewV1) VideoGenerationOutcome {
+    fn performVideo(self: *Session, arguments: wire.BytesViewV1, download: *generate_video.DownloadEvidence) VideoGenerationOutcome {
         if (arguments.len > generate_video.max_arguments_bytes) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
         const allocator = self.agent_runtime.allocator;
@@ -3245,7 +3270,7 @@ pub const Session = struct {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        return generate_video.perform(allocator, input, prompt, &call);
+        return generate_video.perform(allocator, input, prompt, &call, download);
     }
 
     const McpResultHeader = struct { allocation_len: usize };
