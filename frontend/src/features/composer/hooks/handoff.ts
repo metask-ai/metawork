@@ -308,7 +308,7 @@ export function useComposerHandoff(input: ComposerHandoffInput) {
     submission.forgetDraftSource();
     navigation.selectTaskWhenListed(id);
     navigation.showWorkbench();
-    void refreshSnapshot();
+    void refreshSnapshot().catch(() => undefined);
   }
   async function reconcileDraft() {
     if (!handoff || !handoff.pendingWorkspace || handoffRequest.current) return;

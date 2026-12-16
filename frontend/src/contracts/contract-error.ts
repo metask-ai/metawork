@@ -16,3 +16,22 @@ export class RendererBridgeContractError extends MetaWorkError {
     this.code = code;
   }
 }
+
+/** Only raised while decoding content of an identified, requested Task. */
+export class TaskDetailContractError extends RendererBridgeContractError {
+  readonly taskId: string;
+  readonly securityEpoch: string;
+  readonly revision: string;
+
+  constructor(
+    taskId: string,
+    securityEpoch: string,
+    revision: string,
+    diagnostic: string,
+  ) {
+    super("invalid_response", diagnostic);
+    this.taskId = taskId;
+    this.securityEpoch = securityEpoch;
+    this.revision = revision;
+  }
+}

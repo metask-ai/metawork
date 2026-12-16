@@ -214,7 +214,7 @@ export function useNavigation(input: NavigationInput) {
       dispatch({ type: "task.draft.opened", projectId });
       if (created) {
         pendingTaskSelection.current = created;
-        void refreshSnapshot();
+        void refreshSnapshot().catch(() => undefined);
       }
       window.requestAnimationFrame(() => composer.current?.focus());
     },

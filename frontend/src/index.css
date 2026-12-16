@@ -4664,6 +4664,15 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   background: var(--app-content-surface);
 }
 
+.task-load-failure {
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  color: var(--ui-content-muted);
+  text-align: center;
+}
+
 .skill-row-open {
   display: grid;
   min-width: 0;

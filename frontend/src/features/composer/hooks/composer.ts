@@ -42,10 +42,7 @@ import {
 } from "../../../stores/new-task-model-selection.ts";
 import { handoffDraftKey } from "../../../stores/handoff-drafts.ts";
 import { useStore } from "../../../stores/react/use-store.ts";
-import {
-  orderedProjects,
-  pendingInputContinuation,
-} from "../../../stores/selectors.ts";
+import { orderedProjects } from "../../../stores/selectors.ts";
 import { snapshotStore } from "../../../stores/snapshot.ts";
 import {
   workspaceConversationFile,
@@ -221,6 +218,7 @@ export function useComposer(input: ComposerInput) {
   const {
     generation: bridgeGeneration,
     unavailable: bridgeUnavailable,
+    isTaskIsolated,
     refresh: refreshSnapshot,
   } = useHostSession();
   const {
@@ -291,7 +289,8 @@ export function useComposer(input: ComposerInput) {
     readingAnchor: input.readingAnchor,
     retainHistory: input.retainHistory,
   });
-  const { localSubmissionCount, taskIdentityPending } = submission;
+  const { localSubmissionCount, taskIdentityPending, taskOperationInFlight } =
+    submission;
   // The inbox handoff in the new task's draft (hooks/handoff.ts).
   const handoffState = useComposerHandoff({
     snapshot,
@@ -304,14 +303,8 @@ export function useComposer(input: ComposerInput) {
     setNewTaskRequestedModel,
     navigation: input.navigation,
   });
-  const inputContinuation = pendingInputContinuation(activeTask);
   const taskCanCompose =
     newTaskDraftActive || Boolean(activeTask?.inputAcceptance.available);
-  const taskOperationInFlight = Boolean(
-    activeTask?.activeOperation ||
-    inputContinuation ||
-    activeTask?.inputSubmissions.some((input) => input.state === "waiting"),
-  );
   const taskDraftAction = {
     task: activeTask,
     allowed: taskCanCompose && !newTaskDraftActive && !bridgeUnavailable,
@@ -1073,6 +1066,7 @@ export function useComposer(input: ComposerInput) {
     const latest = snapshotStore.get();
     return Boolean(
       historyTaskId &&
+      !isTaskIsolated(historyTaskId) &&
       composerDraftScopeRef.current === composerDraftScope &&
       bridgeGenerationRef.current === bridgeGeneration &&
       latest?.securityEpoch === snapshot.securityEpoch &&
