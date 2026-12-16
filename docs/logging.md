@@ -339,6 +339,10 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 存储和凭据的写入只回报环境是否拒绝，所以这几步的 `error` 为空，`origin` 是 `environment` 或 `unknown`；编码出错时记 Zig 错误名，`origin=internal`。
   - 不记：用户输入没通过校验、存储在请求前就已阻塞（变为阻塞时已由 `storage.health_changed` 记过），以及授权、刷新这类 MCP 自己发起的变更（它们有自己的结果记录）。
   - HTTP 草稿探测的应答编码失败、验证后添加的结果编码失败，由 Bridge 记 `bridge.command_failed`。
+- Task 的命令（运行、切换审批模式、切换模型、手动压缩、恢复会话）被拒、原因是真失败时，Product Control 记一次 `task.command_rejected`：`command`、界面得到的 `reason`、`error`、`origin`、`task_id`。
+  - 记：运行的 `binding_unavailable`、`mcp_update_failed`、`capacity_reached`；审批模式的 `unavailable`、`revision_exhausted`、`review_exhausted`；切换模型的 `persistence_failed`、`capacity_reached`；压缩的 `capacity_reached` 和 Session 关闭失败、执行不可用造成的 `binding_unavailable`；恢复会话的 `session_close_failed`、`capacity_reached`。
+  - 不记：状态已变、正忙、已关闭、Workspace 或目录的状态、用户输入，以及存储在请求前就已不可用。
+  - 命令的原因只由 Product Control 决定（`task_rejection.zig`），Bridge 只编码；没有原因的错误由 Bridge 当作命令失败返回，由 `bridge.command_failed` 记，Product 不再记第二次。`task.create_rejected` 也照此只记有原因的拒绝。
 - §7.2 的启动结果由单实例仲裁记录。§12 中反馈附带的日志与 §13 的读取脚本已实现；"打开日志文件夹"与"导出诊断包"、§6 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。
