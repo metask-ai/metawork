@@ -4,11 +4,15 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type RefObject,
 } from "react";
 import type {
   DeliveredOutputView,
   FileDescription,
+  FileReferenceView,
+  FileTarget,
+  TaskView,
 } from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
@@ -16,11 +20,17 @@ import {
   useOpenFileMenu,
   type MenuFile,
 } from "../../components/FileMenu.tsx";
-import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
+import { FileTypeIcon, fileCategory } from "../../components/FileTypeIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import { formatInteger } from "../../i18n/formatters.ts";
+import { formatFileSize, formatInteger } from "../../i18n/formatters.ts";
 import { fileName } from "./FileCard.tsx";
+import {
+  allFiles,
+  OutputFilters,
+  type OutputCategory,
+  type OutputFilter,
+} from "./OutputFilters.tsx";
 import {
   menuFile,
   type FileDescriber,
@@ -33,14 +43,143 @@ type OutputPreview = (
   taskId: string,
   path: string,
   opener: HTMLButtonElement,
+  videoTarget?: Extract<FileTarget, { kind: "output" }>,
 ) => void;
 type Output = DeliveredOutputView & { runId: string };
+type GeneratedItem = { runId: string; reference: FileReferenceView };
 
 const none: ReadonlyMap<string, FileDescription> = new Map();
 
-/// The rows the file preview shows anything for, by what the Host says each
-/// file holds now. Until it has answered, and for a file it does not preview,
-/// a row is not a preview button, so clicking it does nothing.
+function OutputName({ name, detail }: { name: string; detail?: string }) {
+  const dot = name.lastIndexOf(".");
+  return (
+    <span className="run-output-copy">
+      <span className="run-output-name" dir="auto">
+        <span>{dot > 0 ? name.slice(0, dot) : name}</span>
+        {dot > 0 && <span>{name.slice(dot)}</span>}
+      </span>
+      {detail && (
+        <span className="run-output-meta" aria-hidden="true">
+          {detail}
+        </span>
+      )}
+    </span>
+  );
+}
+
+// Keep the latest generated reference for each path outside the delivery list.
+export function otherGeneratedMedia(task: TaskView) {
+  const delivered = new Set(
+    task.conversationOutputs
+      ?.filter((o) => !o.redacted)
+      .map((o) => o.displayPath),
+  );
+  const media = new Map<string, GeneratedItem>();
+  for (const run of task.runs) {
+    for (const reference of run.fileReferences?.media ?? []) {
+      const path = reference.displayPath;
+      if (
+        (reference.generatedImage || reference.generatedVideo) &&
+        path &&
+        !delivered.has(path)
+      )
+        media.set(path, { runId: run.id, reference });
+    }
+  }
+  return [...media.values()];
+}
+
+function GeneratedMedia({
+  taskId,
+  items,
+  disabled,
+  load,
+  describe,
+  onOpen,
+}: {
+  taskId: string;
+  items: GeneratedItem[];
+  disabled: boolean;
+  load: FilePreviewLoader;
+  describe?: FileDescriber;
+  onOpen: (
+    taskId: string,
+    runId: string,
+    reference: FileReferenceView,
+    opener: HTMLButtonElement,
+  ) => void;
+}) {
+  const { t } = useI18n();
+  function section(title: string, group: GeneratedItem[]) {
+    if (!group.length) return null;
+    return (
+      <section className="panel-generated-media">
+        <h3>{title}</h3>
+        <ul className="run-outputs-list">
+          {group.map(({ runId, reference }) => {
+            const target = {
+              kind: "reference" as const,
+              taskId,
+              runId,
+              fileReferenceId: reference.id,
+            };
+            const open = (opener: HTMLButtonElement) =>
+              onOpen(taskId, runId, reference, opener);
+            const thumbnail = {
+              target,
+              displayPath: reference.displayPath,
+              load,
+              describe,
+              onOpen: open,
+            };
+            return (
+              <li
+                className="run-output run-output-card-media"
+                key={JSON.stringify(target)}
+                data-kind={reference.generatedVideo ? "video" : "image"}
+              >
+                <div className="run-output-media">
+                  {reference.generatedVideo ? (
+                    !disabled && <ReplyVideo thumbnail {...thumbnail} />
+                  ) : (
+                    <ReplyImage thumbnail enabled={!disabled} {...thumbnail} />
+                  )}
+                </div>
+                <div className="run-output-row">
+                  <button
+                    type="button"
+                    className="run-output-file focus-ring"
+                    title={reference.displayPath}
+                    aria-label={fileName(reference.displayPath)}
+                    disabled={disabled}
+                    onClick={(event) => open(event.currentTarget)}
+                  >
+                    <OutputName name={fileName(reference.displayPath)} />
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+    );
+  }
+  return (
+    <>
+      {section(
+        t("outputs.generated_images"),
+        items.filter(({ reference }) => reference.generatedImage),
+      )}
+      {section(
+        t("outputs.generated_videos"),
+        items.filter(({ reference }) => reference.generatedVideo),
+      )}
+    </>
+  );
+}
+
+// Only reachable files can open a tab. A confirmed file with no renderable
+// content still has a file identity and actions in the panel.
 function useOutputDescriptions(
   root: RefObject<HTMLUListElement | null>,
   taskId: string,
@@ -112,15 +251,29 @@ export function RunOutputs({
   onPreview,
   describe,
   loadPreview,
+  generated = [],
+  onOpenGenerated,
+  filter,
+  onFilterChange,
+  searchInHeader = false,
 }: {
   outputs: readonly Output[];
   taskId: string;
   disabled?: boolean;
   onPreview?: OutputPreview;
-  /** Asks the Host what each file holds now; only a previewable row previews. */
+  /** Asks the Host what each file holds now before enabling its row. */
   describe?: FileDescriber;
   loadPreview?: FilePreviewLoader;
+  generated?: GeneratedItem[];
+  onOpenGenerated?: ComponentProps<typeof GeneratedMedia>["onOpen"];
+  filter?: OutputFilter;
+  onFilterChange?: (value: OutputFilter) => void;
+  searchInHeader?: boolean;
 }) {
+  const { t, locale } = useI18n();
+  const [localFilter, setLocalFilter] = useState(allFiles);
+  const current = filter ?? localFilter;
+  const update = onFilterChange ?? setLocalFilter;
   const root = useRef<HTMLUListElement>(null);
   const descriptions = useOutputDescriptions(
     root,
@@ -128,99 +281,178 @@ export function RunOutputs({
     outputs,
     !disabled ? describe : undefined,
   );
-  if (!outputs.length) return null;
+  if (!outputs.length && !generated.length)
+    return <p className="task-panel-empty">{t("outputs.empty")}</p>;
+
+  // Search only visible paths. Never infer a type or a match from a hidden path.
+  const available = new Set<OutputCategory>();
+  const kinds = outputs.map((output) => {
+    if (output.redacted) return null;
+    const kind = descriptions.get(output.id)?.kind;
+    const category =
+      kind === "image" || kind === "video"
+        ? kind
+        : fileCategory(fileName(output.displayPath));
+    available.add(category);
+    return category;
+  });
+  const generatedKind = ({ reference }: GeneratedItem) =>
+    reference.generatedVideo ? "video" : "image";
+  for (const item of generated) available.add(generatedKind(item));
+  const query = current.query.trim().toLowerCase();
+  const selected = [...available].find((type) => type === current.category);
+  const filtering = !!(query || selected);
+  function matches(path: string, kind: OutputCategory | null) {
+    if (!kind) return !filtering;
+    return (
+      (!selected || selected === kind) && path.toLowerCase().includes(query)
+    );
+  }
+  const visible = outputs.map((output, index) =>
+    matches(output.displayPath, kinds[index]),
+  );
+  const visibleMedia = generated.filter((item) =>
+    matches(item.reference.displayPath, generatedKind(item)),
+  );
+  const count = visible.filter(Boolean).length;
+  const total = count + visibleMedia.length;
   return (
-    <ul ref={root} className="run-outputs-list">
-      {outputs.map((output) => {
-        const description = descriptions.get(output.id);
-        const previewable =
-          description?.kind === "image" ||
-          description?.kind === "video" ||
-          (description?.kind === "file" && description.previewable);
-        const media =
-          !disabled &&
-          !output.redacted &&
-          loadPreview &&
-          (description?.kind === "image" || description?.kind === "video");
-        const target = {
-          kind: "output" as const,
-          taskId,
-          runId: output.runId,
-          outputId: output.id,
-        };
-        return (
-          <li
-            key={output.id}
-            className="run-output"
-            data-output-id={output.id}
-            data-kind={description?.kind ?? "file"}
-          >
-            <FileMenuScope
-              className={
-                media
-                  ? "run-output-card run-output-card-media"
-                  : "run-output-card"
-              }
-              resetKey={JSON.stringify([
-                taskId,
-                output.runId,
-                output.id,
-                output.displayPath,
-                output.redacted,
-                output.open,
-                output.sizeBytes,
-                disabled,
-                !!onPreview,
-              ])}
+    <div className="task-panel-review output-browser">
+      <div className="output-browser-body">
+        <OutputFilters
+          searchInHeader={searchInHeader}
+          value={current}
+          onChange={update}
+          available={available}
+        />
+        <div className="output-section-title output-list-title">
+          <h3 aria-live="polite">
+            {query
+              ? t("outputs.results")
+              : selected
+                ? t(`outputs.category.${selected}`)
+                : t("outputs.all_files")}
+            <span>{formatInteger(locale, total)}</span>
+          </h3>
+          {filtering && (
+            <button
+              type="button"
+              className="output-reset focus-ring"
+              onClick={() => update(allFiles)}
             >
-              {media && (
-                <div className="run-output-media" key={JSON.stringify(output)}>
-                  {description.kind === "image" ? (
-                    <ReplyImage
-                      target={target}
-                      displayPath={output.displayPath}
-                      size={description}
-                      openable={!!output.open}
-                      enabled
-                      load={loadPreview}
-                      describe={describe}
-                      thumbnail
-                      onOpen={
-                        onPreview
-                          ? (opener) =>
-                              onPreview(taskId, output.displayPath, opener)
-                          : undefined
-                      }
-                    />
-                  ) : (
-                    <ReplyVideo
-                      target={target}
-                      displayPath={output.displayPath}
-                      openable={!!output.open}
-                      load={loadPreview}
-                      describe={describe}
-                      thumbnail
-                      onOpen={
-                        onPreview
-                          ? (opener) =>
-                              onPreview(taskId, output.displayPath, opener)
-                          : undefined
-                      }
-                    />
+              {t("outputs.reset_filters")}
+            </button>
+          )}
+        </div>
+        {!total && (
+          <p className="output-no-results" role="status">
+            {t("outputs.no_results")}
+          </p>
+        )}
+        <ul ref={root} className="run-outputs-list" hidden={!count}>
+          {outputs.map((output, index) => {
+            const description = descriptions.get(output.id);
+            const media =
+              !disabled &&
+              !output.redacted &&
+              loadPreview &&
+              (description?.kind === "image" || description?.kind === "video");
+            const target = {
+              kind: "output" as const,
+              taskId,
+              runId: output.runId,
+              outputId: output.id,
+            };
+            // An MP4 is playable under its delivery identity, never by path alone.
+            const open =
+              description && onPreview
+                ? (opener: HTMLButtonElement) =>
+                    description.kind === "video"
+                      ? onPreview(taskId, output.displayPath, opener, target)
+                      : onPreview(taskId, output.displayPath, opener)
+                : undefined;
+            return (
+              <li
+                key={output.id}
+                hidden={!visible[index]}
+                className="run-output"
+                data-output-id={output.id}
+                data-kind={description?.kind ?? "file"}
+              >
+                <FileMenuScope
+                  className={
+                    media
+                      ? "run-output-card run-output-card-media"
+                      : "run-output-card"
+                  }
+                  resetKey={JSON.stringify([
+                    taskId,
+                    output.runId,
+                    output.id,
+                    output.displayPath,
+                    output.redacted,
+                    output.open,
+                    output.sizeBytes,
+                    disabled,
+                    !!onPreview,
+                  ])}
+                >
+                  {media && visible[index] && (
+                    <div
+                      className="run-output-media"
+                      key={JSON.stringify(output)}
+                    >
+                      {description.kind === "image" ? (
+                        <ReplyImage
+                          target={target}
+                          displayPath={output.displayPath}
+                          size={description}
+                          openable={!!output.open}
+                          enabled
+                          load={loadPreview}
+                          describe={describe}
+                          thumbnail
+                          onOpen={open}
+                        />
+                      ) : (
+                        <ReplyVideo
+                          target={target}
+                          displayPath={output.displayPath}
+                          openable={!!output.open}
+                          load={loadPreview}
+                          describe={describe}
+                          thumbnail
+                          onOpen={open}
+                        />
+                      )}
+                    </div>
                   )}
-                </div>
-              )}
-              <OutputRow
-                output={output}
-                taskId={taskId}
-                disabled={disabled}
-                onPreview={previewable ? onPreview : undefined}
-              />
-            </FileMenuScope>
-          </li>
-        );
-      })}
-    </ul>
+                  <OutputRow
+                    output={output}
+                    taskId={taskId}
+                    disabled={disabled}
+                    sourceAvailable={
+                      description?.kind === "file" && description.previewable
+                    }
+                    onPreview={open}
+                  />
+                </FileMenuScope>
+              </li>
+            );
+          })}
+        </ul>
+        {visibleMedia.length > 0 && loadPreview && onOpenGenerated && (
+          <GeneratedMedia
+            taskId={taskId}
+            items={visibleMedia}
+            disabled={disabled}
+            load={loadPreview}
+            describe={describe}
+            onOpen={onOpenGenerated}
+          />
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -228,12 +460,14 @@ function OutputRow({
   output,
   taskId,
   disabled,
+  sourceAvailable,
   onPreview,
 }: {
   output: Output;
   taskId: string;
   disabled: boolean;
-  onPreview?: OutputPreview;
+  sourceAvailable: boolean;
+  onPreview?: (opener: HTMLButtonElement) => void;
 }) {
   const { t, locale } = useI18n();
   const opener = useRef<HTMLButtonElement>(null);
@@ -241,7 +475,6 @@ function OutputRow({
   const unavailable = disabled || output.redacted;
   const path = output.redacted ? "" : output.displayPath;
   const name = path ? fileName(path) : t("outputs.hidden_path");
-  const dot = path ? name.lastIndexOf(".") : -1;
   const detail = output.updated
     ? t("outputs.updated")
     : t("outputs.delivered_size", {
@@ -249,8 +482,7 @@ function OutputRow({
       });
   const description = [path, detail].filter(Boolean).join(" · ");
   function preview() {
-    if (onPreview && opener.current && !unavailable)
-      onPreview(taskId, path, opener.current);
+    if (opener.current && !unavailable) onPreview?.(opener.current);
   }
   const file: MenuFile | null = unavailable
     ? null
@@ -263,7 +495,9 @@ function OutputRow({
         delivery: {
           opensInBrowser: output.open === "browser",
           viewSource:
-            output.open === "browser" && onPreview ? preview : undefined,
+            output.open === "browser" && sourceAvailable && onPreview
+              ? preview
+              : undefined,
         },
       };
   const openMenu = useOpenFileMenu();
@@ -271,10 +505,16 @@ function OutputRow({
   const contents = (
     <>
       <FileTypeIcon name={path ? name : ""} />
-      <span className="run-output-name" dir="auto">
-        <span>{dot > 0 ? name.slice(0, dot) : name}</span>
-        {dot > 0 && <span>{name.slice(dot)}</span>}
-      </span>
+      <OutputName
+        name={name}
+        detail={
+          output.redacted
+            ? undefined
+            : output.updated
+              ? t("outputs.updated_short")
+              : formatFileSize(locale, output.sizeBytes)
+        }
+      />
     </>
   );
   return (

@@ -1,13 +1,16 @@
 import {
   ImageFileActions,
   useFileMenuTrigger,
+  useOpenFileMenu,
   type MenuFile,
 } from "../../components/FileMenu.tsx";
 import { previewImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
+import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import {
   useCallback,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -27,8 +30,9 @@ import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { Tabs } from "../../components/ui/tabs.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import { ImageLightboxPopup } from "../../components/ImageLightboxPopup.tsx";
+import { MediaLightboxPopup } from "../../components/MediaLightboxPopup.tsx";
 import { HighlightedSource } from "./HighlightedSource.tsx";
+import { DelimitedTable, parseDelimitedTable } from "./DelimitedTable.tsx";
 import type { FilePreviewMode } from "./useTaskPanelViewStates.ts";
 export type FilePreviewViewState = {
   selected: FileReferenceView;
@@ -107,7 +111,7 @@ function PreviewedImage({
           />
         </Dialog.Trigger>
       </div>
-      <ImageLightboxPopup
+      <MediaLightboxPopup
         fileActions={imageFile && <ImageFileActions file={imageFile} />}
         name={displayPath.split("/").at(-1) || displayPath}
         image={image}
@@ -137,8 +141,23 @@ export function FilePreviewView({
 }) {
   const { t } = useI18n();
   const root = useRef<HTMLDivElement | null>(null);
+  const openMenu = useOpenFileMenu();
   const markdown = /\.(?:md|markdown)$/i.test(state.selected.displayPath);
   const ready = state.phase === "settled" && state.preview?.state === "ready";
+  const rows = useMemo(() => {
+    const preview = state.preview;
+    if (
+      !ready ||
+      !preview ||
+      preview.truncated ||
+      preview.redacted ||
+      preview.image ||
+      preview.video
+    )
+      return null;
+    return parseDelimitedTable(state.selected.displayPath, preview.content);
+  }, [ready, state.preview, state.selected.displayPath]);
+  const rendered = markdown || rows !== null;
   const status = state.phase === "loading" ? "loading" : state.preview?.state;
   const failureMessage = state.preview?.reason
     ? (`file_preview.state.${state.preview.reason}` as const)
@@ -162,7 +181,7 @@ export function FilePreviewView({
       aria-live="polite"
       aria-busy={state.phase === "loading"}
     >
-      {markdown && ready && !state.preview?.image && !state.preview?.video && (
+      {rendered && ready && !state.preview?.image && !state.preview?.video && (
         <Tabs.List
           className="task-panel-preview-modes"
           aria-label={t("file_preview.mode")}
@@ -208,7 +227,7 @@ export function FilePreviewView({
                 key={state.preview.video.src}
                 video={state.preview.video}
               />
-            ) : markdown ? (
+            ) : rendered ? (
               <>
                 <Tabs.Panel
                   value="preview"
@@ -217,9 +236,13 @@ export function FilePreviewView({
                     onScrollTopChange(event.currentTarget.scrollTop)
                   }
                 >
-                  <Markdown textResourcesOnly webLink={webLink}>
-                    {state.preview.content}
-                  </Markdown>
+                  {rows ? (
+                    <DelimitedTable rows={rows} />
+                  ) : (
+                    <Markdown textResourcesOnly webLink={webLink}>
+                      {state.preview.content}
+                    </Markdown>
+                  )}
                 </Tabs.Panel>
                 <Tabs.Panel
                   value="source"
@@ -242,6 +265,25 @@ export function FilePreviewView({
               />
             )}
           </>
+        ) : status === "unsupported" && file && !state.preview?.reason ? (
+          <div className="task-panel-resource-state">
+            <div className="task-panel-file-details">
+              <FileTypeIcon name={file.displayPath} />
+              <strong dir="auto">{file.displayPath.split("/").at(-1)}</strong>
+              <p>{t(failureMessage)}</p>
+              {openMenu && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-haspopup="menu"
+                  onClick={(event) => openMenu(file, event, true)}
+                >
+                  {t("outputs.more")}
+                </Button>
+              )}
+            </div>
+          </div>
         ) : (
           <div className="task-panel-resource-state">
             <div>

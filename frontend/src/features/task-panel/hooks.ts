@@ -147,13 +147,11 @@ export function useTaskPanel({
     window.cancelAnimationFrame(focusFrame.current);
     focusFrame.current = window.requestAnimationFrame(() => {
       const tab = [
-        ...document.querySelectorAll<HTMLButtonElement>(
-          "[data-task-panel-tab-id]",
-        ),
+        ...document.querySelectorAll<HTMLElement>("[data-task-panel-tab-id]"),
       ].find((candidate) => candidate.dataset.taskPanelTabId === tabId);
       // Closing or invalidating the tab before this frame must not move
       // focus to an unrelated control.
-      tab?.focus({
+      (tab?.querySelector("input") ?? tab)?.focus({
         preventScroll: true,
       });
     });
@@ -172,6 +170,7 @@ export function useTaskPanel({
     const selected = findRunFileReference(run, reference.id) ?? reference;
     const tab = createTaskPanelPreviewTab(taskId, runId, selected);
     setOpen(true);
+    views.showResult(tab.tabId);
     openers.current.set(tab.tabId, opener);
     retainHistory(taskId, runId);
     target.openPreview(taskId, runId, selected);
@@ -180,13 +179,8 @@ export function useTaskPanel({
   }
   function refreshPreview() {
     const active = target.activeTab;
-    if (active?.kind === "workspace") {
-      previews.refreshWorkspace(
-        active.taskId,
-        active.workspaceId,
-        active.workspaceEpoch,
-        active.path,
-      );
+    if (active?.kind === "workspace" || active?.kind === "output") {
+      previews.refreshFile(active);
       return;
     }
     if (!active || active.kind !== "preview") return;
@@ -466,7 +460,7 @@ export function useTaskPanel({
     () =>
       new Set(
         target.session.tabs.flatMap((tab) =>
-          tab.kind === "preview" || tab.kind === "workspace" ? [tab.tabId] : [],
+          "displayPath" in tab ? [tab.tabId] : [],
         ),
       ),
     [target.session.tabs],
@@ -535,9 +529,10 @@ export function useTaskPanel({
       workspace.epoch,
       path,
     );
+    views.showResult(tab.tabId);
     openers.current.set(tab.tabId, opener);
     target.openWorkspace(task.id, workspace.id, workspace.epoch, path);
-    previews.openWorkspace(task.id, workspace.id, workspace.epoch, path);
+    previews.openFile(tab);
     focusTab(tab.tabId);
   }
   function workspaceTreeFile(path: string): MenuFile | null {
@@ -561,6 +556,21 @@ export function useTaskPanel({
     if (activeTaskIdRef.current !== taskId || task?.id !== taskId) return;
     setOpen(true);
     openWorkspaceFile(path, opener);
+  }
+  function openOutputPreview(
+    taskId: string,
+    path: string,
+    opener: HTMLButtonElement,
+    videoTarget?: Extract<FileTarget, { kind: "output" }>,
+  ) {
+    if (!videoTarget)
+      return openConversationWorkspaceFile(taskId, path, opener);
+    if (activeTaskIdRef.current !== taskId || !workspaceFilesAvailable) return;
+    const tab = target.selectTarget(videoTarget);
+    if (tab?.kind !== "output") return;
+    openers.current.set(tab.tabId, opener);
+    previews.openFile(tab);
+    focusTab(tab.tabId);
   }
   const views = useTaskPanelViewStates(tabIds);
   useEffect(() => {
@@ -628,8 +638,8 @@ export function useTaskPanel({
       return;
     }
     window.requestAnimationFrame(() => {
-      const active = document.querySelector<HTMLButtonElement>(
-        '#task-panel [role="tab"][aria-selected="true"]',
+      const active = document.querySelector<HTMLElement>(
+        '#task-panel [role="tab"][aria-selected="true"], #task-panel .task-panel-header input[type="search"]',
       );
       (active ?? toggleRef.current)?.focus({
         preventScroll: true,
@@ -676,6 +686,8 @@ export function useTaskPanel({
     },
     /** Opens a workspace file the conversation names in a preview tab. */
     openWorkspaceFile: openConversationWorkspaceFile,
+    /** A delivered video keeps its output identity while opening and refreshing. */
+    openOutputPreview,
     /**
      * A security invalidation drops what the previews and the review hold.
      * It uses refs and state setters only, so the acceptance hub may call

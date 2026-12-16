@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ImageFileActions, type MenuFile } from "./FileMenu.tsx";
 import { previewImageCopy, type CopyableImage } from "./preview-image-copy.ts";
 import { Dialog } from "./ui/dialog.tsx";
-import { ImageLightboxPopup } from "./ImageLightboxPopup.tsx";
+import { MediaLightboxPopup } from "./MediaLightboxPopup.tsx";
 import { useI18n, type MessageId } from "../i18n/context.ts";
 
 // The view only needs a displayable state, the resource and its release handle.
@@ -26,7 +26,9 @@ export function MediaLightbox<T>({
   load,
   securityEpoch,
   file,
+  navigation,
   finalFocus,
+  animateFromTrigger,
   onClose,
 }: {
   target: MediaViewerTarget<T> | null;
@@ -35,7 +37,9 @@ export function MediaLightbox<T>({
     options: { signal: AbortSignal; priority: "interactive" },
   ) => Promise<OriginalPreview>;
   file?: MenuFile;
+  navigation?: ReactNode;
   finalFocus?: React.RefObject<HTMLElement | null>;
+  animateFromTrigger?: boolean;
   /// The security epoch the original is shown under. A newer one revokes it,
   /// so the viewer asks for it again in place.
   securityEpoch?: string;
@@ -48,6 +52,7 @@ export function MediaLightbox<T>({
   } | null>(null);
   const key = target ? JSON.stringify(target.media) : null;
   const preview = result?.key === key ? result.value : null;
+  const [closing, setClosing] = useState(false);
 
   useEffect(() => {
     let current = true;
@@ -88,15 +93,23 @@ export function MediaLightbox<T>({
   const failure = preview?.state === "ready" ? "unsupported" : preview?.state;
   return (
     <Dialog.Root
-      open={target !== null}
+      open={target !== null && !closing}
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (open || closing) return;
+        // Keep the selected original alive until the dialog finishes fading.
+        if (animateFromTrigger && image) setClosing(true);
+        else onClose();
+      }}
+      onOpenChangeComplete={(open) => {
+        if (!open && closing) onClose();
       }}
     >
-      <ImageLightboxPopup
+      <MediaLightboxPopup
         name={target?.name ?? ""}
         image={image}
         finalFocus={finalFocus}
+        motion={animateFromTrigger ? (closing ? "close" : "open") : undefined}
+        navigation={navigation}
         fileActions={
           file &&
           image && (
@@ -127,7 +140,7 @@ export function MediaLightbox<T>({
                 : t("file_preview.loading")}
           </p>
         )}
-      </ImageLightboxPopup>
+      </MediaLightboxPopup>
     </Dialog.Root>
   );
 }
