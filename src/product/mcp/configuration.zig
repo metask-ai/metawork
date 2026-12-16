@@ -589,21 +589,9 @@ pub const TransactionCoordinator = struct {
         self.health = health;
     }
 
+    /// `failure`, when given, learns where a change that was not saved
+    /// stopped. A store already blocked is not a new failure.
     pub fn commit(
-        self: *TransactionCoordinator,
-        allocator: std.mem.Allocator,
-        persistence: MutationPersistence,
-        credentials: CredentialEffects,
-        plan: *const MutationPlan,
-        candidates: []CandidateCredential,
-        limits: Limits,
-    ) (Error || std.mem.Allocator.Error)!MutationCommit {
-        return self.commitReporting(allocator, persistence, credentials, plan, candidates, limits, null);
-    }
-
-    /// `commit`, telling a caller that records the change where one that was
-    /// not saved stopped. A store already blocked is not a new failure.
-    pub fn commitReporting(
         self: *TransactionCoordinator,
         allocator: std.mem.Allocator,
         persistence: MutationPersistence,
@@ -3079,23 +3067,16 @@ pub const ManagementPort = struct {
         });
     }
 
+    /// `failure`, when given, learns where a change that was not saved
+    /// stopped.
     pub fn commitPreparedMutation(
-        self: *ManagementPort,
-        mutation: *PreparedMutation,
-    ) std.mem.Allocator.Error!ManagementOutcome {
-        return self.commitPreparedMutationReporting(mutation, null);
-    }
-
-    /// `commitPreparedMutation`, telling a caller that records the change
-    /// where one that was not saved stopped.
-    pub fn commitPreparedMutationReporting(
         self: *ManagementPort,
         mutation: *PreparedMutation,
         failure: ?*?CommitFailure,
     ) std.mem.Allocator.Error!ManagementOutcome {
         if (!self.mutationReady(mutation.plan.transaction.base_generation))
             return .rejected;
-        const commit = self.coordinator.commitReporting(
+        const commit = self.coordinator.commit(
             self.allocator,
             self.persistence,
             self.credentials,
@@ -7185,7 +7166,7 @@ test "installation target persists before effects and grants the initial catalog
     defer std.testing.allocator.free(id);
     try std.testing.expect(!target.servers[0].enabled);
     try std.testing.expect(target.servers[0].transport.environment[0].credential_ref != null);
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&start));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&start, null));
     var buffer: [max_store_bytes]u8 = undefined;
     const durable = try encode(&buffer, management.desiredRegistry().?, limits);
     try std.testing.expect(std.mem.indexOf(u8, durable, "synthetic private") == null);
@@ -7199,19 +7180,19 @@ test "installation target persists before effects and grants the initial catalog
         else => return error.TestUnexpectedResult,
     };
     defer connect.deinit();
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&connect));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&connect, null));
     var grant = switch (try management.prepareInstallationUpdate(2, .{ .server_id = id, .expected_revision = 2, .phase = .connecting, .active_elapsed_ms = 2, .initial_tools = &.{"echo"} })) {
         .prepared => |value| value,
         else => return error.TestUnexpectedResult,
     };
     defer grant.deinit();
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&grant));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&grant, null));
     var ready = switch (try management.prepareInstallationUpdate(3, .{ .server_id = id, .expected_revision = 3, .phase = .ready, .active_elapsed_ms = 3 })) {
         .prepared => |value| value,
         else => return error.TestUnexpectedResult,
     };
     defer ready.deinit();
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&ready));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&ready, null));
     const installed = management.desiredRegistry().?.servers[0];
     try std.testing.expectEqual(@as(usize, 1), installed.tools.len);
     try std.testing.expectEqualStrings("echo", installed.tools[0]);
@@ -7725,6 +7706,7 @@ test "transaction coordinator commits journal credentials registry cleanup and c
             &plan,
             &candidates,
             test_limits,
+            null,
         ),
     );
     try std.testing.expectEqual(StoreHealth.ready, coordinator.health);
@@ -7844,6 +7826,7 @@ test "transaction coordinator freezes the store at every uncertain boundary" {
                 &plan,
                 &candidates,
                 test_limits,
+                null,
             ),
         );
         try std.testing.expectEqual(expectation.health, coordinator.health);
@@ -7863,6 +7846,7 @@ test "transaction coordinator freezes the store at every uncertain boundary" {
                     &plan,
                     &blocked_candidates,
                     test_limits,
+                    null,
                 ),
             );
             try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, &blocked_secret);
@@ -7954,10 +7938,10 @@ fn verifyFileStoreMutation(deny_cleanup: bool) !void {
         };
         persistence.clear_journal_fn = Permission.clear;
     }
-    const result = try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits);
+    const result = try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits, null);
     if (deny_cleanup) {
         try std.testing.expectEqual(MutationCommit.saved_recovery_required, result);
-        try std.testing.expectEqual(MutationCommit.blocked, try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits));
+        try std.testing.expectEqual(MutationCommit.blocked, try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits, null));
         try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "mcp_configuration", .from = "ready", .to = "recovery_required", .origin = "environment" });
         try std.testing.expectEqual(1, records.count);
     } else {
@@ -8046,7 +8030,7 @@ test "management port owns fresh locators and keeps Runtime replacement pending"
     defer approval.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&approval),
+        try management.commitPreparedMutation(&approval, null),
     );
     var secret = [_]u8{ 'r', 'e', 'p', 'l', 'a', 'c', 'e', 'm', 'e', 'n', 't' };
     var padded = " replacement\t".*;
@@ -8066,7 +8050,7 @@ test "management port owns fresh locators and keeps Runtime replacement pending"
     defer capture.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&capture),
+        try management.commitPreparedMutation(&capture, null),
     );
     try std.testing.expect(fake.created);
     try std.testing.expect(fake.retired);
@@ -8225,7 +8209,7 @@ test "typed management creates approved enabled servers with an empty allowlist"
             try std.testing.expectEqual(@as(usize, 0), target.servers[0].tools.len);
             try std.testing.expectEqual(
                 ManagementOutcome.saved,
-                try management.commitPreparedMutation(mutation),
+                try management.commitPreparedMutation(mutation, null),
             );
         },
         .unchanged, .rejected => return error.TestUnexpectedResult,
@@ -8237,13 +8221,13 @@ test "typed management creates approved enabled servers with an empty allowlist"
     for ([_]bool{ false, true }, 1..) |enabled, generation| {
         var change = try management.prepareSetServerEnabled(generation, .{ .server_id = id, .enabled = enabled });
         defer change.deinit();
-        try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&change.prepared));
+        try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&change.prepared, null));
         try records.expect(generation, if (enabled) .@"mcp.server_enabled" else .@"mcp.server_disabled", .info, .{ .mcp_server_id = id });
         try std.testing.expect((try management.prepareSetServerEnabled(generation + 1, .{ .server_id = id, .enabled = enabled })) == .unchanged);
     }
     var removal = try management.prepareRemoveServer(3, id);
     defer removal.deinit();
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&removal.prepared));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&removal.prepared, null));
     try records.expect(3, .@"mcp.server_removed", .info, .{ .mcp_server_id = id });
     try std.testing.expectEqual(4, records.count);
 }
@@ -8350,7 +8334,7 @@ test "static secret rotation preserves approval and requires Runtime replacement
         else => return error.TestUnexpectedResult,
     };
     defer rotation.deinit();
-    try std.testing.expectEqual(ManagementOutcome.saved, try management.commitPreparedMutation(&rotation));
+    try std.testing.expectEqual(ManagementOutcome.saved, try management.commitPreparedMutation(&rotation, null));
     try std.testing.expect(effects.created);
     try std.testing.expect(effects.retired);
     try std.testing.expectEqualSlices(u8, &([_]u8{0} ** secret.len), &secret);
@@ -8525,7 +8509,7 @@ test "typed management validates field transitions before persistence" {
     defer approval.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&approval),
+        try management.commitPreparedMutation(&approval, null),
     );
     const approved_fingerprint = management.desired.?.value.servers[0]
         .connection_approval.?.fingerprint;
@@ -8547,7 +8531,7 @@ test "typed management validates field transitions before persistence" {
     );
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&timeout_update),
+        try management.commitPreparedMutation(&timeout_update, null),
     );
     var endpoint_update = switch (try management.prepareUpdateHttpConnection(6, .{
         .server_id = "remote",
@@ -8902,7 +8886,7 @@ test "management port repairs multiple invalid servers one transaction at a time
     defer removal.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&removal),
+        try management.commitPreparedMutation(&removal, null),
     );
     try std.testing.expectEqual(@as(?u64, 4), management.inspect().desired_generation);
     try std.testing.expectEqual(
@@ -8923,7 +8907,7 @@ test "management port repairs multiple invalid servers one transaction at a time
     defer repair.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&repair),
+        try management.commitPreparedMutation(&repair, null),
     );
     try std.testing.expectEqual(@as(?u64, 5), management.inspect().desired_generation);
     try std.testing.expect(serverProblem(
@@ -8990,7 +8974,7 @@ test "management port freezes a second mutation after registry outcome uncertain
     defer removal.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.indeterminate,
-        try management.commitPreparedMutation(&removal),
+        try management.commitPreparedMutation(&removal, null),
     );
     try std.testing.expectEqual(StoreHealth.outcome_unknown, management.inspect().health);
     try std.testing.expect((try management.prepareRemoveServer(7, "local")) == .rejected);
@@ -9103,7 +9087,7 @@ test "saved desired registry becomes effective only through cold-start preparati
     defer creation.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&creation),
+        try management.commitPreparedMutation(&creation, null),
     );
     try std.testing.expectEqual(@as(?u64, 1), management.inspect().desired_generation);
     try std.testing.expectEqual(
@@ -9123,7 +9107,7 @@ test "saved desired registry becomes effective only through cold-start preparati
     defer capture.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&capture),
+        try management.commitPreparedMutation(&capture, null),
     );
     const restored = (try store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(restored);
@@ -10163,6 +10147,7 @@ test "OAuth operation recovery retires grant locators and never replays" {
             &recovery,
             &.{},
             test_limits,
+            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 2), effects.deleted);
@@ -10402,7 +10387,7 @@ test "typed OAuth management commits consent marker and fresh token locators" {
     defer consent.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&consent),
+        try management.commitPreparedMutation(&consent, null),
     );
     var begin = switch (try management.prepareBeginCodeExchange(2, .{
         .server_id = "oauth",
@@ -10757,7 +10742,7 @@ test "disabled referenced OAuth refresh rebases unrelated changes and rotates fr
     defer rename.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&rename),
+        try management.commitPreparedMutation(&rename, null),
     );
     var access = [_]u8{ 'a', 'c', 'c', 'e', 's', 's', '-', '9' };
     var refresh = [_]u8{ 'r', 'e', 'f', 'r', 'e', 's', 'h', '-', '9' };

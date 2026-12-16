@@ -2289,7 +2289,7 @@ pub const Runtime = struct {
                 defer if (candidate_owned) candidate.deinit();
                 const management = &self.state.management.?;
                 var failure: ?configuration.CommitFailure = null;
-                const outcome = try management.commitPreparedMutationReporting(mutation, &failure);
+                const outcome = try management.commitPreparedMutation(mutation, &failure);
                 const reported_outcome = if (outcome == .saved_recovery_required and
                     management.inspect().health == .outcome_unknown)
                     configuration.ManagementOutcome.indeterminate
@@ -2898,7 +2898,7 @@ pub const Runtime = struct {
                 var candidate = try self.admissionForTarget(mutation.target());
                 var candidate_owned = true;
                 defer if (candidate_owned) candidate.deinit();
-                const outcome = try management.commitPreparedMutation(mutation);
+                const outcome = try management.commitPreparedMutation(mutation, null);
                 const reported_outcome = if (outcome == .saved_recovery_required and
                     management.inspect().health == .outcome_unknown)
                     configuration.ManagementOutcome.indeterminate
