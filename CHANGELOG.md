@@ -6,13 +6,28 @@
 
 ## [Unreleased]
 
-### Added
-
-- MCP 工具按服务器的声明决定问不问：Agent 的 connector 旁读 `tools/list` 响应（照原样交给 AgentCore），按服务器记下每个工具的 `readOnlyHint`、`destructiveHint` 和规范化后的定义指纹（`src/agent/mcp/tool_observation.zig`）；一次列表结束才替换；交换失败保留旧表，收到却留不下来的列表清空观察。工具的 `permission_binding` 随 catalog 和 selection 过执行链路，执行进程里的 Session 才认得出请求是哪个服务器的工具。声明只读（`destructiveHint` 没写或为 `false`）的工具，在 AgentCore 按模式询问、参数没写到敏感位置时不再出卡片，只记调试日志；参数写到敏感位置的（解码不了的也算），任何模式都交给人，自动审核模式下不送审核器，卡片写明敏感位置。显式声明破坏性的每次都问，不提供「记住」，也不被记住的允许放行。其余照旧问。
+## [0.3.9] - 2026-12-16
 
 ### Changed
 
-- 执行链路修订号从 14 升到 15：待答请求的事实多了 MCP 工具一类（服务器、是否观察到、两个提示、定义指纹）。没有新的历史库迁移。
+- 改用正式版身份 `com.metask.metawork`：本版要下载安装包手动安装，第一次启动时自动迁移旧版的数据和凭据，macOS 上要重新登录 Metask、重新授权 OAuth 连接器。
+- 新任务默认「自动审批」，升级时新任务默认的「人工审批」会一次性改为「自动审批」。
+- 审批卡去掉「始终拒绝」，只能允许一次时说明原因并直接显示命令，自动审核不再替你拒绝而是交给你决定。
+- 内置的三个 Office Skill 合为默认开启的 `office`，处理文件统一用 MetaWork 自带的 Python，`ReadOffice` 还能读 CSV、TSV 和启用宏的文件；0.3.8 装过的 Office 组件要重新下载一次。
+- 生图默认不带水印，生视频默认用 `seedance-2.0-fast`，视频下载失败会自动重试。
+- 品牌标志统一为紫色 ∞，桌面端字号和对话布局更统一。
+- 更多操作失败时会在日志里记录原因。
+
+### Added
+
+- 应用内更新：之后的新版本可以在应用里下载，重启即完成更新。
+- 可以在对话里让 MetaWork 管理定时任务和 MCP 服务。
+- 生成的图片和视频自动算作成果，对话里的多张图片、多段视频可以单击放大查看或播放。
+- U 币余额不足导致任务失败时，提示去充值，当前对话保留。
+
+### Fixed
+
+- 打开用过 MCP 管理的任务不再让所有任务停止同步，macOS 新建任务页的标志一打开就显示，放大的图片点空白处可以关闭。
 
 ## [0.3.8] - 2026-12-14
 
@@ -890,7 +905,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.8...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.9...HEAD
+[0.3.9]: https://github.com/metask-ai/metawork/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/metask-ai/metawork/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/metask-ai/metawork/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/metask-ai/metawork/compare/v0.3.5...v0.3.6
