@@ -139,7 +139,7 @@ pub const TestSupport = if (builtin.is_test) struct {
         defer candidate.deinit();
         if (candidate.defaultSelection() == null) return;
         if (!candidate.clearDefault(try runtime.freshGeneration(candidate.selection_revision))) return error.TestUnexpectedResult;
-        if (!runtime.commitCandidate(&candidate, true, .bookkeeping).accepted) return error.TestUnexpectedResult;
+        if (!runtime.commitCandidate(&candidate, true, .bookkeeping, null).accepted) return error.TestUnexpectedResult;
     }
 
     pub fn refreshMetaskCatalog(
@@ -263,6 +263,27 @@ fn FixedText(comptime capacity: usize) type {
         }
     };
 }
+
+/// The Models changes a person asks for, as their failure record names them.
+pub const Operation = enum {
+    create_provider,
+    update_provider,
+    remove_provider,
+    test_model,
+    add_model,
+    replace_model,
+    remove_model,
+    complete_test,
+    update_base_url,
+    replace_credential,
+    set_reasoning_effort,
+    reset_store,
+};
+
+/// The step of a change that failed: fresh generations, building the
+/// canonical bytes, the credential store, the registry's own bookkeeping,
+/// committing, reading the store back, or replacing it with an empty one.
+const FailureStage = enum { entropy, encode, credential, registry, commit, load, replace };
 
 const CanonicalCommitOutcome = enum {
     committed,
@@ -1179,7 +1200,7 @@ pub const Runtime = struct {
         var candidate = self.registry.clone() catch return;
         defer candidate.deinit();
         candidate.configureMetaskSource(source.principal.view(), source.generation) catch return;
-        _ = self.commitCandidate(&candidate, false, .bookkeeping);
+        _ = self.commitCandidate(&candidate, false, .bookkeeping, null);
     }
 
     pub const VisionTarget = struct {
@@ -1282,12 +1303,22 @@ pub const Runtime = struct {
         const public_catalog = self.metask_public_catalog orelse return .unavailable;
         if (!public_catalog.reasoningChoices(target.model_id).offers(effort)) return .unavailable;
         if (contract.rememberedReasoningEffort(self.reasoning_efforts.items, target.model_id) == effort) return .accepted;
-        var next = self.nextReasoningEfforts(public_catalog, target.model_id, effort) catch return .persistence_failed;
+        var next = self.nextReasoningEfforts(public_catalog, target.model_id, effort) catch |err| {
+            self.recordFailure(.set_reasoning_effort, .encode, err, contract.ReasoningEffortResult.persistence_failed);
+            return .persistence_failed;
+        };
         const saved = saved: {
+            // A store that could not be opened at start was not written to.
             const store = if (self.efforts_store) |*value| value else break :saved false;
-            const bytes = encodeReasoningEfforts(self.allocator, next.items) catch break :saved false;
+            const bytes = encodeReasoningEfforts(self.allocator, next.items) catch |err| {
+                self.recordFailure(.set_reasoning_effort, .encode, err, contract.ReasoningEffortResult.persistence_failed);
+                break :saved false;
+            };
             defer self.allocator.free(bytes);
-            store.commit(bytes) catch break :saved false;
+            store.commitWithCause(bytes) catch |err| {
+                self.recordFailure(.set_reasoning_effort, .commit, err, contract.ReasoningEffortResult.persistence_failed);
+                break :saved false;
+            };
             break :saved true;
         };
         if (!saved) {
@@ -1377,18 +1408,27 @@ pub const Runtime = struct {
         contract.validateCustomProviderCommand(command) catch
             return .rejected(.invalid_provider);
         if (!self.store_healthy) return .rejected(.persistence_unavailable);
+        const operation: Operation = switch (command) {
+            .create => .create_provider,
+            .update => .update_provider,
+            .remove => .remove_provider,
+            .test_model => .test_model,
+            .add_custom_model => .add_model,
+            .replace_custom_model => .replace_model,
+            .remove_custom_model => .remove_model,
+        };
         var candidate = self.registry.clone() catch |err| return .rejected(mapRegistryError(err));
         defer candidate.deinit();
         switch (command) {
             .create => |value| {
                 if (value.spec.builtin_provider_id != null)
                     return .rejected(.invalid_provider);
-                const provider_revision = self.freshGeneration(0) catch
-                    return .rejected(.local_resource_exhausted);
-                const source_generation = self.freshGeneration(provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
-                const catalog_generation = self.freshGeneration(source_generation) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(0) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const source_generation = self.freshGeneration(provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const catalog_generation = self.freshGeneration(source_generation) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 candidate.create(value, provider_revision, source_generation, catalog_generation) catch |err|
                     return .rejected(mapRegistryError(err));
             },
@@ -1400,12 +1440,12 @@ pub const Runtime = struct {
                     return .rejected(.invalid_provider);
                 const authority_changed = current.protocol != value.spec.protocol or
                     !std.mem.eql(u8, current.normalized_base_url, value.spec.normalized_base_url);
-                const provider_revision = self.freshGeneration(current.provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 const source_generation = if (authority_changed)
                     self.freshGeneration(candidate.sourceGenerationForProvider(current.id) orelse
-                        return .rejected(.provider_not_found)) catch
-                        return .rejected(.local_resource_exhausted)
+                        return .rejected(.provider_not_found)) catch |err|
+                        return self.refuse(operation, .entropy, err, .local_resource_exhausted)
                 else
                     null;
                 candidate.update(value, provider_revision, source_generation) catch |err|
@@ -1420,20 +1460,20 @@ pub const Runtime = struct {
             .add_custom_model => |value| {
                 const current = findProviderView(candidate.views(), value.source_id) orelse
                     return .rejected(.provider_not_found);
-                const provider_revision = self.freshGeneration(current.provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
-                const catalog_generation = self.freshGeneration(current.catalog_generation) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const catalog_generation = self.freshGeneration(current.catalog_generation) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 candidate.addCustomModel(value, provider_revision, catalog_generation) catch |err|
                     return .rejected(mapRegistryError(err));
             },
             .replace_custom_model => |value| {
                 const current = findProviderView(candidate.views(), value.selection.source_id) orelse
                     return .rejected(.provider_not_found);
-                const provider_revision = self.freshGeneration(current.provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
-                const catalog_generation = self.freshGeneration(current.catalog_generation) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const catalog_generation = self.freshGeneration(current.catalog_generation) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 candidate.replaceCustomModel(
                     value,
                     provider_revision,
@@ -1443,10 +1483,10 @@ pub const Runtime = struct {
             .remove_custom_model => |value| {
                 const current = findProviderView(candidate.views(), value.selection.source_id) orelse
                     return .rejected(.provider_not_found);
-                const provider_revision = self.freshGeneration(current.provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
-                const catalog_generation = self.freshGeneration(current.catalog_generation) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const catalog_generation = self.freshGeneration(current.catalog_generation) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 candidate.removeCustomModel(
                     value,
                     provider_revision,
@@ -1454,7 +1494,7 @@ pub const Runtime = struct {
                 ) catch |err| return .rejected(mapRegistryError(err));
             },
         }
-        var result = self.commitCandidate(&candidate, true, .authority);
+        var result = self.commitCandidate(&candidate, true, .authority, operation);
         // Only a provider's update or removal can change a source's identity.
         if (result.accepted) result.authority_changed = switch (command) {
             .update => |value| value.selection.source_id,
@@ -1475,7 +1515,7 @@ pub const Runtime = struct {
         defer candidate.deinit();
         candidate.completeTest(command, succeeded) catch |err|
             return .rejected(mapRegistryError(err));
-        return self.commitCandidate(&candidate, true, .authority);
+        return self.commitCandidate(&candidate, true, .authority, .complete_test);
     }
 
     /// Recovers the Models canonical store without destroying a valid current
@@ -1486,11 +1526,11 @@ pub const Runtime = struct {
         if (self.store == null or self.store_healthy)
             return .rejected(.persistence_unavailable);
         const store = if (self.store) |*value| value else return .rejected(.persistence_unavailable);
-        const bytes_optional = store.loadAlloc(self.allocator) catch |err| return switch (err) {
+        const bytes_optional = store.loadAllocWithCause(self.allocator) catch |err| return switch (err) {
             // Too large to read here: set aside as it is, unread.
             error.TooLarge => self.installEmpty(store, .too_large),
-            error.OutOfMemory => .rejected(.local_resource_exhausted),
-            else => .rejected(.persistence_unavailable),
+            error.OutOfMemory => self.refuse(.reset_store, .load, err, .local_resource_exhausted),
+            else => self.refuse(.reset_store, .load, err, .persistence_unavailable),
         };
         if (bytes_optional) |bytes| {
             defer self.allocator.free(bytes);
@@ -1504,10 +1544,10 @@ pub const Runtime = struct {
             defer restored.deinit();
             if (restored.reconcileInterruptedTests()) {
                 const reconciled = registry_impl.encodeAlloc(self.allocator, &restored) catch |err|
-                    return .rejected(mapRegistryError(err));
+                    return self.refuse(.reset_store, .encode, err, mapRegistryError(err));
                 defer self.allocator.free(reconciled);
-                if (commitCanonical(self.allocator, store, reconciled) != .committed)
-                    return .rejected(.persistence_unavailable);
+                if (commitCanonical(self.allocator, store, reconciled).failure()) |err|
+                    return self.refuse(.reset_store, .commit, err, .persistence_unavailable);
             }
             self.registry.replace(&restored);
             self.setStoreHealthy(true, .unknown);
@@ -1537,7 +1577,7 @@ pub const Runtime = struct {
     };
 
     fn installEmpty(self: *Runtime, store: *registry_impl.FileStore, source: EmptySource) contract.CommandResult {
-        self.replaceWithEmpty(store, source) catch |err| return .rejected(switch (err) {
+        self.replaceWithEmpty(store, source) catch |err| return self.refuse(.reset_store, .replace, err, switch (err) {
             error.OutOfMemory, error.Capacity, error.InvalidProvider, error.GenerationMismatch, error.ProviderNotFound, error.ModelNotFound, error.InvalidData => mapRegistryError(err),
             else => .persistence_unavailable,
         });
@@ -1638,18 +1678,18 @@ pub const Runtime = struct {
         defer self.allocator.free(endpoint);
         if (std.mem.eql(u8, current.normalized_base_url, endpoint))
             return .acceptedResult();
-        const provider_revision = self.freshGeneration(current.provider_revision) catch
-            return .rejected(.local_resource_exhausted);
+        const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+            return self.refuse(.update_base_url, .entropy, err, .local_resource_exhausted);
         const source_generation = self.freshGeneration(
             candidate.sourceGenerationForProvider(current.id) orelse
                 return .rejected(.provider_not_found),
-        ) catch return .rejected(.local_resource_exhausted);
+        ) catch |err| return self.refuse(.update_base_url, .entropy, err, .local_resource_exhausted);
         candidate.update(.{
             .selection = selection,
             .spec = definition.spec(endpoint),
         }, provider_revision, source_generation) catch |err|
             return .rejected(mapRegistryError(err));
-        return self.commitCandidate(&candidate, true, .authority);
+        return self.commitCandidate(&candidate, true, .authority, .update_base_url);
     }
 
     fn createWithResolvedCredential(
@@ -1664,35 +1704,36 @@ pub const Runtime = struct {
             return .rejected(.invalid_provider);
         const vault = self.credential_vault orelse return .rejected(.capture_unavailable);
         var slot_storage: [ports.credential_slot_bytes]u8 = undefined;
-        const slot_id = vault.generateSlot(&slot_storage) catch
-            return .rejected(.credential_write_failed);
+        const operation: Operation = .create_provider;
+        const slot_id = vault.generateSlot(&slot_storage) catch |err|
+            return self.refuse(operation, .credential, err, .credential_write_failed);
 
         var reserved = self.registry.clone() catch |err| return .rejected(mapRegistryError(err));
         defer reserved.deinit();
         reserved.reserveCredentialDeletion(slot_id) catch |err| return .rejected(mapRegistryError(err));
-        const reserve_result = self.commitCandidate(&reserved, false, .bookkeeping);
+        const reserve_result = self.commitCandidate(&reserved, false, .bookkeeping, operation);
         if (!reserve_result.accepted) return reserve_result;
 
-        vault.store(slot_id, secret) catch {
+        vault.store(slot_id, secret) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.credential_write_failed);
+            return self.refuse(operation, .credential, err, .credential_write_failed);
         };
         var committed = self.registry.clone() catch |err| {
             self.drainCredentialCleanup();
             return .rejected(mapRegistryError(err));
         };
         defer committed.deinit();
-        const provider_revision = self.freshGeneration(0) catch {
+        const provider_revision = self.freshGeneration(0) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.local_resource_exhausted);
+            return self.refuse(operation, .entropy, err, .local_resource_exhausted);
         };
-        const source_generation = self.freshGeneration(provider_revision) catch {
+        const source_generation = self.freshGeneration(provider_revision) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.local_resource_exhausted);
+            return self.refuse(operation, .entropy, err, .local_resource_exhausted);
         };
-        const catalog_generation = self.freshGeneration(source_generation) catch {
+        const catalog_generation = self.freshGeneration(source_generation) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.local_resource_exhausted);
+            return self.refuse(operation, .entropy, err, .local_resource_exhausted);
         };
         committed.create(.{
             .provider_id = slot_id,
@@ -1702,11 +1743,11 @@ pub const Runtime = struct {
             self.drainCredentialCleanup();
             return .rejected(mapRegistryError(err));
         };
-        committed.completeCredentialDeletion(slot_id) catch {
+        committed.completeCredentialDeletion(slot_id) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.invalid_provider);
+            return self.refuse(operation, .registry, err, .invalid_provider);
         };
-        var result = self.commitCandidate(&committed, true, .authority);
+        var result = self.commitCandidate(&committed, true, .authority, operation);
         if (!result.accepted) {
             if (self.store_healthy) self.drainCredentialCleanup();
             return result;
@@ -1736,24 +1777,24 @@ pub const Runtime = struct {
         defer revoked.deinit();
         revoked.markCredentialMissing(selection) catch |err|
             return .rejected(mapRegistryError(err));
-        const revoke_result = self.commitCandidate(&revoked, false, .authority);
+        const revoke_result = self.commitCandidate(&revoked, false, .authority, .replace_credential);
         if (!revoke_result.accepted) return revoke_result;
 
-        vault.store(selection.source_id, secret) catch
-            return .rejected(.credential_write_failed);
+        vault.store(selection.source_id, secret) catch |err|
+            return self.refuse(.replace_credential, .credential, err, .credential_write_failed);
 
         const current = findProviderView(self.registry.views(), selection.source_id) orelse
             return .rejected(.provider_not_found);
         var restored = self.registry.clone() catch
             return .rejected(.local_resource_exhausted);
         defer restored.deinit();
-        const provider_revision = self.freshGeneration(current.provider_revision) catch
-            return .rejected(.local_resource_exhausted);
-        const source_generation = self.freshGeneration(current.source_generation) catch
-            return .rejected(.local_resource_exhausted);
+        const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+            return self.refuse(.replace_credential, .entropy, err, .local_resource_exhausted);
+        const source_generation = self.freshGeneration(current.source_generation) catch |err|
+            return self.refuse(.replace_credential, .entropy, err, .local_resource_exhausted);
         restored.restoreCredential(selection, provider_revision, source_generation) catch |err|
             return .rejected(mapRegistryError(err));
-        return self.commitCandidate(&restored, true, .authority);
+        return self.commitCandidate(&restored, true, .authority, .replace_credential);
     }
 
     pub fn nextGeneration(self: *Runtime, current_generation: u64) !u64 {
@@ -1895,27 +1936,54 @@ pub const Runtime = struct {
         return result;
     }
 
+    /// `operation` names the change a person asked for, whose failure this
+    /// records; bookkeeping no one asked for passes null.
     fn commitCandidate(
         self: *Runtime,
         candidate: *registry_impl.Registry,
         drain_cleanup: bool,
         class: CommitClass,
+        operation: ?Operation,
     ) contract.CommandResult {
         const encoded = registry_impl.encodeAlloc(self.allocator, candidate) catch |err|
-            return .rejected(mapRegistryError(err));
+            return self.refuse(operation, .encode, err, mapRegistryError(err));
         defer self.allocator.free(encoded);
         const store = if (self.store) |*value| value else return .rejected(.persistence_unavailable);
         switch (commitCanonical(self.allocator, store, encoded)) {
             .committed => {},
-            .not_committed => return .rejected(.persistence_unavailable),
+            .not_committed => |err| return self.refuse(operation, .commit, err, .persistence_unavailable),
             .unresolved => |err| {
                 if (class == .authority) self.setStoreHealthy(false, log.storageFailureOrigin(err));
-                return .rejected(.persistence_unavailable);
+                return self.refuse(operation, .commit, err, .persistence_unavailable);
             },
         }
         self.registry.replace(candidate);
         if (drain_cleanup) self.drainCredentialCleanup();
         return .acceptedResult();
+    }
+
+    /// Answers a change that failed with `code`, and records it once.
+    fn refuse(self: *const Runtime, operation: ?Operation, stage: FailureStage, err: anyerror, code: contract.ManagementError) contract.CommandResult {
+        self.recordFailure(operation, stage, err, code);
+        return .rejected(code);
+    }
+
+    /// One record of a change a person asked for that failed: where, the
+    /// answer they got, and the error behind it.
+    fn recordFailure(self: *const Runtime, operation: ?Operation, stage: FailureStage, err: anyerror, reason: anytype) void {
+        const known = operation orelse return;
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"models.operation_failed", .{
+            .operation = known,
+            .stage = stage,
+            .reason = reason,
+            .@"error" = err,
+            .origin = switch (stage) {
+                // The bytes MetaWork builds and its own registry are its own.
+                .encode, .registry => log.Origin.internal,
+                .entropy, .credential, .commit, .load, .replace => if (err == error.OutOfMemory) log.Origin.internal else log.storageFailureOrigin(err),
+            },
+        });
     }
 
     fn setStoreHealthy(self: *Runtime, healthy: bool, origin: log.Origin) void {
@@ -2014,7 +2082,7 @@ pub const Runtime = struct {
             .source_id = binding.provider_id,
             .expected_provider_revision = binding.provider_revision,
         }) catch return;
-        _ = self.commitCandidate(&candidate, false, .authority);
+        _ = self.commitCandidate(&candidate, false, .authority, null);
     }
 
     fn drainCredentialCleanup(self: *Runtime) void {
@@ -2040,7 +2108,7 @@ pub const Runtime = struct {
             candidate.completeCredentialDeletion(provider_id) catch continue;
             // Either file asks to delete a key that is gone already: a
             // tombstone that stays in memory is only tried once more.
-            _ = self.commitCandidate(&candidate, false, .bookkeeping);
+            _ = self.commitCandidate(&candidate, false, .bookkeeping, null);
         }
     }
 
@@ -2365,7 +2433,7 @@ test "credential cleanup skips failed tombstones and completes later IDs" {
     try candidate.reserveCredentialDeletion(cleanup_a);
     try candidate.reserveCredentialDeletion(cleanup_b);
     try candidate.reserveCredentialDeletion(cleanup_c);
-    try std.testing.expect(runtime.commitCandidate(&candidate, false, .bookkeeping).accepted);
+    try std.testing.expect(runtime.commitCandidate(&candidate, false, .bookkeeping, null).accepted);
 
     runtime.drainCredentialCleanup();
     try std.testing.expectEqual(@as(usize, 3), vault.call_count);
@@ -4536,8 +4604,20 @@ test "a model's reasoning effort is remembered for every Task and only where its
     // The same effort again writes nothing.
     fixture.runtime.efforts_store.?.commit_fault = .write_failed;
     try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(kimi, .low));
-    // A write that fails changes nothing remembered.
+    // A write that fails changes nothing remembered, and is recorded once
+    // with the store's error.
+    var records: log.testing.Records = .{ .only = .@"models.operation_failed" };
+    runtime.log_sink = records.sink();
     try std.testing.expectEqual(contract.ReasoningEffortResult.persistence_failed, runtime.setReasoningEffort(kimi, .high));
+    runtime.log_sink = null;
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"models.operation_failed", .@"error", .{
+        .operation = "set_reasoning_effort",
+        .stage = "commit",
+        .reason = "persistence_failed",
+        .@"error" = "WriteFailed",
+        .origin = @tagName(log.storageFailureOrigin(error.WriteFailed)),
+    });
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(kimi));
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testSelectedEffort(runtime, "kimi"));
     fixture.runtime.efforts_store.?.commit_fault = .none;
@@ -4704,6 +4784,10 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
         .protocol = .openai_responses,
         .normalized_base_url = "https://api.openai.com/v1/responses",
     };
+    // Only the changes a person asked for are recorded when they fail.
+    var records: log.testing.Records = .{ .only = .@"models.operation_failed" };
+    runtime.log_sink = records.sink();
+    defer runtime.log_sink = null;
     runtime.store.?.commit_fault = .outcome_unknown;
     // The tombstone a new provider is reserved under.
     try std.testing.expect(!runtime.createWithCredential("provider-secret", spec).accepted);
@@ -4720,7 +4804,7 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
     var reserved = try runtime.registry.clone();
     defer reserved.deinit();
     try reserved.reserveCredentialDeletion("custom-provider-00000000000000000000000000000002");
-    try std.testing.expect(runtime.commitCandidate(&reserved, false, .bookkeeping).accepted);
+    try std.testing.expect(runtime.commitCandidate(&reserved, false, .bookkeeping, null).accepted);
     runtime.store.?.commit_fault = .outcome_unknown;
     runtime.drainCredentialCleanup();
     try std.testing.expect(runtime.store_healthy);
@@ -4741,6 +4825,14 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
         .model = .{ .id = "gpt-6" },
     } }).accepted);
     try std.testing.expect(!runtime.store_healthy);
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    inline for (.{ "create_provider", "add_model" }, 0..) |operation, index| try records.expect(index, .@"models.operation_failed", .@"error", .{
+        .operation = operation,
+        .stage = "commit",
+        .reason = "persistence_unavailable",
+        .@"error" = "PersistenceOutcomeUnknown",
+        .origin = @tagName(log.storageFailureOrigin(error.PersistenceOutcomeUnknown)),
+    });
 }
 
 test "denied canonical readback reports one environmental health transition for an authority command" {
