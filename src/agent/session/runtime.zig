@@ -28,6 +28,7 @@ const video_tool = contract.generate_video;
 const vision_tool = contract.view_image;
 const delivery_tool = @import("agent_file_delivery");
 const mcp_manage = contract.mcp_manage;
+const scheduled_tasks_tool = contract.scheduled_tasks;
 // Intentional same-module cycle with session.zig; Runtime and Session retain
 // direct typed references without introducing a speculative context layer.
 const root = @import("../session.zig");
@@ -407,7 +408,13 @@ pub const Runtime = struct {
         dependencies_descriptor.description = sdk.bytesView(contract.load_office_dependencies.description);
         dependencies_descriptor.input_schema_json = sdk.bytesView(contract.load_office_dependencies.schema);
         dependencies_descriptor.execute = Session.executeOfficeDependencies;
-        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, dependencies_descriptor };
+        var scheduled_tasks_descriptor = mcp_descriptor;
+        scheduled_tasks_descriptor.name = sdk.bytesView(scheduled_tasks_tool.name);
+        scheduled_tasks_descriptor.description = sdk.bytesView(scheduled_tasks_tool.description);
+        scheduled_tasks_descriptor.input_schema_json = sdk.bytesView(scheduled_tasks_tool.schema);
+        scheduled_tasks_descriptor.execute = Session.executeScheduledTasks;
+        scheduled_tasks_descriptor.release_result = Session.releaseScheduledTasksResult;
+        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, dependencies_descriptor, scheduled_tasks_descriptor };
         runtime_config.host_tools = &host_tools;
         runtime_config.host_tool_count = host_tools.len;
         const mcp_registry_generation = if (limits.mcp_input) |input|
@@ -467,7 +474,7 @@ pub const Runtime = struct {
     }
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
-        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_office_dependencies.name };
+        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_office_dependencies.name, scheduled_tasks_tool.name };
         const views = try self.allocator.alloc(wire.BytesViewV1, capabilities.builtins.len + names.len);
         for (capabilities.builtins, views[0..capabilities.builtins.len]) |tool, *view|
             view.* = sdk.bytesView(capabilities.wireName(tool));

@@ -278,6 +278,12 @@ Schedule persistence recovery 由 Schedule owner 决策；旧格式自动 hard c
 
 Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + source_generation + protocol`，删除 global selection revision。被替代旧格式先 exact quarantine 再原子安装空当前 store，无转换、双读或重放；失败保持真实错误。当前格式的提交、未知结果与显式恢复仍由 Schedule owner 处理，不用起始偏好作为恢复依据。启动或重置 Models 时对 Metask 来源代次的改写只替换绑定中的代次，不改 epoch、启用状态与健康；已经 needs_attention 的定义不自动恢复。[旧格式识别](transition-compatibility.md#定时任务退役格式识别)与[计时边界补建](transition-compatibility.md#定时任务计时边界补建)登记在过渡兼容，删除条件见该文。
 
+#### 在对话里管理
+
+Run 的 `ManageScheduledTasks` 调用由 Product Control 的 `scheduled_task_requests` 接住：回调线程只把调用放进有界信箱并唤醒主线程，从不等它；主线程在 `drainAgentEvents` 的事件处理之后逐个回答，经 Task 交回执行进程里等待的 Session。回答用的是定时任务页的同一组入口：`createScheduledTask`、`updateScheduledTask`、`setScheduledTaskEnabled`、`deleteScheduledTask`，校验、持久化与 epoch 并发保护都与页面相同；列出读 Schedule 的只读视图，标题与指令按页面投影的方式隐去已知凭据。
+
+审批卡、审核器和执行都经同一个 `plan` 得出一次调用要做什么。Run 的模型取自 Task 的 execution；审批模式上限是 Run 接纳时 Task 的模式（只在内存中记在 Run 上）与当前模式中较窄的一个，所以用户在卡片挂着时把 Task 改宽，建出的计划也不会比卡片显示的宽。系统时区由 Application 经端口提供，每次读取；对不上固定 IANA 集合时不猜。Task 在请求需要卡片或审核时保存参数副本；Control 在 lifecycle pass 中、审核准备之前写好卡片的 presentation 与审核器的 Host 事实，按值交给 Task。修改和删除提交列出时的 epoch，epoch 只在编辑、暂停、恢复时增加，触发运行不改变它。工具卡从历史里这次调用的结果投影，不另存记录。
+
 ### 2.4 Skill authority 与本地资产
 
 Product Skill aggregate 拥有本地资产 inventory、management transaction、enablement policy、Workspace catalog authority 与其持久化健康。Agent 拥有 AgentCore catalog acquisition、opaque lease 与运行时 catalog identity；Application 只注入 FileStore、受限文件能力、原生 picker 和经过验证的内置 Skill 根。Product Control 负责 Workspace/Task authority、shared Executor admission、全局 revision 与完整 snapshot，不读取 Skill 内部 state 或拼装物理路径。
