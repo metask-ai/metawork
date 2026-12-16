@@ -599,6 +599,29 @@ pub const CustomModelTestStatus = enum {
     failed,
 };
 
+/// What a custom model's test came to, as Application reports it. The
+/// person sees only whether it connected; the failure's detail is for its
+/// one record.
+pub const CustomModelTestResult = union(enum) {
+    connected,
+    failed: CustomModelTestFailure,
+};
+
+pub const CustomModelTestFailure = struct {
+    reason: Reason,
+    /// What the Provider answered when it refused the request.
+    http_status: ?u16 = null,
+    category: ?Category = null,
+    /// Where a request that got no answer failed.
+    transport: ?Transport = null,
+    /// Why the test could not start on this computer.
+    err: ?anyerror = null,
+
+    pub const Reason = enum { invalid_input, run_failed, provider_rejected, timed_out, invalid_result, cancelled, not_started };
+    pub const Category = enum { invalid_request, unauthorized, forbidden, not_found, rate_limited, provider_failure, other };
+    pub const Transport = enum { dns, connect, tls, write, read, invalid_http, other };
+};
+
 pub const CustomProviderCredentialStatus = enum {
     missing,
     ready,

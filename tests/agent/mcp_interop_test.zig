@@ -5518,7 +5518,7 @@ fn configureTaskSwitchProvider(control: *product_control.Runtime, endpoint: []co
         .rejected => return error.TestUnexpectedResult,
     };
     prepared.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, .connected).accepted);
     const ready = control.modelsView().custom_providers[view.custom_providers.len - 1];
     return .{ .target = .{ .source_id = ready.id, .model_id = model }, .expected_source_generation = ready.source_generation, .expected_catalog_generation = ready.catalog_generation };
 }

@@ -3815,7 +3815,7 @@ test "new Task model selection uses the full custom connection with or without a
         .rejected => return error.TestUnexpectedResult,
     };
     probe.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe_command, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe_command, .connected).accepted);
     const ready = control.modelsView().custom_providers[0];
     const selection: product_control.NewTaskModelSelectionInput = .{ .target = probe_command.model, .expected_source_generation = ready.source_generation, .expected_catalog_generation = ready.catalog_generation };
     const workspace_id = try control.openWorkspace(productControlTaskInput());
@@ -3894,7 +3894,7 @@ test "a Custom Provider placeholder key is sent but never masked, refused or scr
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, .connected).accepted);
     const ready = control.modelsView().custom_providers[0];
     const task_id = try control.createTaskInWorkspace(workspace_id, epoch, .{ .target = probe.model, .expected_source_generation = ready.source_generation, .expected_catalog_generation = ready.catalog_generation }, null, null, .{ .interactive = null });
     const task = control.testTask(task_id).?;
@@ -3949,7 +3949,7 @@ fn configureTaskRebindTarget(control: *product_control.Runtime) !models_contract
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, .connected).accepted);
     return probe;
 }
 
@@ -3977,7 +3977,7 @@ fn configureTaskRebindModel(control: *product_control.Runtime, model_id: []const
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, .connected).accepted);
     return probe;
 }
 

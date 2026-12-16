@@ -69,7 +69,7 @@ pub const ModelsManagement = struct {
     replace_custom_provider_credential_fn: *const fn (*anyopaque, []const u8, models_contract.CustomProviderSelectionCommand) models_contract.CommandResult,
     submit_custom_provider_fn: *const fn (*anyopaque, models_contract.CustomProviderCommand) models_contract.CommandResult,
     begin_custom_provider_probe_fn: *const fn (*anyopaque, models_contract.CustomModelTestCommand) models_contract.Preparation,
-    complete_custom_model_test_fn: *const fn (*anyopaque, models_contract.CustomModelTestCommand, bool) models_contract.CommandResult,
+    complete_custom_model_test_fn: *const fn (*anyopaque, models_contract.CustomModelTestCommand, models_contract.CustomModelTestResult) models_contract.CommandResult,
     follow_metask_principal_fn: *const fn (*anyopaque, ?[]const u8, u64) models_contract.MetaskFollow,
     set_metask_catalog_active_fn: *const fn (*anyopaque, bool) void,
     metask_catalog_next_fn: *const fn (*anyopaque) ?u64,
@@ -111,8 +111,8 @@ pub const ModelsManagement = struct {
     pub fn beginCustomProviderProbe(self: ModelsManagement, command: models_contract.CustomModelTestCommand) models_contract.Preparation {
         return self.begin_custom_provider_probe_fn(self.context, command);
     }
-    pub fn completeCustomModelTest(self: ModelsManagement, command: models_contract.CustomModelTestCommand, succeeded: bool) models_contract.CommandResult {
-        return self.complete_custom_model_test_fn(self.context, command, succeeded);
+    pub fn completeCustomModelTest(self: ModelsManagement, command: models_contract.CustomModelTestCommand, result: models_contract.CustomModelTestResult) models_contract.CommandResult {
+        return self.complete_custom_model_test_fn(self.context, command, result);
     }
     /// The account an Account publication leaves, by its principal; null
     /// when none is signed in.

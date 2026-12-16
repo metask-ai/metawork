@@ -1507,13 +1507,13 @@ pub const Runtime = struct {
     pub fn completeTest(
         self: *Runtime,
         command: contract.CustomModelTestCommand,
-        succeeded: bool,
+        result: contract.CustomModelTestResult,
     ) contract.CommandResult {
         self.assertMainThread();
         if (!self.store_healthy) return .rejected(.persistence_unavailable);
         var candidate = self.registry.clone() catch |err| return .rejected(mapRegistryError(err));
         defer candidate.deinit();
-        candidate.completeTest(command, succeeded) catch |err|
+        candidate.completeTest(command, result == .connected) catch |err|
             return .rejected(mapRegistryError(err));
         return self.commitCandidate(&candidate, true, .authority, .complete_test);
     }
@@ -2735,7 +2735,7 @@ test "Models Runtime owns durable custom providers and source resolution" {
             .expected_provider_revision = selection.expected_provider_revision,
             .expected_source_generation = view.source_generation,
             .expected_catalog_generation = view.catalog_generation,
-        }, true).accepted);
+        }, .connected).accepted);
         const provider = runtime.views()[0];
         try std.testing.expectEqual(contract.Protocol.openai_responses, runtime.exact(
             .{ .source_id = selection.source_id, .model_id = "gpt-5" },
@@ -2844,7 +2844,7 @@ test "Models explicit resolution preserves the global default across sources" {
         .expected_catalog_generation = configuring.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
     const ready = runtime.views()[0];
     try std.testing.expect((try runtime.resolveModel(target, ready.source_generation +% 1, ready.catalog_generation)) == null);
     try std.testing.expect((try runtime.resolveModel(target, ready.source_generation, ready.catalog_generation +% 1)) == null);
@@ -2964,7 +2964,7 @@ test "credential replacement revokes readiness before writing and restores fresh
         .expected_provider_revision = initial.provider_revision,
         .expected_source_generation = initial.source_generation,
         .expected_catalog_generation = initial.catalog_generation,
-    }, true).accepted);
+    }, .connected).accepted);
     try std.testing.expect(runtime.rememberPreference(.{ .source_id = TestVault.slot, .model_id = "model-1" }).accepted);
 
     try std.testing.expect(!runtime.replaceCredential(" new-secret\t", selection).accepted);
@@ -3581,7 +3581,7 @@ test "fixed image model resolves without user configuration alongside a Custom d
         .expected_catalog_generation = provider.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
     try std.testing.expect(runtime.rememberPreference(probe.model).accepted);
     const dialogue_revision = runtime.view().selection_revision;
     const catalog = test_image_catalog;
@@ -4494,7 +4494,7 @@ test "one lookup answers every source state for both identities" {
         .expected_catalog_generation = untested.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
 
     const source = fixture.provider();
     const provider = runtime.views()[0];

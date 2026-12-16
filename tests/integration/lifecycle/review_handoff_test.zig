@@ -102,7 +102,7 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
         .rejected => return error.FixtureProviderRejected,
     };
     candidate.deinit();
-    try std.testing.expect(control.completeCustomModelTest(command, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(command, .connected).accepted);
     try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
 }
 
