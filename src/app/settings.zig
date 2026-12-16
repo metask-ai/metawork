@@ -52,6 +52,17 @@ const Wire = struct {
 
 pub const CommitError = error{ Unavailable, OutOfMemory } || fs.Error;
 
+/// Who acts on a settings write that failed. The disk, its permissions and
+/// other programs holding the file are the user's environment; misuse of
+/// the file layer is MetaWork's own.
+fn commitOrigin(err: CommitError) log.Origin {
+    return switch (err) {
+        error.NoSpace, error.AccessDenied, error.Busy, error.InUse, error.CrossDevice, error.NotFound, error.WrongKind, error.Unsupported => .environment,
+        error.Unavailable, error.OutOfMemory, error.InvalidName, error.AlreadyExists, error.NotEmpty, error.HeldByThisProcess, error.Cancelled, error.Closed => .internal,
+        error.Failed, error.OutcomeUnknown => .unknown,
+    };
+}
+
 pub const Store = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -60,6 +71,8 @@ pub const Store = struct {
     /// The settings directory; null while the store is unavailable.
     dir: ?std.Io.Dir = null,
     values: Values = .{},
+    /// Where the last failed write stopped, for the caller's log record.
+    last_failure: ?fs.Diagnostic = null,
 
     /// Opens or creates `settings/` under `data_root` and reads the file.
     /// Never fails: an unusable store is reported and stays unavailable.
@@ -103,11 +116,29 @@ pub const Store = struct {
     /// Writes `candidate` durably, then adopts it. A failed write changes
     /// nothing in memory.
     pub fn commit(self: *Store, candidate: Values) CommitError!void {
+        self.last_failure = null;
         const dir = self.dir orelse return error.Unavailable;
         const bytes = try encode(self.allocator, candidate);
         defer self.allocator.free(bytes);
-        try self.files.replace(self.io, dir, file_name, prefix, bytes, null);
+        var diagnostic: fs.Diagnostic = undefined;
+        self.files.replace(self.io, dir, file_name, prefix, bytes, &diagnostic) catch |err| {
+            self.last_failure = diagnostic;
+            return err;
+        };
         self.values = candidate;
+    }
+
+    /// The one record a settings change the user made leaves when it could
+    /// not be written. A store that never opened was reported then.
+    pub fn recordCommitFailure(self: *const Store, operation: enum { update, import_legacy }, err: CommitError) void {
+        if (err == error.Unavailable) return;
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"settings.operation_failed", .{
+            .operation = operation,
+            .stage = if (self.last_failure) |failure| failure.step else null,
+            .@"error" = err,
+            .origin = commitOrigin(err),
+        });
     }
 
     /// Records what `values` decides wherever the user has not decided
@@ -341,6 +372,38 @@ test "settings: an unavailable store refuses changes and sends no automatic repo
     try testing.expect(!store.view().available);
     try testing.expect(!store.automaticReportsAllowed());
     try testing.expectError(error.Unavailable, store.commit(.{ .model_setup_introduced = true }));
+}
+
+test "settings: a change that cannot be written is recorded once with where it stopped and why" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    var records: log.testing.Records = .{ .only = .@"settings.operation_failed" };
+    var store = Store.open(testing.allocator, testing.io, fixture.engine.files(0), fixture.tmp.dir, records.sink());
+    defer store.deinit();
+    {
+        fs_engine.testing.arm(.{ .step = .write, .action = .{ .fail = error.NoSpace } });
+        defer fs_engine.testing.disarm();
+        const failed = store.commit(.{ .display_language = .@"zh-CN" });
+        try testing.expectError(error.NoSpace, failed);
+        store.recordCommitFailure(.update, error.NoSpace);
+    }
+    // Nothing changed in memory, and the next write succeeds unrecorded.
+    try testing.expectEqual(@as(?Language, null), store.values.display_language);
+    try store.commit(.{ .display_language = .@"zh-CN" });
+    try testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"settings.operation_failed", .@"error", .{ .operation = "update", .stage = "write", .@"error" = "NoSpace", .origin = "environment" });
+
+    // A store that never opened was reported then; refusing changes now is
+    // not another failure.
+    var blocked: Fixture = undefined;
+    blocked.init();
+    defer blocked.deinit();
+    try blocked.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name, .data = "" });
+    var unavailable = Store.open(testing.allocator, testing.io, blocked.engine.files(0), blocked.tmp.dir, records.sink());
+    defer unavailable.deinit();
+    unavailable.recordCommitFailure(.update, error.Unavailable);
+    try testing.expectEqual(@as(usize, 1), records.count);
 }
 
 test "settings: values carried over fill only what the user has not decided" {

@@ -56,6 +56,11 @@ pub fn strictPathWithin(parent: []const u8, child: []const u8) bool {
     return strictPathWithinFor(nativePathSemantics(), parent, child);
 }
 
+fn unavailable(err: anyerror, cause: ?*?anyerror) Error {
+    if (cause) |out| out.* = err;
+    return error.RootUnavailable;
+}
+
 pub const Error = std.mem.Allocator.Error || error{
     RootUnavailable,
     AllocationUnavailable,
@@ -77,7 +82,7 @@ pub const Root = struct {
         allocator: std.mem.Allocator,
         absolute_path: []const u8,
     ) Error!Root {
-        return openInternal(io, allocator, absolute_path, true);
+        return openWithCause(io, allocator, absolute_path, true, null);
     }
 
     pub fn openExisting(
@@ -85,14 +90,18 @@ pub const Root = struct {
         allocator: std.mem.Allocator,
         absolute_path: []const u8,
     ) Error!Root {
-        return openInternal(io, allocator, absolute_path, false);
+        return openWithCause(io, allocator, absolute_path, false, null);
     }
 
-    fn openInternal(
+    /// Opens the root, creating it when `create` is set. A caller that records
+    /// a failure passes `cause` to learn the system's error behind
+    /// RootUnavailable.
+    pub fn openWithCause(
         io: std.Io,
         allocator: std.mem.Allocator,
         absolute_path: []const u8,
         create: bool,
+        cause: ?*?anyerror,
     ) Error!Root {
         if (absolute_path.len == 0 or
             !std.fs.path.isAbsolute(absolute_path) or
@@ -106,17 +115,17 @@ pub const Root = struct {
                     .open_options = .{ .follow_symlinks = false },
                     .permissions = directoryPermissions(),
                 },
-            ) catch return error.RootUnavailable
+            ) catch |err| return unavailable(err, cause)
         else
             std.Io.Dir.cwd().openDir(
                 io,
                 absolute_path,
                 .{ .follow_symlinks = false },
-            ) catch return error.RootUnavailable;
+            ) catch |err| return unavailable(err, cause);
         errdefer dir.close(io);
         var canonical_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const canonical_len = dir.realPath(io, &canonical_storage) catch
-            return error.RootUnavailable;
+        const canonical_len = dir.realPath(io, &canonical_storage) catch |err|
+            return unavailable(err, cause);
         const canonical = canonical_storage[0..canonical_len];
         if (!std.fs.path.isAbsolute(canonical) or
             !std.unicode.utf8ValidateSlice(canonical))

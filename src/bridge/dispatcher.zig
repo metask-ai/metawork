@@ -1616,7 +1616,19 @@ pub const Dispatcher = struct {
         self.platform.open_external_url_fn(
             self.platform.context,
             parsed.value.url,
-        ) catch return encodeExternalLinkOutcome(output, "unavailable");
+        ) catch |err| {
+            // The command answers `unavailable`; the record says why, never
+            // the address.
+            if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.command_failed", .{
+                .origin = switch (err) {
+                    error.WrongThread, error.RuntimeUnavailable => log.Origin.internal,
+                    else => .environment,
+                },
+                .command = @field(commands.Name, commands.open_external_link),
+                .@"error" = err,
+            });
+            return encodeExternalLinkOutcome(output, "unavailable");
+        };
         return encodeExternalLinkOutcome(output, "opened");
     }
 
@@ -2698,22 +2710,12 @@ pub const Dispatcher = struct {
         try self.delivery.validateConnection(generation, invocation.source.window_id);
         return .{ .generation = generation, .batch_id = batch_id };
     }
-    fn respondAddError(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, err: anyerror) void {
+    /// Answers an add with a reason. Product decides what its own errors mean
+    /// (`refuseAttachmentAdd`); the Bridge only names the transfers it
+    /// refuses itself.
+    fn respondAddRejection(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, reason: product_control.AttachmentStagingRejection) void {
         var buffer: [256]u8 = undefined;
-        const reason: []const u8 = switch (err) {
-            error.InputBusy => "input_busy",
-            error.CleanupFailed, error.DeleteFailed => "cleanup_failed",
-            error.StaleTransfer => "stale_transfer",
-            error.InvalidTransfer => "invalid_transfer",
-            error.UnsupportedType, error.EmptyFile, error.InvalidDisplayName => "unsupported_type",
-            error.FileTooLarge => "file_too_large",
-            error.FileChanged => "file_changed",
-            error.TooManyFiles, error.EmptyBatch => "too_many_files",
-            error.StagingCapacity, error.Capacity, error.OutOfMemory, error.IdentityExhausted => "staging_capacity",
-            error.ShuttingDown, error.ExecutorShuttingDown => "shutting_down",
-            else => "read_failed",
-        };
-        const value = std.fmt.bufPrint(&buffer, "{{\"status\":\"rejected\",\"reason\":\"{s}\"}}", .{reason}) catch unreachable;
+        const value = std.fmt.bufPrint(&buffer, "{{\"status\":\"rejected\",\"reason\":\"{s}\"}}", .{@tagName(reason)}) catch unreachable;
         responder.success(request_id, value) catch {};
     }
     fn addSlot(self: *Dispatcher, responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, generation: u64, window: native_sdk.platform.WindowId, batch: u64) ?u64 {
@@ -2751,46 +2753,46 @@ pub const Dispatcher = struct {
         const source = value.source;
         if (source == .native_paths and self.platform.attachment_input != .native_paths) return error.InvalidBridgePayload;
         if (key.batch_id <= self.receive_high_water) {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         }
         self.receive_high_water = key.batch_id;
         if (self.receive_active != null or self.add_cancel != null) {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         }
         const max_files = @min(attachment_grant.max_batch_files, value.remainingFiles.value);
         if (max_files == 0 or (source == .native_paths and source.native_paths.len > max_files)) {
-            respondAddError(responder, invocation.request.id, error.TooManyFiles);
+            respondAddRejection(responder, invocation.request.id, .too_many_files);
             return;
         }
         const control = try self.requireProductControl();
         if (source == .file_bytes) {
             const files = source.file_bytes;
             if (files.len == 0 or files.len > max_files) {
-                respondAddError(responder, invocation.request.id, error.TooManyFiles);
+                respondAddRejection(responder, invocation.request.id, .too_many_files);
                 return;
             }
             var metadata: [attachment_grant.max_batch_files]product_control.AttachmentReceiveFile = undefined;
             for (files, 0..) |file, index| {
                 const size = try handlers.parseWireId(file.sizeBytes);
                 metadata[index] = .{ .display_name = file.name, .size_bytes = std.math.cast(usize, size) orelse {
-                    respondAddError(responder, invocation.request.id, error.FileTooLarge);
+                    respondAddRejection(responder, invocation.request.id, .file_too_large);
                     return;
                 } };
             }
             const product_id = control.prepareAttachmentAdd() catch |err| {
-                respondAddError(responder, invocation.request.id, err);
+                respondAddRejection(responder, invocation.request.id, control.refuseAttachmentAdd(null, .admission, err));
                 return;
             };
             const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
                 _ = control.cancelAttachmentPreparation(product_id);
-                respondAddError(responder, invocation.request.id, error.InputBusy);
+                respondAddRejection(responder, invocation.request.id, .input_busy);
                 return;
             };
             self.receive_active = .{ .batch_id = key.batch_id, .product_id = product_id, .unified = true, .bytes = true };
             control.beginPreparedAttachmentBytes(completion, product_id, metadata[0..files.len]) catch |err| {
-                self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+                self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
                 return;
             };
             return;
@@ -2798,16 +2800,16 @@ pub const Dispatcher = struct {
         var path_storage: [native_sdk.platform.max_drop_paths_bytes]u8 = undefined;
         const paths = if (source == .native_paths) addPaths(source.native_paths, &path_storage) catch |err| {
             if (err != error.TooManyFiles) return err;
-            respondAddError(responder, invocation.request.id, err);
+            respondAddRejection(responder, invocation.request.id, .too_many_files);
             return;
         } else &.{};
         const product_id = control.prepareAttachmentAdd() catch |err| {
-            respondAddError(responder, invocation.request.id, err);
+            respondAddRejection(responder, invocation.request.id, control.refuseAttachmentAdd(null, .admission, err));
             return;
         };
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
             _ = control.cancelAttachmentPreparation(product_id);
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
         self.receive_active = .{ .batch_id = key.batch_id, .product_id = product_id, .unified = true, .bytes = false };
@@ -2817,24 +2819,24 @@ pub const Dispatcher = struct {
         if (source == .workspace_file or source == .message_file) {
             control.beginAttachmentReference(completion, product_id, if (source == .workspace_file) .{ .file = source.workspace_file } else .{ .message = source.message_file }) catch |err| {
                 _ = control.cancelAttachmentPreparation(product_id);
-                self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+                self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
             };
         } else if (source == .native_paths) {
-            self.attachmentDialogResult(completion, .{ .files = .{ .paths = paths, .count = source.native_paths.len } });
+            self.attachmentDialogResult(completion, .{ .files = .{ .paths = paths, .count = source.native_paths.len } }, error.DialogFailed);
         } else if (self.automation.active()) {
             const selected_paths = self.automation.attachmentPaths() orelse {
-                self.attachmentDialogResult(completion, .failed);
+                self.attachmentDialogResult(completion, .failed, error.AutomationPathsUnavailable);
                 return;
             };
             const count = countAutomationAttachmentPaths(selected_paths) orelse {
-                self.attachmentDialogResult(completion, .failed);
+                self.attachmentDialogResult(completion, .failed, error.AutomationPathsUnavailable);
                 return;
             };
-            self.attachmentDialogResult(completion, .{ .files = .{ .paths = selected_paths, .count = count } });
+            self.attachmentDialogResult(completion, .{ .files = .{ .paths = selected_paths, .count = count } }, error.DialogFailed);
         } else {
             self.attachment_dialog_completion = .{ .context = self, .result_fn = attachmentDialogCallback };
-            const handle = self.platform.request_dialog_fn(self.platform.context, completion, invocation.source.window_id, .{ .open = .{ .title = "Choose files", .allow_multiple = true } }, &self.attachment_dialog_completion) catch {
-                self.attachmentDialogResult(completion, .failed);
+            const handle = self.platform.request_dialog_fn(self.platform.context, completion, invocation.source.window_id, .{ .open = .{ .title = "Choose files", .allow_multiple = true } }, &self.attachment_dialog_completion) catch |err| {
+                self.attachmentDialogResult(completion, .failed, err);
                 return;
             };
             for (&self.attachment_in_flight) |*slot| if (slot.active and slot.completion_id == completion) {
@@ -2845,10 +2847,12 @@ pub const Dispatcher = struct {
 
     fn attachmentDialogCallback(context: *anyopaque, id: u64, result: Dialog.Result) void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.attachmentDialogResult(id, result);
+        self.attachmentDialogResult(id, result, error.DialogFailed);
     }
 
-    fn attachmentDialogResult(self: *Dispatcher, id: u64, result: Dialog.Result) void {
+    /// `dialog_error` is what a `.failed` dialog returned, if it said; a
+    /// dialog that answered `.failed` itself said nothing more.
+    fn attachmentDialogResult(self: *Dispatcher, id: u64, result: Dialog.Result, dialog_error: anyerror) void {
         const slot = for (&self.attachment_in_flight) |*item| {
             if (item.active and item.completion_id == id) break item;
         } else return;
@@ -2870,7 +2874,7 @@ pub const Dispatcher = struct {
             .files => |files| files,
             else => {
                 _ = control.cancelAttachmentPreparation(active.product_id);
-                self.completeAttachmentStaging(id, if (result == .cancelled) .cancelled else .{ .rejected = .read_failed });
+                self.completeAttachmentStaging(id, if (result == .cancelled) .cancelled else .{ .rejected = control.refuseAttachmentAdd(id, .dialog, dialog_error) });
                 return;
             },
         };
@@ -2881,23 +2885,7 @@ pub const Dispatcher = struct {
         }
         control.beginPreparedAttachmentStaging(id, active.product_id, selected.count, selected.paths) catch |err| {
             _ = control.cancelAttachmentPreparation(active.product_id);
-            self.completeAttachmentStaging(id, .{ .rejected = addRejection(err) });
-        };
-    }
-
-    fn addRejection(err: anyerror) product_control.AttachmentStagingRejection {
-        return switch (err) {
-            error.InvalidTransfer => .invalid_transfer,
-            error.StaleTransfer => .stale_transfer,
-            error.InputBusy => .input_busy,
-            error.CleanupFailed, error.DeleteFailed => .cleanup_failed,
-            error.UnsupportedType, error.EmptyFile, error.InvalidDisplayName => .unsupported_type,
-            error.TooManyFiles, error.EmptyBatch => .too_many_files,
-            error.FileTooLarge => .file_too_large,
-            error.FileChanged => .file_changed,
-            error.StagingCapacity, error.OutOfMemory, error.Capacity, error.IdentityExhausted => .staging_capacity,
-            error.ShuttingDown, error.ExecutorShuttingDown => .shutting_down,
-            else => .read_failed,
+            self.completeAttachmentStaging(id, .{ .rejected = control.refuseAttachmentAdd(id, .admission, err) });
         };
     }
     fn appendAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -2909,11 +2897,11 @@ pub const Dispatcher = struct {
         const value = parsed.value;
         const key = try self.requireAddKey(invocation, value.generation, value.batchId);
         const active = self.receive_active orelse {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         };
         if (!active.unified or !active.bytes or active.batch_id != key.batch_id) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         if (self.add_cancel != null) {
@@ -2924,27 +2912,28 @@ pub const Dispatcher = struct {
         defer std.crypto.secureZero(u8, &bytes);
         const decoder = std.base64.standard.Decoder;
         const size = decoder.calcSizeForSlice(value.dataBase64) catch {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         if (size == 0 or size > bytes.len) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         decoder.decode(bytes[0..size], value.dataBase64) catch {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         const offset = std.math.cast(usize, try handlers.parseWireId(value.offset)) orelse {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
-        (try self.requireProductControl()).appendAttachmentBytes(completion, active.product_id, value.fileIndex, offset, bytes[0..size]) catch |err| {
-            self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+        const control = try self.requireProductControl();
+        control.appendAttachmentBytes(completion, active.product_id, value.fileIndex, offset, bytes[0..size]) catch |err| {
+            self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
         };
     }
     fn finishAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -2955,11 +2944,11 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const key = try self.requireAddKey(invocation, parsed.value.generation, parsed.value.batchId);
         const active = self.receive_active orelse {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         };
         if (!active.unified or !active.bytes or active.batch_id != key.batch_id) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         if (self.add_cancel != null) {
@@ -2967,11 +2956,12 @@ pub const Dispatcher = struct {
             return;
         }
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
-        (try self.requireProductControl()).finishAttachmentBytes(completion, active.product_id) catch |err| {
-            self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+        const control = try self.requireProductControl();
+        control.finishAttachmentBytes(completion, active.product_id) catch |err| {
+            self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
         };
     }
     // A failed unpublished batch owns records that have no grants. Once a
@@ -3150,17 +3140,12 @@ pub const Dispatcher = struct {
             respondAttachmentRejected(responder, request_id, .staging_capacity);
             return;
         };
-        (self.requireProductControl() catch {
+        const control = self.requireProductControl() catch {
             self.completeAttachmentRejected(completion_id, .shutting_down);
             return;
-        }).beginAttachmentStaging(completion_id, path_count, paths) catch |err| {
-            self.completeAttachmentRejected(completion_id, switch (err) {
-                error.ShuttingDown => .shutting_down,
-                error.Capacity, error.OutOfMemory => .staging_capacity,
-                error.InputBusy => .input_busy,
-                error.CleanupFailed => .cleanup_failed,
-                else => .read_failed,
-            });
+        };
+        control.beginAttachmentStaging(completion_id, path_count, paths) catch |err| {
+            self.completeAttachmentRejected(completion_id, control.refuseAttachmentAdd(completion_id, .admission, err));
         };
     }
 
@@ -3234,7 +3219,7 @@ pub const Dispatcher = struct {
                 .cancelled => {
                     if (batch_id) |batch| {
                         _ = self.cleanAdd(generation, window_id, batch) catch {
-                            respondAddError(responder, request_id, error.CleanupFailed);
+                            respondAddRejection(responder, request_id, .cleanup_failed);
                             return;
                         };
                     }
@@ -3260,7 +3245,7 @@ pub const Dispatcher = struct {
                         self.releaseAttachmentDescriptors(descriptors);
                         if (batch_id) |batch| {
                             _ = self.cleanAdd(generation, window_id, batch) catch {
-                                respondAddError(responder, request_id, error.CleanupFailed);
+                                respondAddRejection(responder, request_id, .cleanup_failed);
                                 return;
                             };
                         }
@@ -4247,15 +4232,21 @@ pub const Dispatcher = struct {
         };
         return switch (self.platform.open_directory_fn(self.platform.context, directory)) {
             .opened => "{\"opened\":true}",
-            .directory_unavailable => self.workspaceOpenFailed("directory_unavailable", directory),
-            .system_open_failed => self.workspaceOpenFailed("system_open_failed", directory),
+            .directory_unavailable => |err| self.workspaceOpenFailed("directory_unavailable", directory, err),
+            .system_open_failed => |err| self.workspaceOpenFailed("system_open_failed", directory, err),
         };
     }
 
-    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8) []const u8 {
+    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8, err: anyerror) []const u8 {
         if (self.log_sink) |sink| sink.record(.@"error", .@"workspace.open_failed", .{
-            .origin = log.Origin.environment,
+            // The Host had no runtime or was asked off its thread; anything else
+            // is the folder or the system that opens it.
+            .origin = switch (err) {
+                error.WrongThread, error.RuntimeUnavailable => log.Origin.internal,
+                else => .environment,
+            },
             .reason = log.literal(reason),
+            .@"error" = err,
             .path = log.PathFeatures.init(directory, .workspace, directory.len >= std.Io.Dir.max_path_bytes),
         });
         return "{\"opened\":false,\"reason\":\"" ++ reason ++ "\"}";
@@ -10163,13 +10154,20 @@ test "Dispatcher validates authority before domain calls and preserves committed
     }
     try std.testing.expectEqual(@as(usize, 3), harness.external_link_calls);
     harness.external_link_error = error.SystemHandlerUnavailable;
+    var link_records: log.testing.Records = .{};
+    const previous_sink = dispatcher.log_sink;
+    dispatcher.log_sink = link_records.sink();
     const unavailable_link = native_dispatcher.dispatch(
         "{\"id\":\"unavailable-link\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com\"}}",
         source,
         &response,
     );
+    dispatcher.log_sink = previous_sink;
     try std.testing.expect(std.mem.indexOf(u8, unavailable_link, "\"outcome\":\"unavailable\"") != null);
     try std.testing.expectEqual(@as(usize, 4), harness.external_link_calls);
+    // The answer is `unavailable`; the one record says why, never the address.
+    try std.testing.expectEqual(@as(usize, 1), link_records.count);
+    try link_records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "environment", .command = commands.open_external_link, .@"error" = "SystemHandlerUnavailable" });
     harness.external_link_error = null;
     var recovery_request_storage: [256]u8 = undefined;
     const task_recovery_request = try std.fmt.bufPrint(
@@ -10687,6 +10685,41 @@ test "a dropped path stages a whole original without a byte round trip" {
     try capture.wait(&control_runtime, &dispatcher, 4);
     try capture.expect("\"status\":\"ready\"");
     try capture.expect("\"displayName\":\"pasted.bin\"");
+
+    // A dropped file that is gone when it is read is answered like any
+    // refusal. Product, which held the system's error, records it once; the
+    // Bridge records nothing.
+    var records: log.testing.Records = .{};
+    control_runtime.attachments.log_sink = records.sink();
+    dispatcher.log_sink = records.sink();
+    var sources_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sources_len = try sources.dir.realPath(std.testing.io, &sources_buffer);
+    const missing = try std.fs.path.join(fixture_arena.allocator(), &.{ sources_buffer[0..sources_len], "missing.txt" });
+    const missing_begin = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), .{
+        .generation = "1",
+        .batchId = "3",
+        .source = .{ .kind = "native_paths", .paths = [_][]const u8{missing} },
+    }, .{});
+    try capture.invoke(native, source, commands.begin_attachment_add, missing_begin);
+    try capture.wait(&control_runtime, &dispatcher, 5);
+    try capture.expect("\"status\":\"rejected\",\"reason\":\"read_failed\"");
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"attachment.operation_failed", .@"error", .{
+        .operation = "add",
+        .stage = "probe",
+        .reason = "read_failed",
+        .@"error" = "FileNotFound",
+        .origin = "environment",
+        .path = .{
+            .bytes = missing.len,
+            .non_ascii = for (missing) |byte| {
+                if (!std.ascii.isAscii(byte)) break true;
+            } else false,
+            .spaces = std.mem.indexOfScalar(u8, missing, ' ') != null,
+            .location = "external",
+            .over_limit = false,
+        },
+    });
 }
 
 test "unified add async jobs join cancellation and freeze their protocol producer" {
@@ -10906,7 +10939,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         if (std.mem.eql(u8, entry.display_name, "file9.txt")) {
             // A directory at the original path deterministically denies deletion.
             debt_path = try std.fmt.bufPrint(&debt_path_buffer, "0/{s}.txt", .{entry.file.name});
-            try store.deleteChecked(entry.file);
+            try store.deleteChecked(entry.file, null);
             try store.root.createDir(std.testing.io, debt_path.?, .default_dir);
         }
         if (std.mem.eql(u8, entry.display_name, "file10.txt")) untouched_id = entry.id;
@@ -11063,7 +11096,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
             }
             var blocker_buffer: [80]u8 = undefined;
             const blocker = try std.fmt.bufPrint(&blocker_buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-            try store.deleteChecked(file);
+            try store.deleteChecked(file, null);
             try store.root.createDir(std.testing.io, blocker, .default_dir);
             // Fault injection deliberately breaks the one-debt-per-record
             // invariant. Keep every injected entry live so pruning cannot hide

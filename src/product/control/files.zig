@@ -838,6 +838,15 @@ pub fn finishAttachmentBytes(self: *Runtime, completion_id: u64, id: u64) Error!
 pub fn cancelAttachmentStaging(self: *Runtime, completion_id: u64) bool {
     return self.attachment_lane.cancelStaging(completion_id);
 }
+/// The answer to an attachment add that ended before or instead of its
+/// worker: what `err` from `stage` means to the user, recorded once when it
+/// is a failure. Product's one table of these reasons is the staging lane's.
+pub fn refuseAttachmentAdd(self: *const Runtime, completion_id: ?u64, stage: attachment_staging.Stage, err: anyerror) attachment_staging.Rejection {
+    const rejection = attachment_staging.reject(err);
+    attachment_staging.recordRejection(&self.attachments, completion_id, null, rejection, .{ .stage = stage, .err = err });
+    return rejection;
+}
+
 pub fn drainAttachmentStagingCompletions(self: *Runtime, sink: AttachmentStagingSink) void {
     defer self.pruneInputRetries();
     self.attachment_lane.drainCompletions(&self.attachments, sink);
