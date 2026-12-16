@@ -1877,7 +1877,7 @@ pub const Runtime = struct {
     /// Application's port to the component's jobs; null until Application
     /// attaches its installer, and while it has none.
     office_jobs: ?office_component.Jobs = null,
-    /// Office requests Runs raised on LoadOfficeDependencies' thread, for
+    /// Office requests Runs raised on LoadPythonRuntime' thread, for
     /// the main thread to hand to their Tasks.
     office_handoff: office_handoff.Mailbox = .{},
     /// Runs' ManageScheduledTasks calls, from their callbacks' threads to

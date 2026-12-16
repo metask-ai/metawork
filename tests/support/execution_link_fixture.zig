@@ -360,7 +360,7 @@ const FakeRuntime = struct {
     fn cancelExercised(context: ?*anyopaque, run_id: u64) agent.Error!void {
         var summary_storage: [1024]u8 = undefined;
         var summary = std.Io.Writer.fixed(&summary_storage);
-        if (stashed_office) |office| if (office.dependencies_fn) |load| {
+        if (stashed_office) |office| if (office.python_runtime_fn) |load| {
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             if (load(office.context, arena.allocator(), run_id)) |answer|

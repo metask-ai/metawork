@@ -106,7 +106,7 @@ pub const parseMcpManage = mcp_manage.parse;
 pub const scheduled_tasks = contract.scheduled_tasks;
 pub const ScheduledTasksInput = scheduled_tasks.Input;
 pub const read_office = contract.read_office;
-pub const load_office_dependencies = contract.load_office_dependencies;
+pub const load_python_runtime = contract.load_python_runtime;
 pub const view_image = @import("agent_contract").view_image;
 pub const FileDeliveryInput = deliver_file.Input;
 pub const FileDeliveryInspection = deliver_file.Inspection;
@@ -2990,7 +2990,7 @@ pub const Session = struct {
             generate_video.Failure => generate_video.name,
             view_image.Failure, completion_failure => view_image.name,
             read_office.Failure => read_office.name,
-            load_office_dependencies.Failure => load_office_dependencies.name,
+            load_python_runtime.Failure => load_python_runtime.name,
             deliver_file.Failure => deliver_file.name,
             McpManageFailure => mcp_manage.name,
             ScheduledTasksFailure => scheduled_tasks.name,
@@ -3014,7 +3014,7 @@ pub const Session = struct {
                 .write_failed, .cleanup_incomplete => .environment,
                 .unavailable => .unknown,
             },
-            load_office_dependencies.Failure => switch (reason) {
+            load_python_runtime.Failure => switch (reason) {
                 .cancelled => .user,
                 .unavailable => .unknown,
             },
@@ -3639,9 +3639,9 @@ pub const Session = struct {
         return result;
     }
 
-    /// LoadOfficeDependencies takes no argument: it answers what the Run's
+    /// LoadPythonRuntime takes no argument: it answers what the Run's
     /// Office effects froze when it started.
-    pub fn executeOfficeDependencies(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    pub fn executePythonRuntime(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         const result = out orelse return wire.HOST_FATAL;
         result.* = emptyOwnedBytes();
@@ -3649,7 +3649,7 @@ pub const Session = struct {
         defer self.releaseCoreCallback();
         var arena = std.heap.ArenaAllocator.init(runtime.allocator);
         defer arena.deinit();
-        const outcome = switch (self.performOfficeDependencies(arena.allocator())) {
+        const outcome = switch (self.performPythonRuntime(arena.allocator())) {
             .answer => |value| value,
             .failed => |reason| return self.toolFailed(raw_run.?.run_id, reason),
         };
@@ -3658,7 +3658,7 @@ pub const Session = struct {
         return wire.HOST_OK;
     }
 
-    fn performOfficeDependencies(self: *Session, arena: std.mem.Allocator) union(enum) { answer: load_office_dependencies.Outcome, failed: load_office_dependencies.Failure } {
+    fn performPythonRuntime(self: *Session, arena: std.mem.Allocator) union(enum) { answer: load_python_runtime.Outcome, failed: load_python_runtime.Failure } {
         self.lock();
         if (self.state == .closed or self.state == .closing or self.termination_signal != null) {
             self.unlock();
@@ -3668,7 +3668,7 @@ pub const Session = struct {
             self.unlock();
             return .{ .failed = .unavailable };
         };
-        const load = input.dependencies_fn orelse {
+        const load = input.python_runtime_fn orelse {
             self.unlock();
             return .{ .failed = .unavailable };
         };

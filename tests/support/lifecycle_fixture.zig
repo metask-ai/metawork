@@ -1262,12 +1262,12 @@ fn validHostBudget(optional: ?*const wire.DurableBudgetProfileV1) bool {
 }
 
 /// Every Session routes every read, fetch and Host read to the callback,
-/// and allows LoadOfficeDependencies, which only reports a state.
+/// and allows LoadPythonRuntime, which only reports a state.
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
     if (rules.deny_count != 0) return false;
     if (rules.allow_count != 1 or rules.allow == null or
-        !std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "LoadOfficeDependencies")) return false;
+        !std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "LoadPythonRuntime")) return false;
     const routed = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice" };
     if (rules.ask_count < routed.len or rules.ask == null) return false;
     for (routed, rules.ask.?[0..routed.len]) |name, view| {
@@ -1415,7 +1415,7 @@ pub fn sessionCreate(
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
                 host.allowed_tool_count == 18 and
-                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadOfficeDependencies") and
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadPythonRuntime") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[17]) catch "", "ManageScheduledTasks") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[11]) catch "", "DeliverFile") and

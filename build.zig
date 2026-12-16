@@ -375,13 +375,13 @@ pub fn build(b: *std.Build) void {
     });
     const read_office_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-read-office-unit", .root_module = read_office_unit }));
     b.step("test-read-office-unit", "Run ReadOffice argument, schema and failure message tests").dependOn(&read_office_unit_run.step);
-    const office_dependencies_unit = b.createModule(.{
-        .root_source_file = b.path("src/agent/load_office_dependencies.zig"),
+    const python_runtime_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/load_python_runtime.zig"),
         .target = test_modules.agent.resolved_target,
         .optimize = test_modules.agent.optimize,
     });
-    const office_dependencies_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-dependencies-unit", .root_module = office_dependencies_unit }));
-    b.step("test-office-dependencies-unit", "Run LoadOfficeDependencies schema and answer tests").dependOn(&office_dependencies_unit_run.step);
+    const python_runtime_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-python-runtime-unit", .root_module = python_runtime_unit }));
+    b.step("test-python-runtime-unit", "Run LoadPythonRuntime schema and answer tests").dependOn(&python_runtime_unit_run.step);
     const image_codec_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/image_generation.zig"),
         .target = test_modules.agent.resolved_target,

@@ -1856,7 +1856,7 @@ pub const ApprovalResult = struct {
     reason: ?ApprovalFailureReason = null,
 };
 
-/// A Run's LoadOfficeDependencies found the managed Office Python not ready
+/// A Run's LoadPythonRuntime found the managed Office Python not ready
 /// while someone could answer. The user's answer ends the request, and so
 /// does what the user did instead (`withdrawn`): a message, an archive, a
 /// deletion.

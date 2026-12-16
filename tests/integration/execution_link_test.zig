@@ -2010,7 +2010,7 @@ const RecordingEffects = struct {
         return .{ .failed = .unavailable };
     }
 
-    fn officeDependencies(context: *anyopaque, a: std.mem.Allocator, run_id: u64) ?agent.load_office_dependencies.Outcome {
+    fn pythonRuntime(context: *anyopaque, a: std.mem.Allocator, run_id: u64) ?agent.load_python_runtime.Outcome {
         const self = of(context);
         self.office_run_id = run_id;
         return .{ .status = .ready, .python = a.dupe(u8, "/managed/python") catch return null, .version = a.dupe(u8, "2026.12.12") catch return null };
@@ -2131,7 +2131,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
         .transport = transport,
         .can_disable_reasoning = true,
         .target = .{ .provider_id = "fixture-source", .protocol = .anthropic_messages, .model = "vision", .base_url = "https://media.example.test/v1/messages" },
-    }, .{ .context = &effects, .read_fn = RecordingEffects.readOffice, .dependencies_fn = RecordingEffects.officeDependencies });
+    }, .{ .context = &effects, .read_fn = RecordingEffects.readOffice, .python_runtime_fn = RecordingEffects.pythonRuntime });
 
     const run_id = prepared catch |err| {
         std.debug.print("prepare: {s}\n", .{@errorName(err)});
