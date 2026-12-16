@@ -101,6 +101,7 @@ pub const Event = enum {
     @"permission.review_finished",
     @"permission.answered",
     @"task.create_rejected",
+    @"task.command_rejected",
     @"task.session_close_failed",
     @"task.delete_failed",
     @"task.approval_change_failed",

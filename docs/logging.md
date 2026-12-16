@@ -347,6 +347,12 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 系统打不开充值页：error，`operation=open_recharge`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
   - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。
 - 反馈暂存对话记录的一段失败时，暂存返回有类型的错误（键不对、偏移不对、会话过大、内存不足），由 `bridge.command_failed` 记录，`origin=internal`；会话过大是用户自己的内容，不记。
+- Task 的命令（运行、切换审批模式、切换模型、手动压缩、恢复会话）被拒、原因是真失败时，Product Control 记一次 `task.command_rejected`：`command`、界面得到的 `reason`、`error`、`origin`、`task_id`。
+  - 记：运行的 `binding_unavailable`、`mcp_update_failed`、`capacity_reached`；审批模式的 `unavailable`、`revision_exhausted`、`review_exhausted`；切换模型的 `persistence_failed`、`capacity_reached`；压缩的 `capacity_reached` 和 Session 关闭失败、执行不可用造成的 `binding_unavailable`；恢复会话的 `session_close_failed`、`capacity_reached`。
+  - 不记：状态已变、正忙、已关闭、Workspace 或目录的状态、用户输入，以及存储在请求前就已不可用。
+  - 命令的原因只由 Product Control 决定（`task_rejection.zig`），Bridge 只编码；没有原因的错误由 Bridge 当作命令失败返回，由 `bridge.command_failed` 记，Product 不再记第二次。`task.create_rejected` 也照此只记有原因的拒绝。
+- 定时任务「立即运行」因 Host 时钟不可用而没能开始时，`bridge.command_failed` 记一次，`origin=environment`；以前这个错误被当作正常结果跳过。
+- 运行中追加的消息没能续上当前 Run 时，Task 记一条 `input.failed`，带 `kind=additional` 和原因背后的 `error`；级别和 `origin` 与排队消息失败的规则相同。
 - 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
 - Session 关不掉时，Task 记一次 `task.session_close_failed`：`task_id`、`stage`（关闭、关闭后释放、起不了关闭线程）、`error`、关闭结果 `completion`、`origin`。关闭线程把阶段和错误写进附着状态，再发布完成标志；记录在主线程合并完成时做。恢复会话丢弃候选时关不掉，由 `task.recovery_finished` 记，不在这里重复。
 - 删除任务失败时，Product Control 在删除流程得知失败的地方记一次 `task.delete_failed`：`task_id`、`stage`（释放 Session、写历史）、写历史的结果、释放失败的 `error`、`origin`。用户的删除命令和之后的生命周期轮次都在这一处记；命令以 `TaskPersistenceFailed` 或 `TaskPersistenceOutcomeUnknown` 回答时，Bridge 不再记。Session 关不掉导致删除失败的，已由 `task.session_close_failed` 记。

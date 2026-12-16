@@ -478,7 +478,7 @@ export function TaskComposer({
         modelNotice={modelNotice}
         actionDisabled={appMutationDisabled || workspaceChoosing}
         stopAction={
-          taskOperationInFlight || submission.localSubmissionCount > 0
+          taskOperationInFlight || submission.currentSubmissionPending
             ? "run"
             : null
         }

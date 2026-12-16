@@ -414,6 +414,158 @@ async function renderSubmissionApp(
   };
 }
 
+test("isolated Task hides its controls, keeps the draft and allows other Tasks, new Tasks and retry", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { TaskDetailContractError } = await vite.ssrLoadModule(
+    "/src/contracts/contract-error.ts",
+  );
+  const other = {
+    ...structuredClone(fixture.task),
+    id: "98",
+    title: "Another task",
+  };
+  fixture.snapshot.tasks.push(other);
+  fireEvent.change(fixture.textarea, {
+    target: { value: "retain this draft" },
+  });
+  let broken = true;
+  const reads = [];
+  ctx.mock.method(BridgeClient.prototype, "fetchSnapshot", async (scope) => {
+    reads.push(scope.taskId);
+    const view = productStateFixture(fixture.snapshot, scope);
+    if (scope.taskId === fixture.task.id && broken)
+      throw new TaskDetailContractError(
+        scope.taskId,
+        view.securityEpoch,
+        view.revision,
+        "private diagnostic",
+      );
+    return view;
+  });
+  await fixture.publish();
+  const reload = () => screen.getByRole("button", { name: "Reload task" });
+  await waitFor(() => assert.equal(reload().disabled, false));
+  assert.equal(document.querySelector(".composer-bar textarea"), null);
+  assert.equal(
+    screen.queryByRole("button", { name: "Task information" }),
+    null,
+  );
+  assert.equal(screen.queryByText(/private diagnostic/), null);
+  assert.deepEqual(reads, [fixture.task.id, null]);
+  await fixture.publish();
+  await waitFor(() => assert.equal(reads.length, 3));
+  assert.equal(reads.at(-1), null);
+  fireEvent.click(screen.getAllByRole("button", { name: /Another task/ })[0]);
+  await screen.findByRole("button", { name: "Task information" });
+  assert.equal(reads.at(-1), other.id);
+  assert.equal(document.querySelector(".composer-bar textarea").value, "");
+  fireEvent.click(
+    screen.getByRole("button", { name: "New task", exact: true }),
+  );
+  await waitFor(() =>
+    assert.equal(
+      document.querySelector(".composer-bar textarea").disabled,
+      false,
+    ),
+  );
+  fireEvent.click(
+    screen.getAllByRole("button", { name: /Submission task/ })[0],
+  );
+  await waitFor(() => assert.equal(reload().disabled, false));
+  broken = false;
+  fireEvent.click(reload());
+  await waitFor(() =>
+    assert.equal(
+      document.querySelector(".composer-bar textarea")?.value,
+      "retain this draft",
+    ),
+  );
+  assert.equal(fixture.connectionGeneration(), 1);
+  assert.equal(fixture.inputs.length, 0);
+});
+
+test("an isolated Task's receipt cannot trigger history reads or Stop in another Task or draft", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const { TaskDetailContractError } = await vite.ssrLoadModule(
+    "/src/contracts/contract-error.ts",
+  );
+  const other = {
+    ...structuredClone(fixture.task),
+    id: "98",
+    title: "Idle task",
+  };
+  fixture.snapshot.tasks.push(other);
+  await sendOne(fixture, "A is waiting");
+  const operationId = fixture.operationIds[0];
+  fixture.task.inputSubmissions = [
+    {
+      submission: {
+        operationId,
+        receivedAtUnixMs: null,
+        presentationOrder: null,
+        anchorRunId: null,
+        afterOutputCount: 0,
+      },
+      input: { kind: "text", text: "A is waiting", redacted: false },
+      state: "waiting",
+      reason: null,
+    },
+  ];
+  fixture.snapshot.revision = "2";
+  let broken = true;
+  const reads = [];
+  ctx.mock.method(BridgeClient.prototype, "fetchSnapshot", async (scope) => {
+    const view = productStateFixture(fixture.snapshot, scope);
+    reads.push(view);
+    if (scope.taskId === fixture.task.id && broken)
+      throw new TaskDetailContractError(
+        scope.taskId,
+        view.securityEpoch,
+        view.revision,
+        "bad detail",
+      );
+    return view;
+  });
+  await fixture.settle();
+  await screen.findByRole("button", { name: "Reload task" });
+  fireEvent.click(screen.getAllByRole("button", { name: /Idle task/ })[0]);
+  await screen.findByRole("button", { name: "Task information" });
+  for (const revision of ["3", "4"]) {
+    await fixture.publish();
+    await waitFor(() => assert.equal(reads.at(-1).revision, revision));
+    assert.equal(reads.at(-1).scope.taskId, other.id);
+    assert.deepEqual(reads.at(-1).receipts, [
+      { taskId: fixture.task.id, operationId, observed: true },
+    ]);
+    assert.equal(screen.queryByRole("button", { name: "Stop task" }), null);
+    assert.ok(screen.getByRole("button", { name: "Send" }));
+  }
+  const editor = document.querySelector(".composer-bar textarea");
+  fireEvent.keyDown(editor, { key: "Escape" });
+  fireEvent.keyDown(editor, { key: "Escape" });
+  fireEvent.click(
+    screen.getByRole("button", { name: "New task", exact: true }),
+  );
+  await waitFor(() => assert.equal(reads.at(-1).scope.taskId, null));
+  assert.equal(screen.queryByRole("button", { name: "Stop task" }), null);
+  assert.deepEqual(fixture.cancellations, []);
+  assert.equal(
+    reads.filter((v) => v.scope.taskId === fixture.task.id).length,
+    1,
+  );
+  broken = false;
+  fireEvent.click(
+    screen.getAllByRole("button", { name: /Submission task/ })[0],
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Stop task" }));
+  await waitFor(() =>
+    assert.deepEqual(fixture.cancellations, [[fixture.task.id]]),
+  );
+  assert.equal(fixture.inputs.length, 1);
+});
+
 test("a sent draft stays on the Host until its input is accepted", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
   const slot = `task:${fixture.task.id}`;
@@ -3335,6 +3487,7 @@ test("a receipt answer in flight when the reply is lost cannot deny the submissi
   assert.ok(screen.getByRole("button", { name: "Stop task" }));
   const answer = receiptRead();
   assert.ok(answer);
+  assert.equal(answer.scope.taskId, null);
   await act(async () => answer.release());
   await waitFor(() => assert.ok(screen.getByText("Not executed")));
   assert.equal(screen.queryByRole("button", { name: "Stop task" }), null);

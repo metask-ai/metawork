@@ -252,7 +252,7 @@ export function useTaskRun(input: TaskRunInput) {
         ? false
         : await client
             .fetchSnapshot({
-              taskId,
+              taskId: null,
               beforeRunId: null,
               runLimit: 1,
               management: "none",

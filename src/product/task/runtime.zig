@@ -2143,6 +2143,10 @@ pub const Runtime = struct {
         return input_queue.recordInputFailed(self, task_id, failure, terminal_run);
     }
 
+    pub fn recordContinuationFailed(self: *Runtime, task_id: u64, failure: input_queue.InputFailure) void {
+        return input_queue.recordContinuationFailed(self, task_id, failure);
+    }
+
     pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: input_queue.InputFailure) void {
         return input_queue.failWaitingInput(self, task_id, index, failure);
     }

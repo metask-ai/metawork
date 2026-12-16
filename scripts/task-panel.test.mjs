@@ -5731,32 +5731,27 @@ test("typed Run activity uses safe localized labels", () => {
 
 test("tool activity describes open calls without inferring execution from Tool records", () => {
   const cases = [
-    ["1", ["Read"], "Inspecting the workspace", "正在检查工作区"],
-    ["1", ["Edit"], "Updating content", "正在更新内容"],
-    ["1", ["Bash"], "Running an operation", "正在运行操作"],
-    ["1", ["GenerateImage"], "Processing 1 tool call", "正在处理 1 项工具调用"],
+    ["1", ["Read"], "Reading", "正在读取"],
+    ["1", ["Edit"], "Editing", "正在编辑"],
+    ["1", ["Bash"], "Running", "正在运行"],
+    ["1", ["GenerateImage"], "Generating an image", "正在生成图片"],
+    ["1", ["ManageMcp"], "Managing MCP server", "正在管理 MCP 服务"],
     [
       "1",
-      ["mcp__demo__fetch_web"],
-      "Processing 1 tool call",
-      "正在处理 1 项工具调用",
+      ["ManageScheduledTasks"],
+      "Managing scheduled tasks",
+      "正在管理定时任务",
     ],
+    ["1", ["mcp__demo__fetch_web"], "Calling", "正在调用"],
     ["1", [], "Processing 1 tool call", "正在处理 1 项工具调用"],
-    ["1", ["Read", "Bash"], "Processing 1 tool call", "正在处理 1 项工具调用"],
-    ["2", ["Read", "Bash"], "Processing 2 tool calls", "正在处理 2 项工具调用"],
-    ["2", ["Read"], "Processing 2 tool calls", "正在处理 2 项工具调用"],
+    ["1", ["Read", "Bash"], "Reading", "正在读取"],
+    ["2", ["Read", "Bash"], "Reading", "正在读取"],
+    ["2", ["Read"], "Reading", "正在读取"],
     ["2", [], "Processing 2 tool calls", "正在处理 2 项工具调用"],
     ["12345", [], "Processing 12,345 tool calls", "正在处理 12,345 项工具调用"],
-    [null, ["Read"], "Processing tool calls", "正在处理工具调用"],
+    [null, ["Read"], "Reading", "正在读取"],
     [null, [], "Processing tool calls", "正在处理工具调用"],
   ];
-  function groupLabel(names, locale) {
-    const kind = names[0].startsWith("mcp__")
-      ? "mcp"
-      : names[0].replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
-    const title = translate(locale, "process." + kind + ".running");
-    return title;
-  }
   for (const [inFlight, names, english, chinese] of cases) {
     const value = run({
       phase: "running",
@@ -5789,7 +5784,7 @@ test("tool activity describes open calls without inferring execution from Tool r
       assert.equal(
         view.container.querySelector(".run-stage .run-process-heading strong")
           .textContent,
-        names.length ? groupLabel(names, locale) : expected,
+        expected,
       );
       view.rerender(
         localizedView(
@@ -5811,6 +5806,38 @@ test("tool activity describes open calls without inferring execution from Tool r
       view.unmount();
     }
   }
+});
+
+test("an expanded group distinguishes MCP management from calling a server tool", () => {
+  const value = run({
+    phase: "running",
+    activity: { kind: "waiting_model" },
+    terminal: null,
+    tools: [
+      technicalTool({ name: "ManageMcp" }),
+      technicalTool({ id: "tool-2", order: "2", name: "mcp__demo__lookup" }),
+    ],
+  });
+  const view = render(
+    localizedView(
+      createElement(RunProcess, {
+        ...runProcessProps(value),
+        expanded: true,
+        onExpandedChange() {},
+      }),
+      "zh-CN",
+    ),
+  );
+  assert.equal(
+    view.container.querySelector(".run-process-group strong").textContent,
+    "已执行 1 次 MCP 管理操作 · 已调用 1 次",
+  );
+  assert.deepEqual(
+    [...view.container.querySelectorAll(".run-process-tool-name")].map(
+      (row) => row.textContent,
+    ),
+    ["已管理 MCP 服务", "已调用"],
+  );
 });
 
 test("Work process does not duplicate Tool file references", () => {

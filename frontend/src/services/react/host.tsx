@@ -10,7 +10,11 @@ import {
 } from "react";
 import { initialViewScope, type ViewScope } from "../../contracts/contracts.ts";
 import { BridgeClient } from "../client.ts";
-import { AppConnection, type AppConnectionCallbacks } from "../connection.ts";
+import {
+  AppConnection,
+  type AppConnectionCallbacks,
+  type TaskFailure,
+} from "../connection.ts";
 import type { HostFeedbackPort } from "./host-command.ts";
 import {
   beginPending,
@@ -48,6 +52,10 @@ export type HostSession = {
   ready: boolean;
   /** View synchronization failed and waits for a retry. */
   viewSyncFailed: boolean;
+  /** Selected Task content is unavailable, independently of global readiness. */
+  taskFailure: TaskFailure | null;
+  /** Read at the point of use, including inside in-flight reconciliation. */
+  isTaskIsolated(taskId: string): boolean;
   /** No Host command may start: `viewSyncFailed || !ready`. */
   unavailable: boolean;
   /** A retry of view synchronization, or a recovery, is running. */
@@ -84,6 +92,7 @@ export type HostConnection = {
   listen(events: HostConnectionEvents): () => void;
   /** The view scope the connection reads; kept for a later connection. */
   setScope(scope: ViewScope): Promise<void>;
+  retryTask(taskId: string): void;
   /**
    * The generation now, for the App's continuations that compare it after
    * an await until their features move to useHostCommand (plan §5.1,
@@ -125,6 +134,7 @@ export function HostProvider(props: {
   const [securityEpoch, setSecurityEpoch] = useState("0");
   const [ready, setReady] = useState(false);
   const [viewSyncFailed, setViewSyncFailed] = useState(false);
+  const [taskFailure, setTaskFailure] = useState<TaskFailure | null>(null);
   const [retrying, setRetrying] = useState(false);
   const connectionRef = useRef<AppConnection | null>(null);
   const generationRef = useRef("0");
@@ -172,6 +182,9 @@ export function HostProvider(props: {
       onViewSyncFailed: (failed) => {
         if (!cancelled) setViewSyncFailed(failed);
       },
+      onTaskFailure: (failure) => {
+        if (!cancelled) setTaskFailure(failure);
+      },
     });
     connectionRef.current = current;
     void current.setScope(scopeRef.current).catch(() => undefined);
@@ -184,6 +197,7 @@ export function HostProvider(props: {
       cancelled = true;
       if (connectionRef.current === current) connectionRef.current = null;
       setReady(false);
+      setTaskFailure(null);
       window.removeEventListener("pagehide", onPageHide);
       void current.stop();
     };
@@ -247,6 +261,9 @@ export function HostProvider(props: {
         scopeRef.current = scope;
         return connectionRef.current?.setScope(scope) ?? Promise.resolve();
       },
+      retryTask(taskId) {
+        connectionRef.current?.retryTask(taskId);
+      },
       generation: {
         get current() {
           return generationRef.current;
@@ -276,12 +293,18 @@ export function HostProvider(props: {
     };
   }, []);
 
+  const isTaskIsolated = useCallback(
+    (taskId: string) => connectionRef.current?.isTaskIsolated(taskId) ?? false,
+    [],
+  );
   const session = useMemo<HostSession>(
     () => ({
       generation,
       securityEpoch,
       ready,
       viewSyncFailed,
+      taskFailure,
+      isTaskIsolated,
       unavailable: viewSyncFailed || !ready,
       retrying,
       refresh,
@@ -292,6 +315,8 @@ export function HostProvider(props: {
       securityEpoch,
       ready,
       viewSyncFailed,
+      taskFailure,
+      isTaskIsolated,
       retrying,
       refresh,
       retry,

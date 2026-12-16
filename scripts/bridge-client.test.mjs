@@ -8,6 +8,8 @@ import {
   RendererBridgeContractError,
 } from "../frontend/src/services/client.ts";
 import { declareImageInput } from "../frontend/src/features/models/model-declaration.ts";
+import { FilePreviewLoader } from "../frontend/src/services/file-preview.ts";
+import { TaskDetailContractError } from "../frontend/src/contracts/contract-error.ts";
 
 function bridgeWith(invoke) {
   return {
@@ -1208,6 +1210,67 @@ test("input timeout and late response never resend or retarget", async () => {
   });
   await new Promise((done) => setTimeout(done, 2));
   assert.equal(calls, 1);
+});
+
+test("a rejected snapshot advances the cache and preview security floors before notifications", async (ctx) => {
+  const wire = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const observed = [],
+    known = [];
+  const previews = ctx.mock.method(
+    FilePreviewLoader.prototype,
+    "observeSecurityEpoch",
+  );
+  let data;
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, request) => {
+      if (command === "metawork.app.snapshot") {
+        known.push(request.known);
+        data = Buffer.from(JSON.stringify(wire));
+        return { snapshotId: "1", bytes: data.length, chunkBytes: data.length };
+      }
+      return {
+        snapshotId: "1",
+        offset: 0,
+        bytes: data.length,
+        data: data.toString("base64"),
+      };
+    }),
+  });
+  const unsubscribe = client.onAppRevision(assert.fail, assert.fail, (epoch) =>
+    observed.push(epoch),
+  );
+  wire.securityEpoch = "1";
+  await client.fetchSnapshot(wire.scope);
+  wire.securityEpoch = "2";
+  const task = wire.taskPage.task;
+  wire.taskPage.task = { ...task, runs: [{ ...task.runs[0], process: null }] };
+  await assert.rejects(
+    client.fetchSnapshot(wire.scope),
+    TaskDetailContractError,
+  );
+  wire.securityEpoch = "1";
+  wire.taskPage.task = task;
+  await assert.rejects(
+    client.fetchSnapshot(wire.scope),
+    /security epoch was revoked/,
+  );
+  assert.equal(known[1].securityEpoch, "1");
+  assert.equal(known[2].securityEpoch, "0");
+  assert.ok(Object.values(known[2].versions).every((v) => v === "0"));
+  assert.deepEqual(observed, ["1", "2"]);
+  assert.deepEqual(
+    previews.mock.calls.map((c) => c.arguments[0]),
+    ["1", "2"],
+  );
+  unsubscribe();
 });
 
 test("App security notifications are strict and bound to the connected document", async () => {

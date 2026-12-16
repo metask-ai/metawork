@@ -146,6 +146,7 @@ export function utf8Parts(bytes: Uint8Array, limit = feedbackStageBytes) {
 }
 export class BridgeClient {
   private readonly viewCache = new ViewCache();
+  private onSnapshotEpoch?: (epoch: string) => void;
   private readonly bridgeOverride?: NativeBridge;
   private readonly commandTimeoutMs: number;
   private attachmentConnection:
@@ -302,8 +303,9 @@ export class BridgeClient {
   onAppRevision(
     consume: (revision: string, securityEpoch: string) => void,
     reject: (error: unknown) => void,
+    onSnapshotEpoch?: (epoch: string) => void,
   ) {
-    return this.bridge().on<unknown>(events.app, (value) => {
+    const remove = this.bridge().on<unknown>(events.app, (value) => {
       try {
         const notification = decodeRevisionNotification(value);
         if (notification.generation !== this.attachmentConnection?.generation)
@@ -315,6 +317,12 @@ export class BridgeClient {
         reject(error);
       }
     });
+    this.onSnapshotEpoch = onSnapshotEpoch;
+    return () => {
+      if (this.onSnapshotEpoch === onSnapshotEpoch)
+        this.onSnapshotEpoch = undefined;
+      remove();
+    };
   }
   onHostSignal(
     consume: (signal: HostSignal) => void,
@@ -389,11 +397,15 @@ export class BridgeClient {
       generation,
     );
   }
-  fetchSnapshot(scope: ViewScope) {
+  fetchSnapshot(scope: ViewScope, onSecurityEpoch = this.onSnapshotEpoch) {
     return fetchAppSnapshot(
       (command, payload) => this.invoke(command, payload),
       scope,
       this.viewCache,
+      (epoch) => {
+        this.previews.observeSecurityEpoch(epoch);
+        onSecurityEpoch?.(epoch);
+      },
     );
   }
   /** The user's retry: every delay goes and MetaTeam is asked at once. */
