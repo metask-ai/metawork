@@ -142,6 +142,10 @@ pub fn prepareRun(
     const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
     var mcp_manage = effects.mcp_manage;
     if (mcp_manage) |*value| value.task_id = task.durable.id;
+    // Only a Run someone is there to answer may manage scheduled tasks: a
+    // scheduled run never makes or changes one.
+    var scheduled_tasks = if (interaction == .interactive) effects.schedule_tool else null;
+    if (scheduled_tasks) |*value| value.task_id = task.durable.id;
     // The Session is idle here and stays so until the Run is prepared, so
     // this is the one place where the Conversation this input is about to
     // enter can be named. Both numbers come from one read.
@@ -200,7 +204,7 @@ pub fn prepareRun(
     };
     var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
-    const run_id = try access.prepareRunWithReaders(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null);
+    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks);
     var prepared = true;
     errdefer if (prepared)
         task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -211,6 +215,7 @@ pub fn prepareRun(
     errdefer if (record_owned) discardRun(self, task, slot, effects.release);
     const run_record = &task.durable.runs[slot].?;
     run_record.permission_interaction = interaction;
+    run_record.start_approval_mode = task_state.ApprovalMode.fromFacts(task.durable.permission_profile, task.durable.permission_review_delegated);
     run_record.file_readers = readers;
     readers = null;
     run_record.id = run_id;
@@ -996,6 +1001,7 @@ pub fn cleanRunEffects(effects: OperationEffects) OperationEffects {
     clean.file_readers = null;
     clean.file_delivery = null;
     clean.mcp_manage = null;
+    clean.schedule_tool = null;
     return clean;
 }
 
