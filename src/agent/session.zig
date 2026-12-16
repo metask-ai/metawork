@@ -3049,6 +3049,29 @@ pub const Session = struct {
             else => unreachable,
         };
         const failure_tag = if (@typeInfo(T) == .@"union") std.meta.activeTag(reason) else reason;
+        if (T == completion_failure) {
+            // What the provider answered, or where the request failed.
+            sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
+                .task_id = self.task_id,
+                .run_id = run_id,
+                .tool = log.literal(tool),
+                .reason = failure_tag,
+                .origin = origin,
+                .http_status = switch (reason) {
+                    .provider_rejected => |rejection| @as(?u16, rejection.status),
+                    else => null,
+                },
+                .category = switch (reason) {
+                    .provider_rejected => |rejection| @as(?@TypeOf(rejection.category), rejection.category),
+                    else => null,
+                },
+                .transport_error = switch (reason) {
+                    .transport_failed => |transport| @as(?@TypeOf(transport), transport),
+                    else => null,
+                },
+            });
+            return wire.HOST_FAILED;
+        }
         sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
             .task_id = self.task_id,
             .run_id = run_id,
@@ -3058,6 +3081,31 @@ pub const Session = struct {
         });
         return wire.HOST_FAILED;
     }
+
+    /// GenerateImage's failure with what the provider answered, or where the
+    /// request failed, when the call got that far.
+    fn imageToolFailed(self: *Session, run_id: u64, reason: image_generation.Failure, evidence: ImageEvidence) u32 {
+        if (evidence.http_status == null and evidence.transport_error == null) return self.toolFailed(run_id, reason);
+        const log = @import("metawork_log_contract");
+        const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
+        sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
+            .task_id = self.task_id,
+            .run_id = run_id,
+            .tool = log.literal(generate_image.name),
+            .reason = reason,
+            .origin = switch (reason) {
+                .invalid_arguments, .cancelled => log.Origin.user,
+                .capacity => .internal,
+                .provider_rejected, .invalid_response, .unsupported_output => .external_service,
+                .unavailable, .not_sent, .outcome_unknown => .unknown,
+            },
+            .http_status = evidence.http_status,
+            .transport_error = evidence.transport_error,
+        });
+        return wire.HOST_FAILED;
+    }
+
+    const ImageEvidence = struct { http_status: ?u16 = null, transport_error: ?image_generation.TransportError = null };
 
     pub fn executeImage(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
@@ -3078,9 +3126,12 @@ pub const Session = struct {
             return self.staticImageFailure(raw_run.?.run_id, result_out, .capacity);
         var transferred = false;
         defer if (!transferred) runtime.allocator.free(allocation);
-        const outcome = self.performImage(arguments);
+        var evidence: ImageEvidence = .{};
+        const outcome = self.performImage(arguments, &evidence);
+        // The Host's own result buffer could not hold the answer: the model
+        // hears the outcome is unknown, and the record says it was MetaWork's.
         const encoded = generate_image.result(allocation[@sizeOf(ImageResultHeader)..], outcome) catch
-            return self.staticImageFailure(raw_run.?.run_id, result_out, .outcome_unknown);
+            return self.staticImageFailureRecorded(raw_run.?.run_id, result_out, .outcome_unknown, .capacity);
         if (outcome == .saved) {
             self.lock();
             defer self.unlock();
@@ -3096,7 +3147,7 @@ pub const Session = struct {
         _ = runtime.image_results_created.fetchAdd(1, .monotonic);
         return switch (outcome) {
             .saved => wire.HOST_OK,
-            .failed => |reason| self.toolFailed(raw_run.?.run_id, reason),
+            .failed => |reason| self.imageToolFailed(raw_run.?.run_id, reason, evidence),
             .output_failure => |failure| self.toolFailed(raw_run.?.run_id, failure.code),
         };
     }
@@ -3106,14 +3157,19 @@ pub const Session = struct {
     const image_unknown_result = "{\"status\":\"outcome_unknown\"}";
 
     fn staticImageFailure(self: *Session, run_id: u64, output: *wire.OwnedBytesV1, reason: image_generation.Failure) u32 {
-        const bytes: []const u8 = switch (reason) {
+        return self.staticImageFailureRecorded(run_id, output, reason, reason);
+    }
+
+    /// The model hears `shown`; the record names `recorded`.
+    fn staticImageFailureRecorded(self: *Session, run_id: u64, output: *wire.OwnedBytesV1, shown: image_generation.Failure, recorded: image_generation.Failure) u32 {
+        const bytes: []const u8 = switch (shown) {
             .capacity => image_capacity_result,
             .outcome_unknown => image_unknown_result,
             else => unreachable,
         };
         output.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
         _ = self.agent_runtime.image_results_created.fetchAdd(1, .monotonic);
-        return self.toolFailed(run_id, reason);
+        return self.toolFailed(run_id, recorded);
     }
 
     pub fn releaseImageResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
@@ -3133,7 +3189,7 @@ pub const Session = struct {
         result_out.* = emptyOwnedBytes();
     }
 
-    fn performImage(self: *Session, arguments: wire.BytesViewV1) image_generation.Outcome {
+    fn performImage(self: *Session, arguments: wire.BytesViewV1, evidence: *ImageEvidence) image_generation.Outcome {
         const runtime = self.agent_runtime;
         const limits = self.imageLimits();
         if (arguments.len > limits.prompt_bytes * 6 + 64) return .{ .failed = .invalid_arguments };
@@ -3155,6 +3211,7 @@ pub const Session = struct {
             .deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + @as(i96, limits.timeout_ms) * std.time.ns_per_ms,
             .io = runtime.io,
         };
+        defer evidence.* = .{ .http_status = call.http_status, .transport_error = call.transport_error };
         var slot: ?usize = null;
         for (self.image_calls, 0..) |active, i| if (active == null) {
             slot = i;

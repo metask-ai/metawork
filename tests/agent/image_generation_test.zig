@@ -1061,6 +1061,7 @@ test "GenerateImage HTTP 401 429 and 503 never retry implicitly and permit a lat
         var h: Harness = undefined;
         try h.init(case[0], .{});
         defer h.deinit();
+        h.runtime.log_sink = h.failures.sink();
         const session = try h.session(.full_access, true);
         for (1..3) |requests| {
             try execute(session);
@@ -1074,6 +1075,14 @@ test "GenerateImage HTTP 401 429 and 503 never retry implicitly and permit a lat
         const rejection = try std.fmt.bufPrint(&marker, "\"kind\":\"image_rejected\",\"status\":{d}", .{case[1]});
         try std.testing.expectEqual(@as(usize, 2), count(trace, rejection));
         try std.testing.expectEqual(@as(usize, 2), count(trace, "provider_rejected"));
+        // Each refusal is recorded with the status the provider answered.
+        try std.testing.expectEqual(@as(usize, 2), h.failures.count);
+        try h.failures.expect(0, .@"host_tool.failed", .@"error", .{
+            .tool = "GenerateImage",
+            .reason = "provider_rejected",
+            .origin = "external_service",
+            .http_status = case[1],
+        });
     }
 }
 

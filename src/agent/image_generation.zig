@@ -261,6 +261,10 @@ pub const Call = struct {
     deadline_ns: i96,
     io: std.Io,
     sent: bool = false,
+    /// What the provider answered, or where the request failed, for the
+    /// failure's record. Never the URL or anything signed in it.
+    http_status: ?u16 = null,
+    transport_error: ?TransportError = null,
 
     pub fn watchdog(self: *Call) void {
         while (std.Io.Timestamp.now(self.io, .awake).nanoseconds < self.deadline_ns) {
@@ -272,6 +276,20 @@ pub const Call = struct {
 };
 
 pub const Outcome = union(enum) { saved: Receipt, failed: Failure, output_failure: OutputFailure };
+
+/// Where a request that got no answer failed, as GenerateVideo names it.
+pub const TransportError = enum { dns, connect, tls, write, read, other };
+
+fn transportError(err: anyerror) TransportError {
+    return switch (err) {
+        error.DnsFailed => .dns,
+        error.ConnectFailed => .connect,
+        error.TlsFailed => .tls,
+        error.WriteFailed => .write,
+        error.ReadFailed => .read,
+        else => .other,
+    };
+}
 
 pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *const OwnedBinding, prompt: []const u8, limits: Limits, call: *Call) Outcome {
     if (call.cancellation.isRequested()) return .{ .failed = .cancelled };
@@ -318,7 +336,11 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         .source = binding.source,
     }, &call.cancellation, buffer);
     call.sent = result.evidence.send == .may_have_been_sent;
-    const response = result.outcome catch |err| return .{ .failed = if (call.sent) .outcome_unknown else if (err == error.Cancelled) .cancelled else .not_sent };
+    const response = result.outcome catch |err| {
+        if (err != error.Cancelled) call.transport_error = transportError(err);
+        return .{ .failed = if (call.sent) .outcome_unknown else if (err == error.Cancelled) .cancelled else .not_sent };
+    };
+    call.http_status = response.status;
     if (call.cancellation.isRequested()) return .{ .failed = .outcome_unknown };
     if (response.status < 200 or response.status >= 300) return .{ .failed = .provider_rejected };
     const decoded = decode(allocator, response.body, limits) catch |err| return .{ .failed = if (call.cancellation.isRequested()) .outcome_unknown else switch (err) {
