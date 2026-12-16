@@ -270,14 +270,21 @@ pub fn failure(command: Command, err: anyerror) ?bool {
         .compact => switch (compactReason(err) orelse return null) {
             .capacity_reached => true,
             // Another Session still closing, or none free, waits its turn.
+            // A Session that failed to close was recorded when it failed
+            // (task.session_close_failed), as a store already unusable was
+            // when it became so.
             .binding_unavailable => switch (err) {
-                error.SessionReleasing, error.SessionCapacity, error.RecoveryUnavailable => false,
+                error.SessionReleasing, error.SessionCapacity, error.RecoveryUnavailable, error.SessionReleaseFailed => false,
                 else => true,
             },
             .binding_changed, .task_unavailable, .task_busy, .no_history, .shutting_down => false,
         },
         .restore => switch (restoreReason(err) orelse return null) {
-            .session_close_failed, .capacity_reached => true,
+            .capacity_reached => true,
+            // A Session that failed to close was recorded when it failed
+            // (task.session_close_failed), as a store already unusable was
+            // when it became so.
+            .session_close_failed => false,
             .session_releasing, .session_capacity, .binding_changed, .task_unavailable, .recovery_unavailable, .shutting_down => false,
         },
     };
@@ -318,6 +325,6 @@ test "a refused Task command is a failure only when nothing but a fault refused 
     try std.testing.expectEqual(@as(?bool, false), failure(.select_model, error.TaskPersistenceUnavailable));
     try std.testing.expectEqual(@as(?bool, true), failure(.select_model, error.TaskPersistenceFailed));
     try std.testing.expectEqual(@as(?bool, false), failure(.compact, error.SessionReleasing));
-    try std.testing.expectEqual(@as(?bool, true), failure(.compact, error.SessionReleaseFailed));
-    try std.testing.expectEqual(@as(?bool, true), failure(.restore, error.SessionReleaseFailed));
+    try std.testing.expectEqual(@as(?bool, false), failure(.compact, error.SessionReleaseFailed));
+    try std.testing.expectEqual(@as(?bool, false), failure(.restore, error.SessionReleaseFailed));
 }
