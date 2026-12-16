@@ -28,7 +28,7 @@ pub const metask_default_vision_model = "DeepSeek-V4.1-Flash-1017";
 pub const metask_default_image_model = "qwen-image-3.0-pro";
 pub const metask_images_generations_url =
     "https://www.metask-ai.com/v1/images/generations";
-pub const metask_default_video_model = "wan3.0-video-prime";
+pub const metask_default_video_model = "seedance-2.0-fast";
 pub const metask_videos_url = "https://www.metask-ai.com/v1/videos";
 pub const MediaKind = enum { image, video };
 

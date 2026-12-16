@@ -572,7 +572,7 @@ async function packageWindows() {
   );
   const signing = windowsSigningConfiguration(options);
   // An acceptance build may be signed: it trusts its test key, not app.zon's
-  // placeholders, and its *-updatetest files are never published.
+  // keys, and its *-updatetest files are never published.
   if (signing && updateTestKey === null)
     requireReleaseUpdateKeys(updateConfig, "A signed Windows package");
 

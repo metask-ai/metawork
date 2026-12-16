@@ -33,12 +33,16 @@ test("app.zon hands updates to the Native SDK on one stable channel", () => {
   const keys = trustedUpdateKeys(config);
   assert.equal(keys.length, 2);
   assert.equal(new Set(keys).size, 2);
-  // Either both release keys or both placeholders: a half-replaced pair
-  // would leave an install trusting a key nobody can sign with as backup.
-  const placeholders = keys.filter((key) =>
-    placeholderUpdatePublicKeys.includes(key),
+  // The release keys replaced both placeholders: a half-replaced pair would
+  // leave an install trusting a key nobody can sign with.
+  assert.equal(hasPlaceholderUpdateKeys(config), false);
+  assert.deepEqual(
+    keys.filter((key) => placeholderUpdatePublicKeys.includes(key)),
+    [],
   );
-  assert.ok(placeholders.length === 0 || placeholders.length === 2);
+  for (const key of keys)
+    assert.equal(Buffer.from(key, "base64").toString("base64"), key);
+  for (const key of keys) assert.equal(Buffer.from(key, "base64").length, 32);
 });
 
 test("the placeholder keys are hashes of fixed labels nobody holds a key for", () => {

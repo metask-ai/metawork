@@ -61,7 +61,22 @@ let active = 0;
 let imageCalls = 0;
 let dialogueCalls = 0;
 let videoPolls = 0;
+let videoDownloads = 0;
 const pending = [];
+// The gateway's own error answer (writeOAIError): JSON, code null.
+function gatewayError(response, status, type, message) {
+  response.writeHead(status, { "content-type": "application/json" });
+  return response.end(
+    JSON.stringify({ error: { message, type, code: null } }) + "\n",
+  );
+}
+// The whole create request, byte for byte: seedance-2.0-fast's parameters,
+// lowercase resolution, no audio field.
+const videoCreateBody = JSON.stringify({
+  model: "seedance-2.0-fast",
+  input: { prompt: "A black screen" },
+  parameters: { duration: 5, resolution: "720p", ratio: "16:9" },
+});
 function image(response) {
   response.writeHead(200, { "content-type": "application/json" });
   response.end(
@@ -90,16 +105,8 @@ const server = createServer(async (request, response) => {
         throw Error("video credential or fixture mode");
       const id = "video_fixture";
       if (request.method === "POST" && request.url === "/v1/videos") {
-        const video = JSON.parse(Buffer.concat(chunks));
-        if (
-          video.model !== "wan3.0-video-prime" ||
-          video.input?.prompt !== "A black screen" ||
-          video.parameters?.duration !== 5 ||
-          video.parameters.resolution !== "720P" ||
-          video.parameters.ratio !== "16:9" ||
-          video.parameters.audio !== true
-        )
-          throw Error("video payload");
+        const video = Buffer.concat(chunks).toString();
+        if (video !== videoCreateBody) throw Error(`video payload ${video}`);
         trace({ kind: "video_create", videoAcceptEncoding });
         if (mode === "video-hold") {
           setTimeout(() => response.destroy(), 10_000).unref();
@@ -142,6 +149,22 @@ const server = createServer(async (request, response) => {
       if (request.url !== `/v1/videos/${id}/content`)
         throw Error("video read path");
       trace({ kind: "video_download", videoAcceptEncoding });
+      videoDownloads++;
+      // A job the gateway reports complete before it can serve the video.
+      if (mode === "video-download-not-ready" && videoDownloads <= 2)
+        return gatewayError(
+          response,
+          409,
+          "invalid_request_error",
+          "video is not ready",
+        );
+      if (mode === "video-download-missing")
+        return gatewayError(
+          response,
+          404,
+          "invalid_request_error",
+          "video task not found",
+        );
       if (mode === "video-repeat-download-reset") {
         const marker = join(dirname(tracePath), "reset-video-download");
         const socket = request.socket;
@@ -162,10 +185,13 @@ const server = createServer(async (request, response) => {
         });
         return response.write(mp4.subarray(0, 64));
       }
-      if (mode === "video-download-failed") {
-        response.writeHead(502);
-        return response.end();
-      }
+      if (mode === "video-download-failed")
+        return gatewayError(
+          response,
+          502,
+          "server_error",
+          "upstream video fetch failed",
+        );
       if (mode === "video-download-short") {
         response.writeHead(200, {
           "content-type": "video/mp4",

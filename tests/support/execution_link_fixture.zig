@@ -329,6 +329,7 @@ const FakeRuntime = struct {
         video: ?agent.VideoGenerationRunInput,
         vision: ?agent.view_image.Input,
         office: ?agent.read_office.Input,
+        scheduled: ?agent.ScheduledTasksInput,
     ) (agent.Error || std.mem.Allocator.Error)!u64 {
         stashed_image = image;
         stashed_delivery = delivery;
@@ -337,7 +338,7 @@ const FakeRuntime = struct {
         stashed_office = office;
         var observed_video = video;
         if (observed_video) |*value| value.transport.perform_fn = observeVideoResponse;
-        return original_prepare(context, input, image, delivery, mcp, observed_video, vision, office);
+        return original_prepare(context, input, image, delivery, mcp, observed_video, vision, office, scheduled);
     }
 
     fn observeVideoResponse(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {

@@ -494,6 +494,8 @@ pub const OperationEffects = struct {
     video_execution: ?*?task_state.OwnedVideoExecution = null,
     file_delivery: ?*?task_state.OwnedFileDelivery = null,
     mcp_manage: ?agent.McpManageInput = null,
+    /// ManageScheduledTasks: given only to Runs someone is there to answer.
+    schedule_tool: ?agent.ScheduledTasksInput = null,
     /// Borrowed only during prepareRun; never retained by PreparedRun or a worker.
     model_target: ?models_contract.SourceCandidateInput = null,
     /// The effort Models remembers for the model this Run uses, while the
@@ -1295,7 +1297,7 @@ pub const Runtime = struct {
     held_create: ?struct { slot: usize, task: *task_state.Task } = null,
     /// The approval mode a person's new Task starts in when they choose
     /// none: the mode of the last one they created (task/create.zig).
-    default_approval_mode: task_state.ApprovalMode = .auto_review,
+    default_approval_mode: task_state.ApprovalMode = task_state.ApprovalMode.first_install,
     /// A deleting Task's record, out of the collection while history is
     /// written without it (task/deletion_runtime.zig).
     held_removal: ?struct { slot: usize, task: *task_state.Task, serial: u64 } = null,
@@ -1580,6 +1582,89 @@ pub const Runtime = struct {
             return phase != .stopped and phase != .cancelled and phase != .stopping;
         };
         return false;
+    }
+
+    /// What Control needs of a Run to answer its ManageScheduledTasks call.
+    pub const ScheduledTasksRun = struct {
+        /// Someone is there to answer: only those Runs may call.
+        interactive: bool,
+        /// The Run is stopping or its Task is going: nothing more is done.
+        stopping: bool,
+        /// The narrower of the Task's mode when the Run was admitted and
+        /// now: a plan the Run makes gets it, and it may change only plans
+        /// no wider.
+        cap: task_state.ApprovalMode,
+        /// The model the Run executes with, borrowed from the Task.
+        source_id: []const u8,
+        model_id: []const u8,
+    };
+
+    pub fn scheduledTasksRun(self: *const Runtime, task_id: u64, run_id: u64) ?ScheduledTasksRun {
+        const task = self.findConst(task_id) orelse return null;
+        if (task.runtime.active_run_id != run_id) return null;
+        const run = task_state.findRunConst(task.durable.runs, run_id) orelse return null;
+        const execution = task.runtime.executionConst() orelse return null;
+        const now = task_state.ApprovalMode.fromFacts(task.durable.permission_profile, task.durable.permission_review_delegated);
+        const phase = task_state.runPhase(run);
+        return .{
+            .interactive = run.permission_interaction == .interactive,
+            .stopping = task.deletion != .idle or task.runtime.cancel_requested or task.runtime.close_requested or
+                task_state.terminalPayload(run) != null or phase == .stopping or phase == .stopped or phase == .cancelled,
+            .cap = if (@intFromEnum(now) < @intFromEnum(run.start_approval_mode)) now else run.start_approval_mode,
+            .source_id = models_contract.providerSourceId(execution.provider_id) orelse execution.provider_id,
+            .model_id = execution.model,
+        };
+    }
+
+    /// Hands the Host's result for a Run's ManageScheduledTasks call to the
+    /// Session, whose call waits for it. Dropped once nobody waits.
+    pub fn answerScheduledTasks(self: *Runtime, task_id: u64, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) void {
+        const task = self.find(task_id) orelse return;
+        var access = task.runtime.acquireAccess() catch return;
+        defer access.deinit();
+        access.answerScheduledTasks(run_id, request_id, succeeded, bytes) catch {};
+    }
+
+    /// A ManageScheduledTasks request waiting on a card or the reviewer
+    /// whose preview Control has not written yet. Its arguments are
+    /// borrowed until `attachScheduledTasksPreview`.
+    pub const ScheduledTasksPreviewWanted = struct {
+        task_id: u64,
+        run_id: u64,
+        request_id: u64,
+        arguments: []const u8,
+    };
+
+    pub fn scheduledTasksPreviewsWanted(self: *const Runtime, buffer: []ScheduledTasksPreviewWanted) []ScheduledTasksPreviewWanted {
+        var count: usize = 0;
+        for (self.tasks) |entry| {
+            if (count == buffer.len) break;
+            const task = entry orelse continue;
+            const call = task.scheduled_tasks_call orelse continue;
+            const arguments = call.arguments orelse continue;
+            if (task.runtime.pending_ui_request_id != call.request_id or task.runtime.active_run_id != call.run_id) continue;
+            buffer[count] = .{ .task_id = task.durable.id, .run_id = call.run_id, .request_id = call.request_id, .arguments = arguments };
+            count += 1;
+        }
+        return buffer[0..count];
+    }
+
+    /// Control's preview of a request `scheduledTasksPreviewsWanted` named:
+    /// the card's presentation and the reviewer's Host facts. True when the
+    /// card changed.
+    pub fn attachScheduledTasksPreview(self: *Runtime, task_id: u64, run_id: u64, request_id: u64, presentation: []const u8, review_facts: []const u8) std.mem.Allocator.Error!bool {
+        const task = self.find(task_id) orelse return false;
+        const call = if (task.scheduled_tasks_call) |*value| value else return false;
+        if (!call.matches(run_id, request_id) or call.arguments == null) return false;
+        const owned_presentation = try self.allocator.dupe(u8, presentation);
+        errdefer self.allocator.free(owned_presentation);
+        const owned_facts = try self.allocator.dupe(u8, review_facts);
+        std.crypto.secureZero(u8, call.arguments.?);
+        self.allocator.free(call.arguments.?);
+        call.arguments = null;
+        call.presentation = owned_presentation;
+        call.review_facts = owned_facts;
+        return true;
     }
 
     /// A Run's LoadOfficeDependencies raised an Office request. Only the
@@ -6386,6 +6471,10 @@ fn writePendingUiProjection(
         parsed.value(),
         .{
             .previous_policy = run.prior_policy_request_id == pending.request_id,
+            .host_presentation = if (task.scheduled_tasks_call) |*call|
+                (if (call.matches(pending.run_id, pending.request_id)) call.presentation else null)
+            else
+                null,
             .remember = scope == .core,
             .remember_allow = rememberAllowAvailable(
                 runtime.allocator,
@@ -7680,6 +7769,7 @@ pub fn deinitTask(
         if (change.candidate) |*candidate| candidate.deinit(self.allocator);
     }
     if (task.read_only_history) |history| self.allocator.free(history.payload);
+    if (task.scheduled_tasks_call) |*call| call.deinit(self.allocator);
     task.* = undefined;
 }
 

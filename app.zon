@@ -28,12 +28,13 @@
         .sign_command = "node scripts/sign-windows-file.mjs %1",
         .hooks = "packaging/windows/migration.nsh",
     },
-    // The two keys are placeholders nobody can sign for until the release
-    // keys replace them (see the update key section of docs/release.md).
+    // The release update keys: A, which the release machine signs feeds
+    // with, and B, the offline backup (the update key section of
+    // docs/release.md).
     .updates = .{
         .feed_url = "https://downloads.metask-ai.com/metawork/updates/{channel}/{target}/native-update.json",
-        .public_key = "XziiGGCmH5nZmJNwb/+3MOhruPUvkmB1PgM1UO7uczk=",
-        .public_keys = .{"Ygwp+wQM9WDEWWCLAkIYfnx7hj/oITUZAh8oR0egYcw="},
+        .public_key = "YFDEgH3vdCCUqmTIssVsQWNQUhytTo8r7v5FLvfnpJo=",
+        .public_keys = .{"1JfVgwBP6VFgxeoVy7HcaOJ7x63R7r5KYajHzscJ3C8="},
         .channels = .{"stable"},
         .check_on_start = true,
         .mode = "app",

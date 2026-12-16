@@ -18,7 +18,7 @@ const test_binding_epoch: u64 = 1;
 // ReadOffice declaration.
 /// The Host tools this release registers; a checkpoint with fewer is from
 /// an earlier one.
-const current_host_tools = 7;
+const current_host_tools = 8;
 
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
@@ -116,6 +116,8 @@ const CoreProbe = struct {
             host.permission_rules = switch (active.legacy_host_count) {
                 5 => &previous_rules,
                 6 => &six_tool_rules,
+                // The release before ManageScheduledTasks: the same rules.
+                7 => host.permission_rules,
                 else => null,
             };
             host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
@@ -350,8 +352,11 @@ const Harness = struct {
     network: backend.Backend,
     runtime: *agent.Runtime,
     sink: Sink,
+    /// The Agent's tool failure records, for the video modes.
+    failures: @import("metawork_log_contract").testing.Records,
 
     fn init(self: *Harness, mode: []const u8, limits: agent.ImageGenerationLimits) !void {
+        self.failures = .{ .only = .@"host_tool.failed" };
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         self.root = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -364,7 +369,7 @@ const Harness = struct {
         errdefer self.engine.deinit();
         self.network = .{ .http = &self.engine };
         self.runtime = if (std.mem.startsWith(u8, mode, "video"))
-            try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 2 })
+            try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .log_sink = self.failures.sink() })
         else
             try agent.Runtime.initImageGenerationForTesting(std.testing.io, std.testing.allocator, .{ .max_sessions = 2 }, .{ .transport = self.network.transport(), .limits = limits });
         self.sink = .{ .dir = self.tmp.dir };
@@ -1557,6 +1562,13 @@ test "LoadOfficeDependencies first restore invalidates a six-Host-tool Write gra
     try checkpointTools(6, false, .current);
 }
 
+test "ManageScheduledTasks first restore invalidates a seven-Host-tool Write grant once" {
+    // The release before it registered seven Host tools under the same
+    // rules; the allowed tool list alone changes the Session's policy.
+    try checkpointTools(7, true, .current);
+    try checkpointTools(7, false, .current);
+}
+
 test "ReadOffice reads three staged attachments offline with one item per page" {
     // The Host marks its event-consumer thread for that thread's lifetime.
     // Give this Product scenario its own consumer, just as the app does.
@@ -2274,7 +2286,7 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image\""));
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"watermark\":true"));
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "\"watermark\":"));
     try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
     try std.testing.expectEqual(!cancelled, std.mem.indexOf(u8, trace, "\\\"status\\\":\\\"saved\\\"") != null);
     const format: agent.ImageGenerationFormat = if (std.mem.eql(u8, mode, "jpeg")) .jpeg else if (std.mem.eql(u8, mode, "webp")) .webp else .png;
@@ -2863,7 +2875,7 @@ test "GenerateVideo retries a TLS handshake failure during status polling" {
     try expectVideoPollRecovery("video", 1, true);
 }
 
-test "GenerateVideo reports a failed content request as a download failure" {
+test "GenerateVideo reports a content request that keeps failing as a download failure with its status" {
     var h: Harness = undefined;
     try h.init("video-download-failed", .{});
     defer h.deinit();
@@ -2871,10 +2883,133 @@ test "GenerateVideo reports a failed content request as a download failure" {
     var gateway: VideoGateway = .{ .harness = &h };
     var output = try initVideoOutput(&h);
     defer output.deinit();
-    const id = try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, gateway.input(output.port()));
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 1;
+    const id = try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input);
     try std.testing.expectEqual(@as(usize, 1), try permissionRunPrepared(h.runtime, session, id, .allow_once, true));
     try h.evidence(0, 0, "download_failed");
     try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h));
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
+    // The first content request and three more after it.
+    try std.testing.expectEqual(@as(usize, 4), count(trace, "\"kind\":\"video_download\""));
+    try std.testing.expectEqual(@as(usize, 1), h.failures.count);
+    try h.failures.expect(0, .@"host_tool.failed", .@"error", .{
+        .tool = "GenerateVideo",
+        .reason = "download_failed",
+        .origin = "external_service",
+        .http_status = 502,
+        .transport_error = null,
+        .attempts = 4,
+    });
+}
+
+test "GenerateVideo downloads again while the gateway reports the finished video not ready" {
+    var h: Harness = undefined;
+    try h.init("video-download-not-ready", .{});
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: VideoGateway = .{ .harness = &h };
+    var output = try initVideoOutput(&h);
+    defer output.deinit();
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 1;
+    var run = try session.beginRun(try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input));
+    defer run.deinit();
+    var terminal = run.execute();
+    defer terminal.deinit();
+    const path = try onlyVideoPath(&h);
+    defer std.testing.allocator.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, options.mp4_path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(bytes);
+    const saved = try h.tmp.dir.readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualSlices(u8, bytes, saved);
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
+    try std.testing.expectEqual(@as(usize, 3), count(trace, "\"kind\":\"video_download\""));
+    try std.testing.expectEqual(@as(usize, 0), h.failures.count);
+}
+
+test "GenerateVideo does not download again after the gateway cannot find the video" {
+    var h: Harness = undefined;
+    try h.init("video-download-missing", .{});
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: VideoGateway = .{ .harness = &h };
+    var output = try initVideoOutput(&h);
+    defer output.deinit();
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 1;
+    var run = try session.beginRun(try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input));
+    defer run.deinit();
+    var terminal = run.execute();
+    defer terminal.deinit();
+    try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h));
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_download\""));
+    try std.testing.expectEqual(@as(usize, 1), h.failures.count);
+    try h.failures.expect(0, .@"host_tool.failed", .@"error", .{
+        .tool = "GenerateVideo",
+        .reason = "download_failed",
+        .origin = "external_service",
+        .http_status = 404,
+        .transport_error = null,
+        .attempts = 1,
+    });
+}
+
+test "GenerateVideo stops waiting to download again when the Run is stopped" {
+    var h: Harness = undefined;
+    // The first content request gets 409; the default 5 s wait follows it.
+    try h.init("video-download-not-ready", .{});
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: VideoGateway = .{ .harness = &h };
+    var output = try initVideoOutput(&h);
+    defer output.deinit();
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 5_000;
+    var work: Work = .{ .session = session, .id = try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input) };
+    const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
+    defer {
+        if (!work.done.load(.acquire)) _ = session.requestTermination(work.id, .{ .interrupted = .user_cancel }) catch {};
+        thread.join();
+        if (work.result) |*result| result.deinit();
+    }
+    const deadline = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds + 10 * std.time.ns_per_s;
+    while (std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds < deadline) {
+        if (h.trace()) |trace| {
+            defer std.testing.allocator.free(trace);
+            if (count(trace, "\"kind\":\"video_download\"") == 1) break;
+        } else |err| if (err != error.FileNotFound) return err;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    // Let the 409 arrive: the next request is 5 s away.
+    try std.Io.sleep(std.testing.io, .fromMilliseconds(300), .awake);
+    const stopped_at = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+    _ = try session.requestTermination(work.id, .{ .interrupted = .user_cancel });
+    while (!work.done.load(.acquire) and std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds < stopped_at + 3 * std.time.ns_per_s)
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    try std.testing.expect(work.done.load(.acquire));
+    // Well inside the 5 s wait: the Stop ended it, not the interval.
+    try std.testing.expect(std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - stopped_at < 3 * std.time.ns_per_s);
+    try std.testing.expect(work.result.?.termination_signal.? == .interrupted);
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_download\""));
+    try std.testing.expectEqual(@as(usize, 1), h.failures.count);
+    try h.failures.expect(0, .@"host_tool.failed", .info, .{
+        .tool = "GenerateVideo",
+        .reason = "cancelled",
+        .origin = "user",
+        .transport_error = null,
+        .attempts = 1,
+    });
 }
 
 test "GenerateVideo removes a partial MP4 when the HTTP body ends early" {
@@ -3003,7 +3138,9 @@ fn expectVideoFailureAfterCreate(fault: PostCreateFault) !void {
     try std.testing.expect(std.mem.indexOf(u8, trace, second) != null);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
     try std.testing.expectEqual(@intFromBool(fault != .poll_not_sent), count(trace, "\"kind\":\"video_poll\""));
-    try std.testing.expectEqual(@intFromBool(fault == .download_reset), count(trace, "\"kind\":\"video_download\""));
+    // A content request reset mid-body is a read failure: three more follow it.
+    const downloads: usize = if (fault == .download_reset) 4 else 0;
+    try std.testing.expectEqual(downloads, count(trace, "\"kind\":\"video_download\""));
     try std.testing.expectEqual(@intFromBool(fault == .poll_not_sent or fault == .download_not_sent), gateway.injected);
     const reported = gateway.rpc_error[0..gateway.rpc_error_len];
     try std.testing.expectEqualStrings(switch (fault) {
@@ -3012,7 +3149,7 @@ fn expectVideoFailureAfterCreate(fault: PostCreateFault) !void {
         .poll_not_sent, .download_not_sent => "ResourceLimit",
     }, reported);
     if (fault == .download_reset)
-        try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_reset\""));
+        try std.testing.expectEqual(downloads, count(trace, "\"kind\":\"video_reset\""));
     var directory = try h.tmp.dir.openDir(std.testing.io, "generated-videos", .{ .iterate = true });
     defer directory.close(std.testing.io);
     var entries = directory.iterate();
