@@ -333,6 +333,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - Account 记 `account.operation_failed`，补两类没有用户尝试记录的失败：
   - 系统打不开充值页：error，`operation=open_recharge`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
   - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。
+- 反馈暂存对话记录的一段失败时，暂存返回有类型的错误（键不对、偏移不对、会话过大、内存不足），由 `bridge.command_failed` 记录，`origin=internal`；会话过大是用户自己的内容，不记。
 - §7.2 的启动结果由单实例仲裁记录。§12 中反馈附带的日志与 §13 的读取脚本已实现；"打开日志文件夹"与"导出诊断包"、§6 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。

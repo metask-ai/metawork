@@ -239,7 +239,9 @@ pub const InboxHost = struct {
 pub const FeedbackHost = struct {
     context: *anyopaque,
     submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
-    stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
+    /// Fails with why a part was not staged, which the command's failure
+    /// records.
+    stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) anyerror!u64,
     describe_fn: *const fn (*anyopaque) FeedbackDescription,
 };
 
@@ -1445,7 +1447,7 @@ pub const Dispatcher = struct {
         try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
         const offset = try handlers.parseWireId(parsed.value.offset);
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
-        const staged = host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text) orelse return error.InvalidBridgePayload;
+        const staged = try host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text);
         return std.fmt.bufPrint(output, "{{\"stagedBytes\":\"{d}\"}}", .{staged});
     }
 
@@ -6972,6 +6974,12 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             => null,
             else => .internal,
         },
+        @field(commands.Name, commands.feedback_stage) => switch (err) {
+            // A session too large to send is the person's own.
+            error.FeedbackTooLarge => null,
+            // The Renderer named a key or an offset the Host did not give it.
+            else => .internal,
+        },
         @field(commands.Name, commands.choose_workspace), @field(commands.Name, commands.add_project) => switch (err) {
             error.WorkspaceDirectoryCapacity, error.WorkspaceCapacity, error.ProjectionCapacity, error.WorkspaceRemovalInProgress => null,
             // Product maps an inaccessible or disappeared selection to InvalidWorkspace.
@@ -9351,7 +9359,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
         }
-        fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) ?u64 {
+        fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) anyerror!u64 {
             return offset + text.len;
         }
         fn describeFeedback(_: *anyopaque) FeedbackDescription {
@@ -11285,6 +11293,13 @@ test "local Schedule requests validate their clock, zone and frequency fields" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidBridgePayload, handlers.parseScheduledTaskRecurrence(parsed.value));
     }
+}
+
+test "Bridge diagnostics record why a feedback part was not staged, but not a session too large" {
+    const stage = @field(commands.Name, commands.feedback_stage);
+    for ([_]anyerror{ error.InvalidFeedbackKey, error.FeedbackOffsetMismatch, error.OutOfMemory }) |err|
+        try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(stage, err));
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(stage, error.FeedbackTooLarge));
 }
 
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {
