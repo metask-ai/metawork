@@ -1295,7 +1295,7 @@ pub const Runtime = struct {
     held_create: ?struct { slot: usize, task: *task_state.Task } = null,
     /// The approval mode a person's new Task starts in when they choose
     /// none: the mode of the last one they created (task/create.zig).
-    default_approval_mode: task_state.ApprovalMode = .auto_review,
+    default_approval_mode: task_state.ApprovalMode = task_state.ApprovalMode.first_install,
     /// A deleting Task's record, out of the collection while history is
     /// written without it (task/deletion_runtime.zig).
     held_removal: ?struct { slot: usize, task: *task_state.Task, serial: u64 } = null,

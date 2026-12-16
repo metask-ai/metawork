@@ -40,6 +40,10 @@ pub const ApprovalMode = enum {
     auto_review,
     full_access,
 
+    /// The mode new Tasks start in on a first install, before anyone chose
+    /// one (requirements §5.5).
+    pub const first_install: ApprovalMode = .auto_review;
+
     pub fn profile(self: ApprovalMode) PermissionProfile {
         return if (self == .full_access) .full_access else .approval_required;
     }
