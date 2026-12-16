@@ -1125,3 +1125,14 @@ test "image Run preparation renews from the candidate's own generation and freez
     try std.testing.expect(port.prepare(authority) == null);
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
 }
+
+test "a probe outcome reaches Models with what the Provider answered" {
+    try std.testing.expectEqual(models_contract.CustomModelTestResult.connected, testResult(.connected));
+    const refused = testResult(.{ .failed = .{ .reason = .provider_rejected, .http_status = 429, .category = .rate_limited } });
+    try std.testing.expectEqual(models_contract.CustomModelTestFailure.Reason.provider_rejected, refused.failed.reason);
+    try std.testing.expectEqual(@as(?u16, 429), refused.failed.http_status);
+    try std.testing.expectEqual(@as(?models_contract.CustomModelTestFailure.Category, .rate_limited), refused.failed.category);
+    const unreachable_provider = testResult(.{ .failed = .{ .reason = .run_failed, .transport = .tls } });
+    try std.testing.expectEqual(@as(?models_contract.CustomModelTestFailure.Transport, .tls), unreachable_provider.failed.transport);
+    try std.testing.expectEqual(models_contract.CustomModelTestFailure.Reason.cancelled, testResult(.{ .failed = .{ .reason = .cancelled } }).failed.reason);
+}
