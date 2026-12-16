@@ -8,12 +8,15 @@ import {
 import { spawnSync } from "node:child_process";
 import {
   createReadStream,
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { inflateRawSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,6 +25,7 @@ import {
   isUpdateTestArtifact,
   readUpdateConfig,
   releaseArchive,
+  releaseArchiveHost,
   requireReleaseUpdateKeys,
   trustedUpdateKeys,
   updateTargets,
@@ -36,19 +40,86 @@ import {
 // Acceptance builds (*-updatetest, scripts/package-*.mjs --update-test-key)
 // get their feeds from `test-feed` alone: a loopback archive URL, signed
 // with a test key. `sign`, the release step, refuses their archives.
+//
+// The release key stays on the release machine: `sign` and `release` take
+// its path from --private-key, else METAWORK_UPDATE_SIGNING_KEY, else its
+// place in the Native SDK's user folder (defaultSigningKeyPath). Nothing
+// here reads, prints or logs the key, and a signing error never names its
+// path.
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const nativeCli = path.join(root, "node_modules/@native-sdk/cli/bin/native.js");
 
+/** Where the release machine keeps the path of the primary key's seed. */
+export const signingKeyVariable = "METAWORK_UPDATE_SIGNING_KEY";
+
+/** The home folder as the Native SDK's tools find it: HOME, then USERPROFILE. */
+export function sdkHome(environment = process.env) {
+  return environment.HOME || environment.USERPROFILE || homedir();
+}
+
+/**
+ * The primary key's place when nothing else names it: the Native SDK's
+ * user folder, where the SDK keeps its own signing keys (~/.native/android/
+ * debug.keystore), one folder per app id. Never ~/.metawork, whose
+ * AGENTS.md the app's Agent reads, and never inside a checkout.
+ */
+export function defaultSigningKeyPath(home, bundleId) {
+  return path.join(home, ".native", "update-keys", bundleId, "update-A.key");
+}
+
+/** Whether `candidate` is `folder` itself or inside it. */
+function isInside(candidate, folder) {
+  const relative = path.relative(path.resolve(folder), path.resolve(candidate));
+  return (
+    relative === "" ||
+    (!relative.startsWith("..") && !path.isAbsolute(relative))
+  );
+}
+
 const usage = [
   "usage:",
-  "  node scripts/sign-update.mjs sign <archive.zip> <target> --private-key <seed file> [--output <feed.json>]",
+  `  node scripts/sign-update.mjs release <version> [--output <folder>] [--private-key <seed file>]`,
+  "  node scripts/sign-update.mjs sign <archive.zip> <target> [--private-key <seed file>] [--output <feed.json>]",
   "  node scripts/sign-update.mjs verify <archive.zip> <target> <feed.json>",
   "  node scripts/sign-update.mjs check <archive.zip> <target>",
   "  node scripts/sign-update.mjs test-key <seed file>",
   `  node scripts/sign-update.mjs test-feed <archive${updateTestSuffix}.zip> <target> --private-key <seed file> --url <http://127.0.0.1:port/...> [--version <version>] [--output <feed.json>]`,
   `targets: ${Object.keys(updateTargets).join(", ")}`,
+  `Without --private-key, release and sign take the key's path from ${signingKeyVariable}, else ~/.native/update-keys/<app id>/update-A.key.`,
 ].join("\n");
+
+/**
+ * The release key's path: --private-key, else METAWORK_UPDATE_SIGNING_KEY,
+ * else the default place in the home folder when a file is there. A key
+ * inside the repository is refused wherever it is named. The key itself is
+ * read only by the SDK signer.
+ */
+export function releaseKeyPath(
+  option,
+  environment = process.env,
+  {
+    home = sdkHome(environment),
+    bundleId = readNativePackageManifest(root).identity.bundleId,
+    exists = existsSync,
+    repository = root,
+  } = {},
+) {
+  const fallback = defaultSigningKeyPath(home, bundleId);
+  const keyPath =
+    option ??
+    environment[signingKeyVariable] ??
+    (exists(fallback) ? fallback : null);
+  if (!keyPath)
+    throw new Error(
+      `A release feed needs the release key at ${fallback}; or pass --private-key <seed file>, or set ${signingKeyVariable} to its path`,
+    );
+  if (isInside(keyPath, repository))
+    throw new Error(
+      "The release key must not be inside the repository; keep it on the release machine outside any checkout",
+    );
+  return keyPath;
+}
 
 /** The publication a feed for this target must describe exactly. */
 export function expectedRelease(target, { identity, metadata, config }) {
@@ -126,8 +197,13 @@ export function signFeed(
       { cwd: root, encoding: "utf8" },
     );
     if (result.error) throw result.error;
-    if (result.status !== 0)
-      throw new Error(result.stderr || "Native SDK update signing failed");
+    if (result.status !== 0) {
+      // The signer may name the key's file; an error never repeats it.
+      let message = result.stderr || "Native SDK update signing failed";
+      for (const name of new Set([seed, path.resolve(seed)]))
+        message = message.split(name).join("<release key>");
+      throw new Error(message);
+    }
     return readFileSync(output);
   } finally {
     rmSync(work, { recursive: true, force: true });
@@ -347,29 +423,130 @@ export function testRelease(archive, target, { url, version }, context) {
   });
 }
 
+/**
+ * Reads back a release archive from the download host. Only its fixed
+ * address for a version is ever requested, and no redirect is followed.
+ */
+export async function downloadArchive(url) {
+  if (!url.startsWith(`${releaseArchiveHost}metawork/v`))
+    throw new Error(
+      "Release archives are read back from the download host only",
+    );
+  const response = await fetch(url, { redirect: "error" });
+  if (response.status !== 200)
+    throw new Error(`The download host answered ${response.status} for ${url}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+/**
+ * Signs the feeds of every release target of `version`: reads each archive
+ * back from its fixed address on the download host, checks it as `verify`
+ * does (no *-updatetest, its app trusts exactly app.zon's keys), signs and
+ * verifies its feed, and writes all four under `output` at the paths they
+ * are uploaded to (updates/<channel>/<target>/native-update.json). One
+ * failure fails the whole command and leaves no feed behind; `output` must
+ * not exist yet. `fetchArchive` is the download host; only tests replace it.
+ */
+export async function signRelease({
+  version,
+  keyPath,
+  output,
+  context = releaseContext(),
+  fetchArchive = downloadArchive,
+}) {
+  if (version !== context.metadata.version)
+    throw new Error(
+      `app.zon declares ${context.metadata.version}; sign ${version}'s feeds from its tag`,
+    );
+  requireReleaseUpdateKeys(context.config, "A release feed");
+  const destination = path.resolve(output);
+  if (existsSync(destination))
+    throw new Error(`${destination} exists; release feeds go to a new folder`);
+  mkdirSync(path.dirname(destination), { recursive: true });
+  const staging = mkdtempSync(
+    path.join(path.dirname(destination), ".update-feeds-"),
+  );
+  const work = mkdtempSync(path.join(tmpdir(), "metawork-update-release-"));
+  const keys = trustedUpdateKeys(context.config);
+  const feeds = [];
+  try {
+    for (const target of Object.keys(updateTargets)) {
+      const release = expectedRelease(target, context);
+      const archive = path.join(work, path.posix.basename(release.url));
+      writeFileSync(archive, await fetchArchive(release.url));
+      try {
+        requireReleaseArchive(archive, target, context.config);
+      } catch (error) {
+        // The download host answers a missing file with a page, not a 404.
+        throw new Error(`${release.url}: ${error.message}`);
+      }
+      const feed = signFeed(archive, target, keyPath, context, keys);
+      await verifyFeed(archive, target, feed, context, keys, release);
+      const file = path.join(
+        "updates",
+        release.channel,
+        target,
+        "native-update.json",
+      );
+      mkdirSync(path.dirname(path.join(staging, file)), { recursive: true });
+      writeFileSync(path.join(staging, file), feed);
+      feeds.push(file);
+    }
+    renameSync(staging, destination);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  return feeds;
+}
+
 export function releaseContext(repositoryRoot = root) {
   const { identity, metadata } = readNativePackageManifest(repositoryRoot);
   return { identity, metadata, config: readUpdateConfig(repositoryRoot) };
 }
 
+function parseOptions(args, names) {
+  const options = Object.fromEntries(names.map((name) => [name, null]));
+  for (let index = 0; index < args.length; index += 2) {
+    if (!(args[index] in options) || args[index + 1] === undefined)
+      throw new Error(usage);
+    options[args[index]] = args[index + 1];
+  }
+  return options;
+}
+
 async function main(argv) {
   const [command, archive, target, ...rest] = argv;
   const context = releaseContext();
+  if (command === "release") {
+    // `archive` is the version here, and the options start at `target`.
+    const options = parseOptions(argv.slice(2), ["--output", "--private-key"]);
+    if (!archive || archive.startsWith("--")) throw new Error(usage);
+    const output =
+      options["--output"] ??
+      path.join(root, "zig-out", "update-feeds", `v${archive}`);
+    const feeds = await signRelease({
+      version: archive,
+      keyPath: releaseKeyPath(options["--private-key"]),
+      output,
+      context,
+    });
+    console.log(
+      `signed ${feeds.length} feeds for ${archive} into ${output}; upload its updates/ folder to ${releaseArchiveHost}metawork/updates/ last`,
+    );
+    return;
+  }
   if (command === "sign") {
-    const options = { "--private-key": null, "--output": null };
-    for (let index = 0; index < rest.length; index += 2) {
-      if (!(rest[index] in options) || rest[index + 1] === undefined)
-        throw new Error(usage);
-      options[rest[index]] = rest[index + 1];
-    }
-    if (!archive || !target || !options["--private-key"])
-      throw new Error(usage);
+    const options = parseOptions(rest, ["--private-key", "--output"]);
+    if (!archive || !target) throw new Error(usage);
     requireReleaseArchive(archive, target, context.config);
     requireReleaseUpdateKeys(context.config, "A release feed");
     const feed = signFeed(
       archive,
       target,
-      options["--private-key"],
+      releaseKeyPath(options["--private-key"]),
       context,
       trustedUpdateKeys(context.config),
     );
