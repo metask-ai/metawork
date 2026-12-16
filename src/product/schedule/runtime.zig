@@ -18,6 +18,11 @@ const preflight_retry_seconds: u64 = 60;
 pub const Recurrence = state.Recurrence;
 pub const LocalRecurrence = state.LocalRecurrence;
 pub const calendarDayMask = state.calendarDayMask;
+pub const LocalParts = state.LocalParts;
+pub const localInstant = state.localInstant;
+pub const localParts = state.localParts;
+pub const localMinute = state.localMinute;
+pub const daysInMonth = state.daysInMonth;
 pub const TimeZone = state.TimeZone;
 pub const CalendarFrequency = state.CalendarFrequency;
 pub const Protocol = state.Protocol;
@@ -995,6 +1000,76 @@ pub const Runtime = struct {
 
     pub fn epoch(self: *Runtime, id: u64) Error!u64 {
         return (self.store.find(id) orelse return error.UnknownScheduledTask).epoch;
+    }
+
+    /// One plan's definition and state, borrowed until the next mutation,
+    /// for Product Control to show outside the Scheduled Tasks page. Text
+    /// is as stored; the caller projects it as the page's projection does.
+    pub const ItemView = struct {
+        id: u64,
+        epoch: u64,
+        title: []const u8,
+        input: []const u8,
+        recurrence: Recurrence,
+        /// The calendar rule's zone, or the zone the plan was made in.
+        timezone: ?TimeZone,
+        enabled: bool,
+        health: Health,
+        failure_reason: ?FailureReason,
+        next_run_at_unix_seconds: ?u64,
+        permission_profile: PermissionProfile,
+        binding: ModelBinding,
+    };
+
+    pub fn itemView(self: *const Runtime, id: u64) ?ItemView {
+        for (self.store.items) |*entry| {
+            const value = &(entry.* orelse continue);
+            if (value.id == id) return viewOf(value);
+        }
+        return null;
+    }
+
+    /// Every plan, oldest first by id.
+    pub fn itemViews(self: *const Runtime, buffer: []ItemView) []ItemView {
+        var count: usize = 0;
+        for (self.store.items) |*entry| {
+            const value = &(entry.* orelse continue);
+            if (count == buffer.len) break;
+            buffer[count] = viewOf(value);
+            count += 1;
+        }
+        const views = buffer[0..count];
+        std.mem.sort(ItemView, views, {}, struct {
+            fn less(_: void, left: ItemView, right: ItemView) bool {
+                return left.id < right.id;
+            }
+        }.less);
+        return views;
+    }
+
+    /// How many plans the Store keeps at most.
+    pub fn capacity(self: *const Runtime) usize {
+        return self.store.items.len;
+    }
+
+    fn viewOf(value: *const state.Item) ItemView {
+        return .{
+            .id = value.id,
+            .epoch = value.epoch,
+            .title = value.title,
+            .input = value.input.value,
+            .recurrence = value.recurrence,
+            .timezone = switch (value.recurrence) {
+                .calendar => |rule| rule.timezone,
+                else => value.created_timezone,
+            },
+            .enabled = value.enabled,
+            .health = value.health,
+            .failure_reason = value.failure_reason,
+            .next_run_at_unix_seconds = value.next_run_at_unix_seconds,
+            .permission_profile = value.permission_profile,
+            .binding = value.bindingView(),
+        };
     }
 
     fn validateManual(self: *Runtime, id: u64, expected_epoch: u64) Error!void {

@@ -290,6 +290,9 @@ const Entry = struct {
     /// What a Run of this Session reaches the Host's MCP settings through,
     /// by calling back. Lives as long as the Session.
     mcp_manage: McpManage = undefined,
+    /// What a Run someone is there to answer reaches the Host's scheduled
+    /// tasks through, by calling back. Lives as long as the Session.
+    scheduled_tasks: ScheduledTasks = undefined,
     /// The file delivery and media stand-ins of prepared Runs, until the Run
     /// is over. Under the registry's lock.
     effects: std.AutoHashMapUnmanaged(u64, *RunEffects) = .empty,
@@ -359,6 +362,47 @@ const McpManage = struct {
     }
 };
 
+/// The ManageScheduledTasks capability a Run is given, standing in for the
+/// Host's: each call goes to the UI half, which queues it for its main
+/// thread; the answer comes back as `answer_scheduled_tasks`.
+const ScheduledTasks = struct {
+    server: *Server,
+    handle: u64,
+
+    fn input(self: *ScheduledTasks, task_id: u64) contract.ScheduledTasksInput {
+        return .{
+            .context = self,
+            .allocator = self.server.allocator,
+            .task_id = task_id,
+            .submit_fn = submit,
+        };
+    }
+
+    fn submit(
+        context: *anyopaque,
+        run: contract.scheduled_tasks.RunIdentity,
+        submission: contract.scheduled_tasks.Submission,
+    ) contract.scheduled_tasks.Submitted {
+        const self: *ScheduledTasks = @ptrCast(@alignCast(context));
+        const answer = callBack(self.server, .scheduled_tasks, self.handle, .{
+            .task_id = run.task_id,
+            .run_id = run.run_id,
+            .generation = run.generation,
+            .request_id = submission.request_id,
+            .arguments = submission.arguments.bytes,
+        }, null) orelse return .unavailable;
+        var value = answer;
+        defer value.deinit();
+        // Queued, the call is the Host's now, as its own copy; this one is
+        // released here, since the caller no longer holds it.
+        if (value.value == .queued) {
+            var sent = submission.arguments;
+            sent.deinit();
+        }
+        return value.value;
+    }
+};
+
 /// Every Session this half has opened.
 ///
 /// Request threads use it concurrently, so it has one lock, and nothing
@@ -380,6 +424,7 @@ const Registry = struct {
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         self.next += 1;
         entry.mcp_manage = .{ .server = half, .handle = self.next };
+        entry.scheduled_tasks = .{ .server = half, .handle = self.next };
         self.entries.putAssumeCapacity(self.next, entry);
         return self.next;
     }
@@ -867,14 +912,18 @@ fn answerSession(
                 entry.mcp_manage.input(value.task_id)
             else
                 null;
+            const scheduled_tasks: ?contract.ScheduledTasksInput = if (request.scheduled_tasks) |value|
+                entry.scheduled_tasks.input(value.task_id)
+            else
+                null;
             if (request.image == null and request.video == null and !request.delivery and request.vision == null and !request.office) {
-                break :prepared reply(self, method, if (mcp_manage) |value|
-                    session.prepareRunWithTools(request.input, null, null, value, null)
+                break :prepared reply(self, method, if (mcp_manage != null or scheduled_tasks != null)
+                    session.prepareRunWithSchedule(request.input, null, null, mcp_manage, null, null, null, scheduled_tasks)
                 else
                     session.prepareRun(request.input));
             }
             const effects = RunEffects.create(self, entry, request.image, request.video, request.vision) catch self.fail(.resource_unavailable);
-            const run_id = session.prepareRunWithReaders(
+            const run_id = session.prepareRunWithSchedule(
                 request.input,
                 if (request.image != null) effects.imageInput() else null,
                 if (request.delivery) effects.deliveryInput() else null,
@@ -882,6 +931,7 @@ fn answerSession(
                 if (request.video != null) effects.videoInput() else null,
                 if (request.vision != null) effects.visionInput() else null,
                 if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .dependencies_fn = RunEffects.loadOfficeDependencies } else null,
+                scheduled_tasks,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -900,6 +950,7 @@ fn answerSession(
         .request_compact_cancellation => reply(self, method, session.requestCompactCancellation(request.operation_id, request.interruption)),
         .respond_permission => reply(self, method, session.respondPermission(request.run_id, request.request_id, request.choice)),
         .release_ui_unanswered => reply(self, method, session.releaseUiUnanswered(request.run_id, request.request_id)),
+        .answer_scheduled_tasks => reply(self, method, session.answerScheduledTasks(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),
         .pending_ui_observation => unreachable, // answered on the forwarder
         .capture_restore_inputs => captured: {

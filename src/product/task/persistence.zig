@@ -3365,6 +3365,35 @@ const MetaWire = struct {
     next_task_recent_order: u64,
 };
 
+/// The history a data directory starts with: no Workspace or Task, and new
+/// Tasks in the first-install mode, written out. A history without a mode was
+/// written before the mode was kept and reads as the mode its profile implies
+/// (`recoveredDefaults`), so an upgrade keeps what it held.
+pub fn newHistory(owned_task_floor: u64) StateWire {
+    const mode = task_state.ApprovalMode.first_install;
+    return .{
+        .default_permission_profile = @tagName(mode.profile()),
+        .default_approval_mode = @tagName(mode),
+        .next_workspace_id = 1,
+        .next_workspace_recent_order = 1,
+        .next_task_id = 1,
+        .next_task_recent_order = 1,
+        .owned_task_floor = owned_task_floor,
+        .workspaces = &.{},
+        .tasks = &.{},
+    };
+}
+
+test "a new history starts new Tasks in the first-install mode" {
+    const fresh = newHistory(7);
+    try std.testing.expectEqualStrings("auto_review", fresh.default_approval_mode.?);
+    try std.testing.expectEqualStrings("approval_required", fresh.default_permission_profile);
+    try std.testing.expectEqual(@as(u64, 7), fresh.owned_task_floor);
+    const defaults = recoveredDefaults(fresh);
+    try std.testing.expectEqual(task_state.ApprovalMode.auto_review, defaults.mode);
+    try std.testing.expect(!defaults.degraded);
+}
+
 /// Preferences follow Runtime recovery policy, independently of Task facts.
 pub fn recoveredDefaults(state: StateWire) struct { mode: task_state.ApprovalMode, degraded: bool } {
     var degraded = false;

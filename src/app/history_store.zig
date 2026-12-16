@@ -239,7 +239,9 @@ pub const Store = struct {
                 if (recovered.lost_records) recovered.value.owned_task_floor = new_history_floor;
                 try self.publish(recovered.value, recovered.preserved, false, try self.newToken());
             } else {
-                try self.publish(.{ .next_workspace_id = 1, .next_workspace_recent_order = 1, .next_task_id = 1, .next_task_recent_order = 1, .owned_task_floor = new_history_floor, .workspaces = &.{}, .tasks = &.{} }, .{}, false, try self.newToken());
+                // Written out: a history without a mode reads as an
+                // earlier version's, whose user keeps what they had.
+                try self.publish(wire.newHistory(new_history_floor), .{}, false, try self.newToken());
             }
         }
         if (self.database == null) try self.open();

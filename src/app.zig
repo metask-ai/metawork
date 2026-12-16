@@ -1848,6 +1848,10 @@ pub fn run(init: std.process.Init) !void {
             .arm = app_platform.Adapter.armScheduledTaskTimer,
             .cancel = app_platform.Adapter.cancelScheduledTaskTimer,
         },
+        .system_time_zone = .{
+            .context = &app.platform,
+            .read_fn = app_platform.Adapter.systemTimeZone,
+        },
         .unattended_wait_timer = .{
             .context = &app.platform,
             .enabled = true,
@@ -2464,6 +2468,7 @@ test {
     _ = sensitive_places;
     _ = @import("app/history_store.zig");
     _ = @import("app/message_cache.zig");
+    _ = @import("app/system_time_zone.zig");
 }
 
 test "main-loop wake consumes catalog completion and fairly schedules MCP recovery and candidates" {

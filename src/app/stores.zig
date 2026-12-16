@@ -679,6 +679,64 @@ test "SQLite history owning every number cleans up a deleted Task's blobs as bef
     try std.testing.expectEqual([3]bool{ false, false, false }, try RecoveryFixture.kept(&stores, orphan));
 }
 
+test "SQLite history first published in a new data directory starts new Tasks in automatic review, across launches" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    const output = try a.alloc(u8, 512 * 1024);
+    defer a.free(output);
+    for (0..2) |_| {
+        var stores: Stores = undefined;
+        const control = try a.create(product_control.Runtime);
+        defer a.destroy(control);
+        try fixture.launch(&stores, control);
+        defer stores.deinit();
+        defer control.deinit();
+        try std.testing.expectEqual(.ready, control.history_writer.health);
+        try std.testing.expectEqual(product_control.ApprovalMode.auto_review, control.defaultApprovalMode());
+        const snapshot = try control.writeAggregateFixture(output);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"defaultMode\":\"auto_review\"") != null);
+    }
+}
+
+test "SQLite history version 28 wrote with manual approval, or no mode, starts new Tasks in automatic review after the upgrade" {
+    const a = std.testing.allocator;
+    const before_reset = 28;
+    try std.testing.expectEqualStrings("default_approval_mode_reset", product_control.history_migrations[before_reset].name);
+    for ([_]?[]const u8{ "manual", null }) |mode| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var fixture: RecoveryFixture = undefined;
+        try fixture.init(&temporary);
+        defer fixture.deinit();
+        {
+            // What the last build before the reset holds.
+            try std.Io.Dir.cwd().createDirPath(std.testing.io, fixture.paths.workbenchDir());
+            var store = try history_store.Store.init(std.testing.io, a, fixture.paths.workbenchDir());
+            defer store.deinit();
+            store.migrations = product_control.history_migrations[0..before_reset];
+            var published = (try store.load(a, 1)).?;
+            published.deinit();
+            var candidate: product_task.history.Candidate = .{
+                .value = .{ .default_permission_profile = "approval_required", .default_approval_mode = mode, .next_workspace_id = 1, .next_workspace_recent_order = 1, .next_task_id = 1, .next_task_recent_order = 1, .workspaces = &.{}, .tasks = &.{} },
+                .preserved = .{},
+            };
+            try std.testing.expectEqual(product_task.history.Commit.committed, store.commit(&candidate, true));
+        }
+        var stores: Stores = undefined;
+        const control = try a.create(product_control.Runtime);
+        defer a.destroy(control);
+        try fixture.launch(&stores, control);
+        defer stores.deinit();
+        defer control.deinit();
+        try std.testing.expectEqual(.ready, control.history_writer.health);
+        try std.testing.expectEqual(product_control.ApprovalMode.auto_review, control.defaultApprovalMode());
+    }
+}
+
 test "SQLite history startup keeps the blobs of Tasks it holds but cannot restore" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});

@@ -361,6 +361,13 @@ pub fn build(b: *std.Build) void {
     });
     const mcp_manage_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-manage", .root_module = mcp_manage_unit }));
     b.step("test-mcp-manage", "Run ManageMcp model-facing contract tests").dependOn(&mcp_manage_tests.step);
+    const scheduled_tasks_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/scheduled_tasks.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const scheduled_tasks_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-scheduled-tasks-tool", .root_module = scheduled_tasks_unit }));
+    b.step("test-scheduled-tasks-tool", "Run ManageScheduledTasks model-facing contract tests").dependOn(&scheduled_tasks_tests.step);
     const read_office_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/read_office.zig"),
         .target = test_modules.agent.resolved_target,
@@ -3547,6 +3554,8 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     app.addImport("no_follow_file", no_follow_file);
+    // The system time zone reader (src/app/system_time_zone.zig).
+    app.addImport("tempora", b.dependency("tempora", .{ .target = target, .optimize = root_module.optimize }).module("tempora"));
     // The fs engine Application composes and injects (docs/filesystem.md).
     // It never has step-boundary fault points; only the family's own tests
     // and fixture link an engine that does.

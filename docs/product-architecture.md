@@ -278,6 +278,12 @@ Schedule persistence recovery 由 Schedule owner 决策；旧格式自动 hard c
 
 Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + source_generation + protocol`，删除 global selection revision。被替代旧格式先 exact quarantine 再原子安装空当前 store，无转换、双读或重放；失败保持真实错误。当前格式的提交、未知结果与显式恢复仍由 Schedule owner 处理，不用起始偏好作为恢复依据。启动或重置 Models 时对 Metask 来源代次的改写只替换绑定中的代次，不改 epoch、启用状态与健康；已经 needs_attention 的定义不自动恢复。[旧格式识别](transition-compatibility.md#定时任务退役格式识别)与[计时边界补建](transition-compatibility.md#定时任务计时边界补建)登记在过渡兼容，删除条件见该文。
 
+#### 在对话里管理
+
+Run 的 `ManageScheduledTasks` 调用由 Product Control 的 `scheduled_task_requests` 接住：回调线程只把调用放进有界信箱并唤醒主线程，从不等它；主线程在 `drainAgentEvents` 的事件处理之后逐个回答，经 Task 交回执行进程里等待的 Session。回答用的是定时任务页的同一组入口：`createScheduledTask`、`updateScheduledTask`、`setScheduledTaskEnabled`、`deleteScheduledTask`，校验、持久化与 epoch 并发保护都与页面相同；列出读 Schedule 的只读视图，标题与指令按页面投影的方式隐去已知凭据。
+
+审批卡、审核器和执行都经同一个 `plan` 得出一次调用要做什么。Run 的模型取自 Task 的 execution；审批模式上限是 Run 接纳时 Task 的模式（只在内存中记在 Run 上）与当前模式中较窄的一个，所以用户在卡片挂着时把 Task 改宽，建出的计划也不会比卡片显示的宽。系统时区由 Application 经端口提供，每次读取；对不上固定 IANA 集合时不猜。Task 在请求需要卡片或审核时保存参数副本；Control 在 lifecycle pass 中、审核准备之前写好卡片的 presentation 与审核器的 Host 事实，按值交给 Task。修改和删除提交列出时的 epoch，epoch 只在编辑、暂停、恢复时增加，触发运行不改变它。工具卡从历史里这次调用的结果投影，不另存记录。
+
 ### 2.4 Skill authority 与本地资产
 
 Product Skill aggregate 拥有本地资产 inventory、management transaction、enablement policy、Workspace catalog authority 与其持久化健康。Agent 拥有 AgentCore catalog acquisition、opaque lease 与运行时 catalog identity；Application 只注入 FileStore、受限文件能力、原生 picker 和经过验证的内置 Skill 根。Product Control 负责 Workspace/Task authority、shared Executor admission、全局 revision 与完整 snapshot，不读取 Skill 内部 state 或拼装物理路径。
@@ -730,7 +736,7 @@ Task 的下一轮模型意图是可空的 `ModelRef` 与非零 selection revisio
 
 Run 的 execution generation 与 protocol 是接纳时冻结的历史事实，同一 generation 必须使用同一 protocol。非终态 Run 及属于当前 Task generation 的 Run 必须与当前 binding protocol 一致；旧 generation 的终态 Run 可以使用不同 protocol，连接切换不得重写或隔离这些合法历史。
 
-审批模式由 Task 当前 profile 与自动评审事实派生，连同非零 approval revision 随 Task 恢复；合法旧 metadata 缺少 revision 时从初始 revision 恢复，不重写历史 Run 的 profile。全局 default mode 独立持久化，缺少新字段的合法旧 metadata 从原 default profile 派生，缺少 Task 自动评审事实时保持人工。历史 Run 的 profile 可以不同于 Task 当前 profile，UI 审计按所属 Run 的 profile 与 interaction 校验，不能因当前模式变化丢弃合法旧决定。运行期 generation、当前评审 identity 和 in-flight job 不进入 durable history，恢复不得重放待决评审或审批。UI 历史只保存来源、typed permission 摘要和审核 outcome/cause/脱敏有界 reason，不保存原始输入或模型输出；旧非取消 UI 决定缺少来源时按用户恢复，取消保持无来源。历史决定、理由和摘要本身不具有当前授权效力。
+审批模式由 Task 当前 profile 与自动评审事实派生，连同非零 approval revision 随 Task 恢复；合法旧 metadata 缺少 revision 时从初始 revision 恢复，不重写历史 Run 的 profile。全局 default mode 独立持久化，缺少新字段的合法旧 metadata 从原 default profile 派生，缺少 Task 自动评审事实时保持人工。新数据目录第一次发布的历史明确写入首次安装的默认模式（自动审批），不留空，否则读回时会按旧 metadata 派生成人工；此前已错存的默认值由迁移 0029 一次性重置。历史 Run 的 profile 可以不同于 Task 当前 profile，UI 审计按所属 Run 的 profile 与 interaction 校验，不能因当前模式变化丢弃合法旧决定。运行期 generation、当前评审 identity 和 in-flight job 不进入 durable history，恢复不得重放待决评审或审批。UI 历史只保存来源、typed permission 摘要和审核 outcome/cause/脱敏有界 reason，不保存原始输入或模型输出；旧非取消 UI 决定缺少来源时按用户恢复，取消保持无来源。历史决定、理由和摘要本身不具有当前授权效力。
 
 Run/compact 的 terminal result 由 Agent 以自包含事实返回，Product 在预留 record 中 no-fail、write-once 提交后才能通知、释放 worker reference 或推进后续事务。queued-before-execute 由 Product 生成独立的 pre-execution terminal fact；Agent Session snapshot 只描述 live lifecycle，不承担历史 terminal truth。
 
@@ -851,6 +857,8 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 - 作为 `runs.permission_interaction` 含义变化的 migration identity：它改为每个 Run 自己的事实，只有定时任务触发记录开出的 Run 是 `noninteractive`。取值域不变；交互式 Task 的 Run 必须是 `interactive`，定时任务 Task 的 Run 两种都可以，所以以前写下的定时任务 Task（每个 Run 都是 `noninteractive`）照常读取。
 
 迁移 0028（`permission_review_audit`）不改 DDL，作为审核审计三处 typed JSON 变化的 migration identity：`review` 增加 `duration_ms` 和 `usage`，`outcome` 增加 `superseded`。之前写下的记录两个字段都没有，照常读取；旧版本在解码前拒绝这个库。严格解码拒绝审核不会产生的组合：`not_started` 带时长或 usage；`superseded` 带 cause、理由或 usage（它只出现在人的回答或没人回答的记录上：取消、关闭、无人值守释放；审核器的回答必须是它的决定，policy 回答不带审核，这两条已有规则排除了其他来源）；审核的三种结论（`allow_once`、`deny`、`needs_user`）记了时长就必须有 usage。Product 写出审计的每条路径在每个审核阶段写出的形状，列在 Renderer 合同 fixture `permission-review-audits.fixture` 里：Product 的生命周期测试逐条驱动并校验历史，Renderer 的合同测试逐条解码。
+
+迁移 0029（`default_approval_mode_reset`）不改 DDL，把 `history_state` 里新 Task 的默认审批模式一次性重置：`default_permission_profile` 为 `approval_required` 且 `default_approval_mode` 为 `manual` 或为空的，改为 `auto_review`；`full_access` 不动，各 Task 自己的模式不动。原因是接入 SQL 历史以来，新数据目录第一次发布的历史没写默认模式，读回时派生成人工审批并在下一次提交写成 `manual`，和用户自己选的人工审批无法区分。迁移只执行一次，之后用户再选人工审批照常保留。旧版本在解码前拒绝这个库。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

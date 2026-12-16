@@ -40,6 +40,10 @@ pub const ApprovalMode = enum {
     auto_review,
     full_access,
 
+    /// The mode new Tasks start in on a first install, before anyone chose
+    /// one (requirements §5.5).
+    pub const first_install: ApprovalMode = .auto_review;
+
     pub fn profile(self: ApprovalMode) PermissionProfile {
         return if (self == .full_access) .full_access else .approval_required;
     }
@@ -1291,6 +1295,11 @@ pub const RunRecord = struct {
     /// `noninteractive`: this is a scheduled occurrence's Run, which nobody
     /// may be watching. See `PermissionInteraction`.
     permission_interaction: PermissionInteraction,
+    /// The Task's approval mode when this Run was admitted. Runtime-only: a
+    /// scheduled task the Run makes or changes is bounded by the narrower
+    /// of it and the Task's mode now, so a mode the user widens while the
+    /// Run waits on a card never widens what the card showed.
+    start_approval_mode: ApprovalMode = .manual,
     input: RunInputRecord,
     submission: ?Submission = null,
     /// Actual safe history entries; active admission reserves the input capacity.
@@ -1898,6 +1907,32 @@ pub const Task = struct {
     /// The Office request a Run of this Task raised. Runtime-only: after a
     /// restart the user asks again (office_request.zig).
     office_request: ?OfficeRequest = null,
+    /// The ManageScheduledTasks request waiting on a card or the reviewer,
+    /// and what Control worked out for it. Runtime-only.
+    scheduled_tasks_call: ?ScheduledTasksCall = null,
+
+    /// Its arguments wait for Control, which writes the card's
+    /// presentation and the reviewer's Host facts from Schedule's own
+    /// records (Product owns the plans; Task only shows them).
+    pub const ScheduledTasksCall = struct {
+        run_id: u64,
+        request_id: u64,
+        arguments: ?[]u8 = null,
+        presentation: ?[]u8 = null,
+        review_facts: ?[]u8 = null,
+
+        pub fn deinit(self: *ScheduledTasksCall, allocator: std.mem.Allocator) void {
+            for ([_]?[]u8{ self.arguments, self.presentation, self.review_facts }) |entry| if (entry) |bytes| {
+                std.crypto.secureZero(u8, bytes);
+                allocator.free(bytes);
+            };
+            self.* = undefined;
+        }
+
+        pub fn matches(self: *const ScheduledTasksCall, run_id: u64, request_id: u64) bool {
+            return self.run_id == run_id and self.request_id == request_id;
+        }
+    };
 
     pub const NotificationMarks = struct {
         /// Highest Run id already announced as having reached a terminal phase.
