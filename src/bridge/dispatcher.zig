@@ -10939,7 +10939,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         if (std.mem.eql(u8, entry.display_name, "file9.txt")) {
             // A directory at the original path deterministically denies deletion.
             debt_path = try std.fmt.bufPrint(&debt_path_buffer, "0/{s}.txt", .{entry.file.name});
-            try store.deleteChecked(entry.file);
+            try store.deleteChecked(entry.file, null);
             try store.root.createDir(std.testing.io, debt_path.?, .default_dir);
         }
         if (std.mem.eql(u8, entry.display_name, "file10.txt")) untouched_id = entry.id;
@@ -11096,7 +11096,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
             }
             var blocker_buffer: [80]u8 = undefined;
             const blocker = try std.fmt.bufPrint(&blocker_buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-            try store.deleteChecked(file);
+            try store.deleteChecked(file, null);
             try store.root.createDir(std.testing.io, blocker, .default_dir);
             // Fault injection deliberately breaks the one-debt-per-record
             // invariant. Keep every injected entry live so pruning cannot hide

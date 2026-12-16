@@ -116,6 +116,9 @@ const Job = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     rejection: ?Rejection = null,
     failure: ?Failure = null,
+    /// The system's error behind a store failure in this phase, filled in
+    /// by the store call that failed.
+    cause: ?anyerror = null,
     /// The source being opened or copied, by its place in `paths`.
     source_index: usize = 0,
     paths: []u8 = &.{},
@@ -140,11 +143,11 @@ const Job = struct {
     limits: attachment.Limits = undefined,
     fn execute(context: *anyopaque) void {
         const self: *Job = @ptrCast(@alignCast(context));
-        _ = attachment.store.takeCause();
+        self.cause = null;
         self.perform() catch |err| {
             if (err != error.Cancelled) {
                 self.rejection = reject(err);
-                self.failure = .{ .stage = phaseStage(self.phase), .err = attachment.store.causeOf(err), .path = self.sourcePath() };
+                self.failure = .{ .stage = phaseStage(self.phase), .err = self.cause orelse err, .path = self.sourcePath() };
             }
         };
         // The completion boundary proves no worker uses these handles/buffers.
@@ -184,7 +187,7 @@ const Job = struct {
                     const source = if (self.open_reference) |open|
                         try open(self.file_store.io, self.reference_root, path)
                     else if (std.fs.path.isAbsolute(path))
-                        try self.file_store.openSource(path)
+                        try self.file_store.openSource(path, &self.cause)
                     else
                         return error.ReadFailed;
                     self.sources[index] = source;
@@ -198,7 +201,10 @@ const Job = struct {
                 if (split.next() != null) return error.InvalidInput;
                 if (self.in_place) {
                     var prefix: [12]u8 = undefined;
-                    const count = self.sources[0].handle.readPositionalAll(self.file_store.io, &prefix, 0) catch return error.ReadFailed;
+                    const count = self.sources[0].handle.readPositionalAll(self.file_store.io, &prefix, 0) catch |err| {
+                        self.cause = err;
+                        return error.ReadFailed;
+                    };
                     if (attachment.detectFormat(prefix[0..count]) == null) {
                         self.kept_in_place = true;
                         self.closeSources();
@@ -209,22 +215,22 @@ const Job = struct {
                 for (self.targets, self.sources, 0..) |file, source, index| {
                     try self.check();
                     self.source_index = index;
-                    try self.file_store.create(file);
-                    try self.file_store.copySource(source, file, &self.cancelled);
+                    try self.file_store.create(file, &self.cause);
+                    try self.file_store.copySource(source, file, &self.cancelled, &self.cause);
                 }
             },
             .initialized => for (self.targets) |file| {
                 try self.check();
-                try self.file_store.create(file);
+                try self.file_store.create(file, &self.cause);
             },
             .written => {
                 const writer = self.writer orelse return error.InvalidInput;
-                try writer.append(self.file_store.io, self.offset, self.chunk);
+                try writer.append(self.file_store.io, self.offset, self.chunk, &self.cause);
             },
             .validated, .inspected => {
                 if (self.phase == .validated) for (self.targets) |file| {
                     try self.check();
-                    try self.file_store.finish(file);
+                    try self.file_store.finish(file, &self.cause);
                 };
                 while (self.image_index < self.targets.len) : (self.image_index += 1) {
                     try self.check();
@@ -365,7 +371,7 @@ pub const Lane = struct {
                 self.operation = null;
                 var descriptors: [1]attachment.Descriptor = undefined;
                 const ready = runtime.publishInPlace(op.product_id, raw.files[0], &descriptors) catch |err| {
-                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .publish, .err = attachment.store.causeOf(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .publish, .err = err });
                     continue;
                 };
                 self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .ready = ready });
@@ -374,14 +380,14 @@ pub const Lane = struct {
             if (raw.phase == .probed) {
                 runtime.reservePrepared(op.product_id, raw.files) catch |err| {
                     self.operation = null;
-                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .reserve, .err = attachment.store.causeOf(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .reserve, .err = err });
                     continue;
                 };
                 var file_storage: [attachment.max_files_per_message]attachment.store.File = undefined;
                 const files = runtime.writeFiles(op.product_id, &file_storage) catch unreachable;
                 self.continueCopy(taken, files) catch |err| {
                     self.operation = null;
-                    const failure: Failure = .{ .stage = .copy, .err = attachment.store.causeOf(err) };
+                    const failure: Failure = .{ .stage = .copy, .err = err };
                     _ = runtime.cancelReceiveChecked(op.product_id) catch {
                         self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                         continue;
@@ -399,7 +405,7 @@ pub const Lane = struct {
             }
             if (raw.phase == .written) {
                 runtime.acknowledgeWrite(op.product_id, op.file_index, op.offset, op.count) catch |err| {
-                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .acknowledge, .err = attachment.store.causeOf(err) });
+                    self.refuse(runtime, taken, &transferred, sink, op.completion_id, op.product_id, reject(err), .{ .stage = .acknowledge, .err = err });
                     continue;
                 };
                 self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .accepted);
@@ -410,7 +416,7 @@ pub const Lane = struct {
                 self.operation = op;
                 self.continueValidation(taken) catch |err| {
                     self.operation = null;
-                    const failure: Failure = .{ .stage = .validate, .err = attachment.store.causeOf(err) };
+                    const failure: Failure = .{ .stage = .validate, .err = err };
                     _ = runtime.cancelReceiveChecked(op.product_id) catch {
                         self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                         continue;
@@ -425,7 +431,7 @@ pub const Lane = struct {
             if (job.image != null) {
                 const image_stage: Stage = if (job.phase == .rendered) .install else .decode;
                 self.advanceImage(runtime, op.product_id, job) catch |err| {
-                    const failure: Failure = .{ .stage = image_stage, .err = attachment.store.causeOf(err) };
+                    const failure: Failure = .{ .stage = image_stage, .err = err };
                     _ = runtime.cancelReceiveChecked(op.product_id) catch {
                         self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                         continue;
@@ -441,7 +447,7 @@ pub const Lane = struct {
             }
             var descriptors: [attachment.max_files_per_message]attachment.Descriptor = undefined;
             const ready = runtime.finishValidated(op.product_id, &descriptors) catch |err| {
-                const failure: Failure = .{ .stage = .finish, .err = attachment.store.causeOf(err) };
+                const failure: Failure = .{ .stage = .finish, .err = err };
                 _ = runtime.cancelReceiveChecked(op.product_id) catch {
                     self.completeAttachmentJob(taken, &transferred, sink, op.completion_id, .{ .rejected = .cleanup_failed });
                     continue;

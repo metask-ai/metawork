@@ -56,20 +56,9 @@ pub fn strictPathWithin(parent: []const u8, child: []const u8) bool {
     return strictPathWithinFor(nativePathSemantics(), parent, child);
 }
 
-/// The system error behind the last RootUnavailable or AllocationUnavailable
-/// this thread got. The errors stay a closed set; only the workspace owner's
-/// log record names the cause, read on the same thread right after.
-threadlocal var last_cause: ?anyerror = null;
-
-fn unavailable(failure: Error, cause: anyerror) Error {
-    last_cause = cause;
-    return failure;
-}
-
-/// The cause of the root failure this thread saw last, once.
-pub fn takeCause() ?anyerror {
-    defer last_cause = null;
-    return last_cause;
+fn unavailable(err: anyerror, cause: ?*?anyerror) Error {
+    if (cause) |out| out.* = err;
+    return error.RootUnavailable;
 }
 
 pub const Error = std.mem.Allocator.Error || error{
@@ -93,7 +82,7 @@ pub const Root = struct {
         allocator: std.mem.Allocator,
         absolute_path: []const u8,
     ) Error!Root {
-        return openInternal(io, allocator, absolute_path, true);
+        return openWithCause(io, allocator, absolute_path, true, null);
     }
 
     pub fn openExisting(
@@ -101,14 +90,18 @@ pub const Root = struct {
         allocator: std.mem.Allocator,
         absolute_path: []const u8,
     ) Error!Root {
-        return openInternal(io, allocator, absolute_path, false);
+        return openWithCause(io, allocator, absolute_path, false, null);
     }
 
-    fn openInternal(
+    /// Opens the root, creating it when `create` is set. A caller that records
+    /// a failure passes `cause` to learn the system's error behind
+    /// RootUnavailable.
+    pub fn openWithCause(
         io: std.Io,
         allocator: std.mem.Allocator,
         absolute_path: []const u8,
         create: bool,
+        cause: ?*?anyerror,
     ) Error!Root {
         if (absolute_path.len == 0 or
             !std.fs.path.isAbsolute(absolute_path) or
@@ -122,17 +115,17 @@ pub const Root = struct {
                     .open_options = .{ .follow_symlinks = false },
                     .permissions = directoryPermissions(),
                 },
-            ) catch |cause| return unavailable(error.RootUnavailable, cause)
+            ) catch |err| return unavailable(err, cause)
         else
             std.Io.Dir.cwd().openDir(
                 io,
                 absolute_path,
                 .{ .follow_symlinks = false },
-            ) catch |cause| return unavailable(error.RootUnavailable, cause);
+            ) catch |err| return unavailable(err, cause);
         errdefer dir.close(io);
         var canonical_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const canonical_len = dir.realPath(io, &canonical_storage) catch |cause|
-            return unavailable(error.RootUnavailable, cause);
+        const canonical_len = dir.realPath(io, &canonical_storage) catch |err|
+            return unavailable(err, cause);
         const canonical = canonical_storage[0..canonical_len];
         if (!std.fs.path.isAbsolute(canonical) or
             !std.unicode.utf8ValidateSlice(canonical))
@@ -227,7 +220,7 @@ pub const Allocator = struct {
                 directoryPermissions(),
             ) catch |err| switch (err) {
                 error.PathAlreadyExists => continue,
-                else => return unavailable(error.AllocationUnavailable, err),
+                else => return error.AllocationUnavailable,
             };
             var directory_exists = true;
             errdefer if (directory_exists)
@@ -237,13 +230,13 @@ pub const Allocator = struct {
                 self.root.io,
                 &key,
                 .{ .follow_symlinks = false },
-            ) catch |cause| return unavailable(error.AllocationUnavailable, cause);
+            ) catch return error.AllocationUnavailable;
             defer child.close(self.root.io);
             var canonical_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const canonical_len = child.realPath(
                 self.root.io,
                 &canonical_storage,
-            ) catch |cause| return unavailable(error.AllocationUnavailable, cause);
+            ) catch return error.AllocationUnavailable;
             const canonical = canonical_storage[0..canonical_len];
             if (!strictPathWithin(self.root.canonical_path, canonical) or
                 !std.mem.eql(u8, std.fs.path.basename(canonical), &key) or

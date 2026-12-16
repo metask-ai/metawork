@@ -358,7 +358,7 @@ pub const Runtime = struct {
         for (indices) |slot| self.slots[slot].?.batch_id = id;
         owns_indices = false;
         if (initialize) for (indices) |slot| {
-            fs.create(self.slots[slot].?.file) catch |err| {
+            fs.create(self.slots[slot].?.file, null) catch |err| {
                 _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
                 return err;
             };
@@ -445,7 +445,7 @@ pub const Runtime = struct {
     }
     pub fn appendReceive(self: *Runtime, id: u64, file_index: usize, offset: usize, bytes: []const u8) Error!void {
         const writer = try self.writeHandle(id, file_index, offset, bytes.len);
-        try writer.append(self.file_store.?.io, offset, bytes);
+        try writer.append(self.file_store.?.io, offset, bytes, null);
         try self.acknowledgeWrite(id, file_index, offset, bytes.len);
         // Legacy synchronous commands acknowledge one file chunk per loop
         // turn. Classify on its last chunk, preserving batch rejection at finish.
@@ -475,7 +475,7 @@ pub const Runtime = struct {
             if (std.meta.eql(writer.file, file)) return writer;
             self.closeWriter(batch);
         }
-        const writer = try (self.file_store orelse return error.StagingCapacity).openWriter(file);
+        const writer = try (self.file_store orelse return error.StagingCapacity).openWriter(file, null);
         batch.writer = writer;
         return writer;
     }
@@ -515,7 +515,7 @@ pub const Runtime = struct {
         if (self.next_id == 0 or receive.indices.len - 1 > std.math.maxInt(u64) - self.next_id) return error.IdentityExhausted;
         if (!validated) for (receive.indices) |slot| {
             const entry = &self.slots[slot].?;
-            self.file_store.?.finish(entry.file) catch |err| {
+            self.file_store.?.finish(entry.file, null) catch |err| {
                 _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
                 return err;
             };
@@ -808,7 +808,7 @@ pub const Runtime = struct {
         // record is going away with it, so nothing can address this file again.
         self.releaseThumbnailFile(entry);
         if (!entry.in_place) {
-            self.file_store.?.deleteChecked(entry.file) catch {
+            self.file_store.?.deleteChecked(entry.file, null) catch {
                 self.releaseImage(entry);
                 entry.state = .task_cleanup_pending;
                 return false;
@@ -1005,11 +1005,12 @@ pub const Runtime = struct {
             entry.state = .cleanup_pending;
             return false;
         }
-        if (!keep_original) self.file_store.?.deleteChecked(entry.file) catch |err| {
+        var delete_cause: ?anyerror = null;
+        if (!keep_original) self.file_store.?.deleteChecked(entry.file, &delete_cause) catch |err| {
             // The staged copy stays on disk; the user is told cleanup did not
             // finish. Every caller that surfaces it relies on this record.
             if (!self.closing) {
-                const cause = store.causeOf(err);
+                const cause = delete_cause orelse err;
                 self.recordFailure(.warn, .{
                     .operation = .cleanup,
                     .stage = .delete,
@@ -1321,7 +1322,7 @@ test "image attachment allocations survive task ownership and retry rollback unt
             .deletion_failed => {
                 var path_buffer: [max_original_relative_bytes]u8 = undefined;
                 const path = try store.relativePath(entry.file, &path_buffer);
-                try fixture.store.deleteChecked(entry.file);
+                try fixture.store.deleteChecked(entry.file, null);
                 try fixture.store.root.createDir(std.testing.io, path, .default_dir);
                 try std.testing.expectError(error.CleanupFailed, runtime.settleTaskInput(id, 42, false));
                 try std.testing.expectEqual(.task_cleanup_pending, entry.state);
@@ -1773,7 +1774,7 @@ test "failed physical deletion retains bounded debt and protects other grants" {
     const file = runtime.slots[runtime.findIndex(first_id).?].?.file;
     var name_buffer: [80]u8 = undefined;
     const relative = try std.fmt.bufPrint(&name_buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-    try fixture.store.deleteChecked(file);
+    try fixture.store.deleteChecked(file, null);
     try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
     try std.testing.expect(!runtime.release(first_id));
     try std.testing.expectEqual(@as(usize, 10), runtime.used_bytes);
@@ -1928,7 +1929,7 @@ test "shutdown records incomplete attachment cleanup without exposing the staged
         const file = runtime.slots[runtime.findIndex(ready[0].id).?].?.file;
         var buf: [80]u8 = undefined;
         const relative = try std.fmt.bufPrint(&buf, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-        try fixture.store.deleteChecked(file);
+        try fixture.store.deleteChecked(file, null);
         try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
     }
     try std.testing.expectEqual(1, records.count);
@@ -1949,7 +1950,7 @@ test "a staged file that cannot be removed is recorded once with the system's ca
     var buf: [80]u8 = undefined;
     const relative = try std.fmt.bufPrint(&buf, "0/{s}.{s}", .{ file.name, file.extension.slice() });
     // A directory where the staged file was cannot be removed as a file.
-    try fixture.store.deleteChecked(file);
+    try fixture.store.deleteChecked(file, null);
     try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
     try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));
     // Asking again while the cleanup is pending tries nothing new.
@@ -1987,7 +1988,7 @@ test "more than one message of failed deletions remains charged until physical c
         const file = runtime.slots[runtime.findIndex(id).?].?.file;
         const relative = try std.fmt.bufPrint(buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
         len.* = relative.len;
-        try fixture.store.deleteChecked(file);
+        try fixture.store.deleteChecked(file, null);
         try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
         try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));
         try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));

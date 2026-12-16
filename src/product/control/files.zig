@@ -843,7 +843,7 @@ pub fn cancelAttachmentStaging(self: *Runtime, completion_id: u64) bool {
 /// is a failure. Product's one table of these reasons is the staging lane's.
 pub fn refuseAttachmentAdd(self: *const Runtime, completion_id: ?u64, stage: attachment_staging.Stage, err: anyerror) attachment_staging.Rejection {
     const rejection = attachment_staging.reject(err);
-    attachment_staging.recordRejection(&self.attachments, completion_id, null, rejection, .{ .stage = stage, .err = product_attachment.store.causeOf(err) });
+    attachment_staging.recordRejection(&self.attachments, completion_id, null, rejection, .{ .stage = stage, .err = err });
     return rejection;
 }
 

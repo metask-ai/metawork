@@ -420,10 +420,10 @@ pub const Runtime = struct {
             }
             return;
         };
-        _ = automatic_root.takeCause();
-        var root = self.openAutomaticRoot(path, settings.configuration.?.mode) catch |err| {
+        var cause: ?anyerror = null;
+        var root = self.openAutomaticRoot(path, settings.configuration.?.mode, &cause) catch |err| {
             settings.health = .path_unavailable;
-            self.root_failure = .{ .stage = .open, .err = automatic_root.takeCause() orelse err };
+            self.root_failure = .{ .stage = .open, .err = cause orelse err };
             return;
         };
         defer root.deinit();
@@ -438,11 +438,10 @@ pub const Runtime = struct {
         };
     }
 
-    fn openAutomaticRoot(self: *const Runtime, path: []const u8, mode: root_configuration.Mode) Error!AutomaticRoot {
-        var root = switch (mode) {
-            .system_default => AutomaticRoot.open(self.io, self.allocator, path),
-            .custom => AutomaticRoot.openExisting(self.io, self.allocator, path),
-        } catch return error.WorkspaceUnavailable;
+    /// `cause` receives the system's error behind an unavailable root, for a
+    /// caller that records it.
+    fn openAutomaticRoot(self: *const Runtime, path: []const u8, mode: root_configuration.Mode, cause: ?*?anyerror) Error!AutomaticRoot {
+        var root = AutomaticRoot.openWithCause(self.io, self.allocator, path, mode == .system_default, cause) catch return error.WorkspaceUnavailable;
         errdefer root.deinit();
         if (mode == .custom and !automatic_root.pathEqual(path, root.canonicalPath()))
             return error.InvalidWorkspace;
@@ -492,7 +491,7 @@ pub const Runtime = struct {
             .retry => {
                 if (settings.health != .path_unavailable) return error.WorkspaceUnavailable;
                 const path = settings.committedRoot(self.automatic_root_system_path) orelse return error.WorkspaceUnavailable;
-                var root = try self.openAutomaticRoot(path, settings.configuration.?.mode);
+                var root = try self.openAutomaticRoot(path, settings.configuration.?.mode, null);
                 defer root.deinit();
                 try self.validateAutomaticRootCandidate(root.canonicalPath());
                 self.replaceAutomaticRoot(&root);
@@ -504,7 +503,7 @@ pub const Runtime = struct {
 
     fn commitAutomaticRoot(self: *Runtime, configuration: *const root_configuration.Configuration, path: []const u8) Error!void {
         const store = self.automatic_root_store orelse return error.AutomaticWorkspaceRootPersistenceUnavailable;
-        var root = try self.openAutomaticRoot(path, configuration.mode);
+        var root = try self.openAutomaticRoot(path, configuration.mode, null);
         defer root.deinit();
         try self.validateAutomaticRootCandidate(root.canonicalPath());
         var encoded_storage: [root_configuration.max_store_bytes]u8 = undefined;
