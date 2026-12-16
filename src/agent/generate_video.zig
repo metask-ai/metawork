@@ -17,6 +17,22 @@ pub const max_file_bytes = 64 * 1024 * 1024;
 pub const timeout_ns = 11 * 60 * std.time.ns_per_s;
 /// DNS, TCP and TLS share at most 15 s of each request's budget.
 const connect_timeout_ms: u32 = 15_000;
+/// Content requests after the first, once the job has completed. The waits
+/// before them start at the status-query interval and double up to its cap:
+/// 5, 10 and 20 s by default, 35 s in all, room for a video the gateway
+/// reports complete a few seconds before it can serve it.
+pub const max_download_retries = 3;
+
+/// What the last content request of a call got, for the Host's failure
+/// record: its HTTP status when a response came back, the class of the
+/// transport error that failed it, and how many requests were made. It never
+/// holds the URL or anything signed in it.
+pub const DownloadEvidence = struct {
+    attempts: u8 = 0,
+    http_status: ?u16 = null,
+    transport_error: ?TransportError = null,
+};
+pub const TransportError = enum { dns, connect, tls, write, read, other };
 
 /// The Run owner retains the immutable strings and effect contexts through
 /// callback quiescence. Credentials are copied into one request at a time.
@@ -214,7 +230,7 @@ fn waitForPoll(call: *images.Call, interval_ns: i96) bool {
     return false;
 }
 
-pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, call: *images.Call) Outcome {
+pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, call: *images.Call, evidence: *DownloadEvidence) Outcome {
     const body = std.json.Stringify.valueAlloc(allocator, .{
         .model = input.model,
         .input = .{ .prompt = value },
@@ -266,22 +282,66 @@ pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, ca
     }
     if (state == .failed) return .{ .failed = .provider_rejected };
     @memcpy(url_buffer[query_url.len..][0.."/content".len], "/content");
-    var download: Download = .{ .output = input.output, .cancellation = &call.cancellation };
-    // A cancellation can arrive after the output effect has published the file.
-    _ = request(input, call, url_buffer[0 .. query_url.len + "/content".len], &.{}, &.{}, .{ .context = &download, .receive_fn = Download.receive }) catch |err| {
-        if (err == error.Cancelled and download.outcome == .failed and download.outcome.failed == .download_failed)
-            return .{ .failed = .cancelled };
+    const content_url = url_buffer[0 .. query_url.len + "/content".len];
+    // The job is done and charged; reading it again creates and charges
+    // nothing. Read again while the gateway may still be preparing the video,
+    // is busy, or the connection failed; stop at anything else.
+    interval_ns = poll_interval_ns;
+    var retries: usize = 0;
+    while (true) {
+        switch (download(input, call, content_url, evidence)) {
+            .done => |outcome| return outcome,
+            .again => {},
+        }
+        if (retries == max_download_retries) return .{ .failed = .download_failed };
+        retries += 1;
+        if (!waitForPoll(call, interval_ns)) {
+            const expired = std.Io.Timestamp.now(call.io, .awake).nanoseconds >= call.deadline_ns;
+            return .{ .failed = if (expired) .download_failed else .cancelled };
+        }
+        interval_ns = @min(interval_ns * 2, max_poll_backoff_ns);
+    }
+}
+
+const DownloadAttempt = union(enum) { done: Outcome, again };
+
+fn download(input: Input, call: *images.Call, url: []const u8, evidence: *DownloadEvidence) DownloadAttempt {
+    var receiver: Download = .{ .output = input.output, .cancellation = &call.cancellation };
+    evidence.* = .{ .attempts = evidence.attempts +| 1 };
+    const response = request(input, call, url, &.{}, &.{}, .{ .context = &receiver, .receive_fn = Download.receive }) catch |err| {
+        // A cancellation can arrive after the output effect has published the file.
+        if (receiver.outcome != .failed or receiver.outcome.failed != .download_failed) return .{ .done = receiver.outcome };
+        if (err == error.Cancelled) return .{ .done = .{ .failed = .cancelled } };
+        const class: TransportError = switch (err) {
+            error.DnsFailed => .dns,
+            error.ConnectFailed => .connect,
+            error.TlsFailed => .tls,
+            error.WriteFailed => .write,
+            error.ReadFailed => .read,
+            else => .other,
+        };
+        evidence.transport_error = class;
+        return if (class == .other) .{ .done = receiver.outcome } else .again;
     };
-    return download.outcome;
+    evidence.http_status = response.status;
+    // A body handed to the output decides the outcome, whatever it was.
+    if (receiver.received) return .{ .done = receiver.outcome };
+    return switch (response.status) {
+        // Not ready yet, rate limited, or a gateway or upstream failure.
+        409, 429, 500...599 => .again,
+        else => .{ .done = receiver.outcome },
+    };
 }
 
 const Download = struct {
     output: Output,
     cancellation: *const http.Cancellation,
     outcome: Outcome = .{ .failed = .download_failed },
+    received: bool = false,
 
     fn receive(context: *anyopaque, content_type: ?[]const u8, length: ?u64, reader: *std.Io.Reader) void {
         const self: *Download = @ptrCast(@alignCast(context));
+        self.received = true;
         if (self.cancellation.isRequested()) return;
         const mime = content_type orelse {
             self.outcome = .{ .failed = .invalid_response };
