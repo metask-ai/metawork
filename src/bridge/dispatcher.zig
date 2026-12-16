@@ -6984,6 +6984,12 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.ScheduleTimerUnavailable => .environment,
             else => .internal,
         },
+        // Product records a Task deletion that failed, with where it stopped
+        // and why; these are the names the command answers it with.
+        @field(commands.Name, commands.delete_task) => switch (err) {
+            error.TaskPersistenceFailed, error.TaskPersistenceOutcomeUnknown => null,
+            else => .internal,
+        },
         @field(commands.Name, commands.feedback_stage) => switch (err) {
             // A session too large to send is the person's own.
             error.FeedbackTooLarge => null,
@@ -11125,6 +11131,13 @@ test "Bridge diagnostics record why a feedback part was not staged, but not a se
 test "Bridge diagnostics record a run now the schedule's clock could not start" {
     const run_now = @field(commands.Name, commands.run_scheduled_task_now);
     try std.testing.expectEqual(@as(?log.Origin, .environment), commandFailureOrigin(run_now, error.ScheduleTimerUnavailable));
+}
+
+test "Bridge diagnostics leave a Task deletion that failed to Product's record" {
+    const delete = @field(commands.Name, commands.delete_task);
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(delete, error.TaskPersistenceFailed));
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(delete, error.TaskPersistenceOutcomeUnknown));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(delete, error.OutOfMemory));
 }
 
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {

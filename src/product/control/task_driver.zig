@@ -13,6 +13,7 @@
 //! until Task commits or releases it.
 
 const std = @import("std");
+const product_log = @import("metawork_log_contract");
 const control = @import("runtime.zig");
 const Runtime = control.Runtime;
 const Error = control.Error;
@@ -373,7 +374,7 @@ fn stepDeletion(self: *Runtime, task_id: u64, pass: *DeletionPass) void {
     const facts = taskFacts(self, task_id);
     switch (self.task_runtime.step(task_id, &facts, deletionLeaves(self, &slot))) {
         .idle => {},
-        .progressed => |progress| pass.include(progress.removal),
+        .progressed => |progress| includeRemoval(self, pass, progress.removal),
         .need => |need| {
             var context: ExecContext = .{
                 .control = exec_resources.handle(self),
@@ -390,10 +391,26 @@ fn stepDeletion(self: *Runtime, task_id: u64, pass: *DeletionPass) void {
                 .delete_task_storage => self.deleteRemovedTaskStorage(task_id),
                 else => unreachable,
             };
-            pass.include(settled.removal);
+            includeRemoval(self, pass, settled.removal);
         },
     }
 }
+
+/// A deletion that failed is recorded once where the pass learns it,
+/// whoever asked: the person's command or a later lifecycle pass. The
+/// pass then keeps only the last failure for the command to answer with.
+fn includeRemoval(self: *Runtime, pass: *DeletionPass, report: protocol.RemovalReport) void {
+    if (report.failed) |failure| if (self.log_sink) |sink| sink.record(.@"error", .@"task.delete_failed", .{
+        .task_id = failure.task_id,
+        .stage = if (failure.write == null) DeletionStage.detach else .write,
+        .write = failure.write,
+        .@"error" = failure.err,
+        .origin = if (failure.err) |err| (if (err == error.OutOfMemory) product_log.Origin.internal else .unknown) else product_log.Origin.unknown,
+    });
+    pass.include(report);
+}
+
+const DeletionStage = enum { detach, write };
 
 /// Control's initial-catalog pass (S12): each Automatic Task's first Skill
 /// catalog moves on with what the Workspace and Skill say now. Task decides

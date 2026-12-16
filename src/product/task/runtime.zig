@@ -5895,6 +5895,26 @@ pub const Runtime = struct {
         return rebind.phase == .closing_original or rebind.phase == .closing_candidate;
     }
 
+    /// One record of a Session that could not close: where it stopped, the
+    /// error, and how the Session was left. The Task then offers to retry
+    /// the close, and holds back what waits on it.
+    fn recordSessionCloseFailed(self: *const Runtime, task: *const task_state.Task, stage: ?SessionCloseStage, err: ?anyerror, completion: ?task_attachment.CloseCompletion) void {
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"task.session_close_failed", .{
+            .task_id = task.durable.id,
+            .stage = stage,
+            .@"error" = err,
+            .completion = completion,
+            .origin = if (stage) |known| switch (known) {
+                // The system would not start the close's thread.
+                .spawn => log.Origin.environment,
+                .close, .release => log.Origin.unknown,
+            } else log.Origin.unknown,
+        });
+    }
+
+    const SessionCloseStage = enum { close, release, spawn };
+
     fn syncTaskCloseCompletion(self: *Runtime, task: *task_state.Task, effects: ReleaseEffects, join_running: bool) LifecycleSync {
         var result: LifecycleSync = .{};
         if (task_state.hasUnfinalizedTerminalEvents(task)) return result;
@@ -5938,6 +5958,16 @@ pub const Runtime = struct {
                 task.runtime.close_failed = false;
             },
             .failed_reusable, .failed_poisoned, .failed_closing => {
+                // A restore discarding its candidate reports the failed
+                // cleanup as its own result.
+                if (!task.runtime.discarding_restore) {
+                    const failure = task.runtime.close_failure;
+                    self.recordSessionCloseFailed(task, if (failure) |known| switch (known.stage) {
+                        .close => SessionCloseStage.close,
+                        .release => .release,
+                    } else null, if (failure) |known| known.err else null, completion);
+                }
+                task.runtime.close_failure = null;
                 task.runtime.close_requested = false;
                 task.runtime.close_failed = true;
                 if (task.deletion == .deleting) task.deletion = .failed;
@@ -5994,9 +6024,10 @@ pub const Runtime = struct {
             const task = entry.* orelse continue;
             if (!task.runtime.close_requested or !closeReady(task)) continue;
             const retrying = task.runtime.hasClosingSession();
-            startCloseWorker(task, notifier, retrying) catch {
+            startCloseWorker(task, notifier, retrying) catch |err| {
                 task.runtime.close_requested = false;
                 task.runtime.close_failed = true;
+                self.recordSessionCloseFailed(task, .spawn, err, null);
             };
             changed = true;
         }
@@ -7342,9 +7373,11 @@ pub fn startCloseWorker(
     if (!retrying) std.debug.assert(task.runtime.beginClosing());
     const binding = task.runtime.closingWorkerBinding() orelse unreachable;
     task.runtime.close_failed = false;
+    task.runtime.close_failure = null;
     task.runtime.close_completion.store(.running, .release);
     task.runtime.close_thread = std.Thread.spawn(.{}, closeWorker, .{
         &task.runtime.close_completion,
+        &task.runtime.close_failure,
         binding,
         notifier,
     }) catch |err| {
@@ -7361,6 +7394,7 @@ pub fn startCloseWorker(
 
 fn closeWorker(
     completion_out: *std.atomic.Value(task_attachment.CloseCompletion),
+    failure_out: *?task_attachment.CloseFailure,
     binding: *task_agent_session.Binding,
     notifier: task_execution.Notifier,
 ) void {
@@ -7368,14 +7402,18 @@ fn closeWorker(
         switch (binding.state()) {
             .owned => switch (binding.closeOutcome(.session_close)) {
                 .closed => {},
-                .failure => |failure| break :close task_policy.closeFailureCompletion(
-                    failure.session_disposition,
-                ),
+                .failure => |failure| {
+                    failure_out.* = .{ .stage = .close, .err = failure.err };
+                    break :close task_policy.closeFailureCompletion(failure.session_disposition);
+                },
             },
             .closed => {},
             .released, .relinquished, .moved, .fixture, .abandoned => unreachable,
         }
-        binding.releaseClosed() catch break :close .failed_closing;
+        binding.releaseClosed() catch |err| {
+            failure_out.* = .{ .stage = .release, .err = err };
+            break :close .failed_closing;
+        };
         break :close .closed;
     };
     completion_out.store(completion, .release);
@@ -9841,6 +9879,22 @@ test "Task names why the queue head waits behind other work" {
     try expectWait(&runtime, .run_changed);
     task.runtime.active_operation = .none;
     try std.testing.expectEqual(InputAction{ .start = 0 }, runtime.inputAction(1));
+}
+
+test "a Session that could not close is recorded with where it stopped and why" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    var records: log.testing.Records = .{ .only = .@"task.session_close_failed" };
+    runtime.log_sink = records.sink();
+    const task = runtime.find(1).?;
+    runtime.recordSessionCloseFailed(task, .release, error.Unexpected, .failed_closing);
+    runtime.recordSessionCloseFailed(task, .spawn, error.SystemResources, null);
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(0, .@"task.session_close_failed", .@"error", .{ .task_id = 1, .stage = "release", .@"error" = "Unexpected", .completion = "failed_closing", .origin = "unknown" });
+    try records.expect(1, .@"task.session_close_failed", .@"error", .{ .task_id = 1, .stage = "spawn", .@"error" = "SystemResources", .origin = "environment" });
 }
 
 test "Task known Session close failure ends the message instead of waiting forever" {

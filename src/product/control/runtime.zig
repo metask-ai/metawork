@@ -13270,6 +13270,20 @@ test "Task persistence restore failure remains diagnostic while product mutation
     try std.testing.expectEqual(TaskPersistenceHealth.read_failed, control.history_writer.health);
 }
 
+test "a Task history recovery the store refused is recorded once" {
+    const persistence_storage = try std.testing.allocator.alloc(u8, task_persistence.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence = TestTaskPersistence{ .storage = persistence_storage, .result = .failed };
+    var records: TestRunLog = .{ .only = .@"storage.recovery_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.task_persistence = persistence.capability(null);
+    control.history_writer.health = .corrupt;
+    try std.testing.expectEqual(PersistenceRecoveryOutcome.failed, control.recoverTaskHistory(control.currentRevision()));
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "history", .stage = "store", .origin = "unknown" });
+}
+
 test "explicit Task history recovery is revision bound and preserves live Product state" {
     const persistence_storage = try std.testing.allocator.alloc(
         u8,
@@ -13968,7 +13982,8 @@ test "Task persistence failure rolls back deletion before physical release" {
         .storage = persistence_storage,
         .result = .failed,
     };
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"task.delete_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
 
     const task = control.testTaskSlots()[0].?;
@@ -13983,6 +13998,10 @@ test "Task persistence failure rolls back deletion before physical release" {
     const tracked_before_delete = control.projection_bytes;
 
     try std.testing.expectError(error.TaskPersistenceFailed, control.deleteTask(3));
+    // Recorded once by Product, with the step; the Bridge leaves this
+    // answer to it.
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.delete_failed", .@"error", .{ .task_id = 3, .stage = "write", .write = "failed", .origin = "unknown" });
     try std.testing.expect(control.testTask(3) != null);
     try std.testing.expectEqual(tracked_before_delete, control.projection_bytes);
     try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
@@ -19072,7 +19091,8 @@ test "approval unknown commit is read back by the writer without retrying or qua
     defer std.testing.allocator.free(storage);
     for ([_]TaskPersistenceCommit{ .committed, .failed }) |final| {
         var history = TestTaskPersistence{ .storage = storage };
-        var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
+        var records: TestRunLog = .{ .only = .@"task.approval_change_failed" };
+        var control = try testRuntimeWith(.{ .task_persistence = history.capability(null), .log_sink = records.sink() });
         defer control.deinit();
         control.canonical_user_home = try control.allocator.dupe(u8, home);
         control.skill.ports.catalog.query_fn = Catalog.query;
@@ -19142,6 +19162,9 @@ test "approval unknown commit is read back by the writer without retrying or qua
         try std.testing.expectEqual(final == .committed, task.durable.permission_review_delegated);
         try std.testing.expectEqual(@as(u64, if (final == .committed) 2 else 1), task.durable.approval_revision);
         try std.testing.expectEqual(@as(@TypeOf(task.approval_result.?.outcome), if (final == .committed) .completed else .failed), task.approval_result.?.outcome);
+        // A change the history refused is recorded once; one that committed is not.
+        try std.testing.expectEqual(@as(usize, if (final == .committed) 0 else 1), records.count);
+        if (final != .committed) try records.expect(0, .@"task.approval_change_failed", .@"error", .{ .task_id = 3, .reason = "persistence_failed", .first_reason = "outcome_unknown", .origin = "unknown" });
         try std.testing.expect(!task.runtime.worker_leases.hasLive());
     }
 }

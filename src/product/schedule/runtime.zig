@@ -607,21 +607,45 @@ pub const Runtime = struct {
         };
     }
 
+    /// One record of a recovery the user asked for that failed: the step,
+    /// the error where the step returned one, and who acts on it.
+    fn recordRecoveryFailed(self: *const Runtime, stage: enum { clone, allocate, encode, credential, store }, err: ?anyerror, origin: log.Origin) void {
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"storage.recovery_failed", .{
+            .store = log.Store.schedules,
+            .stage = stage,
+            .@"error" = err,
+            .origin = origin,
+        });
+    }
+
     pub fn recoverPersistence(
         self: *Runtime,
         redaction: Redaction,
     ) PersistenceRecoveryOutcome {
         if (!self.persistenceRecoveryAvailable()) return .unavailable;
-        var candidate = self.store.clone(self.allocator) catch return .failed;
+        var candidate = self.store.clone(self.allocator) catch |err| {
+            self.recordRecoveryFailed(.clone, err, .internal);
+            return .failed;
+        };
         var owned = true;
         defer if (owned) candidate.deinit();
         _ = candidate.interruptClaimedOccurrences();
         _ = redactStore(&candidate, redaction, "");
-        const output = self.allocator.alloc(u8, persistence.max_store_bytes) catch
+        const output = self.allocator.alloc(u8, persistence.max_store_bytes) catch |err| {
+            self.recordRecoveryFailed(.allocate, err, .internal);
             return .failed;
+        };
         defer self.allocator.free(output);
-        const bytes = persistence.encode(output, &candidate) catch return .failed;
-        if (redaction.contains(bytes)) return .failed;
+        const bytes = persistence.encode(output, &candidate) catch |err| {
+            self.recordRecoveryFailed(.encode, err, .internal);
+            return .failed;
+        };
+        // The schedules to write name a credential: refused, never written.
+        if (redaction.contains(bytes)) {
+            self.recordRecoveryFailed(.credential, null, .internal);
+            return .failed;
+        }
         switch (self.persistence.recover(bytes)) {
             .committed => {
                 self.setPersistenceHealth(.ready, .unknown);
@@ -629,7 +653,10 @@ pub const Runtime = struct {
                 owned = false;
                 return .recovered;
             },
-            .failed, .environment_failed => return .failed,
+            .failed, .environment_failed => |result| {
+                self.recordRecoveryFailed(.store, null, if (result == .environment_failed) .environment else .unknown);
+                return .failed;
+            },
             .outcome_unknown => {
                 self.setPersistenceHealth(.outcome_unknown, .unknown);
                 self.changed = true;
@@ -3068,11 +3095,17 @@ test "explicit Schedule recovery preserves memory and only reopens committed per
     testing.setPersistenceHealth(&runtime, .corrupt);
     try std.testing.expect(runtime.persistenceRecoveryAvailable());
 
+    // A recovery the store refused is recorded once.
+    var records: log.testing.Records = .{ .only = .@"storage.recovery_failed" };
+    runtime.log_sink = records.sink();
     effects.recovery_result = .failed;
     try std.testing.expectEqual(
         PersistenceRecoveryOutcome.failed,
         runtime.recoverPersistence(testRedaction(&effects)),
     );
+    runtime.log_sink = null;
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "schedules", .stage = "store", .origin = "unknown" });
     try std.testing.expectEqual(PersistenceHealth.corrupt, runtime.persistenceHealth());
     try std.testing.expect(testing.item(&runtime, id) != null);
 
