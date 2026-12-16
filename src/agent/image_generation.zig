@@ -131,7 +131,7 @@ pub const CredentialReader = struct {
 
 pub const BindingInput = struct {
     endpoint: []const u8,
-    /// Models execution source for connection reuse and provider-specific request fields.
+    /// Models execution source; isolates connection reuse only.
     source: []const u8,
     model: []const u8,
     credential: []const u8,
@@ -280,8 +280,7 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         .prompt = prompt,
         .n = @as(u8, 1),
         .response_format = "b64_json",
-        .watermark = if (std.mem.eql(u8, binding.source, "metask")) @as(?bool, true) else null,
-    }, .{ .emit_null_optional_fields = false }) catch return .{ .failed = .capacity };
+    }, .{}) catch return .{ .failed = .capacity };
     defer allocator.free(request);
     var current: [4096]u8 = undefined;
     defer std.crypto.secureZero(u8, &current);

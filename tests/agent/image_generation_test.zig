@@ -2274,7 +2274,7 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image\""));
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"watermark\":true"));
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "\"watermark\":"));
     try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
     try std.testing.expectEqual(!cancelled, std.mem.indexOf(u8, trace, "\\\"status\\\":\\\"saved\\\"") != null);
     const format: agent.ImageGenerationFormat = if (std.mem.eql(u8, mode, "jpeg")) .jpeg else if (std.mem.eql(u8, mode, "webp")) .webp else .png;
