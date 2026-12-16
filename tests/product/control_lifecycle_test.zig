@@ -6057,7 +6057,7 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 17), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 18), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
     for ([_][]const u8{ "ViewImage", "LoadOfficeDependencies" }) |expected| for (restored_tools) |name| {
         if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), expected)) break;

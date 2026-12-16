@@ -103,6 +103,8 @@ pub const McpManageSubmission = mcp_manage.Submission;
 pub const McpManageAnswer = mcp_manage.Answer;
 pub const McpManageRunIdentity = mcp_manage.RunIdentity;
 pub const parseMcpManage = mcp_manage.parse;
+pub const scheduled_tasks = contract.scheduled_tasks;
+pub const ScheduledTasksInput = scheduled_tasks.Input;
 pub const read_office = contract.read_office;
 pub const load_office_dependencies = contract.load_office_dependencies;
 pub const view_image = @import("agent_contract").view_image;
@@ -546,6 +548,12 @@ pub const Session = struct {
     vision_calls: [2]?*contract.CompletionCancellation = @splat(null),
     run_delivery: ?FileDeliveryInput = null,
     run_mcp_manage: ?McpManageInput = null,
+    /// Only Runs someone is there to answer have it.
+    run_scheduled_tasks: ?ScheduledTasksInput = null,
+    /// The ManageScheduledTasks call waiting for the Host's answer: one at
+    /// a time per Session, the next waits for it.
+    scheduled_tasks_wait: ?ScheduledTasksWait = null,
+    scheduled_tasks_next_request: u64 = 0,
     run_video: ?VideoGenerationRunInput = null,
     video_attempted: bool = false,
     video_receipt: ?VideoGenerationReceipt = null,
@@ -675,7 +683,7 @@ pub const Session = struct {
             };
         };
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null);
+        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null, null);
     }
 
     /// Freeze the Host-resolved tool inputs with the Run. A null input
@@ -696,6 +704,10 @@ pub const Session = struct {
     }
 
     pub fn prepareRunWithReaders(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
+        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, null);
+    }
+
+    pub fn prepareRunWithSchedule(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput) (Error || std.mem.Allocator.Error)!u64 {
         if (video_input) |video| video.validate() catch return error.InvalidRunInput;
         var image: ?RunImage = if (image_input) |value| .{
             .binding = image_generation.OwnedBinding.init(self.agent_runtime.allocator, value.binding) catch |err|
@@ -703,10 +715,10 @@ pub const Session = struct {
             .transport = value.transport,
         } else null;
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, vision, office);
+        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, vision, office, scheduled);
     }
 
-    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
+    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput) (Error || std.mem.Allocator.Error)!u64 {
         var owned_input = try OwnedRunInput.init(
             self.agent_runtime.allocator,
             input,
@@ -766,6 +778,8 @@ pub const Session = struct {
         self.vision_usage = .{};
         self.run_delivery = delivery;
         self.run_mcp_manage = mcp_input;
+        std.debug.assert(self.scheduled_tasks_wait == null);
+        self.run_scheduled_tasks = scheduled;
         std.debug.assert(self.run_video == null and self.video_cancellation == null);
         self.run_video = video;
         self.video_attempted = false;
@@ -2919,6 +2933,7 @@ pub const Session = struct {
         self.run_vision = null;
         self.run_delivery = null;
         self.run_mcp_manage = null;
+        self.run_scheduled_tasks = null;
         std.debug.assert(self.video_cancellation == null);
         self.run_video = null;
     }
@@ -2978,6 +2993,7 @@ pub const Session = struct {
             load_office_dependencies.Failure => load_office_dependencies.name,
             deliver_file.Failure => deliver_file.name,
             McpManageFailure => mcp_manage.name,
+            ScheduledTasksFailure => scheduled_tasks.name,
             else => @compileError("unclassified host tool failure"),
         };
         const origin: log.Origin = switch (T) {
@@ -3022,6 +3038,11 @@ pub const Session = struct {
             },
             McpManageFailure => switch (reason) {
                 .invalid_arguments, .exists, .ambiguous, .not_found, .cancelled => .user,
+                .busy => .internal,
+                .unavailable => .unknown,
+            },
+            ScheduledTasksFailure => switch (reason) {
+                .invalid_arguments, .refused, .not_available, .cancelled => .user,
                 .busy => .internal,
                 .unavailable => .unknown,
             },
@@ -3305,6 +3326,171 @@ pub const Session = struct {
             std.debug.assert(runtime.mcp_results_outstanding.fetchSub(1, .acq_rel) > 0);
         }
         result_out.* = emptyOwnedBytes();
+    }
+
+    pub const ScheduledTasksFailure = enum { invalid_arguments, refused, not_available, busy, cancelled, unavailable };
+    pub const ScheduledTasksWait = struct {
+        run_id: u64,
+        request_id: u64,
+        answer: ?ScheduledTasksAnswer = null,
+    };
+    /// The Host's result text, owned in the Runtime's allocator.
+    pub const ScheduledTasksAnswer = struct { bytes: []u8, succeeded: bool };
+    const ScheduledTasksResultHeader = struct { allocation_len: usize };
+    const scheduled_tasks_unavailable_result = "{\"status\":\"refused\",\"reason\":\"unavailable\",\"message\":\"MetaWork cannot manage scheduled tasks right now\"}";
+
+    pub fn executeScheduledTasks(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
+        if (out) |result_out| result_out.* = emptyOwnedBytes();
+        const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
+        defer self.releaseCoreCallback();
+        const result_out = out orelse return self.failHostCallback();
+        if (self.rejectClosingHostCallback()) return wire.HOST_FATAL;
+        const run_id = raw_run.?.run_id;
+        const performed = self.performScheduledTasks(arguments);
+        defer switch (performed) {
+            .answered => |answer| {
+                std.crypto.secureZero(u8, answer.bytes);
+                runtime.allocator.free(answer.bytes);
+            },
+            .local => {},
+        };
+        const capacity = switch (performed) {
+            .answered => |answer| answer.bytes.len,
+            .local => local_scheduled_tasks_result_bytes,
+        };
+        const allocation = runtime.allocator.alloc(u8, @sizeOf(ScheduledTasksResultHeader) + capacity) catch {
+            result_out.* = .{ .ptr = @constCast(scheduled_tasks_unavailable_result.ptr), .len = scheduled_tasks_unavailable_result.len };
+            return self.toolFailed(run_id, ScheduledTasksFailure.unavailable);
+        };
+        std.mem.bytesAsValue(ScheduledTasksResultHeader, allocation[0..@sizeOf(ScheduledTasksResultHeader)]).* = .{ .allocation_len = allocation.len };
+        const body = allocation[@sizeOf(ScheduledTasksResultHeader)..];
+        const written: []const u8 = switch (performed) {
+            .answered => |answer| copied: {
+                @memcpy(body, answer.bytes);
+                break :copied body;
+            },
+            .local => |local| local: {
+                var writer = std.Io.Writer.fixed(body);
+                scheduled_tasks.writeResult(&writer, local.outcome) catch unreachable;
+                break :local writer.buffered();
+            },
+        };
+        result_out.* = .{ .ptr = @constCast(written.ptr), .len = written.len };
+        return switch (performed) {
+            .answered => |answer| if (answer.succeeded) wire.HOST_OK else self.toolFailed(run_id, ScheduledTasksFailure.refused),
+            .local => |local| self.toolFailed(run_id, local.failure),
+        };
+    }
+
+    pub fn releaseScheduledTasksResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
+        const result_out = out orelse return;
+        const ptr = result_out.ptr orelse return;
+        if (ptr != scheduled_tasks_unavailable_result.ptr) {
+            const base = ptr - @sizeOf(ScheduledTasksResultHeader);
+            const header = std.mem.bytesAsValue(ScheduledTasksResultHeader, base[0..@sizeOf(ScheduledTasksResultHeader)]).*;
+            std.crypto.secureZero(u8, base[0..header.allocation_len]);
+            runtime.allocator.free(base[0..header.allocation_len]);
+        }
+        result_out.* = emptyOwnedBytes();
+    }
+
+    /// Room for the longest result this Session writes without the Host.
+    const local_scheduled_tasks_result_bytes = 512;
+
+    /// The Host's answer, or an invalid or refused result this Session
+    /// writes itself without asking the Host.
+    const ScheduledTasksPerformed = union(enum) {
+        answered: ScheduledTasksAnswer,
+        local: struct { outcome: scheduled_tasks.Outcome, failure: ScheduledTasksFailure },
+    };
+
+    fn refusedScheduledTasks(reason: scheduled_tasks.Refusal, failure: ScheduledTasksFailure) ScheduledTasksPerformed {
+        return .{ .local = .{ .outcome = .{ .refused = .{ .reason = reason } }, .failure = failure } };
+    }
+
+    fn scheduledTasksEndedLocked(self: *const Session) bool {
+        return self.termination_signal != null or self.state == .closing or self.state == .closed or
+            self.agent_runtime.shutting_down.load(.acquire);
+    }
+
+    fn performScheduledTasks(self: *Session, arguments: wire.BytesViewV1) ScheduledTasksPerformed {
+        const cancelled = refusedScheduledTasks(.cancelled, .cancelled);
+        const unavailable = refusedScheduledTasks(.unavailable, .unavailable);
+        const bytes = sdk.borrowedBytes(arguments) catch return .{ .local = .{ .outcome = .{ .invalid = .malformed }, .failure = .invalid_arguments } };
+        // Checked here so arguments that can do nothing never reach the
+        // Host; the Host decodes its own copy again.
+        var problem: scheduled_tasks.Problem = .malformed;
+        var parsed = scheduled_tasks.parse(self.agent_runtime.allocator, bytes, &problem) catch |err| return switch (err) {
+            error.OutOfMemory => unavailable,
+            error.Invalid => .{ .local = .{ .outcome = .{ .invalid = problem }, .failure = .invalid_arguments } },
+        };
+        parsed.deinit();
+        self.lock();
+        const input = self.run_scheduled_tasks;
+        const run_id = self.active_run_id;
+        const generation = self.active_run_generation;
+        if (self.scheduledTasksEndedLocked()) {
+            self.unlock();
+            return cancelled;
+        }
+        const capability = input orelse {
+            self.unlock();
+            return refusedScheduledTasks(.not_available, .not_available);
+        };
+        while (self.scheduled_tasks_wait != null and !self.scheduledTasksEndedLocked()) self.wait();
+        if (self.scheduledTasksEndedLocked() or self.active_run_id != run_id or self.active_run_generation != generation) {
+            self.unlock();
+            return cancelled;
+        }
+        self.scheduled_tasks_next_request += 1;
+        const request_id = self.scheduled_tasks_next_request;
+        self.scheduled_tasks_wait = .{ .run_id = run_id, .request_id = request_id };
+        self.unlock();
+
+        const submitted: scheduled_tasks.Submitted = submitted: {
+            const copy = capability.allocator.dupe(u8, bytes) catch break :submitted .unavailable;
+            var submission: scheduled_tasks.Submission = .{ .request_id = request_id, .arguments = .{ .allocator = capability.allocator, .bytes = copy } };
+            const answer = capability.submit_fn(capability.context, .{ .task_id = capability.task_id, .run_id = run_id, .generation = generation }, submission);
+            if (answer != .queued) submission.arguments.deinit();
+            break :submitted answer;
+        };
+        self.lock();
+        defer {
+            self.scheduled_tasks_wait = null;
+            self.broadcast();
+            self.unlock();
+        }
+        switch (submitted) {
+            .queued => {},
+            .busy => return refusedScheduledTasks(.busy, .busy),
+            .unavailable => return unavailable,
+            .cancelled => return cancelled,
+        }
+        // The Host answers every call it queued; only the Run's end, the
+        // Session's close or the Runtime's shutdown stop waiting without it.
+        while (self.scheduled_tasks_wait.?.answer == null and !self.scheduledTasksEndedLocked()) self.wait();
+        if (self.scheduled_tasks_wait.?.answer) |answer| return .{ .answered = answer };
+        return cancelled;
+    }
+
+    /// The Host's answer to the ManageScheduledTasks call `request_id` of
+    /// Run `run_id`. An answer nobody waits for any more is dropped.
+    pub fn answerScheduledTasks(self: *Session, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) std.mem.Allocator.Error!void {
+        if (bytes.len > scheduled_tasks.max_result_bytes) return;
+        const copy = try self.agent_runtime.allocator.dupe(u8, bytes);
+        self.lock();
+        defer self.unlock();
+        if (self.scheduled_tasks_wait) |*waiting| {
+            if (waiting.run_id == run_id and waiting.request_id == request_id and waiting.answer == null) {
+                waiting.answer = .{ .bytes = copy, .succeeded = succeeded };
+                self.broadcast();
+                return;
+            }
+        }
+        std.crypto.secureZero(u8, copy);
+        self.agent_runtime.allocator.free(copy);
     }
 
     /// One ManageMcp call's outcome, with the server it named, for its result.
@@ -4373,6 +4559,8 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
     for (self.vision_calls) |call| if (call) |active| active.request();
     for (self.delivery_calls) |call| if (call) |active| active.store(true, .release);
     if (self.video_cancellation) |active| active.request();
+    // A ManageScheduledTasks call stops waiting for the Host's answer.
+    if (self.scheduled_tasks_wait != null) self.broadcast();
 }
 
 fn isRunProgressState(state: SessionState) bool {
