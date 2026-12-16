@@ -2060,7 +2060,9 @@ pub const Dispatcher = struct {
 
     fn previewFile(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginPreview(invocation, responder) catch {
+        self.beginPreview(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.preview_file), err);
             respondFilePreview(responder, invocation.request.id, .failed, "", false, false, null);
         };
     }
@@ -2070,7 +2072,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.FilePreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
@@ -2090,7 +2093,9 @@ pub const Dispatcher = struct {
     }
     fn describeFile(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginDescription(invocation, responder) catch {
+        self.beginDescription(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.describe_file), err);
             respondFileDescription(responder, invocation.request.id, .failed, null);
         };
     }
@@ -2100,7 +2105,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.FilePreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
@@ -2121,7 +2127,9 @@ pub const Dispatcher = struct {
     }
     fn listDirectory(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginListDirectory(invocation, responder) catch {
+        self.beginListDirectory(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.list_directory), err);
             respondDirectory(responder, invocation.request.id, .failed, &.{}, false, false);
         };
     }
@@ -2131,7 +2139,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.ListDirectoryRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water or parsed.value.path.len > product_control.max_file_target_path_bytes) return error.InvalidBridgePayload;
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
+        if (parsed.value.path.len > product_control.max_file_target_path_bytes) return error.InvalidBridgePayload;
         self.preview_high_water = key.preview_id;
         const task_id = try handlers.parseWireId(parsed.value.taskId);
         if (task_id == 0) return error.InvalidBridgePayload;
@@ -2329,7 +2338,9 @@ pub const Dispatcher = struct {
 
     fn mediaPreview(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginMediaPreview(invocation, responder) catch {
+        self.beginMediaPreview(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.media_preview), err);
             respondFilePreview(responder, invocation.request.id, .failed, "", false, false, null);
         };
     }
@@ -2343,7 +2354,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.MediaPreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const resolution = try self.resolveMediaTarget(key.generation, invocation.source.window_id, parsed.value.target);
@@ -3066,12 +3078,14 @@ pub const Dispatcher = struct {
         responder: native_sdk.bridge.AsyncResponder,
     ) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = self.callbacks.enter() catch {
+        var callback = self.callbacks.enter() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .shutting_down);
             return;
         };
         defer callback.deinit();
-        self.requireWindow(invocation.source.window_id) catch {
+        self.requireWindow(invocation.source.window_id) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .shutting_down);
             return;
         };
@@ -3079,7 +3093,8 @@ pub const Dispatcher = struct {
             handlers.AttachmentPaths,
             invocation.request.payload,
             native_sdk.platform.max_drop_paths_bytes * 2,
-        ) catch {
+        ) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .read_failed);
             return;
         };
@@ -3378,19 +3393,22 @@ pub const Dispatcher = struct {
         responder: native_sdk.bridge.AsyncResponder,
     ) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = self.callbacks.enter() catch {
+        var callback = self.callbacks.enter() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .capacity);
             return;
         };
         defer callback.deinit();
-        self.requireWindow(invocation.source.window_id) catch {
+        self.requireWindow(invocation.source.window_id) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
         var parsed = handlers.parsePayload(
             handlers.FileChangeDiffRequest,
             invocation.request.payload,
-        ) catch {
+        ) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
@@ -3399,15 +3417,18 @@ pub const Dispatcher = struct {
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         }
-        const task_id = handlers.parseWireId(parsed.value.taskId) catch {
+        const task_id = handlers.parseWireId(parsed.value.taskId) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
-        const run_id = handlers.parseWireId(parsed.value.runId) catch {
+        const run_id = handlers.parseWireId(parsed.value.runId) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
-        const control = self.requireProductControl() catch {
+        const control = self.requireProductControl() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .capacity);
             return;
         };
@@ -7048,6 +7069,11 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.AutomaticWorkspaceRootGenerationMismatch => null,
             else => .internal,
         },
+        @field(commands.Name, commands.preview_file), @field(commands.Name, commands.describe_file), @field(commands.Name, commands.list_directory), @field(commands.Name, commands.media_preview) => switch (err) {
+            // A preview released or replaced before its open arrived.
+            error.StalePreviewRequest => null,
+            else => .internal,
+        },
         @field(commands.Name, commands.window_chrome_refresh), @field(commands.Name, commands.window_chrome_control), @field(commands.Name, commands.window_chrome_disconnect) => switch (err) {
             // The page asked for a document the window has since replaced.
             error.StaleWindowChromeDocument => null,
@@ -8042,8 +8068,19 @@ test "file preview native grants bind authority and cancellation and expire with
     var released: Capture = .{ .control = control, .released_check = true };
     defer released.deinit();
     try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"1\"}");
+    // A preview released before its open is answered, and is not a failure;
+    // a request the Bridge cannot read is recorded.
+    var records: log.testing.Records = .{ .only = .@"bridge.command_failed" };
+    boundary.log_sink = records.sink();
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"1\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
     try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"state\":\"error\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+    var malformed: Capture = .{ .control = control };
+    defer malformed.deinit();
+    try malformed.invoke(native, commands.preview_file, "{}");
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "internal", .command = commands.preview_file, .@"error" = "InvalidBridgePayload" });
+    boundary.log_sink = null;
     try std.testing.expect(!control.hasFilePreviews());
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"2\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
     try opened.wait(&boundary, 2);
