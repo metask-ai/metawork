@@ -18981,7 +18981,8 @@ test "approval unknown commit is read back by the writer without retrying or qua
     defer std.testing.allocator.free(storage);
     for ([_]TaskPersistenceCommit{ .committed, .failed }) |final| {
         var history = TestTaskPersistence{ .storage = storage };
-        var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
+        var records: TestRunLog = .{ .only = .@"task.approval_change_failed" };
+        var control = try testRuntimeWith(.{ .task_persistence = history.capability(null), .log_sink = records.sink() });
         defer control.deinit();
         control.canonical_user_home = try control.allocator.dupe(u8, home);
         control.skill.ports.catalog.query_fn = Catalog.query;
@@ -19051,6 +19052,9 @@ test "approval unknown commit is read back by the writer without retrying or qua
         try std.testing.expectEqual(final == .committed, task.durable.permission_review_delegated);
         try std.testing.expectEqual(@as(u64, if (final == .committed) 2 else 1), task.durable.approval_revision);
         try std.testing.expectEqual(@as(@TypeOf(task.approval_result.?.outcome), if (final == .committed) .completed else .failed), task.approval_result.?.outcome);
+        // A change the history refused is recorded once; one that committed is not.
+        try std.testing.expectEqual(@as(usize, if (final == .committed) 0 else 1), records.count);
+        if (final != .committed) try records.expect(0, .@"task.approval_change_failed", .@"error", .{ .task_id = 3, .reason = "persistence_failed", .first_reason = "outcome_unknown", .origin = "unknown" });
         try std.testing.expect(!task.runtime.worker_leases.hasLive());
     }
 }

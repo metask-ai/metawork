@@ -1839,6 +1839,15 @@ pub const ApprovalChange = struct {
     unknown_history: ?struct { token: [32]u8, mode_commit: bool } = null,
     candidate: ?checkpoint_record.Record = null,
     failure: ?ApprovalFailureReason = null,
+    /// The step and error behind `failure`, kept while recovery runs.
+    failure_cause: ?ApprovalFailureCause = null,
+};
+
+/// The step of an approval change that failed with an error, for its one
+/// record.
+pub const ApprovalFailureCause = struct {
+    stage: enum { store_begin, mode_update, @"export", commit, verify, queue_checkpoint, queue_history, persist, prepare_commit, detach },
+    err: anyerror,
 };
 
 pub const ApprovalResult = struct {

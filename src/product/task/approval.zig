@@ -404,7 +404,8 @@ pub fn recordApprovalCheckpoint(self: *Runtime, task_id: u64, record: checkpoint
     };
 }
 
-pub fn failApprovalChange(self: *Runtime, task_id: u64, reason: task_state.ApprovalFailureReason, restore_required: bool) void {
+/// `cause` is the step and error behind `reason`, where one was met.
+pub fn failApprovalChange(self: *Runtime, task_id: u64, reason: task_state.ApprovalFailureReason, restore_required: bool, cause: ?task_state.ApprovalFailureCause) void {
     const task = find(self, task_id) orelse return;
     const change = &(task.approval_change orelse return);
     const revision = change.revision;
@@ -416,8 +417,10 @@ pub fn failApprovalChange(self: *Runtime, task_id: u64, reason: task_state.Appro
         // now belongs to an uncommitted (or undelivered) later selection.
         if (change.live_run_id != null) task.verifying_run_id = null;
         task.approval_change.?.failure = reason;
+        task.approval_change.?.failure_cause = cause;
         task.approval_change.?.phase = .recovering;
     } else {
+        recordApprovalChangeFailed(self, task_id, revision, reason, cause, change.failure);
         task.approval_result = .{ .revision = revision, .outcome = .failed, .reason = reason };
         task.approval_change = null;
     }
@@ -425,11 +428,35 @@ pub fn failApprovalChange(self: *Runtime, task_id: u64, reason: task_state.Appro
 
 /// A failed close cannot make a mutated, uncommitted Session reusable.
 /// Keep the existing explicit close-retry path and end this approval intent.
-pub fn failApprovalRecovery(self: *Runtime, task_id: u64) void {
+/// The person sees the change failed; the record names the step and error
+/// where one was met, and the reason a recovery was for. A request the
+/// state answered (cancelled, busy, a budget needed) is not a failure.
+fn recordApprovalChangeFailed(self: *const Runtime, task_id: u64, revision: u64, reason: task_state.ApprovalFailureReason, cause: ?task_state.ApprovalFailureCause, first_reason: ?task_state.ApprovalFailureReason) void {
+    switch (reason) {
+        .cancelled, .busy, .budget_required => return,
+        .mode_update_failed, .checkpoint_failed, .persistence_failed, .outcome_unknown, .recovery_failed, .dependency_contract => {},
+    }
+    const sink = self.log_sink orelse return;
+    sink.record(.@"error", .@"task.approval_change_failed", .{
+        .task_id = task_id,
+        .revision = revision,
+        .reason = reason,
+        .first_reason = @as(?task_state.ApprovalFailureReason, if (first_reason) |first| if (first != reason) first else null else null),
+        .stage = if (cause) |known| known.stage else null,
+        .@"error" = @as(?anyerror, if (cause) |known| known.err else null),
+        .origin = if (cause) |known| (if (known.err == error.OutOfMemory) log.Origin.internal else log.storageFailureOrigin(known.err)) else switch (reason) {
+            // The Agent answered something its own contract rules out.
+            .dependency_contract => log.Origin.internal,
+            else => log.Origin.unknown,
+        },
+    });
+}
+
+pub fn failApprovalRecovery(self: *Runtime, task_id: u64, cause: ?task_state.ApprovalFailureCause) void {
     const task = find(self, task_id) orelse return;
     if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
     task.runtime.close_failed = true;
-    failApprovalChange(self, task_id, .recovery_failed, false);
+    failApprovalChange(self, task_id, .recovery_failed, false, cause);
 }
 
 pub fn advanceApprovalAttachment(self: *Runtime, task_id: u64) union(enum) { wait, changed, detached, detach, checkpoint: bool } {
@@ -439,7 +466,7 @@ pub fn advanceApprovalAttachment(self: *Runtime, task_id: u64) union(enum) { wai
     if (task.runtime.close_failed and task.runtime.close_thread == null and
         (change.phase == .recovering or change.recovery_attempt_id != null))
     {
-        failApprovalRecovery(self, task_id);
+        failApprovalRecovery(self, task_id, null);
         return .changed;
     }
     if (!task.runtime.hasAttachedSession()) return .detached;
@@ -447,7 +474,7 @@ pub fn advanceApprovalAttachment(self: *Runtime, task_id: u64) union(enum) { wai
         if (!approvalCoreIdle(self, task_id)) return .wait;
         if (change.recovery_attempt_id != null and task.runtime.active_operation == .none) {
             std.debug.assert(change.candidate == null);
-            failApprovalChange(self, task_id, change.failure orelse .mode_update_failed, false);
+            failApprovalChange(self, task_id, change.failure orelse .mode_update_failed, false, change.failure_cause);
             return .changed;
         }
         return .detach;
@@ -472,7 +499,7 @@ pub fn advanceApprovalAttachment(self: *Runtime, task_id: u64) union(enum) { wai
                 change.phase = .mode_commit;
             },
             .busy => return .wait,
-            .rejected => failApprovalChange(self, task_id, .mode_update_failed, false),
+            .rejected => failApprovalChange(self, task_id, .mode_update_failed, false, null),
             .unavailable => {
                 change.phase = .outcome_unknown;
                 change.live_run_id = run.id;
@@ -484,7 +511,7 @@ pub fn advanceApprovalAttachment(self: *Runtime, task_id: u64) union(enum) { wai
     if (task.verifying_run_id != null) {
         // Run return won the race with a second live command. Resolve the
         // previous accepted selection before admitting an idle mutation.
-        failApprovalChange(self, task_id, .busy, false);
+        failApprovalChange(self, task_id, .busy, false, null);
         return .changed;
     }
     return .{ .checkpoint = change.baseline_confirmed };
@@ -519,19 +546,19 @@ pub fn detachedRecovery(self: *Runtime, task_id: u64, mcp_applying: bool) Detach
     if (change.recovery_attempt_id != null or task.durable.archived or task.deletion != .idle or
         task.runtime.close_requested)
     {
-        failApprovalChange(self, task_id, .recovery_failed, false);
+        failApprovalChange(self, task_id, .recovery_failed, false, null);
         return .changed;
     }
     if (change.recovery_wait) |wait| {
         if (wait.binding_epoch != task.durable.binding_epoch) {
-            failApprovalChange(self, task_id, .recovery_failed, false);
+            failApprovalChange(self, task_id, .recovery_failed, false, null);
             return .changed;
         }
         switch (wait.reason) {
             .session_close => |blocking_id| if (findConst(self, blocking_id)) |blocking| switch (sessionState(blocking)) {
                 .closing => return .unchanged,
                 .close_failed => {
-                    failApprovalChange(self, task_id, .recovery_failed, false);
+                    failApprovalChange(self, task_id, .recovery_failed, false, null);
                     return .changed;
                 },
                 .none, .live => {},
@@ -551,7 +578,7 @@ pub fn settleRestore(self: *Runtime, task_id: u64, outcome: ApprovalRecoveryOutc
     switch (outcome) {
         .started => {},
         .waiting => |wait| change.recovery_wait = .{ .binding_epoch = task.durable.binding_epoch, .reason = wait },
-        .failed => failApprovalChange(self, task_id, .recovery_failed, false),
+        .failed => failApprovalChange(self, task_id, .recovery_failed, false, null),
     }
 }
 
@@ -630,12 +657,12 @@ pub const Retirement = struct {
     }
 };
 
-pub fn rejectApprovalChange(self: *Runtime, retirement: Retirement, task_id: u64, reason: task_state.ApprovalFailureReason, restore_required: bool) void {
+pub fn rejectApprovalChange(self: *Runtime, retirement: Retirement, task_id: u64, reason: task_state.ApprovalFailureReason, restore_required: bool, cause: ?task_state.ApprovalFailureCause) void {
     const task = find(self, task_id) orelse return;
     const change = task.approval_change orelse return;
     const rejected = if (change.candidate) |record| record.blob else null;
     const canonical = if (task.durable.checkpoint) |record| record.blob else null;
-    failApprovalChange(self, task_id, reason, restore_required or change.live_run_id != null or change.correcting_mode);
+    failApprovalChange(self, task_id, reason, restore_required or change.live_run_id != null or change.correcting_mode, cause);
     // Only a confirmed rejection allows retirement of a noncanonical candidate.
     if (rejected) |identity| {
         if (canonical) |old| if (std.meta.eql(old, identity)) return;
@@ -819,7 +846,7 @@ pub fn reapApprovalJobs(self: *Runtime, retirement: Retirement) LaneReport {
                 },
                 .failed => {
                     if (phase == .outcome_unknown) history_confirmed = true;
-                    rejectApprovalChange(self, retirement, task_id, .persistence_failed, mode_commit and task.approval_change.?.candidate != null);
+                    rejectApprovalChange(self, retirement, task_id, .persistence_failed, mode_commit and task.approval_change.?.candidate != null, null);
                 },
                 .outcome_unknown => {
                     report.add(.{ .health = .{ .health = .outcome_unknown, .origin = .unknown } });
@@ -829,11 +856,11 @@ pub fn reapApprovalJobs(self: *Runtime, retirement: Retirement) LaneReport {
             .failure => |failure| if (phase == .outcome_unknown)
                 markApprovalUnknown(self, task_id, null)
             else
-                rejectApprovalChange(self, retirement, task_id, failure.reason, failure.restore_required or (phase == .mode_commit and task.approval_change.?.candidate != null)),
+                rejectApprovalChange(self, retirement, task_id, failure.reason, failure.restore_required or (phase == .mode_commit and task.approval_change.?.candidate != null), failure.cause),
             .none, .retired => if (phase == .outcome_unknown)
                 markApprovalUnknown(self, task_id, null)
             else
-                rejectApprovalChange(self, retirement, task_id, .dependency_contract, phase == .mutation_export),
+                rejectApprovalChange(self, retirement, task_id, .dependency_contract, phase == .mutation_export, null),
         }
     }
     if (history_confirmed) report.add(.{ .health = .{ .health = .ready, .origin = .unknown } });
@@ -981,13 +1008,13 @@ pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome
                 var owned = candidate;
                 owned.deinit();
                 if (err == error.QueueFull) break :queued .unchanged;
-                rejectApprovalChange(self, retirement, ticket.task_id, .persistence_failed, restore_required);
+                rejectApprovalChange(self, retirement, ticket.task_id, .persistence_failed, restore_required, .{ .stage = .queue_history, .err = err });
                 break :queued approvalStepAfterChange(task);
             };
             break :queued .waits;
         },
-        .failed => failed: {
-            rejectApprovalChange(self, retirement, ticket.task_id, .persistence_failed, restore_required);
+        .failed => |err| failed: {
+            rejectApprovalChange(self, retirement, ticket.task_id, .persistence_failed, restore_required, .{ .stage = .persist, .err = err });
             break :failed approvalStepAfterChange(task);
         },
         .committed, .writer_busy => unreachable,
@@ -1051,7 +1078,7 @@ pub fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, facts: *con
     // A lost execution RPC has no history token to read. The link
     // owner settles that Run before recovering the committed profile.
     if (change.phase == .outcome_unknown and change.unknown_history == null and change.live_run_id != null and approvalCoreIdle(self, task.durable.id)) {
-        failApprovalChange(self, task.durable.id, .outcome_unknown, true);
+        failApprovalChange(self, task.durable.id, .outcome_unknown, true, null);
         return approvalStepAfterChange(task);
     }
     if (approvalJobFor(self, task.durable.id) or checkpointRetirementWaiting(task)) return .unchanged;
@@ -1071,7 +1098,7 @@ pub fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, facts: *con
             .detach => {
                 _ = self.beginDetach(task.durable.id, leaves.operation) catch |err| switch (err) {
                     error.CloseInProgress => {},
-                    else => failApprovalRecovery(self, task.durable.id),
+                    else => failApprovalRecovery(self, task.durable.id, .{ .stage = .detach, .err = err }),
                 };
                 return .waits;
             },
@@ -1079,7 +1106,7 @@ pub fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, facts: *con
                 const resources = leaves.operation.worker.checkpoint;
                 queueApprovalCheckpoint(self, task.durable.id, baseline_confirmed, resources, lane.approval_executor, lane.approval_notifier) catch |err| {
                     if (err == error.QueueFull) return .unchanged;
-                    rejectApprovalChange(self, retirement, task.durable.id, .checkpoint_failed, false);
+                    rejectApprovalChange(self, retirement, task.durable.id, .checkpoint_failed, false, .{ .stage = .queue_checkpoint, .err = err });
                     return approvalStepAfterChange(task);
                 };
                 return .waits;
@@ -1088,8 +1115,8 @@ pub fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, facts: *con
         .baseline_commit, .mode_commit => {
             if (facts.history_blocked or !approvalJobCapacityAvailable(self) or
                 closeStarted(task)) return .unchanged;
-            const prepared = prepareApprovalCommit(self, task.durable.id) catch {
-                rejectApprovalChange(self, retirement, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null);
+            const prepared = prepareApprovalCommit(self, task.durable.id) catch |err| {
+                rejectApprovalChange(self, retirement, task.durable.id, .persistence_failed, change.phase == .mode_commit and change.candidate != null, .{ .stage = .prepare_commit, .err = err });
                 return approvalStepAfterChange(task);
             };
             self.approval_write = .{ .task_id = task.durable.id, .prepared = prepared };

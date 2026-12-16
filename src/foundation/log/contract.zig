@@ -100,6 +100,7 @@ pub const Event = enum {
     @"task.create_rejected",
     @"task.session_close_failed",
     @"task.delete_failed",
+    @"task.approval_change_failed",
     @"input.rejected",
     @"input.waiting",
     @"input.failed",
