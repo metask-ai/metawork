@@ -149,7 +149,7 @@ Core probe、真实桌面验收、签名、公证和发布验证不属于 `npm t
 
 覆盖缺口：取消下载不做端到端，按钮发出 `native-sdk.updates.cancel` 由 `updates-host`、`account-menu` 覆盖，取消本身属于 SDK 引擎；点「重启以更新」后由启动器在 10 秒等待里换版的路径属于 SDK，没有端到端覆盖；T3 量的是 App 启动后实际运行的进程，没有正在跑长命令的任务，也没有 stdio MCP 连接器，因为两者都要经界面创建，预置严格解码的存储不可靠。
 
-T2（macOS）在测试 Mac 上人工进行，签名机打包和管理员授权由用户确认后再做：在签名机上用 `npm run package:macos -- arm64 --update-test-key <公钥>` 打 N 和 N+0.0.1 两个验收构建，核对 `Contents/Helpers/native-update` 的标识、Team 和时间戳；测试 Mac 上用 `test-feed` 签 N+0.0.1 的 feed，运行 `node scripts/test-support/update-feed-server.mjs <目录> <端口>`，设好 `NATIVE_SDK_UPDATES_FEED_URL` 后直接运行 `/Applications/MetaWork.app/Contents/MacOS/metawork`（不用 `open`）。受保护安装放在当前用户之外的人拥有的位置，分别走授权、拒绝和取消；另核对正常退出不安装、下次启动重新下载、`restart` 后 App 真正退出。
+T2（macOS）在签名机上人工进行，打包、公证和管理员授权由用户确认后再做：用 `npm run package:macos -- arm64 --update-test-key <公钥>` 打 N 和 N+0.0.1 两个验收构建，核对 `Contents/Helpers/native-update` 的标识、Team 和时间戳；用 `test-feed` 签 N+0.0.1 的 feed，运行 `node scripts/test-support/update-feed-server.mjs <目录> <端口>`，按[发布流程](release.md#与生产-feed-隔离)的 macOS 实机做法启动（`open -n --env`，另加会话级的 `launchctl setenv`），不从终端直接运行 `Contents/MacOS/metawork`。普通安装放在当前用户可写的 `~/Applications`，核对下载完正常退出即换版。受保护安装放在 root 拥有的 `/Applications`，核对正常退出不安装、下次启动重新下载；「重启并安装」分别取消、输错密码后取消、输入正确密码，前两种旧版照常可用，最后一种 App 真正退出、以新版本重新打开、属主不变。macOS 的管理员授权框输错后只会重新要求输入，不会自己放弃（规则的 `tries` 是 10000），所以拒绝只能是输错后取消；SDK 对任何未获授权的结果走同一分支。最近一次结果见 [E-MAC-UPDATE-T2-20261216](#e-mac-update-t2-20261216)。
 
 项目归属与实际工作目录须独立验收：Workspace/Task/Control 与真实 SQL 回归覆盖旧数据迁移、显式 null、隐藏身份引用、独立目录额度以及撤销成功同时移除入口。超额旧库须通过正式 SQL 升级、恢复和带 Skill 管理区块的 Snapshot 回归，核对保留登记与入口并拒绝新增登记；Bridge 严格 fixture 覆盖必填归属、允许引用未投影 Manual 身份与 summary/detail 一致。Renderer 覆盖按项目分槽的草稿、空文本明确目录保留、创建期间锁定来源槽位、离开返回复用创建、连续整理、超时刷新确认、添加项目的两类额度反馈、菜单/内部拖放/键盘和归档目录撤销后无文件请求。当前平台真实 Host vertical 使用 `METAWORK_PROJECT_MEMBERSHIP_ONLY=1 node scripts/test-agentcore-vertical-macos.mjs`，Windows 通过同 scope 的 `scripts/run-agentcore-vertical-windows.mjs` wrapper；必须观察项目与实际目录不同的创建、移动后 canonical Core 仍在原目录相对读写，以及 SQL 冷启动恢复归属和明确 null。automation picker 注入与 Host command 不替代真实 WebView 拖放、原生 picker 手势或键盘体验。
 
@@ -502,6 +502,17 @@ macOS 的 AgentCore artifact、Native vertical、Keychain、window chrome、WebV
 `E-ATTACHMENT-MACOS-20260902` 的 arm64 真实交互证据为：系统 picker 选择 `0b0a714cdf0e9cfb99830d2fd58afd78eedf655080c0ff09fbcb3dd3d5576e26`、逐项移除 `cb012ce2f8541d6b49921e74e403755b387235deeb98571322da9359bba49cb9`、取消 `ef8b8c08c528c997cc08115c72122511aedec78290fd5c47e90b898dc2474c17`、最终焦点 `f1b7121669516a2bc33a3e58cd934d3ae09a8edd4d6779b4d2981f553e00a695`、窄窗 `961c0eb23d274100bfcfa17967b113a4732982c9bcaccb2be8d7dffb030f0776`（均为截图 SHA-256）。窄窗附件由 automation 经正式 choose/staging 后续链路注入；其他四项使用真实 `NSOpenPanel` 和 Renderer 交互。
 
 `E-MACOS-CLIPBOARD-20260914` 在 2026-09-15 对 MetaWork revision `f40ff75a` 复验：`zero://app/index.html` 的真实原生 UI 点击以延迟 150 ms 生成的 HTML `Promise<Blob>`，证明 `write()` 仍在点击调用栈内启动，并在系统剪贴板产生 `public.html` 与 `public.utf8-plain-text`；plain 字节精确，HTML 语义标记完整。WebKit 会规范化 HTML 序列化，因此合同不要求 HTML 字节恒等。此前同一证据项已证明 70 KiB 与 256 KiB Markdown 精确完整，以及扩张至 1,179,687 B 的 HTML 标记完整。
+
+### E-MAC-UPDATE-T2-20261216
+
+2026-12-16 在签名机（macOS 27.0.1 arm64）对 MetaWork revision `0197ef34`、Native SDK `0.11.1-fork.10` 人工验收 macOS 应用内更新（T2）。被测的是用只为这次生成的测试钥打的两个验收构建，都经 Developer ID 签名和公证，打包检查全部通过，包括 update helper 的标识 `com.metask.metawork.native-update`、Team `Z4T2BLNJ8X` 和时间戳，app 与 DMG 的 staple 和 Gatekeeper，以及包内只信任测试钥：安装用的 `metawork-0.3.8-macos-arm64-updatetest.dmg`（`0e6c1342e64ebb50034e31595ccb8cb5347adb682a36c4fa94a15a83212becae`），feed 提供的 `metawork-0.3.9-macos-arm64-updatetest.zip`（`0da5fe845b73cc3274b5ac6bc4abdfb09fd9e947a13215166497bda2e7f5b7e1`）。0.3.9 的 feed 用测试钥签名，由 `scripts/test-support/update-feed-server.mjs` 在 127.0.0.1 提供；它的请求记录里每次启动一次 feed 请求、每次下载一次归档请求，没有请求到达生产 feed。测试前移走了签名机上原有的 0.3.x 开发版，并挪开 `MetaWork Dev` 数据目录，正式版身份从空数据启动。
+
+- 普通安装（`~/Applications/MetaWork.app`，属主是当前用户）：启动后自动下载，`available` → `downloading` → `ready`，`authorization` 为 null；正常退出后立即换成 0.3.9，再启动记 `update.installed` 0.3.8 → 0.3.9 和 `up_to_date`。
+- 受保护安装（`/Applications/MetaWork.app`，属主 root:wheel）：启动后 `available`、`authorization=required`，不自动下载；点「更新」下载到 `ready`。正常退出后包仍是 0.3.8，下次启动又是 `available`，并再次请求归档。点「重启并安装」后取消授权框（authd -60006），`authorization` 从 `pending` 回到 `required`，同一进程照常运行；第二次输错一次密码（authd `Evaluate denied`）后取消，同样回到 `required`；第三次输入正确密码，授权通过后 0.05 秒内 App 退出，主进程和执行进程都结束，约 1 秒后由 SDK 重新打开，记 `update.installed` 0.3.8 → 0.3.9 和 `up_to_date`。包换成 0.3.9，所有文件仍属 root:wheel，`/Applications` 和临时目录没有留下暂存内容。
+- 从终端直接运行 `Contents/MacOS/metawork` 时，终端是责任进程；没有「App 管理」权限的终端写不进 App 包（同一个包从 SSH 可写），SDK 因而把用户可写的安装判为 `authorization=required`，不自动下载。经 LaunchServices 用 `open -n --env` 启动时判定正确。用户从访达或启动台打开不受影响；人工验收按[发布流程](release.md#与生产-feed-隔离)的 macOS 实机做法启动。
+- 正式版身份第一次启动的迁移没有读取任何钥匙串值，也没有删改旧条目：只按属性查到旧服务名 `com.metask.metawork.dev.account` 下的 refresh token，在 `.metawork-identity.json` 里记为等待用户处理。
+
+未覆盖：x64；取消下载；有任务在运行时的重启确认；同一次启动里身份迁移与更新叠加（这次的旧数据已挪开）。日志、feed 请求记录和打包日志没有入库；测试钥、构建和测试数据在测试结束后删除。
 
 ### E-WIN-FEEDBACK-MAIN-INTEGRATION-20261103
 
