@@ -5031,7 +5031,16 @@ test "denied canonical readback reports one environmental health transition for 
     try std.testing.expect(!runtime.submitCommand(command).accepted);
     try std.testing.expectEqual(contract.PersistenceHealth.recovery_required, runtime.view().persistence_health);
     try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "models", .from = "ready", .to = "recovery_required", .origin = "environment" });
-    try std.testing.expectEqual(1, records.count);
+    // The command whose readback was denied is recorded once. The second
+    // finds the store already unavailable and records nothing.
+    try records.expect(1, .@"models.operation_failed", .@"error", .{
+        .operation = "add_model",
+        .stage = "commit",
+        .reason = "persistence_unavailable",
+        .@"error" = "AccessDenied",
+        .origin = "environment",
+    });
+    try std.testing.expectEqual(2, records.count);
 }
 
 const newer_store = "{\"schema\":4,\"pending_credential_deletions\":[\"custom-provider-cccccccccccccccccccccccccccccccc\"],\"custom_providers\":[{\"id\":\"custom-provider-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"newer\":true},{\"id\":\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}";
