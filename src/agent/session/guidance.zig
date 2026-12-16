@@ -55,8 +55,9 @@ pub const outputs_order: i64 = 1200;
 /// for them.
 const outputs_text =
     "Results for the user: hand over with DeliverFile every file the user has to open to use this turn's result; " ++
-    "the file appears in your reply: images and videos inline, other files as a card. Judge every file by that test alone, however it was made: " ++
-    "written directly, produced by a script or a Skill, generated with GenerateImage or GenerateVideo, or edited in place.\n" ++
+    "the file appears in your reply: images and videos inline, other files as a card. " ++
+    "Images and videos saved by GenerateImage or GenerateVideo are results automatically; do not deliver them. " ++
+    "Judge every other file by that test alone, however it was made: written directly, produced by a script or a Skill, or edited in place.\n" ++
     "- Deliver files the user will read, view, play, present or pass on, for example a new web page, report, spreadsheet, " ++
     "presentation, PDF, chart image or video, and a Word, Excel or PowerPoint file you edited.\n" ++
     "- Do not deliver anything when your reply already gives the result: answers, analysis, plans, explanations of code.\n" ++
@@ -66,8 +67,8 @@ const outputs_text =
     "intermediate drafts, temporary data, logs.\n" ++
     "- Code files are not results unless the user asks for the file to be delivered. " ++
     "A web page meant to be opened in a browser is a result.\n" ++
-    "- A generated image, video or other file is a result only when the user wanted it for itself. " ++
-    "When it is material for another file, such as a picture placed in a presentation, deliver that other file instead.\n" ++
+    "- When a generated image or video is material for another file, such as a picture placed in a presentation, deliver that other file. " ++
+    "A file generated in another way is a result only when the user wanted it for itself.\n" ++
     "Deliver the final version, after your last change to the file in this turn. " ++
     "Delivering only hands the file over: it neither requires nor implies a quality check, " ++
     "and checks a Skill asks for stay separate. " ++
@@ -214,7 +215,11 @@ test "every platform carries the result guidance after the download constraints"
             "neither requires nor implies a quality check",
             "material for another file",
             "deliver all of them once they are final",
+            "saved by GenerateImage or GenerateVideo are results automatically; do not deliver them",
+            "generated in another way is a result only when the user wanted it for itself",
         }) |required| try std.testing.expect(std.mem.indexOf(u8, text, required) != null);
+        for ([_][]const u8{ "generated with GenerateImage or GenerateVideo", "A generated image, video or other file" }) |retired|
+            try std.testing.expect(std.mem.indexOf(u8, text, retired) == null);
         // No delivery order: a model delivers in creation order whatever the wording asks.
         for ([_][]const u8{ "most important", "answers the request", " first", " order" }) |retired|
             try std.testing.expect(std.mem.indexOf(u8, text, retired) == null);

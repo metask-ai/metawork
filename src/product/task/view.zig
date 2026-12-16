@@ -746,7 +746,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"context\":") catch return error.SnapshotTooLarge;
     try writeConversationContext(writer, task.conversation_observation);
-    try writeConversationOutputs(writer, input.text, task, input.file_open);
+    try writeConversationOutputs(writer, input.text, task, input.file_open, input.scratch);
     writer.writeAll(",\"runs\":[") catch return error.SnapshotTooLarge;
     var run_count: usize = 0;
     for (task.durable.runs, 0..) |*entry, run_index| {
@@ -1379,10 +1379,20 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
     writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
 
-fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen) Error!void {
+/// Every visible Run's outputs, loaded page or not: within a Run, the media
+/// the Host generated, then what the Run registered.
+fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen, scratch: std.mem.Allocator) Error!void {
+    const generated = try task_policy.generatedOutputs(task, scratch);
+    defer scratch.free(generated);
+    var next_generated: usize = 0;
     var started = false;
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!task_policy.runProjected(task, run)) continue;
+        while (next_generated < generated.len and generated[next_generated].run == run) : (next_generated += 1) {
+            writer.writeAll(if (started) "," else ",\"conversationOutputs\":[") catch return error.SnapshotTooLarge;
+            started = true;
+            try writeGeneratedOutput(writer, text, generated[next_generated], file_open);
+        }
         for (&run.outputs) |*slot| if (slot.*) |*output| {
             if (task_policy.conversationOutput(task, output) != output) continue;
             writer.writeAll(if (started) "," else ",\"conversationOutputs\":[") catch return error.SnapshotTooLarge;
@@ -1403,6 +1413,20 @@ fn writeDeliveredOutput(writer: *std.Io.Writer, text: TextProjection, output: *c
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);
     writer.print(",\"sizeBytes\":\"{d}\",\"redacted\":{}}}", .{ output.size_bytes, hidden }) catch return error.SnapshotTooLarge;
+}
+
+/// A generated output is addressed as the Run's file reference: it has no
+/// delivery identity, size or digest.
+fn writeGeneratedOutput(writer: *std.Io.Writer, text: TextProjection, output: task_policy.GeneratedOutput, file_open: ?FileOpen) Error!void {
+    const reference = output.reference;
+    const hidden = output.redacted or !std.mem.eql(u8, reference.display_path, reference.locator) or text.containsSensitive(reference.locator);
+    writer.print("{{\"generated\":\"{s}\",\"runId\":\"{d}\",\"fileReferenceId\":", .{ if (reference.generated_video) "video" else "image", output.run.id }) catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, reference.id);
+    if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, reference.locator)) |kind|
+        writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, if (hidden) "" else reference.locator);
+    writer.print(",\"redacted\":{}}}", .{hidden}) catch return error.SnapshotTooLarge;
 }
 
 /// Callback-scoped immutable Tool facts; no Session or execution capability.

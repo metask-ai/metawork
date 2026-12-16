@@ -113,13 +113,26 @@ export function fileTargetShown(
       )
     );
   const run = task.runs.find((candidate) => candidate.id === target.runId);
+  // The Host's output list names generated references of Runs outside the
+  // loaded history as well.
   if (target.kind === "reference")
-    return Boolean(run && findRunFileReference(run, target.fileReferenceId));
+    return Boolean(
+      (run && findRunFileReference(run, target.fileReferenceId)) ||
+      task.conversationOutputs?.some(
+        (record) =>
+          "generated" in record &&
+          !record.redacted &&
+          record.runId === target.runId &&
+          record.fileReferenceId === target.fileReferenceId,
+      ),
+    );
   const output =
     run?.outputs.find((record) => record.id === target.outputId) ??
     task.conversationOutputs?.find(
       (record) =>
-        record.id === target.outputId && record.runId === target.runId,
+        !("generated" in record) &&
+        record.id === target.outputId &&
+        record.runId === target.runId,
     );
   return Boolean(output && !output.redacted);
 }

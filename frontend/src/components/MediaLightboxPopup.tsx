@@ -11,10 +11,13 @@ import { useEventCallback } from "./ui/useEventCallback.ts";
 type Props = {
   name: string;
   image?: PreviewImageResource;
+  video?: Size & { content: ReactNode };
   onFailure?: () => void;
   children?: ReactNode;
   fileActions?: ReactNode;
+  navigation?: ReactNode;
   finalFocus?: React.RefObject<HTMLElement | null>;
+  motion?: "open" | "close";
 };
 
 type Size = { width: number; height: number };
@@ -36,25 +39,34 @@ function panLimit(image: number, viewport: number) {
 }
 
 /** Mounted with the portal so each opening starts fitted to the window. */
-export function ImageLightboxPopup(props: Props) {
+export function MediaLightboxPopup(props: Props) {
   return (
     <Dialog.Portal>
-      <Dialog.Backdrop className="bg-[#0c0d0f]/98" />
-      <ImageLightboxContent {...props} />
+      <Dialog.Backdrop
+        className="media-lightbox-backdrop bg-[#0c0d0f]/98"
+        data-image-motion={props.motion}
+      />
+      <MediaLightboxContent {...props} />
     </Dialog.Portal>
   );
 }
 
-function ImageLightboxContent({
+function MediaLightboxContent({
   name,
   image,
+  video,
   onFailure,
   children,
   fileActions,
+  navigation,
   finalFocus,
+  motion,
 }: Props) {
   const { t } = useI18n();
   const stage = useRef<HTMLDivElement>(null);
+  const frame = useRef<HTMLDivElement>(null);
+  const entering = useRef<string | null>(name);
+  const animation = useRef<Animation | null>(null);
   const close = useRef<HTMLButtonElement>(null);
   const [viewport, setViewport] = useState<Size>({ width: 0, height: 0 });
   const [natural, setNatural] = useState<Size | null>(null);
@@ -73,27 +85,107 @@ function ImageLightboxContent({
       setViewport({ width, height });
     }
     measure();
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
+    observer?.observe(element);
     window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
   }, []);
 
+  const size = video ?? natural;
   const fit =
-    natural && viewport.width && viewport.height
+    size && viewport.width && viewport.height
       ? Math.min(
-          1,
-          viewport.width / natural.width,
-          viewport.height / natural.height,
+          video ? Infinity : 1,
+          viewport.width / size.width,
+          viewport.height / size.height,
         )
       : 1;
   const minScale = Math.min(fit, 0.1);
   const scale = view.scale ?? fit;
-  const width = (natural?.width ?? 0) * scale;
-  const height = (natural?.height ?? 0) * scale;
+  const width = (size?.width ?? 0) * scale;
+  const height = (size?.height ?? 0) * scale;
   const limitX = panLimit(width, viewport.width);
   const limitY = panLimit(height, viewport.height);
   const pannable = scale > fit;
   const x = clamp(view.x, -limitX, limitX);
   const y = clamp(view.y, -limitY, limitY);
+
+  // An explicit zoom, a resize or a different original takes over immediately.
+  useLayoutEffect(
+    () => () => animation.current?.cancel(),
+    [image, name, view, viewport.width, viewport.height],
+  );
+  useLayoutEffect(() => {
+    const element = frame.current;
+    const trigger = finalFocus?.current;
+    const closing = motion === "close";
+    // A thumbnail can be selected even before the first decode finishes.
+    if (name !== entering.current) entering.current = null;
+    if (
+      !motion ||
+      (!closing && entering.current === null) ||
+      !element ||
+      !trigger ||
+      !width ||
+      !height ||
+      !viewport.width ||
+      !viewport.height
+    )
+      return;
+    entering.current = null;
+    if (
+      !element.animate ||
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    )
+      return;
+
+    // The frame is centered in the stage, which may be offset by the thumbnail
+    // strip. Measure again on exit because the selected picture may have changed.
+    const source = trigger.getBoundingClientRect();
+    const bounds = stage.current!.getBoundingClientRect();
+    const ratio = Math.min(source.width / width, source.height / height);
+    if (!ratio || source.bottom <= 0 || source.top >= window.innerHeight)
+      return;
+    const dx = source.left + source.width / 2 - bounds.left - bounds.width / 2;
+    const dy = source.top + source.height / 2 - bounds.top - bounds.height / 2;
+    const radius =
+      parseFloat(getComputedStyle(trigger).borderTopLeftRadius) || 0;
+    const thumbnail = {
+      transform: `translate(${dx}px, ${dy}px) scale(${ratio})`,
+      borderRadius: `${radius / ratio}px`,
+    };
+    // Capture the current frame before cancelling a quick, interrupted entry.
+    const style = getComputedStyle(element);
+    const current = {
+      transform: style.transform,
+      borderRadius: style.borderRadius,
+    };
+    animation.current?.cancel();
+    animation.current = closing
+      ? element.animate([current, thumbnail], {
+          duration: 180,
+          easing: "cubic-bezier(.32, 0, .65, 1)",
+          fill: "forwards",
+        })
+      : element.animate([thumbnail, current], {
+          duration: 250,
+          easing: "cubic-bezier(.2, .8, .2, 1)",
+        });
+  }, [
+    motion,
+    name,
+    finalFocus,
+    width,
+    height,
+    viewport.width,
+    viewport.height,
+  ]);
 
   function zoom(multiplier: number, anchor: Point = { x: 0, y: 0 }) {
     if (!natural) return;
@@ -138,9 +230,10 @@ function ImageLightboxContent({
   });
   useLayoutEffect(() => {
     const element = stage.current!;
+    if (!image) return;
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
-  }, [wheel]);
+  }, [image, wheel]);
   const toggleLabel = t(
     view.scale === null ? "image_view.actual_size" : "image_view.fit",
   );
@@ -152,6 +245,7 @@ function ImageLightboxContent({
     <Dialog.Popup
       fullscreen
       className="media-lightbox scheme-dark text-[#fafafa]"
+      data-image-motion={motion}
       initialFocus={close}
       finalFocus={finalFocus}
       // A click on the empty area closes the viewer. The press and the
@@ -207,8 +301,17 @@ function ImageLightboxContent({
         {name}
       </Dialog.Title>
       <div ref={stage} className="media-lightbox-stage">
-        {image ? (
+        {video ? (
           <div
+            ref={frame}
+            className="media-lightbox-video"
+            style={{ width, height }}
+          >
+            {video.content}
+          </div>
+        ) : image ? (
+          <div
+            ref={frame}
             className="media-lightbox-image"
             data-pannable={pannable}
             style={
@@ -265,6 +368,9 @@ function ImageLightboxContent({
       >
         <Icon name="close" />
       </Dialog.Close>
+      {navigation && (
+        <div className="media-lightbox-navigation">{navigation}</div>
+      )}
       {natural && (
         <div
           className="media-lightbox-toolbar"

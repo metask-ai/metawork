@@ -9,8 +9,8 @@ import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { formatFileSize } from "../../i18n/formatters.ts";
 import { FileCard, fileName } from "./FileCard.tsx";
-import { ReplyImage } from "./ReplyImage.tsx";
-import { ReplyVideo } from "./ReplyVideo.tsx";
+import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
+import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
 import {
   descriptionFailure,
   menuFile,
@@ -132,8 +132,8 @@ export function RunFiles({
       card.focus({ preventScroll: true });
   }, [described]);
 
-  const images: React.ReactNode[] = [];
-  const videos: React.ReactNode[] = [];
+  const images: ReplyImageItem[] = [];
+  const videos: ReplyVideoItem[] = [];
   const files: React.ReactNode[] = [];
   for (const output of outputs) {
     if (output.redacted) {
@@ -161,19 +161,12 @@ export function RunFiles({
     const openable = output.open !== undefined;
     if (result.state === "ready" && result.file.kind === "image") {
       const { width, height } = result.file;
-      images.push(
-        <ReplyImage
-          key={output.id}
-          target={target}
-          displayPath={output.displayPath}
-          size={{ width, height }}
-          openable={openable}
-          enabled={enabled}
-          load={load}
-          describe={describe}
-          onOpen={onOpen && ((opener) => onOpen(output.displayPath, opener))}
-        />,
-      );
+      images.push({
+        target,
+        displayPath: output.displayPath,
+        size: { width, height },
+        openable,
+      });
       continue;
     }
     if (
@@ -182,16 +175,7 @@ export function RunFiles({
       load &&
       enabled
     ) {
-      videos.push(
-        <ReplyVideo
-          key={output.id}
-          target={target}
-          displayPath={output.displayPath}
-          openable={openable}
-          load={load}
-          describe={describe}
-        />,
-      );
+      videos.push({ target, displayPath: output.displayPath, openable });
       continue;
     }
     files.push(
@@ -201,15 +185,22 @@ export function RunFiles({
           target={target}
           openable={openable}
           result={result}
-          onOpen={onOpen}
+          onOpen={enabled ? onOpen : undefined}
         />
       </li>,
     );
   }
   return (
     <div ref={root} className="run-files">
-      {images}
-      {videos}
+      <ReplyImageGroup
+        items={images}
+        enabled={enabled}
+        load={load}
+        describe={describe}
+      />
+      {load && enabled && (
+        <ReplyVideoGroup items={videos} load={load} describe={describe} />
+      )}
       {files.length > 0 && <ul className="run-files-list">{files}</ul>}
     </div>
   );
@@ -230,8 +221,6 @@ function OutputCard({
 }) {
   const { locale, t } = useI18n();
   const ready = result.state === "ready";
-  const previewable =
-    ready && result.file.kind === "file" && result.file.previewable;
   return (
     <FileMenuScope resetKey={JSON.stringify(target)}>
       <FileCard
@@ -247,7 +236,7 @@ function OutputCard({
           available: ready,
         })}
         onOpen={
-          previewable && onOpen
+          ready && result.file.kind === "file" && onOpen
             ? (opener) => onOpen(output.displayPath, opener)
             : undefined
         }

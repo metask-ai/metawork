@@ -509,8 +509,10 @@ export function AppShell({
           target.closest(
             '[role="dialog"], [role="menu"], [role="alertdialog"]',
           ) ||
-          // The modal can mount one frame before it receives initial focus.
-          document.querySelector('[role="dialog"][data-open]')
+          // Escape belongs to an open popup even while its trigger has focus.
+          document.querySelector(
+            '[role="dialog"][data-open], [role="menu"][data-open]',
+          )
         )
           return;
         if (drawerOpen && !event.defaultPrevented) {

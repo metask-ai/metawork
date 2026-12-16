@@ -7,10 +7,12 @@ import type {
 import { findRunFileReference } from "../../stores/run-file-references.ts";
 
 type RunTarget = { taskId: string; runId: string };
+type OutputTarget = Extract<FileTarget, { kind: "output" }>;
 
 export type TaskPanelTarget =
   | { kind: "empty" }
   | { kind: "outputs"; taskId: string }
+  | OutputTarget
   | {
       kind: "workspace";
       taskId: string;
@@ -34,6 +36,12 @@ export type TaskPanelReviewTab = RunTarget & {
   tabId: string;
 };
 
+export type TaskPanelOutputTab = OutputTarget & {
+  tabId: string;
+  title: string;
+  displayPath: string;
+};
+
 export type TaskPanelWorkspaceTab = {
   kind: "workspace";
   tabId: string;
@@ -47,12 +55,15 @@ export type TaskPanelWorkspaceTab = {
 export type TaskPanelTab =
   | TaskPanelPreviewTab
   | TaskPanelReviewTab
+  | TaskPanelOutputTab
   | TaskPanelWorkspaceTab
   | { kind: "outputs"; taskId: string; tabId: string };
 
 /** The file a tab shows; a review and the outputs list are of no one file. */
 export function taskPanelFileTarget(tab: TaskPanelTab): FileTarget | null {
   switch (tab.kind) {
+    case "output":
+      return outputTarget(tab);
     case "preview":
       return {
         kind: "reference",
@@ -71,6 +82,25 @@ export function taskPanelFileTarget(tab: TaskPanelTab): FileTarget | null {
     default:
       return null;
   }
+}
+
+function outputTarget({
+  taskId,
+  runId,
+  outputId,
+}: TaskPanelOutputTab): OutputTarget {
+  return { kind: "output", taskId, runId, outputId };
+}
+
+function outputPath(task: TaskView, target: OutputTarget): string | null {
+  // The delivery list also includes Runs outside the loaded history page.
+  const output = task.conversationOutputs?.find(
+    (item) =>
+      !("generated" in item) &&
+      item.runId === target.runId &&
+      item.id === target.outputId,
+  );
+  return output && !output.redacted ? output.displayPath : null;
 }
 
 export function createTaskPanelOutputsTab(taskId: string): TaskPanelTab {
@@ -142,6 +172,7 @@ export function createTaskPanelReviewTab(
 
 export function taskPanelTabTarget(tab: TaskPanelTab): TaskPanelTarget {
   if (tab.kind === "outputs") return { kind: "outputs", taskId: tab.taskId };
+  if (tab.kind === "output") return outputTarget(tab);
   if (tab.kind === "workspace")
     return {
       kind: "workspace",
@@ -174,6 +205,8 @@ function resolveTaskPanelTab(
 ): TaskPanelTab | null {
   if (!task || tab.taskId !== task.id) return null;
   if (tab.kind === "outputs") return task.conversationOutputs ? tab : null;
+  if (tab.kind === "output")
+    return outputPath(task, tab) === tab.displayPath ? tab : null;
   if (tab.kind === "workspace")
     return task.workspaceId === tab.workspaceId ? tab : null;
   const run = task.runs.find((candidate) => candidate.id === tab.runId);
@@ -193,7 +226,12 @@ function resolveTaskPanelTab(
 }
 
 function sameTaskPanelTab(left: TaskPanelTab, right: TaskPanelTab): boolean {
-  if (left.kind === "outputs" || right.kind === "outputs")
+  if (
+    left.kind === "outputs" ||
+    right.kind === "outputs" ||
+    left.kind === "output" ||
+    right.kind === "output"
+  )
     return left.tabId === right.tabId;
   if (left.kind === "workspace" || right.kind === "workspace")
     return (
@@ -271,7 +309,9 @@ export function openTaskPanelTab(
   typedFileChanges: boolean,
   manifest?: readonly RunManifest[],
 ): TaskPanelSession {
-  const resolved = resolveTaskPanelTab(next, task, typedFileChanges);
+  // A list of the whole conversation opens tabs for Runs outside the loaded
+  // history too: the manifest says such a Run exists.
+  const resolved = resolveTaskPanelTab(next, task, typedFileChanges, manifest);
   if (!resolved)
     return reconcileTaskPanelSession(session, task, typedFileChanges, manifest);
   const current =
@@ -327,6 +367,16 @@ export function targetToTaskPanelTab(
 ): TaskPanelTab | null {
   if (!task || task.id !== target.taskId) return null;
   if (target.kind === "outputs") return createTaskPanelOutputsTab(task.id);
+  if (target.kind === "output") {
+    const displayPath = outputPath(task, target);
+    if (!displayPath) return null;
+    return {
+      ...target,
+      tabId: tabId(["output", task.id, target.runId, target.outputId]),
+      title: displayPath.split("/").at(-1) ?? displayPath,
+      displayPath,
+    };
+  }
   if (target.kind === "workspace")
     return target.workspaceId === task.workspaceId
       ? createTaskPanelWorkspaceTab(

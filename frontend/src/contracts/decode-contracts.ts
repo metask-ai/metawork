@@ -1,4 +1,5 @@
 import type {
+  ConversationOutputView,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -3671,6 +3672,18 @@ function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
   const id = stringValue(item.id, `${itemPath}.id`);
   if (!/^[0-9a-f]{32}$/.test(id) || /^0+$/.test(id))
     fail(itemPath, "invalid output identity");
+  const { displayPath, redacted, ...open } = decodeOutputPath(item, itemPath);
+  return {
+    id,
+    displayPath,
+    sizeBytes: u64WireInteger(item.sizeBytes, `${itemPath}.sizeBytes`),
+    redacted,
+    ...open,
+  };
+}
+/// Where an output is and whether the Host opens it: the same rules for a
+/// delivered and a generated output.
+function decodeOutputPath(item: Record<string, unknown>, itemPath: string) {
   const displayPath = stringValue(item.displayPath, `${itemPath}.displayPath`);
   const redacted = booleanValue(item.redacted, `${itemPath}.redacted`);
   if (
@@ -3690,39 +3703,69 @@ function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
   if (redacted && Object.hasOwn(item, "open"))
     fail(itemPath, "a hidden output cannot be opened");
   return {
-    id,
     displayPath,
-    sizeBytes: u64WireInteger(item.sizeBytes, `${itemPath}.sizeBytes`),
     redacted,
     ...(Object.hasOwn(item, "open")
       ? { open: enumValue(item.open, `${itemPath}.open`, fileOpenKinds) }
       : {}),
   };
 }
+const generatedOutputFields = [
+  "generated",
+  "runId",
+  "fileReferenceId",
+  "displayPath",
+  "redacted",
+] as const;
 function decodeConversationOutputs(
   value: unknown,
   path: string,
   manifest: RunManifest[],
-) {
+): ConversationOutputView[] {
   const runIds = new Set(manifest.map((run) => run.id));
   const ids = new Set<string>();
+  const references = new Set<string>();
   const paths = new Set<string>();
-  return arrayValue(value, path, (raw, itemPath) => {
-    const item = object(raw, itemPath, [
-      ...presentOutputFields(raw, itemPath),
-      "runId",
-    ]);
-    const output = decodeOutputFields(item, itemPath);
+  return arrayValue(value, path, (raw, itemPath): ConversationOutputView => {
+    const fields = record(raw, itemPath);
+    const generated = Object.hasOwn(fields, "generated");
+    const item = object(
+      raw,
+      itemPath,
+      generated
+        ? Object.hasOwn(fields, "open")
+          ? [...generatedOutputFields, "open"]
+          : generatedOutputFields
+        : [...presentOutputFields(raw, itemPath), "runId"],
+    );
     const runId = positiveWireId(item.runId, `${itemPath}.runId`);
+    const output = generated
+      ? {
+          generated: enumValue(item.generated, `${itemPath}.generated`, [
+            "image",
+            "video",
+          ] as const),
+          runId,
+          fileReferenceId: stringValue(
+            item.fileReferenceId,
+            `${itemPath}.fileReferenceId`,
+          ),
+          ...decodeOutputPath(item, itemPath),
+        }
+      : { ...decodeOutputFields(item, itemPath), runId };
+    const identity =
+      "generated" in output ? `${runId}/${output.fileReferenceId}` : output.id;
+    const known = "generated" in output ? references : ids;
     if (
       !runIds.has(runId) ||
-      ids.has(output.id) ||
+      identity === `${runId}/` ||
+      known.has(identity) ||
       (!output.redacted && paths.has(output.displayPath))
     )
       fail(itemPath, "unbound or repeated conversation output");
-    ids.add(output.id);
+    known.add(identity);
     if (!output.redacted) paths.add(output.displayPath);
-    return { ...output, runId };
+    return output;
   });
 }
 function decodeRunFileChanges(

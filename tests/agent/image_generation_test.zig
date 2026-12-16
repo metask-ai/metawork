@@ -3497,6 +3497,164 @@ test "GenerateVideo forwards create poll and download through the execution proc
 
 const video_test_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
+test "GenerateImage canonical Product lists an image generated through the execution process while only a later Run is loaded" {
+    var h: Harness = undefined;
+    try h.init("success", .{ .timeout_ms = 10000 });
+    defer h.deinit();
+    var effects: image_product.Effects = .{ .network = &h.network, .endpoint = h.fixture.endpoint, .trace_dir = h.tmp.dir };
+    var account = image_product.account_api.Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), .{ .context = &effects, .perform_fn = image_product.Effects.account, .retire_fn = image_product.account_api.retireNothing }, image_product.account_api.TestSupport.loopbackEndpoint(), .{ .context = &effects, .notify_fn = image_product.Effects.notify });
+    var platform: image_product.account_api.TestSupport.Platform = .{};
+    image_product.account_api.TestSupport.attachPlatform(&account, &platform);
+    defer {
+        image_product.account_api.TestSupport.detachPlatform(&account);
+        account.deinit();
+    }
+    var history = try image_product.task_api.history.FileStore.init(std.testing.io, h.root);
+    defer history.deinit();
+    var typed_history: image_product.History = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
+    defer checkpoints.deinit();
+    var configuration = image_product.fixture_api.productControlConfiguration();
+    configuration.task_persistence = typed_history.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.directories.canonical_user_home = h.root;
+    // The Run executes in the real execution process, over the link.
+    var wake: std.Io.Event = .unset;
+    var execution: @import("app_execution_client").Owner = undefined;
+    try execution.init(std.testing.io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+        .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+    });
+    defer execution.deinit();
+    const limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
+    var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, execution.runtimePort(), limits, configuration);
+    var control_live = true;
+    defer if (control_live) {
+        control.stopCustomProviders();
+        control.deinit();
+    };
+    control.setAccountProjectionCredentials(account.accessTokenProjection());
+    try control.startCustomProviders(h.root, effects.vault());
+    try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
+    var accounts = image_product.account_coordinator.Coordinator.init(&account, control.accountCommitSink(), std.Thread.getCurrentId());
+    var coordinator = image_product.coordinator_api.Coordinator.init(accounts.credentialSource(), .{ .context = &effects, .perform_fn = image_product.Effects.catalog }, control.modelsManagement(), std.Thread.getCurrentId(), std.testing.io);
+    control.setMetaskCredentials(coordinator.metaskCredentials());
+    coordinator.setProbeNotifier(.{ .context = &effects, .notify_fn = image_product.Effects.notify });
+    coordinator.setCompletionTransport(effects.imageTransport());
+    control.setAccountAuthorization(accounts.authorizationQuery());
+    accounts.setCredentialRenewal(control.metaskCredentialRenewal());
+    accounts.setFollower(image_product.fixture_api.catalogFollower(&coordinator));
+    var coordinator_live = true;
+    defer if (coordinator_live) {
+        control.setImageRunPreparation(null);
+        coordinator.shutdown();
+        coordinator.drain();
+    };
+    try std.testing.expect(image_product.account_coordinator.TestSupport.commit(&accounts, try image_product.account_api.TestSupport.prepareAuthenticatedAndSchedule(&account, "image-account", "Image User", "synthetic-image-key", "synthetic-refresh-key", 1000)).accepted);
+    for (0..5000) |_| {
+        coordinator.drain();
+        const current = control.modelsView().providers[0];
+        if (current.catalog_state == .ready) break;
+        if (current.catalog_state != .loading) return error.TestUnexpectedResult;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    control.setImageRunPreparation(coordinator.imageRunPreparation());
+    const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .manual }, try image_product.control_api.TestSupport.fixtureModelSelection(&control));
+
+    // The first Run generates the image and delivers nothing; the second only answers.
+    const first_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image." });
+    // No card: GenerateImage is routine, in manual approval too.
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, first_id, null));
+    try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
+    const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Thanks." });
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, second_id, null));
+    try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
+    const task = control.testTask(task_id).?;
+    for (task.durable.runs) |entry| if (entry) |run| for (run.outputs) |output| try std.testing.expect(output == null);
+
+    const Listed = struct {
+        fn reference(runtime: *image_product.control_api.Runtime, task_page: u64, generated_by: u64, shown: u64) ![]u8 {
+            var storage: [256 * 1024]u8 = undefined;
+            const snapshot = try runtime.writeViewFixture(&storage, .{ .task_id = task_page, .run_limit = 1 });
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+            defer parsed.deinit();
+            const view = parsed.value.object.get("taskPage").?.object.get("task").?.object;
+            // The page holds only the later Run; the list holds the earlier one's image.
+            const runs = view.get("runs").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), runs.len);
+            var id_storage: [20]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&id_storage, "{d}", .{shown}), runs[0].object.get("id").?.string);
+            const outputs = view.get("conversationOutputs").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), outputs.len);
+            const output = outputs[0].object;
+            try std.testing.expectEqualStrings("image", output.get("generated").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&id_storage, "{d}", .{generated_by}), output.get("runId").?.string);
+            try std.testing.expect(std.mem.startsWith(u8, output.get("displayPath").?.string, "generated-images/"));
+            try std.testing.expect(!output.get("redacted").?.bool);
+            return std.testing.allocator.dupe(u8, output.get("fileReferenceId").?.string);
+        }
+
+        /// The entry's reference reads the saved file through the Host.
+        fn preview(runtime: *image_product.control_api.Runtime, task_page: u64, run_id: u64, id: []const u8) !void {
+            const Capture = struct {
+                calls: usize = 0,
+                state: image_product.control_api.FilePreviewState = .failed,
+                image_id: u64 = 0,
+                fn receive(context: *anyopaque, result: image_product.control_api.FilePreviewResult) void {
+                    const self: *@This() = @ptrCast(@alignCast(context));
+                    self.calls += 1;
+                    self.state = result.state;
+                    if (result.media) |image| self.image_id = image.id;
+                }
+            };
+            var capture: Capture = .{};
+            switch (runtime.beginFilePreview(91, .{ .reference = .{ .task_id = task_page, .run_id = run_id, .id = id } })) {
+                .queued => {},
+                .immediate => return error.TestUnexpectedResult,
+            }
+            for (0..5000) |_| {
+                runtime.drainFilePreviewCompletions(.{ .context = &capture, .complete_fn = Capture.receive });
+                if (capture.calls != 0) break;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            try std.testing.expectEqual(@as(usize, 1), capture.calls);
+            try std.testing.expectEqual(image_product.control_api.FilePreviewState.ready, capture.state);
+            try std.testing.expect(runtime.releaseFilePreview(capture.image_id));
+        }
+    };
+    {
+        const reference = try Listed.reference(&control, task_id, first_id, second_id);
+        defer std.testing.allocator.free(reference);
+        try Listed.preview(&control, task_id, first_id, reference);
+    }
+
+    // Reopened from its real history, nothing restored or re-executed, the list is the same.
+    control.setImageRunPreparation(null);
+    coordinator.shutdown();
+    coordinator.drain();
+    coordinator_live = false;
+    control.stopCustomProviders();
+    control.shutdownExecutor();
+    try control.drainAgentEvents();
+    control.deinit();
+    control_live = false;
+    const restored = (try history.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(restored);
+    typed_history.fixture_restore = restored;
+    control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, execution.runtimePort(), limits, configuration);
+    control_live = true;
+    try control.startCustomProviders(h.root, effects.vault());
+    try std.testing.expect(!control.testTask(task_id).?.runtime.hasAttachedSession());
+    const reference = try Listed.reference(&control, task_id, first_id, second_id);
+    defer std.testing.allocator.free(reference);
+    try Listed.preview(&control, task_id, first_id, reference);
+    try std.testing.expect(execution.currentProcess() != null);
+}
+
 fn notifyVideoTest(context: ?*anyopaque) agent.EventReadyNotification {
     const wake: *std.Io.Event = @ptrCast(@alignCast(context.?));
     wake.set(std.testing.io);

@@ -3370,6 +3370,76 @@ test("inline reply files precede the lightweight all-outputs link and reply meta
   assert.equal(metadata.querySelector(".message-info-copy"), null);
 });
 
+test("a reply whose only outputs are generated media links the Host's list, and one the list does not name does not", () => {
+  const picture = (id, presentationOrder) => ({
+    id,
+    title: "",
+    displayPath: `generated-images/${id}.png`,
+    generatedImage: true,
+    presentationAnchor: { afterOutputCount: 1, presentationOrder },
+  });
+  const media = (reference) => ({
+    outputs: [],
+    tools: [technicalTool({ name: "GenerateImage", fileRefs: [reference] })],
+  });
+  const sky = picture("sky", "1");
+  const sea = picture("sea", "2");
+  const first = run({ id: "1", ...media(sky) });
+  const second = run({ id: "2", ...media(sea) });
+  const generated = (runId, reference) => ({
+    generated: "image",
+    runId,
+    fileReferenceId: reference.id,
+    displayPath: reference.displayPath,
+    redacted: false,
+  });
+  const options = { outputsEnabled: true, onShowOutputs() {} };
+  const view = render(
+    taskContentElement(
+      task({
+        runs: [first, second],
+        conversationOutputs: [
+          generated(first.id, sky),
+          generated(second.id, sea),
+        ],
+      }),
+      "1",
+      options,
+    ),
+  );
+  const links = () =>
+    Array.from(
+      view.container.querySelectorAll(".run-outputs-link"),
+      (link) => link.closest("[data-run-id]")?.dataset.runId,
+    );
+  assert.deepEqual(links(), ["1", "2"]);
+  assert.equal(
+    view.container.querySelector(".run-outputs-link").textContent,
+    "View all outputs (2)",
+  );
+  // A later delivery of the same path stands for it in the Host's list.
+  const delivered = {
+    id: "0b".repeat(16),
+    displayPath: sky.displayPath,
+    sizeBytes: "16",
+    redacted: false,
+  };
+  view.rerender(
+    taskContentElement(
+      task({
+        runs: [first, { ...second, outputs: [delivered] }],
+        conversationOutputs: [
+          generated(second.id, sea),
+          { ...delivered, runId: second.id },
+        ],
+      }),
+      "2",
+      options,
+    ),
+  );
+  assert.deepEqual(links(), ["2"]);
+});
+
 test("failed runs without a response show recorded finish time and model below the notice", () => {
   const finishedAt = Date.UTC(2026, 8, 11, 10, 25);
   const failed = {
@@ -6808,6 +6878,46 @@ test("Markdown preview renders documents, switches to source, and preserves mode
   assert.ok(screen.getByRole("heading", { name: "Updated" }));
 });
 
+test("CSV opens as a table with a source view, while incomplete or invalid data stays in source", () => {
+  const content = 'City,Sales\n"Shanghai, CN",12\n';
+  const preview = {
+    state: "ready",
+    content,
+    redacted: false,
+    truncated: false,
+  };
+  const element = (values = {}) =>
+    filePreviewElement({
+      selected: { id: "sales", displayPath: "sales.csv", title: "sales.csv" },
+      phase: "settled",
+      preview: { ...preview, ...values },
+    });
+  const view = render(element());
+  const table = screen.getByRole("table");
+  assert.ok(within(table).getByRole("cell", { name: "Shanghai, CN" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Source" }));
+  assert.equal(screen.queryByRole("table"), null);
+  assert.equal(
+    document.querySelector(".task-panel-code-source code").textContent,
+    content,
+  );
+  fireEvent.click(screen.getByRole("tab", { name: "Preview" }));
+  assert.ok(screen.getByRole("table"));
+  for (const values of [
+    { truncated: true },
+    { redacted: true },
+    { content: 'City,Sales\n"unfinished,12' },
+  ]) {
+    view.rerender(element(values));
+    assert.equal(screen.queryByRole("table"), null);
+    assert.equal(screen.queryByRole("tablist"), null);
+    assert.equal(
+      document.querySelector(".task-panel-code-source code").textContent,
+      values.content ?? content,
+    );
+  }
+});
+
 test("HTML and scripts appear only as inert source in the task panel", async () => {
   for (const path of ["notes.txt", "script.js", "page.html", "page.HTM"]) {
     const content =
@@ -9105,7 +9215,118 @@ test("App opens unreferenced workspace files in preview tabs and revokes them wi
   assert.equal(screen.queryByRole("treeitem"), null);
 });
 
-test("the conversation outputs link opens a persistent output tab beside file previews and the internal tree", async (ctx) => {
+test("reply cards open workspace results directly and reuse the same tabs as the delivery list", async (ctx) => {
+  const outputs = ["results/notes.md", "results/report.docx"].map(
+    (displayPath, index) => ({
+      id: (index === 0 ? "01" : "02").repeat(16),
+      displayPath,
+      redacted: false,
+      sizeBytes: "42",
+    }),
+  );
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    { outputs },
+    {
+      "files.describe": async (target) => ({
+        state: "ready",
+        file: {
+          kind: "file",
+          sizeBytes: "42",
+          previewable: target.outputId === outputs[0].id,
+        },
+      }),
+    },
+  );
+  const task = fixture.snapshot.tasks[0];
+  fixture.snapshot.capabilities.typedOutputs = true;
+  task.conversationOutputs = outputs.map((output) => ({
+    ...output,
+    runId: task.runs[0].id,
+  }));
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  const notes = await screen.findByRole("button", {
+    name: "Preview notes.md, 42 B",
+  });
+  const report = screen.getByRole("button", {
+    name: "Preview report.docx, 42 B",
+  });
+  assertTaskPanelShellHidden();
+  assert.equal(fixture.previews.length, 0);
+  await user.click(notes);
+  const panel = within(document.getElementById("task-panel"));
+  assert.ok(panel.getByRole("tab", { name: "notes.md", selected: true }));
+  assert.ok(!panel.queryByRole("tab", { name: "Delivered files" }));
+  assert.deepEqual(
+    fixture.previews[0].target,
+    workspaceTarget("results/notes.md"),
+  );
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "# Results",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  assert.ok(panel.getByRole("heading", { name: "Results" }));
+  await user.click(panel.getByRole("tab", { name: "Source" }));
+  assert.ok(!panel.queryByRole("heading", { name: "Results" }));
+  await user.click(notes);
+  assert.ok(panel.getByRole("tab", { name: "Preview", selected: true }));
+  assert.ok(panel.getByRole("heading", { name: "Results" }));
+  assert.equal(fixture.previews.length, 1);
+
+  await user.click(report);
+  assert.ok(panel.getByRole("tab", { name: "report.docx", selected: true }));
+  assert.ok(!panel.queryByRole("tab", { name: "Delivered files" }));
+  assert.deepEqual(
+    fixture.previews[1].target,
+    workspaceTarget("results/report.docx"),
+  );
+  await act(async () =>
+    fixture.previews[1].resolve({
+      state: "unsupported",
+      content: "",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  const details = within(panel.getByRole("tabpanel", { name: "report.docx" }));
+  assert.ok(details.getByText("report.docx"));
+  assert.ok(details.getByText("This file cannot be previewed"));
+  await user.click(details.getByRole("button", { name: "More file actions" }));
+  const menu = await screen.findByRole("menu", { name: "File actions" });
+  assert.ok(within(menu).getByRole("menuitem", { name: "Open folder" }));
+  await user.keyboard("{Escape}");
+  await user.click(
+    screen.getByRole("button", { name: "View all outputs (2)" }),
+  );
+  await user.click(await panel.findByRole("button", { name: "report.docx" }));
+  assert.ok(panel.getByRole("tab", { name: "report.docx", selected: true }));
+  assert.ok(panel.getByText("This file cannot be previewed"));
+  assert.equal(fixture.previews.length, 2);
+
+  fixture.snapshot.workspaces[0].authorization = "unavailable";
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.ok(!panel.queryByRole("tab", { name: "report.docx" })),
+  );
+  assert.ok(!panel.queryByRole("tab", { name: "notes.md" }));
+  assert.ok(screen.getByRole("group", { name: "report.docx, 42 B" }));
+});
+
+function assertOutputsWithoutTabs(panel) {
+  assert.ok(panel.getByRole("searchbox", { name: "Search files" }));
+  assert.ok(!panel.queryByRole("tablist", { hidden: true }));
+  assert.ok(!panel.queryByRole("tab", { hidden: true }));
+  assert.ok(!panel.queryByRole("button", { name: "Close Delivered files" }));
+}
+
+test("the conversation outputs link shows the file list without tabs until a preview opens", async (ctx) => {
   let listings = 0;
   const fixture = await renderAppFixture(
     ctx,
@@ -9146,13 +9367,13 @@ test("the conversation outputs link opens a persistent output tab beside file pr
     null,
   );
   fireEvent.click(screen.getByRole("button", { name: "View all outputs (1)" }));
-  assert.ok(screen.getByRole("tab", { name: "Delivered files" }));
+  const panel = within(document.getElementById("task-panel"));
+  assertOutputsWithoutTabs(panel);
   assert.equal(listings, 0);
-  fireEvent.click(
-    await within(document.querySelector("#task-panel")).findByRole("button", {
-      name: "report.txt",
-    }),
-  );
+  fireEvent.click(panel.getByRole("button", { name: "Show file tree" }));
+  await panel.findByRole("treeitem", { name: "source.md" });
+  assert.equal(listings, 1);
+  fireEvent.click(await panel.findByRole("button", { name: "report.txt" }));
   await act(async () =>
     fixture.previews[0].resolve({
       state: "ready",
@@ -9161,27 +9382,99 @@ test("the conversation outputs link opens a persistent output tab beside file pr
       redacted: false,
     }),
   );
-  assert.equal(
-    screen
-      .getByRole("tab", { name: "report.txt" })
-      .getAttribute("aria-selected"),
-    "true",
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
-  await screen.findByRole("treeitem", { name: "source.md" });
-  assert.equal(listings, 1);
-  fireEvent.click(screen.getByRole("tab", { name: "Delivered files" }));
-  assert.equal(screen.queryByText("Delivered report"), null);
-  fireEvent.click(screen.getByRole("tab", { name: "report.txt" }));
-  assert.ok(screen.getByText("Delivered report"));
+  const tabs = within(panel.getByRole("tablist", { name: "Open items" }));
+  assert.ok(tabs.getByRole("tab", { name: "report.txt", selected: true }));
+  const back = tabs.getByRole("tab", {
+    name: "Delivered files",
+    selected: false,
+  });
+  assert.equal(back.getAttribute("aria-label"), "Delivered files");
+  assert.equal(back.textContent.trim(), "");
+  assert.ok(back.querySelector("svg"));
+  assert.ok(!tabs.queryByRole("button", { name: "Close Delivered files" }));
+  fireEvent.click(back);
+  assert.ok(tabs.getByRole("tab", { name: "Delivered files", selected: true }));
+  assert.ok(panel.getByRole("searchbox", { name: "Search files" }));
+  assert.ok(!panel.queryByText("Delivered report"));
+  fireEvent.click(tabs.getByRole("tab", { name: "report.txt" }));
+  assert.ok(panel.getByText("Delivered report"));
   assert.equal(fixture.previews.length, 1);
-  fireEvent.click(screen.getByRole("button", { name: "Close report.txt" }));
-  assert.equal(
-    screen
-      .getByRole("tab", { name: "Delivered files" })
-      .getAttribute("aria-selected"),
-    "true",
+  fireEvent.click(tabs.getByRole("button", { name: "Close report.txt" }));
+  assertOutputsWithoutTabs(panel);
+  assert.ok(await panel.findByRole("button", { name: "report.txt" }));
+});
+
+test("the Delivered files tab restores filters after opening a file from the default side panel", async (ctx) => {
+  const outputs = ["Report.csv", "Notes.md", "Report.md"].map(
+    (displayPath, index) => ({
+      id: String(index + 1).padStart(32, "0"),
+      displayPath,
+      sizeBytes: "42",
+      redacted: false,
+    }),
   );
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    { outputs },
+    {
+      "files.describe": async () => ({
+        state: "ready",
+        file: { kind: "file", sizeBytes: "42", previewable: true },
+      }),
+    },
+  );
+  const task = fixture.snapshot.tasks[0];
+  fixture.snapshot.capabilities.typedOutputs = true;
+  task.conversationOutputs = outputs.map((output) => ({
+    ...output,
+    runId: task.runs[0].id,
+  }));
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  assert.ok(
+    await screen.findByRole("button", { name: "View all outputs (3)" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Open side panel" }));
+  const panel = within(document.getElementById("task-panel"));
+  assertOutputsWithoutTabs(panel);
+  const search = () => panel.getByRole("searchbox", { name: "Search files" });
+  await user.click(panel.getByRole("button", { name: "Documents" }));
+  await user.type(search(), "report");
+  await user.click(await panel.findByRole("button", { name: "Report.md" }));
+  assert.ok(panel.getByRole("tab", { name: "Report.md", selected: true }));
+  assert.deepEqual(fixture.previews[0].target, workspaceTarget("Report.md"));
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "# Report",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  await user.click(panel.getByRole("tab", { name: "Delivered files" }));
+  assert.equal(search().value, "report");
+  assert.ok(panel.getByRole("button", { name: "Documents", pressed: true }));
+  assert.ok(await panel.findByRole("button", { name: "Report.md" }));
+  assert.ok(!panel.queryByRole("button", { name: "Notes.md" }));
+  assert.ok(!panel.queryByRole("button", { name: "Report.csv" }));
+  // A pointer-opened menu may still have focus on the trigger when Escape arrives.
+  const more = panel.getByRole("button", { name: "More file actions" });
+  await user.click(more);
+  await screen.findByRole("menu", { name: "File actions" });
+  fireEvent.keyDown(more, { key: "Escape" });
+  await waitFor(() => assert.equal(screen.queryByRole("menu"), null));
+  assert.equal(
+    document.getElementById("task-panel").getAttribute("aria-hidden"),
+    "false",
+  );
+  assert.equal(search().value, "report");
+  await user.click(search());
+  await user.keyboard("{Escape}");
+  assert.equal(search().value, "");
+  assert.ok(panel.getByRole("button", { name: "Notes.md" }));
+  assert.ok(!panel.queryByRole("button", { name: "Report.csv" }));
 });
 
 test("App opens conversation Markdown file links through Workspace authority", async (ctx) => {
@@ -12525,12 +12818,53 @@ function previewImageFixture(data) {
 const generatedPng =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8k8AAAAASUVORK5CYII=";
 
-test("generated MP4 renders a bare player on approach and releases it offscreen", async () => {
+function mockVideoPlayback(ctx) {
+  const media = window.HTMLMediaElement.prototype;
+  ctx.mock.method(window.HTMLCanvasElement.prototype, "getContext", () => ({
+    drawImage() {},
+  }));
+  return {
+    pause: ctx.mock.method(media, "pause", () => {}),
+    play: ctx.mock.method(media, "play", async () => {}),
+  };
+}
+
+function loadVideoFrame(video, width = 1280, height = 720) {
+  Object.defineProperties(video, {
+    videoWidth: { value: width },
+    videoHeight: { value: height },
+  });
+  fireEvent.loadedData(video);
+}
+
+function videoPreviewResult(ctx, id) {
+  let valid = true;
+  const listeners = new Set();
+  return {
+    state: "ready",
+    content: "",
+    truncated: false,
+    redacted: false,
+    video: {
+      src: `blob:${id}`,
+      valid: () => valid,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispose: () => {
+        valid = false;
+        for (const listener of listeners) listener();
+      },
+    },
+    release: ctx.mock.fn(),
+  };
+}
+
+test("a generated MP4 loads on approach and pauses and releases offscreen or on revocation", async (ctx) => {
   const originalObserver = globalThis.IntersectionObserver;
-  const originalPause = window.HTMLMediaElement.prototype.pause;
+  const { pause, play } = mockVideoPlayback(ctx);
   let visible;
-  let released = 0;
-  let paused = 0;
   const loads = [];
   globalThis.IntersectionObserver = class {
     constructor(callback) {
@@ -12539,68 +12873,418 @@ test("generated MP4 renders a bare player on approach and releases it offscreen"
     observe() {}
     disconnect() {}
   };
-  window.HTMLMediaElement.prototype.pause = () => {
-    paused++;
-  };
   try {
-    const referenceId = "file-17-1-1-1";
+    const target = {
+      kind: "reference",
+      taskId: "17",
+      runId: "23",
+      fileReferenceId: "file-17-1-1-1",
+    };
     const view = render(
       localizedView(
         createElement(ReplyVideo, {
-          target: {
-            kind: "reference",
-            taskId: "17",
-            runId: "23",
-            fileReferenceId: referenceId,
-          },
+          target,
           displayPath: "generated-videos/clip.mp4",
-          load: async (...args) => {
-            loads.push(args);
-            return {
-              state: "ready",
-              content: "",
-              truncated: false,
-              redacted: false,
-              video: {
-                src: "blob:preview",
-                valid: () => true,
-                subscribe: () => () => {},
-              },
-              release: () => {
-                released++;
-              },
-            };
+          load: async (requested, { signal }) => {
+            const result = videoPreviewResult(ctx, `clip-${loads.length}`);
+            loads.push({ requested, signal, result });
+            return result;
           },
         }),
       ),
     );
     assert.equal(loads.length, 0);
-    assert.equal(view.container.querySelector("button"), null);
+    assert.equal(view.container.querySelector("video"), null);
     await act(async () => visible(true));
-    assert.deepEqual(loads[0][0], {
-      kind: "reference",
-      taskId: "17",
-      runId: "23",
-      fileReferenceId: referenceId,
-    });
+    assert.deepEqual(loads[0].requested, target);
     const video = view.container.querySelector("video");
-    assert.ok(video.controls && !video.autoplay && video.hidden);
-    fireEvent.loadedData(video);
+    assert.ok(!video.controls && !video.autoplay && video.hidden);
+    const opener = () =>
+      view.container.querySelector("button.reply-video-open");
+    if (opener()) fireEvent.click(opener());
+    assert.equal(screen.queryByRole("dialog"), null);
+    loadVideoFrame(video);
     assert.equal(video.hidden, false);
+    assert.equal(opener().disabled, false);
+    assert.equal(view.container.querySelector(".reply-image-choice"), null);
+    assert.equal(play.mock.callCount(), 0);
     await act(async () => visible(false));
     assert.equal(view.container.querySelector("video"), null);
-    assert.equal(released, 1);
-    assert.equal(paused, 1);
-    assert.equal(loads[0][1].signal.aborted, true);
+    assert.equal(loads[0].result.release.mock.callCount(), 1);
+    assert.ok(pause.mock.calls.some((call) => call.this === video));
+    assert.equal(loads[0].signal.aborted, true);
     await act(async () => visible(true));
     assert.equal(loads.length, 2);
+    const restored = view.container.querySelector("video");
+    loadVideoFrame(restored);
+    await userEvent.setup({ document }).click(opener());
+    const dialog = screen.getByRole("dialog", { name: "clip.mp4" });
+    const player = dialog.querySelector("video[controls]");
+    assert.equal(player?.src, restored.src);
+    await act(async () => loads[1].result.video.dispose());
+    assert.equal(view.container.querySelector("video"), null);
+    assert.equal(dialog.querySelector("video"), null);
+    assert.ok(pause.mock.calls.some((call) => call.this === restored));
+    assert.ok(pause.mock.calls.some((call) => call.this === player));
+    view.unmount();
+    assert.equal(loads[1].result.release.mock.callCount(), 1);
   } finally {
     cleanup();
-    window.HTMLMediaElement.prototype.pause = originalPause;
     if (originalObserver === undefined) delete globalThis.IntersectionObserver;
     else globalThis.IntersectionObserver = originalObserver;
   }
 });
+
+async function renderVideoReply(ctx, names, outputs = []) {
+  const playback = mockVideoPlayback(ctx);
+  const requests = [];
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {
+      outputs,
+      tools: names.map((name, index) =>
+        technicalTool({
+          id: `video-tool-${name}`,
+          order: String(index + 1),
+          name: "GenerateVideo",
+          fileRefs: [
+            {
+              id: `video-${name}`,
+              title: "",
+              displayPath: `generated-videos/${name}.mp4`,
+              generatedVideo: true,
+              presentationAnchor: {
+                afterOutputCount: 0,
+                presentationOrder: String(index + 1),
+              },
+            },
+          ],
+        }),
+      ),
+    },
+    {
+      "files.preview": async (target, options) => {
+        const id = target.fileReferenceId ?? target.outputId;
+        const result = videoPreviewResult(
+          ctx,
+          options.priority === "prefetch" ? `cover-${id}` : id,
+        );
+        requests.push({ target, options, result });
+        return result;
+      },
+      "files.describe": async () => ({
+        state: "ready",
+        file: { kind: "video", sizeBytes: "1546" },
+      }),
+    },
+  );
+  // The Host lists each generated video once, as the delivery when there is one.
+  const task = fixture.snapshot.tasks[0];
+  const runId = task.runs[0].id;
+  const delivered = new Set(outputs.map((output) => output.displayPath));
+  task.conversationOutputs = [
+    ...names
+      .filter((name) => !delivered.has(`generated-videos/${name}.mp4`))
+      .map((name) => ({
+        generated: "video",
+        runId,
+        fileReferenceId: `video-${name}`,
+        displayPath: `generated-videos/${name}.mp4`,
+        redacted: false,
+      })),
+    ...outputs.map((output) => ({ ...output, runId })),
+  ];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const panel = document.querySelector(".app-window");
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  const reply = document.querySelector(".task-stage");
+  async function loadCover(name, width = 1280, height = 720) {
+    const button = await within(reply).findByRole("button", {
+      name: `Preview generated-videos/${name}.mp4`,
+    });
+    await waitFor(() =>
+      assert.equal(
+        button.querySelector("video")?.src,
+        `blob:cover-video-${name}`,
+      ),
+    );
+    const video = button.querySelector("video");
+    assert.ok(video.muted && !video.controls && !video.autoplay);
+    const request = requests.find(
+      ({ result }) => result.video.src === video.src,
+    );
+    assert.deepEqual(request.target, referenceTarget(`video-${name}`));
+    assert.equal(request.options.priority, "prefetch");
+    loadVideoFrame(video, width, height);
+    await waitFor(() =>
+      assert.equal(request.result.release.mock.callCount(), 1),
+    );
+    assert.ok(!button.querySelector("video"));
+    const frame = button.querySelector("canvas");
+    assert.ok(
+      frame && Math.abs(frame.width / frame.height - width / height) < 0.02,
+    );
+    assert.equal(button.disabled, false);
+    return button;
+  }
+  return {
+    requests,
+    panel,
+    reply,
+    loadCover,
+    ...playback,
+    user: userEvent.setup({ document }),
+  };
+}
+
+test("consecutive generated videos release their covers and play only the selection in the lightbox", async (ctx) => {
+  const { requests, panel, reply, loadCover, user, pause, play } =
+    await renderVideoReply(ctx, ["wave", "lake"]);
+  const wave = await loadCover("wave");
+  const lake = await loadCover("lake", 720, 1280);
+  const strip = wave.closest(".reply-video-group.reply-video-strip");
+  assert.ok(strip);
+  assert.deepEqual(
+    Array.from(strip.querySelectorAll("button.reply-video-open"), (button) =>
+      button.getAttribute("aria-label"),
+    ),
+    ["Preview generated-videos/wave.mp4", "Preview generated-videos/lake.mp4"],
+  );
+  assert.ok(!reply.querySelector(".reply-image-choice"));
+  assert.equal(requests.length, 2);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  assert.equal(play.mock.callCount(), 0);
+
+  async function playing(name, selected) {
+    const dialog = await screen.findByRole("dialog", { name: `${name}.mp4` });
+    assert.ok(dialog.matches(".media-lightbox"));
+    const buttons = Array.from(
+      dialog.querySelectorAll("button.reply-image-choice"),
+    );
+    assert.deepEqual(
+      buttons.map((button) => button.getAttribute("aria-pressed")),
+      [String(selected === 0), String(selected === 1)],
+    );
+    assert.ok(buttons.every((button) => button.querySelector("canvas")));
+    const player = await waitFor(() => {
+      const video = dialog.querySelector("video[controls]");
+      assert.equal(video?.src, `blob:video-${name}`);
+      assert.ok(play.mock.calls.some((call) => call.this === video));
+      return video;
+    });
+    const request = requests.at(-1);
+    assert.deepEqual(request.target, referenceTarget(`video-${name}`));
+    assert.equal(request.options.priority, "interactive");
+    assert.equal(request.result.release.mock.callCount(), 0);
+    assert.equal(panel.dataset.rightPanelOpen, "false");
+    return { buttons, player, request };
+  }
+  async function stopped({ player, request }) {
+    await waitFor(() =>
+      assert.equal(request.result.release.mock.callCount(), 1),
+    );
+    assert.ok(pause.mock.calls.some((call) => call.this === player));
+    assert.equal(request.options.signal.aborted, true);
+  }
+
+  await user.click(lake);
+  const first = await playing("lake", 1);
+  assert.equal(requests.length, 3);
+  await user.click(first.buttons[0]);
+  const second = await playing("wave", 0);
+  assert.equal(requests.length, 4);
+  await stopped(first);
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === wave));
+  await stopped(second);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(!reply.querySelector(".reply-image-choice"));
+  assert.equal(requests.length, 4);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("a generated video row fits the first four and lets the keyboard open the fifth", async (ctx) => {
+  const names = ["wave", "lake", "river", "rain", "sea"];
+  const { requests, panel, loadCover, user, play } = await renderVideoReply(
+    ctx,
+    names,
+  );
+  await waitFor(() => assert.ok(requests.length > 0));
+  assert.ok(requests.length < names.length, "cover loading starts in batches");
+  const covers = [];
+  const widths = [600, 300, 400, 300, 900];
+  for (const [index, name] of names.entries())
+    covers.push(await loadCover(name, widths[index], 400));
+  const strip = covers[0].closest(".reply-video-group.reply-video-strip");
+  assert.ok(strip);
+  assert.equal(strip.querySelectorAll("button.reply-video-open").length, 5);
+  assert.equal(strip.style.getPropertyValue("--strip-ratios"), "4");
+  assert.equal(strip.style.getPropertyValue("--strip-spaces"), "3");
+  assert.equal(strip.querySelectorAll("canvas").length, 5);
+  covers[0].focus();
+  await user.keyboard("{ArrowRight}");
+  assert.ok(document.activeElement === covers[1]);
+  await user.keyboard("{End}");
+  assert.ok(document.activeElement === covers[4]);
+  await user.keyboard("{ArrowLeft}");
+  assert.ok(document.activeElement === covers[3]);
+  await user.keyboard("{Home}");
+  assert.ok(document.activeElement === covers[0]);
+  assert.equal(requests.length, 5);
+  assert.equal(play.mock.callCount(), 0);
+  await user.keyboard("{End}{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: "sea.mp4" });
+  await waitFor(() =>
+    assert.equal(
+      dialog.querySelector("video[controls]")?.src,
+      "blob:video-sea",
+    ),
+  );
+  assert.equal(requests.length, 6);
+  assert.deepEqual(requests[5].target, referenceTarget("video-sea"));
+  assert.equal(requests[5].options.priority, "interactive");
+  assert.ok(
+    play.mock.calls.some(
+      (call) => call.this === dialog.querySelector("video[controls]"),
+    ),
+  );
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === covers[4]));
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("a generated video can play while earlier covers are still loading", async (ctx) => {
+  const { reply, user, requests, panel } = await renderVideoReply(ctx, [
+    "wave",
+    "lake",
+    "river",
+    "rain",
+    "sea",
+  ]);
+  const buttons = reply.querySelectorAll(
+    ".reply-video-strip .reply-video-open",
+  );
+  assert.equal(buttons.length, 5);
+  buttons[0].focus();
+  await user.keyboard("{End}");
+  assert.ok(document.activeElement === buttons[4]);
+  assert.ok(!buttons[4].querySelector("canvas"));
+  await user.keyboard("{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: "sea.mp4" });
+  const player = await waitFor(() => {
+    const video = dialog.querySelector("video[controls]");
+    assert.equal(video?.src, "blob:video-sea");
+    return video;
+  });
+  loadVideoFrame(player, 720, 1280);
+  await waitFor(() => assert.ok(buttons[4].querySelector("canvas")));
+  assert.equal(
+    requests.filter((r) => r.target.fileReferenceId === "video-sea").length,
+    1,
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === buttons[4]));
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("the side panel lists the Host's generated videos as outputs and keeps its preview when the lightbox opens", async (ctx) => {
+  const { requests, panel, loadCover, user } = await renderVideoReply(ctx, [
+    "wave",
+    "lake",
+  ]);
+  const wave = await loadCover("wave");
+  await loadCover("lake");
+  await user.click(screen.getByRole("button", { name: "Open side panel" }));
+  const sidebar = within(document.querySelector("#task-panel"));
+  assert.equal(
+    sidebar.queryByRole("heading", { name: "Generated videos" }),
+    null,
+  );
+  const list = document.querySelector("#task-panel .run-outputs-list");
+  assert.deepEqual(
+    Array.from(
+      list.querySelectorAll("button.run-output-file .run-output-name"),
+      (name) => name.textContent,
+    ),
+    ["wave.mp4", "lake.mp4"],
+  );
+  assert.match(
+    sidebar.getByRole("heading", { level: 3, name: /All files/ }).textContent,
+    /2$/,
+  );
+  await user.type(
+    sidebar.getByRole("searchbox", { name: "Search files" }),
+    "Lake",
+  );
+  assert.ok(!sidebar.queryByRole("button", { name: "wave.mp4" }));
+  await user.click(sidebar.getByRole("button", { name: "lake.mp4" }));
+  assert.deepEqual(requests.at(-1).target, referenceTarget("video-lake"));
+  const tab = sidebar.getByRole("tab", { name: /lake\.mp4/, selected: true });
+  const player = await waitFor(() => {
+    const video = document.querySelector("#task-panel video[controls]");
+    assert.equal(video?.src, "blob:video-lake");
+    return video;
+  });
+  assert.equal(player.autoplay, false);
+  assert.equal(screen.queryByRole("dialog"), null);
+  await user.click(wave);
+  const dialog = await screen.findByRole("dialog", { name: "wave.mp4" });
+  await waitFor(() =>
+    assert.equal(
+      dialog.querySelector("video[controls]")?.src,
+      "blob:video-wave",
+    ),
+  );
+  await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.equal(tab.getAttribute("aria-selected"), "true");
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === wave));
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.ok(player.isConnected && tab.isConnected);
+  assert.equal(tab.getAttribute("aria-selected"), "true");
+});
+
+for (const entry of ["thumbnail", "filename"]) {
+  test(`a delivered generated video appears once and keeps its output identity on ${entry} click and refresh`, async (ctx) => {
+    const output = {
+      id: "01".repeat(16),
+      displayPath: "generated-videos/wave.mp4",
+      sizeBytes: "1546",
+      redacted: false,
+      open: "default_app",
+    };
+    const { requests, user } = await renderVideoReply(ctx, ["wave"], [output]);
+    await user.click(screen.getByRole("button", { name: "Open side panel" }));
+    const sidebar = within(document.querySelector("#task-panel"));
+    assert.equal(
+      sidebar.queryByRole("heading", { name: "Generated videos" }),
+      null,
+    );
+    const name =
+      entry === "thumbnail" ? `Preview ${output.displayPath}` : "wave.mp4";
+    await user.click(await sidebar.findByRole("button", { name }));
+    assert.ok(sidebar.getByRole("tab", { name: /wave\.mp4/, selected: true }));
+    const target = {
+      kind: "output",
+      taskId: "3",
+      runId: "7",
+      outputId: output.id,
+    };
+    assert.deepEqual(requests.at(-1).target, target);
+    const player = document.querySelector("#task-panel video[controls]");
+    assert.equal(player?.src, `blob:${output.id}`);
+    assert.equal(player.autoplay, false);
+    const before = requests.length;
+    await user.click(sidebar.getByRole("button", { name: "Refresh" }));
+    assert.ok(requests.length > before);
+    assert.deepEqual(requests.at(-1).target, target);
+  });
+}
 
 test("a reply shows each of its files once, before what supplements it, and repeats none in Execution details", async () => {
   const reference = {
@@ -12644,14 +13328,29 @@ test("a reply shows each of its files once, before what supplements it, and repe
           },
         ],
       }),
+      technicalTool({
+        id: "next-video-tool",
+        order: "3",
+        name: "GenerateVideo",
+        fileRefs: [
+          {
+            ...reference,
+            id: "next-video",
+            displayPath: "generated-videos/next.mp4",
+            presentationAnchor: { afterOutputCount: 0, presentationOrder: "3" },
+          },
+        ],
+      }),
     ],
     outputs: [duplicate, other],
   });
   const html = renderTaskContent(task({ runs: [completed] }), "en-US", props);
   const content = document.createElement("div");
   content.innerHTML = html;
-  const player = content.querySelector(".reply-video");
+  // The intervening picture separates the two videos into distinct previews.
+  const [player, nextPlayer] = content.querySelectorAll(".reply-video");
   assert.ok(player?.closest('[data-reading-id="9:video:video-ref"]'));
+  assert.ok(nextPlayer?.closest('[data-reading-id="9:video:next-video"]'));
   const response = content.querySelector('[data-output-disposition="final"]');
   const picture = content.querySelector(".reply-image");
   const footers = content.querySelectorAll(
@@ -12665,10 +13364,15 @@ test("a reply shows each of its files once, before what supplements it, and repe
   assert.ok(
     player.compareDocumentPosition(picture) & Node.DOCUMENT_POSITION_FOLLOWING,
   );
+  assert.ok(
+    picture.compareDocumentPosition(nextPlayer) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
   const files = content.querySelector(".run-files");
   assert.ok(files?.closest('[data-reading-id="9:files"]'));
   assert.ok(
-    picture.compareDocumentPosition(files) & Node.DOCUMENT_POSITION_FOLLOWING,
+    nextPlayer.compareDocumentPosition(files) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
   );
   assert.ok(
     files.compareDocumentPosition(footers[0]) &
@@ -12751,59 +13455,64 @@ function imageTarget(fileReferenceId) {
   return { kind: "reference", taskId: "17", runId: "23", fileReferenceId };
 }
 
-async function replyImageGesture(ctx) {
-  const { previews } = await renderAppFixture(ctx, 1440, {
+function imagePreviewResult(ctx) {
+  return {
+    state: "ready",
+    image: previewImageFixture(generatedPng),
+    content: "",
+    truncated: false,
+    redacted: false,
+    release: ctx.mock.fn(),
+  };
+}
+
+async function replyImageGesture(ctx, names = ["scene"]) {
+  const fixture = await renderAppFixture(ctx, 1440, {
+    outputs: [],
     tools: [
       technicalTool({
         name: "GenerateImage",
-        fileRefs: [
-          {
-            id: "generated-image",
-            title: "",
-            displayPath: "generated-images/scene.png",
-            generatedImage: true,
-            presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
+        fileRefs: names.map((name, index) => ({
+          id: `generated-${name}`,
+          title: "",
+          displayPath: `generated-images/${name}.png`,
+          generatedImage: true,
+          presentationAnchor: {
+            afterOutputCount: 0,
+            presentationOrder: String(index + 1),
           },
-        ],
+        })),
       }),
     ],
   });
+  const { previews } = fixture;
+  const task = fixture.snapshot.tasks[0];
+  task.conversationOutputs = names.map((name) => ({
+    generated: "image",
+    runId: task.runs[0].id,
+    fileReferenceId: `generated-${name}`,
+    displayPath: `generated-images/${name}.png`,
+    redacted: false,
+  }));
+  await publishAppFixture(fixture);
   await selectRecentTask(/First task/);
   const reply = await screen.findByRole("button", {
-    name: "Preview generated-images/scene.png",
+    name: `Preview generated-images/${names[0]}.png`,
   });
   const panel = document.querySelector(".app-window");
   assert.equal(panel.dataset.rightPanelOpen, "false");
-  ctx.mock.timers.enable({ apis: ["setTimeout"] });
   return {
     reply,
     panel,
     previews,
     requests: () =>
       previews.filter((request) => request.options.priority === "interactive"),
-    tick: (ms) => act(() => ctx.mock.timers.tick(ms)),
-    click: (detail, target = reply) =>
-      fireEvent.click(target, { detail, clientX: 768, clientY: 347 }),
   };
 }
 
-test("reply image single click opens the panel only after 300 ms", async (ctx) => {
-  const { click, tick, panel, requests } = await replyImageGesture(ctx);
-  click(1);
-  tick(299);
-  assert.equal(panel.dataset.rightPanelOpen, "false");
-  assert.equal(requests().length, 0);
-  tick(1);
-  assert.equal(panel.dataset.rightPanelOpen, "true");
-  assert.ok(screen.getByRole("tab", { name: /scene.png/ }));
-  assert.equal(requests().length, 1);
-  assert.equal(screen.queryByRole("dialog"), null);
-});
-
 for (const initiallyOpen of [false, true]) {
-  test(`reply image fast double click leaves the ${initiallyOpen ? "open" : "closed"} panel untouched and owns its original`, async (ctx) => {
-    const { reply, click, tick, panel, requests } =
-      await replyImageGesture(ctx);
+  test(`a single click opens the generated image immediately and leaves the ${initiallyOpen ? "open" : "closed"} panel untouched`, async (ctx) => {
+    const { reply, panel, requests } = await replyImageGesture(ctx);
     if (initiallyOpen)
       fireEvent.click(
         document.querySelector('button[aria-controls="task-panel"]'),
@@ -12811,58 +13520,49 @@ for (const initiallyOpen of [false, true]) {
     const selectedTab = () =>
       document.querySelector('#task-panel [role="tab"][aria-selected="true"]');
     const previous = selectedTab();
-    click(1);
-    tick(200);
-    click(2);
-    tick(300);
+    assert.equal(document.querySelector(".reply-image-choice"), null);
+    ctx.mock.timers.enable({ apis: ["setTimeout"] });
+    fireEvent.click(reply, { detail: 1 });
     const dialog = screen.getByRole("dialog", { name: "scene.png" });
     assert.ok(within(dialog).getByText("Loading preview…"));
+    assert.equal(requests().length, 1);
+    const original = requests()[0];
+    assert.deepEqual(original.target, referenceTarget("generated-scene"));
+    // The old single-click delay must not open a tab after the viewer appears.
+    act(() => ctx.mock.timers.tick(350));
+    ctx.mock.timers.reset();
     assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
     assert.equal(selectedTab(), previous);
     assert.equal(
       document.querySelector("#task-panel .task-panel-resource-view"),
       null,
     );
-    assert.equal(requests().length, 1);
-    const original = requests()[0];
-    assert.equal(original.target.fileReferenceId, "generated-image");
-    const image = previewImageFixture(generatedPng);
-    const release = ctx.mock.fn();
-    await act(async () =>
-      original.resolve({
-        state: "ready",
-        image,
-        content: "",
-        truncated: false,
-        redacted: false,
-        release,
-      }),
-    );
+    const preview = imagePreviewResult(ctx);
+    await act(async () => original.resolve(preview));
     assert.equal(
       within(dialog).getByRole("img", { name: "scene.png" }).src,
-      image.src,
+      preview.image.src,
     );
     if (initiallyOpen) {
-      await act(async () => image.dispose());
+      await act(async () => preview.image.dispose());
       assert.equal(within(dialog).queryByRole("img"), null);
       assert.ok(within(dialog).getByText("File preview failed"));
     }
-    ctx.mock.timers.reset();
     await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
     await userEvent.setup({ document }).keyboard("{Escape}");
     await waitFor(() => assert.ok(document.activeElement === reply));
     assert.equal(screen.queryByRole("dialog"), null);
     assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
     assert.equal(original.options.signal.aborted, true);
-    assert.equal(release.mock.callCount(), 1);
+    assert.equal(preview.release.mock.callCount(), 1);
     assert.equal(requests().length, 1);
   });
 }
 
 test("reply image viewer shows the Host size limit even when the thumbnail falls back to a card", async (ctx) => {
-  const { click, previews, requests, panel } = await replyImageGesture(ctx);
-  click(1);
-  click(2);
+  const { reply, previews, requests, panel } = await replyImageGesture(ctx);
+  fireEvent.click(reply, { detail: 1 });
+  assert.equal(requests().length, 1);
   const limited = {
     state: "unsupported",
     reason: "image_limit",
@@ -12882,53 +13582,322 @@ test("reply image viewer shows the Host size limit even when the thumbnail falls
   assert.equal(panel.dataset.rightPanelOpen, "false");
 });
 
-test("reply image slow double click after reflow leaves the panel open and reads a separate original", async (ctx) => {
-  const { reply, click, tick, panel, requests } = await replyImageGesture(ctx);
-  click(1);
-  tick(350);
-  assert.equal(panel.dataset.rightPanelOpen, "true");
-  assert.equal(requests().length, 1);
-  click(2, reply.closest(".reply-media"));
+test("a second click does not reload the original and Escape releases a late result", async (ctx) => {
+  const { reply, panel, requests } = await replyImageGesture(ctx);
+  fireEvent.click(reply, { detail: 1 });
   const dialog = screen.getByRole("dialog", { name: "scene.png" });
-  assert.equal(requests().length, 2);
-  assert.deepEqual(requests()[0].target, requests()[1].target);
-  ctx.mock.timers.reset();
+  assert.equal(requests().length, 1);
+  fireEvent.click(reply, { detail: 2 });
+  assert.equal(screen.getAllByRole("dialog").length, 1);
+  assert.equal(requests().length, 1);
+  assert.equal(requests()[0].options.signal.aborted, false);
   await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
   await userEvent.setup({ document }).keyboard("{Escape}");
-  // A focus check that misses is retried. Comparing the nodes in assert
-  // would format both whole DOM and React trees on every miss.
   await waitFor(() => assert.ok(document.activeElement === reply));
-  assert.equal(requests()[0].options.signal.aborted, false);
-  assert.equal(requests()[1].options.signal.aborted, true);
-  assert.equal(panel.dataset.rightPanelOpen, "true");
-  const release = ctx.mock.fn();
-  await act(async () =>
-    requests()[1].resolve({
-      state: "ready",
-      image: previewImageFixture(generatedPng),
-      content: "",
-      truncated: false,
-      redacted: false,
-      release,
-    }),
-  );
-  assert.equal(release.mock.callCount(), 1);
+  assert.equal(requests()[0].options.signal.aborted, true);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  const late = imagePreviewResult(ctx);
+  await act(async () => requests()[0].resolve(late));
+  assert.equal(late.release.mock.callCount(), 1);
 });
 
-test("Enter on a reply image opens the panel without advancing the clock", async (ctx) => {
-  const { reply, panel, requests } = await replyImageGesture(ctx);
-  reply.focus();
-  const enter = userEvent.setup({ document, delay: null }).keyboard("{Enter}");
-  // Flush Testing Library's zero-delay async wrapper without advancing time.
-  await new Promise((resolve) => setImmediate(resolve));
-  ctx.mock.timers.tick(0);
-  await enter;
-  assert.equal(panel.dataset.rightPanelOpen, "true");
+for (const [key, input] of [
+  ["Enter", "{Enter}"],
+  ["Space", " "],
+]) {
+  test(`${key} opens the generated image directly in the lightbox`, async (ctx) => {
+    const { reply, panel, requests } = await replyImageGesture(ctx);
+    reply.focus();
+    await userEvent.setup({ document }).keyboard(input);
+    assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
+    assert.equal(panel.dataset.rightPanelOpen, "false");
+    assert.equal(requests().length, 1);
+    assert.deepEqual(requests()[0].target, referenceTarget("generated-scene"));
+  });
+}
+
+for (const reduced of [false, true]) {
+  test(`generated images animate only on entry and return to the selected preview (reduced motion: ${reduced})`, async (ctx) => {
+    const { reply, requests } = await replyImageGesture(ctx, ["scene", "lake"]);
+    const lake = filePreviewOpener("generated-images/lake.png");
+    const media = window.matchMedia;
+    ctx.mock.method(window, "matchMedia", (query) =>
+      query.includes("prefers-reduced-motion")
+        ? { ...media(query), matches: reduced }
+        : media(query),
+    );
+    const bounds = HTMLElement.prototype.getBoundingClientRect;
+    ctx.mock.method(
+      HTMLElement.prototype,
+      "getBoundingClientRect",
+      function () {
+        if (this.className === "media-lightbox-stage")
+          return new window.DOMRect(10, 20, 800, 600);
+        return bounds.call(this);
+      },
+    );
+    reply.getBoundingClientRect = () => new window.DOMRect(110, 120, 400, 300);
+    lake.getBoundingClientRect = () => new window.DOMRect(530, 120, 100, 150);
+    const user = userEvent.setup({ document });
+    await user.click(reply);
+    const dialog = screen.getByRole("dialog", { name: "scene.png" });
+    const animations = [];
+    async function decode(index, width) {
+      await act(async () => requests()[index].resolve(imagePreviewResult(ctx)));
+      const img = within(dialog).getByRole("img");
+      img.decode = async () => {};
+      Object.defineProperties(img, {
+        naturalWidth: { value: width },
+        naturalHeight: { value: 600 },
+      });
+      img.closest(".media-lightbox-image").animate = (frames) => {
+        animations.push(frames);
+        return { cancel() {} };
+      };
+      await act(async () => fireEvent.load(img));
+    }
+    await decode(0, 800);
+    if (!reduced)
+      assert.equal(
+        animations[0][0].transform,
+        "translate(-100px, -50px) scale(0.5)",
+      );
+    await user.click(dialog.querySelectorAll(".reply-image-choice")[1]);
+    assert.ok(screen.getByRole("dialog", { name: "lake.png" }));
+    await decode(1, 400);
+    assert.equal(animations.length, reduced ? 0 : 1);
+    await user.keyboard("{Escape}");
+    await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+    await waitFor(() => assert.ok(document.activeElement === lake));
+    assert.equal(animations.length, reduced ? 0 : 2);
+    if (!reduced)
+      assert.equal(
+        animations[1][1].transform,
+        "translate(170px, -125px) scale(0.25)",
+      );
+    assert.equal(requests()[1].options.signal.aborted, true);
+  });
+}
+
+test("each generated image opens its own original and only the lightbox shows thumbnail choices", async (ctx) => {
+  const { reply, panel, previews, requests } = await replyImageGesture(ctx, [
+    "scene",
+    "lake",
+  ]);
+  const user = userEvent.setup({ document });
+  const choices = (root) =>
+    Array.from(root.querySelectorAll("button.reply-image-choice"));
+  function checkChoices(root, selected) {
+    const buttons = choices(root);
+    assert.equal(buttons.length, 2);
+    buttons.forEach((button, index) => {
+      assert.ok(button.querySelector("img")?.src);
+      assert.equal(
+        button.getAttribute("aria-pressed"),
+        String(index === selected),
+      );
+    });
+  }
+  const thumbnails = () =>
+    previews.filter((request) => request.options.priority === "prefetch");
+  assert.deepEqual(
+    thumbnails()
+      .map((request) => request.target.fileReferenceId)
+      .sort(),
+    ["generated-lake", "generated-scene"],
+  );
+  await act(async () => {
+    for (const request of thumbnails())
+      request.resolve(imagePreviewResult(ctx));
+  });
+  const group = reply.closest(".reply-image-group");
+  assert.ok(group);
+  assert.ok(!document.querySelector(".reply-image-choice"));
+  const images = Array.from(group.querySelectorAll("button.reply-image-open"));
+  assert.deepEqual(
+    images.map((button) => button.getAttribute("aria-label")),
+    ["Preview generated-images/scene.png", "Preview generated-images/lake.png"],
+  );
+  assert.ok(images.every((button) => button.querySelector("img")?.src));
+  assert.equal(requests().length, 0);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+
+  await user.click(images[1]);
+  const dialog = screen.getByRole("dialog", { name: "lake.png" });
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  checkChoices(dialog, 1);
   assert.equal(requests().length, 1);
+  assert.deepEqual(requests()[0].target, referenceTarget("generated-lake"));
+  await user.click(choices(dialog)[0]);
+  checkChoices(dialog, 0);
+  assert.equal(requests().length, 2);
+  assert.equal(requests()[0].options.signal.aborted, true);
+  assert.deepEqual(requests()[1].target, referenceTarget("generated-scene"));
+  assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
+
+  const scene = imagePreviewResult(ctx);
+  const lake = imagePreviewResult(ctx);
+  await act(async () => requests()[1].resolve(scene));
+  await act(async () => requests()[0].resolve(lake));
+  assert.equal(lake.release.mock.callCount(), 1);
+  assert.equal(scene.release.mock.callCount(), 0);
+  assert.equal(
+    within(dialog).getByRole("img", { name: "scene.png" }).src,
+    scene.image.src,
+  );
+
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === images[0]));
+  assert.ok(filePreviewOpener("generated-images/scene.png") === images[0]);
+  assert.ok(filePreviewOpener("generated-images/lake.png") === images[1]);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(requests()[1].options.signal.aborted, true);
+  assert.equal(scene.release.mock.callCount(), 1);
+  assert.equal(thumbnails().length, 2);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("a generated image row fits the first four and keeps later pictures keyboard accessible", async (ctx) => {
+  const { reply, panel, requests, previews } = await replyImageGesture(ctx, [
+    "field",
+    "city",
+    "lake",
+    "moon",
+    "forest",
+  ]);
+  const group = reply.closest(".reply-image-strip");
+  const pictures = [...group.querySelectorAll("button.reply-image-open")];
+  assert.equal(pictures.length, 5);
+  const widths = [600, 300, 400, 300, 900];
+  await act(async () => {
+    for (const [index, request] of previews.entries()) {
+      const preview = imagePreviewResult(ctx);
+      Object.assign(preview.image, { width: widths[index], height: 400 });
+      request.resolve(preview);
+    }
+  });
+  assert.equal(group.style.getPropertyValue("--strip-ratios"), "4");
+  assert.equal(group.style.getPropertyValue("--strip-spaces"), "3");
+  const user = userEvent.setup({ document });
+  reply.focus();
+  await user.keyboard("{ArrowRight}");
+  assert.ok(document.activeElement === pictures[1]);
+  await user.keyboard("{End}");
+  assert.ok(document.activeElement === pictures[4]);
+  await user.keyboard("{ArrowLeft}");
+  assert.ok(document.activeElement === pictures[3]);
+  await user.keyboard("{Home}");
+  assert.ok(document.activeElement === reply);
+  assert.equal(requests().length, 0);
+  await user.keyboard("{End}{Enter}");
+  assert.ok(screen.getByRole("dialog", { name: "forest.png" }));
+  assert.deepEqual(requests()[0].target, referenceTarget("generated-forest"));
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === pictures[4]));
+});
+
+test("opening the side panel lists the Host's generated images as outputs and opens a file tab", async (ctx) => {
+  const { reply, panel, requests } = await replyImageGesture(ctx, [
+    "scene",
+    "lake",
+  ]);
+  const user = userEvent.setup({ document });
+  await user.click(reply);
+  const dialog = screen.getByRole("dialog", { name: "scene.png" });
+  await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === reply));
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+
+  await user.click(
+    document.querySelector('button[aria-controls="task-panel"]'),
+  );
+  const sidebar = within(document.querySelector("#task-panel"));
+  assert.ok(await sidebar.findByRole("button", { name: "scene.png" }));
+  await user.click(await sidebar.findByRole("button", { name: "lake.png" }));
+  assert.ok(sidebar.getByRole("tab", { name: /lake\.png/, selected: true }));
+  assert.deepEqual(requests().at(-1).target, referenceTarget("generated-lake"));
   assert.equal(screen.queryByRole("dialog"), null);
 });
 
-test("generated image loads only its reference and opens the existing preview", async () => {
+test("the Host lists an image generated in a Run outside the loaded history, and its tab opens by reference", async (ctx) => {
+  const fixture = await renderAppFixture(ctx, 1440, {
+    outputs: [],
+    tools: [
+      technicalTool({
+        name: "GenerateImage",
+        fileRefs: [
+          {
+            id: "generated-early",
+            title: "",
+            displayPath: "generated-images/early.png",
+            generatedImage: true,
+            presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
+          },
+        ],
+      }),
+    ],
+  });
+  const source = fixture.snapshot.tasks[0];
+  const early = source.runs[0];
+  early.phase = "completed";
+  early.activity = null;
+  early.terminal = terminal();
+  source.runs = [
+    early,
+    ...Array.from({ length: 4 }, (_, index) => ({
+      ...structuredClone(early),
+      id: String(Number(early.id) + index + 1),
+      tools: [],
+      fileChanges: { observation: "complete", changes: [] },
+    })),
+  ];
+  source.currentRunId = source.runs.at(-1).id;
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  source.pendingUi = null;
+  source.conversationOutputs = [
+    {
+      generated: "image",
+      runId: early.id,
+      fileReferenceId: "generated-early",
+      displayPath: "generated-images/early.png",
+      redacted: false,
+    },
+  ];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  await waitFor(() =>
+    assert.ok(document.querySelector(`[data-run-id="${source.runs[4].id}"]`)),
+  );
+  assert.equal(document.querySelector(`[data-run-id="${early.id}"]`), null);
+  const user = userEvent.setup({ document });
+  await user.click(
+    document.querySelector('button[aria-controls="task-panel"]'),
+  );
+  const sidebar = within(document.querySelector("#task-panel"));
+  await user.click(await sidebar.findByRole("button", { name: "early.png" }));
+  const interactive = fixture.previews.filter(
+    (request) => request.options.priority === "interactive",
+  );
+  assert.deepEqual(interactive.at(-1).target, {
+    kind: "reference",
+    taskId: source.id,
+    runId: early.id,
+    fileReferenceId: "generated-early",
+  });
+  assert.ok(
+    await sidebar.findByRole("tab", { name: /early\.png/, selected: true }),
+  );
+  // The tab keeps that Run's history read, as any preview tab does.
+  await waitFor(() =>
+    assert.ok(document.querySelector(`[data-run-id="${early.id}"]`)),
+  );
+});
+
+test("a panel thumbnail loads only its reference and opens the existing preview", async () => {
   const calls = [];
   const opened = [];
   let released = 0;
@@ -12938,6 +13907,7 @@ test("generated image loads only its reference and opens the existing preview", 
       createElement(ReplyImage, {
         target: imageTarget("host-image-1"),
         displayPath: "generated-images/ocean.jpg",
+        thumbnail: true,
         enabled: true,
         load: async (...identity) => {
           calls.push(identity);
@@ -12984,7 +13954,7 @@ test("generated image loads only its reference and opens the existing preview", 
     view.container.querySelector("img").getAttribute("src"),
     `data:image/png;base64,${generatedPng}`,
   );
-  view.container.querySelector("button").click();
+  fireEvent.click(view.container.querySelector("button"), { detail: 1 });
   assert.equal(opened.length, 1);
   assert.equal(opened[0], view.container.querySelector("button"));
   await act(async () => image.dispose());
@@ -12995,9 +13965,10 @@ test("generated image loads only its reference and opens the existing preview", 
   await act(async () => fireEvent.click(retry));
   await waitFor(() => assert.equal(calls.length, 2));
   await waitFor(() => assert.ok(view.container.querySelector("img")));
+  assert.equal(released, 1);
 });
 
-test("generated image ignores late completion after reference replacement and unmount", async () => {
+test("reply image releases late previews after reference replacement and unmount", async (ctx) => {
   const pending = [];
   const props = {
     enabled: true,
@@ -13022,26 +13993,14 @@ test("generated image ignores late completion after reference replacement and un
       }),
     ),
   );
-  await act(async () =>
-    pending[0]({
-      state: "ready",
-      content: "",
-      truncated: false,
-      redacted: false,
-      image: previewImageFixture(generatedPng),
-    }),
-  );
+  const previous = imagePreviewResult(ctx);
+  await act(async () => pending[0](previous));
+  assert.equal(previous.release.mock.callCount(), 1);
   assert.equal(view.container.querySelector("img"), null);
   view.unmount();
-  await act(async () =>
-    pending[1]({
-      state: "ready",
-      content: "",
-      truncated: false,
-      redacted: false,
-      image: previewImageFixture(generatedPng),
-    }),
-  );
+  const late = imagePreviewResult(ctx);
+  await act(async () => pending[1](late));
+  assert.equal(late.release.mock.callCount(), 1);
 });
 
 test("right file panel renders a PNG preview instead of source code", () => {
@@ -14138,7 +15097,7 @@ test("an empty, completely observed change set leaves the reply footer with the 
 });
 
 // Task panel rules the whole App keeps that no test above reached (feature
-// migration 11's mutation check). Each passes on main's App as well.
+// migration 11's mutation check).
 
 function panelTabs() {
   return document.querySelectorAll('#task-panel [role="tab"]');
@@ -14152,17 +15111,11 @@ test("with nothing open, the side panel toggle shows the Task's outputs, and say
   await selectRecentTask(/First task/);
   fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
   const panel = within(document.querySelector("#task-panel"));
-  await waitFor(() =>
-    assert.equal(
-      panel
-        .getByRole("tab", { name: "Delivered files" })
-        .getAttribute("aria-selected"),
-      "true",
-    ),
-  );
   assert.ok(
-    panel.getByText("No outputs yet. Generated files will appear here."),
+    await panel.findByText("No outputs yet. Generated files will appear here."),
   );
+  assert.equal(panel.queryByRole("tablist", { hidden: true }), null);
+  assert.equal(panel.queryByRole("searchbox"), null);
   assert.ok(
     panel.queryByText(
       "Open a file or review changes from the conversation.",

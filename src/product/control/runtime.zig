@@ -22900,6 +22900,93 @@ test "generated media receipts take their own slots after many ordinary records"
     try std.testing.expectEqual(@as(usize, 1), videos);
 }
 
+fn applyTestGeneratedMedia(control: *Runtime, name: []const u8, media: task_test_state.GeneratedMedia) !void {
+    const encoded = try std.fmt.allocPrint(std.testing.allocator, "{{\"tool_result\":{{\"id\":\"{s}\",\"name\":\"{s}\",\"input\":\"{{}}\",\"content\":\"{{}}\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{ name, if (media == .image) "GenerateImage" else "GenerateVideo" });
+    defer std.testing.allocator.free(encoded);
+    var envelope = try testEnvelope(3, 7, encoded);
+    defer envelope.deinit();
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ if (media == .image) "generated-images" else "generated-videos", name });
+    if (media == .image) envelope.generated_image_path = path else envelope.generated_video_path = path;
+    try control.applyEvent(&envelope);
+}
+
+/// The Task page with its conversation outputs.
+fn readTestConversationOutputs(control: *Runtime, request: ViewRequest) !std.json.Parsed(std.json.Value) {
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    const view = try control.writeViewFixture(storage, request);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    errdefer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("taskPage").?.object.get("task").?.object.get("conversationOutputs") != null);
+    return parsed;
+}
+
+fn testConversationOutputs(parsed: *const std.json.Parsed(std.json.Value)) []std.json.Value {
+    return parsed.value.object.get("taskPage").?.object.get("task").?.object.get("conversationOutputs").?.array.items;
+}
+
+test "generated media are conversation outputs of their Run until a delivery of the path stands for them" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    harness.bind(&control);
+    try applyTestGeneratedMedia(&control, "one.jpg", .image);
+    try applyTestGeneratedMedia(&control, "two.png", .image);
+    try applyTestGeneratedMedia(&control, "clip.mp4", .video);
+
+    {
+        var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
+        defer parsed.deinit();
+        const outputs = testConversationOutputs(&parsed);
+        try std.testing.expectEqual(@as(usize, 3), outputs.len);
+        for (outputs, [_][]const u8{ "generated-images/one.jpg", "generated-images/two.png", "generated-videos/clip.mp4" }, [_][]const u8{ "image", "image", "video" }) |output, path, media| {
+            const fields = output.object;
+            try std.testing.expectEqual(@as(usize, if (fields.get("open") != null) 6 else 5), fields.count());
+            try std.testing.expectEqualStrings(media, fields.get("generated").?.string);
+            try std.testing.expectEqualStrings("7", fields.get("runId").?.string);
+            try std.testing.expectEqualStrings(path, fields.get("displayPath").?.string);
+            try std.testing.expect(!fields.get("redacted").?.bool);
+            try std.testing.expect(fields.get("id") == null and fields.get("sizeBytes") == null);
+        }
+        // `open` is the Host's one answer, as for a delivery.
+        try std.testing.expectEqualStrings("default_app", outputs[0].object.get("open").?.string);
+        try std.testing.expect(outputs[1].object.get("open") == null);
+        const reference_id = outputs[0].object.get("fileReferenceId").?.string;
+        // The entry names the Run's own reference, which the Host resolves
+        // whether or not the Renderer holds that Run.
+        var scratch: [file_target.max_path_bytes]u8 = undefined;
+        const location = try control.resolveFileTarget(.{ .reference = .{ .task_id = 3, .run_id = 7, .id = reference_id } }, &scratch);
+        try std.testing.expectEqualStrings("generated-images/one.jpg", location.relative);
+    }
+
+    // A delivery of the same path stands for it: one entry, the delivery's.
+    try recordTestOutput(&control, @splat(4), "generated-images/two.png");
+    {
+        var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
+        defer parsed.deinit();
+        const outputs = testConversationOutputs(&parsed);
+        try std.testing.expectEqual(@as(usize, 3), outputs.len);
+        try std.testing.expectEqualStrings("generated-images/one.jpg", outputs[0].object.get("displayPath").?.string);
+        try std.testing.expectEqualStrings("generated-videos/clip.mp4", outputs[1].object.get("displayPath").?.string);
+        try std.testing.expectEqualStrings("04040404040404040404040404040404", outputs[2].object.get("id").?.string);
+        try std.testing.expectEqualStrings("generated-images/two.png", outputs[2].object.get("displayPath").?.string);
+    }
+
+    // A path that turns out to hold a credential is listed with nothing to act on.
+    try applyTestGeneratedMedia(&control, "SECRET-KEY.jpg", .image);
+    control.learnProjectionCredential("SECRET-KEY");
+    {
+        var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
+        defer parsed.deinit();
+        const outputs = testConversationOutputs(&parsed);
+        try std.testing.expectEqual(@as(usize, 4), outputs.len);
+        const hidden = outputs[2].object;
+        try std.testing.expect(hidden.get("redacted").?.bool);
+        try std.testing.expectEqualStrings("", hidden.get("displayPath").?.string);
+        try std.testing.expect(hidden.get("open") == null);
+    }
+}
+
 test "a full global budget leaves a recording gap, refuses a new Run, restores whole and frees on delete" {
     const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(storage);

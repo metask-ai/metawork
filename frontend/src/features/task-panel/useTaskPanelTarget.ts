@@ -28,17 +28,21 @@ export function useTaskPanelTarget(
   workspace: WorkspaceView | null = null,
 ) {
   const [stored, setSession] = useState(emptyTaskPanelSession);
-  function authorized(current: typeof stored) {
-    const tabs = current.tabs.filter(
-      (tab) =>
-        tab.kind !== "workspace" ||
-        (task?.lifecycle === "open" &&
-          task.deletionStatus === "idle" &&
-          workspace?.authorization === "available" &&
-          !workspace.redacted &&
-          tab.workspaceId === workspace.id &&
-          tab.workspaceEpoch === workspace.epoch),
+  function authorizedTab(tab: TaskPanelTab) {
+    if (tab.kind !== "workspace" && tab.kind !== "output") return true;
+    return (
+      task?.lifecycle === "open" &&
+      task.deletionStatus === "idle" &&
+      workspace?.authorization === "available" &&
+      !workspace.redacted &&
+      workspace.id === task.workspaceId &&
+      (tab.kind === "output" ||
+        (tab.workspaceId === workspace.id &&
+          tab.workspaceEpoch === workspace.epoch))
     );
+  }
+  function authorized(current: typeof stored) {
+    const tabs = current.tabs.filter(authorizedTab);
     return tabs.length === current.tabs.length ? current : { ...current, tabs };
   }
   const session = reconcileTaskPanelSession(
@@ -60,20 +64,11 @@ export function useTaskPanelTarget(
   }, [task, typedFileChanges, manifest, workspace]);
 
   function openTab(next: TaskPanelTab | null) {
-    if (!next) return;
-    if (
-      next.kind === "workspace" &&
-      (task?.lifecycle !== "open" ||
-        task.deletionStatus !== "idle" ||
-        workspace?.authorization !== "available" ||
-        workspace.redacted ||
-        next.workspaceId !== workspace.id ||
-        next.workspaceEpoch !== workspace.epoch)
-    )
-      return;
+    if (!next || !authorizedTab(next)) return null;
     setSession((current) =>
       openTaskPanelTab(current, next, task, typedFileChanges, manifest),
     );
+    return next;
   }
 
   return {
@@ -82,6 +77,7 @@ export function useTaskPanelTarget(
     waitingForRun: Boolean(
       activeTab &&
       activeTab.kind !== "workspace" &&
+      activeTab.kind !== "output" &&
       activeTab.kind !== "outputs" &&
       !task?.runs.some((run) => run.id === activeTab.runId),
     ),
@@ -111,9 +107,9 @@ export function useTaskPanelTarget(
     selectTarget(next: TaskPanelTarget) {
       if (next.kind === "empty") {
         setSession(emptyTaskPanelSession);
-        return;
+        return null;
       }
-      openTab(targetToTaskPanelTab(next, task));
+      return openTab(targetToTaskPanelTab(next, task));
     },
     clearTarget() {
       setSession(emptyTaskPanelSession);

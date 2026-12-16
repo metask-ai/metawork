@@ -223,12 +223,19 @@ export function conversationFiles(
     if (!file.redacted && file.displayPath)
       add(
         workspaceConversationFile(
-          {
-            kind: "output",
-            taskId: task.id,
-            runId: file.runId,
-            outputId: file.id,
-          },
+          "generated" in file
+            ? {
+                kind: "reference",
+                taskId: task.id,
+                runId: file.runId,
+                fileReferenceId: file.fileReferenceId,
+              }
+            : {
+                kind: "output",
+                taskId: task.id,
+                runId: file.runId,
+                outputId: file.id,
+              },
           file.displayPath,
         ),
       );

@@ -1182,6 +1182,18 @@ export type DeliveredOutputView = {
   sizeBytes: string;
   redacted: boolean;
 };
+/// An image or video the Host saved for a Run: an output with no delivery
+/// identity, addressed as that Run's file reference.
+export type GeneratedOutputView = {
+  generated: "image" | "video";
+  runId: string;
+  fileReferenceId: string;
+  open?: FileOpenKind;
+  displayPath: string;
+  redacted: boolean;
+};
+export type ConversationOutputView =
+  (DeliveredOutputView & { runId: string }) | GeneratedOutputView;
 export type InstructionUseState =
   | "applied"
   | "absent"
@@ -1646,7 +1658,7 @@ export const modelInputBlockers = [
 ] as const;
 
 export type TaskView = {
-  conversationOutputs?: (DeliveredOutputView & { runId: string })[];
+  conversationOutputs?: ConversationOutputView[];
   modelInputBlocker?: (typeof modelInputBlockers)[number];
   sessionCloseRetryAvailable?: true;
   signal: (typeof taskNavigationSignals)[number] | null;

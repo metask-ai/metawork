@@ -187,7 +187,7 @@ Tool 另必填 `presentation` 与 `errorDetail`。`presentation` 为 null，或�
 
 每个 Run 另精确发布必需的 `outputs` 数组，每项为 `{ id, displayPath, sizeBytes, redacted }`，对监测到本轮期间内容变化的成果追加 `updated: true`，对当前可以打开的成果追加 `open: "browser" | "default_app"`。`open` 与 `metawork.files.action` 的 `open` 在 Host 用同一处判定：路径已隐藏、类型不在名单、平台没有对应能力、工作区身份不再精确或正在关闭时省略。单轮明确交付最多八项，更新可以引用会话中其他已登记成果。id 是非零、32 位小写十六进制的 opaque Task 成果身份，同一成果可由多个可见 Run 引用，同一 Run 内只发布一次；sizeBytes 是登记时的大小，可为零的 canonical decimal `u64` string。displayPath 只包含用于展示及下述普通指令引用的相对文本，必须是容量不超过 512 UTF-8 bytes 的 Workspace 相对路径，不能包含路径逃逸、绝对路径或控制字符；redacted 为 true 时必须为空。Host 还须在投影时防御性检查已知 credential，不能因旧 redacted flag 不一致而泄露路径。协议不运输 locator authority、摘要或组件路径，Renderer 不从 Tool 文本构建成果。`capabilities.typedOutputs` 表示可信交付记录的呈现能力；记录不证明当前文件可用，文件操作须按自己的 Host 授权与文件校验收口。该字段与严格 decoder、scoped/history Run projection 和 fixture 在 revision 1 原位同步替换，不接纳缺失字段的旧 wire。
 
-非空时 Task 投影追加 `conversationOutputs`。每项为 `{ id, displayPath, sizeBytes, redacted, runId }` 加上同样可选的 `open`，由首个可见登记的 Run 提供 action scope，覆盖未加载正文的历史轮次。
+非空时 Task 投影追加 `conversationOutputs`。每项为 `{ id, displayPath, sizeBytes, redacted, runId }` 加上同样可选的 `open`，由首个可见登记的 Run 提供 action scope，覆盖未加载正文的历史轮次。Host 生图、生视频保存的媒体也在其中，每项为 `{ generated: "image" | "video", runId, fileReferenceId, displayPath, redacted }` 加上同样可选的 `open`：它没有成果身份和交付时大小，以所属 Run 的 `reference` 文件身份寻址。同一路径已有可见登记时只出现登记项，两条生成引用路径相同时只出现较早的一条，所以非脱敏的 `displayPath` 在两种项之间唯一，`runId` 与 `fileReferenceId` 的组合也唯一。顺序按 Run，同一 Run 内先生成媒体（按 Tool 顺序），后登记项。脱敏规则与登记项相同：`displayPath` 为空且不带 `open`。
 
 ### 输入、停止与上下文整理
 

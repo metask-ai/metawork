@@ -23,15 +23,17 @@ export function TaskSidePanel({
   attention,
   webLink,
   outputs,
+  listSearch,
 }: {
   panel: TaskPanelControl;
   attention: ReactNode;
   webLink: MarkdownWebLink;
-  /** The Task's outputs, shown in the outputs tab. */
+  /** The Task's files, including generated media without a delivery. */
   outputs: ReactNode;
+  listSearch: ReactNode;
 }) {
   const { t } = useI18n();
-  const { target, previews, views, fileChanges, task } = panel;
+  const { target, previews, views, fileChanges } = panel;
   const panelTarget = target.target;
   const activePreview =
     target.activeTab && target.activeTab.kind !== "review"
@@ -57,6 +59,10 @@ export function TaskSidePanel({
       previewTarget.kind === "reference" &&
       panelTarget.runId === previewTarget.runId &&
       panelTarget.referenceId === previewTarget.fileReferenceId) ||
+      (panelTarget.kind === "output" &&
+        previewTarget.kind === "output" &&
+        panelTarget.runId === previewTarget.runId &&
+        panelTarget.outputId === previewTarget.outputId) ||
       (panelTarget.kind === "workspace" &&
         previewTarget.kind === "workspace" &&
         panelTarget.workspaceId === previewTarget.workspaceId &&
@@ -80,6 +86,7 @@ export function TaskSidePanel({
   return (
     <TaskPanel
       title={title}
+      listSearch={listSearch}
       fileTreeOpen={panel.fileTreeOpen}
       onToggleFileTree={panel.toggleFileTree}
       fileTree={
@@ -102,7 +109,6 @@ export function TaskSidePanel({
       attention={attention}
       actions={
         !target.waitingForRun &&
-        (panelTarget.kind === "preview" || panelTarget.kind === "workspace") &&
         previewMatchesTarget &&
         filePreviewViewState ? (
           <FilePreviewRefreshAction
@@ -118,12 +124,11 @@ export function TaskSidePanel({
         <p role="status" aria-busy="true">
           {t("common.loading")}
         </p>
+      ) : outputs ? (
+        outputs
       ) : panelTarget.kind === "empty" ? (
         <p className="task-panel-empty">{t("task_panel.empty")}</p>
-      ) : (panelTarget.kind === "preview" ||
-          panelTarget.kind === "workspace") &&
-        previewMatchesTarget &&
-        filePreviewViewState ? (
+      ) : previewMatchesTarget && filePreviewViewState ? (
         <FilePreviewView
           key={JSON.stringify([
             activePreview?.tabId,
@@ -144,13 +149,6 @@ export function TaskSidePanel({
           }}
           onRetry={panel.refreshPreview}
         />
-      ) : panelTarget.kind === "outputs" && task?.conversationOutputs ? (
-        <div className="task-panel-review">
-          {task.conversationOutputs.length === 0 && (
-            <p className="task-panel-empty">{t("outputs.empty")}</p>
-          )}
-          {outputs}
-        </div>
       ) : panelTarget.kind === "review" && reviewMatchesTarget ? (
         <FileChangesView
           key={`${fileChanges.taskId}:${fileChanges.runId}`}

@@ -101,6 +101,11 @@ import { useWorkspaceChoices } from "../features/workspaces/hooks.ts";
 import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
+import {
+  allFiles,
+  OutputSearch,
+  type OutputFilter,
+} from "../features/tasks/OutputFilters.tsx";
 import { useTaskPanel } from "../features/task-panel/hooks.ts";
 import { TaskSidePanel } from "../features/task-panel/TaskSidePanel.tsx";
 import {
@@ -963,6 +968,29 @@ function AppContent() {
         <span>{t("inspector.needs_attention")}</span>
       </button>
     ) : null;
+  const panelTask = taskPanel.task;
+  const panelTab = taskPanel.target.activeTab;
+  const outputTab = panelTab?.kind === "outputs" ? panelTab : null;
+  // With no object open, the panel shows the list when there is one.
+  const outputList =
+    panelTask &&
+    (outputTab || (!panelTab && panelTask.conversationOutputs?.length))
+      ? (panelTask.conversationOutputs ?? [])
+      : null;
+  const outputFilter = outputTab
+    ? (taskPanel.views.stateFor(outputTab.tabId).outputFilter ?? allFiles)
+    : undefined;
+  const setOutputFilter = outputTab
+    ? (value: OutputFilter) =>
+        taskPanel.views.setOutputFilter(outputTab.tabId, value)
+    : undefined;
+  const listSearch =
+    outputFilter &&
+    setOutputFilter &&
+    taskPanel.target.session.tabs.length === 1 &&
+    panelTask?.conversationOutputs?.length ? (
+      <OutputSearch value={outputFilter} onChange={setOutputFilter} />
+    ) : null;
   const shell = (
     <AppShell
       taskTitle={
@@ -1340,19 +1368,25 @@ function AppContent() {
             panel={taskPanel}
             attention={pendingLocator}
             webLink={markdownWebLink}
+            listSearch={listSearch}
             outputs={
-              taskPanel.task?.conversationOutputs ? (
+              panelTask && outputList ? (
                 <RunOutputs
-                  outputs={taskPanel.task.conversationOutputs}
+                  key={JSON.stringify([panelTask.id, snapshot.securityEpoch])}
+                  outputs={outputList}
+                  onOpenGenerated={taskPanel.openGeneratedOutput}
                   loadPreview={run.loadFilePreview}
-                  taskId={taskPanel.task.id}
+                  taskId={panelTask.id}
                   disabled={bridgeUnavailable}
                   onPreview={
                     taskPanel.workspaceFilesAvailable
-                      ? taskPanel.openWorkspaceFile
+                      ? taskPanel.openOutputPreview
                       : undefined
                   }
                   describe={run.describeFile}
+                  filter={outputFilter}
+                  onFilterChange={setOutputFilter}
+                  searchInHeader={!!listSearch}
                 />
               ) : null
             }

@@ -624,9 +624,27 @@ test("a file is referenced only while the interface still shows it", () => {
         },
       },
     ],
-    conversationOutputs: [{ ...output("old", "old.md"), runId: "5" }],
+    conversationOutputs: [
+      { ...output("old", "old.md"), runId: "5" },
+      {
+        generated: "image",
+        runId: "5",
+        fileReferenceId: "file-3-5-2-1",
+        displayPath: "generated-images/early.png",
+        redacted: false,
+      },
+      {
+        generated: "image",
+        runId: "5",
+        fileReferenceId: "file-3-5-3-1",
+        displayPath: "",
+        redacted: true,
+      },
+    ],
   };
   const workspaces = [{ id: "2", epoch: "4" }];
+  // A generated output of a Run outside the loaded history, as the Host lists it.
+  const early = { ...reference, runId: "5", fileReferenceId: "file-3-5-2-1" };
   const workspace = {
     kind: "workspace",
     taskId: "3",
@@ -639,6 +657,7 @@ test("a file is referenced only while the interface still shows it", () => {
     reference,
     outputTarget("a"),
     { ...outputTarget("old"), runId: "5" },
+    early,
     workspace,
   ]) {
     assert.equal(shown(target), true);
@@ -650,6 +669,8 @@ test("a file is referenced only while the interface still shows it", () => {
     outputTarget("h"),
     outputTarget("missing"),
     { ...outputTarget("old"), runId: "6" },
+    { ...early, runId: "6" },
+    { ...early, fileReferenceId: "file-3-5-3-1" },
     { ...workspace, workspaceEpoch: "5" },
     { ...workspace, workspaceId: "9" },
   ])
@@ -1063,6 +1084,7 @@ test("a reply keeps its files while they cannot be read and asks again when one 
   // No player without a connection, but still the file.
   assert.ok(!mounted.container.querySelector(".reply-video"));
   assert.ok(screen.getByRole("group", { name: "clip.mp4, 20 B" }));
+  assert.ok(screen.getByRole("group", { name: "notes.md, 1.5 KB" }));
   mounted.rerender(filesView(handler, { outputs, describe }));
   await waitFor(() =>
     assert.ok(mounted.container.querySelector(".reply-video")),
@@ -1086,7 +1108,7 @@ test("a reply keeps its files while they cannot be read and asks again when one 
   await waitFor(() => assert.equal(asked.length, 6));
 });
 
-test("a card that can be previewed is a button, and one that cannot does nothing but keep its menu", async () => {
+test("each available reply file opens its panel directly even when its contents cannot be previewed", async () => {
   const { handler, calls } = handlerFixture();
   const opened = [];
   const asked = [];
@@ -1111,24 +1133,28 @@ test("a card that can be previewed is a button, and one that cannot does nothing
   fireEvent.click(button);
   assert.deepEqual(opened, [{ path: "results/notes.md", opener: button }]);
 
-  const still = screen.getByRole("group", { name: "report.docx, 2.3 MB" });
-  assert.equal(still.tagName, "DIV");
-  assert.equal(still.tabIndex, 0);
-  assert.doesNotMatch(still.getAttribute("aria-label"), /Preview/);
-  assert.ok(!still.closest("button"));
+  const report = screen.getByRole("button", {
+    name: "Preview report.docx, 2.3 MB",
+  });
+  assert.equal(report.hasAttribute("aria-haspopup"), false);
   const before = asked.length;
   const user = userEvent.setup({ document: dom.window.document });
-  still.focus();
-  await user.click(still);
-  await user.keyboard("{Enter}");
-  await user.keyboard(" ");
-  assert.equal(opened.length, 1);
+  await user.click(report);
+  assert.deepEqual(opened.slice(1), [
+    { path: "results/report.docx", opener: report },
+  ]);
+  await user.keyboard("{Enter} ");
+  assert.equal(opened.length, 4);
   assert.equal(asked.length, before);
   assert.deepEqual(calls, []);
-  const menu = await openMenu(still, "Shift+F10");
-  // It was delivered and the Host opens no such file.
-  assert.deepEqual(disabledItems(menu), [five[0]]);
-  await closeMenu(menu);
+  for (const how of ["pointer", "Shift+F10"]) {
+    const menu = await openMenu(report, how);
+    // The Host has no external opener for this delivery.
+    assert.deepEqual(disabledItems(menu), [five[0]]);
+    await closeMenu(menu);
+  }
+  assert.equal(opened.length, 4);
+  assert.deepEqual(calls, []);
 
   // Nothing is previewed while the Workspace cannot be browsed.
   mounted.rerender(filesView(handler, { ...props, onOpen: undefined }));
@@ -1138,6 +1164,14 @@ test("a card that can be previewed is a button, and one that cannot does nothing
       name: "notes.md, 1.5 KB, File changed during this turn",
     }),
   );
+  const unavailable = screen.getByRole("group", {
+    name: "report.docx, 2.3 MB",
+  });
+  assert.equal(unavailable.tabIndex, 0);
+  await user.click(unavailable);
+  await user.keyboard("{Enter} ");
+  assert.equal(opened.length, 4);
+  assert.equal(asked.length, before);
 });
 
 test("a file that cannot be reached says why in place of its size and greys its menu", async () => {
@@ -1210,13 +1244,23 @@ test("a reply asks again when it comes back into view and keeps its arrangement 
       screen.getByRole("button", { name: "Preview notes.md, 1.5 KB" }) ===
         button,
     );
-    // It is not text any more: the focus stays on the card it was on.
+    // The content changed, but the same card still opens the file.
     await act(async () => asked[4].resolve(described.opaque));
     await act(async () => asked[5].resolve(described.opaque));
-    assert.ok(!screen.queryByRole("button", { name: /Preview/ }));
     assert.ok(
       document.activeElement ===
-        screen.getByRole("group", { name: "notes.md, 2.3 MB" }),
+        screen.getByRole("button", { name: "Preview notes.md, 2.3 MB" }),
+    );
+    // Losing access changes the button to a group without losing focus.
+    await visibility.set(false);
+    await visibility.set(true);
+    await act(async () => asked[6].resolve({ state: "missing", file: null }));
+    await act(async () => asked[7].resolve(described.opaque));
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("group", {
+          name: "notes.md, File is no longer available",
+        }),
     );
   } finally {
     visibility.restore();
