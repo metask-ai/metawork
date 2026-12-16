@@ -353,6 +353,10 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 命令的原因只由 Product Control 决定（`task_rejection.zig`），Bridge 只编码；没有原因的错误由 Bridge 当作命令失败返回，由 `bridge.command_failed` 记，Product 不再记第二次。`task.create_rejected` 也照此只记有原因的拒绝。
 - 定时任务「立即运行」因 Host 时钟不可用而没能开始时，`bridge.command_failed` 记一次，`origin=environment`；以前这个错误被当作正常结果跳过。
 - 运行中追加的消息没能续上当前 Run 时，Task 记一条 `input.failed`，带 `kind=additional` 和原因背后的 `error`；级别和 `origin` 与排队消息失败的规则相同。
+- 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
+- Session 关不掉时，Task 记一次 `task.session_close_failed`：`task_id`、`stage`（关闭、关闭后释放、起不了关闭线程）、`error`、关闭结果 `completion`、`origin`。关闭线程把阶段和错误写进附着状态，再发布完成标志；记录在主线程合并完成时做。恢复会话丢弃候选时关不掉，由 `task.recovery_finished` 记，不在这里重复。
+- 删除任务失败时，Product Control 在删除流程得知失败的地方记一次 `task.delete_failed`：`task_id`、`stage`（释放 Session、写历史）、写历史的结果、释放失败的 `error`、`origin`。用户的删除命令和之后的生命周期轮次都在这一处记；命令以 `TaskPersistenceFailed` 或 `TaskPersistenceOutcomeUnknown` 回答时，Bridge 不再记。Session 关不掉导致删除失败的，已由 `task.session_close_failed` 记。
+- 审批模式切换最终失败时，Task 记一次 `task.approval_change_failed`：`task_id`、`revision`、界面得到的 `reason`、恢复前的第一个原因 `first_reason`、遇到错误的步骤 `stage` 与 `error`、`origin`。后台任务把步骤和错误带回主线程；需要先恢复会话的，失败原因和错误先存下，等切换结束时一起记。取消、正忙、需要预算不记。
 - `bridge.command_failed` 不记命令的正常结果：停止、取消、回答 UI 请求时任务或 Run 已结束、请求已被回答或替换；取消压缩时压缩已不在；运行和恢复会话时恢复或续期正在进行、历史最后一次写入结果未知、Session 正在关闭或暂无空闲；取消添加附件时正在两步之间；自动工作区根目录已被另一次修改抢先；窗口外框文档已被替换；在第一次投影发布前读取。定时任务的输入不合法记 `origin=user`。附件模块已记录的清理失败（`CleanupFailed`），Bridge 不再重复记。
 - 文件预览、描述、列目录、媒体预览、变更对比和拖放添加附件这几个异步命令，在到达 Product 之前就失败的（请求读不懂、窗口不对、连接不对），记 `bridge.command_failed`；回给界面的内容不变。预览在打开前已被释放或替换是正常结果（`StalePreviewRequest`），不记。到达 Product 之后的失败由 Product 自己记。
 - §7.2 的启动结果由单实例仲裁记录。§12 中反馈附带的日志与 §13 的读取脚本已实现；"打开日志文件夹"与"导出诊断包"、§6 及 §14 中相应的验证仍待实现。

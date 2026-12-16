@@ -76,6 +76,10 @@ pub const ActiveOperation = union(enum) {
     restore: RestoreAttempt,
 };
 
+/// The step of a Session close that failed: closing the Session, or
+/// releasing it once closed.
+pub const CloseFailure = struct { stage: enum { close, release }, err: anyerror };
+
 pub const CloseCompletion = enum(u8) {
     none,
     running,
@@ -296,6 +300,10 @@ pub const State = struct {
     last_restore_permission: ?RestorePermissionSummary = null,
     close_thread: ?std.Thread = null,
     close_completion: std.atomic.Value(CloseCompletion) = .init(.none),
+    /// Where a close that failed stopped, and the error. The close worker
+    /// writes it before it publishes `close_completion`; the owner thread
+    /// reads it after the join.
+    close_failure: ?CloseFailure = null,
     /// Admission closes immediately, while the Session close itself waits for
     /// the active operation and its checkpoint transaction to settle.
     close_requested: bool = false,

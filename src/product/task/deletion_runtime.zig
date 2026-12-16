@@ -95,9 +95,9 @@ pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leav
             return .{ .progressed = .{ .pass_done = true } };
         },
         .release_session => {
-            _ = beginDetach(self, task_id, leaves.operation) catch {
+            _ = beginDetach(self, task_id, leaves.operation) catch |err| {
                 task.deletion = .failed;
-                return .{ .progressed = .{ .pass_done = true, .removal = .{ .changed = true, .failed = .{ .task_id = task_id } } } };
+                return .{ .progressed = .{ .pass_done = true, .removal = .{ .changed = true, .failed = .{ .task_id = task_id, .err = err } } } };
             };
             return .{ .progressed = .{ .pass_done = true, .removal = .{ .changed = true } } };
         },
