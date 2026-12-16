@@ -2922,6 +2922,62 @@ const ExcerptTestText = struct {
     }
 };
 
+test "Product view process tool kinds and an in-flight ManageMcp group match the Renderer fixture" {
+    const allocator = std.testing.allocator;
+    const fixture = try std.json.parseFromSlice(struct { kinds: std.json.Value, segment: std.json.Value }, allocator, @import("task_view_fixture").process_tools, .{});
+    defer fixture.deinit();
+    var covered = std.EnumSet(ToolKind).initEmpty();
+    var cases = fixture.value.kinds.object.iterator();
+    while (cases.next()) |entry| {
+        const kind = toolKind(entry.key_ptr.*);
+        try std.testing.expectEqualStrings(entry.value_ptr.string, @tagName(kind));
+        covered.insert(kind);
+    }
+    try std.testing.expectEqual(std.meta.fields(ToolKind).len, covered.count());
+
+    // A list has no target. The next call names the server being added.
+    const list: ToolProjection = .{
+        .route_digest = agent.toolRouteDigest("list"),
+        .id = @constCast("list"),
+        .name = @constCast("ManageMcp"),
+        .order = 5,
+        .after_output_count = 2,
+        .input = @constCast("{\"action\":\"list\"}"),
+        .progress = &.{},
+        .content = &.{},
+        .state = .completed,
+    };
+    var add = list;
+    add.id = @constCast("add");
+    add.route_digest = agent.toolRouteDigest("add");
+    add.order = 6;
+    add.input = @constCast("{\"action\":\"add\",\"name\":\"demo\",\"url\":\"https://example.org/mcp\"}");
+    add.state = .running;
+    var run: task_state.RunRecord = .{
+        .id = 7,
+        .generation = 1,
+        .execution_generation = 1,
+        .execution_protocol = .anthropic_messages,
+        .execution_model = @constCast("model"),
+        .permission_profile = .approval_required,
+        .permission_interaction = .interactive,
+        .input = .{ .text = .{ .value = @constCast("input") } },
+        .commentary_ends = &.{},
+        .tools = &.{},
+        .terminal_diagnostic = &.{},
+    };
+    defer run.in_flight.deinit(allocator);
+    try run.in_flight.append(allocator, add.route_digest);
+    const text: ExcerptTestText = .{ .secret = "fixture-secret" };
+    var storage: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    const count = try writeProcessSegments(&writer, text.projection(), &run, true, &.{ .{ .tool = &list }, .{ .tool = &add } });
+    try std.testing.expectEqual(2, count);
+    const expected = try std.json.Stringify.valueAlloc(allocator, fixture.value.segment, .{});
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, writer.buffered());
+}
+
 test "file links leave out paths holding a known credential, so no two read the same" {
     // Stored paths can still hold a credential the projection knows; once it
     // is hidden, two different paths would reach the Renderer as one.

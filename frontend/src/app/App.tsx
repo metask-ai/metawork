@@ -211,6 +211,7 @@ function AppContent() {
     generation: bridgeGeneration,
     ready: bridgeReady,
     viewSyncFailed,
+    taskFailure,
     unavailable: bridgeUnavailable,
     retrying: connectionBusy,
     retry: retryViewSynchronization,
@@ -305,7 +306,12 @@ function AppContent() {
     // Navigation's own, below; called only once this render is done.
     openTask: (taskId) => navigation.openTask(taskId),
   });
-  const activeTask = useMemo(() => selectActiveTask(appState), [appState]);
+  const failedTask =
+    taskFailure?.taskId === appState.activeTaskId ? taskFailure : null;
+  const activeTask = useMemo(
+    () => (failedTask ? null : selectActiveTask(appState)),
+    [appState, failedTask],
+  );
   // The shown Task's Run (features/tasks): its history pages and reading
   // positions, the reads of its process and files, and its commands.
   const run = useTaskRun({
@@ -443,7 +449,8 @@ function AppContent() {
   const taskMutationPending =
     (activeTask !== null && taskOperationPending(`task:${activeTask.id}`)) ||
     approvals.taskMutationPending(activeTask);
-  const taskMutationDisabled = appMutationDisabled || taskMutationPending;
+  const taskMutationDisabled =
+    appMutationDisabled || taskMutationPending || !!failedTask;
   const canReadSkills = !bridgeUnavailable && snapshotLoaded && !settingsOpen;
   const composerSkills = useSkillScope(
     "composer",
@@ -561,6 +568,7 @@ function AppContent() {
     route === "workbench" &&
     !settingsOpen &&
     !searchOpen &&
+    !failedTask &&
     !viewSyncFailed &&
     !connectionBusy
       ? JSON.stringify([bridgeGeneration, composerDraftScope])
@@ -1357,13 +1365,15 @@ function AppContent() {
               </div>
             )
       }
-      rightPanelOpen={taskPanel.open && !settingsOpen && !inboxOpen}
+      rightPanelOpen={
+        taskPanel.open && !settingsOpen && !inboxOpen && !failedTask
+      }
       rightPanelToggleRef={taskPanel.toggleRef}
       onTaskStageExposureChange={setTaskStageExposed}
       onToggleRightPanel={taskPanel.toggle}
       onDismissRightPanel={taskPanel.dismiss}
       rightPanel={
-        !settingsOpen && !inboxOpen ? (
+        !settingsOpen && !inboxOpen && !failedTask ? (
           <TaskSidePanel
             panel={taskPanel}
             attention={pendingLocator}
@@ -1492,6 +1502,18 @@ function AppContent() {
         />
       ) : route === "scheduled-tasks" ? (
         <ScheduledTasks />
+      ) : failedTask ? (
+        <div className="workbench-view task-load-failure" role="alert">
+          <span>{t("task.load_failed")}</span>
+          <button
+            type="button"
+            className="text-button focus-ring"
+            disabled={bridgeUnavailable || failedTask.phase !== "failed"}
+            onClick={() => hostConnection.retryTask(failedTask.taskId)}
+          >
+            {t("task.retry_load")}
+          </button>
+        </div>
       ) : (
         <div
           className="workbench-view"

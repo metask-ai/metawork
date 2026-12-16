@@ -20,6 +20,7 @@ import {
 } from "../../../services/react/host.tsx";
 import { navigationStore } from "../../../stores/navigation.ts";
 import { useStore } from "../../../stores/react/use-store.ts";
+import { pendingInputContinuation } from "../../../stores/selectors.ts";
 import { snapshotStore } from "../../../stores/snapshot.ts";
 import { selectableTask } from "../../../stores/task-visibility.ts";
 import {
@@ -78,6 +79,22 @@ export type LocalTaskSubmission = {
   reusableDraft?: boolean;
   inputSize?: InputSizeLimit;
 };
+
+function hasTaskWork(task: TaskView | null) {
+  return Boolean(
+    task?.activeOperation ||
+    pendingInputContinuation(task) ||
+    task?.inputSubmissions.some((record) => record.state === "waiting"),
+  );
+}
+
+function pendingSubmission(entry: LocalTaskSubmission) {
+  return (
+    entry.state === "submitting" ||
+    entry.state === "accepted" ||
+    entry.state === "unknown"
+  );
+}
 
 /**
  * The submission sessions of the Composer's scopes, by `generation:scope`,
@@ -184,6 +201,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
   const {
     generation: bridgeGeneration,
     unavailable: bridgeUnavailable,
+    isTaskIsolated,
     refresh: refreshSnapshot,
   } = useHostSession();
   const {
@@ -297,7 +315,8 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
             // answer here can never be a reply from before that loss.
             const answer = await client
               .fetchSnapshot({
-                taskId,
+                // Receipt identity is independent of the selected Task page.
+                taskId: null,
                 beforeRunId: null,
                 runLimit: 1,
                 management: "none",
@@ -320,14 +339,13 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
             )
               continue;
             const unexecuted = new Set(
-              operationIds.filter(
-                (operationId) =>
-                  !answer.receipts.some(
-                    (r) =>
-                      r.observed &&
-                      r.taskId === taskId &&
-                      r.operationId === operationId,
-                  ),
+              operationIds.filter((operationId) =>
+                answer.receipts.some(
+                  (r) =>
+                    !r.observed &&
+                    r.taskId === taskId &&
+                    r.operationId === operationId,
+                ),
               ),
             );
             if (unexecuted.size === 0) continue;
@@ -342,6 +360,14 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
             );
           }
           for (const taskId of ids) {
+            // Receipts are independent of detail. A different selected Task
+            // must not restart reads of an isolated Task's history.
+            if (
+              isTaskIsolated(taskId) ||
+              (activeTaskIdRef.current === taskId &&
+                request.snapshot.scope.taskId !== taskId)
+            )
+              continue;
             const key = `${request.generation}:${request.snapshot.securityEpoch}:${request.snapshot.revision}`;
             if (queue.attempted.get(taskId) === key) continue;
             queue.attempted.set(taskId, key);
@@ -363,6 +389,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
                   receipts: [],
                 });
                 if (
+                  isTaskIsolated(taskId) ||
                   bridgeGenerationRef.current !== request.generation ||
                   canonical.securityEpoch !== request.snapshot.securityEpoch ||
                   canonical.securityEpoch !==
@@ -412,6 +439,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
               }
               if (
                 matched.size &&
+                !isTaskIsolated(taskId) &&
                 bridgeGenerationRef.current === request.generation &&
                 snapshotStore.get()?.securityEpoch ===
                   request.snapshot.securityEpoch &&
@@ -451,15 +479,23 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
   useEffect(() => {
     stopFeedbackController.current.observe(snapshot);
   }, [snapshot]);
-  // Unknown results still own their local record, including in other Tasks.
+  // Storage capacity spans Tasks. Stop belongs to the current Task or
+  // the exact draft instance that is still acquiring its Task identity.
   const localSubmissionCount = localSubmissions.filter(
     (entry) =>
       !entry.reusableDraft &&
-      (entry.scope !== composerDraftScope ||
-        entry.state === "submitting" ||
-        entry.state === "accepted" ||
-        entry.state === "unknown"),
+      (entry.scope !== composerDraftScope || pendingSubmission(entry)),
   ).length;
+  function pendingHere(entry: LocalTaskSubmission) {
+    return (
+      entry.generation === bridgeGeneration &&
+      pendingSubmission(entry) &&
+      (newTaskDraftActive
+        ? entry.scope === composerDraftScope
+        : entry.taskId === activeTask?.id)
+    );
+  }
+  const currentSubmissionPending = localSubmissions.some(pendingHere);
   const draftSubmissionSession = submissionSessions.current.get(
     `${bridgeGenerationRef.current}:${composerDraftScope}`,
   );
@@ -484,7 +520,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
       draftId: newTaskDraftId,
       generation: bridgeGenerationRef.current,
     };
-    void refreshSnapshot();
+    void refreshSnapshot().catch(() => undefined);
   }, [
     draftSubmissionSession?.targetTaskId,
     newTaskDraftActive,
@@ -788,7 +824,12 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     });
   }
   async function cancelRun() {
-    if (bridgeUnavailable) return;
+    if (
+      bridgeUnavailable ||
+      bridgeGenerationRef.current !== bridgeGeneration ||
+      composerDraftScopeRef.current !== composerDraftScope
+    )
+      return;
     const taskId = !newTaskDraftActive ? activeTask?.id : undefined;
     const scope = composerDraftScope;
     const generation = bridgeGenerationRef.current;
@@ -796,24 +837,35 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     const controller = stopFeedbackController.current;
     if (controller.pending(scope, taskId ? activeTask : null)) return;
     const session = submissionSessions.current.get(`${generation}:${scope}`);
-    if (!taskId && !session) return;
+    const latest = snapshotStore.get();
+    if (
+      !latest ||
+      latest.securityEpoch !== snapshot.securityEpoch ||
+      latest.historyEpoch !== snapshot.historyEpoch
+    )
+      return;
+    const currentTask = latest.tasks.find((task) => task.id === taskId) ?? null;
+    if (newTaskDraftActive) {
+      if (
+        !session ||
+        (session.targetTaskId && isTaskIsolated(session.targetTaskId))
+      )
+        return;
+    } else if (
+      !taskId ||
+      !currentTask ||
+      isTaskIsolated(taskId) ||
+      activeTaskIdRef.current !== taskId ||
+      (session && session.targetTaskId !== taskId)
+    )
+      return;
+    const pendingIds = localSubmissionsRef.current
+      .filter(pendingHere)
+      .map((entry) => entry.operationId);
+    if (!hasTaskWork(currentTask) && pendingIds.length === 0) return;
     if (taskId && cancelPendingTasks.current.has(taskId)) return;
     if (taskId) setCancelPendingForTask(taskId, true);
-    const token = controller.begin(
-      scope,
-      taskId
-        ? (snapshotStore.get()?.tasks.find((task) => task.id === taskId) ??
-            null)
-        : null,
-      localSubmissionsRef.current
-        .filter(
-          (entry) =>
-            entry.scope === scope &&
-            entry.generation === generation &&
-            ["submitting", "accepted", "unknown"].includes(entry.state),
-        )
-        .map((entry) => entry.operationId),
-    );
+    const token = controller.begin(scope, currentTask, pendingIds);
     const current = () => bridgeGenerationRef.current === generation;
     const target = (id: string) => {
       if (current()) controller.target(token, id);
@@ -850,10 +902,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
   const receipts = useMemo(
     () =>
       localSubmissions.flatMap((entry) =>
-        entry.taskId &&
-        (entry.state === "submitting" ||
-          entry.state === "accepted" ||
-          entry.state === "unknown")
+        entry.taskId && pendingSubmission(entry)
           ? [{ taskId: entry.taskId, operationId: entry.operationId }]
           : [],
       ),
@@ -893,6 +942,8 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
   );
   return {
     localSubmissionCount,
+    currentSubmissionPending,
+    taskOperationInFlight: hasTaskWork(activeTask),
     taskIdentityPending,
     /** The records, for the attachments a rejected one still holds. */
     records: {
@@ -933,7 +984,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
         !activeTask.inputSubmissions.some(
           (record) => record.state === "waiting",
         ) &&
-        localSubmissionCount === 0,
+        !currentSubmissionPending,
       ),
     startGeneration,
     securityInvalidated,

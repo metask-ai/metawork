@@ -108,6 +108,7 @@ export class ViewCache {
     value: unknown,
     scope: ViewScope,
     captured: ReturnType<ViewCache["capture"]>,
+    onSecurityEpoch?: (epoch: string) => void,
   ) {
     if (captured.generation !== this.generation)
       throw new Error("Product view connection changed during read");
@@ -124,6 +125,11 @@ export class ViewCache {
     const epoch = positiveU64WireId(root.securityEpoch, "$.securityEpoch");
     if (BigInt(epoch) < BigInt(this.securityFloor))
       throw new Error("Product view security epoch was revoked");
+    // Revocation belongs to the connection, even if the rest of this view
+    // fails validation. Only this response can continue across its own clear.
+    this.observeSecurityEpoch(epoch);
+    const generation = this.generation;
+    onSecurityEpoch?.(epoch);
     const versions = decodeViewVersions(root.blockVersions);
     const reused = arrayValue(
       root.reusedBlocks,
@@ -152,11 +158,9 @@ export class ViewCache {
       install: (decoded: AppSnapshot) => {
         for (const name of reused)
           Object.assign(decoded, captured.entries.get(name)!.decoded);
-        if (captured.generation !== this.generation)
+        if (generation !== this.generation)
           throw new Error("Product view connection changed during read");
-        if (this.epoch !== epoch) this.entries.clear();
         this.epoch = epoch;
-        this.securityFloor = epoch;
         for (const name of viewBlockNames) {
           const existing = this.entries.get(name);
           if (

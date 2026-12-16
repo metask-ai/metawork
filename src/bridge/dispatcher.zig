@@ -4577,7 +4577,7 @@ pub const Dispatcher = struct {
         } else control.createTaskForWorkspace(workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, .{ .interactive = approval_mode });
         const task_id = creation catch |err| {
             if (err == error.TaskBusy and parsed.value.handoff != null) return encodeTaskCreateResult(output, false, null, null, null, "history_unavailable", null, null);
-            if (taskCreateRejection(err)) |reason|
+            if (product_control.taskCreateRejection(err)) |reason|
                 return encodeTaskCreateResult(output, false, null, null, null, reason, if (err == error.SessionReleaseFailed) control.sessionReleaseFailureTaskId() else null, null);
             return err;
         };
@@ -4660,7 +4660,7 @@ pub const Dispatcher = struct {
             binding_epoch,
             control_input,
         ) catch |err| {
-            if (taskRunRejection(err)) |reason|
+            if (product_control.taskRunRejection(err)) |reason|
                 return encodeTaskRunResult(output, false, task_id, null, reason);
             return err;
         };
@@ -4928,7 +4928,7 @@ pub const Dispatcher = struct {
         const expected_revision = try handlers.parseWireId(parsed.value.expectedApprovalRevision);
         if (task_id == 0 or epoch == 0 or expected_revision == 0) return error.InvalidBridgeId;
         const revision = (try self.requireProductControl()).setApprovalMode(task_id, parsed.value.targetMode, epoch, expected_revision) catch |err| {
-            if (taskApprovalModeRejection(err)) |reason|
+            if (product_control.taskApprovalModeRejection(err)) |reason|
                 return encodeTaskApprovalModeResult(output, task_id, null, reason);
             return err;
         };
@@ -4982,7 +4982,7 @@ pub const Dispatcher = struct {
                 .expected_catalog_generation = catalog_generation,
             },
         ) catch |err| {
-            if (taskModelSelectionRejection(err)) |reason| {
+            if (product_control.taskModelSelectionRejection(err)) |reason| {
                 self.notifyCommitted();
                 return encodeTaskModelSelectionResult(
                     output,
@@ -5026,7 +5026,7 @@ pub const Dispatcher = struct {
             task_id,
             binding_epoch,
         ) catch |err| {
-            if (taskCompactRejection(err)) |reason|
+            if (product_control.taskCompactRejection(err)) |reason|
                 return encodeTaskCompactResult(
                     output,
                     false,
@@ -5069,7 +5069,7 @@ pub const Dispatcher = struct {
             task_id,
             binding_epoch,
         ) catch |err| {
-            if (taskRestoreRejection(err)) |reason|
+            if (product_control.taskRestoreRejection(err)) |reason|
                 return encodeTaskRestoreResult(
                     output,
                     false,
@@ -6969,7 +6969,6 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.WorkspaceCapacity,
             error.SessionCapacity,
             error.RunCapacity,
-            error.ScheduleTimerUnavailable,
             error.WorkspaceUnavailable,
             error.InvalidWorkspace,
             error.UnknownWorkspace,
@@ -6980,6 +6979,9 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.UnknownScheduledTask,
             error.ScheduledTaskNeedsAttention,
             => null,
+            // The Host clock the schedule reads was not there: the run the
+            // person asked for could not start.
+            error.ScheduleTimerUnavailable => .environment,
             else => .internal,
         },
         @field(commands.Name, commands.feedback_stage) => switch (err) {
@@ -6999,141 +7001,6 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             else => .internal,
         },
         else => .internal,
-    };
-}
-
-fn taskCreateRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.SessionReleasing => "session_releasing",
-        error.SessionReleaseFailed => "session_close_failed",
-        error.SessionCapacity => "session_capacity",
-        error.ExecutionUnavailable, error.ExecutionInUse => "execution_unavailable",
-        error.ScheduledTaskPersistenceUnavailable => "schedule_persistence_unavailable",
-        error.ScheduledTaskPersistenceFailed => "schedule_persistence_failed",
-        error.ScheduledTaskPersistenceOutcomeUnknown => "schedule_persistence_outcome_unknown",
-        error.HandoffConflict => "handoff_changed",
-        error.TaskPersistenceUnavailable, error.TaskPersistenceFailed => "history_unavailable",
-        error.InvalidWorkspace => "workspace_unavailable",
-        error.ProjectUnavailable => "project_unavailable",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.WorkspaceRemovalInProgress => "workspace_removing",
-        error.CatalogLoading => "catalog_loading",
-        error.CatalogUnavailable => "catalog_unavailable",
-        error.ModelSelectionChanged => "model_selection_changed",
-        error.StaleCatalog => "stale_catalog",
-        error.TaskCapacity, error.ProjectionCapacity => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskRunRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.BindingEpochMismatch => "binding_changed",
-        error.ExecutionUnavailable, error.ExecutionGenerationMismatch => "binding_unavailable",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.TaskBusy => "task_busy",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.WorkspaceRemovalInProgress => "workspace_removing",
-        error.CatalogLoading => "catalog_loading",
-        error.CatalogUnavailable => "catalog_unavailable",
-        error.StaleCatalog => "stale_catalog",
-        error.SkillNotFound => "skill_not_found",
-        error.SkillUnavailable => "skill_unavailable",
-        error.InvalidSkillArguments => "invalid_skill_arguments",
-        error.MissingInstruction => "missing_instruction",
-        error.UnsupportedType => "unsupported_attachment",
-        error.McpSelectionUpdateFailed => "mcp_update_failed",
-        error.RunCapacity, error.QueueFull, error.ProjectionCapacity => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskApprovalModeRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.UnknownTask => "task_not_found",
-        error.BindingEpochMismatch => "stale_binding",
-        error.ApprovalRevisionMismatch => "stale_revision",
-        error.TaskBusy => "busy",
-        error.TaskClosing => "task_closed",
-        error.UnsupportedPermissionProfile => "unsupported_interaction",
-        error.ApprovalUnavailable => "unavailable",
-        error.ApprovalRevisionExhausted => "revision_exhausted",
-        error.ReviewGenerationExhausted => "review_exhausted",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskModelSelectionRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.TaskPersistenceUnavailable => "persistence_unavailable",
-        error.TaskPersistenceFailed => "persistence_failed",
-        error.TaskPersistenceOutcomeUnknown => "persistence_outcome_unknown",
-        error.InvalidTaskModel, error.ModelSelectionChanged => "model_selection_changed",
-        error.TaskModelMismatch => "model_changed",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.TaskBusy, error.SessionNotIdle => "task_busy",
-        error.ExecutorShuttingDown => "shutting_down",
-        error.ProjectionCapacity, error.OutOfMemory => "capacity_reached",
-        else => null,
-    };
-}
-
-fn taskCompactRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.BindingEpochMismatch => "binding_changed",
-        error.ExecutionUnavailable, error.ExecutionGenerationMismatch => "binding_unavailable",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.UnknownWorkspace,
-        error.WorkspaceUnavailable,
-        error.WorkspaceIdentityUntrusted,
-        error.WorkspaceEpochMismatch,
-        error.WorkspaceRemovalInProgress,
-        => "task_unavailable",
-        // Admitting the model for a compaction can defer a credential renewal
-        // or start the rebind an installed source change requires.
-        error.TaskBusy,
-        error.TaskPersistenceOutcomeUnknown,
-        error.RestoreBusy,
-        error.McpRestoreBusy,
-        => "task_busy",
-        error.RecoveryUnavailable,
-        error.SessionReleasing,
-        error.SessionCapacity,
-        error.SessionReleaseFailed,
-        => "binding_unavailable",
-        error.NoSuchRun => "no_history",
-        error.CompactCapacity,
-        error.CompactIdExhausted,
-        error.RestoreAttemptExhausted,
-        error.QueueFull,
-        error.ProjectionCapacity,
-        error.OutOfMemory,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskRestoreRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.SessionReleasing => "session_releasing",
-        error.SessionReleaseFailed => "session_close_failed",
-        error.SessionCapacity => "session_capacity",
-        error.BindingEpochMismatch => "binding_changed",
-        error.UnknownTask => "task_unavailable",
-        error.RecoveryUnavailable, error.TaskBusy => "recovery_unavailable",
-        error.RestoreAttemptExhausted,
-        error.QueueFull,
-        error.ProjectionCapacity,
-        error.OutOfMemory,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
     };
 }
 
@@ -8633,10 +8500,10 @@ test "Task model selection result acknowledges intent revision and preserves typ
     );
     try std.testing.expectEqualStrings(
         "{\"accepted\":false,\"taskId\":\"3\",\"selectionRevision\":null,\"reason\":\"persistence_outcome_unknown\"}",
-        try encodeTaskModelSelectionResult(&output, false, 3, null, taskModelSelectionRejection(error.TaskPersistenceOutcomeUnknown)),
+        try encodeTaskModelSelectionResult(&output, false, 3, null, product_control.taskModelSelectionRejection(error.TaskPersistenceOutcomeUnknown)),
     );
     // A choice the model list no longer offers reads as a changed list.
-    for ([_]anyerror{ error.ModelSelectionChanged, error.InvalidTaskModel }) |err| try std.testing.expectEqualStrings("model_selection_changed", taskModelSelectionRejection(err).?);
+    for ([_]anyerror{ error.ModelSelectionChanged, error.InvalidTaskModel }) |err| try std.testing.expectEqualStrings("model_selection_changed", product_control.taskModelSelectionRejection(err).?);
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, true, 0, 7, null));
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, true, 3, 0, null));
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, false, 3, 7, "persistence_failed"));
@@ -11255,6 +11122,11 @@ test "Bridge diagnostics record why a feedback part was not staged, but not a se
     try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(stage, error.FeedbackTooLarge));
 }
 
+test "Bridge diagnostics record a run now the schedule's clock could not start" {
+    const run_now = @field(commands.Name, commands.run_scheduled_task_now);
+    try std.testing.expectEqual(@as(?log.Origin, .environment), commandFailureOrigin(run_now, error.ScheduleTimerUnavailable));
+}
+
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {
     const run_now = @field(commands.Name, commands.run_scheduled_task_now);
     for ([_]anyerror{
@@ -11683,13 +11555,13 @@ test "Product view Session pressure rejection fixture preserves exact reason and
     try std.testing.expectEqualStrings(restore, try encodeTaskRestoreResult(&output, false, 3, null, "session_close_failed", 7));
     try std.testing.expectError(error.InvalidSessionPressureResult, encodeTaskCreateResult(&output, false, null, null, null, "session_close_failed", null, null));
     try std.testing.expectError(error.InvalidSessionPressureResult, encodeTaskRestoreResult(&output, false, 3, null, "session_releasing", 7));
-    try std.testing.expectEqualStrings("session_releasing", taskCreateRejection(error.SessionReleasing).?);
-    try std.testing.expectEqualStrings("session_close_failed", taskRestoreRejection(error.SessionReleaseFailed).?);
-    try std.testing.expectEqualStrings("session_capacity", taskCreateRejection(error.SessionCapacity).?);
-    try std.testing.expectEqualStrings("schedule_persistence_failed", taskCreateRejection(error.ScheduledTaskPersistenceFailed).?);
-    try std.testing.expectEqualStrings("schedule_persistence_unavailable", taskCreateRejection(error.ScheduledTaskPersistenceUnavailable).?);
-    try std.testing.expectEqualStrings("schedule_persistence_outcome_unknown", taskCreateRejection(error.ScheduledTaskPersistenceOutcomeUnknown).?);
-    try std.testing.expect(taskCreateRejection(error.TaskBusy) == null);
+    try std.testing.expectEqualStrings("session_releasing", product_control.taskCreateRejection(error.SessionReleasing).?);
+    try std.testing.expectEqualStrings("session_close_failed", product_control.taskRestoreRejection(error.SessionReleaseFailed).?);
+    try std.testing.expectEqualStrings("session_capacity", product_control.taskCreateRejection(error.SessionCapacity).?);
+    try std.testing.expectEqualStrings("schedule_persistence_failed", product_control.taskCreateRejection(error.ScheduledTaskPersistenceFailed).?);
+    try std.testing.expectEqualStrings("schedule_persistence_unavailable", product_control.taskCreateRejection(error.ScheduledTaskPersistenceUnavailable).?);
+    try std.testing.expectEqualStrings("schedule_persistence_outcome_unknown", product_control.taskCreateRejection(error.ScheduledTaskPersistenceOutcomeUnknown).?);
+    try std.testing.expect(product_control.taskCreateRejection(error.TaskBusy) == null);
 }
 
 test "notification navigation retains only a real Task and uses the shared connection fixture" {

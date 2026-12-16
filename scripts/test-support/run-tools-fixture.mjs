@@ -1,4 +1,4 @@
-import { processToolKinds } from "../../frontend/src/contracts/contracts.ts";
+import { readFileSync } from "node:fs";
 // Renderer fixtures still describe a Run's Tool records as `tools`. The task
 // page carries only their summary and file references, and the records arrive
 // in pages. These helpers derive both the way the Host does.
@@ -21,13 +21,25 @@ function byOrder(left, right) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** The Run as a task page carries it: summary and references, no records. */
+// Product checks these names against toolKind. Inferring them from the
+// Renderer catalog would disguise a missing wire kind as "other".
+export const processToolsFixture = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../frontend/src/contracts/__fixtures__/process-tools.fixture",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+const hostKinds = new Map(Object.entries(processToolsFixture.kinds));
+
 function fixtureKind(name = "") {
   if (name.startsWith("mcp__")) return "mcp";
-  const kind = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
-  return processToolKinds.includes(kind) ? kind : "other";
+  return hostKinds.get(name) ?? "other";
 }
 
+/** The Run as a task page carries it: summary and references, no records. */
 export function withToolSummary(run) {
   const tools = (run.tools ?? [])
     .map((tool, i) => ({ ...tool, order: tool.order ?? String(i + 1) }))
