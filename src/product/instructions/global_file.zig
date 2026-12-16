@@ -89,6 +89,8 @@ pub const LoadState = enum {
     contains_credential,
 };
 
+pub const LoadFailure = struct { stage: enum { open, read }, err: anyerror };
+
 pub const Loaded = struct {
     state: LoadState,
     /// Owned; set only when `ready`. A leading byte-order mark is dropped.
@@ -96,6 +98,9 @@ pub const Loaded = struct {
     revision: Revision = .absent,
     byte_length: ?u64 = null,
     reason: ?source.Unreadable = null,
+    /// For an `io_error`: whether opening or reading met it, and the error,
+    /// for the owner's log record.
+    failure: ?LoadFailure = null,
 
     pub fn deinit(self: *Loaded, allocator: std.mem.Allocator) void {
         if (self.text) |value| allocator.free(value);
@@ -108,7 +113,7 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8, credenti
         error.FileNotFound => .{ .state = .absent },
         error.AccessDenied => .{ .state = .unreadable, .reason = .access_denied },
         error.NotRegularFile => .{ .state = .unreadable, .reason = .not_regular_file },
-        error.InputOutput => .{ .state = .unreadable, .reason = .io_error },
+        error.InputOutput => .{ .state = .unreadable, .reason = .io_error, .failure = .{ .stage = .open, .err = err } },
     };
     defer opened.file.close(io);
     const size = opened.stat.size;
@@ -116,8 +121,8 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8, credenti
     const bytes = readWhole(io, allocator, opened.file, @intCast(size)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.AccessDenied => .{ .state = .unreadable, .reason = .access_denied },
-        error.ReadFailed => .{ .state = .unreadable, .reason = .io_error },
         error.FileTooLarge => .{ .state = .too_large, .byte_length = size },
+        else => .{ .state = .unreadable, .reason = .io_error, .failure = .{ .stage = .read, .err = err } },
     };
     defer allocator.free(bytes);
     const revision = Revision.of(bytes);
@@ -131,14 +136,11 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8, credenti
 
 const bom = "\xef\xbb\xbf";
 
-fn readWhole(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, size: usize) (std.mem.Allocator.Error || error{ AccessDenied, ReadFailed, FileTooLarge })![]u8 {
+fn readWhole(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, size: usize) ![]u8 {
     // One byte past the handle's size says whether the file grew meanwhile.
     const buffer = try allocator.alloc(u8, @min(size, max_load_bytes) + 1);
     errdefer allocator.free(buffer);
-    const count = file.readPositionalAll(io, buffer, 0) catch |err| return switch (err) {
-        error.AccessDenied => error.AccessDenied,
-        else => error.ReadFailed,
-    };
+    const count = try file.readPositionalAll(io, buffer, 0);
     if (count > max_load_bytes) return error.FileTooLarge;
     return allocator.realloc(buffer, count);
 }
@@ -156,32 +158,32 @@ const Target = struct {
 /// Opens whatever is at `path` once and answers from that handle: the
 /// revision, read in bounded chunks so a file of any size can still be told
 /// apart from what the editor loaded, and the real path a save must replace.
-fn inspect(io: std.Io, path: []const u8, real_path: []u8) error{ReadFailed}!Target {
+fn inspect(io: std.Io, path: []const u8, real_path: []u8) !Target {
     const opened = handle.openRegular(io, path) catch |err| switch (err) {
         error.FileNotFound => {
             // Nothing to read. Something still there when links are not
             // followed is a link that points nowhere: it is the user's link,
             // and writing a file in its place would cut it.
             if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_|
-                return error.ReadFailed
+                return error.DanglingLink
             else |_|
                 return .{ .revision = .absent, .path = path, .permissions = null };
         },
-        else => return error.ReadFailed,
+        else => |other| return other,
     };
     defer opened.file.close(io);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var chunk: [16 * 1024]u8 = undefined;
     var offset: u64 = 0;
     while (true) {
-        const count = opened.file.readPositionalAll(io, &chunk, offset) catch return error.ReadFailed;
+        const count = try opened.file.readPositionalAll(io, &chunk, offset);
         hasher.update(chunk[0..count]);
         offset += count;
         if (count < chunk.len) break;
     }
     var revision: Revision = .{ .present = true, .digest = undefined };
     hasher.final(&revision.digest);
-    const length = opened.file.realPath(io, real_path) catch return error.ReadFailed;
+    const length = try opened.file.realPath(io, real_path);
     return .{ .revision = revision, .path = real_path[0..length], .permissions = opened.stat.permissions };
 }
 
@@ -194,8 +196,21 @@ pub const SaveOutcome = union(enum) {
     invalid_text,
     contains_credential,
     /// Nothing was installed; the previous file, if any, is unchanged.
-    write_failed,
+    write_failed: SaveFailure,
 };
+
+/// Where a save stopped: reading the file it replaces, its directory,
+/// naming, creating, writing, keeping the permissions of or syncing the
+/// temporary copy, or renaming it into place.
+pub const SaveStage = enum { inspect, directory, name, create, write, permissions, sync, rename };
+
+/// The stage of a failed save and the error it returned, for its owner's
+/// log record. The editor is told only that nothing was saved.
+pub const SaveFailure = struct { stage: SaveStage, err: anyerror };
+
+fn failed(stage: SaveStage, err: anyerror) SaveOutcome {
+    return .{ .write_failed = .{ .stage = stage, .err = err } };
+}
 
 /// Replaces the file with `text` when it still has the `expected` revision.
 /// An empty text is saved as an empty file: no instructions. Where the path
@@ -214,34 +229,34 @@ pub fn save(
     if (credentials.contains(text)) return .contains_credential;
     const real_path = try allocator.alloc(u8, std.fs.max_path_bytes);
     defer allocator.free(real_path);
-    const target = inspect(io, path, real_path) catch return .write_failed;
+    const target = inspect(io, path, real_path) catch |err| return failed(.inspect, err);
     if (!target.revision.eql(expected)) return .{ .conflict = target.revision };
-    const directory_path = std.fs.path.dirname(target.path) orelse return .write_failed;
+    const directory_path = std.fs.path.dirname(target.path) orelse return failed(.directory, error.NoParentDirectory);
     // The first save is the only one that finds no directory.
     var directory = std.Io.Dir.cwd().createDirPathOpen(io, directory_path, .{
         .permissions = directoryPermissions(),
-    }) catch return .write_failed;
+    }) catch |err| return failed(.directory, err);
     defer directory.close(io);
     const name = std.fs.path.basename(target.path);
     var random: [8]u8 = undefined;
-    std.Io.randomSecure(io, &random) catch return .write_failed;
+    std.Io.randomSecure(io, &random) catch |err| return failed(.name, err);
     const temp_name = try std.fmt.allocPrint(allocator, ".{s}.{s}.tmp", .{ name, std.fmt.bytesToHex(random, .lower) });
     defer allocator.free(temp_name);
-    const file = directory.createFile(io, temp_name, .{ .exclusive = true }) catch return .write_failed;
+    const file = directory.createFile(io, temp_name, .{ .exclusive = true }) catch |err| return failed(.create, err);
     var file_open = true;
     var temp_exists = true;
     defer {
         if (file_open) file.close(io);
         if (temp_exists) directory.deleteFile(io, temp_name) catch {};
     }
-    file.writeStreamingAll(io, text) catch return .write_failed;
+    file.writeStreamingAll(io, text) catch |err| return failed(.write, err);
     // The replacement keeps what the user allowed of the file it replaces.
     if (keptPermissions(target.permissions)) |permissions|
-        file.setPermissions(io, permissions) catch return .write_failed;
-    file.sync(io) catch return .write_failed;
+        file.setPermissions(io, permissions) catch |err| return failed(.permissions, err);
+    file.sync(io) catch |err| return failed(.sync, err);
     file.close(io);
     file_open = false;
-    directory.rename(temp_name, directory, name, io) catch return .write_failed;
+    directory.rename(temp_name, directory, name, io) catch |err| return failed(.rename, err);
     temp_exists = false;
     // The rename is in place; a directory sync that fails leaves it so.
     syncDirectory(io, directory);

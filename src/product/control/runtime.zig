@@ -3678,6 +3678,9 @@ pub const Runtime = struct {
         paths.global = null;
         errdefer self.allocator.free(path);
         const loaded = try instructions_file.load(self.io, self.allocator, path, self.instructionCredentialCheck());
+        // Only a read the system failed; the other reasons say themselves why
+        // the editor shows no text.
+        if (loaded.failure) |failure| self.recordInstructionsFailure(.read, failure.stage, failure.err, path);
         return .{ .path = path, .loaded = loaded };
     }
 
@@ -3691,7 +3694,32 @@ pub const Runtime = struct {
         var paths = try product_instructions.resolvePaths(self.allocator, self.canonical_user_home, null);
         defer paths.deinit(self.allocator);
         const path = paths.global orelse return null;
-        return try instructions_file.save(self.io, self.allocator, path, expected, text, self.instructionCredentialCheck());
+        const outcome = try instructions_file.save(self.io, self.allocator, path, expected, text, self.instructionCredentialCheck());
+        switch (outcome) {
+            .write_failed => |failure| self.recordInstructionsFailure(.save, failure.stage, failure.err, path),
+            // The editor's own answers: a newer file, text too long or not
+            // text, or text holding a credential.
+            .saved, .conflict, .too_large, .invalid_text, .contains_credential => {},
+        }
+        return outcome;
+    }
+
+    /// The one record a read or save of the global instructions file leaves
+    /// when the system failed it. The path appears only as traits.
+    fn recordInstructionsFailure(self: *const Runtime, operation: enum { read, save }, stage: anytype, err: anyerror, path: []const u8) void {
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"instructions.operation_failed", .{
+            .operation = operation,
+            .stage = stage,
+            .@"error" = err,
+            .origin = switch (err) {
+                // The user's own link names a file that is not there.
+                error.DanglingLink => product_log.Origin.user,
+                error.NoParentDirectory, error.OutOfMemory => .internal,
+                else => product_log.storageFailureOrigin(err),
+            },
+            .path = product_log.PathFeatures.init(path, .external, path.len >= std.Io.Dir.max_path_bytes),
+        });
     }
 
     fn instructionCredentialCheck(self: *Runtime) instructions_file.CredentialCheck {
@@ -26748,6 +26776,40 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
     try std.testing.expectEqual(@as(usize, 2), save.discarded.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), save.published.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), save.releases);
+}
+
+test "global instructions record a save the system refused, and not the editor's own answers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var records: TestRunLog = .{ .only = .@"instructions.operation_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.canonical_user_home = try control.allocator.dupe(u8, home);
+    // A file where the instructions directory belongs.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".metawork", .data = "" });
+    const refused = (try control.saveGlobalInstructions(.absent, "Use tabs.")).?;
+    try std.testing.expect(refused == .write_failed);
+    try std.testing.expectEqual(instructions_file.SaveStage.directory, refused.write_failed.stage);
+    // Text too long to keep is the editor's answer, not a failure.
+    const long = try std.testing.allocator.alloc(u8, instructions_file.max_text_bytes + 1);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'a');
+    try std.testing.expect((try control.saveGlobalInstructions(.absent, long)).? == .too_large);
+
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, records.entries[0].fields.json(), .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try std.testing.expectEqual(product_log.Level.@"error", records.entries[0].level);
+    try std.testing.expectEqualStrings("save", fields.get("operation").?.string);
+    try std.testing.expectEqualStrings("directory", fields.get("stage").?.string);
+    // The platform's own error for the blocked directory (NotDir or
+    // PathAlreadyExists), as the save returned it.
+    try std.testing.expectEqualStrings(@errorName(refused.write_failed.err), fields.get("error").?.string);
+    try std.testing.expectEqualStrings("environment", fields.get("origin").?.string);
+    try std.testing.expectEqualStrings("external", fields.get("path").?.object.get("location").?.string);
 }
 
 test {

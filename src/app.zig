@@ -787,7 +787,10 @@ const App = struct {
         if (change.display_language) |language| candidate.display_language = settingsLanguage(language);
         if (change.automatic_error_reports) |value| candidate.automatic_error_reports = value;
         if (change.model_setup_introduced) |value| candidate.model_setup_introduced = value;
-        store.commit(candidate) catch return false;
+        store.commit(candidate) catch |err| {
+            store.recordCommitFailure(.update, err);
+            return false;
+        };
         return true;
     }
     /// Main thread: reads the platform credential store.
@@ -817,7 +820,10 @@ const App = struct {
             .display_language = if (change.display_language) |language| settingsLanguage(language) else null,
             .automatic_error_reports = change.automatic_error_reports,
             .model_setup_introduced = change.model_setup_introduced,
-        }) catch return false;
+        }) catch |err| {
+            store.recordCommitFailure(.import_legacy, err);
+            return false;
+        };
         return true;
     }
     const BridgeLanguage = @typeInfo(@FieldType(bridge_api.SettingsView, "display_language")).optional.child;
