@@ -27442,6 +27442,15 @@ test "a refused Task command is recorded once when it failed, and not when it an
     try records.expect(1, .@"task.command_rejected", .@"error", .{ .command = "restore", .reason = "session_close_failed", .@"error" = "SessionReleaseFailed", .origin = "unknown", .task_id = 4 });
 }
 
+test "a message that could not continue the Run is recorded with the error behind its reason" {
+    var records: TestRunLog = .{ .only = .@"input.failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.task_runtime.recordContinuationFailed(3, .{ .reason = .capacity_reached, .cause = error.OutOfMemory });
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"input.failed", .@"error", .{ .task_id = 3, .kind = "additional", .reason = "capacity_reached", .@"error" = "OutOfMemory", .origin = "internal" });
+}
+
 test "sendInput distinguishes allocation failure from a product capacity limit" {
     var records: TestRunLog = .{ .only = .@"input.rejected" };
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });
