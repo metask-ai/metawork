@@ -624,9 +624,27 @@ test("a file is referenced only while the interface still shows it", () => {
         },
       },
     ],
-    conversationOutputs: [{ ...output("old", "old.md"), runId: "5" }],
+    conversationOutputs: [
+      { ...output("old", "old.md"), runId: "5" },
+      {
+        generated: "image",
+        runId: "5",
+        fileReferenceId: "file-3-5-2-1",
+        displayPath: "generated-images/early.png",
+        redacted: false,
+      },
+      {
+        generated: "image",
+        runId: "5",
+        fileReferenceId: "file-3-5-3-1",
+        displayPath: "",
+        redacted: true,
+      },
+    ],
   };
   const workspaces = [{ id: "2", epoch: "4" }];
+  // A generated output of a Run outside the loaded history, as the Host lists it.
+  const early = { ...reference, runId: "5", fileReferenceId: "file-3-5-2-1" };
   const workspace = {
     kind: "workspace",
     taskId: "3",
@@ -639,6 +657,7 @@ test("a file is referenced only while the interface still shows it", () => {
     reference,
     outputTarget("a"),
     { ...outputTarget("old"), runId: "5" },
+    early,
     workspace,
   ]) {
     assert.equal(shown(target), true);
@@ -650,6 +669,8 @@ test("a file is referenced only while the interface still shows it", () => {
     outputTarget("h"),
     outputTarget("missing"),
     { ...outputTarget("old"), runId: "6" },
+    { ...early, runId: "6" },
+    { ...early, fileReferenceId: "file-3-5-3-1" },
     { ...workspace, workspaceEpoch: "5" },
     { ...workspace, workspaceId: "9" },
   ])

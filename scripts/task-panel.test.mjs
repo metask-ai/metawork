@@ -3370,6 +3370,76 @@ test("inline reply files precede the lightweight all-outputs link and reply meta
   assert.equal(metadata.querySelector(".message-info-copy"), null);
 });
 
+test("a reply whose only outputs are generated media links the Host's list, and one the list does not name does not", () => {
+  const picture = (id, presentationOrder) => ({
+    id,
+    title: "",
+    displayPath: `generated-images/${id}.png`,
+    generatedImage: true,
+    presentationAnchor: { afterOutputCount: 1, presentationOrder },
+  });
+  const media = (reference) => ({
+    outputs: [],
+    tools: [technicalTool({ name: "GenerateImage", fileRefs: [reference] })],
+  });
+  const sky = picture("sky", "1");
+  const sea = picture("sea", "2");
+  const first = run({ id: "1", ...media(sky) });
+  const second = run({ id: "2", ...media(sea) });
+  const generated = (runId, reference) => ({
+    generated: "image",
+    runId,
+    fileReferenceId: reference.id,
+    displayPath: reference.displayPath,
+    redacted: false,
+  });
+  const options = { outputsEnabled: true, onShowOutputs() {} };
+  const view = render(
+    taskContentElement(
+      task({
+        runs: [first, second],
+        conversationOutputs: [
+          generated(first.id, sky),
+          generated(second.id, sea),
+        ],
+      }),
+      "1",
+      options,
+    ),
+  );
+  const links = () =>
+    Array.from(
+      view.container.querySelectorAll(".run-outputs-link"),
+      (link) => link.closest("[data-run-id]")?.dataset.runId,
+    );
+  assert.deepEqual(links(), ["1", "2"]);
+  assert.equal(
+    view.container.querySelector(".run-outputs-link").textContent,
+    "View all outputs (2)",
+  );
+  // A later delivery of the same path stands for it in the Host's list.
+  const delivered = {
+    id: "0b".repeat(16),
+    displayPath: sky.displayPath,
+    sizeBytes: "16",
+    redacted: false,
+  };
+  view.rerender(
+    taskContentElement(
+      task({
+        runs: [first, { ...second, outputs: [delivered] }],
+        conversationOutputs: [
+          generated(second.id, sea),
+          { ...delivered, runId: second.id },
+        ],
+      }),
+      "2",
+      options,
+    ),
+  );
+  assert.deepEqual(links(), ["2"]);
+});
+
 test("failed runs without a response show recorded finish time and model below the notice", () => {
   const finishedAt = Date.UTC(2026, 8, 11, 10, 25);
   const failed = {

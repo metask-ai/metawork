@@ -64,6 +64,60 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
   assert.equal(conversationFiles(task).filter((f) => !f.available).length, 1);
   assert.equal(conversationFiles(task).length, 3);
 });
+test("the picker offers a generated output of a Run outside the loaded history by its reference", () => {
+  const task = {
+    id: "3",
+    inputSubmissions: [],
+    runs: [],
+    conversationOutputs: [
+      {
+        generated: "image",
+        runId: "5",
+        fileReferenceId: "file-3-5-2-1",
+        displayPath: "generated-images/early.png",
+        redacted: false,
+      },
+      {
+        generated: "video",
+        runId: "5",
+        fileReferenceId: "file-3-5-3-1",
+        displayPath: "",
+        redacted: true,
+      },
+    ],
+  };
+  const files = conversationFiles(task);
+  assert.deepEqual(
+    files.map((f) => [f.path, f.source.target]),
+    [
+      [
+        "generated-images/early.png",
+        {
+          kind: "reference",
+          taskId: "3",
+          runId: "5",
+          fileReferenceId: "file-3-5-2-1",
+        },
+      ],
+    ],
+  );
+  const draft = {
+    allowed: true,
+    task,
+    workspaces: [],
+    current: true,
+    scope: "task:3",
+  };
+  assert.equal(conversationFileReferable(files[0], draft), true);
+  // Once the Host no longer lists it, the offer is gone.
+  assert.equal(
+    conversationFileReferable(files[0], {
+      ...draft,
+      task: { ...task, conversationOutputs: [] },
+    }),
+    false,
+  );
+});
 test("referencing a file adds the same attachment input as picking one and preserves the instruction", () => {
   const file = {
     token: "ready",

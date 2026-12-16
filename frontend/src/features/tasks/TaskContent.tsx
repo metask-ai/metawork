@@ -1527,6 +1527,11 @@ export function TaskContent({
               fileChangesEnabled={fileChangesEnabled}
               outputsEnabled={outputsEnabled}
               outputsCount={task.conversationOutputs?.length ?? 0}
+              generatedOutputs={
+                task.conversationOutputs?.some(
+                  (output) => "generated" in output && output.runId === run.id,
+                ) ?? false
+              }
               onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
               webLink={webLink}
               workspaceIdentity={workspaceIdentity}
@@ -1618,6 +1623,8 @@ type RunExchangeProps = Pick<
 > & {
   taskId: string;
   outputsCount: number;
+  /** The Host lists images or videos this Run generated among the outputs. */
+  generatedOutputs: boolean;
   plan: RunReadingPlan;
   isCurrent: boolean;
   latestRunInfo: boolean;
@@ -1665,6 +1672,7 @@ const RunExchange = memo(function RunExchange({
   fileChangesEnabled,
   outputsEnabled,
   outputsCount,
+  generatedOutputs,
   onShowOutputs,
   webLink,
   workspaceIdentity,
@@ -1821,7 +1829,7 @@ const RunExchange = memo(function RunExchange({
     )?.identity;
   const outputsEntry = outputsEnabled &&
     outputsCount > 0 &&
-    run.outputs.length > 0 &&
+    (run.outputs.length > 0 || generatedOutputs) &&
     onShowOutputs && (
       <button
         type="button"
