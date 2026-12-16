@@ -5283,11 +5283,11 @@ pub const Dispatcher = struct {
                 parsed.value.expectedSelectionRevision,
             ),
         }) catch |err| {
-            const reason = skillMutationRejection(err) orelse return err;
+            const reason = product_control.skillMutationReason(err) orelse return err;
             return std.fmt.bufPrint(
                 output,
                 "{{\"applied\":false,\"selectionRevision\":null,\"reason\":\"{s}\"}}",
-                .{reason},
+                .{@tagName(reason)},
             );
         };
         self.notifyCommitted();
@@ -5442,14 +5442,14 @@ pub const Dispatcher = struct {
                     control.retrySkillVerification(install_id);
             },
         } catch |err| {
-            if (skillMutationRejection(err)) |reason| {
-                if (skillMutationMayHaveCommitted(err)) self.notifyCommitted();
+            if (product_control.skillMutationReason(err)) |reason| {
+                if (product_control.skillMutationMayHaveCommitted(err)) self.notifyCommitted();
                 return encodeSkillMutationResult(
                     output,
                     false,
                     null,
                     false,
-                    reason,
+                    @tagName(reason),
                 );
             }
             return err;
@@ -5495,7 +5495,7 @@ pub const Dispatcher = struct {
             install_id,
         ) catch |err| return encodeSkillDetailUnavailable(
             output,
-            skillMutationRejection(err) orelse "detail_unavailable",
+            @tagName(product_control.skillDetailReason(err)),
         );
         defer detail.deinit();
         return encodeSkillDetail(output, &detail);
@@ -5650,7 +5650,12 @@ pub const Dispatcher = struct {
         const pending = self.mcp_draft_probe orelse return;
         var buffer: [32 * 1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        std.json.Stringify.value(.{ .outcome = "redirected", .endpoint = result.redirected }, .{}, &writer) catch return self.finishMcpHttpDraft("failed");
+        std.json.Stringify.value(.{ .outcome = "redirected", .endpoint = result.redirected }, .{}, &writer) catch |err| {
+            // The probe itself is recorded with its result; answering it
+            // failed here.
+            self.recordCommandFailure(@field(commands.Name, commands.mcp_probe_http_draft), err);
+            return self.finishMcpHttpDraft("failed");
+        };
         self.mcp_draft_probe = null;
         pending.success(writer.buffered());
     }
@@ -5700,7 +5705,10 @@ pub const Dispatcher = struct {
         const saved = result orelse return reply.success("{\"outcome\":\"failed\"}");
         const control = self.control orelse return reply.success("{\"outcome\":\"unavailable\"}");
         var buffer: [256]u8 = undefined;
-        const response = self.finishMcpCreate(control, &buffer, saved) catch return reply.success("{\"outcome\":\"unavailable\"}");
+        const response = self.finishMcpCreate(control, &buffer, saved) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.mcp_verify_add_http_draft), err);
+            return reply.success("{\"outcome\":\"unavailable\"}");
+        };
         reply.success(response);
     }
 
@@ -7213,61 +7221,6 @@ fn parseSkillInstallId(value: []const u8) !skill_management.InstallId {
     _ = std.fmt.hexToBytes(&result, value) catch
         return error.InvalidBridgePayload;
     return result;
-}
-
-fn skillMutationRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.InvalidAsset,
-        error.InvalidDefinition,
-        error.SkillDefinitionMissing,
-        error.SourceUnavailable,
-        error.ArchiveCorrupt,
-        error.InvalidSkillId,
-        => "source_changed",
-        error.AssetNotFound, error.SkillNotFound => "asset_unavailable",
-        error.TransactionAlreadyActive,
-        error.TransactionMissing,
-        error.InvalidTransaction,
-        error.RevisionMismatch,
-        error.StaleCatalog,
-        error.CatalogUnavailable,
-        => "state_changed",
-        error.TargetAlreadyExists, error.DuplicateTarget => "target_exists",
-        error.TaskBusy => "busy",
-        error.CatalogLoading => "catalog_loading",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.ProjectionCapacity,
-        error.QueueFull,
-        error.WorkspaceCapacity,
-        error.RevisionExhausted,
-        error.StoreTooLarge,
-        error.StoreEncodeFailed,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        error.PersistenceFailed,
-        error.PersistenceOutcomeUnknown,
-        error.WriteFailed,
-        error.FileTransactionFailed,
-        error.CandidateUnavailable,
-        error.TargetUnavailable,
-        error.RootUnavailable,
-        error.RecoveryUnavailable,
-        => "local_storage_failed",
-        else => null,
-    };
-}
-
-fn skillMutationMayHaveCommitted(err: anyerror) bool {
-    return switch (err) {
-        error.PersistenceFailed,
-        error.PersistenceOutcomeUnknown,
-        error.FileTransactionFailed,
-        error.CandidateUnavailable,
-        error.TargetUnavailable,
-        => true,
-        else => false,
-    };
 }
 
 fn validSessionBlocker(accepted: bool, reason: ?[]const u8, task_id: ?u64) bool {

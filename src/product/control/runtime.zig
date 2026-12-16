@@ -936,6 +936,9 @@ pub const SkillImportTarget = skill_runtime.ImportTarget;
 pub const SkillImportEffect = skill_runtime.ImportEffect;
 pub const SkillImportSourceKind = skill_runtime.SourceKind;
 pub const skillImportReason = skill_runtime.importReason;
+pub const skillMutationReason = skill_runtime.mutationReason;
+pub const skillDetailReason = skill_runtime.detailReason;
+pub const skillMutationMayHaveCommitted = skill_runtime.mutationMayHaveCommitted;
 
 pub const Configuration = struct {
     log_sink: ?product_log.Sink = null,

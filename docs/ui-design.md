@@ -206,7 +206,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 
 主窗口使用 `hidden_inset_tall`：Renderer 命令栏承担自定义标题栏的产品视觉，不叠加独立的标准系统标题行。React 绘制产品 header，以 SDK 正式标记声明拖拽区域及交互排除，并绘制带固定 `data-metawork-window-control` 语义的窗口按钮；browser-side Bridge 只把窗口按钮转换为受限 Host command。Native SDK/OS 承担 native hit test、拖动循环、系统菜单、resize、close policy 与真实窗口状态；SDK 缺失的原生输入路径只按[已登记兼容能力](architecture.md#35-native-sdk)补齐。React component 不推断平台、不直接调用 transport，也不持有原生窗口 identity、handle 或执行权。
 
-- 命令栏与一级导航共用背景色。左上角使用静态横版品牌 SVG，保持原始比例和颜色，去除画板多余留白；无系统窗口按钮安全区冲突时，横版标志中的环形图形与左侧导航图标共用水平中心线；标志与操作图标组拉开适度间距，左栏开关和搜索之间沿用4 px按钮间距。品牌标志在命令栏中垂直居中，并保留系统窗口按钮安全区。左侧按钮组右侧的标题栏空白可拖动窗口。任务列表和中央工作区的上沿由同色细线相接，侧栏与工作区的竖分隔线及其交互高亮均从命令栏下沿开始。
+- 命令栏与一级导航共用背景色。左上角使用横版品牌组合（标志加字标），保持原稿比例和颜色；无系统窗口按钮安全区冲突时，其中的环形标志与左侧导航图标共用水平中心线；标志与操作图标组拉开适度间距，左栏开关和搜索之间沿用4 px按钮间距。品牌标志在命令栏中垂直居中，并保留系统窗口按钮安全区。左侧按钮组右侧的标题栏空白可拖动窗口。任务列表和中央工作区的上沿由同色细线相接，侧栏与工作区的竖分隔线及其交互高亮均从命令栏下沿开始。
 - macOS 保留系统交通灯；Windows 由 Renderer 绘制最小化、最大化/还原与关闭按钮。Host 只发布 `rendererControls` capability、`maximized` 真值和安全 inset，browser-side Bridge 将它们转换为 document dataset/CSS variables；React 不读取平台名或调用 transport，最大化与还原使用互斥的可访问按钮，由 Host 真值控制显隐；
 - 产品 header 默认视觉基线为 52 px；Windows Renderer header 沿用历史实现的 40 px 高度，每个 window control 使用 46 px 命中宽度并贴齐窗口右缘。关闭 hover/focus 使用系统危险红色，其余按钮保持中性色。macOS 交通灯与可拖动 top band 的真实安全区以 Host geometry 为准；
 - MetaWork 品牌标志位于命令栏左端、左栏开关之前，避开系统窗口按钮的安全区。命令栏另承载全局搜索、只读任务信息、Task Panel 常驻开关和按需异常/审批定位入口；不在 Task 名称前重复 Workspace，`左栏开关` 只控制能力与 Task 导航，不兼任 Task Panel 开关；
@@ -1363,10 +1363,9 @@ MetaWork 采用“明亮界面 + 紫色任务流”的桌面工具方向。视�
 
 ### 16.2 品牌资产
 
-- 命令栏使用用户提供的横版 `assets/brand/logo-ui-horizontal.svg`，保留品牌紫色环形与黑色字标；首页互动 Logo 使用对应的纯图形 `assets/brand/logo-ui-symbol.svg`。均紧裁画板留白并保持原始比例。`assets/brand/logo-ui-glass.png` 仅供尚未切换的旧呈现使用。应用名称保持 MetaWork，品牌图形不改变 UI 交互 token。
-- Windows 应用图标和托盘图标共用 `assets/brand/logo-mark.svg` 的双环轮廓，沿用原稿色 `#684096`；
-- macOS 应用图标使用品牌紫色 `#684096` 实色底和白色环形 Logo，图形居中并保留安全区，不附加渐变、玻璃、高光或阴影。`assets/icons/app-icon.svg` 为矢量来源，`assets/icons/app-icon.png` 为 1024 px 栅格资源，macOS Icon Composer 图层与 PNG 保持字节一致；平台负责标准图标外形裁切，材质效果保持关闭。
-- Windows 的 `assets/icons/app-icon.ico` 使用透明背景，紫色双环居中，约占画布宽度的 88%。各尺寸均保留透明通道与平滑边缘，开发窗口、任务栏及安装快捷方式使用同一 ICO；
+- `assets/brand/logo-mark.svg` 是唯一手工维护的 MetaWork 标志几何资产，使用批准的紫色双环标志与原稿颜色 `#684096`；`assets/brand/logo-wordmark.svg` 保存批准的 MetaWork 字形轮廓。命令栏左端与根连接失败工具栏使用横版品牌组合（标志加字标），新建任务页的互动 Logo 与关于对话框只使用标志，均保持原稿比例、间距与轮廓；字标使用当前主题正文色，独立标志保留原稿色和透明背景，不叠加底板、渐变、玻璃或改色滤镜，不改变 UI 交互 token。不同用途不得直接修改基础几何，而应在独立画布中处理安全区、背景、视觉居中和必要的小尺寸适配；
+- `assets/icons/app-icon.svg` 是通用 PNG 与 macOS 应用图标用途母版，使用纯白背景；可见标志居中并约占画布宽度 70%。`assets/icons/app-icon.png` 与 `assets/icons/MetaWork.icon` 从该视觉母版派生，Icon Composer 图层与 PNG 保持字节一致，不增加非设计渐变、shadow、specular 或 translucency；
+- Windows 的 `assets/icons/app-icon.ico` 直接从品牌标志派生，使用透明背景，可见主体约占画布宽度 88%，各尺寸保留透明通道与平滑边缘；开发窗口、任务栏及安装快捷方式使用同一 ICO，不叠加白色底板；
 - `assets/icons/tray-icon.svg` 使用透明背景，主体约占画布宽度 88%；macOS 作为 template image 使用，Windows 保留品牌色；
 - favicon 或其他用途资产只有出现真实 consumer 时才新增。用途资产可以调整内容占比、视觉居中、背景和小尺寸细节，但不得重新设计基础几何；
 - 图标编译、平台资源 staging、PE/ICNS/Assets.car、签名与打包验证属于工程和分发合同，分别由工程结构、平台文档与验证规范定义，不在本文复制实现步骤。
