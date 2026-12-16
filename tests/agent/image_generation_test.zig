@@ -1510,7 +1510,7 @@ const image_product = struct {
             .rejected => return error.TestUnexpectedResult,
         };
         candidate.deinit();
-        try std.testing.expect(control.completeCustomModelTest(command, true).accepted);
+        try std.testing.expect(control.completeCustomModelTest(command, .connected).accepted);
     }
 
     /// Drives the Run to its end, answering any card it raises with

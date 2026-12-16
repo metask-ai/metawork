@@ -1507,15 +1507,79 @@ pub const Runtime = struct {
     pub fn completeTest(
         self: *Runtime,
         command: contract.CustomModelTestCommand,
-        succeeded: bool,
+        result: contract.CustomModelTestResult,
     ) contract.CommandResult {
         self.assertMainThread();
         if (!self.store_healthy) return .rejected(.persistence_unavailable);
         var candidate = self.registry.clone() catch |err| return .rejected(mapRegistryError(err));
         defer candidate.deinit();
-        candidate.completeTest(command, succeeded) catch |err|
+        candidate.completeTest(command, result == .connected) catch |err|
             return .rejected(mapRegistryError(err));
-        return self.commitCandidate(&candidate, true, .authority, .complete_test);
+        const committed = self.commitCandidate(&candidate, true, .authority, .complete_test);
+        // Only a result the model now shows is recorded; a stale one changed
+        // nothing.
+        if (committed.accepted) switch (result) {
+            .connected => {},
+            .failed => |failure| self.recordTestFailed(failure),
+        };
+        return committed;
+    }
+
+    const TestStage = enum { probe, start };
+
+    /// A custom model's test that failed, once, with what the Provider
+    /// answered or where it failed. The person sees only that it failed. A
+    /// probe cancelled while closing is no verdict and is not recorded.
+    fn recordTestFailed(self: *const Runtime, failure: contract.CustomModelTestFailure) void {
+        const origin: log.Origin = switch (failure.reason) {
+            .cancelled => return,
+            // The key, the address and the model are what the person entered.
+            .provider_rejected => if (failure.category) |category| switch (category) {
+                .unauthorized, .forbidden, .invalid_request, .not_found => log.Origin.user,
+                .rate_limited, .provider_failure => .external_service,
+                .other => .unknown,
+            } else .external_service,
+            .invalid_result => .external_service,
+            .timed_out => .unknown,
+            .run_failed => if (failure.transport != null) log.Origin.environment else .internal,
+            .invalid_input, .not_started => .internal,
+        };
+        const sink = self.log_sink orelse return;
+        sink.record(.warn, .@"models.operation_failed", .{
+            .operation = Operation.test_model,
+            .stage = if (failure.reason == .not_started) TestStage.start else TestStage.probe,
+            .reason = failure.reason,
+            .http_status = failure.http_status,
+            .category = failure.category,
+            .transport = failure.transport,
+            .@"error" = failure.err,
+            .origin = origin,
+        });
+    }
+
+    /// A test that could not start because its key could not be read or its
+    /// request could not be configured.
+    pub fn recordTestStartRefused(self: *const Runtime, err: anyerror) void {
+        const origin: log.Origin = switch (err) {
+            // The vault holds no key for a Provider that says it has one,
+            // which resolveModel takes for a missing credential, or the
+            // model now serves another dialect: state, not a failure.
+            error.CredentialNotFound, error.ProtocolChanged => return,
+            // A key stored empty or unusable as a header, a request that
+            // cannot be configured, or no memory.
+            error.InvalidProvider, error.InvalidExecutionConfig, error.OutOfMemory => .internal,
+            error.CredentialStoreUnavailable => .environment,
+            // Every other refusal is the credential vault's own.
+            else => log.storageFailureOrigin(err),
+        };
+        const sink = self.log_sink orelse return;
+        sink.record(.warn, .@"models.operation_failed", .{
+            .operation = Operation.test_model,
+            .stage = TestStage.start,
+            .reason = contract.ManagementError.test_unavailable,
+            .@"error" = err,
+            .origin = origin,
+        });
     }
 
     /// Recovers the Models canonical store without destroying a valid current
@@ -1834,9 +1898,14 @@ pub const Runtime = struct {
         command: contract.CustomModelTestCommand,
     ) !contract.OwnedSourceCandidate {
         self.assertMainThread();
-        return self.resolveBindingCandidate(
-            try self.registry.probeBinding(command),
-        );
+        // The Provider, its generations, whether it is enabled and its key
+        // ready, and its model are the state the person sees: a test they
+        // refuse is no failure.
+        const binding = try self.registry.probeBinding(command);
+        return self.resolveBindingCandidate(binding) catch |err| {
+            self.recordTestStartRefused(err);
+            return err;
+        };
     }
 
     /// Produces a complete owned execution candidate for an explicit model.
@@ -2735,7 +2804,7 @@ test "Models Runtime owns durable custom providers and source resolution" {
             .expected_provider_revision = selection.expected_provider_revision,
             .expected_source_generation = view.source_generation,
             .expected_catalog_generation = view.catalog_generation,
-        }, true).accepted);
+        }, .connected).accepted);
         const provider = runtime.views()[0];
         try std.testing.expectEqual(contract.Protocol.openai_responses, runtime.exact(
             .{ .source_id = selection.source_id, .model_id = "gpt-5" },
@@ -2814,6 +2883,101 @@ test "Models Runtime owns durable custom providers and source resolution" {
     }
 }
 
+test "a custom model test that failed is recorded once with what the Provider answered" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(std.testing.io, &path);
+    var vault: TestVault = .{};
+    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+    try runtime.start(path[0..length], vault.port());
+    defer {
+        runtime.stop();
+        runtime.deinit();
+    }
+    try createTestProviderWithModel(&runtime, "custom-secret", .{
+        .display_name = "Other connection",
+        .protocol = .openai_responses,
+        .normalized_base_url = "https://other.example.com/v1/responses",
+    }, .{ .id = "other-model" });
+    var records: log.testing.Records = .{ .only = .@"models.operation_failed" };
+    runtime.log_sink = records.sink();
+    defer runtime.log_sink = null;
+    const target: contract.ModelRef = .{ .source_id = TestVault.slot, .model_id = "other-model" };
+    const results = [_]contract.CustomModelTestResult{
+        // Closing cancelled the probe: no verdict on the Provider.
+        .{ .failed = .{ .reason = .cancelled } },
+        .{ .failed = .{ .reason = .provider_rejected, .http_status = 401, .category = .unauthorized } },
+        .{ .failed = .{ .reason = .run_failed, .transport = .connect } },
+        .connected,
+    };
+    var last: contract.CustomModelTestCommand = undefined;
+    for (results) |result| {
+        const current = runtime.views()[0];
+        last = .{
+            .model = target,
+            .expected_provider_revision = current.provider_revision,
+            .expected_source_generation = current.source_generation,
+            .expected_catalog_generation = current.catalog_generation,
+        };
+        try std.testing.expect(runtime.submitCommand(.{ .test_model = last }).accepted);
+        try std.testing.expect(runtime.completeTest(last, result).accepted);
+    }
+    // A completion for a test already settled changes nothing.
+    try std.testing.expect(!runtime.completeTest(last, .{ .failed = .{ .reason = .timed_out } }).accepted);
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(0, .@"models.operation_failed", .warn, .{
+        .operation = "test_model",
+        .stage = "probe",
+        .reason = "provider_rejected",
+        .http_status = 401,
+        .category = "unauthorized",
+        .origin = "user",
+    });
+    try records.expect(1, .@"models.operation_failed", .warn, .{
+        .operation = "test_model",
+        .stage = "probe",
+        .reason = "run_failed",
+        .transport = "connect",
+        .origin = "environment",
+    });
+    // A test refused before it started. A stale command, a key the vault
+    // no longer holds and a Provider whose key is then marked missing are
+    // the state the person sees; a credential store that cannot be read is
+    // recorded.
+    const Probe = struct {
+        fn command(models: *Runtime, model: contract.ModelRef) contract.CustomModelTestCommand {
+            const now = models.views()[0];
+            return .{
+                .model = model,
+                .expected_provider_revision = now.provider_revision,
+                .expected_source_generation = now.source_generation,
+                .expected_catalog_generation = now.catalog_generation,
+            };
+        }
+    };
+    var stale = Probe.command(&runtime, target);
+    stale.expected_provider_revision +%= 1;
+    try std.testing.expectError(error.GenerationMismatch, runtime.resolveProbeCandidate(stale));
+    const vault_port = runtime.credential_vault;
+    runtime.credential_vault = null;
+    try std.testing.expectError(error.CredentialStoreUnavailable, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
+    runtime.credential_vault = vault_port;
+    vault.present = false;
+    try std.testing.expectError(error.CredentialNotFound, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
+    const now = runtime.views()[0];
+    try std.testing.expect((try runtime.resolveModel(target, now.source_generation, now.catalog_generation)) == null);
+    try std.testing.expectError(error.InvalidProvider, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(2, .@"models.operation_failed", .warn, .{
+        .operation = "test_model",
+        .stage = "start",
+        .reason = "test_unavailable",
+        .@"error" = "CredentialStoreUnavailable",
+        .origin = "environment",
+    });
+}
+
 test "Models explicit resolution preserves the global default across sources" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2844,7 +3008,7 @@ test "Models explicit resolution preserves the global default across sources" {
         .expected_catalog_generation = configuring.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
     const ready = runtime.views()[0];
     try std.testing.expect((try runtime.resolveModel(target, ready.source_generation +% 1, ready.catalog_generation)) == null);
     try std.testing.expect((try runtime.resolveModel(target, ready.source_generation, ready.catalog_generation +% 1)) == null);
@@ -2964,7 +3128,7 @@ test "credential replacement revokes readiness before writing and restores fresh
         .expected_provider_revision = initial.provider_revision,
         .expected_source_generation = initial.source_generation,
         .expected_catalog_generation = initial.catalog_generation,
-    }, true).accepted);
+    }, .connected).accepted);
     try std.testing.expect(runtime.rememberPreference(.{ .source_id = TestVault.slot, .model_id = "model-1" }).accepted);
 
     try std.testing.expect(!runtime.replaceCredential(" new-secret\t", selection).accepted);
@@ -3581,7 +3745,7 @@ test "fixed image model resolves without user configuration alongside a Custom d
         .expected_catalog_generation = provider.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
     try std.testing.expect(runtime.rememberPreference(probe.model).accepted);
     const dialogue_revision = runtime.view().selection_revision;
     const catalog = test_image_catalog;
@@ -4494,7 +4658,7 @@ test "one lookup answers every source state for both identities" {
         .expected_catalog_generation = untested.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
 
     const source = fixture.provider();
     const provider = runtime.views()[0];

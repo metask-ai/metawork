@@ -2862,8 +2862,10 @@ pub const Runtime = struct {
         var candidate = self.custom_providers.resolveProbeCandidate(command) catch
             return .{ .rejected = .test_unavailable };
         defer candidate.deinit();
-        var execution = candidate.intoConfig(execution_generation) catch
+        var execution = candidate.intoConfig(execution_generation) catch |err| {
+            self.custom_providers.recordTestStartRefused(err);
             return .{ .rejected = .test_unavailable };
+        };
         const result = self.custom_providers.submitCommand(.{
             .test_model = command,
         });
@@ -2878,9 +2880,9 @@ pub const Runtime = struct {
     pub fn completeCustomModelTest(
         self: *Runtime,
         command: models_contract.CustomModelTestCommand,
-        succeeded: bool,
+        outcome: models_contract.CustomModelTestResult,
     ) models_contract.CommandResult {
-        const result = self.custom_providers.completeTest(command, succeeded);
+        const result = self.custom_providers.completeTest(command, outcome);
         if (result.accepted) {
             self.finishModelsCommitNoFail();
         }
@@ -3097,7 +3099,7 @@ pub const Runtime = struct {
         // network probe during Application bootstrap. Releasing this owned
         // config before completion preserves the normal probe ownership shape.
         probe.deinit();
-        if (!self.completeCustomModelTest(probe_command, true).accepted)
+        if (!self.completeCustomModelTest(probe_command, .connected).accepted)
             return error.InvalidAutomationExecution;
 
         view = self.modelsView();
@@ -16269,7 +16271,7 @@ fn createReadyTestCustomProvider(
         .rejected => return error.TestUnexpectedResult,
     };
     defer probe.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe_command, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe_command, .connected).accepted);
     return selection;
 }
 

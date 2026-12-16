@@ -343,6 +343,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 操作：新建、修改、删除 Provider，测试模型，增、改、删模型，记录测试结果，修改内置 Provider 的地址，替换密钥，保存推理强度，重置模型存储。
   - 字段：`operation`、`stage`、界面得到的 `reason`、`error`、`origin`。阶段区分取新代次（随机数）、编码、凭据存储、注册表自身的账目、提交、读回存储和替换为空存储。提交失败记折叠前的系统错误。
   - 不记：输入校验、Provider 或模型已不在、代次已变、容量、正在进行，以及存储在请求前就已不可用。Models 自己发起的账目写入（清理凭据、标记凭据缺失）不记。
+  - 测试自定义模型失败、结果已落到模型上时，记一次 warn（`operation=test_model`，`stage=probe`）：探测的原因、服务商的 `http_status` 和拒绝类别 `category`、传输失败的阶段 `transport`、没能开始时 Host 的 `error`。密钥、地址、模型名被拒归为 `user`，限流和服务商故障归为 `external_service`，传输失败归为 `environment`。关闭时取消的探测和已过期的结果不记；界面仍只看到成功或失败。
+  - 测试没能开始、原因是读不到密钥或请求配置不出来时，记 `stage=start`，原因是界面得到的 `test_unavailable`：凭据库读不了归为 `environment`，存的密钥不能用、配置不出来、内存不足归为 `internal`。Provider 或模型已不在、代次已变、Provider 已停用或密钥未就绪、凭据库里没有这把密钥，都是用户看得到的状态，不记。
 - Account 记 `account.operation_failed`，补两类没有用户尝试记录的失败：
   - 系统打不开充值页：error，`operation=open_recharge`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
   - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。

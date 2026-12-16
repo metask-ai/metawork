@@ -173,8 +173,8 @@ fn controlSubmitCustomProvider(context: *anyopaque, command: models_contract.Cus
 fn controlBeginCustomProviderProbe(context: *anyopaque, command: models_contract.CustomModelTestCommand) models_contract.Preparation {
     return controlOwner(context).beginCustomProviderProbe(command);
 }
-fn controlCompleteCustomModelTest(context: *anyopaque, command: models_contract.CustomModelTestCommand, succeeded: bool) models_contract.CommandResult {
-    return controlOwner(context).completeCustomModelTest(command, succeeded);
+fn controlCompleteCustomModelTest(context: *anyopaque, command: models_contract.CustomModelTestCommand, result: models_contract.CustomModelTestResult) models_contract.CommandResult {
+    return controlOwner(context).completeCustomModelTest(command, result);
 }
 fn controlFollowMetaskPrincipal(context: *anyopaque, principal_ref: ?[]const u8, generation: u64) models_contract.MetaskFollow {
     return controlOwner(context).followMetaskPrincipal(principal_ref, generation);

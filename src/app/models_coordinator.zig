@@ -21,6 +21,27 @@ pub const ProbeNotifier = struct {
     }
 };
 
+/// The Agent's probe outcome as Product names it. The tags match name for
+/// name; a new one on either side fails to compile here.
+fn testResult(outcome: agent.ProviderProbeOutcome) models_contract.CustomModelTestResult {
+    const Failure = models_contract.CustomModelTestFailure;
+    return switch (outcome) {
+        .connected => .connected,
+        .failed => |failed| .{ .failed = .{
+            .reason = switch (failed.reason) {
+                inline else => |tag| @field(Failure.Reason, @tagName(tag)),
+            },
+            .http_status = failed.http_status,
+            .category = if (failed.category) |category| switch (category) {
+                inline else => |tag| @field(Failure.Category, @tagName(tag)),
+            } else null,
+            .transport = if (failed.transport) |transport| switch (transport) {
+                inline else => |tag| @field(Failure.Transport, @tagName(tag)),
+            } else null,
+        } },
+    };
+}
+
 const ProbeJob = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -33,7 +54,8 @@ const ProbeJob = struct {
     expected_catalog_generation: u64,
     execution: ?models_contract.OwnedConfig = null,
     cancellation: agent.ProviderProbeCancellation = .{},
-    succeeded: bool = false,
+    /// What the probe came to; a probe that never finished did not connect.
+    result: models_contract.CustomModelTestResult = .{ .failed = .{ .reason = .run_failed } },
     finished: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
@@ -83,7 +105,7 @@ const ProbeJob = struct {
     fn run(self: *ProbeJob) void {
         const execution = &self.execution.?;
         const input = execution.input();
-        self.succeeded = agent.runProviderProbe(self.io, self.completion_transport, .{
+        self.result = testResult(agent.runProviderProbe(self.io, self.completion_transport, .{
             .target = .{
                 .provider_id = input.target.provider_id,
                 .protocol = agent_protocol.toAgent(input.target.protocol),
@@ -91,7 +113,7 @@ const ProbeJob = struct {
                 .model = input.target.model,
             },
             .credential = input.api_key,
-        }, &self.cancellation) == .connected;
+        }, &self.cancellation));
         execution.deinit();
         self.execution = null;
         self.finished.store(true, .release);
@@ -498,8 +520,8 @@ pub const Coordinator = struct {
             },
         };
         job.installExecution(&execution);
-        job.start() catch {
-            _ = self.management.completeCustomModelTest(job.command(), false);
+        job.start() catch |err| {
+            _ = self.management.completeCustomModelTest(job.command(), .{ .failed = .{ .reason = .not_started, .err = err } });
             job.deinit();
             return .rejected(.local_resource_exhausted);
         };
@@ -653,7 +675,7 @@ pub const Coordinator = struct {
             job.join();
             _ = self.management.completeCustomModelTest(
                 job.command(),
-                job.succeeded,
+                job.result,
             );
             self.probe_job = null;
             job.deinit();
@@ -1102,4 +1124,15 @@ test "image Run preparation renews from the candidate's own generation and freez
     fixture.available = false;
     try std.testing.expect(port.prepare(authority) == null);
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+}
+
+test "a probe outcome reaches Models with what the Provider answered" {
+    try std.testing.expectEqual(models_contract.CustomModelTestResult.connected, testResult(.connected));
+    const refused = testResult(.{ .failed = .{ .reason = .provider_rejected, .http_status = 429, .category = .rate_limited } });
+    try std.testing.expectEqual(models_contract.CustomModelTestFailure.Reason.provider_rejected, refused.failed.reason);
+    try std.testing.expectEqual(@as(?u16, 429), refused.failed.http_status);
+    try std.testing.expectEqual(@as(?models_contract.CustomModelTestFailure.Category, .rate_limited), refused.failed.category);
+    const unreachable_provider = testResult(.{ .failed = .{ .reason = .run_failed, .transport = .tls } });
+    try std.testing.expectEqual(@as(?models_contract.CustomModelTestFailure.Transport, .tls), unreachable_provider.failed.transport);
+    try std.testing.expectEqual(models_contract.CustomModelTestFailure.Reason.cancelled, testResult(.{ .failed = .{ .reason = .cancelled } }).failed.reason);
 }
