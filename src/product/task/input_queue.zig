@@ -816,6 +816,25 @@ pub fn recordInputFailed(self: *Runtime, task_id: u64, failure: InputFailure, te
     });
 }
 
+/// A message sent while a Run was answering that could not continue it.
+/// The person sees the reason on the message; this is its one record,
+/// with the error behind it.
+pub fn recordContinuationFailed(self: *Runtime, task_id: u64, failure: InputFailure) void {
+    const sink = self.log_sink orelse return;
+    sink.record(inputFailureLevel(failure.reason, failure.cause), .@"input.failed", .{
+        .task_id = task_id,
+        .kind = InputFailureKind.additional,
+        .reason = failure.reason,
+        .@"error" = failure.cause,
+        .blocking_task_id = failure.blocking_task_id,
+        .origin = inputFailureOrigin(failure.reason, failure.cause),
+    });
+}
+
+/// Which message an input.failed names: a queued one, or one sent to
+/// continue the Run already answering.
+const InputFailureKind = enum { additional };
+
 pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: InputFailure) void {
     const reason = failure.reason;
     const blocking_task_id = failure.blocking_task_id;
