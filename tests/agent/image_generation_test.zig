@@ -3567,17 +3567,13 @@ test "GenerateImage canonical Product lists an image generated through the execu
 
     // The first Run generates the image and delivers nothing; the second only answers.
     const first_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image." });
-    try image_product.finish(&control, task_id, first_id, null);
+    // No card: GenerateImage is routine, in manual approval too.
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, first_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
     const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Thanks." });
-    const task = control.testTask(task_id).?;
-    for (0..10000) |_| {
-        try control.drainAgentEvents();
-        const run = image_product.task_api.testing.state_module.findRun(task.durable.runs, second_id).?;
-        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and run.execution == null) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, second_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
+    const task = control.testTask(task_id).?;
     for (task.durable.runs) |entry| if (entry) |run| for (run.outputs) |output| try std.testing.expect(output == null);
 
     const Listed = struct {
