@@ -61,7 +61,6 @@
 | [Metask 来源代次改写](#metask-来源代次改写) | 过渡 | 0.2.10–0.2.14 |
 | [MCP 配置 schema 2 迁移](#mcp-配置-schema-2-迁移) | 过渡 | 0.1.0–0.2.10 |
 | [MCP 配置 schema 3 迁移](#mcp-配置-schema-3-迁移) | 过渡 | 0.2.11 至 `<M>` 的前一个版本 |
-| [Office Skill 偏好合并](#office-skill-偏好合并) | 过渡 | 0.2.4 至 `<O>` 的前一个版本 |
 | [Models 退役格式识别](#models-退役格式识别) | 过渡 | 0.1.6–0.2.9 |
 | [定时任务退役格式识别](#定时任务退役格式识别) | 过渡 | 0.1.0–0.2.9 |
 | [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
@@ -100,15 +99,6 @@
 - **为什么需要**：0.2.10–0.2.14 写入随机代次，0.3.0 起改为派生。
 - **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
 - **删除后旧版本用户怎么升级**：0.2.10–0.2.14 的用户先安装任一 0.3.x 并启动一次。直接升级时，仍绑定旧代次的定时任务无法解析来源（推断）。
-
-### Office Skill 偏好合并
-
-- **做什么**：`skill-enablement.json` 还是 schema 1 时，按原规则严格解码，再把旧的三个内置 Office Skill（`docx`、`pptx`、`xlsx`）的启用偏好转成取代它们的 `office`，按实际生效的结果算：每个范围（用户级、每个工作区）先算出三者在这个范围里是否生效（工作区有覆盖用覆盖，没有就用用户级），`office` 取三者的「与」；工作区的结果和用户级一样就不留覆盖，不一样才写覆盖；已经写着 `office` 的范围以它为准。三个旧键都删掉，以后同名的 Skill 不会继承。Skill 状态在同次启动把结果以 atomic replace 写回 schema 2；写回失败只记 `storage.rewrite_failed`，状态仍为 `ready`，下次启动再写。
-- **代码**：`src/product/skill/office_preferences_v1.zig` 的 `carryOver`，入口是 `src/product/skill/enablement.zig` 的 `decode`（只在 schema 1 时调用）；写回在 `src/product/skill/state.zig` 的 `State.init`，按「解码结果重新编码后与读到的字节不同」判断，本身不认识 schema 1。guard：`scripts/architecture-boundaries.test.mjs` 的 `the Office Skill preference carry-over stays in its transition module`，以及 `the Office Skill preference carry-over names its first release before one ships`（`<O>` 还没填时 `app.zon` 只能是 0.3.8，即本项合入时 main 的版本；升版本的提交必须同时填上），都用违规样本证明生效。测试在 `office_preferences_v1.zig` 和 `state.zig`。
-- **owner**：Product Skill（启用策略 store）。
-- **为什么需要**：0.2.4 起内置 docx、pptx、xlsx 三个 Office Skill，到 `<O>` 的前一个版本都写 schema 1；`<O>` 起只有一个 `office`，写 schema 2。`<O>` 在升版本时填入。
-- **删除条件**：待定。建议 `<O>` 之后再发出两个对外版本时删除。
-- **删除后旧版本用户怎么升级**：先安装 `<O>` 到删除前的任一版本并启动一次。直接升级时 schema 1 的文件无法解码：所有 Skill 启用偏好丢失，store 从空状态开始，`office` 回到默认启用。删除时 `state.zig` 的写回保留，它不属于这一项。
 
 ### MCP 配置 schema 2 迁移
 

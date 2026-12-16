@@ -589,7 +589,6 @@ pub const State = struct {
                 .unavailable;
         if (configuration.enablement.restore_failed)
             enablement_health = .read_failed;
-        var enablement_abandoned = false;
         var enablement_store = if (enablement_health == .ready and
             configuration.enablement.restored_bytes != null)
             enablement.decode(
@@ -599,7 +598,6 @@ pub const State = struct {
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => abandoned: {
-                    enablement_abandoned = true;
                     if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
                     var empty = try enablement.Store.init(
                         allocator,
@@ -624,24 +622,6 @@ pub const State = struct {
         else
             try enablement.Store.init(allocator, enablement_limits);
         errdefer enablement_store.deinit();
-        // A store read in an earlier schema is written back once in the
-        // current one, so the old schema stops being read at the next start.
-        // The old bytes still decode to the same store, so a write that fails
-        // only logs, the store stays ready and the next start tries again.
-        if (enablement_health == .ready and !enablement_abandoned and configuration.enablement.restored_bytes != null) rewrite: {
-            const restored = configuration.enablement.restored_bytes.?;
-            const output = allocator.alloc(u8, enablement.max_store_bytes) catch |err| {
-                noteRewriteFailed(configuration.log_sink, err);
-                break :rewrite;
-            };
-            defer allocator.free(output);
-            const bytes = enablement.encode(output, &enablement_store) catch |err| {
-                noteRewriteFailed(configuration.log_sink, err);
-                break :rewrite;
-            };
-            if (std.mem.eql(u8, bytes, restored)) break :rewrite;
-            configuration.enablement.file_store.?.commit(bytes) catch |err| noteRewriteFailed(configuration.log_sink, err);
-        }
         return .{
             .inventory = if (transactions == null) inventory else null,
             .transactions = transactions,
@@ -652,10 +632,6 @@ pub const State = struct {
             .enablement_health = enablement_health,
             .staging_root = staging_root,
         };
-    }
-
-    fn noteRewriteFailed(sink: ?log.Sink, err: anyerror) void {
-        if (sink) |observer| observer.record(.warn, .@"storage.rewrite_failed", .{ .store = log.Store.skills, .kind = .enablement, .reason = err, .origin = log.storageFailureOrigin(err) });
     }
 
     pub fn deinit(
@@ -756,70 +732,66 @@ test "a built-in root left out of a query is logged once until the root changes"
     try std.testing.expectEqual(2, records.count);
 }
 
-test "an enablement store read in an earlier schema is written back once in the current one" {
+test "an enablement store 0.3.8 wrote is read as it is, with office enabled by default" {
     const Fixture = struct {
         fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
     };
     var storage = std.testing.tmpDir(.{});
     defer storage.cleanup();
     var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    const earlier = "{\"schema\":1,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[]}";
-    const current = "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[]}";
-    try file_store.commit(earlier);
+    // The user turned off docx and review; one Workspace turned review back
+    // on and pptx off.
+    const written = "{\"schema\":1,\"last_revision\":5,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"docx\",\"review\"]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":5,\"enabled_override_skill_policy_keys\":[\"review\"],\"disabled_override_skill_policy_keys\":[\"pptx\"]}]}";
+    try file_store.commit(written);
     var records: log.testing.Records = .{};
-    for ([_][]const u8{ earlier, current }) |restored| {
-        var value = try State.init(std.testing.io, std.testing.allocator, .{
-            .log_sink = records.sink(),
-            .enablement = .{ .file_store = &file_store, .restored_bytes = restored },
-        }, .{
-            .max_assets = 4,
-            .max_policy_key_bytes = 64,
-        });
-        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-        try std.testing.expect(!value.enablement_store.isUserEnabled("review"));
-        const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
-        defer std.testing.allocator.free(bytes);
-        try std.testing.expectEqualStrings(current, bytes);
-    }
+    var value = try State.init(std.testing.io, std.testing.allocator, .{
+        .log_sink = records.sink(),
+        .enablement = .{ .file_store = &file_store, .restored_bytes = written },
+    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
+    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+    try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
     try std.testing.expectEqual(0, records.count);
-}
-
-test "an enablement store that cannot be written back stays ready and is written at the next start" {
-    const Fixture = struct {
-        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
-    };
-    var storage = std.testing.tmpDir(.{});
-    defer storage.cleanup();
-    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    const earlier = "{\"schema\":1,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[]}";
-    // A directory in the file's place refuses the write.
-    try storage.dir.createDir(std.testing.io, enablement.file_name, .default_dir);
-    var records: log.testing.Records = .{};
-    {
-        var value = try State.init(std.testing.io, std.testing.allocator, .{
-            .log_sink = records.sink(),
-            .enablement = .{ .file_store = &file_store, .restored_bytes = earlier },
-        }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
-        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-        try std.testing.expect(!value.enablement_store.isUserEnabled("review"));
-    }
-    try std.testing.expectEqual(1, records.count);
-    try std.testing.expectEqual(log.Event.@"storage.rewrite_failed", records.entries[0].event);
-    try storage.dir.deleteDir(std.testing.io, enablement.file_name);
-    {
-        var value = try State.init(std.testing.io, std.testing.allocator, .{
-            .log_sink = records.sink(),
-            .enablement = .{ .file_store = &file_store, .restored_bytes = earlier },
-        }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
-        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-        try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-    }
-    try std.testing.expectEqual(1, records.count);
+    const store = &value.enablement_store;
+    const workspace: enablement.WorkspaceIdentity = .{ .workspace_id = 7, .workspace_epoch = 1 };
+    const other: enablement.WorkspaceIdentity = .{ .workspace_id = 8, .workspace_epoch = 1 };
+    try std.testing.expect(!store.isUserEnabled("review"));
+    try std.testing.expectEqual(enablement.OverrideState.enabled, store.workspaceOverride(workspace, "review"));
+    try std.testing.expectEqual(@as(u64, 5), store.revision(workspace));
+    for ([_]enablement.WorkspaceIdentity{ workspace, other }) |identity|
+        try std.testing.expect(store.isEnabled(identity, "office"));
+    try std.testing.expect(store.isUserEnabled("office"));
     const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(bytes);
-    try std.testing.expect(std.mem.startsWith(u8, bytes, "{\"schema\":2,"));
+    try std.testing.expectEqualStrings(written, bytes);
+}
+
+test "an enablement store in schema 2 is abandoned without blocking startup" {
+    const Fixture = struct {
+        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
+    };
+    var storage = std.testing.tmpDir(.{});
+    defer storage.cleanup();
+    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+    // Development builds of main wrote schema 2 for a day.
+    const development = "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"office\",\"review\"]},\"workspaces\":[]}";
+    try file_store.commit(development);
+    var records: log.testing.Records = .{ .only = .@"storage.quarantined" };
+    var value = try State.init(std.testing.io, std.testing.allocator, .{
+        .log_sink = records.sink(),
+        .enablement = .{ .file_store = &file_store, .restored_bytes = development },
+    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
+    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = "enablement", .origin = "unknown" });
+    try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
+    try std.testing.expect(value.enablement_store.isUserEnabled("office"));
+    try std.testing.expect(value.enablement_store.isUserEnabled("review"));
+    const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings(
+        "{\"schema\":1,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[]}",
+        bytes,
+    );
 }
 
 test "failed abandoned management replacement remains corrupt" {

@@ -109,9 +109,12 @@
 - `.gitattributes:4-7`（保留 :8 的 `archive.py`）。
 - 敏感读取豁免：去掉 `builtin_office_directory` 和 `sensitive_data_directories` 的排除（`src/app/paths.zig:196-211`，注意那个数组按 `len - 1` 定长，要一起改）以及 `sensitive_places.zig:166-177` 的断言。`builtin-office` 是否留在 `protected_data_directories` 跟待决项 D5 走：目录还留在用户磁盘上就留着（拒绝写入），它随之变成普通敏感数据目录。新 Skill 在安装目录里，本来就不是敏感位置，不需要豁免。
 
-用户磁盘上会剩下：`<data>/builtin-office/<hash>/`（自 0.2.4 起每个归档版本一份，从未清理）、旧私有环境 `OfficeDependencies`、`skill-enablement.json` 里的旧键（迁移会处理）、引用了旧 Skill 的草稿选择。怎么处理见 D5。
+用户磁盘上会剩下：`<data>/builtin-office/<hash>/`（自 0.2.4 起每个归档版本一份，从未清理）、旧私有环境 `OfficeDependencies`、`skill-enablement.json` 里的旧键（12-15 起不再迁移，见 §3.1.4）、引用了旧 Skill 的草稿选择。怎么处理见 D5。
 
 #### 3.1.4 禁用偏好怎么迁移
+
+> 12-15 撤回：用户定不做这段迁移。`skill-enablement.json` 回到 schema 1，`office_preferences_v1.zig`、`state.zig` 的启动写回和 `storage.rewrite_failed` 事件、守卫和过渡登记都已删除；旧的 `docx`、`pptx`、`xlsx` 记录原样留在文件里，`office` 按默认启用。下面是当时的方案，留作记录。
+
 - `skill-enablement.json` 升到 schema 2。schema 1 用**原来的严格规则**解码（字段、版本号、重复、重叠检查都不放宽，`enablement.zig:454-512`），然后一次性映射；Skill 状态在同次启动把结果写回 schema 2（实现时改的：只等下一次提交的话，从不改偏好的用户的文件会一直停在 schema 1，过渡代码删掉后就丢光偏好）。写回按「重新编码后与读到的字节不同」判断，不认识 schema 1，删过渡代码时保留。schema 3 及其他值仍判损坏。
 - 映射规则（12-14 审查后改为按实际生效状态算，取代 #413 只看显式设置的规则）：
   - 每个范围（用户级、每个工作区）先算出 docx、pptx、xlsx 在这个范围里是否生效（工作区有覆盖用覆盖，没有就用用户级），`office` 取三者的「与」。
