@@ -6996,6 +6996,66 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
         },
         @field(commands.Name, commands.update_scheduled_task), @field(commands.Name, commands.delete_scheduled_task), @field(commands.Name, commands.set_scheduled_task_enabled) => switch (err) {
             error.ScheduledTaskEpochMismatch, error.UnknownScheduledTask, error.ScheduledTaskNeedsAttention => null,
+            // A schedule the person wrote that does not validate.
+            error.InvalidSchedule, error.InvalidScheduledTaskInput => .user,
+            else => .internal,
+        },
+        @field(commands.Name, commands.create_scheduled_task) => switch (err) {
+            error.InvalidSchedule, error.InvalidScheduledTaskInput => .user,
+            else => .internal,
+        },
+        // The Task or Run the person acted on has ended or moved on.
+        @field(commands.Name, commands.stop), @field(commands.Name, commands.cancel) => switch (err) {
+            error.UnknownTask, error.TaskClosing, error.NoSuchRun => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.respond_ui) => switch (err) {
+            // The request was answered, withdrawn or replaced meanwhile.
+            error.UnknownTask, error.TaskClosing, error.NoSuchRun, error.NoPendingUiRequest, error.StaleUiResponse => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.cancel_compact) => switch (err) {
+            error.UnknownTask, error.NoSuchCompact => null,
+            else => .internal,
+        },
+        // Without a reason of their own, these still answer the request:
+        // a restore or a renewal under way, history whose last write is
+        // not known yet, or a Session still closing or none free.
+        @field(commands.Name, commands.run), @field(commands.Name, commands.restore_task) => switch (err) {
+            error.RestoreBusy,
+            error.McpRestoreBusy,
+            error.TaskPersistenceOutcomeUnknown,
+            error.RecoveryUnavailable,
+            error.SessionReleasing,
+            error.SessionCapacity,
+            error.TaskClosing,
+            => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.cancel_attachment_add) => switch (err) {
+            // The add is between steps; the Renderer asks again.
+            error.AttachmentCancelBusy => null,
+            else => .internal,
+        },
+        // Attachments records a staged file it could not remove where the
+        // removal failed.
+        @field(commands.Name, commands.release_attachment), @field(commands.Name, commands.cancel_attachment_receive), @field(commands.Name, commands.finish_attachment_receive) => switch (err) {
+            error.CleanupFailed => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.choose_automatic_workspace_root), @field(commands.Name, commands.reset_automatic_workspace_root), @field(commands.Name, commands.retry_automatic_workspace_root) => switch (err) {
+            // Another change of the root came first.
+            error.AutomaticWorkspaceRootGenerationMismatch => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.window_chrome_refresh), @field(commands.Name, commands.window_chrome_control), @field(commands.Name, commands.window_chrome_disconnect) => switch (err) {
+            // The page asked for a document the window has since replaced.
+            error.StaleWindowChromeDocument => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.read_run_process), @field(commands.Name, commands.snapshot) => switch (err) {
+            // Read before the first projection was published.
+            error.InvalidViewRequest => null,
             else => .internal,
         },
         else => .internal,
@@ -11253,6 +11313,26 @@ test "Bridge diagnostics record why a feedback part was not staged, but not a se
     for ([_]anyerror{ error.InvalidFeedbackKey, error.FeedbackOffsetMismatch, error.OutOfMemory }) |err|
         try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(stage, err));
     try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(stage, error.FeedbackTooLarge));
+}
+
+test "Bridge diagnostics skip a command's normal outcomes and what its owner already recorded" {
+    const skipped = .{
+        .{ commands.stop, error.TaskClosing },
+        .{ commands.cancel, error.NoSuchRun },
+        .{ commands.respond_ui, error.StaleUiResponse },
+        .{ commands.cancel_compact, error.NoSuchCompact },
+        .{ commands.run, error.RestoreBusy },
+        .{ commands.restore_task, error.TaskPersistenceOutcomeUnknown },
+        .{ commands.cancel_attachment_add, error.AttachmentCancelBusy },
+        .{ commands.release_attachment, error.CleanupFailed },
+        .{ commands.reset_automatic_workspace_root, error.AutomaticWorkspaceRootGenerationMismatch },
+        .{ commands.window_chrome_refresh, error.StaleWindowChromeDocument },
+        .{ commands.read_run_process, error.InvalidViewRequest },
+    };
+    inline for (skipped) |case| try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(@field(commands.Name, case[0]), case[1]));
+    try std.testing.expectEqual(@as(?log.Origin, .user), commandFailureOrigin(@field(commands.Name, commands.create_scheduled_task), error.InvalidSchedule));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, commands.respond_ui), error.UiRequestIdentityCollision));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, commands.run), error.OutOfMemory));
 }
 
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {
