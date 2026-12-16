@@ -340,6 +340,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 不记：用户输入没通过校验、存储在请求前就已阻塞（变为阻塞时已由 `storage.health_changed` 记过），以及授权、刷新这类 MCP 自己发起的变更（它们有自己的结果记录）。
   - HTTP 草稿探测的应答编码失败、验证后添加的结果编码失败，由 Bridge 记 `bridge.command_failed`。
 - 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
+- Session 关不掉时，Task 记一次 `task.session_close_failed`：`task_id`、`stage`（关闭、关闭后释放、起不了关闭线程）、`error`、关闭结果 `completion`、`origin`。关闭线程把阶段和错误写进附着状态，再发布完成标志；记录在主线程合并完成时做。恢复会话丢弃候选时关不掉，由 `task.recovery_finished` 记，不在这里重复。
 - §7.2 的启动结果由单实例仲裁记录。§12 中反馈附带的日志与 §13 的读取脚本已实现；"打开日志文件夹"与"导出诊断包"、§6 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。
