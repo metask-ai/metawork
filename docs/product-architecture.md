@@ -359,7 +359,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 ##### 首次创作的下载确认
 
-`LoadOfficeDependencies` 的答案在 Product 准备一轮的 Office 效果时冻结（`src/product/control/file_readers.zig`）：组件就绪时为解释器绝对路径与组件版本，否则为阶段与原因，并按这一轮的 `permission_interaction` 记下是否有人回答。回调线程只读这份冻结值，不碰 Product 状态，不等主线程。冻结值可能过时（本轮期间组件在别处装好）：模型拿到的是未就绪，卡片显示的是实时状态，多一次点击，不出错。有人回答且未就绪时，回调把 `(task, run)` 放进 Control 持有的交接信箱（`control/office_handoff.zig`）并唤醒主线程；主线程持锁只为复制已排队的请求，所以回调不等主线程的工作，信箱已满才丢弃，模型仍得到状态。用户拒绝后 Control 把这一轮记进同一个信箱，这一轮之后的调用得到 `declined`，不再发起请求。
+`LoadPythonRuntime` 的答案在 Product 准备一轮的 Office 效果时冻结（`src/product/control/file_readers.zig`）：组件就绪时为解释器绝对路径与组件版本，否则为阶段与原因，并按这一轮的 `permission_interaction` 记下是否有人回答。回调线程只读这份冻结值，不碰 Product 状态，不等主线程。冻结值可能过时（本轮期间组件在别处装好）：模型拿到的是未就绪，卡片显示的是实时状态，多一次点击，不出错。有人回答且未就绪时，回调把 `(task, run)` 放进 Control 持有的交接信箱（`control/office_handoff.zig`）并唤醒主线程；主线程持锁只为复制已排队的请求，所以回调不等主线程的工作，信箱已满才丢弃，模型仍得到状态。用户拒绝后 Control 把这一轮记进同一个信箱，这一轮之后的调用得到 `declined`，不再发起请求。
 
 请求属于 Task（`src/product/task/office_request.zig`），只在内存：哪一轮发起，状态为未答复、已拒绝、已继续或已作废。Control 在每次生命周期 pass 排空信箱，把请求交给 Task；Task 只为最新一轮保留请求，同一轮再次发起不改变已有答复，只有已作废的请求在它那一轮仍是最新一轮时可以重新打开。请求有效的条件由 Task 判断：未答复，是最新一轮的且这一轮仍在投影里，这一轮在运行或已正常完成（停止、取消、中断、失败都使它失效），Task 打开、未归档、未在删除。Task 在接收任何普通输入（包括并进当前一轮的消息）、归档和开始删除时把请求作废，之后取消归档或消息失败都不会恢复它。拒绝只在组件未安装且不忙时提供。继续要求组件就绪、发起的那一轮正常完成、Task 空闲；Task 在同一步里把 Renderer 给出的句子当作普通输入接收（与发送消息相同的检查，操作以该轮命名）并标为已继续，接收失败时状态不变。投影里的 `continueBlocker` 用输入框的接纳原因（`inputAcceptanceReason`、Metask 输入阻挡）预告会被拒的继续；被拒的答复由 Task 记 `office.request_refused`，输入接纳失败照普通消息记 `input.rejected`。组件的事实（是否就绪、是否在忙、是否未安装）由 Control 按值交给 Task。
 
@@ -371,7 +371,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 内置 Skill 随应用安装：安装包在应用资源目录放 `skills/office/SKILL.md`（macOS 为 `Contents/Resources`，Windows 为 `bin` 旁的 `resources`），构建在可执行文件的同一相对位置安装同一文件，开发与安装版读同一布局。Application 启动时从可执行文件位置推出 `skills` 目录，核对 `office/SKILL.md` 是非空普通文件后，把规范路径作为内置来源根交给 Product；缺失或不完整时记 `app.office_skill_unavailable` 并且不交内置根，其他 Skill 来源和读取照常可用。运行中内置根打不开（例如应用被移动或替换）时，目录查询只少掉内置 Skill，个人和项目 Skill 照常返回，每个内置根记一次 `skill.builtin_unavailable`；标准默认根被挡时仍拒绝返回部分列表，只有内置根例外，因为它跟着应用走，不归用户的 Skill 目录管。启动不写数据目录，也不做内容发布；内置 Skill 只随应用版本变化。
 
-`office` Skill 只有一份说明，不带脚本、格式参考或私有环境：读取交给 `ReadOffice`；创作和整表计算在 Task 工作副本上，用 `LoadOfficeDependencies` 返回的 [Office Python 组件](#office-python-组件)解释器运行脚本；保存后用同一个库重开、用 `ReadOffice` 回读核对再交付，并说明仍需视觉确认或公式重算的部分。
+`office` Skill 只有一份说明，不带脚本、格式参考或私有环境：读取文字交给 `ReadOffice`；`ReadOffice` 不返回的版式、样式、形状位置、图表等的分析，以及创作和整表计算，都用 `LoadPythonRuntime` 返回的 [Office Python 组件](#office-python-组件)解释器运行脚本；保存后用同一个库重开、用 `ReadOffice` 回读核对再交付，并说明仍需视觉确认或公式重算的部分。
 
 旧版本把 docx、pptx、xlsx 三个 Skill 发布在数据目录的 `builtin-office` 下，并让模型经 Shell 在用户级 `OfficeDependencies` 目录准备私有 Python 与 Node。两者都不再使用，也不自动删除；`builtin-office` 仍按 MetaWork 数据目录保护和判定敏感读取。旧启用偏好的合并见 [§2.4](#24-skill-authority-与本地资产) 的 Skill 持久记录。
 

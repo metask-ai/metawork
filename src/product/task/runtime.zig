@@ -1667,7 +1667,7 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// A Run's LoadOfficeDependencies raised an Office request. Only the
+    /// A Run's LoadPythonRuntime raised an Office request. Only the
     /// Task's latest Run raises one (office_request.zig). False when nothing
     /// changed.
     pub fn raiseOfficeRequest(self: *Runtime, task_id: u64, run_id: u64) bool {

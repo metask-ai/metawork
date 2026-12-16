@@ -1,4 +1,4 @@
-//! The Office requests Runs raised, carried from LoadOfficeDependencies'
+//! The Office requests Runs raised, carried from LoadPythonRuntime'
 //! callback thread to the main thread, where Control hands each to its Task.
 //! A callback never waits for the main thread's work: the main thread holds
 //! the lock only to copy what is queued, so a callback that finds it taken
