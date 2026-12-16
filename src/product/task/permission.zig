@@ -257,7 +257,7 @@ pub fn answerFromPolicy(
 }
 
 /// Why MetaWork answered, as the log names it.
-pub const LogBasis = enum { routine, grant, hard_limit, user_named_host, read_only_tool };
+pub const LogBasis = enum { routine, grant, hard_limit, user_named_host, read_only_tool, routine_host_tool };
 
 pub fn logBasis(source: permission_decision.Source) LogBasis {
     return switch (source) {
@@ -266,6 +266,7 @@ pub fn logBasis(source: permission_decision.Source) LogBasis {
         .hard_limit => .hard_limit,
         .user_named_host => .user_named_host,
         .read_only_tool => .read_only_tool,
+        .routine_host_tool => .routine_host_tool,
     };
 }
 
@@ -284,7 +285,7 @@ pub fn recordPolicyAnswer(
     const latency_ms: ?u64 = if (observation.raised_boot_ms == 0) null else if (self.log_clock.now()) |now| now -| observation.raised_boot_ms else null;
     // Answers the history does not record are logged at debug.
     const recorded = switch (basis) {
-        .routine, .read_only_tool => false,
+        .routine, .read_only_tool, .routine_host_tool => false,
         .grant, .hard_limit, .user_named_host => true,
     };
     sink.record(if (recorded) .info else .debug, .@"permission.answered", .{
@@ -1003,11 +1004,13 @@ pub fn prepareUiRecord(
         .allow_session, .deny_session => {
             const run = task_state.findRun(task.durable.runs, run_id) orelse return error.StaleUiResponse;
             // The same judgement the card was drawn with: an allow it did not
-            // offer to remember is refused, however it arrives.
+            // offer to remember is refused, however it arrives. No card offers
+            // a remembered denial any more; one that still arrives is taken,
+            // as it only narrows.
             if (response.permission == .allow_session) {
                 const text = remember_text orelse return error.InvalidUiResponse;
                 const reviewer_denied = task.runtime.permission_review.reviewerDenied(run_id, request_id);
-                if (!try rememberAllowAvailable(self.allocator, text, request, reviewer_denied)) return error.InvalidUiResponse;
+                if (try judgeRememberAllow(self.allocator, text, request, reviewer_denied) != .available) return error.InvalidUiResponse;
             }
             const input = try self.allocator.create(PolicyInput);
             defer self.allocator.destroy(input);
@@ -1046,44 +1049,44 @@ pub fn rememberAvailable(
         !task.durable.permission_grants.full();
 }
 
-/// Whether a card may offer to remember an allow: only one it can state in
-/// full. The one judgement: the card is drawn with it and an answer is
-/// checked against it, with the projection the card uses (Control's known
-/// credentials). Never for a request the reviewer judged a deny
-/// (`reviewer_denied`, the review state's `reviewerDenied`): the person it
-/// went to may allow it once, not for the Task. Never for a request any of
-/// whose text the card would hide (its tool name, its arguments as sent or
-/// any string they decode to, its candidate target) or whose arguments do
-/// not decode, nor for a command that runs code from a file or from its own
-/// text, whose effect is whatever that code becomes. A remembered denial
-/// only narrows, so this never withholds one.
-pub fn rememberAllowAvailable(
+/// Whether a card may offer to remember an allow, and when not, why: only
+/// one it can state in full. The one judgement: the card is drawn with it and
+/// an answer is checked against it, with the projection the card uses
+/// (Control's known credentials). Never for a request the reviewer judged a
+/// deny (`reviewer_denied`, the review state's `reviewerDenied`): the person
+/// it went to may allow it once, not for the Task. Never for a request any of
+/// whose text the card would hide (its tool name, its arguments as sent or any
+/// string they decode to, its candidate target), nor for a command that runs
+/// code from a file or from its own text, whose effect is whatever that code
+/// becomes. Arguments that do not decode are refused too, with no reason the
+/// card states. Without `.available` the card offers nothing to remember.
+pub fn judgeRememberAllow(
     allocator: std.mem.Allocator,
     text: task_view.TextProjection,
     request: agent.PermissionRequest,
     reviewer_denied: bool,
-) std.mem.Allocator.Error!bool {
-    if (reviewer_denied) return false;
-    if (text.containsSensitive(request.tool.name) or text.containsSensitive(request.arguments_json)) return false;
-    if (request.candidate) |candidate| if (candidate.target) |target| if (text.containsSensitive(target)) return false;
+) std.mem.Allocator.Error!task_view.RememberAllow {
+    if (reviewer_denied) return .reviewer_denied;
+    if (text.containsSensitive(request.tool.name) or text.containsSensitive(request.arguments_json)) return .hidden_content;
+    if (request.candidate) |candidate| if (candidate.target) |target| if (text.containsSensitive(target)) return .hidden_content;
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, request.arguments_json, .{
         .duplicate_field_behavior = .@"error",
         .parse_numbers = false,
-    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unstated;
     defer parsed.deinit();
-    if (decodedTextHidden(text, parsed.value, 0)) return false;
+    if (decodedTextHidden(text, parsed.value, 0)) return .hidden_content;
     if (request.tool.namespace == .builtin and std.mem.eql(u8, request.tool.name, "Bash")) {
         // Arguments with no command string run nothing: Core refuses them.
         const command = switch (parsed.value) {
-            .object => |object| switch (object.get("command") orelse return true) {
+            .object => |object| switch (object.get("command") orelse return .available) {
                 .string => |value| value,
-                else => return true,
+                else => return .available,
             },
-            else => return true,
+            else => return .available,
         };
-        if (permission_decision.command_programs.runsCode(command)) return false;
+        if (permission_decision.command_programs.runsCode(command)) return .runs_code;
     }
-    return true;
+    return .available;
 }
 
 /// Whether any key or string the arguments decode to, escapes undone, holds
@@ -1572,7 +1575,7 @@ pub fn policyHandoffCause(ask: permission_decision.Ask) ReviewState.Cause {
 
 pub fn sourceGrant(source: permission_decision.Source) ?u64 {
     return switch (source) {
-        .hard_limit, .routine, .user_named_host, .read_only_tool => null,
+        .hard_limit, .routine, .user_named_host, .read_only_tool, .routine_host_tool => null,
         .grant => |id| id,
     };
 }
@@ -1582,7 +1585,7 @@ pub fn policyBasis(source: permission_decision.Source) ?task_state.UiRecord.Poli
         .hard_limit => .hard_limit,
         .grant => .grant,
         .user_named_host => .user_named_host,
-        .routine, .read_only_tool => null,
+        .routine, .read_only_tool, .routine_host_tool => null,
     };
 }
 

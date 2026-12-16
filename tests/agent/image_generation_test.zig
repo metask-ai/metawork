@@ -1504,9 +1504,12 @@ const image_product = struct {
         try std.testing.expect(control.completeCustomModelTest(command, true).accepted);
     }
 
-    fn finish(control: *control_api.Runtime, task_id: u64, id: u64, stop_effects: ?*Effects) !void {
+    /// Drives the Run to its end, answering any card it raises with
+    /// allow_once; how many cards it answered.
+    fn finish(control: *control_api.Runtime, task_id: u64, id: u64, stop_effects: ?*Effects) !usize {
         const task = control.testTask(task_id).?;
         var answered: ?u64 = null;
+        var cards: usize = 0;
         var stopped = false;
         for (0..10000) |_| {
             try control.drainAgentEvents();
@@ -1515,6 +1518,7 @@ const image_product = struct {
             if (access.pendingUiObservation()) |request| if (answered != request.request_id) {
                 try control.respondUi(task_id, id, request.request_id, .{ .permission = .allow_once });
                 answered = request.request_id;
+                cards += 1;
             };
             if (stop_effects) |effects| if (!stopped and effects.image_calls.load(.acquire) != 0 and try effects.serverRecordedImage()) {
                 try control.cancel(task_id, id);
@@ -1528,8 +1532,7 @@ const image_product = struct {
                 const terminal = task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
                 try std.testing.expectEqual(if (stop_effects != null) task_api.RunOutcome.cancelled else .completed, terminal.outcome);
                 try std.testing.expect(run.image_execution == null);
-                try std.testing.expect(answered != null);
-                return;
+                return cards;
             }
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
@@ -2263,7 +2266,9 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     try std.testing.expectEqual(projection_epoch, control.projectionSecurityEpoch());
     const task = control.testTask(task_id).?;
     try std.testing.expect(task.durable.runs[0].?.image_execution != null);
-    // The Core cannot send the image request before manual once approval.
+    // The Core cannot send the image request before Product answers its
+    // permission request, which MetaWork's own rule allows (GenerateImage is
+    // routine) the next time Product drains the Agent's events.
     try std.testing.expectEqual(@as(usize, 0), effects.image_calls.load(.acquire));
     if (logout_after_admission) {
         try std.testing.expect(accounts.commandSink().submit(.logout).accepted);
@@ -2277,7 +2282,8 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
         try std.testing.expectEqual(accounts.runtime.authorization().use().ready, task.durable.runs[0].?.image_execution.?.authorization.source.?.currentGeneration());
     }
     const cancelled = std.mem.eql(u8, mode, "hold");
-    try image_product.finish(&control, task_id, first_id, if (cancelled) &effects else null);
+    // No card: GenerateImage is routine, in manual approval too.
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, first_id, if (cancelled) &effects else null));
     try std.testing.expectEqual(projection_epoch, control.projectionSecurityEpoch());
     try std.testing.expect(task.durable.checkpoint != null);
     if (!cancelled) try expectProductGeneratedImagePreview(&control, task_id, first_id);
@@ -2383,7 +2389,7 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     }
     const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image." });
     try std.testing.expect(recovered.durable.runs[1].?.image_execution == null);
-    try image_product.finish(&control, task_id, second_id, null);
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, second_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
     const final_trace = try h.trace();
     defer std.testing.allocator.free(final_trace);
@@ -3517,40 +3523,6 @@ fn readVideoTaskPage(control: *image_product.control_api.Runtime, task_id: u64) 
     };
 }
 
-fn checkParkedVideoApproval(control: *image_product.control_api.Runtime, task_id: u64, first_request: u64, wake: *std.Io.Event) !void {
-    const task = control.testTask(task_id).?;
-    var access = try task.runtime.acquireAccess();
-    defer access.deinit();
-
-    // Withhold Product's drain until the real worker parks DeliverFile and
-    // its preceding events have arrived. Link wakes drive this rendezvous.
-    const delivery_id = parked: while (true) {
-        wake.reset();
-        if (access.pendingUiObservation()) |observed| {
-            if (observed.request_id != first_request and observed.events_forwarded) break :parked observed.request_id;
-        }
-        try wake.waitTimeout(std.testing.io, video_test_timeout);
-    };
-    const backlog = control.agent_runtime.pendingEventCount(task.runtime.routeId());
-    try std.testing.expect(backlog > 0);
-    control.syncLifecycle();
-    const before = try readVideoTaskPage(control, task_id);
-    try std.testing.expect(before.delivery_request == null and !before.anchored_video);
-
-    // Release exactly one event per drain. Inspect each resulting task page,
-    // including the first one that offers the second approval.
-    for (0..backlog) |_| {
-        try control.drainAgentEvents();
-        const page = try readVideoTaskPage(control, task_id);
-        if (page.delivery_request) |id| {
-            try std.testing.expectEqual(delivery_id, id);
-            try std.testing.expect(page.anchored_video);
-            return;
-        }
-    }
-    return error.TestUnexpectedResult;
-}
-
 fn expectProductVideoDelivery(over_link: bool) !void {
     var h: Harness = undefined;
     try h.init("video-product", .{});
@@ -3652,34 +3624,29 @@ fn expectProductVideoDelivery(over_link: bool) !void {
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and run.execution == null) break;
         const request_id = task.runtime.pending_ui_request_id;
         if (request_id != 0 and previous_request != request_id) {
+            // GenerateVideo asks; DeliverFile, routine, raises no card.
+            if (approvals != 0) return error.TestUnexpectedResult;
             try std.testing.expect(run.outputs[0] == null);
             try std.testing.expect(!delivery.reader.entered.load(.acquire));
             try std.testing.expect(run.video_execution != null);
-            switch (approvals) {
-                0 => try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h)),
-                1 => {
-                    saved_path = try onlyVideoPath(&h);
-                    try std.testing.expectEqual(bytes.len, (try h.tmp.dir.statFile(std.testing.io, saved_path.?, .{})).size);
-                    const page = try readVideoTaskPage(&control, task_id);
-                    try std.testing.expectEqual(request_id, page.delivery_request);
-                    try std.testing.expect(page.anchored_video);
-                },
-                else => return error.TestUnexpectedResult,
-            }
+            try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h));
             try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
             previous_request = request_id;
             approvals += 1;
-            if (approvals == 1) {
-                try gateway.created.waitTimeout(std.testing.io, video_test_timeout);
-                try image_product.rotateCredential(&accounts, &platform, &coordinator);
-                try std.testing.expectEqual(@as(usize, 1), run.video_execution.?.authorization.versions.items.len);
-                try std.testing.expectEqualStrings("synthetic-dialogue-key", task.runtime.executionConst().?.secret);
-                if (over_link) try checkParkedVideoApproval(&control, task_id, request_id, &wake);
-            }
+            try gateway.created.waitTimeout(std.testing.io, video_test_timeout);
+            try image_product.rotateCredential(&accounts, &platform, &coordinator);
+            try std.testing.expectEqual(@as(usize, 1), run.video_execution.?.authorization.versions.items.len);
+            try std.testing.expectEqualStrings("synthetic-dialogue-key", task.runtime.executionConst().?.secret);
         }
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 2), approvals);
+    try std.testing.expectEqual(@as(usize, 1), approvals);
+    // The saved video, anchored in the page, and nothing left to answer.
+    saved_path = try onlyVideoPath(&h);
+    try std.testing.expectEqual(bytes.len, (try h.tmp.dir.statFile(std.testing.io, saved_path.?, .{})).size);
+    const page = try readVideoTaskPage(&control, task_id);
+    try std.testing.expect(page.delivery_request == null);
+    try std.testing.expect(page.anchored_video);
     const terminal = image_product.task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(image_product.task_api.RunOutcome.completed, terminal.outcome);
     try std.testing.expect(run.video_execution == null and run.file_delivery == null);
@@ -3784,7 +3751,8 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     const id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Explicitly deliver the finished file." });
-    try image_product.finish(&control, task_id, id, null);
+    // No card: DeliverFile is routine, in manual approval too.
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, id, null));
     const task = control.testTask(task_id).?;
     const run = &task.durable.runs[0].?;
     try std.testing.expectEqualStrings(locator, run.outputs[0].?.locator);
@@ -3878,7 +3846,7 @@ test "Session pressure canonical Product preserves checkpoint history with one l
     const run_id = try @import("lifecycle_fixture").runPreparedTask(&control, first, .{ .text = "Deliver the finished file before releasing this Session." });
     try std.testing.expect(control.task_runtime.searchRevision() > before_run_search);
     const streaming_search = control.task_runtime.searchRevision();
-    try image_product.finish(&control, first, run_id, null);
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, first, run_id, null));
     try std.testing.expect(control.task_runtime.searchRevision() > streaming_search);
     const task = control.testTask(first).?;
     for (0..5000) |_| {

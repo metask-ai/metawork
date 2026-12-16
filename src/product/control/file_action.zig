@@ -78,6 +78,19 @@ pub const Input = struct {
 };
 
 pub const State = enum { ready, revealed, saved, registered, opened, open_unsupported, open_failed, path_copied, copy_failed, save_failed, target_changed, cleanup_failed, busy, missing, restricted, changed, too_large, cancelled, timed_out, stale_security, unavailable, failed };
+
+/// Where an operation stopped: admitting it, the Save As dialog, preparing or
+/// inspecting the file, writing the copy, waiting for the main loop's
+/// decision, replacing the target, removing the copy, performing the effect,
+/// rechecking authority, or recording an output.
+pub const Stage = enum { admission, dialog, prepare, inspect, stage, decide, publish, discard, perform, authority, register, commit };
+
+/// What an operation knew when it stopped short. The error is the one the
+/// stage returned, or null where the stage reports without one. It travels
+/// with the result to the main loop, which records it once as the state the
+/// user is shown.
+pub const Failure = struct { stage: Stage, err: ?anyerror = null };
+
 pub const max_in_flight = 2;
 const timeout_ns = 30 * std.time.ns_per_s;
 pub const Notifier = struct { context: ?*anyopaque, wake_fn: *const fn (?*anyopaque) bool };
@@ -112,6 +125,7 @@ const Job = struct {
     decision: std.atomic.Value(Decision) = .init(.waiting),
     decided: std.Io.Event = .unset,
     state: State = .failed,
+    failure: ?Failure = null,
     inspected: ?file_target.Delivered = null,
     expired: bool = false,
     taken: bool = false,
@@ -120,7 +134,12 @@ const Job = struct {
         const self: *Job = @ptrCast(@alignCast(context));
         switch (self.work) {
             .save => self.executeSave(),
-            .effect => |effect| self.state = if (effect.inspect_fn(effect.context, &self.cancelled)) |_| .ready else |err| effectFailure(err),
+            .effect => |effect| if (effect.inspect_fn(effect.context, &self.cancelled)) |_| {
+                self.state = .ready;
+            } else |err| {
+                self.state = effectFailure(err);
+                self.failure = .{ .stage = .inspect, .err = err };
+            },
             .inspect => |delivery| self.state = self.inspect(delivery),
         }
         self.publish();
@@ -134,15 +153,18 @@ const Job = struct {
                 const delivered = self.input.location.delivered orelse break :verified .ready;
                 break :verified if (std.meta.eql(delivered, self.inspected.?)) .ready else .changed;
             },
-            .failed => |reason| switch (reason) {
-                .unavailable => .unavailable,
-                .invalid_arguments, .restricted => .restricted,
-                .capacity => .busy,
-                .cancelled => .cancelled,
-                .missing => .missing,
-                .changed => .changed,
-                .too_large => .too_large,
-                .read_failed => .failed,
+            .failed => |reason| failed: {
+                self.failure = .{ .stage = .inspect, .err = delivery.lastError() };
+                break :failed switch (reason) {
+                    .unavailable => .unavailable,
+                    .invalid_arguments, .restricted => .restricted,
+                    .capacity => .busy,
+                    .cancelled => .cancelled,
+                    .missing => .missing,
+                    .changed => .changed,
+                    .too_large => .too_large,
+                    .read_failed => .failed,
+                };
             },
         };
     }
@@ -151,7 +173,9 @@ const Job = struct {
         const save = self.work.save;
         save.stage_fn(save.context, &self.cancelled) catch |err| {
             self.state = saveFailure(err);
-            if (self.state != .cleanup_failed) self.state = deniedState(self.decision.load(.acquire)) orelse self.state;
+            self.failure = .{ .stage = .stage, .err = err };
+            const decision = self.decision.load(.acquire);
+            if (self.state != .cleanup_failed and deniedState(decision) != null) self.deny(decision);
             return;
         };
         self.awaiting_publication.store(true, .release);
@@ -162,22 +186,43 @@ const Job = struct {
         if (decision == .commit) {
             save.publish_fn(save.context) catch |err| {
                 self.state = saveFailure(err);
+                self.failure = .{ .stage = .publish, .err = err };
                 return;
             };
             self.state = .saved;
         } else {
-            save.discard_fn(save.context) catch {
+            save.discard_fn(save.context) catch |err| {
                 self.state = .cleanup_failed;
+                self.failure = .{ .stage = .discard, .err = err };
                 return;
             };
-            self.state = deniedState(decision) orelse .failed;
+            self.deny(decision);
         }
+    }
+
+    /// The main loop's decision replaces whatever the worker found. Only a
+    /// decision that never came is a failure of this operation; the others
+    /// answer a request that was cancelled or no longer holds.
+    fn deny(self: *Job, decision: Decision) void {
+        self.state = deniedState(decision) orelse .failed;
+        self.failure = switch (decision) {
+            .timed_out => .{ .stage = .decide },
+            // A `failed` decision is only ever a Product that is shutting down.
+            .failed => .{ .stage = .decide, .err = error.ShuttingDown },
+            .cancelled, .restricted, .missing, .stale_security => null,
+            // No denial came, and none that lets the save go on applies here.
+            .waiting, .commit => .{ .stage = .decide },
+        };
     }
 
     fn cancelQueued(context: *anyopaque) void {
         const self: *Job = @ptrCast(@alignCast(context));
         self.cancelled.store(true, .release);
-        self.state = deniedState(self.decision.load(.acquire)) orelse .cancelled;
+        const decision = self.decision.load(.acquire);
+        if (deniedState(decision) != null) self.deny(decision) else {
+            self.state = .cancelled;
+            self.failure = null;
+        }
         self.publish();
     }
 
@@ -213,7 +258,7 @@ pub fn effectFailure(err: anyerror) State {
     };
 }
 
-pub const Taken = struct { job: *Job, input: *const Input, completion_id: u64, state: State, committed: bool };
+pub const Taken = struct { job: *Job, input: *const Input, completion_id: u64, state: State, failure: ?Failure, committed: bool };
 
 /// Whether `event` is set before `deadline` passes on the awake clock.
 ///
@@ -352,7 +397,14 @@ pub const Lane = struct {
             if (!job.done.load(.acquire) or job.taken) continue;
             job.taken = true;
             const committed = job.decision.load(.acquire) == .commit;
-            return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = committed, .state = if (job.work == .save or committed) job.state else if (job.expired) .timed_out else if (job.cancelled.load(.acquire)) .cancelled else job.state };
+            if (job.work == .save or committed)
+                return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = committed, .state = job.state, .failure = job.failure };
+            // A read that ran out of time failed in the stage that held it.
+            if (job.expired)
+                return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = false, .state = .timed_out, .failure = .{ .stage = .inspect } };
+            if (job.cancelled.load(.acquire))
+                return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = false, .state = .cancelled, .failure = null };
+            return .{ .job = job, .input = &job.input, .completion_id = job.completion_id, .committed = false, .state = job.state, .failure = job.failure };
         };
         return null;
     }

@@ -4107,6 +4107,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -4182,6 +4183,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -4198,6 +4200,52 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     scope: "exact_arguments",
   };
   assert.doesNotThrow(() => decodeAppSnapshot(sessionPermission));
+  // A card that allows only once may say why; nothing else may.
+  for (const onceOnly of ["reviewer_denied", "hidden_content", "runs_code"]) {
+    const once = clone(pendingPermission);
+    once.tasks[0].pendingUi.onceOnly = onceOnly;
+    assert.equal(decodeAppSnapshot(once).tasks[0].pendingUi.onceOnly, onceOnly);
+  }
+  for (const [mutate, message] of [
+    [(p) => (p.onceOnly = "denied_session"), /onceOnly/],
+    [(p) => delete p.onceOnly, /onceOnly/],
+    // A card that offers the remembered allow states no reason.
+    [
+      (p) => {
+        p.onceOnly = "hidden_content";
+        p.candidate = { ruleId: "rule-9", scope: "exact_arguments" };
+        p.availableChoices = ["deny_once", "allow_once", "allow_session"];
+      },
+      /allows once and offers nothing to remember/,
+    ],
+    // Nor a card without "allow once".
+    [
+      (p) => {
+        p.onceOnly = "hidden_content";
+        p.availableChoices = ["deny_once"];
+      },
+      /allows once and offers nothing to remember/,
+    ],
+    // Only built-in Bash runs code.
+    [
+      (p) => {
+        p.onceOnly = "runs_code";
+        p.toolNamespace = "mcp";
+      },
+      /runs_code belongs to built-in Bash/,
+    ],
+  ]) {
+    const refused = clone(pendingPermission);
+    mutate(refused.tasks[0].pendingUi);
+    assert.throws(() => decodeAppSnapshot(refused), message);
+  }
+  // No card offers a remembered denial: a Host that published one broke the contract.
+  const deniedSession = clone(sessionPermission);
+  deniedSession.tasks[0].pendingUi.availableChoices.push("deny_session");
+  assert.throws(
+    () => decodeAppSnapshot(deniedSession),
+    /pendingUi\.availableChoices\[3\]/,
+  );
 
   const filePermission = clone(sessionPermission);
   Object.assign(filePermission.tasks[0].pendingUi, {
@@ -4642,7 +4690,7 @@ test("a sensitive read fixture matches the Host pending serializer and its remem
     [(value) => (value.remember.place = "anywhere"), /place/],
     [
       (value) => (value.availableChoices = ["deny_once", "allow_once"]),
-      /both Session choices/,
+      /the Session choice/,
     ],
     [
       (value) => (value.remember = { kind: "domain", host: "example.com" }),

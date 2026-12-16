@@ -6973,14 +6973,8 @@ test("permission actions expose all and only Host choices without granting on re
     deny_once: "Deny",
     allow_once: "Allow once",
     allow_session: "Always allow",
-    deny_session: "Always deny",
   };
-  for (const sessionChoices of [
-    [],
-    ["allow_session"],
-    ["deny_session"],
-    ["allow_session", "deny_session"],
-  ]) {
+  for (const sessionChoices of [[], ["allow_session"]]) {
     const responses = [];
     const availableChoices = ["deny_once", "allow_once", ...sessionChoices];
     const view = render(
@@ -7059,8 +7053,8 @@ test("permission actions expose all and only Host choices without granting on re
 });
 
 test("the card offers exactly the choices the Host publishes, and judges none itself", () => {
-  // The Host hides a remembered allow the card cannot state, keeping the
-  // remembered denial; the card does not second-guess what it publishes.
+  // The Host hides a remembered allow the card cannot state; the card does
+  // not second-guess what it publishes.
   for (const [candidate, availableChoices] of [
     [
       { ruleId: "rule-1", scope: "exact_arguments" },
@@ -7068,14 +7062,10 @@ test("the card offers exactly the choices the Host publishes, and judges none it
     ],
     [
       { ruleId: "rule-1", scope: "exact_arguments" },
-      ["deny_once", "allow_once", "deny_session"],
-    ],
-    [
-      { ruleId: "rule-1", scope: "exact_arguments" },
-      ["deny_once", "allow_once", "deny_session", "allow_session"],
+      ["deny_once", "allow_once", "allow_session"],
     ],
     // Whatever the request carries, the Host's choices are the card's.
-    [null, ["deny_once", "allow_once", "deny_session"]],
+    [null, ["deny_once", "allow_once", "allow_session"]],
   ]) {
     const view = render(
       localizedView(
@@ -7108,7 +7098,7 @@ test("the card offers exactly the choices the Host publishes, and judges none it
     );
     assert.equal(
       view.container.querySelector(".approval-session-scope") !== null,
-      availableChoices.includes("deny_session"),
+      availableChoices.includes("allow_session"),
     );
     cleanup();
   }
@@ -7402,12 +7392,7 @@ test("permission intervention exposes Session scope before deciding and explains
     policyGeneration: "1",
     canonicalArgumentsDigest: "digest-1",
     candidate: { ruleId: "rule-1", scope: "exact_arguments" },
-    availableChoices: [
-      "deny_once",
-      "deny_session",
-      "allow_once",
-      "allow_session",
-    ],
+    availableChoices: ["deny_once", "allow_once", "allow_session"],
     unattendedDeadlineUnixMs: null,
   };
   const previous = {
@@ -7463,7 +7448,6 @@ test("permission intervention exposes Session scope before deciding and explains
   assert.ok(screen.getByRole("button", { name: "Deny" }));
   assert.ok(screen.getByRole("button", { name: "Allow once" }));
   assert.ok(screen.getByRole("button", { name: "Always allow" }));
-  assert.ok(screen.getByRole("button", { name: "Always deny" }));
   assert.ok(
     screen.getByText(translate("en-US", "approval.scope_command_session")),
   );
@@ -7502,12 +7486,7 @@ test("permission actions disable every decision while sending or awaiting Host c
             presentation: null,
             args: "{}",
             candidate: { ruleId: "image-rule", scope: "exact_arguments" },
-            availableChoices: [
-              "deny_once",
-              "allow_once",
-              "allow_session",
-              "deny_session",
-            ],
+            availableChoices: ["deny_once", "allow_once", "allow_session"],
           },
           task: {
             uiHistory: [],
@@ -7523,12 +7502,12 @@ test("permission actions disable every decision while sending or awaiting Host c
     const buttons = [
       ...view.container.querySelectorAll("button.approval-choice"),
     ];
-    assert.equal(buttons.length, 4);
+    assert.equal(buttons.length, 3);
     for (const button of buttons) {
       assert.equal(button.disabled, disabled);
       fireEvent.click(button);
     }
-    assert.equal(responses.length, disabled ? 0 : 4);
+    assert.equal(responses.length, disabled ? 0 : 3);
     cleanup();
   }
 });
@@ -11217,7 +11196,7 @@ test("App Escape returns to the opener, or the permanent toggle when that opener
   cleanup();
 });
 
-test("permission cards show Agent purpose and review concerns while keeping the command in details", () => {
+test("permission cards show the command, then the Agent purpose and review concerns", () => {
   for (const locale of ["en-US", "zh-CN"]) {
     const source = task({
       approvalMode: "auto_review",
@@ -11278,12 +11257,30 @@ test("permission cards show Agent purpose and review concerns while keeping the 
         .getByRole("status")
         .textContent.includes(translate(locale, "approval.reviewer_note")),
     );
-    assert.equal(screen.queryByText(command), null);
+    // The command is on the card as the Host sent it; the Agent's words
+    // follow it.
+    const shown = view.container.querySelector(".approval-command pre");
+    assert.ok(shown !== null, "the command is not on the card");
+    assert.equal(shown.textContent, command);
     assert.equal(
+      shown.getAttribute("aria-label"),
+      translate(locale, "approval.command"),
+    );
+    assert.ok(
+      shown.compareDocumentPosition(
+        view.container.querySelector(".approval-purpose"),
+      ) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+      "the Agent purpose comes before the command",
+    );
+    assert.ok(
+      view.container.querySelector(".approval-command-toggle") === null,
+      "a short command offers to expand",
+    );
+    assert.ok(
       screen.queryByRole("region", {
         name: translate(locale, "approval.full_request"),
-      }),
-      null,
+      }) === null,
+      "request information is open before it is asked for",
     );
     assert.equal(screen.queryByText(source.pendingUi.args), null);
     const toggle = screen.getByRole("button", {
@@ -11292,7 +11289,8 @@ test("permission cards show Agent purpose and review concerns while keeping the 
     assert.equal(toggle.getAttribute("aria-expanded"), "false");
     fireEvent.click(toggle);
     assert.ok(screen.getByText(source.pendingUi.args));
-    assert.ok(screen.getByText(command).closest(".approval-request-details"));
+    // Request information does not repeat the command the card shows.
+    assert.equal(screen.getAllByText(command).length, 1);
     assert.ok(screen.getByText(translate(locale, "approval.command_effects")));
     // A new request cannot inherit the previous request's opened disclosure.
     source.pendingUi = { ...source.pendingUi, requestId: "next-request" };
@@ -11326,6 +11324,10 @@ test("permission cards show Agent purpose and review concerns while keeping the 
     // Missing projection does not prove whether a purpose was supplied.
     assert.equal(view.container.querySelector(".approval-purpose"), null);
     assert.ok(
+      view.container.querySelector(".approval-command") === null,
+      "a command the Host did not project is shown",
+    );
+    assert.ok(
       screen.getByText(translate(locale, "approval.command_unavailable")),
     );
     assert.equal(screen.queryByText(source.pendingUi.args), null);
@@ -11347,7 +11349,7 @@ test("permission cards show Agent purpose and review concerns while keeping the 
   }
 });
 
-test("long commands and tool arguments appear in full only after expanding request information", () => {
+test("a long command shows its first part on the card and opens in full; tool arguments stay in request information", () => {
   for (const locale of ["en-US", "zh-CN"]) {
     for (const tool of ["Bash", "send_message"]) {
       const source = task({
@@ -11381,11 +11383,35 @@ test("long commands and tool arguments appear in full only after expanding reque
         ),
       );
       assert.equal(view.container.querySelector(".approval-purpose"), null);
-      assert.equal(view.container.querySelector("pre"), null);
-      assert.doesNotMatch(
-        view.container.textContent,
-        /python|send_report|external/,
-      );
+      if (tool === "Bash") {
+        const shown = view.container.querySelector(".approval-command pre");
+        assert.ok(shown !== null, "the command is not on the card");
+        assert.ok(shown.textContent.startsWith('python "目录/'));
+        assert.ok(shown.textContent.endsWith(" …"));
+        assert.doesNotMatch(shown.textContent, /send_report|external/);
+        const expand = screen.getByRole("button", {
+          name: translate(locale, "approval.command_expand"),
+        });
+        assert.equal(expand.getAttribute("aria-expanded"), "false");
+        assert.equal(expand.getAttribute("aria-controls"), shown.id);
+        fireEvent.click(expand);
+        assert.equal(shown.textContent, content);
+        const collapse = screen.getByRole("button", {
+          name: translate(locale, "approval.command_collapse"),
+        });
+        assert.equal(collapse.getAttribute("aria-expanded"), "true");
+        fireEvent.click(collapse);
+        assert.doesNotMatch(shown.textContent, /send_report/);
+      } else {
+        assert.ok(
+          view.container.querySelector("pre") === null,
+          "tool arguments are on the card",
+        );
+        assert.doesNotMatch(
+          view.container.textContent,
+          /python|send_report|external/,
+        );
+      }
       fireEvent.click(
         screen.getByRole("button", {
           name: translate(locale, "approval.full_request"),
@@ -11395,10 +11421,6 @@ test("long commands and tool arguments appear in full only after expanding reque
         name: translate(locale, "approval.full_request"),
       });
       assert.ok(details.textContent.includes(source.pendingUi.args));
-      if (tool === "Bash")
-        assert.ok(
-          screen.getByText(content).closest(".approval-request-details"),
-        );
       fireEvent.click(
         screen.getByRole("button", {
           name: translate(locale, "approval.allow_once"),
@@ -11412,7 +11434,7 @@ test("long commands and tool arguments appear in full only after expanding reque
   }
 });
 
-test("request information preserves blank lines in a multiline command", () => {
+test("a multiline command keeps its blank lines on the card", () => {
   const source = task({
     approvalMode: "manual",
     permissionReviewState: "idle",
@@ -11437,16 +11459,16 @@ test("request information preserves blank lines in a multiline command", () => {
       }),
     ),
   );
-  assert.equal(view.container.querySelector("pre"), null);
+  const shown = view.container.querySelector(".approval-command pre");
+  assert.ok(shown !== null, "the command is not on the card");
+  // Six lines: the first four show until the person opens it.
+  assert.equal(shown.textContent, "\n\npython verify.py\nrm report.tmp …");
   fireEvent.click(
     screen.getByRole("button", {
-      name: translate("en-US", "approval.full_request"),
+      name: translate("en-US", "approval.command_expand"),
     }),
   );
-  assert.equal(
-    view.container.querySelector(".approval-request-details pre").textContent,
-    command,
-  );
+  assert.equal(shown.textContent, command);
   cleanup();
 });
 
@@ -11545,12 +11567,15 @@ test("automatic handoffs explain the actual cause before the user decides", () =
       screen.getByText(reason).closest(".approval-request-details"),
       null,
     );
-    assert.equal(screen.queryByText("npm test"), null);
+    // The command is on the card before the person decides.
+    assert.ok(
+      screen.getByText("npm test").closest(".approval-command") !== null,
+      "the command is not on the card",
+    );
     assert.ok(screen.getByText(/Run the project tests/));
     fireEvent.click(
       screen.getByRole("button", { name: "Request information" }),
     );
-    assert.ok(screen.getByText("npm test"));
     assert.ok(screen.getByText(reason));
     assert.equal(screen.getAllByText(reason).length, 1);
     cleanup();
@@ -11634,7 +11659,7 @@ test("unprojected tools keep redacted arguments in request information", () => {
   }
 });
 
-test("Bash omits a blank purpose and keeps the command available in details", () => {
+test("Bash omits a blank purpose and shows the command on the card", () => {
   for (const description of [null, "", "   "]) {
     const source = task({
       approvalMode: "manual",
@@ -11660,14 +11685,141 @@ test("Bash omits a blank purpose and keeps the command available in details", ()
       ),
     );
     assert.equal(view.container.querySelector(".approval-purpose"), null);
-    assert.equal(screen.queryByText("npm test"), null);
-    fireEvent.click(
-      screen.getByRole("button", { name: "Request information" }),
+    assert.ok(
+      screen.getByText("npm test").closest(".approval-command") !== null,
+      "the command is not on the card",
     );
-    assert.ok(screen.getByText("npm test"));
-    assert.equal(screen.queryByRole("status"), null);
+    assert.ok(screen.queryByRole("status") === null, "a status is shown");
     cleanup();
   }
+});
+
+test("a card that allows only once says why, in both locales, and only then", () => {
+  const sentences = {
+    "zh-CN": {
+      runs_code: "这条命令会执行脚本或文件里的代码，只能允许一次。",
+      reviewer_denied: "自动审核判断这一步不该执行，只能由你决定这一次。",
+      hidden_content: "卡片无法完整显示这次请求的内容，只能允许一次。",
+    },
+    "en-US": {
+      runs_code:
+        "This command runs code from a script or file, so it can only be allowed once.",
+      reviewer_denied:
+        "Automatic review judged that this step should not run, so you can only decide on it this once.",
+      hidden_content:
+        "This card can’t show everything in the request, so it can only be allowed once.",
+    },
+  };
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const onceOnly of ["runs_code", "reviewer_denied", "hidden_content"]) {
+      const source = task({
+        approvalMode: "manual",
+        permissionReviewState: "idle",
+        runs: [run()],
+        currentRunId: "7",
+      });
+      setRepeatedPermissionSource(source);
+      Object.assign(source.pendingUi, {
+        presentation: {
+          kind: "command",
+          command: "python build.py",
+          description: null,
+        },
+        args: '{"command":"python build.py"}',
+        availableChoices: ["deny_once", "allow_once"],
+        remember: null,
+        onceOnly,
+      });
+      const view = renderPermissionCard(locale, source);
+      assert.equal(
+        translate(locale, `approval.once_only.${onceOnly}`),
+        sentences[locale][onceOnly],
+      );
+      const line = view.container.querySelector(".approval-once-only");
+      assert.ok(line !== null, `no reason for ${onceOnly}`);
+      assert.equal(line.textContent, sentences[locale][onceOnly]);
+      assert.equal(line.getAttribute("role"), "note");
+      // It names only choices the card shows, and sits above them.
+      assert.ok(
+        line.compareDocumentPosition(
+          view.container.querySelector(".approval-actions"),
+        ) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+        "the reason is below the choices",
+      );
+      assert.ok(
+        view.container.querySelector(".approval-session-scope") === null,
+        "a card that remembers nothing names a scope",
+      );
+      cleanup();
+    }
+    // A card that offers the remembered allow says no reason, whatever an
+    // older object carries; nor does a card with none to give.
+    for (const [availableChoices, onceOnly] of [
+      [["deny_once", "allow_once", "allow_session"], "runs_code"],
+      [["deny_once", "allow_once"], null],
+      [["deny_once", "allow_once"], undefined],
+    ]) {
+      const source = task({
+        approvalMode: "manual",
+        permissionReviewState: "idle",
+        runs: [run()],
+        currentRunId: "7",
+      });
+      setRepeatedPermissionSource(source);
+      Object.assign(source.pendingUi, { availableChoices, onceOnly });
+      const view = renderPermissionCard(locale, source);
+      assert.ok(
+        view.container.querySelector(".approval-once-only") === null,
+        "a card that may remember, or has no reason, says why it allows once",
+      );
+      cleanup();
+    }
+  }
+});
+
+test("a command card shows the command only as the Host projected it, with known credentials still hidden", () => {
+  const source = task({
+    approvalMode: "manual",
+    permissionReviewState: "idle",
+    runs: [run()],
+    currentRunId: "7",
+  });
+  setRepeatedPermissionSource(source);
+  Object.assign(source.pendingUi, {
+    redacted: true,
+    // The Host hides the credential in the command and withholds the
+    // arguments whole.
+    presentation: {
+      kind: "command",
+      command: "curl -H 'Authorization: ***' https://example.test",
+      description: "Fetch the page",
+    },
+    args: "***",
+    availableChoices: ["deny_once", "allow_once"],
+    remember: null,
+    onceOnly: "hidden_content",
+  });
+  const view = renderPermissionCard("en-US", source);
+  const shown = view.container.querySelector(".approval-command pre");
+  assert.ok(shown !== null, "the command is not on the card");
+  assert.equal(
+    shown.textContent,
+    "curl -H 'Authorization: ***' https://example.test",
+  );
+  assert.ok(
+    view.container.textContent.includes(
+      translate("en-US", "approval.once_only.hidden_content"),
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Request information" }));
+  assert.ok(screen.getByText(translate("en-US", "privacy.sensitive_hidden")));
+  // Nothing on the card or in request information holds more than the Host
+  // sent: the arguments stay withheld.
+  assert.ok(
+    !view.container.textContent.includes("Authorization: S"),
+    "the card shows more of the credential than the Host sent",
+  );
+  cleanup();
 });
 
 test("file Session approval names the tool and target in both locales and submits only a choice", async () => {
@@ -11686,12 +11838,7 @@ test("file Session approval names the tool and target in both locales and submit
         scope: "file_target",
         target: "C:/work/long-folder/output.txt",
       },
-      availableChoices: [
-        "deny_once",
-        "deny_session",
-        "allow_once",
-        "allow_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
     });
     const decisions = [];
     render(
@@ -11731,15 +11878,6 @@ test("file Session approval names the tool and target in both locales and submit
     assert.deepEqual(decisions, [
       { kind: "permission", permission: "allow_session" },
     ]);
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(locale, "approval.deny_session"),
-      }),
-    );
-    assert.deepEqual(decisions[1], {
-      kind: "permission",
-      permission: "deny_session",
-    });
     cleanup();
   }
 });
@@ -11755,7 +11893,6 @@ test("same-operation Session approval says on the card that it stays with this t
     source.uiHistory = [];
     source.pendingUi.availableChoices = [
       "deny_once",
-      "deny_session",
       "allow_once",
       "allow_session",
     ];
@@ -11826,12 +11963,7 @@ test("short and long requests use one scope sentence for the same operation", ()
               presentation,
               args,
               candidate: { ruleId: "rule-1", scope: "exact_arguments" },
-              availableChoices: [
-                "deny_once",
-                "allow_once",
-                "deny_session",
-                "allow_session",
-              ],
+              availableChoices: ["deny_once", "allow_once", "allow_session"],
             },
             task: {
               uiHistory: [],
@@ -11851,14 +11983,17 @@ test("short and long requests use one scope sentence for the same operation", ()
         scope.textContent,
         locale === "zh-CN" ? /当前任务/ : /this task/,
       );
-      assert.equal(view.container.querySelector("pre"), null);
-      for (const name of locale === "zh-CN"
-        ? ["始终允许", "始终拒绝"]
-        : ["Always allow", "Always deny"]) {
-        assert.ok(
-          screen.getByRole("button", { name, description: scope.textContent }),
-        );
-      }
+      assert.ok(
+        (view.container.querySelector(".approval-command pre") !== null) ===
+          (tool === "Bash"),
+        "only a command shows on the card",
+      );
+      assert.ok(
+        screen.getByRole("button", {
+          name: locale === "zh-CN" ? "始终允许" : "Always allow",
+          description: scope.textContent,
+        }),
+      );
       cleanup();
     }
   }
@@ -11903,12 +12038,7 @@ test("a sensitive read names the place and remembers only that location for the 
     const source = sensitivePermissionSource({
       tool: "Read",
       presentation: { kind: "read", target: "~/.ssh/config" },
-      availableChoices: [
-        "deny_once",
-        "allow_once",
-        "allow_session",
-        "deny_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
       remember: {
         kind: "sensitive_read",
         place: "ssh",
@@ -11936,14 +12066,8 @@ test("a sensitive read names the place and remembers only that location for the 
         name: translate(locale, "approval.allow_session"),
       }),
     );
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(locale, "approval.deny_session"),
-      }),
-    );
     assert.deepEqual(decisions, [
       { kind: "permission", permission: "allow_session" },
-      { kind: "permission", permission: "deny_session" },
     ]);
     cleanup();
   }
@@ -11960,12 +12084,7 @@ test("a remembered location says whether it covers listing names or searching co
         sensitivePermissionSource({
           tool,
           args: '{"pattern":"*","path":"C:/Users/me/.ssh"}',
-          availableChoices: [
-            "deny_once",
-            "allow_once",
-            "allow_session",
-            "deny_session",
-          ],
+          availableChoices: ["deny_once", "allow_once", "allow_session"],
           remember: {
             kind: "sensitive_read",
             place: "ssh",
@@ -12049,12 +12168,7 @@ test("a fetch remembers its host for the task and says the host's redirects come
     const source = sensitivePermissionSource({
       tool: "WebFetch",
       presentation: { kind: "web_fetch", target: "https://docs.example.com/a" },
-      availableChoices: [
-        "deny_once",
-        "allow_once",
-        "allow_session",
-        "deny_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
       remember: { kind: "domain", host: "docs.example.com" },
       reason: null,
     });

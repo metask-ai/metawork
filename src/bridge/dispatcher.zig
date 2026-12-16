@@ -11805,6 +11805,71 @@ test "Skill import preparation matches Renderer fixture and refuses mixed target
     try std.testing.expectError(error.InvalidBridgePayload, parseSkillImportTarget(.{ .kind = "project", .workspaceId = "1", .expectedWorkspaceEpoch = null, .installId = null }));
 }
 
+test "A failed Save As answers normally on the Bridge and leaves the owner's one record" {
+    const Host = struct {
+        fn wake(_: ?*anyopaque) !void {}
+        fn emit(_: ?*anyopaque, _: native_sdk.platform.WindowId, _: []const u8, _: []const u8) !void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) !void {}
+        fn cancel(_: ?*anyopaque, _: u64) !void {}
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    const Capture = struct {
+        response: ?[]u8 = null,
+        count: usize = 0,
+        fn receive(context: *anyopaque, _: native_sdk.bridge.Source, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.response) |old| std.testing.allocator.free(old);
+            self.response = try std.testing.allocator.dupe(u8, bytes);
+            self.count += 1;
+        }
+    };
+    var records: log.testing.Records = .{};
+    var capture: Capture = .{};
+    defer if (capture.response) |bytes| std.testing.allocator.free(bytes);
+    const control = try std.testing.allocator.create(product_control.Runtime);
+    defer std.testing.allocator.destroy(control);
+    try product_control.TestSupport.filePreviewFixture(control, "/tmp/metawork-test");
+    try product_control.TestSupport.recordDeliveredOutputFixture(control);
+    defer control.deinit();
+    control.log_sink = records.sink();
+    var save_effect: product_control.TestSupport.FileSaveEffect = .{ .main_thread_id = std.Thread.getCurrentId(), .stage_failure = error.NoSpaceLeft };
+    product_control.TestSupport.bindFileSaveEffect(control, &save_effect);
+    var boundary = try Dispatcher.init(std.testing.allocator, control, undefined, undefined, .{ .context = null, .wake_fn = Host.wake, .emit_fn = Host.emit, .start_timer_fn = Host.timer, .cancel_timer_fn = Host.cancel, .now_fn = Host.now, .on_main_thread_fn = Host.main, .canonicalize_directory_fn = undefined, .window_chrome_connect_fn = undefined, .window_chrome_refresh_fn = undefined, .window_chrome_control_fn = undefined }, .{}, 3);
+    defer boundary.deinit();
+    defer {
+        control.shutdownFileActions();
+        control.drainFileActions(boundary.fileActionSink());
+        boundary.settleFileActionsForShutdown();
+    }
+    boundary.log_sink = records.sink();
+    _ = try boundary.delivery.connect(3, boundary.transport());
+    const native = boundary.register(@import("policy.zig").product(.release));
+    const handler = native.async_registry.find(commands.file_action).?;
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    const save = "{\"generation\":\"1\",\"operationId\":\"1\",\"target\":{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"7\",\"outputId\":\"03030303030303030303030303030303\"},\"action\":\"save\"}";
+    try handler.invoke_fn(handler.context, .{ .request = .{ .id = "save-fails", .command = commands.file_action, .payload = save }, .source = source }, .{ .context = &capture, .source = source, .respond_fn = Capture.receive });
+    try save_effect.finish();
+    for (0..5000) |_| {
+        _ = boundary.onTimer(file_action_timer_id);
+        if (capture.count != 0) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+    // The command succeeded: its result is the state the user is shown.
+    var response = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer response.deinit();
+    const result = try std.json.Stringify.valueAlloc(std.testing.allocator, response.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("{\"generation\":\"1\",\"operationId\":\"1\",\"state\":\"save_failed\"}", result);
+    // Product, which held the error, recorded it; the Bridge did not.
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "stage", .state = "save_failed", .@"error" = "NoSpaceLeft", .origin = "environment", .path = .{ .bytes = "results/年度报告.docx".len, .non_ascii = true, .spaces = false, .location = "workspace", .over_limit = false } });
+}
+
 test "Skill detail dialog projects the author body and matches the Renderer fixture" {
     const front = "---\nname: review\n---\n";
     var definition = (front ++ "# Review\n\nRead the changes.\n").*;

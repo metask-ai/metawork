@@ -334,14 +334,16 @@ const Rig = struct {
         const view = try self.control.writeViewFixture(&output, .{ .task_id = task_id });
         try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewState\":\"needs_user\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewExplanation\":{\"cause\":\"reviewer_concern\",\"reason\":\"" ++ reviewer_reason ++ "\"}") != null);
-        // Allow once or deny, and remember the denial: never remember an
-        // allow the reviewer would have refused.
+        // Allow once or deny, and remember nothing: never an allow the
+        // reviewer would have refused, and no card remembers a denial.
         const choices_at = std.mem.indexOf(u8, view, "\"availableChoices\":[") orelse return error.CardMissing;
         const choices = view[choices_at..][0 .. std.mem.indexOfScalar(u8, view[choices_at..], ']').? + 1];
-        std.testing.expectEqualStrings("\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]", choices) catch |err| {
+        std.testing.expectEqualStrings("\"availableChoices\":[\"deny_once\",\"allow_once\"]", choices) catch |err| {
             std.debug.print("review handoff card choices: {s}\n", .{choices});
             return err;
         };
+        // The card says why it allows only once.
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"onceOnly\":\"reviewer_denied\"") != null);
         const deadline = std.mem.indexOf(u8, view, "\"unattendedDeadlineUnixMs\":null") == null;
         try std.testing.expectEqual(unattended, deadline);
     }

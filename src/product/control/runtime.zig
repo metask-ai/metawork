@@ -19910,13 +19910,14 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         with_candidate,
         // The Task runtime judged a remembered allow statable.
-        .{ .remember_allow = true },
+        .{ .remember_allow = .available },
     );
     const candidate_json = candidate_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_tool") == null);
-    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_session") != null);
-    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") != null);
+    // Core offers both Session choices; the card offers only the remembered allow.
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") == null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         candidate_json,
@@ -19943,13 +19944,19 @@ test "permission pending projection follows responses and candidate scope" {
         "\"candidate\":{\"ruleId\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\"}",
     ) != null);
 
+    // An allow the Task runtime cannot state leaves nothing to remember.
+    var unstated_storage: [4096]u8 = undefined;
+    var unstated_writer = std.Io.Writer.fixed(&unstated_storage);
+    try task_test_view.writePendingUi(&unstated_writer, control.liveViewText().task(), 1, 1, 1, with_candidate, .{});
+    try std.testing.expect(std.mem.indexOf(u8, unstated_writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+
     var file_request = with_candidate;
     file_request.tool.name = "Write";
     file_request.candidate.?.scope = .file_target;
     file_request.candidate.?.target = "C:/work/output.txt";
     var file_storage: [4096]u8 = undefined;
     var file_writer = std.Io.Writer.fixed(&file_storage);
-    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, .{ .remember_allow = true });
+    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, .{ .remember_allow = .available });
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.permission_file_target, "\r\n"), file_writer.buffered());
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "\"scope\":\"file_target\",\"target\":\"C:/work/output.txt\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "allow_session") != null);
@@ -19959,7 +19966,7 @@ test "permission pending projection follows responses and candidate scope" {
     var private_writer = std.Io.Writer.fixed(&private_storage);
     // A target the card hides takes the Session choices with it, whatever
     // the Task runtime judged.
-    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, .{ .remember_allow = true });
+    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, .{ .remember_allow = .available });
     const private_json = private_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, private_json, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, private_json, "allow_session") == null);
@@ -19983,6 +19990,79 @@ test "permission pending projection follows responses and candidate scope" {
     try std.testing.expect(std.mem.indexOf(u8, once_json, "allow_session") == null);
     try std.testing.expect(std.mem.indexOf(u8, once_json, "deny_session") == null);
     try std.testing.expect(std.mem.indexOf(u8, once_json, "\"candidate\":null") != null);
+}
+
+test "a card that would remember an allow but may not says why, and no other card does" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var request = testPermissionRequest("Bash", "{\"command\":\"python build.py\",\"description\":\"Build\"}");
+    request.responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session, .deny_tool, .allow_tool };
+    request.candidate = .{
+        .rule_id = "2222222222222222222222222222222222222222222222222222222222222222",
+        .scope = .exact_arguments,
+        .target = null,
+    };
+    var storage: [4096]u8 = undefined;
+    for ([_]task_test_view.RememberAllow{ .reviewer_denied, .hidden_content, .runs_code }) |judged| {
+        var writer = std.Io.Writer.fixed(&storage);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = judged });
+        const json = writer.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        var expected: [64]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, json, try std.fmt.bufPrint(&expected, "\"remember\":null,\"onceOnly\":\"{s}\"", .{@tagName(judged)})) != null);
+    }
+    // A card that offers the remembered allow states no reason.
+    var writer = std.Io.Writer.fixed(&storage);
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .available });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    // Arguments the judgement could not read: once only, with no reason.
+    writer = std.Io.Writer.fixed(&storage);
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .unstated });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    // A card that would not remember anyway gives no reason of the judgement:
+    // nothing to remember for the Task, a request raised under the previous
+    // policy, or a Core that offered no Session choice; nor does one that
+    // does not allow once.
+    const all_choices: []const lifecycle.PermissionChoice = request.responses;
+    for ([_]struct { remember: bool, previous_policy: bool, responses: []const lifecycle.PermissionChoice }{
+        .{ .remember = false, .previous_policy = false, .responses = all_choices },
+        .{ .remember = true, .previous_policy = true, .responses = all_choices },
+        .{ .remember = true, .previous_policy = false, .responses = &.{ .deny_once, .allow_once } },
+        .{ .remember = true, .previous_policy = false, .responses = &.{ .deny_once, .deny_session, .allow_session } },
+    }) |case| {
+        var narrowed = request;
+        narrowed.responses = case.responses;
+        writer = std.Io.Writer.fixed(&storage);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, narrowed, .{
+            .remember = case.remember,
+            .previous_policy = case.previous_policy,
+            .remember_allow = .runs_code,
+        });
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    }
+}
+
+test "a command card shows the command only as the Host projects it, with known credentials hidden" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var request = testPermissionRequest("Bash", "{\"command\":\"curl -H 'Authorization: SECRET-KEY' https://example.test\",\"description\":\"Fetch the page\"}");
+    request.responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session };
+    request.candidate = .{
+        .rule_id = "2222222222222222222222222222222222222222222222222222222222222222",
+        .scope = .exact_arguments,
+        .target = null,
+    };
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    // What the Task runtime judges a request whose text the card hides.
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .hidden_content });
+    const json = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, json, "SECRET-KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"redacted\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"presentation\":{\"kind\":\"command\",\"command\":\"curl -H 'Authorization: ***' https://example.test\",\"description\":\"Fetch the page\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"onceOnly\":\"hidden_content\"") != null);
 }
 
 test "permission provenance projection keeps typed fields bounded and non-persistent" {
@@ -20815,8 +20895,10 @@ test "Runtime stores credential-safe file change diffs outside task history" {
         root_storage[0..root_len],
     );
     defer store.deinit();
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
     var control = try testRuntimeWith(.{
         .file_change_store = .{ .file_store = &store },
+        .log_sink = records.sink(),
     });
     defer control.deinit();
 
@@ -20981,6 +21063,10 @@ test "Runtime stores credential-safe file change diffs outside task history" {
     }
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
     try std.testing.expectEqual(FileChangeDiffReason.not_recorded, capture.unavailable.?);
+    // Only the stored change that could not be read is a failure; a missing
+    // one and one no longer recorded are what the view says they are.
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "diff", .stage = "read", .state = "corrupt", .@"error" = "BlobMismatch", .origin = "unknown", .completion_id = 11, .task_id = 3 });
 }
 
 test "Runtime re-scrubs file change diffs with credentials learned after write" {
@@ -21558,6 +21644,34 @@ test "file preview opens the trusted generated MP4 reference and rejects malform
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.missing, capture.state);
     try std.testing.expect(!control.hasFilePreviews());
+}
+
+test "file preview records a Workspace root it cannot open, and not a file that is gone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "preview root" });
+    defer std.testing.allocator.free(root);
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try testImagePreviewRuntime(control, root);
+    defer control.deinit();
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    control.log_sink = records.sink();
+    const target: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "notes.txt") };
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(1, target));
+    var capture: PreviewTestCapture = .{};
+    try capture.wait(control);
+    try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
+    try tmp.dir.createDir(std.testing.io, "preview root", .default_dir);
+    capture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(2, target));
+    try capture.wait(control);
+    try std.testing.expectEqual(FilePreviewState.missing, capture.state);
+
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "preview", .stage = "open_root", .state = "restricted", .@"error" = "FileNotFound", .origin = "environment", .completion_id = 1, .task_id = 3, .workspace_id = 2, .path = .{ .bytes = "notes.txt".len, .non_ascii = false, .spaces = false, .location = "workspace", .over_limit = false } });
 }
 
 test "file preview delivers nothing when the same target resolves to another file at completion" {
@@ -26171,6 +26285,8 @@ const FileActionHarness = struct {
     reveals: usize = 0,
     copies: usize = 0,
     copy_error: ?anyerror = null,
+    /// The error the delivery reports behind a failed inspection.
+    delivery_error: ?anyerror = null,
     opens: usize = 0,
     results: [32]?FileActionResult = @splat(null),
     count: usize = 0,
@@ -26180,7 +26296,12 @@ const FileActionHarness = struct {
         std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id);
         std.debug.assert(workspace.id == self.workspace_id and workspace.epoch == 1);
         self.prepares += 1;
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError };
+    }
+
+    fn lastError(context: *anyopaque) ?anyerror {
+        const self: *FileActionHarness = @ptrCast(@alignCast(context));
+        return self.delivery_error;
     }
 
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) lifecycle.FileDeliveryInspection {
@@ -26672,6 +26793,9 @@ const FileSaveHarness = struct {
     completion: ?*const FileSavePort.Completion = null,
     operation: u64 = 0,
     publish_error: bool = false,
+    /// Errors the copy and the replacement return instead of succeeding.
+    stage_failure: ?anyerror = null,
+    publish_failure: ?anyerror = null,
     fn prepare(context: *anyopaque, input: control_ports.FileSaveInput) !?control_ports.OwnedFileSave {
         const self: *FileSaveHarness = @ptrCast(@alignCast(context));
         try std.testing.expectEqual(self.main_thread_id, std.Thread.getCurrentId());
@@ -26683,6 +26807,7 @@ const FileSaveHarness = struct {
         const self: *FileSaveHarness = @ptrCast(@alignCast(context));
         try std.testing.expect(std.Thread.getCurrentId() != self.main_thread_id);
         if (cancelled.load(.acquire)) return error.Cancelled;
+        if (self.stage_failure) |err| return err;
         self.stage_entered.store(true, .release);
     }
     fn publish(context: *anyopaque) !void {
@@ -26691,6 +26816,7 @@ const FileSaveHarness = struct {
         self.publish_entered.store(true, .release);
         while (self.publishing_blocked.load(.acquire)) std.Thread.yield() catch {};
         if (self.publish_error) return error.AccessDenied;
+        if (self.publish_failure) |err| return err;
         _ = self.published.fetchAdd(1, .acq_rel);
     }
     fn discard(context: *anyopaque) !void {
@@ -26888,6 +27014,88 @@ test "global instructions record a save the system refused, and not the editor's
     try std.testing.expectEqualStrings(@errorName(refused.write_failed.err), fields.get("error").?.string);
     try std.testing.expectEqualStrings("environment", fields.get("origin").?.string);
     try std.testing.expectEqualStrings("external", fields.get("path").?.object.get("location").?.string);
+}
+
+/// The traits the log may keep of the delivered output the save tests use.
+const test_output_path_features = .{ .bytes = "results/年度报告.docx".len, .non_ascii = true, .spaces = false, .location = "workspace", .over_limit = false };
+
+test "Save As records each failure once with the stage and error, and nothing for a cancelled save" {
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    var requester: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var save: FileSaveHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "results/年度报告.docx");
+    save.bind(&control);
+    // The same state, three stages: the dialog, writing the copy, and
+    // replacing the target. Each request is its own record.
+    try std.testing.expect(control.beginFileAction(1, testOutput(@splat(3)), .save) == .choosing);
+    try std.testing.expectEqual(FileActionState.save_failed, control.completeFileSave(1, .{ .failed = error.DialogFailed }).immediate);
+    save.stage_failure = error.NoSpaceLeft;
+    try std.testing.expect((try save.begin(&control, 2)) == .queued);
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.save_failed, requester.lastState());
+    save.stage_failure = null;
+    save.publish_failure = error.FileBusy;
+    try std.testing.expect((try save.begin(&control, 3)) == .queued);
+    try FileSaveHarness.waitApproval(&control);
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.save_failed, requester.lastState());
+    save.publish_failure = null;
+    // The user cancels in the dialog, and while the copy waits.
+    try std.testing.expect(control.beginFileAction(4, testOutput(@splat(3)), .save) == .choosing);
+    try std.testing.expectEqual(FileActionState.cancelled, control.completeFileSave(4, .cancelled).immediate);
+    try std.testing.expect((try save.begin(&control, 5)) == .queued);
+    try FileSaveHarness.waitApproval(&control);
+    try std.testing.expectEqual(FileActionCancel.job_cancelling, control.cancelFileAction(5));
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.cancelled, requester.lastState());
+
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "dialog", .state = "save_failed", .@"error" = "DialogFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });
+    try records.expect(1, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "stage", .state = "save_failed", .@"error" = "NoSpaceLeft", .origin = "environment", .completion_id = 2, .path = test_output_path_features });
+    try records.expect(2, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "publish", .state = "save_failed", .@"error" = "FileBusy", .origin = "environment", .completion_id = 3, .path = test_output_path_features });
+}
+
+test "File actions record what the system refused, and not what Product's rule or the user decided" {
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "results/年度报告.docx");
+    harness.bind(&control);
+    const target = testOutput(@splat(3));
+    // The clipboard refused the path.
+    harness.copy_error = error.ClipboardWriteFailed;
+    try std.testing.expect(control.beginFileAction(1, target, .copy_path) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.copy_failed, harness.lastState());
+    harness.copy_error = null;
+    // The system denied access; a link is refused by Product's own rule.
+    harness.locate_error = error.AccessDenied;
+    try std.testing.expect(control.beginFileAction(2, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.restricted, harness.lastState());
+    harness.locate_error = error.SymLinkLoop;
+    try std.testing.expect(control.beginFileAction(3, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.restricted, harness.lastState());
+    harness.locate_error = error.Cancelled;
+    try std.testing.expect(control.beginFileAction(4, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.cancelled, harness.lastState());
+    harness.locate_error = null;
+    // A check whose read failed names the error behind it.
+    harness.outcome = .{ .failed = .read_failed };
+    harness.delivery_error = error.InputOutput;
+    try std.testing.expect(control.beginFileAction(5, target, .check) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.failed, harness.lastState());
+
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "copy_path", .stage = "perform", .state = "copy_failed", .@"error" = "ClipboardWriteFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });
+    try records.expect(1, .@"file.operation_failed", .@"error", .{ .operation = "reveal", .stage = "inspect", .state = "restricted", .@"error" = "AccessDenied", .origin = "environment", .completion_id = 2, .path = test_output_path_features });
+    try records.expect(2, .@"file.operation_failed", .@"error", .{ .operation = "check", .stage = "inspect", .state = "failed", .@"error" = "InputOutput", .origin = "environment", .completion_id = 5, .path = test_output_path_features });
 }
 
 test {
