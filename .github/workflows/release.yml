@@ -143,9 +143,9 @@ jobs:
           fi
           echo "app.zon declares $VERSION"
 
-      # Until the release update keys replace the placeholders in app.zon, a
-      # released build would trust keys nobody can sign with and never update
-      # in the app. A tag is the last point to stop that.
+      # A released build trusts only the keys app.zon names. Had it kept the
+      # placeholders, it would trust keys nobody can sign with and never
+      # update in the app; a tag is the last point to stop that.
       - name: Require the release update keys
         shell: bash
         run: node scripts/update-config.mjs --require-release-keys

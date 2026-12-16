@@ -1812,6 +1812,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     backend.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     const cases = b.createModule(.{ .root_source_file = b.path("tests/agent/image_generation_test.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = link_libc });
     cases.addImport("metawork_agent", modules.agent);
+    cases.addImport("metawork_log_contract", existingImport(modules.agent_contract, "metawork_log_contract"));
     cases.addImport("image_http_backend", backend);
     cases.addImport("office_reader", existingImport(modules.app, "office_reader"));
     cases.addImport("app_execution_client", modules.app_execution_client);
