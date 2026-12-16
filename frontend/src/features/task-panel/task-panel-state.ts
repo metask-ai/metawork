@@ -95,7 +95,10 @@ function outputTarget({
 function outputPath(task: TaskView, target: OutputTarget): string | null {
   // The delivery list also includes Runs outside the loaded history page.
   const output = task.conversationOutputs?.find(
-    (item) => item.runId === target.runId && item.id === target.outputId,
+    (item) =>
+      !("generated" in item) &&
+      item.runId === target.runId &&
+      item.id === target.outputId,
   );
   return output && !output.redacted ? output.displayPath : null;
 }
@@ -306,7 +309,9 @@ export function openTaskPanelTab(
   typedFileChanges: boolean,
   manifest?: readonly RunManifest[],
 ): TaskPanelSession {
-  const resolved = resolveTaskPanelTab(next, task, typedFileChanges);
+  // A list of the whole conversation opens tabs for Runs outside the loaded
+  // history too: the manifest says such a Run exists.
+  const resolved = resolveTaskPanelTab(next, task, typedFileChanges, manifest);
   if (!resolved)
     return reconcileTaskPanelSession(session, task, typedFileChanges, manifest);
   const current =

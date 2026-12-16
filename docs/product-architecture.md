@@ -191,7 +191,7 @@ Manual、Scheduled 首次创建及后续 Run、自动 follow-up 共用图片准�
 
 Product 的每 Run owned 图片 candidate 与输出 effect 在准备失败、回滚或执行结束后按所有权释放。Agent 的执行副本在 callback/I/O 静止后清零；Product 的独立投影清理副本须等该 Task 的 worker 静止且该 Run canonical event drain 已完成，先清洗已知产品投影再清零释放。增量文本、工具字段、权限记录、review、标题及终态诊断同时覆盖对话和图片 credential；未决文本后缀不能因新增凭据类型而提前公开。上述图片配置、secret 和 effect owner 都是临时执行数据，不进入历史或 checkpoint；恢复后的新 Run 重新取得当前配置。
 
-交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，`DeliverFile` 的可信回执进入既有成果登记。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。
+交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功即作为 Host 生成媒体进入会话成果投影；`DeliverFile` 的可信回执仍进入既有成果登记。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。
 
 图片输出的 Workspace authority 由 Product 在 Run admission 校验并冻结，Application 文件 effect 只复制执行所需的 Workspace identity、epoch 与有界 canonical root，不保存可变 Task/Workspace 指针。捕获不打开目录或预创建文件；Agent 只借用窄 output port，Application 对象必须存活到全部调用与文件 I/O 静止。实际效果在 worker 上逐级以 no-follow 打开并检查目录句柄类型，拒绝 symlink/reparse 跳转；Host 在固定 `generated-images/` 内以随机名称独占创建文件，不覆盖既存文件，名称冲突只在同一次落盘中有界换名。文件名和 receipt 在写入前准备，完整写入、同步、命名文件及目录身份复核均在关闭前完成，关闭后返回 committed receipt。该结果不承诺崩溃持久性或对任意 Workspace 写入者的完整原子隔离。
 
@@ -624,7 +624,7 @@ Inbox aggregate（`src/product/inbox.zig`）独占 MetaTeam 连接的识别规�
 - 工作区文件只有一种带类型的身份（Run 文件引用、成果，或工作区相对路径），由 Product Control 在一处解析成 Workspace id/epoch/root 与相对路径：任务未删除、带 Run 的身份要求该 Run 可见、工作区授权与根一致、路径与根不含已知 credential。解析在主线程进行，不读文件，结果只借用；等待 worker 的调用方持有深拷贝，完成后以同一身份再解析一次。工作区目录以同一套工作区规则接纳。两者在既有 File Preview bounded lane 中执行，worker 只持有深拷贝事实。目录只枚举请求的一层，路径逐段 no-follow 打开，不授予工作区外路径或跟随链接的能力；文件预览复用文本脱敏与原图检查/传输。完成、图片分块、取消与 shutdown 继续检查当前授权；目录名在发布前检查当前已知凭据，命中条目整体省略，不发布被改写后仍可点击的 locator。目录与文件内容不写历史、Snapshot、日志或磁盘缓存；目录上限和 wire 由 [Renderer Bridge 合同](renderer-bridge-contract.md#workspace-file-browsing-commands) 唯一定义。
 - 文档预览的物理资源调度由 Product Control 拥有，转换不占 File Preview lane。XLSX 的只读网格与保存值版面属于同一冻结源、同一资源及授权生命周期，切换不重新准备；版面不支持/超限只撤销该视图，独立验证的网格可以继续使用。源正文、实际网格与可用的生成 PDF 文字在任何内容发布前通过当前安全代次的凭据检查；Application 只发布 owned 文档 effect：worker 准备、读取和清理，主线程仅在 worker 完成后借用材料，清理成功后释放组件 pin；尚未排队的新 effect 可直接放弃。每份资源串行执行，关闭先撤销读取并取消在途工作，不能把逻辑 handle 消失当作物理槽归还。无法确认进程静止或清理失败的资源保留槽位和引用，不自动重试取得删除权限；shutdown 先 join 执行，再在 worker 清理，主线程最终释放。该内部调度边界不授予 Renderer 内容权限；Runtime 仍须独立校验目标、Task/Workspace、连接、安全代次、期限及正文凭据检查，Bridge 合同未开放的文档操作不得据此暴露；
 - 文档源冻结区分交付成果和普通文件引用：成果必须与交付时的大小、摘要一致；普通引用由 worker 捕获实际源身份，再验证复制及后续读取的同一份字节，不能在源变化后静默重新采纳新版本。会话的授权 policy 只在主线程调用期间借用，不保存在 worker effect 中。发布摘要或内容前须在当前安全代次下完成提取正文和实际网格投影字符串的有界分步检查，匹配跨步边界的已知 credential；命中、检查失败或未完成均不得发布 ready。检查范围不包含 OCR，栅格字节扫描不替代正文检查。一次页面读取核验源并冻结该次传输的页面字节；分块运输重新校验 Product authority、安全代次和连接 grant，不在主线程重复文件哈希。页传输释放与文档会话释放分别收口；撤销、组件变更和期限失效不得交付迟到内容。正式 Runtime、Bridge 和 timer 接入须各自验收，内部会话状态机或注入 policy 的回归不能单独证明整条产品链路；
-- Host 生图文件引用使用 Agent 验证的当次保存凭据，来源随既有 file reference 持久化；旧记录缺省为普通引用，恢复不解析工具文本补授来源。该来源只允许直接图片预览，不等同于 typed Output 或文件变更；
+- Host 生图文件引用使用 Agent 验证的当次保存凭据，来源随既有 file reference 持久化；旧记录缺省为普通引用，恢复不解析工具文本补授来源。该来源可以直接预览，同时是会话成果投影的一个来源（见 §4.3 成果段），不等同于文件变更；
 - Host 生视频引用复用生图的回执接纳、助手展示锚点和历史持久化。历史记录将视频来源与锚点状态分别编码，读入时将旧视频状态归一为可信视频来源及锚点状态，再按同一规则验证。文件读取沿用 File Preview 的引用授权和生命周期。资源上限与释放规则由 [Renderer Bridge 合同](renderer-bridge-contract.md#mp4-preview) 定义。
 - File Changes 使用独立单 worker、有界 in-flight 的 artifact lane。diff 在入队前按当前及历史 Task credential 脱敏，worker 只持有 immutable Task/run/change identity、owned diff 和专用 store capability；完成回主线程后重新校验 Product artifact ownership。stale 或 Task 已删除的成功写入立即回收，读取结果在跨 Bridge 前再次校验引用仍属于同一 Task/Run/change；
 - async completion 必须按开始时冻结的 attempt、object identity、epoch/generation、attachment 与 shutdown token 全量重新校验。任一 token stale 都只销毁 candidate，不安装、不自动重放原请求；
@@ -756,9 +756,11 @@ Agent worker 只在预留的 Run execution owner 中写入有界回执尾部，�
 
 Run 模型错误作为可空 typed 附属值与该 Run 的终态在同一历史事务保存；保留安全文本、执行来源、typed 分类、请求重试事实及上游/Host 清洗截断事实。旧 SQL 和首次导入的旧 Run 缺少该值时恢复为 null，不从诊断文本重建。恢复只重建观察，不执行登录、支付、请求或工具；当前操作资格不得从历史错误继承。字段继续参与 SQL、只读/保留 payload 和候选的统一 credential 检查与再清洗，实际清洗须保留 Host redacted 事实。持久化通过追加迁移扩展已发布身份，不改写既有迁移。
 
-成果归属 Task；同一 Task 中相同的 Workspace 相对 locator 对应一个成果，首个可见登记提供成果身份，以及“检查文件”与交付时比对的依据，随后交付的可见 Run 引用该成果。编辑重跑沿正常 Run 可见性移除被取代的登记。Agent 交付使用独立 Host 回执，回执记录交付时的文件身份，不表示内容经过检查；普通工具文字、文件引用和 File Changes 本身不构成成果。Run 保存登记证据，包括非零身份、Workspace 相对 locator、交付时的大小和 SHA-256。文件字节存在 Workspace。相同回执身份与内容重复到达不增加记录，身份冲突或超出有界容量必须拒绝。locator 经过现有 credential sanitizer；被脱敏或截断的 locator 丧失文件操作 authority，写入历史时必须为空。恢复仍须重新检查 Workspace authority 与当前文件内容，历史元数据本身不授予读取权限。该附属集合随所属 Run 的 SQL 记录保存，旧记录缺少 `outputs` 时恢复为空；不得重放交付动作。回执随既有 Tool result durable boundary 提交，保存失败继续遵守本节的 best-effort health 语义。
+成果归属 Task；同一 Task 中相同的 Workspace 相对 locator 对应一个成果，首个可见登记提供成果身份，以及“检查文件”与交付时比对的依据，随后交付的可见 Run 引用该成果。编辑重跑沿正常 Run 可见性移除被取代的登记。Agent 交付使用独立 Host 回执，回执记录交付时的文件身份，不表示内容经过检查；普通工具文字、普通文件引用和 File Changes 本身不构成成果。Run 保存登记证据，包括非零身份、Workspace 相对 locator、交付时的大小和 SHA-256。文件字节存在 Workspace。相同回执身份与内容重复到达不增加记录，身份冲突或超出有界容量必须拒绝。locator 经过现有 credential sanitizer；被脱敏或截断的 locator 丧失文件操作 authority，写入历史时必须为空。恢复仍须重新检查 Workspace authority 与当前文件内容，历史元数据本身不授予读取权限。该附属集合随所属 Run 的 SQL 记录保存，旧记录缺少 `outputs` 时恢复为空；不得重放交付动作。回执随既有 Tool result durable boundary 提交，保存失败继续遵守本节的 best-effort health 语义。
 
 用户登记命中可见 Run 的 applied created 或 modified 记录。只有 Product 终态已发布且事件与回执收口后才开放。Product Control 使用 Application 同一交付路径规则及 Workspace 文件读取能力验证当前文件，并在提交前复核会话、记录、权限和安全代次。相同 locator 已登记时复用成果，容量不足时拒绝新登记。新登记使用已有 Run history 事务，结果仅在确认成功时返回 registered，文件仍留在原 Workspace 路径。
+
+Host 生图、生视频保存成功的媒体也是所属 Run 的成果，不经交付。会话成果投影合并两个已持久化的来源：Run 的成果登记（Agent 交付或用户登记），以及 Agent 验证的生图、生视频保存凭据所形成的生成媒体引用。判定只在 Product Task policy 一处：可见 Run 中带 Host 来源标记、locator 为 Workspace 相对路径的生成引用，在同一 locator 上没有可见登记、也没有更早的生成引用时成为一项成果；更早按 Run 顺序，同一 Run 内按 Tool 顺序。它以 Run 文件引用身份寻址，没有交付时的大小和摘要，所以不提供“检查文件”，也不参与 Run 期间的成果更新观测。所属 Tool 记录因学到的 credential 被清洗过时，该项只以脱敏形态出现，不提供路径和文件动作。投影不写历史，不增加持久化字段，也不占每轮交付回执的数量；旧历史中带来源标记的生成媒体在升级后同样出现，没有来源标记的旧记录不补猜。
 
 Run worker 对开始前已登记的可见成果复用冻结的 Workspace 文件检查，在执行前后读取稳定内容身份。两次都可验证且摘要不同，才记录该 Run 期间的成果更新。观察不区分 Agent 工具、脚本和用户保存。运行期只持有观察所需的路径和临时摘要，发布终态时保留相应成果身份，随 Run 历史提交。观察只引用已登记成果，允许原登记被编辑替换后随正常会话可见性消失。
 

@@ -167,25 +167,80 @@ test("an updated file keeps its extension and a compact status alongside its nam
   assert.equal(trigger().title, description);
   assert.ok(screen.getByRole("group", { name, description }));
 });
-test("generated media without a size omits redundant metadata", () => {
-  const reference = {
-    id: "clip",
-    displayPath: "generated-videos/clip.mp4",
-    generatedVideo: true,
-  };
+const generatedClip = {
+  generated: "video",
+  fileReferenceId: "file-3-1-4-1",
+  displayPath: "generated-videos/clip.mp4",
+  redacted: false,
+  open: "default_app",
+};
+test("a generated output is the Run's file reference, with no size or delivery check", async () => {
+  const opened = [],
+    requests = [];
   render(
     view({
-      outputs: [],
-      generated: [{ runId: "7", reference }],
+      outputs: [generatedClip],
       loadPreview: () => new Promise(() => {}),
-      onOpenGenerated() {},
+      onOpenGenerated: (...args) => opened.push(args),
+      onAction: async (...args) => {
+        requests.push(args);
+        return "revealed";
+      },
     }),
   );
+  assert.equal(row().dataset.kind, "video");
   assert.equal(
     trigger().querySelector(".run-output-name").textContent,
     "clip.mp4",
   );
   assert.ok(!row().querySelector(".run-output-meta"));
+  assert.equal(trigger().title, "generated-videos/clip.mp4");
+  fireEvent.click(trigger());
+  assert.deepEqual(opened, [
+    ["3", { ...generatedClip, runId: "7" }, trigger()],
+  ]);
+  await openActions();
+  assert.ok(screen.getByRole("menuitem", { name: "Open in default app" }));
+  assert.equal(screen.queryByRole("menuitem", { name: "Check file" }), null);
+  await chooseFileAction("Open folder");
+  await waitFor(() => assert.equal(requests.length, 1));
+  assert.deepEqual(requests[0].slice(0, 2), [
+    {
+      kind: "reference",
+      taskId: "3",
+      runId: "7",
+      fileReferenceId: generatedClip.fileReferenceId,
+    },
+    "reveal",
+  ]);
+});
+test("a hidden or unreachable generated output offers nothing to open or act on", async () => {
+  const opened = [];
+  const props = {
+    outputs: [generatedClip],
+    onOpenGenerated: (...args) => opened.push(args),
+  };
+  const mounted = render(view(props));
+  for (const change of [
+    { disabled: true },
+    { onOpenGenerated: undefined },
+    {
+      outputs: [
+        { ...generatedClip, displayPath: "", redacted: true, open: undefined },
+      ],
+    },
+  ]) {
+    await act(async () => mounted.rerender(view({ ...props, ...change })));
+    assert.equal(trigger().tagName, "SPAN");
+    fireEvent.click(trigger());
+  }
+  assert.deepEqual(opened, []);
+  assert.equal(
+    trigger().querySelector(".run-output-name").textContent,
+    "File path hidden",
+  );
+  fireEvent.contextMenu(trigger());
+  assert.equal(screen.queryByRole("menu"), null);
 });
 test("a row the preview can show previews the file on click once the Host says so", async () => {
   const previews = [];
@@ -466,6 +521,50 @@ test("file categories expand to show only available types and toggle back to del
     screen.getByRole("button", { name: "Show fewer categories" }),
   );
   assert.equal(visibleCategories().length, 4);
+});
+
+test("generated outputs join the one list in Host order, under the kind the Host gave", () => {
+  const [report, photo] = deliveries("Report.docx", "photo.png");
+  const generated = (kind, displayPath) => ({
+    generated: kind,
+    fileReferenceId: `reference-${displayPath}`,
+    displayPath,
+    redacted: false,
+  });
+  render(
+    view({
+      outputs: [
+        report,
+        generated("image", "generated-images/sky.webp"),
+        photo,
+        generated("video", "generated-videos/clip.bin"),
+      ],
+    }),
+  );
+  const all = ["Report.docx", "sky.webp", "photo.png", "clip.bin"];
+  assert.deepEqual(outputNames(), all);
+  assert.match(
+    screen.getByRole("heading", { level: 3, name: /All files/ }).textContent,
+    /4$/,
+  );
+  assert.equal(screen.queryByRole("heading", { name: /Generated/ }), null);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Images", pressed: false }),
+  );
+  assert.deepEqual(outputNames(), ["sky.webp", "photo.png"]);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Images", pressed: true }),
+  );
+  // The Host said video, whatever the name says.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Videos", pressed: false }),
+  );
+  assert.deepEqual(outputNames(), ["clip.bin"]);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Videos", pressed: true }),
+  );
+  fireEvent.change(searchFiles(), { target: { value: "SKY" } });
+  assert.deepEqual(outputNames(), ["sky.webp"]);
 });
 
 test("search and category filters combine without repeating Host descriptions or changing file actions", async () => {

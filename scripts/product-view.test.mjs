@@ -409,6 +409,60 @@ test("an output says where the Host opens it, for a Run and for the conversation
   }
 });
 
+test("the conversation lists a generated output by its Run's file reference, once per path", () => {
+  const value = structuredClone(fixture);
+  const task = value.taskPage.task;
+  const runId = task.runs[0].id;
+  const generated = {
+    generated: "image",
+    runId,
+    fileReferenceId: "file-3-1-4-1",
+    displayPath: "generated-images/sky.png",
+    redacted: false,
+    open: "default_app",
+  };
+  const delivered = { ...structuredClone(deliveredOutput), runId };
+  const list = (...rows) => {
+    const copy = structuredClone(value);
+    copy.taskPage.task.conversationOutputs = rows;
+    return copy;
+  };
+  const decoded = decodeAppSnapshot(list(generated, delivered)).taskPage.task;
+  assert.deepEqual(decoded.conversationOutputs[0], generated);
+  assert.deepEqual(decoded.conversationOutputs[1], delivered);
+  const video = { ...generated, generated: "video" };
+  delete video.open;
+  assert.deepEqual(
+    decodeAppSnapshot(list(video)).taskPage.task.conversationOutputs,
+    [video],
+  );
+  const hidden = { ...video, displayPath: "", redacted: true };
+  assert.deepEqual(
+    decodeAppSnapshot(list(hidden, { ...hidden, fileReferenceId: "other" }))
+      .taskPage.task.conversationOutputs.length,
+    2,
+  );
+  for (const rows of [
+    // Not the Host's kinds or fields, or not a Run of this Task.
+    [{ ...generated, generated: "audio" }],
+    [{ ...generated, generated: true }],
+    [{ ...generated, id: delivered.id }],
+    [{ ...generated, sizeBytes: "1" }],
+    [{ ...generated, updated: true }],
+    [{ ...generated, fileReferenceId: 4 }],
+    [{ ...generated, fileReferenceId: "" }],
+    [{ ...generated, runId: "999" }],
+    [{ ...generated, displayPath: "../sky.png" }],
+    [{ ...hidden, open: "default_app" }],
+    [{ ...hidden, displayPath: "generated-images/sky.png" }],
+    // One path, one entry; one reference, one entry.
+    [generated, { ...generated, fileReferenceId: "file-3-1-5-1" }],
+    [generated, { ...delivered, displayPath: generated.displayPath }],
+    [generated, { ...generated, displayPath: "generated-images/other.png" }],
+  ])
+    assert.throws(() => decodeAppSnapshot(list(...rows)), JSON.stringify(rows));
+});
+
 test("Product bounded Host search shares Native wire and rejects oversized or stale pages", () => {
   const page = JSON.parse(
     readFileSync(

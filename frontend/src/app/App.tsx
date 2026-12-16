@@ -100,10 +100,7 @@ import { TaskWorkspaceDirectory } from "../features/workspaces/TaskWorkspaceDire
 import { useWorkspaceChoices } from "../features/workspaces/hooks.ts";
 import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
-import {
-  RunOutputs,
-  otherGeneratedMedia,
-} from "../features/tasks/RunOutputs.tsx";
+import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
 import {
   allFiles,
   OutputSearch,
@@ -974,10 +971,12 @@ function AppContent() {
   const panelTask = taskPanel.task;
   const panelTab = taskPanel.target.activeTab;
   const outputTab = panelTab?.kind === "outputs" ? panelTab : null;
-  const mediaReferences =
-    panelTask && taskPanel.open && (!panelTab || outputTab)
-      ? otherGeneratedMedia(panelTask)
-      : [];
+  // With no object open, the panel shows the list when there is one.
+  const outputList =
+    panelTask &&
+    (outputTab || (!panelTab && panelTask.conversationOutputs?.length))
+      ? (panelTask.conversationOutputs ?? [])
+      : null;
   const outputFilter = outputTab
     ? (taskPanel.views.stateFor(outputTab.tabId).outputFilter ?? allFiles)
     : undefined;
@@ -989,7 +988,7 @@ function AppContent() {
     outputFilter &&
     setOutputFilter &&
     taskPanel.target.session.tabs.length === 1 &&
-    (panelTask?.conversationOutputs?.length || mediaReferences.length) ? (
+    panelTask?.conversationOutputs?.length ? (
       <OutputSearch value={outputFilter} onChange={setOutputFilter} />
     ) : null;
   const shell = (
@@ -1371,14 +1370,11 @@ function AppContent() {
             webLink={markdownWebLink}
             listSearch={listSearch}
             outputs={
-              panelTask && (outputTab || mediaReferences.length > 0) ? (
+              panelTask && outputList ? (
                 <RunOutputs
                   key={JSON.stringify([panelTask.id, snapshot.securityEpoch])}
-                  outputs={
-                    outputTab ? (panelTask.conversationOutputs ?? []) : []
-                  }
-                  generated={mediaReferences}
-                  onOpenGenerated={taskPanel.openFilePreview}
+                  outputs={outputList}
+                  onOpenGenerated={taskPanel.openGeneratedOutput}
                   loadPreview={run.loadFilePreview}
                   taskId={panelTask.id}
                   disabled={bridgeUnavailable}

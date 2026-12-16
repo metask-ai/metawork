@@ -1603,8 +1603,6 @@ export const zhCN: Record<MessageId, string> = {
   "outputs.results": "搜索结果",
   "outputs.no_results": "没有匹配的文件",
   "outputs.reset_filters": "清除筛选",
-  "outputs.generated_images": "生成图片",
-  "outputs.generated_videos": "生成视频",
   "outputs.more": "更多文件操作",
   "outputs.open_browser": "在浏览器中打开",
   "outputs.view_source": "查看源码",

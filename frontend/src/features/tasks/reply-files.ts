@@ -119,7 +119,9 @@ export function fileTargetShown(
     run?.outputs.find((record) => record.id === target.outputId) ??
     task.conversationOutputs?.find(
       (record) =>
-        record.id === target.outputId && record.runId === target.runId,
+        !("generated" in record) &&
+        record.id === target.outputId &&
+        record.runId === target.runId,
     );
   return Boolean(output && !output.redacted);
 }

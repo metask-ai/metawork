@@ -12229,8 +12229,7 @@ button.file-card:hover {
 .task-panel-frame[data-list-search] .output-section-title:first-child {
   margin-top: calc(var(--output-section-gap) - var(--output-header-gap));
 }
-.output-section-title h3,
-.panel-generated-media > h3 {
+.output-section-title h3 {
   margin: 0;
   font-size: var(--text-label);
   font-weight: 400;
@@ -12371,9 +12370,6 @@ button.file-card:hover {
   color: var(--ui-content-muted);
   text-align: center;
   font-size: var(--text-control);
-}
-.panel-generated-media > h3 {
-  padding-block: 16px 6px;
 }
 .run-outputs-list {
   display: grid;

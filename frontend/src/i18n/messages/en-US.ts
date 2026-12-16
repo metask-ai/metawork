@@ -1802,8 +1802,6 @@ export const enUS = {
   "outputs.results": "Search results",
   "outputs.no_results": "No matching files",
   "outputs.reset_filters": "Clear filters",
-  "outputs.generated_images": "Generated images",
-  "outputs.generated_videos": "Generated videos",
   "outputs.more": "More file actions",
   "outputs.open_browser": "Open in browser",
   "outputs.view_source": "View source",

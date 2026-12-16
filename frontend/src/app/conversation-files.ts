@@ -220,7 +220,7 @@ export function conversationFiles(
     );
   }
   for (const file of task.conversationOutputs ?? [])
-    if (!file.redacted && file.displayPath)
+    if (!("generated" in file) && !file.redacted && file.displayPath)
       add(
         workspaceConversationFile(
           {

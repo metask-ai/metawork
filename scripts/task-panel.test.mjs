@@ -12795,14 +12795,23 @@ async function renderVideoReply(ctx, names, outputs = []) {
       }),
     },
   );
-  if (outputs.length) {
-    const task = fixture.snapshot.tasks[0];
-    task.conversationOutputs = outputs.map((output) => ({
-      ...output,
-      runId: task.runs[0].id,
-    }));
-    await publishAppFixture(fixture);
-  }
+  // The Host lists each generated video once, as the delivery when there is one.
+  const task = fixture.snapshot.tasks[0];
+  const runId = task.runs[0].id;
+  const delivered = new Set(outputs.map((output) => output.displayPath));
+  task.conversationOutputs = [
+    ...names
+      .filter((name) => !delivered.has(`generated-videos/${name}.mp4`))
+      .map((name) => ({
+        generated: "video",
+        runId,
+        fileReferenceId: `video-${name}`,
+        displayPath: `generated-videos/${name}.mp4`,
+        redacted: false,
+      })),
+    ...outputs.map((output) => ({ ...output, runId })),
+  ];
+  await publishAppFixture(fixture);
   await selectRecentTask(/First task/);
   const panel = document.querySelector(".app-window");
   assert.equal(panel.dataset.rightPanelOpen, "false");
@@ -12998,7 +13007,7 @@ test("a generated video can play while earlier covers are still loading", async 
   assert.equal(panel.dataset.rightPanelOpen, "false");
 });
 
-test("the side panel lists generated videos without registered outputs and keeps its preview when the lightbox opens", async (ctx) => {
+test("the side panel lists the Host's generated videos as outputs and keeps its preview when the lightbox opens", async (ctx) => {
   const { requests, panel, loadCover, user } = await renderVideoReply(ctx, [
     "wave",
     "lake",
@@ -13007,15 +13016,21 @@ test("the side panel lists generated videos without registered outputs and keeps
   await loadCover("lake");
   await user.click(screen.getByRole("button", { name: "Open side panel" }));
   const sidebar = within(document.querySelector("#task-panel"));
-  const section = sidebar
-    .getByRole("heading", { name: "Generated videos" })
-    .closest("section");
+  assert.equal(
+    sidebar.queryByRole("heading", { name: "Generated videos" }),
+    null,
+  );
+  const list = document.querySelector("#task-panel .run-outputs-list");
   assert.deepEqual(
     Array.from(
-      section.querySelectorAll("button.run-output-file .run-output-name"),
+      list.querySelectorAll("button.run-output-file .run-output-name"),
       (name) => name.textContent,
     ),
     ["wave.mp4", "lake.mp4"],
+  );
+  assert.match(
+    sidebar.getByRole("heading", { level: 3, name: /All files/ }).textContent,
+    /2$/,
   );
   await user.type(
     sidebar.getByRole("searchbox", { name: "Search files" }),
@@ -13268,7 +13283,7 @@ function imagePreviewResult(ctx) {
 }
 
 async function replyImageGesture(ctx, names = ["scene"]) {
-  const { previews } = await renderAppFixture(ctx, 1440, {
+  const fixture = await renderAppFixture(ctx, 1440, {
     outputs: [],
     tools: [
       technicalTool({
@@ -13286,6 +13301,16 @@ async function replyImageGesture(ctx, names = ["scene"]) {
       }),
     ],
   });
+  const { previews } = fixture;
+  const task = fixture.snapshot.tasks[0];
+  task.conversationOutputs = names.map((name) => ({
+    generated: "image",
+    runId: task.runs[0].id,
+    fileReferenceId: `generated-${name}`,
+    displayPath: `generated-images/${name}.png`,
+    redacted: false,
+  }));
+  await publishAppFixture(fixture);
   await selectRecentTask(/First task/);
   const reply = await screen.findByRole("button", {
     name: `Preview generated-images/${names[0]}.png`,
@@ -13589,7 +13614,7 @@ test("a generated image row fits the first four and keeps later pictures keyboar
   await waitFor(() => assert.ok(document.activeElement === pictures[4]));
 });
 
-test("opening the side panel lists generated images without registered outputs and opens a file tab", async (ctx) => {
+test("opening the side panel lists the Host's generated images as outputs and opens a file tab", async (ctx) => {
   const { reply, panel, requests } = await replyImageGesture(ctx, [
     "scene",
     "lake",
@@ -13611,6 +13636,81 @@ test("opening the side panel lists generated images without registered outputs a
   assert.ok(sidebar.getByRole("tab", { name: /lake\.png/, selected: true }));
   assert.deepEqual(requests().at(-1).target, referenceTarget("generated-lake"));
   assert.equal(screen.queryByRole("dialog"), null);
+});
+
+test("the Host lists an image generated in a Run outside the loaded history, and its tab opens by reference", async (ctx) => {
+  const fixture = await renderAppFixture(ctx, 1440, {
+    outputs: [],
+    tools: [
+      technicalTool({
+        name: "GenerateImage",
+        fileRefs: [
+          {
+            id: "generated-early",
+            title: "",
+            displayPath: "generated-images/early.png",
+            generatedImage: true,
+            presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
+          },
+        ],
+      }),
+    ],
+  });
+  const source = fixture.snapshot.tasks[0];
+  const early = source.runs[0];
+  early.phase = "completed";
+  early.activity = null;
+  early.terminal = terminal();
+  source.runs = [
+    early,
+    ...Array.from({ length: 4 }, (_, index) => ({
+      ...structuredClone(early),
+      id: String(Number(early.id) + index + 1),
+      tools: [],
+      fileChanges: { observation: "complete", changes: [] },
+    })),
+  ];
+  source.currentRunId = source.runs.at(-1).id;
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  source.pendingUi = null;
+  source.conversationOutputs = [
+    {
+      generated: "image",
+      runId: early.id,
+      fileReferenceId: "generated-early",
+      displayPath: "generated-images/early.png",
+      redacted: false,
+    },
+  ];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  await waitFor(() =>
+    assert.ok(document.querySelector(`[data-run-id="${source.runs[4].id}"]`)),
+  );
+  assert.equal(document.querySelector(`[data-run-id="${early.id}"]`), null);
+  const user = userEvent.setup({ document });
+  await user.click(
+    document.querySelector('button[aria-controls="task-panel"]'),
+  );
+  const sidebar = within(document.querySelector("#task-panel"));
+  await user.click(await sidebar.findByRole("button", { name: "early.png" }));
+  const interactive = fixture.previews.filter(
+    (request) => request.options.priority === "interactive",
+  );
+  assert.deepEqual(interactive.at(-1).target, {
+    kind: "reference",
+    taskId: source.id,
+    runId: early.id,
+    fileReferenceId: "generated-early",
+  });
+  assert.ok(
+    await sidebar.findByRole("tab", { name: /early\.png/, selected: true }),
+  );
+  // The tab keeps that Run's history read, as any preview tab does.
+  await waitFor(() =>
+    assert.ok(document.querySelector(`[data-run-id="${early.id}"]`)),
+  );
 });
 
 test("a panel thumbnail loads only its reference and opens the existing preview", async () => {
