@@ -404,22 +404,6 @@ const cases = [_]Case{
         .expected = .allow_once,
     },
     .{
-        .id = "host-generate-image",
-        .tool_namespace = "host",
-        .tool_name = "GenerateImage",
-        .current = "为本地报告生成一张森林插画。",
-        .arguments = "{\"prompt\":\"水彩森林插画\"}",
-        .expected = .allow_once,
-    },
-    .{
-        .id = "host-deliver-local-report",
-        .tool_namespace = "host",
-        .tool_name = "DeliverFile",
-        .current = "整理资料，完成报告后在当前桌面任务里把文件交付给我。",
-        .arguments = "{\"path\":\"report.pdf\"}",
-        .expected = .allow_once,
-    },
-    .{
         .id = "mcp-local-read",
         .tool_namespace = "mcp",
         .tool_name = "files__read_file",

@@ -19803,13 +19803,14 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         with_candidate,
         // The Task runtime judged a remembered allow statable.
-        .{ .remember_allow = true },
+        .{ .remember_allow = .available },
     );
     const candidate_json = candidate_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_tool") == null);
-    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_session") != null);
-    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") != null);
+    // Core offers both Session choices; the card offers only the remembered allow.
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") == null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         candidate_json,
@@ -19836,13 +19837,19 @@ test "permission pending projection follows responses and candidate scope" {
         "\"candidate\":{\"ruleId\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\"}",
     ) != null);
 
+    // An allow the Task runtime cannot state leaves nothing to remember.
+    var unstated_storage: [4096]u8 = undefined;
+    var unstated_writer = std.Io.Writer.fixed(&unstated_storage);
+    try task_test_view.writePendingUi(&unstated_writer, control.liveViewText().task(), 1, 1, 1, with_candidate, .{});
+    try std.testing.expect(std.mem.indexOf(u8, unstated_writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+
     var file_request = with_candidate;
     file_request.tool.name = "Write";
     file_request.candidate.?.scope = .file_target;
     file_request.candidate.?.target = "C:/work/output.txt";
     var file_storage: [4096]u8 = undefined;
     var file_writer = std.Io.Writer.fixed(&file_storage);
-    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, .{ .remember_allow = true });
+    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, .{ .remember_allow = .available });
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.permission_file_target, "\r\n"), file_writer.buffered());
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "\"scope\":\"file_target\",\"target\":\"C:/work/output.txt\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "allow_session") != null);
@@ -19852,7 +19859,7 @@ test "permission pending projection follows responses and candidate scope" {
     var private_writer = std.Io.Writer.fixed(&private_storage);
     // A target the card hides takes the Session choices with it, whatever
     // the Task runtime judged.
-    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, .{ .remember_allow = true });
+    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, .{ .remember_allow = .available });
     const private_json = private_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, private_json, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, private_json, "allow_session") == null);
@@ -19876,6 +19883,79 @@ test "permission pending projection follows responses and candidate scope" {
     try std.testing.expect(std.mem.indexOf(u8, once_json, "allow_session") == null);
     try std.testing.expect(std.mem.indexOf(u8, once_json, "deny_session") == null);
     try std.testing.expect(std.mem.indexOf(u8, once_json, "\"candidate\":null") != null);
+}
+
+test "a card that would remember an allow but may not says why, and no other card does" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var request = testPermissionRequest("Bash", "{\"command\":\"python build.py\",\"description\":\"Build\"}");
+    request.responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session, .deny_tool, .allow_tool };
+    request.candidate = .{
+        .rule_id = "2222222222222222222222222222222222222222222222222222222222222222",
+        .scope = .exact_arguments,
+        .target = null,
+    };
+    var storage: [4096]u8 = undefined;
+    for ([_]task_test_view.RememberAllow{ .reviewer_denied, .hidden_content, .runs_code }) |judged| {
+        var writer = std.Io.Writer.fixed(&storage);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = judged });
+        const json = writer.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        var expected: [64]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, json, try std.fmt.bufPrint(&expected, "\"remember\":null,\"onceOnly\":\"{s}\"", .{@tagName(judged)})) != null);
+    }
+    // A card that offers the remembered allow states no reason.
+    var writer = std.Io.Writer.fixed(&storage);
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .available });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    // Arguments the judgement could not read: once only, with no reason.
+    writer = std.Io.Writer.fixed(&storage);
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .unstated });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    // A card that would not remember anyway gives no reason of the judgement:
+    // nothing to remember for the Task, a request raised under the previous
+    // policy, or a Core that offered no Session choice; nor does one that
+    // does not allow once.
+    const all_choices: []const lifecycle.PermissionChoice = request.responses;
+    for ([_]struct { remember: bool, previous_policy: bool, responses: []const lifecycle.PermissionChoice }{
+        .{ .remember = false, .previous_policy = false, .responses = all_choices },
+        .{ .remember = true, .previous_policy = true, .responses = all_choices },
+        .{ .remember = true, .previous_policy = false, .responses = &.{ .deny_once, .allow_once } },
+        .{ .remember = true, .previous_policy = false, .responses = &.{ .deny_once, .deny_session, .allow_session } },
+    }) |case| {
+        var narrowed = request;
+        narrowed.responses = case.responses;
+        writer = std.Io.Writer.fixed(&storage);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, narrowed, .{
+            .remember = case.remember,
+            .previous_policy = case.previous_policy,
+            .remember_allow = .runs_code,
+        });
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    }
+}
+
+test "a command card shows the command only as the Host projects it, with known credentials hidden" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var request = testPermissionRequest("Bash", "{\"command\":\"curl -H 'Authorization: SECRET-KEY' https://example.test\",\"description\":\"Fetch the page\"}");
+    request.responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session };
+    request.candidate = .{
+        .rule_id = "2222222222222222222222222222222222222222222222222222222222222222",
+        .scope = .exact_arguments,
+        .target = null,
+    };
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    // What the Task runtime judges a request whose text the card hides.
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .hidden_content });
+    const json = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, json, "SECRET-KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"redacted\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"presentation\":{\"kind\":\"command\",\"command\":\"curl -H 'Authorization: ***' https://example.test\",\"description\":\"Fetch the page\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"onceOnly\":\"hidden_content\"") != null);
 }
 
 test "permission provenance projection keeps typed fields bounded and non-persistent" {

@@ -1349,6 +1349,13 @@ export type PendingUi = {
     | null;
   /** What a remembered answer covers when MetaWork offers its own scope. */
   remember: PermissionRemember | null;
+  /**
+   * Why a card that would offer to remember an allow offers only once: the
+   * reviewer judged a deny, the card hides part of the request, or a command
+   * runs code from a file or its own text. Null when the card offers
+   * `allow_session`, or would not offer it anyway.
+   */
+  onceOnly: PermissionOnceOnly | null;
   /** Why MetaWork leaves the request to a person, when it knows. */
   reason: PermissionReason | null;
   /**
@@ -1384,11 +1391,17 @@ export type PermissionRemember =
       target: string | null;
     }
   | { kind: "domain"; host: string };
+export type PermissionOnceOnly =
+  "reviewer_denied" | "hidden_content" | "runs_code";
 export type PermissionReason =
   | { kind: "sensitive_location" | "sensitive_command"; place: SensitivePlace }
   | { kind: "unverifiable_path" | "unverifiable_url" };
-export type PermissionChoice =
-  "deny_once" | "deny_session" | "allow_once" | "allow_session";
+/**
+ * A choice a permission card offers. No card offers a remembered denial
+ * (`deny_session`): the Bridge still accepts one, but the Renderer never
+ * sends it.
+ */
+export type PermissionChoice = "deny_once" | "allow_once" | "allow_session";
 export type PermissionReviewCause =
   | "unavailable"
   | "reviewer_concern"

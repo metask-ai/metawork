@@ -17,6 +17,22 @@ import {
   type ApprovalLayout,
 } from "./approval-layout.ts";
 
+/** A longer command shows its first lines until the person opens it. */
+const commandPreviewLines = 4;
+const commandPreviewCharacters = 300;
+
+function commandPreview(command: string): string | null {
+  const lines = command.split(/\r?\n/);
+  const characters = Array.from(command);
+  if (
+    lines.length <= commandPreviewLines &&
+    characters.length <= commandPreviewCharacters
+  )
+    return null;
+  const head = Array.from(lines.slice(0, commandPreviewLines).join("\n"));
+  return head.slice(0, commandPreviewCharacters).join("").trimEnd() + " …";
+}
+
 type ApprovalPanelProps = {
   pending: PendingUi;
   task: Pick<
@@ -40,6 +56,7 @@ export function ApprovalPanel({
 }: ApprovalPanelProps) {
   const { t, locale } = useI18n();
   const [expandedRequest, setExpandedRequest] = useState<string | null>(null);
+  const [expandedCommand, setExpandedCommand] = useState<string | null>(null);
   // Older test objects may lack it; the Host always sends it.
   const unattendedDeadline = pending.unattendedDeadlineUnixMs ?? null;
 
@@ -52,8 +69,9 @@ export function ApprovalPanel({
   // The Host decides what may be remembered (it hides a remembered allow
   // the card cannot state in full); the card shows exactly what it offers.
   const choices = new Set(pending.availableChoices);
-  const sessionChoiceAvailable =
-    choices.has("allow_session") || choices.has("deny_session");
+  const sessionChoiceAvailable = choices.has("allow_session");
+  // Older test objects may lack it; the Host always sends it.
+  const onceOnly = sessionChoiceAvailable ? null : (pending.onceOnly ?? null);
   const fileCandidate =
     pending.candidate?.scope === "file_target" ? pending.candidate : null;
   const searchTool =
@@ -78,8 +96,12 @@ export function ApprovalPanel({
   const presentation = pending.presentation;
   const isCommand =
     pending.toolNamespace === "builtin" && pending.tool === "Bash";
+  // The command as the Host projected it, known credentials already hidden.
   const command =
     presentation?.kind === "command" ? presentation.command : null;
+  const preview = command ? commandPreview(command) : null;
+  const commandOpen = expandedCommand === pending.requestId;
+  const commandId = `ui-request-${pending.requestId}-command`;
   const description =
     presentation?.kind === "command" ? presentation.description : null;
   const scheduled =
@@ -122,7 +144,6 @@ export function ApprovalPanel({
     allow_once: t("approval.allow_once"),
     allow_session: t("approval.allow_session"),
     deny_once: t("approval.deny"),
-    deny_session: t("approval.deny_session"),
   };
   const [layout, setLayout] = useState<ApprovalLayout>("compact");
   const [optionWidth, setOptionWidth] = useState(220);
@@ -163,8 +184,8 @@ export function ApprovalPanel({
 
   const order: PermissionChoice[] =
     layout === "compact"
-      ? ["allow_once", "deny_once", "deny_session", "allow_session"]
-      : ["allow_session", "allow_once", "deny_once", "deny_session"];
+      ? ["allow_once", "deny_once", "allow_session"]
+      : ["allow_session", "allow_once", "deny_once"];
   const orderedChoices = order.filter((choice) => choices.has(choice));
 
   const respondPermission = (permission: PermissionChoice) =>
@@ -249,6 +270,33 @@ export function ApprovalPanel({
         {shownTarget !== null && (
           <p className="approval-target">{shownTarget}</p>
         )}
+        {isCommand && command && (
+          <div className="approval-command">
+            <CodeBlock
+              id={commandId}
+              aria-label={t("approval.command")}
+              data-collapsed={preview !== null && !commandOpen}
+              value={preview !== null && !commandOpen ? preview : command}
+            />
+            {preview !== null && (
+              <button
+                type="button"
+                className="approval-command-toggle"
+                aria-expanded={commandOpen}
+                aria-controls={commandId}
+                onClick={() =>
+                  setExpandedCommand(commandOpen ? null : pending.requestId)
+                }
+              >
+                {t(
+                  commandOpen
+                    ? "approval.command_collapse"
+                    : "approval.command_expand",
+                )}
+              </button>
+            )}
+          </div>
+        )}
         {scheduled && <ScheduledTaskApprovalDetails presentation={scheduled} />}
         {note !== null && (
           <p className="approval-unavailable" role="note">
@@ -298,6 +346,11 @@ export function ApprovalPanel({
               )}
           </div>
         )}
+        {onceOnly !== null && (
+          <p className="approval-once-only" role="note">
+            {t(`approval.once_only.${onceOnly}`)}
+          </p>
+        )}
         <div className="approval-actions" ref={actionsRef}>
           {orderedChoices.map((choice) => (
             <Button
@@ -312,9 +365,7 @@ export function ApprovalPanel({
               disabled={actionDisabled}
               title={labels[choice]}
               aria-describedby={
-                choice === "allow_session" || choice === "deny_session"
-                  ? scopeId
-                  : undefined
+                choice === "allow_session" ? scopeId : undefined
               }
               onClick={() => respondPermission(choice)}
             >
@@ -347,9 +398,6 @@ export function ApprovalPanel({
               </p>
             )}
             {isCommand && <p>{t("approval.command_effects")}</p>}
-            {command && (
-              <CodeBlock aria-label={t("approval.command")} value={command} />
-            )}
             {pending.args && pending.args !== command && (
               <CodeBlock
                 aria-label={t("approval.arguments")}

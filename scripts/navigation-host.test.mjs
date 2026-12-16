@@ -739,6 +739,7 @@ test("the request that needs attention gets focus from the Task's locator", asyn
     canonicalArgumentsDigest: "digest",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -779,6 +780,7 @@ test("the Workbench item counts the Tasks waiting for approval, on every page, a
     canonicalArgumentsDigest: "digest",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   });
