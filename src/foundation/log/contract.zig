@@ -43,6 +43,7 @@ pub const Event = enum {
     @"account.attempt_finished",
     @"account.credential_rejected",
     @"account.revoke_failed",
+    @"account.operation_failed",
     @"models.catalog_refreshed",
     @"models.source_changed",
     @"models.operation_failed",

@@ -920,6 +920,27 @@ pub const Runtime = struct {
     }
 
     /// What the failure an attempt ended with makes of it.
+    /// A background summary refresh that failed. The balance on screen is
+    /// then stale or unavailable, and nothing else says why.
+    fn recordBackgroundRefreshFailure(self: *const Runtime, code: contract.ErrorCode, http: metask_client.Observation) void {
+        switch (attemptOutcome(code)) {
+            .succeeded, .cancelled => return,
+            .failed => if (code == .metask_unauthorized) return,
+        }
+        const sink = self.log_sink orelse return;
+        sink.record(.warn, .@"account.operation_failed", .{
+            .operation = Operation.refresh_summary,
+            .reason = code,
+            .origin = failureOrigin(code),
+            .http_request = http.http_request,
+            .http_status = http.http_status,
+            .request_id = http.request_id,
+        });
+    }
+
+    /// What Account names in a failure record that has no attempt of its own.
+    const Operation = enum { open_recharge, refresh_summary };
+
     fn attemptOutcome(error_code: contract.ErrorCode) contract.AccountAttempt.Outcome {
         return switch (error_code) {
             .none => .succeeded,
@@ -1265,8 +1286,17 @@ pub const Runtime = struct {
             return .rejected(.invalid_state);
         const platform = self.platform orelse
             return .rejected(.metask_platform_unsupported);
-        platform.recharge_page.open() catch
+        platform.recharge_page.open() catch |err| {
+            // The system would not open the page; the person sees only that
+            // it failed.
+            if (self.log_sink) |sink| sink.record(.@"error", .@"account.operation_failed", .{
+                .operation = Operation.open_recharge,
+                .reason = contract.ErrorCode.account_operation_failed,
+                .@"error" = err,
+                .origin = if (err == error.WrongThread) log.Origin.internal else log.Origin.environment,
+            });
             return .rejected(.account_operation_failed);
+        };
         return .acceptedAttempt(null);
     }
 
@@ -1305,7 +1335,9 @@ pub const Runtime = struct {
                 self.reportUnauthorized(job.generation, .other);
             }
             // A refresh the person asked for has its result.
+            var traced = false;
             if (self.attempt) |*attempt| if (attempt.action == .refresh_summary and attempt.outcome == null) {
+                traced = true;
                 const error_code: contract.ErrorCode = switch (completion.history) {
                     .failed => |code| code,
                     else => .none,
@@ -1314,6 +1346,9 @@ pub const Runtime = struct {
                 attempt.outcome = attemptOutcome(error_code);
                 attempt.trace.finish(self, error_code, .keep, job.http);
             };
+            // A refresh no one asked for that failed is recorded here; its
+            // 401 was recorded as the credential's rejection.
+            if (!traced and completion.history == .failed) self.recordBackgroundRefreshFailure(completion.history.failed, job.http);
             _ = self.summary.complete(completion);
         } else _ = self.summary.fail(job.attempt_id, .account_operation_failed);
         self.summary_job = null;
@@ -2846,6 +2881,10 @@ test "recharge page opens only for an authenticated Account" {
     try std.testing.expect(runtime.openRechargePage().accepted);
     try std.testing.expectEqual(@as(usize, 1), platform.recharge_open_count);
 
+    // The page the system would not open is recorded once with its error.
+    var records: log.testing.Records = .{ .only = .@"account.operation_failed" };
+    runtime.log_sink = records.sink();
+    defer runtime.log_sink = null;
     platform.recharge_open_fails = true;
     const failed = runtime.openRechargePage();
     try std.testing.expect(!failed.accepted);
@@ -2854,6 +2893,13 @@ test "recharge page opens only for an authenticated Account" {
         failed.error_code,
     );
     try std.testing.expectEqual(@as(usize, 2), platform.recharge_open_count);
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"account.operation_failed", .@"error", .{
+        .operation = "open_recharge",
+        .reason = "account_operation_failed",
+        .@"error" = "OpenFailed",
+        .origin = "environment",
+    });
 }
 
 test "prepared attempt disposition distinguishes all four transition classes" {
@@ -5091,6 +5137,25 @@ test "a summary refresh the person asked for ends cancelled when it is taken awa
         try std.testing.expectEqual(code == .none, outcome == .succeeded);
         try std.testing.expectEqual(code == .user_cancelled, outcome == .cancelled);
     }
+}
+
+test "a background summary refresh that failed is recorded once, and not a cancellation or a rejected credential" {
+    var transport: RuntimeTestTransport = .{};
+    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &transport, .notify_fn = runtimeTestWake });
+    defer runtime.deinit();
+    var records: log.testing.Records = .{ .only = .@"account.operation_failed" };
+    runtime.log_sink = records.sink();
+    const http: metask_client.Observation = .{};
+    runtime.recordBackgroundRefreshFailure(.user_cancelled, http);
+    runtime.recordBackgroundRefreshFailure(.metask_unauthorized, http);
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+    runtime.recordBackgroundRefreshFailure(.metask_service_unavailable, http);
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"account.operation_failed", .warn, .{
+        .operation = "refresh_summary",
+        .reason = "metask_service_unavailable",
+        .origin = "external_service",
+    });
 }
 
 test "once closing left a worker running, nothing it does wakes anyone" {
