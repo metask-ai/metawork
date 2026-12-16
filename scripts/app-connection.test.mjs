@@ -752,6 +752,55 @@ test("security revocation clears the view even on a rejected Task or a blocked c
   await f.connection.stop();
 });
 
+test("a superseded Task revokes the old epoch before the new Task can publish, even on decode failure", async () => {
+  for (const malformed of [false, true]) {
+    const old = deferred();
+    const f = fixture(async ({ reads }) => {
+      if (reads === 2) return old.promise;
+      return snapshot(String(reads));
+    });
+    await f.connection.start();
+    const first = assert.rejects(
+      f.connection.setScope(taskScope),
+      AppScopeSupersededError,
+    );
+    await flush();
+    const second = assert.rejects(
+      f.connection.setScope({ ...initialViewScope, taskId: "4" }),
+      /revoked/,
+    );
+    if (malformed)
+      old.reject(new TaskDetailContractError("3", "2", "2", "bad Task"));
+    else old.resolve({ ...snapshot("2"), securityEpoch: "2" });
+    await Promise.all([first, second]);
+    assert.deepEqual(f.invalidated, ["1", "2"]);
+    assert.deepEqual(f.publications, [{ revision: "1", generation: "1" }]);
+    assert.equal(f.taskFailures.length, 0);
+    assert.equal(f.ready.at(-1), false);
+    assert.equal(f.statuses.at(-1).kind, "contract_failed");
+    await f.connection.stop();
+  }
+});
+
+test("a stale reduced view with a new epoch revokes content without a second automatic recovery", async () => {
+  const f = fixture(async ({ reads }) => {
+    if (reads === 1) return snapshot("1");
+    if (reads === 2) throw detailError("4");
+    return { ...snapshot(String(reads)), securityEpoch: "2" };
+  });
+  await f.connection.start();
+  await assert.rejects(
+    f.connection.setScope(taskScope),
+    TaskDetailContractError,
+  );
+  await flush();
+  assert.deepEqual(f.invalidated, ["1", "2"]);
+  assert.equal(f.statuses.at(-1).kind, "refresh_failed");
+  assert.equal(f.reads(), 3);
+  assert.equal(f.publications.length, 1);
+  await f.connection.stop();
+});
+
 test("only an identified Task fault in a confirmed matching scope may be isolated", async () => {
   for (const error of [
     new RendererBridgeContractError(
@@ -1041,8 +1090,9 @@ test("generation replacement rejects old waiters, ignores old ACK failure and wa
   await rejected;
   assert.equal(f.reads(), 2);
   ack.reject(new Error("late old ACK"));
-  read.resolve(snapshot("99"));
+  read.resolve({ ...snapshot("99"), securityEpoch: "99" });
   await replacement;
+  assert.deepEqual(f.invalidated, ["1", "1"]);
   assert.equal(f.reads(), 3);
   assert.deepEqual(f.publications, [
     { revision: "1", generation: "1" },

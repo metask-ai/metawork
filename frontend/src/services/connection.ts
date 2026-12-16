@@ -152,6 +152,11 @@ export class AppConnection {
     this.removeApp ??= this.client.onAppRevision(
       (revision, securityEpoch) => this.notify(revision, securityEpoch),
       (error) => this.failContract("revision", error),
+      // Adjunct reads (receipts, history) can see revocation before an event.
+      (epoch) => {
+        if (this.state && this.observeSecurityEpoch(epoch))
+          this.schedule(this.state);
+      },
     );
     this.removeHostSignal ??= this.client.onHostSignal(
       (signal) => {
@@ -256,21 +261,25 @@ export class AppConnection {
     );
   }
 
-  private invalidateSecurity(securityEpoch: string) {
+  private observeSecurityEpoch(securityEpoch: string) {
+    if (this.stopped || BigInt(securityEpoch) <= this.securityEpoch)
+      return false;
     this.securityEpoch = BigInt(securityEpoch);
     const state = this.state;
-    if (!state) return;
+    if (!state) return true;
+    if (state.latest > state.requested) state.requested = state.latest;
     state.latest = -1n;
     this.callbacks.onReady(false);
     this.setTaskFailure(state, null);
     this.callbacks.onSecurityInvalidated?.(securityEpoch, state.generation);
+    return true;
   }
 
   private notify(revision: string, securityEpoch: string) {
     if (this.stopped) return;
     const epoch = BigInt(securityEpoch);
     if (epoch < this.securityEpoch) return;
-    if (epoch > this.securityEpoch) this.invalidateSecurity(securityEpoch);
+    this.observeSecurityEpoch(securityEpoch);
     if (this.contractFault) return;
     const value = BigInt(revision);
     if (value > this.pendingRevision) this.pendingRevision = value;
@@ -320,9 +329,18 @@ export class AppConnection {
 
   private async read(state: ConnectionReadState) {
     if (!this.active(state)) return;
-    const target = state.requested;
+    const target =
+      state.requested > state.latest ? state.requested : state.latest;
     const scopeGeneration = this.scopeGeneration;
     const securityAtStart = this.securityEpoch;
+    let readEpoch = securityAtStart;
+    // Check the generation before consuming any evidence from this read.
+    // Even a superseded page can revoke content in the current generation.
+    const observeEpoch = (epoch: string) => {
+      if (this.state !== state) return;
+      readEpoch = BigInt(epoch);
+      this.observeSecurityEpoch(epoch);
+    };
     const scope = cloneViewScope(this.scope);
     const failure = state.taskFailure;
     if (failure && failure.phase !== "retrying") {
@@ -331,28 +349,21 @@ export class AppConnection {
     }
     const attempt = ++state.attempt;
     try {
-      const next = await this.client.fetchSnapshot(scope);
-      if (
-        !this.active(state) ||
-        scopeGeneration !== this.scopeGeneration ||
-        (state.confirmed && securityAtStart !== this.securityEpoch)
-      )
+      const next = await this.client.fetchSnapshot(scope, observeEpoch);
+      observeEpoch(next.securityEpoch);
+      if (!this.active(state) || scopeGeneration !== this.scopeGeneration)
         return;
-      {
-        const epoch = BigInt(next.securityEpoch);
-        if (epoch < this.securityEpoch)
-          throw new Error("Host returned a revoked Product security epoch");
-        if (epoch > this.securityEpoch) {
-          this.securityEpoch = epoch;
-          this.callbacks.onSecurityInvalidated?.(
-            next.securityEpoch,
-            state.generation,
-          );
-        }
+      if (readEpoch < this.securityEpoch) {
+        if (securityAtStart !== this.securityEpoch) return;
+        throw new RendererBridgeContractError(
+          "invalid_response",
+          "Host returned a revoked Product security epoch",
+        );
       }
       const revision = BigInt(next.revision);
-      if (revision < state.latest || revision < target)
+      if (revision < target)
         throw new Error("Host returned a stale App revision");
+      if (failure && failure !== state.taskFailure) return;
       state.latest = revision;
       state.failures = 0;
       this.callbacks.onSnapshot(next, state.generation);
@@ -372,27 +383,22 @@ export class AppConnection {
         this.callbacks.onReady(true);
       }
     } catch (error) {
+      if (error instanceof TaskDetailContractError)
+        observeEpoch(error.securityEpoch);
       if (
         !this.active(state) ||
         scopeGeneration !== this.scopeGeneration ||
-        securityAtStart !== this.securityEpoch
+        (securityAtStart !== this.securityEpoch &&
+          readEpoch !== this.securityEpoch)
       )
         return;
       this.callbacks.onReady(false);
-      // A newer security epoch revokes the old view even if Task decoding
-      // failed. It cannot establish readiness or authorize a reduced read.
-      if (
-        error instanceof TaskDetailContractError &&
-        BigInt(error.securityEpoch) > securityAtStart
-      )
-        this.invalidateSecurity(error.securityEpoch);
       if (
         error instanceof TaskDetailContractError &&
         state.confirmed &&
         !this.recovery &&
         scope.taskId === error.taskId &&
         BigInt(error.securityEpoch) === securityAtStart &&
-        BigInt(error.revision) >= state.latest &&
         BigInt(error.revision) >= target
       ) {
         // No part of this read committed. A fresh global read must stand on

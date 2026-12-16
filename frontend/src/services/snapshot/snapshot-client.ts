@@ -98,6 +98,7 @@ export async function fetchAppSnapshot(
   invoke: SnapshotInvoke,
   scope: ViewScope = initialViewScope,
   cache: ViewCache = new ViewCache(),
+  onSecurityEpoch?: (epoch: string) => void,
 ): Promise<AppSnapshot> {
   const requested = cloneViewScope(scope);
   const captured = cache.capture(requested);
@@ -171,7 +172,12 @@ export async function fetchAppSnapshot(
     invalidSnapshot("App snapshot is not valid JSON");
   }
   try {
-    const candidate = cache.materialize(parsed, requested, captured);
+    const candidate = cache.materialize(
+      parsed,
+      requested,
+      captured,
+      onSecurityEpoch,
+    );
     const next = decodeAppSnapshot(candidate.wire, requested);
     candidate.install(next);
     return next;
