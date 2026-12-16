@@ -850,36 +850,38 @@ test("official update checks require distribution opt-in and stay outside Agent 
     /b\.option\(bool, "automatic-update-check"[\s\S]*?orelse false/,
   );
   assert.match(build, /artifact == \.automation and automatic_update_checks/);
+  // Every runner but the distribution build that opts into official checks
+  // reads app.zon without `.updates`, so it never configures the SDK updater.
   assert.match(
-    read("src/app.zig"),
-    /\.start\(app_identity\.automatic_update_checks\)/,
+    build,
+    /if \(!\(distribution and automatic_update_checks\)\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/,
   );
   assert.match(read("scripts/package-macos.mjs"), /"--automatic-update-check"/);
   assert.match(
     read("scripts/package-windows.mjs"),
     /"-Dautomatic-update-check=true"/,
   );
-  assertNoImports(
-    ["src/product/update.zig"],
-    [
-      "native_sdk",
-      "metawork_app",
-      "metawork_agent",
-      "metask_transport",
-      // Update publishes the engine's returned facts, so it consumes the
-      // Foundation contract and never the engine that performs requests.
-      "metawork_http_transport",
-      "metawork_http_memory",
-    ],
-  );
+  // The Application only watches the SDK updater. The engine calls the
+  // observer under its posting lock, so the observer never sends a request.
+  const app = read("src/app.zig");
   assert.match(
-    read("src/product/update.zig"),
-    /@import\("metawork_http_contract"\)/,
+    app,
+    /if \(app_identity\.sdk_updates\) if \(self\.control_configuration\.log_sink\) \|sink\| update_log\.attach\(sink\);/,
   );
+  assert.match(app, /if \(app_identity\.sdk_updates\) update_log\.detach\(\);/);
+  const observer = read("src/app/update_log.zig");
+  const observerCode = observer.slice(0, observer.indexOf("\ntest "));
   assert.doesNotMatch(
-    read("src/product/update.zig"),
-    /std\.http\.Client|std\.Thread\.spawn/,
+    observerCode,
+    /handleRequest|engine\.configure|engine\.finish|engine\.join|std\.http|std\.Thread\.spawn/,
   );
+  assert.deepEqual(
+    [...observerCode.matchAll(/\bengine\.(\w+)\(/gu)].map((m) => m[1]).sort(),
+    ["attach", "detach"],
+  );
+  for (const file of zigFiles("src/"))
+    if (file !== "src/app/update_log.zig")
+      assert.doesNotMatch(read(file), /updater\.engine/u, file);
   assert.doesNotMatch(
     read("frontend/src/features/account/AboutMetaWorkDialog.tsx"),
     /\bfetch\(|window\.zero|https:\/\//,
@@ -1633,7 +1635,7 @@ test("Foundation members depend only on std, Foundation members and registered t
     "metawork_agent",
     "metawork_bridge",
     "metawork_product_control",
-    "metawork_product_update",
+    "metawork_product_inbox",
   ])
     assert.ok(
       foundationForbiddenModules.has(name),
@@ -1930,12 +1932,12 @@ test("the Foundation import rule rejects owner modules and escaping relative imp
   const member = "src/foundation/http/transport.zig";
   for (const source of [
     'const a = @import("metawork_product_control");',
-    'const a = @import("metawork_product_update");',
+    'const a = @import("metawork_product_inbox");',
     'const a = @import("metawork_agent");',
     'const a = @import("metawork_bridge");',
     'const a = @import("metawork_app");',
     'const a = @import("metask_agentcore");',
-    'const a = @import("../../product/update.zig");',
+    'const a = @import("../../product/inbox.zig");',
     'const a = @import("../../app/mcp_oauth.zig");',
   ])
     assert.equal(
@@ -4613,18 +4615,77 @@ function runnerPermissions(source) {
     : null;
 }
 
-test("the Runtime filesystem grant reaches only openPath", () => {
-  // Runtime.openPath needs the filesystem permission. It also unlocks the
-  // SDK's built-in bridge commands, the JavaScript window API and the
-  // Effects file_access binding; none of them may be in use.
+/** The built-in bridge commands the Renderer policy lists, or null. */
+function builtinBridgeCommands(source) {
+  const match = source.match(
+    /pub const builtin_commands = \[_\]\[\]const u8\{([^}]*)\};/,
+  );
+  return match
+    ? match[1]
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+    : null;
+}
+
+const sdkUpdaterRequests = [
+  '"native-sdk.updates.status"',
+  '"native-sdk.updates.check"',
+  '"native-sdk.updates.download"',
+  '"native-sdk.updates.cancel"',
+  '"native-sdk.updates.restart"',
+];
+
+test("the Runtime grants reach only openPath and the five updater requests", () => {
+  // Runtime.openPath needs the filesystem permission, and the SDK updater's
+  // requests need `updates`. Together they could unlock more of the SDK's
+  // built-in bridge, the JavaScript window API and the Effects file_access
+  // binding; the built-in policy lists only the five updater requests, and
+  // the rest stay out of use.
   assert.deepEqual(runnerPermissions(read("src/app.zig")), [
     "native_sdk.security.permission_filesystem",
+    "native_sdk.security.permission_updates",
   ]);
-  assert.match(read("src/app.zig"), /\.js_window_api = false,/);
-  assert.match(
-    read("src/bridge/policy.zig"),
-    /pub fn builtin\(_: Mode\) native_sdk\.BridgePolicy \{\s*return \.\{\s*\.enabled = false,\s*\};\s*\}/,
+  assert.notDeepEqual(
+    runnerPermissions(
+      read("src/app.zig").replace(
+        "native_sdk.security.permission_updates }",
+        "native_sdk.security.permission_updates, native_sdk.security.permission_window }",
+      ),
+    ),
+    runnerPermissions(read("src/app.zig")),
   );
+  assert.match(read("src/app.zig"), /\.js_window_api = false,/);
+  const policy = read("src/bridge/policy.zig");
+  assert.deepEqual(builtinBridgeCommands(policy), sdkUpdaterRequests);
+  assert.match(
+    policy,
+    /pub fn builtin\(mode: Mode\) native_sdk\.BridgePolicy \{\s*return \.\{\s*\.enabled = true,\s*\.commands = switch \(mode\) \{\s*\.release => &release_builtin_commands,\s*\.development => &development_builtin_commands,\s*\},\s*\};\s*\}/,
+  );
+  assert.match(
+    policy,
+    /const release_builtin_commands = commandPolicies\(&builtin_commands, &release_origins\);/,
+  );
+  assert.match(
+    policy,
+    /const development_builtin_commands = commandPolicies\(&builtin_commands, &development_origins\);/,
+  );
+  for (const extra of [
+    '"native-sdk.updates.discard"',
+    '"native-sdk.updates.channel"',
+    '"native-sdk.window.create"',
+    '"native-sdk.clipboard.readText"',
+  ])
+    assert.notDeepEqual(
+      builtinBridgeCommands(
+        policy.replace(
+          '"native-sdk.updates.restart",',
+          `"native-sdk.updates.restart",\n    ${extra},`,
+        ),
+      ),
+      sdkUpdaterRequests,
+      extra,
+    );
   // Automation builds widen the built-in commands' origins, never `enabled`.
   assert.match(
     read("src/automation/enabled.zig"),
@@ -4761,13 +4822,9 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
       "request reason http_status http_request retry_after_s body_bytes client_request_key origin",
     "inbox.event_discarded": "kind reason origin",
     "inbox.cache_failed": "error action origin",
-    "update.check_finished":
-      "outcome error origin http_status http_request elapsed_ms latest_version",
-    "update.download_checked": "result http_status http_request origin",
-    "update.handed_off": "version outcome origin",
-    "update.install_finished": "stage result version origin http_status",
-    "update.receipt_version_mismatch":
-      "from_version to_version running_version",
+    "update.state":
+      "state version installed channel error reason authorization",
+    "update.installed": "from_version to_version",
     "feedback.upload_finished":
       "http_status http_request body_bytes outcome origin reason",
     "feedback.archive_finished": "outcome origin reason",
@@ -4779,7 +4836,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
   for (const path of [
     "src/product/inbox.zig",
     "src/app/inbox_coordinator.zig",
-    "src/app/update_coordinator.zig",
+    "src/app/update_log.zig",
     "src/app/feedback_coordinator.zig",
     "src/app.zig",
   ]) {
@@ -4797,16 +4854,12 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
           args,
           /\.client_request_key = if \(self\.work == \.send\) self\.work\.send\.log_id else null,/u,
         );
-      const checked = args
-        .replaceAll(
-          /log\.Version\.init\((?:job\.work\.(?:download|install)\.version|version|completion\.release\.version)\.text\.slice\(\)\)/gu,
-          "",
-        )
-        .replace(
-          ".from_version = log.Version.init(from_version.text.slice())",
-          "",
-        )
-        .replace(".running_version = log.Version.init(running)", "");
+      // update.state's `authorization` is the SDK's required/pending word
+      // for a protected macOS install, an enum, not a credential.
+      const checked = args.replace(
+        ".authorization = status.authorization,",
+        "",
+      );
       assert.doesNotMatch(
         checked,
         /\.slice\(|\b(?:literal|RendererText|Version|RequestId|InboxRequestId|OpaqueId|BuildCommit|Model|LanguageTag|PathFeatures|HttpSummary|request_key|authorization|url|report_json)\b/u,
@@ -4987,14 +5040,6 @@ test("Product receives the artifact identity from Application's composition", ()
   const files = zigFiles("src/product/").map((file) => [file, read(file)]);
   assert.deepEqual(productIdentityImportViolations(build, files), []);
   assert.equal(existsSync(new URL("src/product_identity.zig", root)), false);
-  assert.match(
-    read("src/app.zig"),
-    /\.product_version = app_identity\.version,/,
-  );
-  assert.match(
-    read("src/product/control/runtime.zig"),
-    /update\.Runtime\.init\(configuration\.product_version,/,
-  );
   assert.deepEqual(
     productIdentityImportViolations(
       [

@@ -151,9 +151,12 @@ test "automation policy changes authority without adding a data plane" {
     try std.testing.expectEqual(base.commands.len, policy.commands.len);
     try std.testing.expectEqualStrings(inline_origin, policy.commands[0].origins[1]);
 
-    const builtin = runtime.builtinPolicy(@import("metawork_bridge").policy.builtin(.release));
-    try std.testing.expect(!builtin.enabled);
-    try std.testing.expectEqual(@as(usize, 0), builtin.commands.len);
+    const builtin_base = @import("metawork_bridge").policy.builtin(.release);
+    const builtin = runtime.builtinPolicy(builtin_base);
+    try std.testing.expect(builtin.enabled);
+    try std.testing.expectEqual(builtin_base.commands.len, builtin.commands.len);
+    try std.testing.expectEqualStrings(builtin_base.commands[0].name, builtin.commands[0].name);
+    try std.testing.expectEqualStrings(inline_origin, builtin.commands[0].origins[1]);
 }
 
 test "automation workspace is an explicit activation-scoped capability" {

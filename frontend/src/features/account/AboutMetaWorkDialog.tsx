@@ -1,41 +1,26 @@
-import { UpdateButtons } from "./UpdateButtons.tsx";
 import logoMarkUrl from "../../../../assets/brand/logo-ui-glass.png?url";
 import { productVersion } from "./product-identity.ts";
-import type { UpdateView } from "../../contracts/contracts.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
-import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import { type UpdateControls, useUpdateActions } from "./update-actions.ts";
-import { updateDiagnosticText } from "./update-diagnostics.ts";
+import { UpdateStatusSection } from "./UpdateStatusSection.tsx";
+import { updatesShown, type Updates } from "./update-model.ts";
 
 export function AboutMetaWorkDialog({
   open,
   onOpenChange,
   updates,
-  updateControls,
+  onOpenWebsite,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  updates: UpdateView;
-  updateControls: UpdateControls;
+  updates: Updates;
+  /** Opens the official website, where every release can be downloaded. */
+  onOpenWebsite: () => void;
 }) {
   const { t } = useI18n();
-  const actions = useUpdateActions(updates, updateControls, open);
-  const { act, errorMessage, checking, checkDisabled } = actions;
-  const preparing = updates.downloadState === "checking";
-  const status = updates.updateAvailable
-    ? t("updates.new_version", { version: updates.latestVersion! })
-    : checking
-      ? t("updates.checking")
-      : updates.checkState === "succeeded"
-        ? t("updates.latest")
-        : updates.checkState === "unchecked"
-          ? t("updates.check_hint")
-          : updates.checkState === "unavailable"
-            ? t("updates.install_unavailable")
-            : t("updates.check_failed");
+  const status = updates.status;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -72,61 +57,18 @@ export function AboutMetaWorkDialog({
           </dl>
 
           <section className="about-updates" aria-label={t("updates.section")}>
-            <div
-              className="about-update-status"
-              role="status"
-              aria-live="polite"
-            >
-              <p>{status}</p>
-              {updates.updateAvailable && checking && (
-                <small>{t("updates.checking")}</small>
-              )}
-              {updates.updateAvailable && updates.checkState === "failed" && (
-                <small>{t("updates.last_known")}</small>
-              )}
-              {updates.updateAvailable &&
-                !updates.installAvailable &&
-                !updates.downloadAvailable && (
-                  <small>{t("updates.package_missing")}</small>
-                )}
-              {preparing && <small>{t("updates.preparing")}</small>}
-              {updates.installState === "downloading" && (
-                <small>{t("updates.installing_download")}</small>
-              )}
-              {updates.installState === "ready" && (
-                <small>{t("updates.install_ready")}</small>
-              )}
-              {updates.installState === "launching" && (
-                <small>{t("updates.install_launching")}</small>
-              )}
-              {updates.downloadState === "opened" && (
-                <small>{t("updates.browser_opened")}</small>
-              )}
-            </div>
-            {errorMessage && (
-              <p className="about-update-error" role="alert">
-                {errorMessage}
-              </p>
-            )}
-            {updates.checkDiagnostic && (
-              <DiagnosticDisclosure label={t("updates.diagnostics")}>
-                <pre className="feedback-notice-details">
-                  {updateDiagnosticText(updates.checkDiagnostic, t)}
-                </pre>
-              </DiagnosticDisclosure>
+            {status && updatesShown(status) && (
+              <UpdateStatusSection updates={updates} status={status} />
             )}
             <div className="about-update-actions">
-              <UpdateButtons updates={updates} actions={actions} />
               <Button
                 type="button"
                 variant="secondary"
                 size="md"
-                disabled={checkDisabled}
-                onClick={() => void act("check")}
+                onClick={onOpenWebsite}
               >
-                {updates.checkState === "failed"
-                  ? t("updates.retry")
-                  : t("updates.check")}
+                {t("updates.website")}
+                <Icon name="external-link" />
               </Button>
             </div>
           </section>

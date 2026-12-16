@@ -62,10 +62,7 @@ const event_pump = @import("event_pump");
 const app_stores = @import("app/stores.zig");
 const app_window = @import("app/window.zig");
 const builtin = @import("builtin");
-const process_spawn = @import("app_process_spawn");
-const product_update = @import("metawork_product_update");
-const update_coordinator = @import("app/update_coordinator.zig");
-pub const testInstallReceiptStartup = update_coordinator.testInstallReceiptStartup;
+const update_log = @import("app/update_log.zig");
 
 /// Decodes through the attachment decode adapter on the calling thread with
 /// the given platform services, for test roots that link a platform decoder.
@@ -74,7 +71,6 @@ pub fn testDecodeAttachmentImage(io: std.Io, services: native_sdk.platform.Platf
     adapter.platform_services = services;
     return attachment_images.decode(&adapter, bytes, buffer, max_pixels);
 }
-const update_http = @import("app/update_http_transport.zig");
 const feedback_coordinator = @import("app/feedback_coordinator.zig");
 const feedback_http = @import("app/feedback_http_transport.zig");
 const app_settings = @import("app/settings.zig");
@@ -268,14 +264,11 @@ const App = struct {
     instance_lease: ?*instance_lease.Lease = null,
     /// Later launches the SDK hands to this primary.
     launches: ?*instance.Launches = null,
-    update_transport: ?update_http.Adapter = null,
-    updates: ?update_coordinator.Coordinator = null,
     office_component: ?office_component.Coordinator = null,
     component_downloads: ?office_component_download.Http = null,
     inbox_transport: ?inbox_http.Adapter = null,
     /// Where the inbox keeps its mirror of MetaTeam messages.
     inbox_directory: ?[]const u8 = null,
-    installer_directory: []const u8 = "",
     /// The data directory, where product components are kept.
     component_data_root: []const u8 = "",
     inbox_source: ?inbox_coordinator.McpSource = null,
@@ -576,22 +569,12 @@ const App = struct {
 
         if (app_identity.artifact_kind != .automation) {
             const host = self.platform.dispatcherPlatform();
-            self.update_transport = .{ .http = self.completion_transport.http };
-            self.updates = .{
-                .log_sink = self.control_configuration.log_sink,
-                .allocator = std.heap.c_allocator,
-                .io = self.io,
-                .management = control_storage.updateManagement(),
-                .transport = self.update_transport.?.transport(),
-                .host = .{ .context = host.context, .now_ns_fn = host.now_fn, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .open_fn = host.open_external_url_fn, .on_main_thread_fn = host.on_main_thread_fn },
-                .launcher = .{ .context = self, .launch_fn = launchUpdateInstaller, .quit_fn = quitForUpdate },
-                .installer_directory = self.installer_directory,
-                .channel = self.env_map.get("METAWORK_UPDATE_CHANNEL"),
-            };
-            startUpdateChecks(&self.updates.?);
+            // The Native SDK updater does every update step, at the
+            // Renderer's request; the Host only logs what it reports.
+            if (app_identity.sdk_updates) if (self.control_configuration.log_sink) |sink| update_log.attach(sink);
             if (self.component_data_root.len != 0) {
                 // Product Control holds the component's state; this
-                // coordinator runs its jobs, as the update one does.
+                // coordinator runs its jobs.
                 self.component_downloads = .{ .engine = self.completion_transport.http };
                 const component_management = control_storage.officeComponentManagement();
                 self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, component_management, self.control_configuration.log_sink) catch |err| unavailable: {
@@ -604,8 +587,6 @@ const App = struct {
                     component.start();
                 }
             }
-            self.dispatcher.?.setUpdatesHost(.{ .context = self, .check_fn = requestUpdateCheck, .download_fn = requestUpdateDownload, .website_fn = openUpdateWebsite, .cancel_fn = cancelUpdateDownload, .install_fn = requestUpdateInstall, .cancel_install_fn = cancelUpdateInstall, .restart_fn = requestUpdateRestart });
-
             self.startInbox(control_storage, native_runtime.app_active);
 
             self.feedback_transport = .{ .http = self.completion_transport.http };
@@ -712,11 +693,6 @@ const App = struct {
         return coordinator.importLegacy(responder, bridge_id, request_id, items);
     }
 
-    fn startUpdateChecks(coordinator: *update_coordinator.Coordinator) void {
-        coordinator.sdk_updates = app_identity.sdk_updates;
-        coordinator.start(app_identity.automatic_update_checks);
-    }
-
     fn startInbox(self: *App, control_storage: *product_control.Runtime, active: bool) void {
         const host = self.platform.dispatcherPlatform();
         // The MetaTeam inbox reads through the installed MetaTeam MCP
@@ -739,52 +715,11 @@ const App = struct {
         self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
     }
 
-    fn requestUpdateCheck(context: *anyopaque) product_update.CommandOutcome {
-        const self: *App = @ptrCast(@alignCast(context));
-        return if (self.updates) |*coordinator| coordinator.requestCheck() else .unavailable;
-    }
-    fn requestUpdateDownload(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
-        const self: *App = @ptrCast(@alignCast(context));
-        return if (self.updates) |*coordinator| coordinator.requestDownload(expected_version) else .unavailable;
-    }
-    fn requestUpdateInstall(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
-        const self: *App = @ptrCast(@alignCast(context));
-        return if (self.updates) |*coordinator| coordinator.requestInstall(expected_version) else .unavailable;
-    }
-    fn cancelUpdateInstall(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
-        const self: *App = @ptrCast(@alignCast(context));
-        return if (self.updates) |*coordinator| coordinator.cancelInstall(expected_version) else .unavailable;
-    }
-    fn requestUpdateRestart(context: *anyopaque, expected_version: []const u8) product_update.CommandOutcome {
-        const self: *App = @ptrCast(@alignCast(context));
-        return if (self.updates) |*coordinator| coordinator.requestRestart(expected_version) else .unavailable;
-    }
-    fn launchUpdateInstaller(context: ?*anyopaque, path: []const u8) anyerror!void {
-        const self: *App = @ptrCast(@alignCast(context.?));
-        if (builtin.os.tag != .windows) return error.Unsupported;
-        _ = try process_spawn.spawn(self.io, .{
-            .argv = &.{ path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1" },
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        });
-    }
     fn quitFromWindow(self: *App) !void {
         self.exit_reason = .user_quit;
         try self.platform.requestExplicitQuit();
     }
 
-    fn quitForUpdate(context: ?*anyopaque) anyerror!void {
-        const self: *App = @ptrCast(@alignCast(context.?));
-        const previous = self.exit_reason;
-        self.exit_reason = .user_quit;
-        errdefer self.exit_reason = previous;
-        try self.platform.requestExplicitQuit();
-    }
-    fn openUpdateWebsite(context: *anyopaque) bool {
-        const self: *App = @ptrCast(@alignCast(context));
-        return if (self.updates) |*coordinator| coordinator.openWebsite() else false;
-    }
     fn retryInbox(context: *anyopaque, binding: u64) product_inbox.CommandOutcome {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.inbox) |*coordinator| coordinator.retry(binding) else .unavailable;
@@ -908,11 +843,6 @@ const App = struct {
     fn flushLogs(_: ?*anyopaque, until: std.Io.Clock.Timestamp) bool {
         return logging.flush(until) orelse true;
     }
-    fn cancelUpdateDownload(context: *anyopaque) void {
-        const self: *App = @ptrCast(@alignCast(context));
-        if (self.updates) |*coordinator| coordinator.cancelDownload();
-    }
-
     fn closeMainWindowLog(self: *App) void {
         if (!self.window_logged) return;
         self.window_logged = false;
@@ -951,7 +881,7 @@ const App = struct {
             component.deinit();
             self.office_component = null;
         }
-        if (self.updates) |*coordinator| coordinator.shutdown();
+        if (app_identity.sdk_updates) update_log.detach();
         // Settles every pending inbox read before the Bridge proves quiescence.
         if (self.inbox) |*coordinator| coordinator.shutdown();
         // Queued draft writes get a bounded wait; every request is answered
@@ -983,7 +913,6 @@ const App = struct {
             dispatcher.breakConnection();
             dispatcher.detachProductControl();
             dispatcher.setModelsHost(null);
-            dispatcher.setUpdatesHost(null);
             dispatcher.setInboxHost(null);
             dispatcher.setFeedbackHost(null);
             dispatcher.setDraftsHost(null);
@@ -1221,7 +1150,6 @@ const App = struct {
                 if (self.recovery_deferred == .busy) self.promptRecovery(native_runtime);
                 self.vision_decodes.drain(&self.platform, false);
                 if (self.office_component) |*component| component.drain();
-                if (self.updates) |*coordinator| coordinator.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
                 if (self.drafts) |*coordinator| coordinator.drain();
@@ -1261,11 +1189,6 @@ const App = struct {
                     if (coordinator.tick()) if (self.dispatcher) |dispatcher| if (dispatcher.connectedWindow() != null)
                         try dispatcher.emitProductChanged();
                     if (coordinator.ownsTimer(timer.id)) return;
-                }
-                if (timer.id == update_coordinator.timer_id) {
-                    if (self.updates) |*coordinator| coordinator.onTimer();
-                    if (self.dispatcher) |dispatcher| try dispatcher.emitProductChanged();
-                    return;
                 }
                 if (timer.id == feedback_coordinator.timer_id) {
                     if (self.feedback) |*coordinator| coordinator.onTimer();
@@ -1875,9 +1798,6 @@ pub fn run(init: std.process.Init) !void {
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
     app.drafts_data_root = paths_state.dataDir();
     app.inbox_directory = paths_state.dataDir();
-    const installer_directory = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), "updates" });
-    defer std.heap.c_allocator.free(installer_directory);
-    app.installer_directory = installer_directory;
     app.component_data_root = paths_state.dataDir();
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
@@ -1890,7 +1810,6 @@ pub fn run(init: std.process.Init) !void {
     app.history_restore_owner = &stores_state;
     app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
-        .product_version = app_identity.version,
         .log_sink = log_sink,
         .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
@@ -2081,10 +2000,6 @@ pub fn run(init: std.process.Init) !void {
     const mode = frontend.mode(init.environ_map);
 
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    // Read the previous install receipt under the primary lease before the
-    // runner configures the SDK engine (which also consumes that receipt).
-    if (builtin.os.tag == .macos and app_identity.build_kind == .distribution) if (logging.sink()) |sink|
-        update_coordinator.recordLastInstall(init.io, native_sdk.updater.macos.backend(app_identity.bundle_id, app_identity.version), paths_state.dataDir(), app_identity.version, sink);
     try runner.runWithOptions(app.app(), .{
         .app_name = "MetaWork",
         .window_title = "MetaWork",
@@ -2094,11 +2009,12 @@ pub fn run(init: std.process.Init) !void {
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),
         .js_window_api = false,
         .security = .{
-            // Only for Runtime.openPath, which hands an HTML output to the
-            // default browser. The grant reaches nothing else here: the
-            // built-in bridge and the JavaScript window API stay off, and
-            // MetaWork uses no SDK Effects (architecture guard).
-            .permissions = &.{native_sdk.security.permission_filesystem},
+            // `filesystem` is only for Runtime.openPath, which hands an HTML
+            // output to the default browser. `updates` lets the built-in
+            // bridge answer the five `native-sdk.updates.*` requests its
+            // policy lists; it lists nothing else, the JavaScript window API
+            // stays off, and MetaWork uses no SDK Effects (architecture guard).
+            .permissions = &.{ native_sdk.security.permission_filesystem, native_sdk.security.permission_updates },
             .navigation = .{
                 .allowed_origins = app.automation.allowedOrigins(bridge_api.policy.origins(mode)),
             },
@@ -2423,10 +2339,6 @@ test "quitting closes Product Control before releasing the Account it reads" {
     try std.testing.expect(!composition.closeAfterRunner(account_runtime));
 }
 
-pub fn testDistributionBrowserDownload() !void {
-    try update_coordinator.testDistributionBrowserDownload(App.startUpdateChecks);
-}
-
 test "every Host store kept in the data directory is closed to built-in Write and Edit" {
     // The SDK keeps its single-instance lock for a data-root scope in this
     // folder of the root (macOS and Linux).
@@ -2454,8 +2366,7 @@ test {
     std.testing.refAllDecls(office_skill_root);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
-    std.testing.refAllDecls(update_http);
-    std.testing.refAllDecls(update_coordinator);
+    std.testing.refAllDecls(update_log);
     std.testing.refAllDecls(feedback_http);
     std.testing.refAllDecls(feedback_coordinator);
     std.testing.refAllDecls(inbox_http);

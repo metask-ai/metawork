@@ -70,11 +70,10 @@ test("build.zig strips .updates by the same lines the scripts read it by", () =>
   const build = read("build.zig");
   assert.ok(build.includes(`"\\n${updatesOpenLine}"`));
   assert.ok(build.includes(`"\\n${updatesCloseLine}"`));
-  assert.match(build, /const enable_sdk_updates = (?:true|false);/u);
   // Only the released build that opts into official checks keeps it.
   assert.match(
     build,
-    /if \(!\(enable_sdk_updates and distribution and automatic_update_checks\)\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/u,
+    /if \(!\(distribution and automatic_update_checks\)\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/u,
   );
 });
 

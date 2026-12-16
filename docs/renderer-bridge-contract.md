@@ -21,7 +21,7 @@ Bridge policy 约束 origin，Dispatcher 校验单一启动窗口 identity、gen
 
 ProductDelivery 只有一套产品数据面，按消费者需要读取摘要、实时上下文、当前 Task、有界历史和已挂载管理视图。范围是闭合的 typed 产品请求，不允许任意字段选择、raw CoreEvent、通用 JSON patch 或第二套 transport。产品摘要不携带所有 Task 的 Run、Tool 和正文；读取当前 Task 不处理其他 Task 的历史。历史按稳定 Run identity 有界读取，范围和页大小不得缩小产品实际可访问容量。
 
-实时上下文必须覆盖当前消费者所需的 Account、capabilities、permissions、Models、updates、inbox、new-task admission 以及相关 command CAS 事实。Task Composer、TaskInformation、模型选择、Slash 和附件能力在 Task 页面保持实时；Models、Skills、MCP 与 Schedule 的异步管理结果在对应页面挂载期间继续更新，不能仅在进入页面时读取一次。
+实时上下文必须覆盖当前消费者所需的 Account、capabilities、permissions、Models、inbox、new-task admission 以及相关 command CAS 事实。Task Composer、TaskInformation、模型选择、Slash 和附件能力在 Task 页面保持实时；Models、Skills、MCP 与 Schedule 的异步管理结果在对应页面挂载期间继续更新，不能仅在进入页面时读取一次。
 
 一次响应冻结同一 Product 提交 revision，明确所返回范围、产品块 identity、内容版本及安全代次。Renderer 只复用 Host 确认仍有效的块，并原子接纳本次页面所需的摘要、上下文和 Task 内容；没有返回某个范围不等于该范围为空。内容版本表达数据变化，不是第二个协议版本。缺失块、错误关联、重复 identity 和未知范围均严格拒绝，不能从其他 Task 或全局默认补造事实。
 
@@ -687,11 +687,9 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 `capabilities` 在既有 Task/Schedule persistence health 旁精确发布 `taskHistoryRecoveryAvailable` 与 `scheduledTaskRecoveryAvailable`，并在 `taskHistoryRecoveryAvailable` 之后发布 `retainedTaskHistoryCount`：当前版本无法恢复、按原字节保留的 Task record 数量，十进制 wire integer，不随 commit 清零。两者只在对应 Application file capability 存在且 health 为 `read_failed | corrupt | write_failed | outcome_unknown` 时为 true；`ready | degraded | unavailable` 必须为 false。显式命令分别为 `metawork.tasks.recoverHistory` 与 `metawork.scheduledTasks.recoverStore`，payload 精确为 `{ expectedRevision }`，结果精确为 `{ outcome }`，outcome 取 `recovered | stale_revision | not_required | unavailable | failed | outcome_unknown | shutting_down`。命令只请求对应 Product owner 用当前内存真相替换 store；Renderer 不提交路径、文件内容、reset mode 或重放标志。
 
-## 版本检查与下载
+## 应用内更新
 
-版本提醒通过产品命令 `metawork.updates.check`、`metawork.updates.openDownload`、`metawork.updates.openWebsite`、`metawork.updates.prepareInstall`、`metawork.updates.cancelInstall`、`metawork.updates.restartToInstall` 承运。prepareInstall、cancelInstall 与 restartToInstall 的 payload 与 download 相同，精确为 `{ expectedVersion }`，结果同为 `{ outcome }`；prepareInstall 开始或重试当前版本的后台下载，cancelInstall 请求取消该下载，restartToInstall 的 accepted 表示已交接就绪版本且应用正在退出。Windows 只在清单提供本架构签名安装器时接受这三条命令，否则只提供检查、浏览器下载与官网交接。check/website payload 精确为 `{}`；download 精确为 `{ expectedVersion }`，为 canonical 正式版本，不能携带 URL、平台或架构。三者都要求已协商的启动窗口与主线程。check/download 结果为 `{ outcome: "accepted" | "rejected" | "unavailable" }`，accepted 只表示接纳或复用在途操作；website 为 `{ outcome: "opened" | "unavailable" }`，opened 只表示系统 handler 受理。结构、来源、窗口或连接错误仍为 Bridge error。断连撤销 pending download，迟到 HEAD 结果无权打开浏览器。
-
-实时 context 必须包含 URL-free `updates`：`checkState = unchecked | checking | succeeded | failed | unavailable`、`checkError = none | network | timeout | invalid_manifest | unavailable`、nullable `checkDiagnostic`、nullable `latestVersion`、`updateAvailable`、`downloadAvailable`、`downloadState = idle | checking | opened | failed`、`downloadError = none | stale_version | missing_download | invalid_link | network | timeout | browser_unavailable | unavailable`、`installAvailable`、`installState = idle | downloading | ready | launching | failed` 及 `installError = none | stale_version | network | timeout | verification_failed | storage | launch_failed | unavailable`。`downloadAvailable` 表示已确认版本有直接下载地址。独立的官网交接无需该标记。可安装必先有新版。各 failed 状态必须且仅能携带非 none 的对应错误；可下载必先有新版，新版必须有 canonical 版本。失败时允许保留已确认版本。`checkDiagnostic = { phase, cause, elapsed }` 是最近一次检查的执行证据，只能在 `checkState = failed` 时出现，且只在请求本身失败时存在；已经返回响应、失败在状态或正文上的检查没有该事实。三个字段都是封闭词汇，不得携带 URL、host、地址、headers、正文或凭据，`checkError` 仍是唯一的产品分类。该字段参加既有 context 内容版本与原子复用，不增加第二个数据面。领域接受、调度和交接 authority 以[Product 架构](product-architecture.md#28-版本提醒与下载交接)为准。
+本合同不承运版本检查：`metawork.updates.*` 命令和实时上下文中的 `updates` 已删除，按本合同的硬切规则原地移除，revision 仍为 1。页面直接使用 Native SDK 内置 bridge 的 `native-sdk.updates.status`、`check`、`download`、`cancel`、`restart` 和窗口事件 `updates:status`；它们由 SDK 应答，不属于 `metawork.renderer-bridge` 合同。内置策略只列这 5 条命令，来源与产品命令相同，`discard`、`notes`、`channel` 不开放。状态记录的格式由 SDK 定义，Renderer 在 services 层严格解码，未知的行或取值即合同失败。
 
 ## Renderer 运行错误
 

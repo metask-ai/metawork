@@ -292,7 +292,6 @@ const TASK_EXPORTS = [
 // G5: Control's fields that hold an aggregate, and where that aggregate's
 // Runtime is declared. Its fields are the aggregate's own state.
 const CONTROL_AGGREGATES = {
-  updates: "src/product/update.zig",
   office_python: "src/product/office_component.zig",
   inbox: "src/product/inbox.zig",
   workspace: "src/product/workspace/runtime.zig",

@@ -4,7 +4,7 @@ import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
 import { AboutSettingsContent } from "../../features/account/AboutSettingsContent.tsx";
 import { AccountSettings } from "../../features/account/AccountSettings.tsx";
 import type { AccountCommands } from "../../features/account/hooks.ts";
-import type { UpdateControls } from "../../features/account/update-actions.ts";
+import type { Updates } from "../../features/account/update-model.ts";
 import { AutomaticErrorReportsSettings } from "../../features/feedback/AutomaticErrorReportsSettings.tsx";
 import { GlobalInstructions } from "../../features/instructions/GlobalInstructions.tsx";
 import type { ModelConfiguration } from "../../features/models/hooks.ts";
@@ -24,7 +24,7 @@ import { SettingsPage } from "./SettingsPage.tsx";
  * The Settings page as the App opens it: each feature's section in its
  * place on the page (plan D8). What comes in is what only the App holds:
  * the snapshot it renders, the one instance of the account's and the
- * models' commands, the update controls, the T4 import row, the automatic
+ * models' commands, the updater, the T4 import row, the automatic
  * error reports setting, and where the page was opened for and how it
  * closes. The archived tasks section takes the Task list's state from the
  * TaskListProvider the App puts above the page.
@@ -37,7 +37,7 @@ export function Settings({
   automaticErrorReports,
   account,
   modelConfiguration,
-  updateControls,
+  updates,
   webLink,
   onOpenExternalLink,
 }: {
@@ -52,7 +52,7 @@ export function Settings({
   };
   account: AccountCommands;
   modelConfiguration: ModelConfiguration;
-  updateControls: UpdateControls;
+  updates: Updates;
   /** Opens a provider's web pages in the system browser. */
   webLink: MarkdownWebLink;
   onOpenExternalLink: (url: string) => Promise<boolean>;
@@ -113,8 +113,7 @@ export function Settings({
       archived={<ArchivedTaskSettings tasks={snapshot.taskIndex} />}
       about={
         <AboutSettingsContent
-          updates={snapshot.updates}
-          updateControls={updateControls}
+          updates={updates}
           onOpenExternalLink={onOpenExternalLink}
         />
       }

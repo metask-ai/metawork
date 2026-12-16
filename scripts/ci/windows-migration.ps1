@@ -2,6 +2,10 @@
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Requires a hosted Windows runner' }
 function Check($Condition, $Message) { if (-not $Condition) { throw $Message } }
+# Every MetaWork this script starts, and what its launcher starts, inherits
+# this: the SDK updater checks a loopback port nothing listens on, never the
+# production feed (docs/release.md, the production feed isolation section).
+$env:NATIVE_SDK_UPDATES_FEED_URL = 'http://127.0.0.1:9/{channel}/{target}/native-update.json'
 function Run-Setup($Exe, $Arguments, $Expected = 0) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -Wait

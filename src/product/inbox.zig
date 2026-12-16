@@ -10,7 +10,6 @@ const std = @import("std");
 const log = @import("metawork_log_contract");
 const http = @import("metawork_http_contract");
 const sse = @import("metawork_http_sse");
-const update = @import("metawork_product_update");
 
 /// The device-local mirror of the open API.
 pub const cache_database_name = "message.sqlite";
@@ -1945,8 +1944,21 @@ pub const Storage = enum {
     failed,
 };
 
-/// How long the failed attempt took: the update check's buckets.
-pub const Elapsed = update.Elapsed;
+/// How long the failed attempt took. Buckets, not a measurement: enough to
+/// separate a refused connection from a silent one, with nothing to track.
+pub const Elapsed = enum {
+    under_1s,
+    under_5s,
+    under_15s,
+    over_15s,
+
+    pub fn fromMilliseconds(value: u32) Elapsed {
+        if (value < 1000) return .under_1s;
+        if (value < 5000) return .under_5s;
+        if (value < 15000) return .under_15s;
+        return .over_15s;
+    }
+};
 
 /// Where a failed request stopped and why. Only when the request itself
 /// failed; an answered request that could not be used carries none.
@@ -5353,4 +5365,11 @@ test "in the background the connection stays and still brings work; returning to
     try testing.expectEqual(CommandOutcome.rejected, outcome);
     _ = d.call(.{ .set_active = .{ .now_ms = d.now + Limits.resume_after_ms, .active = true } });
     try testing.expect(d.pending(.head_pull) and d.pending(.unread_refresh));
+}
+
+test "inbox failed attempts keep their duration as a bucket" {
+    try std.testing.expectEqual(Elapsed.under_1s, Elapsed.fromMilliseconds(999));
+    try std.testing.expectEqual(Elapsed.under_5s, Elapsed.fromMilliseconds(1000));
+    try std.testing.expectEqual(Elapsed.under_15s, Elapsed.fromMilliseconds(14_999));
+    try std.testing.expectEqual(Elapsed.over_15s, Elapsed.fromMilliseconds(15_000));
 }

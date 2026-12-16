@@ -19,11 +19,6 @@ const ArtifactOption = enum {
     automation,
 };
 
-// Whether the release build's runner gets app.zon's `.updates`, which hands
-// update checks to the Native SDK updater. Until then, and in every other
-// build, the runner sees app.zon without that block.
-const enable_sdk_updates = false;
-
 pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag == .windows)
         b.graph.io = windows_build_spawn.serialize(b.graph.io, b.allocator);
@@ -196,10 +191,6 @@ pub fn build(b: *std.Build) void {
     fs_step.dependOn(&fs_process_tests.step);
     artifacts.tests.step.dependOn(&fs_process_tests.step);
 
-    const update_tests = b.addTest(.{ .name = "metawork-updates", .root_module = test_modules.product_update });
-    const run_update_tests = b.addRunArtifact(update_tests);
-    b.step("test-updates", "Run bounded Product update policy tests").dependOn(&run_update_tests.step);
-    artifacts.tests.step.dependOn(&run_update_tests.step);
     const feedback_tests = b.addTest(.{ .name = "metawork-feedback", .root_module = test_modules.product_feedback });
     const run_feedback_tests = b.addRunArtifact(feedback_tests);
     const feedback_step = b.step("test-feedback", "Run Product feedback report format and Application upload tests");
@@ -401,42 +392,17 @@ pub fn build(b: *std.Build) void {
     const dialog_bridge_tests = b.addTest(.{ .name = "metawork-dialog-bridge", .root_module = test_modules.bridge, .filters = &.{ "dialog", "Skill import admission", "unified add", "Output action Bridge", "Automatic Workspace root Bridge", "Dispatcher validates authority" } });
     dialog_step.dependOn(&b.addRunArtifact(dialog_bridge_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-output", .root_module = test_modules.product_control_runtime, .filters = &.{ "Save As", "Output file", "Output inspection", "Output checks" } })).step);
-    const update_host_step = b.step("test-updates-host", "Run update HTTP, lifecycle and Bridge tests");
+    // What the runner of each build trusts: the release build that opts into
+    // official checks hands updates to the Native SDK; no other build does.
     const distribution_updates = b.createModule(.{
         .root_source_file = b.path("tests/integration/distribution_updates.zig"),
         .target = modules.app.resolved_target,
         .optimize = modules.app.optimize,
     });
     distribution_updates.addImport("runner_manifest", existingImport(existingImport(artifacts.exe.root_module, "runner"), "app_manifest_zon"));
-    distribution_updates.addImport("metawork_app", modules.app);
     distribution_updates.addImport("app_identity", existingImport(modules.app, "metawork_app_identity"));
-    b.step("test-distribution-updates", "Verify the distribution runner and browser download handoff")
+    b.step("test-distribution-updates", "Verify which builds hand updates to the Native SDK updater")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-distribution-updates", .root_module = distribution_updates })).step);
-    if (app_target.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
-        const receipt_module = b.createModule(.{
-            .root_source_file = b.path("tests/support/macos_install_receipt.zig"),
-            .target = modules.app.resolved_target,
-            .optimize = test_modules.app.optimize,
-        });
-        // Use the SDK's desktop link configuration for the actual AppKit backend.
-        receipt_module.addImport("desktop", artifacts.exe.root_module);
-        receipt_module.addImport("metawork_app", modules.app);
-        receipt_module.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
-        const receipt_child = b.addTest(.{
-            .name = "metawork-macos-install-receipt",
-            .root_module = receipt_module,
-            .filters = &.{"startup with a macOS SDK install receipt"},
-        });
-        const receipts = b.addSystemCommand(&.{"node"});
-        receipts.addFileArg(b.path("tests/integration/macos_install_receipts.mjs"));
-        receipts.addArtifactArg(receipt_child);
-        update_host_step.dependOn(&receipts.step);
-        artifacts.tests.step.dependOn(&receipts.step);
-    }
-    update_host_step.dependOn(&run_update_tests.step);
-    update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-control", .root_module = test_modules.product_control_runtime, .filters = &.{ "updates", "snapshot serializer matches", "Automatic Workspace snapshot exposes" } })).step);
-    update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-host", .root_module = test_modules.app, .filters = &.{"updates"} })).step);
-    update_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-updates-bridge", .root_module = test_modules.bridge, .filters = &.{ "updates", "Dispatcher validates authority" } })).step);
     const window_chrome_tests = b.addTest(.{
         .name = "metawork-window-chrome",
         .root_module = test_modules.app,
@@ -1288,20 +1254,17 @@ fn addRendererWireGenerator(b: *std.Build) void {
     const module = b.createModule(.{ .root_source_file = b.path("build_support/renderer_wire_generator.zig"), .target = b.graph.host });
     module.addImport("snapshot_contract", snapshot);
     module.addImport("task_view_contract", task_view);
-    const update = b.createModule(.{ .root_source_file = b.path("src/product/update.zig"), .target = b.graph.host });
-    update.addImport("metawork_http_contract", b.createModule(.{ .root_source_file = b.path("src/foundation/http/contract.zig"), .target = b.graph.host }));
-    module.addImport("product_update", update);
+    const metawork_http_contract = b.createModule(.{ .root_source_file = b.path("src/foundation/http/contract.zig"), .target = b.graph.host });
     const metawork_log_contract = b.createModule(.{ .root_source_file = b.path("src/foundation/log/contract.zig"), .target = b.graph.host });
-    metawork_log_contract.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
+    metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
     module.addImport("metawork_log_contract", metawork_log_contract);
     const renderer_errors = b.createModule(.{ .root_source_file = b.path("src/bridge/renderer_errors.zig"), .target = b.graph.host });
     renderer_errors.addImport("metawork_log_contract", metawork_log_contract);
     module.addImport("renderer_errors", renderer_errors);
     const inbox = b.createModule(.{ .root_source_file = b.path("src/product/inbox.zig"), .target = b.graph.host });
     inbox.addImport("metawork_log_contract", metawork_log_contract);
-    inbox.addImport("metawork_http_contract", existingImport(update, "metawork_http_contract"));
+    inbox.addImport("metawork_http_contract", metawork_http_contract);
     inbox.addImport("metawork_http_sse", b.createModule(.{ .root_source_file = b.path("src/foundation/http/sse.zig"), .target = b.graph.host }));
-    inbox.addImport("metawork_product_update", update);
     module.addImport("product_inbox", inbox);
     const generator = b.addExecutable(.{ .name = "metawork-renderer-wire-generator", .root_module = module });
     b.step("generate-renderer-wire", "Generate Renderer structures from actual Host wire types").dependOn(&b.addRunArtifact(generator).step);
@@ -1383,7 +1346,6 @@ fn addLifecycleTests(
 }
 
 const WiredModules = struct {
-    product_update: *std.Build.Module,
     product_feedback: *std.Build.Module,
     product_drafts: *std.Build.Module,
     product_inbox: *std.Build.Module,
@@ -1987,7 +1949,7 @@ fn wireAgentCore(
     // App.start. Only the released build that opts into official checks
     // keeps `.updates`; development, automation and test builds must never
     // reach the release feed, so their runner reads app.zon without it.
-    if (!(enable_sdk_updates and distribution and automatic_update_checks)) {
+    if (!(distribution and automatic_update_checks)) {
         const manifest = b.addWriteFiles().add("app.zon", withoutUpdates(b, @embedFile("app.zon")));
         runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
     }
@@ -2369,11 +2331,6 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    const product_update = b.createModule(.{
-        .root_source_file = b.path("src/product/update.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
     const product_feedback = b.createModule(.{
         .root_source_file = b.path("src/product/feedback.zig"),
         .target = target,
@@ -2506,15 +2463,11 @@ fn wireAgentCore(
     });
     // MCP frames its event-stream responses with the shared SSE codec.
     agent_mcp_http.addImport("metawork_http_sse", metawork_http_sse);
-    // Update publishes the engine's typed failure facts; the engine itself
-    // stays Application-only.
     account_oauth.addImport("metawork_http_contract", metawork_http_contract);
-    product_update.addImport("metawork_http_contract", metawork_http_contract);
     product_inbox.addImport("metawork_log_contract", metawork_log_contract);
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);
     // The inbox frames MetaTeam's long connection with the shared SSE codec.
     product_inbox.addImport("metawork_http_sse", metawork_http_sse);
-    product_inbox.addImport("metawork_product_update", product_update);
     metawork_oauth_loopback_transport.addImport("metawork_select_start", metawork_select_start);
     metawork_oauth_loopback_transport.addImport("metawork_oauth_loopback", metawork_oauth_loopback);
     const metask_transport = b.createModule(.{
@@ -3355,7 +3308,6 @@ fn wireAgentCore(
     product_control_runtime.addImport("product_credential_match", credential_match);
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
     product_control_runtime.addImport("metawork_log_contract", metawork_log_contract);
-    product_control_runtime.addImport("metawork_product_update", product_update);
     product_control_runtime.addImport("metawork_product_office_component", office_component);
     product_control_runtime.addImport("metawork_product_inbox", product_inbox);
     product_control_runtime.addImport("metawork_account_contract", account_contract);
@@ -3455,7 +3407,6 @@ fn wireAgentCore(
     bridge.addImport("metawork_account_contract", account_contract);
     bridge.addImport("metawork_product_models_contract", models_contract);
     bridge.addImport("metawork_product_control", product_control);
-    bridge.addImport("metawork_product_update", product_update);
     bridge.addImport("metawork_product_inbox", product_inbox);
     bridge.addImport("metawork_product_feedback", product_feedback);
     bridge.addImport("metawork_product_mcp", product_mcp);
@@ -3614,8 +3565,6 @@ fn wireAgentCore(
     if (target.result.os.tag == .macos)
         app.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
     app.addAnonymousImport("office_input_lock", .{ .root_source_file = b.path("build_support/office-python.lock.json") });
-    app.addImport("metawork_product_update", product_update);
-    app.addImport("app_process_spawn", app_process_spawn);
     app.addImport("metawork_product_inbox", product_inbox);
     app.addImport("metawork_product_feedback", product_feedback);
     app.addImport("app_output_file", output_file);
@@ -3666,7 +3615,6 @@ fn wireAgentCore(
     root_module.addImport("metawork_app", app);
     root_module.link_libc = bundle.link_libc;
     return .{
-        .product_update = product_update,
         .product_inbox = product_inbox,
         .product_feedback = product_feedback,
         .product_drafts = product_drafts,

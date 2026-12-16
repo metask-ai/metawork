@@ -143,9 +143,9 @@ Core probe、真实桌面验收、签名、公证和发布验证不属于 `npm t
 - Bridge 检查各命令的输入、连接代和回执，包括 `page` 与 `anchorId`、`sinceRevision` 的配对。`node --test scripts/inbox.test.mjs` 检查未读、会话切换、会话行 revision 增大后按 `changes` 续读到追上、重建后改读 `latest`、占位行与无法显示的最新一条、「新」保留到离开会话、发送的提前显示与重试、按成员 id 打开目录成员、本机消息库的提示，以及已读：只在页面显示于前台且行在视区内时、片刻后按看到的最靠后一行交给 Host，往上翻不回退，没有未读时不交，发送回显不算看到，Host 没接受的下次显示再交，计数清零后不重交。architecture guard 检查依赖方向、Bearer 凭据路径和日志字段。
 - 真实 MetaTeam 账号上的未读数、会话、详情、回复、发起新会话、下载及授权拒绝由用户验收。
 
-### 版本提醒、工作区与 Task 历史
+### 应用内更新、工作区与 Task 历史
 
-版本提醒的定向入口为 `zig build test-updates-host`，覆盖纯 Product 接受与调度、真实本地 HTTP GET/HEAD 的大小和重定向边界、独立 worker/取消/join/丢 wake timer 收口、当前版本和 URL 重新校验、断连撤销以及 Bridge authority。同一入口还覆盖失败证据链路：真实 DNS 失败与 HTTPS 握手失败各自报出停下的阶段与原因，超时、非 200 响应、无效清单与不可用各自对应精确的分类与是否存在证据，以及新一次检查、检查成功和停用对证据的清除。Renderer 运行 typecheck 与 updates-contract、bridge-client、app-contract、account-menu suites；跨语言 fixture 必须绑定实际 Host 编码与实际 Renderer 解码，成功与失败各一份，验证 failed/error、证据存在条件和 availability 不变量，并反向断言证据不含 URL、host、地址或凭据。正式 Native graph、architecture guard 和当前平台 build 仍负责 module graph/allowlist。桌面验收覆盖一级导航底部的唯一更新图标、账号入口独立、未登录、长姓名、键盘、窄窗和官网下载错误；macOS/Windows 的真实系统 handler 交接各自记录，不用 fixture 或 handler ACK 证明浏览器下载完成，不向另一平台扩大结论。分发构建显式启用 `automatic-update-check`，开发与普通 release 构建默认不启用；automation 与该选项同时请求必须在构建入口拒绝，不访问正式更新源；无测试可绕过 canonical bundle 要求。
+应用内更新的定向入口：`zig build test-distribution-updates -Dartifact=release -Dautomatic-update-check=true` 断言开了正式检查的正式版 runner 拿到 `.updates`（app 模式、启动检查、正式 feed 地址、只有 `stable`），`test-identity` 断言其他构建都拿不到；Application 的更新日志观察者由它自己的测试覆盖（状态记录解析、只在五个字段变化时记录、`last updated` 只记一次、挂上即收到当前状态、摘下后不再收到）。Renderer 运行 typecheck 与 `updates-host`、`account-menu` suites，覆盖 SDK 状态记录的严格解码、每个状态的文字和按钮、后台下载规则（授权安装、取消过的版本、失败不重试、事件先于初次读取）以及重启确认。architecture guard 钉住 runner 的权限恰好是 `filesystem` 与 `updates`、内置策略恰好是 5 条更新请求、观察者只用 `attach`/`detach`；`ci-feed-isolation` 钉住每个启动 MetaWork 的 CI 脚本先把 feed 指向 loopback。automation 与 `automatic-update-check` 同时请求必须在构建入口拒绝；无测试可绕过 canonical bundle 要求。跨版本安装与更新的实机验收尚未接入。
 
 项目归属与实际工作目录须独立验收：Workspace/Task/Control 与真实 SQL 回归覆盖旧数据迁移、显式 null、隐藏身份引用、独立目录额度以及撤销成功同时移除入口。超额旧库须通过正式 SQL 升级、恢复和带 Skill 管理区块的 Snapshot 回归，核对保留登记与入口并拒绝新增登记；Bridge 严格 fixture 覆盖必填归属、允许引用未投影 Manual 身份与 summary/detail 一致。Renderer 覆盖按项目分槽的草稿、空文本明确目录保留、创建期间锁定来源槽位、离开返回复用创建、连续整理、超时刷新确认、添加项目的两类额度反馈、菜单/内部拖放/键盘和归档目录撤销后无文件请求。当前平台真实 Host vertical 使用 `METAWORK_PROJECT_MEMBERSHIP_ONLY=1 node scripts/test-agentcore-vertical-macos.mjs`，Windows 通过同 scope 的 `scripts/run-agentcore-vertical-windows.mjs` wrapper；必须观察项目与实际目录不同的创建、移动后 canonical Core 仍在原目录相对读写，以及 SQL 冷启动恢复归属和明确 null。automation picker 注入与 Host command 不替代真实 WebView 拖放、原生 picker 手势或键盘体验。
 
@@ -542,6 +542,8 @@ Windows x64 的统一反馈生命周期验收见绑定源码与 artifact 的机�
 证据为 `.zig-cache/feedback-webview-evidence/observations.json`、同目录四组主题/视口的普通与详情截图，以及 `.zig-cache/feedback-{final-tests,final-check,build,fixture-build,webview}.log`。观测 JSON 绑定 source revision、测试入口摘要、Native executable 和两套前端资源摘要；测试 fixture executable SHA-256 为 `05bf51883613c07dfd2b808a6e6a7ff9aff8bac481af5f402dd37f2d6e52bd03`。本证据仅覆盖 Renderer 与 WebView 内容交互，不证明真实 Metask/OAuth/系统凭据故障、系统键盘手势、安装分发或其他平台；本阶段未迁移任务终态及其他业务来源。
 
 ### E-MAC-UPDATE-REMINDER-20261027
+
+以下证据针对已删除的浏览器清单检查与下载交接，应用内更新改由 Native SDK 负责后不再适用，仅作历史记录。
 
 macOS arm64 的版本提醒已通过 Product/Control/Bridge 与实际 Renderer decoder 的关联回归，以及真实回环 HTTP 的 GET/HEAD、容量、重定向、超时和取消收口验证；同一 Application HTTP adapter 对官方 manifest 的实际 HTTPS GET 成功，匹配包的 HEAD 成功且未读取安装包正文。启用后台检查的隔离 ReleaseFast artifact 构建及 automation isolation 通过，automation 与后台检查同时启用的实际构建被明确拒绝。
 

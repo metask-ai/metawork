@@ -66,6 +66,16 @@ export function signOutStopsMessageId(
     : "account.logout_stops_tasks.other";
 }
 
+export function restartInterruptsMessageId(
+  locale: Locale,
+  count: number,
+): "updates.restart_confirm_body.one" | "updates.restart_confirm_body.other" {
+  const rulesLocale = locale === "pseudo" ? "en-US" : locale;
+  return new Intl.PluralRules(rulesLocale).select(count) === "one"
+    ? "updates.restart_confirm_body.one"
+    : "updates.restart_confirm_body.other";
+}
+
 export function formatMilliseconds(locale: string, milliseconds: bigint) {
   return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(
     milliseconds,

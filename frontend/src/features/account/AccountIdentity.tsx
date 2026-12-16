@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { productVersion } from "./product-identity.ts";
-import type { AccountView, UpdateView } from "../../contracts/contracts.ts";
+import type { AccountView } from "../../contracts/contracts.ts";
 import { AccountAvatarIcon } from "../../components/AccountAvatarIcon.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
@@ -15,7 +15,13 @@ import {
 } from "../../stores/account-identity.ts";
 import { AboutMetaWorkDialog } from "./AboutMetaWorkDialog.tsx";
 import { CheckForUpdatesDialog } from "./CheckForUpdatesDialog.tsx";
-import { type UpdateControls, useUpdateActions } from "./update-actions.ts";
+import {
+  presentUpdate,
+  updateMarker,
+  updatesShown,
+  type Updates,
+} from "./update-model.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
 
 export function AccountIdentity({
   account,
@@ -29,7 +35,7 @@ export function AccountIdentity({
   onCancel,
   onLogout,
   updates,
-  updateControls,
+  onOpenWebsite,
   onFeedback,
 }: {
   onFeedback?: () => void;
@@ -43,8 +49,9 @@ export function AccountIdentity({
   onRetryRefresh: () => void;
   onCancel: () => void;
   onLogout: () => void;
-  updates: UpdateView;
-  updateControls: UpdateControls;
+  updates: Updates;
+  /** Opens the official website, where every release can be downloaded. */
+  onOpenWebsite: () => void;
 }) {
   const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -52,7 +59,21 @@ export function AccountIdentity({
   const [aboutOpen, setAboutOpen] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const aboutReturnFocus = useRef<HTMLButtonElement | null>(null);
-  const manualUpdate = useUpdateActions(updates, updateControls);
+  const [checkOpen, setCheckOpen] = useState(false);
+  // The launch that switched to a new release says so once, until the
+  // person opens About.
+  const [updatedSeen, setUpdatedSeen] = useState(false);
+  const status = updates.status;
+  const marker = updateMarker(status);
+  const updatedTo =
+    marker === null && !updatedSeen ? (status?.lastUpdated?.to ?? null) : null;
+  const checkShown = updatesShown(status);
+  // Opening the dialog on a download or a ready release shows it rather
+  // than starting a check the SDK would refuse.
+  const canCheck =
+    status !== null &&
+    checkShown &&
+    presentUpdate(status, desktopPlatform()).canCheck;
   const authenticated = account.state === "authenticated";
   const identityName = authenticated
     ? accountIdentityLabel(account, t("account.signed_in"))
@@ -152,8 +173,13 @@ export function AccountIdentity({
                   {t("settings.title")}
                 </Menu.Item>
                 <Menu.Item
-                  disabled={manualUpdate.checkDisabled}
-                  onClick={() => choose(() => void manualUpdate.act("check"))}
+                  disabled={!checkShown || updates.pending !== null}
+                  onClick={() =>
+                    choose(() => {
+                      setCheckOpen(true);
+                      if (canCheck) updates.act("check");
+                    })
+                  }
                 >
                   <Icon name="update-available" />
                   {t("updates.check")}
@@ -182,33 +208,33 @@ export function AccountIdentity({
               </Menu.Popup>
             </Menu.Positioner>
           </Menu.Portal>
-          {updates.updateAvailable && (
+          {(marker !== null || updatedTo !== null) && (
             <Tooltip.Root>
               <Tooltip.Trigger
                 type="button"
                 className="account-update-trigger focus-ring"
-                aria-label={t("updates.open", {
-                  version: updates.latestVersion!,
-                })}
+                aria-label={t("updates.open")}
                 aria-haspopup="dialog"
-                disabled={updateControls.disabled}
                 onClick={(event) => {
                   aboutReturnFocus.current = event.currentTarget;
-                  choose(() => setAboutOpen(true));
+                  choose(() => {
+                    setUpdatedSeen(true);
+                    setAboutOpen(true);
+                  });
                 }}
               >
                 <Icon name="download" />
                 <span>
-                  {t(
-                    updates.installState === "ready"
-                      ? "updates.restart_to_install"
-                      : "updates.badge",
-                  )}
+                  {marker === "ready"
+                    ? t("updates.restart_to_install")
+                    : marker === "available"
+                      ? t("updates.badge")
+                      : t("updates.updated_to", { version: updatedTo! })}
                 </span>
               </Tooltip.Trigger>
               <Tooltip.Portal>
                 <Tooltip.Positioner side="right">
-                  <Tooltip.Popup>{t("updates.available")}</Tooltip.Popup>
+                  <Tooltip.Popup>{t("updates.open")}</Tooltip.Popup>
                 </Tooltip.Positioner>
               </Tooltip.Portal>
             </Tooltip.Root>
@@ -243,13 +269,14 @@ export function AccountIdentity({
       </Menu.Root>
 
       <CheckForUpdatesDialog
+        open={checkOpen}
+        onOpenChange={setCheckOpen}
         updates={updates}
-        actions={manualUpdate}
         returnFocus={trigger}
       />
       <AboutMetaWorkDialog
         updates={updates}
-        updateControls={updateControls}
+        onOpenWebsite={onOpenWebsite}
         open={aboutOpen}
         onOpenChange={(nextOpen) => {
           setAboutOpen(nextOpen);

@@ -425,6 +425,7 @@ export const enUS = {
   "about.current_version": "Current version",
   "about.visit_website": "Visit website",
   "about.contact_us": "Contact us",
+  "about.browser_failed": "Couldn’t open your browser. Try again later.",
   "about.about_us": "About us",
   "report.entry": "Send feedback",
   "report.report_problem": "Report a problem",
@@ -507,82 +508,83 @@ export const enUS = {
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",
-  "updates.section": "Version updates",
-  "updates.badge": "Update",
-  "updates.available": "Update available",
-  "updates.open": "View new version {version}",
-  "updates.new_version": "Version {version} is available",
+  "updates.section": "Updates",
+  "updates.badge": "New version",
+  "updates.open": "View the update",
+  "updates.updated_to": "Updated to v{version}",
   "updates.check": "Check for updates",
-  "updates.retry": "Retry check",
+  "updates.website": "Download from the website",
   "updates.checking": "Checking for updates…",
-  "updates.check_hint": "Check whether a new version is available.",
-  "updates.latest": "You’re up to date.",
-  "updates.check_failed": "Couldn’t check for updates. Try again later.",
-  "updates.last_known":
-    "This check failed. This is the last confirmed version.",
-  "updates.download": "Download in browser",
-  "updates.cancel_download": "Cancel download",
-  "updates.preparing": "Checking the download link…",
-  "updates.browser_opened": "Sent to your browser. Check the download there.",
-  "updates.package_missing":
-    "The update package for this platform is not available yet. Visit the website.",
-  "updates.link_invalid":
-    "The download link is unavailable. Download from the website.",
-  "updates.version_changed":
-    "The version information changed. Check for updates again.",
-  "updates.download_unavailable":
-    "The download link is temporarily unavailable. Retry or visit the website.",
-  "updates.browser_failed": "Couldn’t open your browser. Try again later.",
-  "updates.action_unavailable":
-    "This action is unavailable. Check the current status before retrying.",
-  "updates.command_unknown":
-    "The outcome couldn’t be confirmed. Check the current status or your browser before retrying.",
-  "updates.website": "Download website",
-  "updates.install": "Download and install",
+  "updates.latest": "You have the latest version",
+  "updates.available": "New version v{version} is available",
+  "updates.available_protected":
+    "New version v{version} is available. Installing it requires this Mac's administrator password.",
+  "updates.download": "Download update",
+  "updates.update": "Update",
+  "updates.downloading": "Downloading v{version}… {percent}%",
+  "updates.cancel": "Cancel",
+  "updates.ready": "v{version} has been downloaded.",
+  "updates.ready_windows":
+    "Restart now to use the new version. If you don't, MetaWork switches to it the next time you open it.",
+  "updates.ready_macos":
+    "Restart now to use the new version. If you don't, it is installed when you quit MetaWork.",
+  "updates.ready_protected":
+    "v{version} has been downloaded. To install it, restart and enter this Mac's administrator password.",
+  "updates.ready_protected_detail":
+    "If you don't install it now, it has to be downloaded again the next time you open MetaWork.",
   "updates.restart_to_install": "Restart to update",
-  "updates.installing_download":
-    "Downloading the new version in the background…",
-  "updates.install_unavailable":
-    "In-app updates are unavailable here. Download the latest version in your browser.",
-  "updates.install_ready":
-    "The new version is downloaded and verified. Restart now to update, which interrupts running tasks, or install on your next normal quit.",
-  "updates.install_launching": "Restarting to finish the update…",
-  "updates.install_download_failed":
-    "The new version could not be downloaded. Try again or download it from the website.",
-  "updates.install_verification_failed":
-    "The downloaded installer failed verification and was discarded. Try again or download it from the website.",
-  "updates.install_storage_failed":
-    "The installer could not be saved. Check the free disk space and try again.",
-  "updates.install_launch_failed":
-    "The installer could not be started. Try again or download it from the website.",
-  "updates.diagnostics": "Check details",
-  "updates.diagnostic_line":
+  "updates.restart_and_install": "Restart and install",
+  "updates.authorizing": "Waiting for administrator approval…",
+  "updates.error_network":
+    "Can't reach the update server. Check your network and try again.",
+  "updates.error_feed":
+    "The update information didn't pass verification, so the update was stopped. Try again later, or download the new version from the website.",
+  "updates.error_archive":
+    "The downloaded update didn't pass verification and was discarded. Try again, or download it from the website.",
+  "updates.error_disk":
+    "Couldn't save the update. Check your disk space and try again.",
+  "updates.retry": "Try again",
+  "updates.read_only":
+    "MetaWork can't update itself where it is now. Drag it to the Applications folder and open it again, or download the new version from the website.",
+  "updates.not_installed":
+    "This copy of MetaWork wasn't installed with the installer, so it can't update itself. Download the installer from the website.",
+  "updates.command_failed": "That step didn't complete. Try again later.",
+  "updates.restart_failed":
+    "Couldn't restart to finish the update. Try again later.",
+  "updates.restart_confirm_title": "Restart now to finish the update?",
+  "updates.restart_confirm_body.one":
+    "{count} task is running. Restarting will interrupt it.",
+  "updates.restart_confirm_body.other":
+    "{count} tasks are running. Restarting will interrupt them.",
+  "updates.restart_confirm": "Restart",
+  "updates.restart_later": "Later",
+  "request.diagnostic_line":
     "Stage: {phase} · Reason: {cause} · Took: {elapsed}",
-  "updates.phase.admission": "starting the request",
-  "updates.phase.resolve": "finding the server",
-  "updates.phase.connect": "connecting",
-  "updates.phase.tls": "negotiating TLS",
-  "updates.phase.send": "sending the request",
-  "updates.phase.head": "waiting for a reply",
-  "updates.phase.body": "reading the reply",
-  "updates.phase.complete": "finishing",
-  "updates.cause.invalid_request":
+  "request.phase.admission": "starting the request",
+  "request.phase.resolve": "finding the server",
+  "request.phase.connect": "connecting",
+  "request.phase.tls": "negotiating TLS",
+  "request.phase.send": "sending the request",
+  "request.phase.head": "waiting for a reply",
+  "request.phase.body": "reading the reply",
+  "request.phase.complete": "finishing",
+  "request.cause.invalid_request":
     "the request was rejected before it was sent",
-  "updates.cause.dns_failed": "the server address could not be found",
-  "updates.cause.connect_failed": "the connection could not be opened",
-  "updates.cause.tls_failed": "the secure connection failed",
-  "updates.cause.write_failed": "the request could not be sent",
-  "updates.cause.read_failed": "the reply could not be read",
-  "updates.cause.invalid_response": "the reply was not usable",
-  "updates.cause.response_too_large": "the reply was too large",
-  "updates.cause.out_of_memory": "there was not enough memory",
-  "updates.cause.resource_limit": "too many requests were already running",
-  "updates.cause.cancelled": "the check was stopped",
-  "updates.cause.deadline_exceeded": "the time limit ran out",
-  "updates.elapsed.under_1s": "under a second",
-  "updates.elapsed.under_5s": "a few seconds",
-  "updates.elapsed.under_15s": "over five seconds",
-  "updates.elapsed.over_15s": "over fifteen seconds",
+  "request.cause.dns_failed": "the server address could not be found",
+  "request.cause.connect_failed": "the connection could not be opened",
+  "request.cause.tls_failed": "the secure connection failed",
+  "request.cause.write_failed": "the request could not be sent",
+  "request.cause.read_failed": "the reply could not be read",
+  "request.cause.invalid_response": "the reply was not usable",
+  "request.cause.response_too_large": "the reply was too large",
+  "request.cause.out_of_memory": "there was not enough memory",
+  "request.cause.resource_limit": "too many requests were already running",
+  "request.cause.cancelled": "the request was stopped",
+  "request.cause.deadline_exceeded": "the time limit ran out",
+  "request.elapsed.under_1s": "under a second",
+  "request.elapsed.under_5s": "a few seconds",
+  "request.elapsed.under_15s": "over five seconds",
+  "request.elapsed.over_15s": "over fifteen seconds",
   "connection.connecting": "Connecting…",
   "connection.connected": "Connected.",
   "connection.recovered": "Connection restored.",

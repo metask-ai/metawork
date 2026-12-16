@@ -25,6 +25,10 @@
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Requires a hosted Windows runner' }
 if (-not $env:METAWORK_MAKENSIS) { throw 'Requires the pinned NSIS compiler (scripts/ci/install-nsis.ps1)' }
+# Every MetaWork this script starts, and what its launcher starts, inherits
+# this: the SDK updater checks a loopback port nothing listens on, never the
+# production feed (docs/release.md, the production feed isolation section).
+$env:NATIVE_SDK_UPDATES_FEED_URL = 'http://127.0.0.1:9/{channel}/{target}/native-update.json'
 function Check($Condition, $Message) { if (-not $Condition) { throw $Message } }
 
 $legacyId = 'com.metask.metawork.dev'
@@ -76,7 +80,7 @@ $accountNames = @('metask-refresh-token', 'metask-refresh-in-flight')
 # this VM. The update check (metawork.metask-ai.com, a read-only GET after
 # 30 s) and downloads.metask-ai.com stay reachable.
 $hostsFile = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
-$blockedHosts = @('www.metask-ai.com', 'support.metask-ai.com')
+$blockedHosts = @('www.metask-ai.com', 'support.metask-ai.com', 'downloads.metask-ai.com')
 $hostsBytes = $null
 $links = New-Object -ComObject WScript.Shell
 $shell = New-Object -ComObject Shell.Application
@@ -458,6 +462,12 @@ function Read-MigrationLog {
     })
 }
 
+function Read-UpdateLog {
+    @(Get-ChildItem -LiteralPath $logs -Filter 'ui*.log' -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-Content -LiteralPath $_.FullName | Where-Object { $_ -match '"event":"update\.state"' } | ForEach-Object { ($_ | ConvertFrom-Json).fields }
+    })
+}
+
 $fakes = @()
 try {
     if ($packageId -eq $legacyId) {
@@ -632,6 +642,14 @@ try {
     $steps = Read-MigrationLog
     Check (@($steps | Where-Object { $_.step -eq 'account' -and $_.outcome -eq 'done' -and $_.moved -eq 2 }).Count -eq 1) "The log does not show Account's two credentials moved: $($steps | ConvertTo-Json -Compress)"
     Check (Test-Path -LiteralPath "$data\.metawork-instance.lock") 'The release build did not use the Windows data root'
+    # Its start-up update check went to the loopback feed set at the top and
+    # failed there; a state only a real feed can produce means it did not.
+    $deadline = (Get-Date).AddSeconds(30)
+    while (@(Read-UpdateLog | Where-Object { $_.state -eq 'error' -and $_.error -eq 'network' }).Count -eq 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    $updateStates = Read-UpdateLog
+    Write-Host "Update states: $($updateStates | ConvertTo-Json -Compress)"
+    Check (@($updateStates | Where-Object { $_.state -eq 'error' -and $_.error -eq 'network' }).Count -gt 0) "The release build's update check did not fail on the loopback feed"
+    Check (@($updateStates | Where-Object { $_.state -in @('up_to_date', 'available', 'downloading', 'ready') -or $_.error -in @('http_status', 'feed_invalid', 'signature_invalid', 'wrong_app', 'wrong_target') }).Count -eq 0) "The release build's update check reached a feed: $($updateStates | ConvertTo-Json -Compress)"
     Check (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$newRoot\", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) 'The release build exited after its first launch'
     Stop-Installed $newRoot @("$releaseData\WebView2", "$legacyData\WebView2")
     Restore-Services
