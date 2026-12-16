@@ -22,6 +22,7 @@ function snapshot(revision, tasks = []) {
   return {
     revision,
     securityEpoch: "1",
+    taskIndex: tasks.map(({ id }) => ({ id })),
     account: {
       state: "signed_out",
       catalogState: "unavailable",
@@ -642,6 +643,52 @@ test("a rejected Task read commits nothing and only a fresh reduced view restore
   );
   assert.equal(f.pings(), 1);
   assert.deepEqual(f.disconnected, []);
+  await f.connection.stop();
+});
+
+test("automatic detail reads stay isolated per Task until verified reopen, removal or revocation", async () => {
+  const broken = new Set(["3", "4"]);
+  let ids = ["3", "4"];
+  let epoch = "1";
+  const f = fixture(async ({ scope, reads }) => {
+    if (broken.has(scope.taskId))
+      throw new TaskDetailContractError(
+        scope.taskId,
+        epoch,
+        String(reads),
+        "bad detail",
+      );
+    return {
+      ...snapshot(String(reads)),
+      securityEpoch: epoch,
+      taskIndex: ids.map((id) => ({ id })),
+    };
+  });
+  const open = (id) =>
+    f.connection.setScope({ ...initialViewScope, taskId: id });
+  await f.connection.start();
+  for (const id of ids) {
+    await assert.rejects(open(id), TaskDetailContractError);
+    await flush();
+  }
+  await open(null);
+  assert.ok(f.connection.isTaskIsolated("3"));
+  assert.ok(f.connection.isTaskIsolated("4"));
+  broken.delete("3");
+  await open("3");
+  assert.equal(f.connection.isTaskIsolated("3"), false);
+  assert.ok(f.connection.isTaskIsolated("4"));
+  ids = ["3"];
+  await f.connection.refresh();
+  assert.equal(f.connection.isTaskIsolated("4"), false);
+  broken.add("3");
+  await assert.rejects(f.connection.refresh(), TaskDetailContractError);
+  await flush();
+  await open(null);
+  assert.ok(f.connection.isTaskIsolated("3"));
+  epoch = "2";
+  f.notify(String(f.reads() + 1), epoch);
+  assert.equal(f.connection.isTaskIsolated("3"), false);
   await f.connection.stop();
 });
 

@@ -54,6 +54,8 @@ export type HostSession = {
   viewSyncFailed: boolean;
   /** Selected Task content is unavailable, independently of global readiness. */
   taskFailure: TaskFailure | null;
+  /** Read at the point of use, including inside in-flight reconciliation. */
+  isTaskIsolated(taskId: string): boolean;
   /** No Host command may start: `viewSyncFailed || !ready`. */
   unavailable: boolean;
   /** A retry of view synchronization, or a recovery, is running. */
@@ -291,6 +293,10 @@ export function HostProvider(props: {
     };
   }, []);
 
+  const isTaskIsolated = useCallback(
+    (taskId: string) => connectionRef.current?.isTaskIsolated(taskId) ?? false,
+    [],
+  );
   const session = useMemo<HostSession>(
     () => ({
       generation,
@@ -298,6 +304,7 @@ export function HostProvider(props: {
       ready,
       viewSyncFailed,
       taskFailure,
+      isTaskIsolated,
       unavailable: viewSyncFailed || !ready,
       retrying,
       refresh,
@@ -309,6 +316,7 @@ export function HostProvider(props: {
       ready,
       viewSyncFailed,
       taskFailure,
+      isTaskIsolated,
       retrying,
       refresh,
       retry,

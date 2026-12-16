@@ -91,6 +91,7 @@ type ConnectionReadState = {
   fault: unknown;
   confirmed: boolean;
   taskFailure: TaskFailure | null;
+  isolatedTasks: Set<string>;
   timer: { id: number; retry: boolean } | null;
   waiters: Set<RefreshWaiter>;
 };
@@ -198,6 +199,11 @@ export class AppConnection {
     this.schedule(state);
   }
 
+  /** Leaving a failed page clears its UI, but must not restart background reads. */
+  isTaskIsolated(taskId: string) {
+    return this.state?.isolatedTasks.has(taskId) ?? false;
+  }
+
   private setTaskFailure(
     state: ConnectionReadState,
     failure: TaskFailure | null,
@@ -270,6 +276,7 @@ export class AppConnection {
     if (state.latest > state.requested) state.requested = state.latest;
     state.latest = -1n;
     this.callbacks.onReady(false);
+    state.isolatedTasks.clear();
     this.setTaskFailure(state, null);
     this.callbacks.onSecurityInvalidated?.(securityEpoch, state.generation);
     return true;
@@ -366,6 +373,12 @@ export class AppConnection {
       if (failure && failure !== state.taskFailure) return;
       state.latest = revision;
       state.failures = 0;
+      if (scope.taskId !== null) state.isolatedTasks.delete(scope.taskId);
+      if (state.isolatedTasks.size) {
+        const listed = new Set(next.taskIndex.map((task) => task.id));
+        for (const id of state.isolatedTasks)
+          if (!listed.has(id)) state.isolatedTasks.delete(id);
+      }
       this.callbacks.onSnapshot(next, state.generation);
       if (!this.active(state) || scopeGeneration !== this.scopeGeneration)
         return;
@@ -406,6 +419,7 @@ export class AppConnection {
         if (BigInt(error.revision) > state.requested)
           state.requested = BigInt(error.revision);
         this.rejectWaiters(state, error);
+        state.isolatedTasks.add(error.taskId);
         this.setTaskFailure(state, {
           taskId: error.taskId,
           phase: "recovering",
@@ -502,6 +516,7 @@ export class AppConnection {
         fault: null,
         confirmed: false,
         taskFailure: null,
+        isolatedTasks: new Set(),
         timer: null,
         waiters: new Set(),
       };
