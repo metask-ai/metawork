@@ -56,6 +56,7 @@ export function nativeBuildArguments({
   target,
   automation = false,
   automaticUpdateCheck = false,
+  updateTestKey = null,
   installPrefix,
   frontendDir,
 } = {}) {
@@ -64,6 +65,8 @@ export function nativeBuildArguments({
     throw new Error(
       "automation artifacts must not enable official update checks",
     );
+  if (updateTestKey !== null && !automaticUpdateCheck)
+    throw new Error("an update test key needs official update checks");
   const artifact = automation
     ? "automation"
     : automaticUpdateCheck
@@ -80,6 +83,7 @@ export function nativeBuildArguments({
   ];
   if (automation) args.push("-Dautomation=true");
   if (automaticUpdateCheck) args.push("-Dautomatic-update-check=true");
+  if (updateTestKey !== null) args.push(`-Dupdate-test-key=${updateTestKey}`);
   if (installPrefix) args.push(`-Dinstall-prefix=${installPrefix}`);
   if (frontendDir) args.push(`-Dfrontend-dist=${frontendDir}`);
   return args;
@@ -92,6 +96,7 @@ export async function buildNative(
     target,
     automation = false,
     automaticUpdateCheck = false,
+    updateTestKey = null,
     installPrefix,
     frontendDir,
     signal,
@@ -102,6 +107,7 @@ export async function buildNative(
     target,
     automation,
     automaticUpdateCheck,
+    updateTestKey,
     installPrefix,
     frontendDir,
   });
@@ -136,24 +142,35 @@ const isMain =
 export function parseBuildArguments(args) {
   const [mode, ...rest] = args;
   const automaticUpdateCheck = rest.includes("--automatic-update-check");
-  const targets = rest.filter((value) => value !== "--automatic-update-check");
+  const keyPrefix = "--update-test-key=";
+  const keys = rest.filter((value) => value.startsWith(keyPrefix));
+  const targets = rest.filter(
+    (value) =>
+      value !== "--automatic-update-check" && !value.startsWith(keyPrefix),
+  );
   if (
     (mode !== "debug" && mode !== "release") ||
     targets.length > 1 ||
     targets.some((value) => value.startsWith("--")) ||
     rest.filter((value) => value === "--automatic-update-check").length > 1 ||
-    (automaticUpdateCheck && mode !== "release")
+    (automaticUpdateCheck && mode !== "release") ||
+    keys.length > 1 ||
+    (keys.length === 1 && !automaticUpdateCheck)
   )
     throw new Error(
-      "usage: node scripts/build.mjs debug|release [agentcore-target-id] [--automatic-update-check]",
+      "usage: node scripts/build.mjs debug|release [agentcore-target-id] [--automatic-update-check [--update-test-key=<base64 key>]]",
     );
-  return { mode, targetId: targets[0], automaticUpdateCheck };
+  return {
+    mode,
+    targetId: targets[0],
+    automaticUpdateCheck,
+    updateTestKey: keys.length ? keys[0].slice(keyPrefix.length) : null,
+  };
 }
 
 if (isMain) {
-  const { mode, targetId, automaticUpdateCheck } = parseBuildArguments(
-    process.argv.slice(2),
-  );
+  const { mode, targetId, automaticUpdateCheck, updateTestKey } =
+    parseBuildArguments(process.argv.slice(2));
 
   const bundle = await resolveAgentCorePackage(
     repositoryRoot,
@@ -170,6 +187,7 @@ if (isMain) {
       optimize: "ReleaseSafe",
       target: bundle.target,
       automaticUpdateCheck,
+      updateTestKey,
     });
     await verifyNativeAutomationIsolation();
   }

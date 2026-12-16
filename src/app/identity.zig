@@ -58,6 +58,9 @@ pub const automatic_update_checks = artifact_options.automatic_update_checks;
 /// release build that opts into official checks (build.zig strips app.zon's
 /// `.updates` for every other build).
 pub const sdk_updates = @hasField(@TypeOf(app_manifest), "updates");
+/// The one key an acceptance build's updater trusts in place of app.zon's
+/// (`-Dupdate-test-key`), or empty for every other build.
+pub const update_test_key = artifact_options.update_test_key;
 
 pub fn runnerBundleIdFor(kind: ArtifactKind) []const u8 {
     return switch (kind) {

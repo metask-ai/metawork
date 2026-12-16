@@ -11,3 +11,6 @@ zig-out/
 
 # Local probes and raw working logs; historical evidence is indexed in docs/validation.md.
 .tmp/
+
+# The manifest an acceptance build packages from (scripts/package-*.mjs --update-test-key).
+/.app-updatetest.zon

@@ -31,6 +31,7 @@ test("every CI script that starts MetaWork sets the loopback feed first", () => 
   assert.deepEqual(launching.map(([name]) => name).sort(), [
     "windows-identity-retire.ps1",
     "windows-migration.ps1",
+    "windows-update-acceptance.ps1",
   ]);
   for (const [name, source] of launching)
     assert.deepEqual(feedIsolationViolations(source), [], name);

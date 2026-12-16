@@ -140,6 +140,7 @@ jobs:
       native: ${{ steps.select.outputs.native }}
       packaging: ${{ steps.select.outputs.packaging }}
       migration: ${{ steps.select.outputs.migration }}
+      updates: ${{ steps.select.outputs.updates }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -347,3 +348,41 @@ jobs:
             fi
             printf -- '- Unsigned and unnotarized: a verification artifact, never a release artifact.\n'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Two acceptance builds (*-updatetest) trusting a key made for this run:
+  # the older one installed, then updated to the newer one from a loopback
+  # feed, through the failures a feed or network can hand it (scripts/ci/
+  # windows-update-acceptance.ps1). Only for changes on that path, since it
+  # packages twice.
+  update-acceptance:
+    needs: pr-check-plan
+    if: >-
+      !cancelled() && (
+        (github.event.action == 'labeled' && github.event.label.name == 'unsigned-package') ||
+        (needs.pr-check-plan.result == 'success' && needs.pr-check-plan.outputs.updates == 'true')
+      )
+    name: Update acceptance (Windows x64)
+    runs-on: windows-2022
+    # Two packaging runs of up to 10 minutes each, then the scenarios.
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *setup-node
+      - *setup-zig
+      - *cache-zig-packages
+      - *prepare-zig-cache
+      - *cache-node-modules
+      - *npm-ci
+
+      - name: Install the pinned NSIS compiler
+        shell: pwsh
+        run: ./scripts/ci/install-nsis.ps1
+
+      - name: Build two acceptance packages and their test feeds
+        shell: bash
+        run: |
+          node scripts/ci/prepare-update-acceptance.mjs "$RUNNER_TEMP/update-acceptance" 18765 2>&1 | tee prepare.log
+
+      - name: Update an installed acceptance build from a loopback feed
+        shell: pwsh
+        run: ./scripts/ci/windows-update-acceptance.ps1 -Work (Join-Path $env:RUNNER_TEMP 'update-acceptance')

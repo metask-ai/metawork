@@ -8,6 +8,7 @@ import {
   rmSync,
   statSync,
   renameSync,
+  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -19,6 +20,10 @@ import {
   readUpdateConfig,
   releaseArchive,
   requireReleaseUpdateKeys,
+  requireUpdateTestKey,
+  trustedUpdateKeys,
+  updateTestArtifactName,
+  withUpdateTestKey,
 } from "./update-config.mjs";
 import { runChild } from "./run-child-process.mjs";
 import { verifyNativeAutomationIsolation } from "./verify-native-automation-isolation.mjs";
@@ -71,6 +76,7 @@ export function windowsDistributionForArchitecture(
   architecture,
   root = repositoryRoot,
   manifest = packageManifest,
+  { updateTest = false } = {},
 ) {
   const policy = windowsArchitecturePolicies[architecture];
   if (!policy) {
@@ -78,11 +84,18 @@ export function windowsDistributionForArchitecture(
       `unsupported Windows package architecture ${architecture}; expected x64 or arm64`,
     );
   }
-  const installerArtifactName = `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${architecture}.exe`;
-  const updateArchive = releaseArchive(
-    `windows-${policy.sdkArchitecture}`,
-    manifest.metadata.version,
-    manifest.identity.executableName,
+  // An acceptance build (--update-test-key) names both files *-updatetest.
+  const named = (fileName) =>
+    updateTest ? updateTestArtifactName(fileName) : fileName;
+  const installerArtifactName = named(
+    `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${architecture}.exe`,
+  );
+  const updateArchiveName = named(
+    releaseArchive(
+      `windows-${policy.sdkArchitecture}`,
+      manifest.metadata.version,
+      manifest.identity.executableName,
+    ).fileName,
   );
   return Object.freeze({
     architecture,
@@ -96,13 +109,8 @@ export function windowsDistributionForArchitecture(
     sdkInstallerName: `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${policy.sdkArchitecture}-setup.exe`,
     // The SDK's update archive, renamed to the download host's name for it.
     sdkUpdateArchiveName: `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${policy.sdkArchitecture}-update.zip`,
-    updateArchiveName: updateArchive.fileName,
-    updateArchivePath: path.join(
-      root,
-      "zig-out",
-      "package",
-      updateArchive.fileName,
-    ),
+    updateArchiveName,
+    updateArchivePath: path.join(root, "zig-out", "package", updateArchiveName),
     peMachine: policy.peMachine,
     releaseBuildPath: path.join(
       root,
@@ -120,12 +128,16 @@ export function windowsDistributionForArchitecture(
   });
 }
 export const defaultWindowsTimestampUrl = "http://time.certum.pl";
+// The manifest an acceptance build packages from, written beside app.zon
+// for the packager and removed after it (ignored by git).
+export const updateTestManifestName = ".app-updatetest.zon";
 
 export function parseWindowsPackageArguments(arguments_) {
   let architecture = "x64";
   let architectureSeen = false;
   let signing = "none";
   let signingSeen = false;
+  let updateTestKey = null;
   for (let index = 0; index < arguments_.length; index += 1) {
     const argument = arguments_[index];
     if (argument === "x64" || argument === "arm64") {
@@ -136,6 +148,18 @@ export function parseWindowsPackageArguments(arguments_) {
       }
       architecture = argument;
       architectureSeen = true;
+      continue;
+    }
+    if (
+      argument === "--update-test-key" ||
+      argument.startsWith("--update-test-key=")
+    ) {
+      if (updateTestKey !== null)
+        throw new Error("--update-test-key may only be specified once");
+      updateTestKey =
+        argument === "--update-test-key"
+          ? (arguments_[++index] ?? "")
+          : argument.slice("--update-test-key=".length);
       continue;
     }
     let value;
@@ -154,7 +178,7 @@ export function parseWindowsPackageArguments(arguments_) {
     }
     signing = value;
   }
-  return Object.freeze({ architecture, signing });
+  return Object.freeze({ architecture, signing, updateTestKey });
 }
 
 function uniquePaths(paths) {
@@ -439,6 +463,21 @@ export function verifyWindowsUpdateArchive(archivePath) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+/**
+ * The keys the install image's native-install.json gives the updater must
+ * be exactly the ones this package trusts: app.zon's, or an acceptance
+ * build's test key.
+ */
+export function verifyWindowsUpdateKeys(stagePath, keys) {
+  const configPath = path.join(stagePath, "native-install.json");
+  requireRegularFile(configPath);
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  if (config.update_public_keys !== keys.join(","))
+    throw new Error(
+      "Windows install image does not trust exactly this package's update keys",
+    );
+}
+
 export function verifyWindowsInstaller(installerPath) {
   requireRegularFile(installerPath);
   const bytes = readFileSync(installerPath);
@@ -475,7 +514,12 @@ async function verifyWindowsSignature(configuration, filePath, label) {
 
 export function buildWindowsInstaller(
   root,
-  { signing, runtimeStagePath, releaseExecutablePath },
+  {
+    signing,
+    runtimeStagePath,
+    releaseExecutablePath,
+    manifestPath = path.join(root, "app.zon"),
+  },
   run = runChild,
 ) {
   return run(
@@ -489,8 +533,10 @@ export function buildWindowsInstaller(
       // and as the update archive the SDK updater installs from.
       "--installer",
       "--update-archive",
+      // The SDK resolves the manifest's paths from its folder, so an
+      // acceptance build's derived manifest sits beside app.zon.
       "--manifest",
-      path.join(root, "app.zon"),
+      manifestPath,
       ...(signing === "required" ? [] : ["--no-sign"]),
       "--output",
       runtimeStagePath,
@@ -513,13 +559,22 @@ async function packageWindows() {
     throw new Error("package:windows must run on Windows");
   }
   const options = parseWindowsPackageArguments(process.argv.slice(2));
-  const distribution = windowsDistributionForArchitecture(options.architecture);
+  const updateConfig = readUpdateConfig(repositoryRoot);
+  const updateTestKey =
+    options.updateTestKey === null
+      ? null
+      : requireUpdateTestKey(options.updateTestKey, updateConfig);
+  const distribution = windowsDistributionForArchitecture(
+    options.architecture,
+    repositoryRoot,
+    packageManifest,
+    { updateTest: updateTestKey !== null },
+  );
   const signing = windowsSigningConfiguration(options);
-  if (signing)
-    requireReleaseUpdateKeys(
-      readUpdateConfig(repositoryRoot),
-      "A signed Windows package",
-    );
+  // An acceptance build may be signed: it trusts its test key, not app.zon's
+  // placeholders, and its *-updatetest files are never published.
+  if (signing && updateTestKey === null)
+    requireReleaseUpdateKeys(updateConfig, "A signed Windows package");
 
   const bundle = await resolveAgentCorePackage(repositoryRoot, {
     targetId: distribution.targetId,
@@ -535,6 +590,7 @@ async function packageWindows() {
       // The installed distribution is the release identity.
       "-Dartifact=release",
       "-Dautomatic-update-check=true",
+      ...(updateTestKey === null ? [] : [`-Dupdate-test-key=${updateTestKey}`]),
       "--prefix",
       distribution.releaseBuildPath,
     ],
@@ -559,12 +615,31 @@ async function packageWindows() {
   const bin = path.join(distribution.runtimeStagePath, "bin");
   await stageAgentCoreRuntimeAssets(bundle, bin);
 
-  await buildWindowsInstaller(repositoryRoot, {
-    signing: options.signing,
-    runtimeStagePath: distribution.runtimeStagePath,
-    releaseExecutablePath,
-  });
+  const testManifestPath = path.join(repositoryRoot, updateTestManifestName);
+  rmSync(testManifestPath, { force: true });
+  if (updateTestKey !== null)
+    writeFileSync(
+      testManifestPath,
+      withUpdateTestKey(
+        readFileSync(path.join(repositoryRoot, "app.zon"), "utf8"),
+        updateTestKey,
+      ),
+    );
+  try {
+    await buildWindowsInstaller(repositoryRoot, {
+      signing: options.signing,
+      runtimeStagePath: distribution.runtimeStagePath,
+      releaseExecutablePath,
+      ...(updateTestKey === null ? {} : { manifestPath: testManifestPath }),
+    });
+  } finally {
+    rmSync(testManifestPath, { force: true });
+  }
   verifyWindowsRuntimeStage(distribution.runtimeStagePath, distribution);
+  verifyWindowsUpdateKeys(
+    distribution.runtimeStagePath,
+    updateTestKey === null ? trustedUpdateKeys(updateConfig) : [updateTestKey],
+  );
   await verifyAgentCoreRuntimeAssets(bundle, bin);
   verifyMainPackageStage(distribution.runtimeStagePath);
   if (signing) {

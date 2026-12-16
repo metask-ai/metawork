@@ -61,6 +61,11 @@ pub fn build(b: *std.Build) void {
     const automatic_update_checks = b.option(bool, "automatic-update-check", "Enable periodic official version checks for this distribution artifact") orelse false;
     if (artifact == .automation and automatic_update_checks)
         @panic("automation artifacts must not enable official update checks");
+    // An acceptance build trusts this key alone instead of app.zon's: its
+    // updates come from a test feed signed with the matching private key.
+    // The packaging scripts set it with --update-test-key and name what they
+    // build *-updatetest, which no release step publishes.
+    const update_test_key = b.option([]const u8, "update-test-key", "Trust only this base64 Ed25519 public key for updates (acceptance builds)");
     const frontend_dist = b.option([]const u8, "frontend-dist", "Built Renderer assets for this artifact");
     const frontend_assets = b.addInstallDirectory(.{
         .source_dir = if (frontend_dist) |path| .{ .cwd_relative = path } else b.path("frontend/dist"),
@@ -95,9 +100,14 @@ pub fn build(b: *std.Build) void {
     const output = b.runAllowFail(&.{ "git", "-C", b.pathFromRoot("."), "rev-parse", "--verify", "HEAD" }, &code, .ignore) catch "";
     const commit = std.mem.trim(u8, output, " \r\n");
     if (distribution and commit.len != 40) @panic("the release build requires a full build commit");
-    const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, automatic_update_checks, distribution, commit);
+    if (update_test_key) |key| {
+        if (!(distribution and automatic_update_checks))
+            @panic("-Dupdate-test-key needs -Dartifact=release -Dautomatic-update-check=true");
+        if (!updateKeyShaped(key)) @panic("-Dupdate-test-key must be a base64 Ed25519 public key");
+    }
+    const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, automatic_update_checks, update_test_key, distribution, commit);
     const test_modules = if (artifacts.tests.root_module != artifacts.exe.root_module)
-        wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks, distribution, commit)
+        wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks, update_test_key, distribution, commit)
     else
         modules;
     const logging = existingImport(test_modules.app, "app_logging");
@@ -1929,12 +1939,37 @@ fn withoutUpdates(b: *std.Build, manifest: []const u8) []const u8 {
     return b.fmt("{s}{s}", .{ manifest[0 .. start + 1], manifest[line_end + 1 ..] });
 }
 
+/// 32 bytes in standard base64: the shape of an Ed25519 public key.
+fn updateKeyShaped(key: []const u8) bool {
+    if (key.len != 44 or key[43] != '=') return false;
+    var decoded: [32]u8 = undefined;
+    std.base64.standard.Decoder.decode(&decoded, key) catch return false;
+    return true;
+}
+
+/// app.zon with `test_key` as the only key `.updates` trusts. The two lines
+/// replaced are the ones scripts/update-config.mjs replaces for the packager.
+fn withUpdateTestKey(b: *std.Build, manifest: []const u8, test_key: []const u8) []const u8 {
+    var result = manifest;
+    for ([_]struct { start: []const u8, line: []const u8 }{
+        .{ .start = "\n        .public_key = \"", .line = b.fmt("\n        .public_key = \"{s}\",", .{test_key}) },
+        .{ .start = "\n        .public_keys = .{", .line = "\n        .public_keys = .{}," },
+    }) |field| {
+        const start = std.mem.indexOf(u8, result, field.start) orelse @panic("app.zon .updates lacks a key line");
+        if (std.mem.indexOfPos(u8, result, start + 1, field.start) != null) @panic("app.zon .updates repeats a key line");
+        const end = std.mem.indexOfScalarPos(u8, result, start + 1, '\n') orelse @panic("app.zon ends inside .updates");
+        result = b.fmt("{s}{s}{s}", .{ result[0..start], field.line, result[end..] });
+    }
+    return result;
+}
+
 fn wireAgentCore(
     b: *std.Build,
     root_module: *std.Build.Module,
     bundle: agentcore_bundle.Bundle,
     artifact: ArtifactOption,
     automatic_update_checks: bool,
+    update_test_key: ?[]const u8,
     distribution: bool,
     commit: []const u8,
 ) WiredModules {
@@ -1952,11 +1987,15 @@ fn wireAgentCore(
     if (!(distribution and automatic_update_checks)) {
         const manifest = b.addWriteFiles().add("app.zon", withoutUpdates(b, @embedFile("app.zon")));
         runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+    } else if (update_test_key) |key| {
+        const manifest = b.addWriteFiles().add("app.zon", withUpdateTestKey(b, @embedFile("app.zon"), key));
+        runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
     }
     const artifact_options = b.addOptions();
     artifact_options.addOption([]const u8, "kind", @tagName(artifact));
     artifact_options.addOption([]const u8, "commit", commit);
     artifact_options.addOption(bool, "automatic_update_checks", automatic_update_checks);
+    artifact_options.addOption([]const u8, "update_test_key", update_test_key orelse "");
     const app_identity = b.createModule(.{
         .root_source_file = b.path("src/app/identity.zig"),
         .target = target,

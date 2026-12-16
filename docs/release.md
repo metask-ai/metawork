@@ -62,6 +62,12 @@ done
 
 CI 的 Windows 打包作业用一次性生成的密钥对本次 ZIP 运行 `node scripts/sign-update.mjs check`，确认它能通过 SDK 的签名检查；发布密钥从不进入 CI。
 
+`sign` 和 `verify` 只接受正式归档：文件名带 `-updatetest` 的拒收；另外读归档里应用信任的公钥（Windows 是 `native-install.json` 的 `update_public_keys`，macOS 是应用的 `native-update.keys`），和 `app.zon` 的公钥逐把比对，不一致也拒收。验收构建改成正式文件名，仍然签不出 feed。
+
+### 验收构建
+
+`npm run package:windows -- x64 --update-test-key <base64 公钥>`、`npm run package:macos -- arm64 --update-test-key <base64 公钥>` 打的是验收构建：runner 和安装包只信任这把测试钥（它不能是 `app.zon` 已信任的钥），产物名带 `-updatetest`。验收构建可以签名，但它的文件只给验收用，不上传到下载主机。测试钥由 `node scripts/sign-update.mjs test-key <种子文件>` 生成，用完即删；验收 feed 由 `test-feed` 签，只签 `-updatetest` 归档，归档地址只能是 loopback 的 http。CI 的「Update acceptance (Windows x64)」作业就是这样准备两个版本的，见[验证规范](validation.md#应用内更新工作区与-task-历史)。
+
 ### 发布更新密钥
 
 客户端信任 `app.zon` `.updates` 中的 `public_key`（主钥 A）和 `public_keys`（离线备用钥 B）。两把私钥都只由发布负责人在发布机上生成和保管，不进入仓库、构建产物、下载主机或 CI。仓库现在填的是两把**占位公钥**（固定标签的 SHA-256，没有人持有对应私钥）：签名打包、`sign-update.mjs sign` 和推送的版本标签都会拒绝它们。
@@ -100,7 +106,7 @@ NATIVE_SDK_UPDATES_FEED_URL=http://127.0.0.1:9/{channel}/{target}/native-update.
 
 9 号端口没有服务，检查很快以 `network` 失败；端到端测试时改指本机的测试 feed 服务。这个变量在正式构建里也生效，只额外放开 loopback 的 http，信任的公钥仍以 `app.zon` 为准。
 
-- **CI：** `scripts/ci/windows-identity-retire.ps1` 和 `windows-migration.ps1` 在脚本开头设置它，子进程和启动器拉起的 App 都继承。`windows-identity-retire.ps1` 另在 hosts 里挡住 `downloads.metask-ai.com`（在取得 0.3.7、0.3.8 安装包之后），并要求正式版构建首次启动后的日志出现 `update.state` 的 `state=error`、`error=network`；出现 `up_to_date`、`available` 或校验类错误即失败，说明请求到达了真实的 feed。`scripts/ci-feed-isolation.test.mjs` 钉住这些。
+- **CI：** `scripts/ci/windows-identity-retire.ps1`、`windows-migration.ps1` 和 `windows-update-acceptance.ps1` 在脚本开头设置它，子进程和启动器拉起的 App 都继承；验收脚本指向本机的测试 feed 服务。`windows-identity-retire.ps1` 另在 hosts 里挡住 `downloads.metask-ai.com`（在取得 0.3.7、0.3.8 安装包之后），并要求正式版构建首次启动后的日志出现 `update.state` 的 `state=error`、`error=network`；出现 `up_to_date`、`available` 或校验类错误即失败，说明请求到达了真实的 feed。`scripts/ci-feed-isolation.test.mjs` 钉住这些。
 - **Windows 实机：** 在终端里设好变量，再从同一个终端启动 `<安装目录>\metawork.exe`。
 - **macOS 实机：** 不要用 `open`，LaunchServices 不带终端的环境变量；设好变量后直接运行 `/Applications/MetaWork.app/Contents/MacOS/metawork`。
 - 实机上不用 hosts 封锁：下载主机同时托管 Office Python 组件，整站挡掉会让组件检查也失败。

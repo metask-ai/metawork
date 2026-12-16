@@ -125,6 +125,64 @@ export function requireReleaseUpdateKeys(config, purpose) {
     );
 }
 
+// An acceptance build (--update-test-key) trusts one test key instead of
+// app.zon's and names what it builds *-updatetest; no release step
+// publishes such a file (sign-update.mjs sign refuses it).
+export const updateTestSuffix = "-updatetest";
+
+/** Whether `fileName` is an acceptance build's artifact. */
+export function isUpdateTestArtifact(fileName) {
+  return path.basename(fileName).includes(updateTestSuffix);
+}
+
+/** `fileName` with the acceptance suffix before its extension. */
+export function updateTestArtifactName(fileName) {
+  const extension = path.extname(fileName);
+  return `${fileName.slice(0, fileName.length - extension.length)}${updateTestSuffix}${extension}`;
+}
+
+/**
+ * Checks an acceptance build's key: a base64 Ed25519 public key that app.zon
+ * does not already trust, so a test build never shares a release key.
+ */
+export function requireUpdateTestKey(key, config) {
+  const bytes = Buffer.from(key ?? "", "base64");
+  if (
+    typeof key !== "string" ||
+    key.length !== 44 ||
+    bytes.length !== 32 ||
+    bytes.toString("base64") !== key
+  )
+    throw new Error("--update-test-key must be a base64 Ed25519 public key");
+  if (trustedUpdateKeys(config).includes(key))
+    throw new Error("--update-test-key must not be a key app.zon trusts");
+  return key;
+}
+
+/**
+ * app.zon with `key` as the only key `.updates` trusts: the same two lines
+ * build.zig replaces for the runner (withUpdateTestKey), for the packager.
+ */
+export function withUpdateTestKey(manifest, key) {
+  let result = manifest;
+  for (const [pattern, line] of [
+    [
+      /^        \.public_key = "[^"]*",(\r?)$/mu,
+      `        .public_key = "${key}",`,
+    ],
+    [
+      /^        \.public_keys = \.\{.*\},(\r?)$/mu,
+      "        .public_keys = .{},",
+    ],
+  ]) {
+    const global = new RegExp(pattern.source, "gmu");
+    if ((result.match(global) ?? []).length !== 1)
+      throw new Error("app.zon .updates needs exactly one line per key field");
+    result = result.replace(pattern, (_, cr) => `${line}${cr}`);
+  }
+  return result;
+}
+
 /** The release ZIP's name and download URL for a target and version. */
 export function releaseArchive(target, version, executableName) {
   const names = updateTargets[target];
