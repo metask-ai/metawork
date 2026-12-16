@@ -297,7 +297,8 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
             // answer here can never be a reply from before that loss.
             const answer = await client
               .fetchSnapshot({
-                taskId,
+                // Receipt identity is independent of the selected Task page.
+                taskId: null,
                 beforeRunId: null,
                 runLimit: 1,
                 management: "none",
@@ -320,14 +321,13 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
             )
               continue;
             const unexecuted = new Set(
-              operationIds.filter(
-                (operationId) =>
-                  !answer.receipts.some(
-                    (r) =>
-                      r.observed &&
-                      r.taskId === taskId &&
-                      r.operationId === operationId,
-                  ),
+              operationIds.filter((operationId) =>
+                answer.receipts.some(
+                  (r) =>
+                    !r.observed &&
+                    r.taskId === taskId &&
+                    r.operationId === operationId,
+                ),
               ),
             );
             if (unexecuted.size === 0) continue;
@@ -342,6 +342,13 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
             );
           }
           for (const taskId of ids) {
+            // A selected Task without a committed page is loading or isolated.
+            // Don't silently retry its detail through the history reader.
+            if (
+              activeTaskIdRef.current === taskId &&
+              request.snapshot.scope.taskId !== taskId
+            )
+              continue;
             const key = `${request.generation}:${request.snapshot.securityEpoch}:${request.snapshot.revision}`;
             if (queue.attempted.get(taskId) === key) continue;
             queue.attempted.set(taskId, key);
@@ -484,7 +491,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
       draftId: newTaskDraftId,
       generation: bridgeGenerationRef.current,
     };
-    void refreshSnapshot();
+    void refreshSnapshot().catch(() => undefined);
   }, [
     draftSubmissionSession?.targetTaskId,
     newTaskDraftActive,

@@ -48,6 +48,10 @@ Renderer 在读取开始时冻结本次 revision、消费者范围和目标 iden
 
 连接就绪的内部等待追随当前消费者范围，不因启动或恢复期间的正常切页而断开连接；显式页面刷新等待仍在范围被替换时拒绝。两者都必须由所属 generation 的真实合格读取完成，不能由旧范围完成或仅等待旧 Promise 冒充成功。
 
+已确认的连接在正常同步时，仅当本次范围、安全代次、revision、全局块与所选 Task 身份均通过校验，且解码器明确将错误归属到该 Task 的详情或历史内容，才可隔离该任务。整份响应及其缓存更新必须拒绝，原读取的等待者收到失败。连接暂停就绪，在同一串行队列另读一次 `taskId = null`、`beforeRunId = null` 的视图，保留其余范围和回执查询。该视图独立通过全部检查并提交后才恢复全局就绪，读取失败按全局故障处理。不得将旧详情拼入此次视图，或根据缺少详情推断命令结果。
+
+隔离期间，通知和回执更新沿用缩小的读取范围。只有显式重试或重新打开任务才重新请求其详情。切换任务、连接更替或安全代次失效时，原范围的在途结果不得生效。启动、全局恢复、范围或身份不符、全局数据错误及无法定位的合同错误仍按全局故障处理。
+
 连接层独占 readiness：新 generation 必须完成有效握手、真实首读与 ping，不能把等待旧 Promise 误判为同步成功；后续正常 pending 不撤销已确认的 readiness，最终命令 admission 仍属于 Host。新 event generation 建立时使旧 snapshot descriptor 失效；读取与 ACK、ping、定时及清理回调均须校验所属连接，旧异步结果不能影响新连接、复活 stopped 连接或清除合同故障。
 
 显式恢复先在现有 generation 内进行一轮有界同步；普通读取失败升级为一次连接重建与新首读、ping，不依赖错误字符串判断 Host 是否仍保有连接，不嵌套重建循环。断开或明确要求连接替换时直接重建；合同故障不按普通读取故障自动重试。普通刷新不隐式重建。保留 generation 的恢复不取消在途附件或重置审批观测，真正重建沿用 connection-bound authority 的撤销语义。恢复升级之间不发布中间终态故障；全部恢复失败才发布最终故障，合同故障仍及时呈现。
@@ -62,7 +66,7 @@ Renderer Bridge 使用独立合同身份 `metawork.renderer-bridge`，快速开�
 
 `connect` 是 product delivery 的 bootstrap 边界。Host 必须在合同身份与 revision 校验成功后才建立 `ProductDelivery` connection；既有 `requireWindow()` 门禁随后统一保护 Account、Task、event 和 snapshot 产品路径。协商前只允许显式列出的无状态 bootstrap/smoke 命令，不得读取或修改产品状态。合同不匹配返回 typed terminal bootstrap error，Renderer 不把它当作瞬时断线重试。
 
-Zig/TypeScript 的 identity、revision 和完整 command catalog 必须精确一致，`app.zon` allowlist 不得缺项或多项；Host serializer → TypeScript decoder 与 TypeScript bootstrap payload → Host decoder 必须有跨语言 fixture/行为测试。Renderer 内同一 wire enum 的 TypeScript type 与 runtime decoder 必须消费同一值目录，不能维护彼此独立的 union 与 allowlist；Host 新增产品 cause 时，serializer、Renderer 值目录、文案和跨语言 fixture 必须在同一变更中收齐。Renderer 始终 runtime decode Host payload；malformed payload 或 decoder/serializer contract mismatch 一律进入 fail-closed view-sync failure，不能猜测字段或静默降级。
+Zig/TypeScript 的 identity、revision 和完整 command catalog 必须精确一致，`app.zon` allowlist 不得缺项或多项；Host serializer → TypeScript decoder 与 TypeScript bootstrap payload → Host decoder 必须有跨语言 fixture/行为测试。Renderer 内同一 wire enum 的 TypeScript type 与 runtime decoder 必须消费同一值目录，不能维护彼此独立的 union 与 allowlist；Host 新增产品 cause 时，serializer、Renderer 值目录、文案和跨语言 fixture 必须在同一变更中收齐。Renderer 始终 runtime decode Host payload。malformed payload 或 decoder/serializer contract mismatch 一律拒绝整份响应，不能猜测字段或静默降级。除上述可隔离的任务详情错误外，合同故障均进入全局同步失败。
 
 采用结构派生的对象以发布 owner 的纯 Zig wire 类型与显式编码声明为唯一结构定义，实际 Host serializer 必须消费同一定义；Renderer 类型、字段集合、基础 decoder 与共享运输限制从中生成，禁止另行手写维护被接管的表达。Product 的投影类型不得反向依赖 Bridge；Bridge 运输描述符由 Bridge 发布。结构生成不接管脱敏、权限、对象关联或业务状态校验，也不得要求先物化完整 Snapshot 对象图或突破既有流式写入、同步借用与容量预算。不支持的编码必须在构建时明确失败。生成结果随源码提交，其新鲜度及跨语言验证由[验证规范](validation.md#标准入口)负责。
 

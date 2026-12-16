@@ -739,6 +739,9 @@ export const enUS = {
   "task.item": "Task {id}",
   "task.new": "New task",
   "task.open": "Open a task",
+  "task.load_failed":
+    "This task couldn’t load. Try again or open another task.",
+  "task.retry_load": "Reload task",
   "plugins.title": "Plugins",
   "plugins.subtitle": "Manage skills and connectors to extend your tasks.",
   "plugins.sections": "Plugin types",

@@ -658,6 +658,8 @@ export const zhCN: Record<MessageId, string> = {
   "task.item": "任务 {id}",
   "task.new": "新建任务",
   "task.open": "打开一个任务",
+  "task.load_failed": "无法加载此任务。你可以重试或打开其他任务。",
+  "task.retry_load": "重新加载任务",
   "plugins.title": "插件",
   "plugins.subtitle": "管理技能与连接器，扩展任务能力。",
   "plugins.sections": "插件类型",

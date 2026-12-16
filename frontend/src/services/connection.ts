@@ -10,6 +10,7 @@ import {
 import { BridgeClient } from "./client.ts";
 import {
   RendererBridgeContractError,
+  TaskDetailContractError,
   type RendererBridgeContractErrorCode,
 } from "../contracts/contract-error.ts";
 
@@ -25,8 +26,14 @@ export type AppConnectionCallbacks = {
   onStatus: (status: AppConnectionStatus) => void;
   onReady: (ready: boolean) => void;
   onViewSyncFailed: (failed: boolean) => void;
+  onTaskFailure?: (failure: TaskFailure | null) => void;
   onGeneration?: (generation: string) => void;
   onSecurityInvalidated?: (securityEpoch: string, generation: string) => void;
+};
+
+export type TaskFailure = {
+  taskId: string;
+  phase: "recovering" | "failed" | "retrying";
 };
 
 export type AppConnectionFailure =
@@ -83,6 +90,7 @@ type ConnectionReadState = {
   failures: number;
   fault: unknown;
   confirmed: boolean;
+  taskFailure: TaskFailure | null;
   timer: { id: number; retry: boolean } | null;
   waiters: Set<RefreshWaiter>;
 };
@@ -119,6 +127,11 @@ export class AppConnection {
     this.scope = cloneViewScope(scope);
     this.scopeGeneration++;
     if (!this.state) return Promise.resolve();
+    if (
+      this.state.taskFailure &&
+      this.scope.taskId !== this.state.taskFailure.taskId
+    )
+      this.setTaskFailure(this.state, null);
     if (pageChanged) {
       for (const waiter of this.state.waiters) {
         if (!waiter.scopeBound) continue;
@@ -162,6 +175,31 @@ export class AppConnection {
 
   retry(options: { replaceConnection?: boolean } = {}) {
     return this.recover(true, options.replaceConnection ?? false);
+  }
+
+  retryTask(taskId: string) {
+    const state = this.state;
+    if (
+      !state ||
+      !this.active(state) ||
+      this.recovery ||
+      state.taskFailure?.taskId !== taskId ||
+      state.taskFailure.phase !== "failed"
+    )
+      return;
+    // Fence a reduced read already in flight, keeping the same consumer scope.
+    this.scopeGeneration++;
+    this.setTaskFailure(state, { taskId, phase: "retrying" });
+    this.schedule(state);
+  }
+
+  private setTaskFailure(
+    state: ConnectionReadState,
+    failure: TaskFailure | null,
+  ) {
+    if (state.taskFailure === failure) return;
+    state.taskFailure = failure;
+    this.callbacks.onTaskFailure?.(failure);
   }
 
   // Command reconciliation waits for a fresh installed view of the current
@@ -218,21 +256,22 @@ export class AppConnection {
     );
   }
 
+  private invalidateSecurity(securityEpoch: string) {
+    this.securityEpoch = BigInt(securityEpoch);
+    const state = this.state;
+    if (!state) return;
+    state.latest = -1n;
+    this.callbacks.onReady(false);
+    this.setTaskFailure(state, null);
+    this.callbacks.onSecurityInvalidated?.(securityEpoch, state.generation);
+  }
+
   private notify(revision: string, securityEpoch: string) {
-    if (this.stopped || this.contractFault) return;
+    if (this.stopped) return;
     const epoch = BigInt(securityEpoch);
     if (epoch < this.securityEpoch) return;
-    if (epoch > this.securityEpoch) {
-      this.securityEpoch = epoch;
-      if (this.state) {
-        this.state.latest = -1n;
-        this.callbacks.onReady(false);
-        this.callbacks.onSecurityInvalidated?.(
-          String(epoch),
-          this.state.generation,
-        );
-      }
-    }
+    if (epoch > this.securityEpoch) this.invalidateSecurity(securityEpoch);
+    if (this.contractFault) return;
     const value = BigInt(revision);
     if (value > this.pendingRevision) this.pendingRevision = value;
     const state = this.state;
@@ -242,7 +281,12 @@ export class AppConnection {
   }
 
   private needsRead(state: ConnectionReadState) {
-    return state.waiters.size > 0 || state.requested > state.latest;
+    return (
+      state.waiters.size > 0 ||
+      state.requested > state.latest ||
+      state.taskFailure?.phase === "recovering" ||
+      state.taskFailure?.phase === "retrying"
+    );
   }
 
   private schedule(state: ConnectionReadState, delay = 0, retry = false) {
@@ -280,10 +324,19 @@ export class AppConnection {
     const scopeGeneration = this.scopeGeneration;
     const securityAtStart = this.securityEpoch;
     const scope = cloneViewScope(this.scope);
+    const failure = state.taskFailure;
+    if (failure && failure.phase !== "retrying") {
+      scope.taskId = null;
+      scope.beforeRunId = null;
+    }
     const attempt = ++state.attempt;
     try {
       const next = await this.client.fetchSnapshot(scope);
-      if (!this.active(state) || scopeGeneration !== this.scopeGeneration)
+      if (
+        !this.active(state) ||
+        scopeGeneration !== this.scopeGeneration ||
+        (state.confirmed && securityAtStart !== this.securityEpoch)
+      )
         return;
       {
         const epoch = BigInt(next.securityEpoch);
@@ -305,6 +358,9 @@ export class AppConnection {
       this.callbacks.onSnapshot(next, state.generation);
       if (!this.active(state) || scopeGeneration !== this.scopeGeneration)
         return;
+      if (failure?.phase === "recovering")
+        this.setTaskFailure(state, { taskId: failure.taskId, phase: "failed" });
+      else if (failure?.phase === "retrying") this.setTaskFailure(state, null);
       for (const waiter of state.waiters) {
         if (waiter.afterAttempt < attempt) {
           state.waiters.delete(waiter);
@@ -323,11 +379,41 @@ export class AppConnection {
       )
         return;
       this.callbacks.onReady(false);
+      // A newer security epoch revokes the old view even if Task decoding
+      // failed. It cannot establish readiness or authorize a reduced read.
+      if (
+        error instanceof TaskDetailContractError &&
+        BigInt(error.securityEpoch) > securityAtStart
+      )
+        this.invalidateSecurity(error.securityEpoch);
+      if (
+        error instanceof TaskDetailContractError &&
+        state.confirmed &&
+        !this.recovery &&
+        scope.taskId === error.taskId &&
+        BigInt(error.securityEpoch) === securityAtStart &&
+        BigInt(error.revision) >= state.latest &&
+        BigInt(error.revision) >= target
+      ) {
+        // No part of this read committed. A fresh global read must stand on
+        // its own and cannot acknowledge waiters for the rejected scope.
+        if (BigInt(error.revision) > state.requested)
+          state.requested = BigInt(error.revision);
+        this.rejectWaiters(state, error);
+        this.setTaskFailure(state, {
+          taskId: error.taskId,
+          phase: "recovering",
+        });
+        return;
+      }
       if (error instanceof RendererBridgeContractError) {
         this.failContract("snapshot", error);
         return;
       }
-      const delay = retryDelays[state.failures++];
+      const delay =
+        failure?.phase === "recovering"
+          ? undefined
+          : retryDelays[state.failures++];
       if (delay === undefined) {
         state.fault = error;
         this.rejectWaiters(state, error);
@@ -409,6 +495,7 @@ export class AppConnection {
         failures: 0,
         fault: null,
         confirmed: false,
+        taskFailure: null,
         timer: null,
         waiters: new Set(),
       };
@@ -486,6 +573,7 @@ export class AppConnection {
     if (!state) return;
     this.state = null;
     this.pendingRevision = 0n;
+    this.setTaskFailure(state, null);
     this.rejectWaiters(state, error);
     this.callbacks.onGeneration?.("0");
     this.callbacks.onReady(false);
