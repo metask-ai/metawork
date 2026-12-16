@@ -11,7 +11,6 @@ import { RendererBridgeContractError } from "../../contracts/contract-error.ts";
 import {
   initialViewScope,
   cloneViewScope,
-  sameViewScope,
   type ViewScope,
   type AppSnapshot,
 } from "../../contracts/contracts.ts";
@@ -173,9 +172,7 @@ export async function fetchAppSnapshot(
   }
   try {
     const candidate = cache.materialize(parsed, requested, captured);
-    const next = decodeAppSnapshot(candidate.wire);
-    if (!sameViewScope(next.scope, requested))
-      invalidSnapshot("Product view scope mismatch");
+    const next = decodeAppSnapshot(candidate.wire, requested);
     candidate.install(next);
     return next;
   } catch (error) {

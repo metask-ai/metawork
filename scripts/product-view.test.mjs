@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { processToolKinds } from "../frontend/src/contracts/contracts.ts";
+import { TaskDetailContractError } from "../frontend/src/contracts/contract-error.ts";
 import {
   processToolsFixture,
   withToolSummary,
@@ -258,6 +259,12 @@ test("a history page Run keeps completed MCP groups and must carry its manifest 
   const decoded = decodeAppSnapshot(view).historyPage.runs[0];
   assert.equal(decoded.submittedAtUnixMs, "1700000000000");
   assert.deepEqual(decoded.process.segments, older.process.segments);
+  const corrupt = structuredClone(view);
+  corrupt.historyPage.runs[0].process.segments[0].tools = { future_tool: 2 };
+  assert.throws(
+    () => decodeAppSnapshot(corrupt, view.scope),
+    TaskDetailContractError,
+  );
   view.taskPage.runManifest[0].submittedAtUnixMs = "1700000000009";
   assert.throws(() => decodeAppSnapshot(view), /history Run manifest mismatch/);
 });

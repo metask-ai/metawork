@@ -40,7 +40,9 @@ import {
   decodeScheduledTasksPermissionPresentation,
   decodeScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
+import { TaskDetailContractError } from "./contract-error.ts";
 import {
+  WireDecodeError,
   exactKeys,
   fail,
   record,
@@ -59,6 +61,7 @@ import {
 } from "./wire-codec.ts";
 import {
   viewBlockNames,
+  sameViewScope,
   type ViewVersions,
   compactPhases,
 } from "./contracts.ts";
@@ -6850,7 +6853,23 @@ export function decodeInboxCommandResult(value: unknown) {
     ] as const),
   };
 }
-export function decodeAppSnapshot(value: unknown): AppSnapshot {
+function checkRunPageIdentity(
+  value: unknown,
+  path: string,
+  expected: RunManifest[],
+) {
+  if (
+    !Array.isArray(value) ||
+    value.length !== expected.length ||
+    value.some((run, i) => record(run, `${path}[${i}]`).id !== expected[i]!.id)
+  )
+    fail(path, "missing or unexpected Run page");
+}
+
+export function decodeAppSnapshot(
+  value: unknown,
+  requested?: ViewScope,
+): AppSnapshot {
   const view = object(value, "$", [
     "revision",
     "securityEpoch",
@@ -6873,6 +6892,8 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
   )
     fail("$.reusedBlocks", "blocks must be materialized before decode");
   const scope = decodeViewScope(view.scope, "$.scope");
+  if (requested && !sameViewScope(scope, requested))
+    fail("$.scope", "Product view scope mismatch");
   const revision = wireId(view.revision, "$.revision");
   const securityEpoch = positiveU64WireId(
     view.securityEpoch,
@@ -7316,125 +7337,6 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     "$.taskIndex",
     decodeTaskSummary,
   );
-  let taskPage: AppSnapshot["taskPage"] = null;
-  if (view.taskPage !== null) {
-    const page = object(view.taskPage, "$.taskPage", [
-      "beforeRunId",
-      "nextBeforeRunId",
-      "runManifest",
-      "task",
-      "officeRequest",
-    ]);
-    const beforeRunId =
-      page.beforeRunId === null
-        ? null
-        : positiveWireId(page.beforeRunId, "$.taskPage.beforeRunId");
-    const nextBeforeRunId =
-      page.nextBeforeRunId === null
-        ? null
-        : positiveWireId(page.nextBeforeRunId, "$.taskPage.nextBeforeRunId");
-    const runManifest = arrayValue(
-      page.runManifest,
-      "$.taskPage.runManifest",
-      decodeRunManifest,
-    );
-    if (new Set(runManifest.map((run) => run.id)).size !== runManifest.length)
-      fail("$.taskPage.runManifest", "duplicate Run identity");
-    for (let i = 1; i < runManifest.length; i++)
-      if (BigInt(runManifest[i - 1]!.id) >= BigInt(runManifest[i]!.id))
-        fail("$.taskPage.runManifest", "invalid Run order");
-    const task = decodeTask(page.task, "$.taskPage.task", runManifest);
-    if (task.id !== scope.taskId || beforeRunId !== null)
-      fail("$.taskPage", "page identity mismatch");
-    const expectedRuns = runManifest.slice(-scope.runLimit);
-    if (
-      task.runs.length !== expectedRuns.length ||
-      task.runs.some((run, index) => run.id !== expectedRuns[index]!.id) ||
-      nextBeforeRunId !==
-        (runManifest.length > scope.runLimit ? expectedRuns[0]!.id : null)
-    )
-      fail("$.taskPage", "missing or unexpected current Run page");
-    if (
-      task.runs.length > scope.runLimit ||
-      task.runs.some(
-        (run) => beforeRunId !== null && BigInt(run.id) >= BigInt(beforeRunId),
-      )
-    )
-      fail("$.taskPage", "invalid page bounds");
-    if (
-      nextBeforeRunId !== null &&
-      (task.runs[0]?.id !== nextBeforeRunId ||
-        !runManifest.some((run) => BigInt(run.id) < BigInt(nextBeforeRunId)))
-    )
-      fail("$.taskPage", "invalid next cursor");
-    const officeRequest =
-      page.officeRequest === null
-        ? null
-        : decodeOfficeRequest(page.officeRequest, "$.taskPage.officeRequest");
-    // The card's Run is the Task's latest.
-    if (officeRequest && runManifest.at(-1)?.id !== officeRequest.runId)
-      fail("$.taskPage.officeRequest", "not the Task's latest Run");
-    taskPage = {
-      beforeRunId,
-      nextBeforeRunId,
-      runManifest,
-      task,
-      officeRequest,
-    };
-  }
-  if (scope.taskId === null && taskPage !== null)
-    fail("$.taskPage", "unsolicited Task page");
-  let historyPage: AppSnapshot["historyPage"] = null;
-  if (view.historyPage !== null) {
-    if (!taskPage || scope.beforeRunId === null)
-      fail("$.historyPage", "unsolicited history page");
-    const page = object(view.historyPage, "$.historyPage", [
-      "beforeRunId",
-      "nextBeforeRunId",
-      "runs",
-    ]);
-    const beforeRunId = positiveWireId(
-      page.beforeRunId,
-      "$.historyPage.beforeRunId",
-    );
-    const nextBeforeRunId =
-      page.nextBeforeRunId === null
-        ? null
-        : positiveWireId(page.nextBeforeRunId, "$.historyPage.nextBeforeRunId");
-    if (
-      beforeRunId !== scope.beforeRunId ||
-      !taskPage.runManifest.some((run) => run.id === beforeRunId)
-    )
-      fail("$.historyPage", "history cursor association mismatch");
-    const runs = arrayValue(page.runs, "$.historyPage.runs", decodeRun);
-    const eligible = taskPage.runManifest.filter(
-      (run) => BigInt(run.id) < BigInt(beforeRunId),
-    );
-    const expected = eligible.slice(-scope.runLimit);
-    if (
-      runs.length !== expected.length ||
-      runs.some(
-        (run, index) =>
-          run.id !== expected[index]!.id ||
-          run.phase !== expected[index]!.phase ||
-          run.permissionProfile !== expected[index]!.permissionProfile ||
-          run.permissionInteraction !==
-            expected[index]!.permissionInteraction ||
-          run.submittedAtUnixMs !== expected[index]!.submittedAtUnixMs ||
-          JSON.stringify(run.terminal) !==
-            JSON.stringify(expected[index]!.terminal),
-      )
-    )
-      fail("$.historyPage", "history Run manifest mismatch");
-    if (
-      nextBeforeRunId !== (eligible.length > runs.length ? runs[0]!.id : null)
-    )
-      fail("$.historyPage", "invalid history continuation");
-    historyPage = { beforeRunId, nextBeforeRunId, runs };
-  }
-  if (scope.beforeRunId !== null && taskPage !== null && historyPage === null)
-    fail("$.historyPage", "missing requested history page");
-  const tasks = taskPage === null ? [] : [taskPage.task];
   const receipts = arrayValue(view.receipts, "$.receipts", (value, path) => {
     const item = object(value, path, ["taskId", "operationId", "observed"]);
     return {
@@ -7522,28 +7424,6 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
             fail("$.searchIndex", "invalid search page");
           return { stale, results, nextCursor };
         })();
-  const summary = taskIndex.find((task) => task.id === scope.taskId);
-  if ((summary !== undefined) !== (taskPage !== null))
-    fail("$.taskPage", "Task presence disagrees with index");
-  if (summary && taskPage) {
-    for (const key of [
-      "id",
-      "recentOrder",
-      "title",
-      "workspaceId",
-      "projectId",
-      "archived",
-      "lifecycle",
-      "deletionStatus",
-      "signal",
-      "currentRunPhase",
-      "permissionReviewState",
-      "unreadCompletionRunId",
-      "activeOperation",
-    ] as const)
-      if (JSON.stringify(summary[key]) !== JSON.stringify(taskPage.task[key]))
-        fail("$.taskPage", "Task header disagrees with index");
-  }
   const skillManagement =
     scope.management === "skills"
       ? decodeSkillManagementSummary(management.value, "$.management.value")
@@ -7608,6 +7488,186 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
       scheduledTasks.length
   )
     fail("$.scheduledTasks", "scheduled Task identities must be unique");
+  for (const workspace of workspaces) {
+    const taskCount = taskIndex.filter(
+      (task) => task.workspaceId === workspace.id,
+    ).length;
+    if (workspace.kind === "automatic" && taskCount !== 1)
+      fail(
+        "$.workspaces",
+        "automatic Workspace must belong to exactly one Task",
+      );
+  }
+  const context = {
+    account: decodeAccount(root.account, "$.account"),
+    inbox: decodeInboxView(root.inbox),
+    models: decodeModels(root.models, "$.models"),
+    newTaskAdmission: decodeNewTaskAdmission(
+      root.newTaskAdmission,
+      "$.newTaskAdmission",
+    ),
+    metaskStopTargets,
+    mcpInstallation: decodeMcpInstallation(
+      root.mcpInstallation,
+      "$.context.mcpInstallation",
+    ),
+    officeComponent: decodeOfficeComponent(
+      root.officeComponent,
+      "$.context.officeComponent",
+    ),
+  };
+  const summary = taskIndex.find((task) => task.id === scope.taskId);
+  if ((summary !== undefined) !== (view.taskPage !== null))
+    fail("$.taskPage", "Task presence disagrees with index");
+  // Never turn a bad envelope, global block or unbound page into a Task fault.
+  // The caller still rejects the entire candidate, including its receipts.
+  function taskContent<T>(decode: () => T): T {
+    try {
+      return decode();
+    } catch (error) {
+      if (!(error instanceof WireDecodeError) || !summary) throw error;
+      throw new TaskDetailContractError(
+        summary.id,
+        securityEpoch,
+        revision,
+        error.message,
+      );
+    }
+  }
+  let taskPage: AppSnapshot["taskPage"] = null;
+  if (summary) {
+    const page = object(view.taskPage, "$.taskPage", [
+      "beforeRunId",
+      "nextBeforeRunId",
+      "runManifest",
+      "task",
+      "officeRequest",
+    ]);
+    const beforeRunId =
+      page.beforeRunId === null
+        ? null
+        : positiveWireId(page.beforeRunId, "$.taskPage.beforeRunId");
+    const nextBeforeRunId =
+      page.nextBeforeRunId === null
+        ? null
+        : positiveWireId(page.nextBeforeRunId, "$.taskPage.nextBeforeRunId");
+    const runManifest = arrayValue(
+      page.runManifest,
+      "$.taskPage.runManifest",
+      decodeRunManifest,
+    );
+    if (new Set(runManifest.map((run) => run.id)).size !== runManifest.length)
+      fail("$.taskPage.runManifest", "duplicate Run identity");
+    for (let i = 1; i < runManifest.length; i++)
+      if (BigInt(runManifest[i - 1]!.id) >= BigInt(runManifest[i]!.id))
+        fail("$.taskPage.runManifest", "invalid Run order");
+    const header = record(page.task, "$.taskPage.task");
+    if (header.id !== scope.taskId || beforeRunId !== null)
+      fail("$.taskPage", "page identity mismatch");
+    const expectedRuns = runManifest.slice(-scope.runLimit);
+    checkRunPageIdentity(header.runs, "$.taskPage.task.runs", expectedRuns);
+    if (
+      nextBeforeRunId !==
+      (runManifest.length > scope.runLimit ? expectedRuns[0]!.id : null)
+    )
+      fail("$.taskPage", "invalid next cursor");
+    const operation =
+      header.activeOperation === null
+        ? null
+        : record(header.activeOperation, "$.taskPage.task.activeOperation");
+    const headerMatches =
+      (
+        [
+          "recentOrder",
+          "title",
+          "workspaceId",
+          "projectId",
+          "archived",
+          "lifecycle",
+          "deletionStatus",
+          "signal",
+          "currentRunPhase",
+          "permissionReviewState",
+          "unreadCompletionRunId",
+        ] as const
+      ).every((key) => summary[key] === header[key]) &&
+      summary.activeOperation?.id === operation?.id &&
+      summary.activeOperation?.kind === operation?.kind;
+    // Preserve the decoder's specific diagnostic for malformed headers, but
+    // never attribute a disagreement with the index to Task content alone.
+    const decode = () => decodeTask(page.task, "$.taskPage.task", runManifest);
+    const task = headerMatches ? taskContent(decode) : decode();
+    if (!headerMatches) fail("$.taskPage", "Task header disagrees with index");
+    const officeRequest =
+      page.officeRequest === null
+        ? null
+        : taskContent(() =>
+            decodeOfficeRequest(page.officeRequest, "$.taskPage.officeRequest"),
+          );
+    // The card's Run is the Task's latest.
+    if (officeRequest && runManifest.at(-1)?.id !== officeRequest.runId)
+      fail("$.taskPage.officeRequest", "not the Task's latest Run");
+    taskPage = {
+      beforeRunId,
+      nextBeforeRunId,
+      runManifest,
+      task,
+      officeRequest,
+    };
+  }
+  let historyPage: AppSnapshot["historyPage"] = null;
+  if (view.historyPage !== null) {
+    if (!taskPage || scope.beforeRunId === null)
+      fail("$.historyPage", "unsolicited history page");
+    const page = object(view.historyPage, "$.historyPage", [
+      "beforeRunId",
+      "nextBeforeRunId",
+      "runs",
+    ]);
+    const beforeRunId = positiveWireId(
+      page.beforeRunId,
+      "$.historyPage.beforeRunId",
+    );
+    const nextBeforeRunId =
+      page.nextBeforeRunId === null
+        ? null
+        : positiveWireId(page.nextBeforeRunId, "$.historyPage.nextBeforeRunId");
+    if (
+      beforeRunId !== scope.beforeRunId ||
+      !taskPage.runManifest.some((run) => run.id === beforeRunId)
+    )
+      fail("$.historyPage", "history cursor association mismatch");
+    const eligible = taskPage.runManifest.filter(
+      (run) => BigInt(run.id) < BigInt(beforeRunId),
+    );
+    const expected = eligible.slice(-scope.runLimit);
+    checkRunPageIdentity(page.runs, "$.historyPage.runs", expected);
+    if (
+      nextBeforeRunId !==
+      (eligible.length > expected.length ? expected[0]!.id : null)
+    )
+      fail("$.historyPage", "invalid history continuation");
+    const runs = taskContent(() =>
+      arrayValue(page.runs, "$.historyPage.runs", decodeRun),
+    );
+    if (
+      runs.some(
+        (run, index) =>
+          run.phase !== expected[index]!.phase ||
+          run.permissionProfile !== expected[index]!.permissionProfile ||
+          run.permissionInteraction !==
+            expected[index]!.permissionInteraction ||
+          run.submittedAtUnixMs !== expected[index]!.submittedAtUnixMs ||
+          JSON.stringify(run.terminal) !==
+            JSON.stringify(expected[index]!.terminal),
+      )
+    )
+      fail("$.historyPage", "history Run manifest mismatch");
+    historyPage = { beforeRunId, nextBeforeRunId, runs };
+  }
+  if (scope.beforeRunId !== null && taskPage !== null && historyPage === null)
+    fail("$.historyPage", "missing requested history page");
+  const tasks = taskPage === null ? [] : [taskPage.task];
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
   if (scheduledTasks)
     for (const schedule of scheduledTasks) {
@@ -7626,16 +7686,6 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
           );
       }
     }
-  for (const workspace of workspaces) {
-    const taskCount = taskIndex.filter(
-      (task) => task.workspaceId === workspace.id,
-    ).length;
-    if (workspace.kind === "automatic" && taskCount !== 1)
-      fail(
-        "$.workspaces",
-        "automatic Workspace must belong to exactly one Task",
-      );
-  }
   return {
     revision,
     blockVersions,
@@ -7650,22 +7700,7 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     automaticWorkspaceRoot,
     capabilities,
     permissions,
-    account: decodeAccount(root.account, "$.account"),
-    inbox: decodeInboxView(root.inbox),
-    models: decodeModels(root.models, "$.models"),
-    newTaskAdmission: decodeNewTaskAdmission(
-      root.newTaskAdmission,
-      "$.newTaskAdmission",
-    ),
-    metaskStopTargets,
-    mcpInstallation: decodeMcpInstallation(
-      root.mcpInstallation,
-      "$.context.mcpInstallation",
-    ),
-    officeComponent: decodeOfficeComponent(
-      root.officeComponent,
-      "$.context.officeComponent",
-    ),
+    ...context,
     skillManagement,
     mcp,
     workspaces,

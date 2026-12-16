@@ -5,7 +5,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { fetchAppSnapshot } from "../frontend/src/services/snapshot/snapshot-client.ts";
-import { RendererBridgeContractError } from "../frontend/src/contracts/contract-error.ts";
+import {
+  RendererBridgeContractError,
+  TaskDetailContractError,
+} from "../frontend/src/contracts/contract-error.ts";
+import { ViewCache } from "../frontend/src/services/snapshot/view-cache.ts";
+import { processToolsFixture } from "./test-support/run-tools-fixture.mjs";
 
 const snapshotCommand = "metawork.app.snapshot";
 const chunkCommand = "metawork.app.snapshot.chunk";
@@ -44,6 +49,72 @@ test("App snapshots are assembled from identity-checked chunks", async () => {
     await fetchAppSnapshot(invoke, expected.scope),
     decodeAppSnapshot(expected),
   );
+});
+
+test("only bound Task content errors are local and no block from the rejected view enters the cache", async () => {
+  const wire = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/product-view.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const scope = structuredClone(wire.scope);
+  const cache = new ViewCache();
+  const known = cache.capture(scope).known;
+  wire.taskPage.task.runs[0].process.segments = [
+    { ...processToolsFixture.segment, tools: { future_tool: 2 } },
+  ];
+  const read = (value) => {
+    const source = Buffer.from(JSON.stringify(value));
+    return fetchAppSnapshot(
+      async (command) =>
+        command === snapshotCommand
+          ? { snapshotId: "1", bytes: source.length, chunkBytes: source.length }
+          : {
+              snapshotId: "1",
+              offset: 0,
+              bytes: source.length,
+              data: encoded(source),
+            },
+      scope,
+      cache,
+    );
+  };
+  await assert.rejects(
+    read(wire),
+    (error) =>
+      error instanceof TaskDetailContractError &&
+      error.taskId === scope.taskId &&
+      error.revision === wire.revision &&
+      error.securityEpoch === wire.securityEpoch &&
+      !error.message.includes("future_tool"),
+  );
+  for (const mutate of [
+    (v) => v.scope.runLimit++,
+    (v) => (v.taskPage.task.id = "999"),
+    (v) => (v.taskPage.task.runs[0].id = "999"),
+    (v) => (v.taskPage.nextBeforeRunId = "999"),
+    (v) => (v.taskPage.task.title = "mismatched"),
+    (v) => v.taskIndex.push(v.taskIndex[0]),
+    (v) => (v.context.account = null),
+    (v) =>
+      (v.receipts = [
+        { taskId: "3", operationId: "unrequested", observed: true },
+      ]),
+  ]) {
+    const candidate = structuredClone(wire);
+    mutate(candidate);
+    await assert.rejects(
+      read(candidate),
+      (error) =>
+        error instanceof RendererBridgeContractError &&
+        !(error instanceof TaskDetailContractError),
+    );
+  }
+  assert.deepEqual(cache.capture(scope).known, known);
 });
 
 test("App snapshot assembly rejects a stale chunk", async () => {
