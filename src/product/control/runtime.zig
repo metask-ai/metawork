@@ -2848,10 +2848,8 @@ pub const Runtime = struct {
         const execution_generation = self.nextExecutionGeneration(
             self.executionGeneration(),
         ) catch return .{ .rejected = .local_resource_exhausted };
-        var candidate = self.custom_providers.resolveProbeCandidate(command) catch |err| {
-            self.custom_providers.recordTestStartRefused(err);
+        var candidate = self.custom_providers.resolveProbeCandidate(command) catch
             return .{ .rejected = .test_unavailable };
-        };
         defer candidate.deinit();
         var execution = candidate.intoConfig(execution_generation) catch |err| {
             self.custom_providers.recordTestStartRefused(err);

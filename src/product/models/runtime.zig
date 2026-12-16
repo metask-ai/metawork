@@ -1557,14 +1557,20 @@ pub const Runtime = struct {
         });
     }
 
-    /// A test that could not start because its model could not be resolved
-    /// or configured. A Provider or model gone, a generation that moved on
-    /// and a key not entered are the state the person sees, not failures.
+    /// A test that could not start because its key could not be read or its
+    /// request could not be configured.
     pub fn recordTestStartRefused(self: *const Runtime, err: anyerror) void {
         const origin: log.Origin = switch (err) {
-            error.ProviderNotFound, error.ModelNotFound, error.GenerationMismatch, error.CredentialNotFound => return,
+            // The vault holds no key for a Provider that says it has one,
+            // which resolveModel takes for a missing credential, or the
+            // model now serves another dialect: state, not a failure.
+            error.CredentialNotFound, error.ProtocolChanged => return,
+            // A key stored empty or unusable as a header, a request that
+            // cannot be configured, or no memory.
+            error.InvalidProvider, error.InvalidExecutionConfig, error.OutOfMemory => .internal,
             error.CredentialStoreUnavailable => .environment,
-            else => .internal,
+            // Every other refusal is the credential vault's own.
+            else => log.storageFailureOrigin(err),
         };
         const sink = self.log_sink orelse return;
         sink.record(.warn, .@"models.operation_failed", .{
@@ -1892,9 +1898,14 @@ pub const Runtime = struct {
         command: contract.CustomModelTestCommand,
     ) !contract.OwnedSourceCandidate {
         self.assertMainThread();
-        return self.resolveBindingCandidate(
-            try self.registry.probeBinding(command),
-        );
+        // The Provider, its generations, whether it is enabled and its key
+        // ready, and its model are the state the person sees: a test they
+        // refuse is no failure.
+        const binding = try self.registry.probeBinding(command);
+        return self.resolveBindingCandidate(binding) catch |err| {
+            self.recordTestStartRefused(err);
+            return err;
+        };
     }
 
     /// Produces a complete owned execution candidate for an explicit model.
@@ -2930,10 +2941,33 @@ test "a custom model test that failed is recorded once with what the Provider an
         .transport = "connect",
         .origin = "environment",
     });
-    // A test refused before it started: a Provider gone is the state the
-    // person sees; a credential store that cannot be read is recorded.
-    runtime.recordTestStartRefused(error.ProviderNotFound);
-    runtime.recordTestStartRefused(error.CredentialStoreUnavailable);
+    // A test refused before it started. A stale command, a key the vault
+    // no longer holds and a Provider whose key is then marked missing are
+    // the state the person sees; a credential store that cannot be read is
+    // recorded.
+    const Probe = struct {
+        fn command(models: *Runtime, model: contract.ModelRef) contract.CustomModelTestCommand {
+            const now = models.views()[0];
+            return .{
+                .model = model,
+                .expected_provider_revision = now.provider_revision,
+                .expected_source_generation = now.source_generation,
+                .expected_catalog_generation = now.catalog_generation,
+            };
+        }
+    };
+    var stale = Probe.command(&runtime, target);
+    stale.expected_provider_revision +%= 1;
+    try std.testing.expectError(error.GenerationMismatch, runtime.resolveProbeCandidate(stale));
+    const vault_port = runtime.credential_vault;
+    runtime.credential_vault = null;
+    try std.testing.expectError(error.CredentialStoreUnavailable, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
+    runtime.credential_vault = vault_port;
+    vault.present = false;
+    try std.testing.expectError(error.CredentialNotFound, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
+    const now = runtime.views()[0];
+    try std.testing.expect((try runtime.resolveModel(target, now.source_generation, now.catalog_generation)) == null);
+    try std.testing.expectError(error.InvalidProvider, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
     try std.testing.expectEqual(@as(usize, 3), records.count);
     try records.expect(2, .@"models.operation_failed", .warn, .{
         .operation = "test_model",
