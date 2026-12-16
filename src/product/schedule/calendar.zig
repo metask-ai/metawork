@@ -229,6 +229,75 @@ pub fn nextLocalTime(zone: Zone, minute: u16, frequency: Frequency, days: u32, n
     return null;
 }
 
+/// A local date, time of day and the zone's UTC offset at one instant.
+pub const LocalParts = struct {
+    year: u16,
+    month: u8,
+    day: u8,
+    minute: u16,
+    offset_seconds: i32,
+};
+
+pub fn daysInMonth(year: u16, month: u8) u8 {
+    return switch (month) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        2 => if ((year % 4 == 0 and year % 100 != 0) or year % 400 == 0) 29 else 28,
+        else => 0,
+    };
+}
+
+/// The instant a local date and time of day name in `zone`. Null when the
+/// date does not exist, lies outside 1970 to 9999, or the clock skips that
+/// time there; a time the clock repeats is the earlier instant, as every
+/// rule here takes it.
+pub fn localInstant(zone: Zone, year: u16, month: u8, day: u8, minute: u16) ?u64 {
+    if (year < 1970 or year > 9999 or month == 0 or month > 12 or day == 0 or
+        day > daysInMonth(year, month) or minute >= 1440) return null;
+    const wall = daysFromCivil(year, month, day) * 86400 + @as(i64, minute) * 60;
+    const instant = resolveWall(zone, wall) orelse return null;
+    if (instant <= 0 or instant > max_timestamp) return null;
+    return @intCast(instant);
+}
+
+pub fn localParts(zone: Zone, instant: u64) LocalParts {
+    const clamped: i64 = @intCast(@min(instant, max_timestamp));
+    const offset = offsetAt(zone, clamped);
+    const wall = clamped + offset;
+    const date = civilFromDays(@divFloor(wall, 86400));
+    return .{
+        .year = date.year,
+        .month = date.month,
+        .day = date.day,
+        .minute = @intCast(@divFloor(@mod(wall, 86400), 60)),
+        .offset_seconds = @intCast(offset),
+    };
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn daysFromCivil(year: u16, month: u8, day: u8) i64 {
+    const y: i64 = @as(i64, year) - @intFromBool(month <= 2);
+    const era = @divFloor(y, 400);
+    const yoe = y - era * 400;
+    const m: i64 = month;
+    const doy = @divFloor(153 * (if (m > 2) m - 3 else m + 9) + 2, 5) + @as(i64, day) - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
+}
+
+fn civilFromDays(days: i64) struct { year: u16, month: u8, day: u8 } {
+    const z = days + 719468;
+    const era = @divFloor(z, 146097);
+    const doe = z - era * 146097;
+    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp = @divFloor(5 * doy + 2, 153);
+    const day = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const month = if (mp < 10) mp + 3 else mp - 9;
+    const year = yoe + era * 400 + @intFromBool(month <= 2);
+    return .{ .year = @intCast(year), .month = @intCast(month), .day = @intCast(day) };
+}
+
 fn wallDate(wall: i64) tempora.Date {
     return tempora.Date.unix_epoch.plus_days(@intCast(@divFloor(wall, 86400)));
 }

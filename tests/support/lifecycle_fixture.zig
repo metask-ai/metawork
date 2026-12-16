@@ -569,9 +569,9 @@ pub const FakeCore = struct {
     delivery_tool: ?wire.HostToolV1 = null,
     product_allowlist_seen: bool = false,
     last_allowed_tool_count: usize = 0,
-    last_allowed_tool_names: [17][32]u8 = [_][32]u8{.{0} ** 32} ** 17,
+    last_allowed_tool_names: [max_recorded_allowed_tools][32]u8 = [_][32]u8{.{0} ** 32} ** max_recorded_allowed_tools,
     last_restored_allowed_tool_count: usize = 0,
-    last_restored_allowed_tool_names: [17][32]u8 = [_][32]u8{.{0} ** 32} ** 17,
+    last_restored_allowed_tool_names: [max_recorded_allowed_tools][32]u8 = [_][32]u8{.{0} ** 32} ** max_recorded_allowed_tools,
     workspace_home_seen: bool = false,
     workspace_epoch_seen: bool = false,
     skill_session_bound: bool = false,
@@ -1187,10 +1187,13 @@ pub fn diagnostic(out: ?*wire.OwnedBytesV1) void {
     if (out) |value| value.* = .{ .ptr = @constCast(text.ptr), .len = text.len };
 }
 
+/// Room for the built-in and Host tools a Session offers, with some spare.
+const max_recorded_allowed_tools = 24;
+
 fn recordAllowedTools(
     host: *const wire.SessionHostConfigV1,
     count: *usize,
-    names: *[17][32]u8,
+    names: *[max_recorded_allowed_tools][32]u8,
 ) void {
     const allowed_count: usize = @intCast(host.allowed_tool_count);
     count.* = allowed_count;
@@ -1226,10 +1229,10 @@ pub fn runtimeCreate(
             return wire.STATUS_INVALID_ARGUMENT;
     } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 7) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 7) config.?.host_tools.?[1] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 8) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 8) config.?.host_tools.?[1] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 7 and
+        config.?.host_tool_count == 8 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1411,8 +1414,9 @@ pub fn sessionCreate(
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 17 and
+                host.allowed_tool_count == 18 and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadOfficeDependencies") and
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[17]) catch "", "ManageScheduledTasks") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[11]) catch "", "DeliverFile") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[12]) catch "", "ManageMcp") and

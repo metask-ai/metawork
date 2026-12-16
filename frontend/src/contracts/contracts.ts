@@ -1,3 +1,7 @@
+import type {
+  ScheduledTasksPermissionPresentation,
+  ScheduledTasksToolPresentation,
+} from "./scheduled-tasks-tool.ts";
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
@@ -582,7 +586,8 @@ export type ToolPresentation =
         bytes: string | null;
         content: string;
       } | null;
-    };
+    }
+  | ScheduledTasksToolPresentation;
 export type ToolView = {
   afterOutputCount: number | null;
   bash: {
@@ -636,6 +641,7 @@ export const processToolKinds = [
   "generate_video",
   "deliver_file",
   "skill",
+  "scheduled_tasks",
   "mcp",
   "other",
 ] as const;
@@ -1324,6 +1330,7 @@ export type PendingUi = {
   presentation:
     | { kind: "command"; command: string; description: string | null }
     | { kind: "read" | "write" | "edit" | "web_fetch"; target: string }
+    | ScheduledTasksPermissionPresentation
     | null;
   previousPolicy?: true;
   availableChoices: PermissionChoice[];

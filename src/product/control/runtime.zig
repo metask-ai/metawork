@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const office_component = @import("metawork_product_office_component");
 const office_handoff = @import("office_handoff.zig");
 const office_requests = @import("office_requests.zig");
+const scheduled_task_requests = @import("scheduled_task_requests.zig");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
@@ -944,6 +945,7 @@ pub const Configuration = struct {
     change_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
+    system_time_zone: SystemTimeZone = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// The history writer's readback backoff (history_writer.zig).
     history_readback_timer: history_writer.ReadbackTimer = .{},
@@ -1386,6 +1388,24 @@ fn productSkillPorts(
 }
 
 pub const ScheduleTimer = product_schedule.Timer;
+
+/// The system's IANA time zone name, which Application reads each time:
+/// a scheduled task made from a conversation without a zone uses it.
+pub const SystemTimeZone = struct {
+    context: ?*anyopaque = null,
+    read_fn: *const fn (?*anyopaque, []u8) ?[]const u8 = unknownSystemTimeZone,
+
+    fn unknownSystemTimeZone(_: ?*anyopaque, _: []u8) ?[]const u8 {
+        return null;
+    }
+
+    /// The zone, when the system names one in the pinned IANA set.
+    pub fn zone(self: SystemTimeZone) ?product_schedule.TimeZone {
+        var buffer: [128]u8 = undefined;
+        const name = self.read_fn(self.context, &buffer) orelse return null;
+        return std.meta.stringToEnum(product_schedule.TimeZone, name);
+    }
+};
 
 /// A one-shot wall-clock timer for unattended approval waits, armed at a
 /// unix time in milliseconds. Not the schedule's timer: a wait still ends
@@ -1857,6 +1877,9 @@ pub const Runtime = struct {
     /// Office requests Runs raised on LoadOfficeDependencies' thread, for
     /// the main thread to hand to their Tasks.
     office_handoff: office_handoff.Mailbox = .{},
+    /// Runs' ManageScheduledTasks calls, from their callbacks' threads to
+    /// the main thread (scheduled_task_requests.zig).
+    scheduled_task_requests: scheduled_task_requests.Mailbox,
     inbox: inbox.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
@@ -1885,6 +1908,7 @@ pub const Runtime = struct {
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
+    system_time_zone: SystemTimeZone = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -2211,6 +2235,8 @@ pub const Runtime = struct {
             .schedule = schedule,
             .skill = skill,
             .change_notifier = configuration.change_notifier,
+            .scheduled_task_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
+            .system_time_zone = configuration.system_time_zone,
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
@@ -4905,6 +4931,7 @@ pub const Runtime = struct {
     pub fn beginShutdown(self: *Runtime) void {
         if (self.mcp) |*runtime| runtime.closeInstallation(self.io);
         self.office_handoff.close(self.io);
+        self.scheduled_task_requests.close(self.io);
         self.inbox.stop();
         self.file_actions.stopAdmission();
         self.cancelSnapshot();
@@ -5728,6 +5755,9 @@ pub const Runtime = struct {
         self.markTerminalRunsBeforeEventDrain();
         self.drainAgentEventPass(&first_projection_error, &remaining, started);
         self.finalizeMarkedTerminalRunsAfterEventDrain();
+        // Runs' ManageScheduledTasks calls, answered through the entries the
+        // Scheduled Tasks page uses; their callbacks never wait for this.
+        scheduled_task_requests.serve(self);
         // Agent readiness is a Product lifecycle wake, not a Renderer wake.
         // Reconcile even when no Renderer is connected so background Runs can
         // request termination and Schedules can consume their terminal facts.
@@ -6734,6 +6764,7 @@ pub const Runtime = struct {
         if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.history_writer.cancelTimer();
         self.inbox.deinit();
+        self.scheduled_task_requests.deinit();
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
@@ -7813,6 +7844,7 @@ pub const Runtime = struct {
     pub fn taskRuntimeOperationEffects(self: *Runtime) task_runtime.OperationEffects {
         return .{
             .mcp_manage = if (self.mcp) |*runtime| runtime.manageInput(self.io) else null,
+            .schedule_tool = self.scheduled_task_requests.input(self.io),
             .run_clock = self.run_clock,
             .text = self.taskRuntimeTextProjection(),
             .release = self.taskRuntimeReleaseEffects(),
@@ -8786,7 +8818,7 @@ pub const Runtime = struct {
         return redacted;
     }
 
-    fn liveViewText(self: *const Runtime) view_read.Text {
+    pub fn liveViewText(self: *const Runtime) view_read.Text {
         return .{
             .allocator = self.allocator,
             .source = .{ .live = .{
@@ -14152,6 +14184,132 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     try std.testing.expectEqual(product_schedule.FailureReason.task_start_failed, resumed.occurrences()[0].reason.?);
     try std.testing.expect(!resumed.waiting_for_task_history);
     try std.testing.expectEqual(before_claim + 2, persistence.commits);
+}
+
+test "ManageScheduledTasks creates, lists, changes, pauses and deletes through the page's entries" {
+    const tool = scheduled_task_requests.tool;
+    var control = try testRuntime();
+    defer control.deinit();
+    var automatic_tmp = std.testing.tmpDir(.{});
+    defer automatic_tmp.cleanup();
+    var automatic_root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const automatic_root_len = try automatic_tmp.dir.realPath(std.testing.io, &automatic_root_storage);
+    var automatic_root = try product_workspace.AutomaticRoot.open(std.testing.io, std.testing.allocator, automatic_root_storage[0..automatic_root_len]);
+    defer automatic_root.deinit();
+    product_workspace.testing.installAutomaticRoot(&control.workspace, &automatic_root);
+    // 2026-12-16 13:46:40 in Shanghai.
+    var clock: TestScheduleClock = .{ .now = 1_797_400_000 };
+    const persistence_storage = try std.testing.allocator.alloc(u8, product_schedule.testing.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence: TestSchedulePersistence = .{ .storage = persistence_storage };
+    product_schedule.testing.configure(&control.schedule, clock.timer(), persistence.capability(), .ready);
+    defer product_schedule.testing.configure(&control.schedule, .{}, .{}, .unavailable);
+    const Zones = struct {
+        var name: ?[]const u8 = "Asia/Shanghai";
+        fn read(_: ?*anyopaque, buffer: []u8) ?[]const u8 {
+            const value = name orelse return null;
+            @memcpy(buffer[0..value.len], value);
+            return buffer[0..value.len];
+        }
+    };
+    control.system_time_zone = .{ .read_fn = Zones.read };
+    const binding = TestSupport.scheduledBinding(&control);
+    const run: task_runtime.Runtime.ScheduledTasksRun = .{
+        .interactive = true,
+        .stopping = false,
+        .cap = .auto_review,
+        .source_id = binding.model_ref.source_id,
+        .model_id = binding.model_ref.model_id,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Call = struct {
+        fn request(allocator: std.mem.Allocator, json: []const u8) !tool.Request {
+            var problem: tool.Problem = .malformed;
+            return (try tool.parse(allocator, json, &problem)).request;
+        }
+    };
+
+    const created = try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"News","instruction":"Summarize AI news.","schedule":{"kind":"daily","time":"09:00"}}
+    ));
+    const task = created.created;
+    try std.testing.expectEqual(tool.ApprovalMode.auto_review, task.approval_mode);
+    try std.testing.expectEqualStrings("Asia/Shanghai", task.timezone.?);
+    try std.testing.expectEqual(tool.LocalTime{ .date = .{ .year = 2026, .month = 12, .day = 17 }, .minute = 540, .offset_seconds = 8 * 3600 }, task.next_run.?);
+    try std.testing.expect(task.editable_here);
+    const stored = product_schedule.testing.item(&control.schedule, task.id).?;
+    try std.testing.expectEqual(@as(?u64, 1_797_469_200), stored.next_run_at_unix_seconds);
+    try std.testing.expectEqual(product_schedule.PermissionProfile.auto_review, control.schedule.itemView(task.id).?.permission_profile);
+
+    const listed = try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"));
+    try std.testing.expectEqual(@as(usize, 1), listed.listed.len);
+
+    const moved_json = try std.fmt.allocPrint(a, "{{\"action\":\"update\",\"id\":\"{d}\",\"revision\":\"{d}\",\"schedule\":{{\"kind\":\"daily\",\"time\":\"10:00\"}}}}", .{ task.id, task.revision });
+    var card: std.Io.Writer.Allocating = .init(a);
+    var facts: std.Io.Writer.Allocating = .init(a);
+    try scheduled_task_requests.writePlanPreview(&control, a, run, try Call.request(a, moved_json), &card.writer, &facts.writer);
+    try std.testing.expect(std.mem.indexOf(u8, card.written(), "\"action\":\"update\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card.written(), "\"after\":{\"schedule\":{\"kind\":\"daily\",\"time\":\"10:00\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, facts.written(), "It changes scheduled task #") != null);
+    try std.testing.expect(std.mem.indexOf(u8, facts.written(), "schedule from daily at 09:00 (Asia/Shanghai) to daily at 10:00 (Asia/Shanghai)") != null);
+    const moved = (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).updated;
+    try std.testing.expect(moved.changed.schedule and !moved.changed.title);
+    try std.testing.expectEqual(@as(?u16, 540), moved.before.schedule.?.minute);
+    try std.testing.expectEqual(@as(?u16, 600), moved.task.schedule.minute);
+    try std.testing.expectEqual(task.revision + 1, moved.task.revision);
+    try std.testing.expectEqual(@as(?u64, 1_797_472_800), product_schedule.testing.item(&control.schedule, task.id).?.next_run_at_unix_seconds);
+    // The same call again names a revision that is gone.
+    try std.testing.expectEqual(tool.Refusal.changed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).refused.reason);
+    try std.testing.expectEqual(tool.Refusal.not_found, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"delete\",\"id\":\"99\",\"revision\":\"1\"}"))).refused.reason);
+
+    // A plan wider than this conversation's mode: its content and resuming
+    // are refused, pausing and deleting are not.
+    const wide = try control.createScheduledTask(.{
+        .title = "Backups",
+        .model_selection = try TestSupport.scheduledSelection(&control, binding),
+        .approval_mode = .full_access,
+        .input = "Check backups",
+        .local_recurrence = .{ .timezone = .@"Asia/Shanghai", .minute = 120, .frequency = .daily, .days = 0 },
+    });
+    const wide_epoch = try control.scheduledTaskEpoch(wide);
+    const wide_listed = (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"))).listed;
+    try std.testing.expect(!wide_listed[1].editable_here);
+    const retitle = try std.fmt.allocPrint(a, "{{\"action\":\"update\",\"id\":\"{d}\",\"revision\":\"{d}\",\"title\":\"x\"}}", .{ wide, wide_epoch });
+    try std.testing.expectEqual(tool.Refusal.too_wide, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, retitle))).refused.reason);
+    const pause = try std.fmt.allocPrint(a, "{{\"action\":\"update\",\"id\":\"{d}\",\"revision\":\"{d}\",\"paused\":true}}", .{ wide, wide_epoch });
+    const paused = (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, pause))).updated;
+    try std.testing.expectEqual(tool.State.paused, paused.task.state);
+    const resume_json = try std.fmt.allocPrint(a, "{{\"action\":\"update\",\"id\":\"{d}\",\"revision\":\"{d}\",\"paused\":false}}", .{ wide, paused.task.revision });
+    try std.testing.expectEqual(tool.Refusal.too_wide, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, resume_json))).refused.reason);
+    const delete_json = try std.fmt.allocPrint(a, "{{\"action\":\"delete\",\"id\":\"{d}\",\"revision\":\"{d}\"}}", .{ wide, paused.task.revision });
+    try std.testing.expectEqualStrings("Backups", (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, delete_json))).deleted.title);
+    try std.testing.expect(control.schedule.itemView(wide) == null);
+
+    // Times that cannot be.
+    try std.testing.expectEqual(tool.Refusal.passed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"t","instruction":"i","schedule":{"kind":"once","date":"2026-12-16","time":"09:00"}}
+    ))).refused.reason);
+    try std.testing.expectEqual(tool.Refusal.no_such_time, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"t","instruction":"i","schedule":{"kind":"once","date":"2027-03-14","time":"02:30"},"timezone":"America/New_York"}
+    ))).refused.reason);
+    try std.testing.expectEqual(tool.Problem.timezone, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"t","instruction":"i","schedule":{"kind":"daily","time":"09:00"},"timezone":"Mars/Base"}
+    ))).invalid);
+    Zones.name = null;
+    defer Zones.name = "Asia/Shanghai";
+    try std.testing.expectEqual(tool.Refusal.timezone_unknown, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"t","instruction":"i","schedule":{"kind":"daily","time":"09:00"}}
+    ))).refused.reason);
+    // A conversation in manual mode makes a manual plan.
+    var manual_run = run;
+    manual_run.cap = .manual;
+    const manual = (try scheduled_task_requests.perform(&control, a, manual_run, try Call.request(a,
+        \\{"action":"create","title":"Report","instruction":"Write the report.","schedule":{"kind":"interval","everySeconds":7200},"timezone":"Asia/Shanghai"}
+    ))).created;
+    try std.testing.expectEqual(tool.ApprovalMode.manual, manual.approval_mode);
+    try std.testing.expectEqual(@as(u64, 7200), manual.schedule.every_seconds);
 }
 
 test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
@@ -26594,6 +26752,7 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
 test {
     _ = file_action;
     _ = control_limits;
+    _ = scheduled_task_requests;
     _ = @import("file_readers.zig");
     _ = office_handoff;
     _ = @import("ownership.zig");

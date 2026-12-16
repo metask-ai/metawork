@@ -611,6 +611,12 @@ pub const Adapter = struct {
             runtime.cancelTimer(scheduled_task_timer_id) catch {};
     }
 
+    /// The system's IANA time zone name, read each time it is asked for.
+    pub fn systemTimeZone(context: ?*anyopaque, buffer: []u8) ?[]const u8 {
+        const self: *Adapter = @ptrCast(@alignCast(context.?));
+        return @import("system_time_zone.zig").read(self.io, buffer);
+    }
+
     /// Arms the unattended approval wait timer at a unix time in
     /// milliseconds. Like the schedule timer it re-observes wall time at
     /// least once a minute, so sleep or a clock change cannot strand it.
