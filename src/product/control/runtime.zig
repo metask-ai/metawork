@@ -2294,6 +2294,7 @@ pub const Runtime = struct {
             }
         }
         control.workspace.validateRestoredAutomaticRoot();
+        control.recordAutomaticRootFailure();
         control.task_persistence.restore_fn = null;
         control.reserveTaskNumbersNoFail(history_next_task_id);
         control.reconcileCheckpointStoreNoFail();
@@ -2370,6 +2371,7 @@ pub const Runtime = struct {
     pub const appendAttachmentBytes = control_files.appendAttachmentBytes;
     pub const finishAttachmentBytes = control_files.finishAttachmentBytes;
     pub const cancelAttachmentStaging = control_files.cancelAttachmentStaging;
+    pub const refuseAttachmentAdd = control_files.refuseAttachmentAdd;
     pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
     pub const beginFilePreview = control_files.beginFilePreview;
     pub const beginFileDescription = control_files.beginFileDescription;
@@ -3680,6 +3682,9 @@ pub const Runtime = struct {
         paths.global = null;
         errdefer self.allocator.free(path);
         const loaded = try instructions_file.load(self.io, self.allocator, path, self.instructionCredentialCheck());
+        // Only a read the system failed; the other reasons say themselves why
+        // the editor shows no text.
+        if (loaded.failure) |failure| self.recordInstructionsFailure(.read, failure.stage, failure.err, path);
         return .{ .path = path, .loaded = loaded };
     }
 
@@ -3693,8 +3698,59 @@ pub const Runtime = struct {
         var paths = try product_instructions.resolvePaths(self.allocator, self.canonical_user_home, null);
         defer paths.deinit(self.allocator);
         const path = paths.global orelse return null;
-        return try instructions_file.save(self.io, self.allocator, path, expected, text, self.instructionCredentialCheck());
+        const outcome = try instructions_file.save(self.io, self.allocator, path, expected, text, self.instructionCredentialCheck());
+        switch (outcome) {
+            .write_failed => |failure| self.recordInstructionsFailure(.save, failure.stage, failure.err, path),
+            // The editor's own answers: a newer file, text too long or not
+            // text, or text holding a credential.
+            .saved, .conflict, .too_large, .invalid_text, .contains_credential => {},
+        }
+        return outcome;
     }
+
+    /// The one record a read or save of the global instructions file leaves
+    /// when the system failed it. The path appears only as traits.
+    fn recordInstructionsFailure(self: *const Runtime, operation: enum { read, save }, stage: anytype, err: anyerror, path: []const u8) void {
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"instructions.operation_failed", .{
+            .operation = operation,
+            .stage = stage,
+            .@"error" = err,
+            .origin = switch (err) {
+                // The user's own link names a file that is not there.
+                error.DanglingLink => product_log.Origin.user,
+                error.NoParentDirectory, error.OutOfMemory => .internal,
+                else => product_log.storageFailureOrigin(err),
+            },
+            .path = product_log.PathFeatures.init(path, .external, path.len >= std.Io.Dir.max_path_bytes),
+        });
+    }
+
+    /// The Automatic Workspace root became unavailable at start, before anyone
+    /// asked: Settings shows it as unavailable, and this is the record of why.
+    /// New Tasks still run in the Workspaces the user picks.
+    fn recordAutomaticRootFailure(self: *Runtime) void {
+        const failure = self.workspace.takeRootFailure() orelse return;
+        const sink = self.log_sink orelse return;
+        const root = self.workspace.automaticRootView(false).canonical_root;
+        sink.record(.warn, .@"workspace.operation_failed", .{
+            .operation = switch (failure.stage) {
+                .open => WorkspaceOperation.open_automatic_root,
+                .validate => .validate_automatic_root,
+            },
+            .@"error" = failure.err,
+            .origin = switch (failure.err) {
+                // The chosen root is not a directory MetaWork may use, or it
+                // holds or sits inside a Workspace the user added.
+                error.InvalidWorkspace, error.InvalidAutomaticRoot => product_log.Origin.user,
+                error.OutOfMemory => .internal,
+                else => product_log.storageFailureOrigin(failure.err),
+            },
+            .path = if (root) |path| product_log.PathFeatures.init(path, .external, path.len >= std.Io.Dir.max_path_bytes) else null,
+        });
+    }
+
+    const WorkspaceOperation = enum { open_automatic_root, validate_automatic_root };
 
     fn instructionCredentialCheck(self: *Runtime) instructions_file.CredentialCheck {
         return .{ .context = self, .contains_fn = containsKnownCredentialText };
@@ -11785,6 +11841,57 @@ test "automatic Workspace root bootstrap restores a committed custom root" {
         view.mode.?,
     );
     try std.testing.expectEqualStrings(custom_storage[0..custom_len], view.canonical_root.?);
+}
+
+test "automatic Workspace root that cannot be opened at start is recorded once with the system's error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "default", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "custom", .default_dir);
+    var default_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var custom_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const default_len = try tmp.dir.realPathFile(std.testing.io, "default", &default_storage);
+    const custom_len = try tmp.dir.realPathFile(std.testing.io, "custom", &custom_storage);
+    const custom = custom_storage[0..custom_len];
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{
+        .io = std.testing.io,
+        .dir = tmp.dir,
+    };
+    var configuration = try product_workspace.AutomaticRootConfiguration.custom(std.testing.allocator, custom);
+    defer configuration.deinit();
+    var encoded_storage: [product_workspace.automatic_root_configuration.max_store_bytes]u8 = undefined;
+    try store.commit(try product_workspace.automatic_root_configuration.encode(&encoded_storage, &configuration));
+    // The chosen folder is gone by the next start.
+    try tmp.dir.deleteDir(std.testing.io, "custom");
+
+    var records: TestRunLog = .{ .only = .@"workspace.operation_failed" };
+    var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
+        .directories = .{
+            .automatic_workspace_system_root = default_storage[0..default_len],
+            .automatic_workspace_configuration_store = &store,
+        },
+        .log_sink = records.sink(),
+    });
+    defer control.deinit();
+    try std.testing.expectEqual(
+        product_workspace.AutomaticRootConfigurationHealth.path_unavailable,
+        control.automaticWorkspaceRootConfiguration().health,
+    );
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"workspace.operation_failed", .warn, .{
+        .operation = "open_automatic_root",
+        .@"error" = "FileNotFound",
+        .origin = "environment",
+        .path = .{
+            .bytes = custom.len,
+            .non_ascii = for (custom) |byte| {
+                if (!std.ascii.isAscii(byte)) break true;
+            } else false,
+            .spaces = std.mem.indexOfScalar(u8, custom, ' ') != null,
+            .location = "external",
+            .over_limit = false,
+        },
+    });
 }
 
 test "Workspace registry owns empty selection recent use authorization and capacity" {
@@ -26963,6 +27070,40 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
     try std.testing.expectEqual(@as(usize, 2), save.discarded.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), save.published.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), save.releases);
+}
+
+test "global instructions record a save the system refused, and not the editor's own answers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var records: TestRunLog = .{ .only = .@"instructions.operation_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.canonical_user_home = try control.allocator.dupe(u8, home);
+    // A file where the instructions directory belongs.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".metawork", .data = "" });
+    const refused = (try control.saveGlobalInstructions(.absent, "Use tabs.")).?;
+    try std.testing.expect(refused == .write_failed);
+    try std.testing.expectEqual(instructions_file.SaveStage.directory, refused.write_failed.stage);
+    // Text too long to keep is the editor's answer, not a failure.
+    const long = try std.testing.allocator.alloc(u8, instructions_file.max_text_bytes + 1);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'a');
+    try std.testing.expect((try control.saveGlobalInstructions(.absent, long)).? == .too_large);
+
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, records.entries[0].fields.json(), .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try std.testing.expectEqual(product_log.Level.@"error", records.entries[0].level);
+    try std.testing.expectEqualStrings("save", fields.get("operation").?.string);
+    try std.testing.expectEqualStrings("directory", fields.get("stage").?.string);
+    // The platform's own error for the blocked directory (NotDir or
+    // PathAlreadyExists), as the save returned it.
+    try std.testing.expectEqualStrings(@errorName(refused.write_failed.err), fields.get("error").?.string);
+    try std.testing.expectEqualStrings("environment", fields.get("origin").?.string);
+    try std.testing.expectEqualStrings("external", fields.get("path").?.object.get("location").?.string);
 }
 
 /// The traits the log may keep of the delivered output the save tests use.

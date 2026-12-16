@@ -1,5 +1,6 @@
 //! Product-owned, file-backed attachment staging.
 const std = @import("std");
+pub const log = @import("metawork_log_contract");
 pub const store = @import("attachment_store.zig");
 pub const FileStore = store.FileStore;
 pub const Format = enum { png, jpeg, webp };
@@ -191,8 +192,24 @@ const Entry = struct {
     retry_task_id: u64 = 0,
 };
 pub const CleanupDebt = struct { count: usize, bytes: usize };
+
+/// Who acts on a failed attachment operation. Product's own faults and a
+/// transfer the Renderer and Host disagree on are internal; the device,
+/// filesystem or permissions behind a read or write are the user's
+/// environment, as is a file dialog that failed.
+pub fn failureOrigin(err: anyerror) log.Origin {
+    return switch (err) {
+        error.OutOfMemory, error.InvalidTransfer, error.IdentityExhausted => .internal,
+        error.DialogFailed => .environment,
+        else => log.storageFailureOrigin(err),
+    };
+}
+
 pub const Runtime = struct {
-    log_sink: ?@import("metawork_log_contract").Sink = null,
+    log_sink: ?log.Sink = null,
+    /// Set while the Runtime shuts down. Files left then are reported once,
+    /// as `attachment.cleanup_incomplete`, not one by one.
+    closing: bool = false,
     allocator: std.mem.Allocator,
     limits: Limits,
     file_store: ?*FileStore,
@@ -253,11 +270,19 @@ pub const Runtime = struct {
     pub fn reportCleanupIncomplete(self: *Runtime, phase: enum { staging, shutdown }) void {
         if (self.log_sink) |sink| sink.record(.warn, .@"attachment.cleanup_incomplete", .{
             .phase = phase,
-            .origin = @import("metawork_log_contract").Origin.unknown,
+            .origin = log.Origin.unknown,
         });
     }
 
+    /// The one record a failed attachment operation leaves. Its owner
+    /// decides the level and calls this once per failure.
+    pub fn recordFailure(self: *const Runtime, level: log.Level, fields: anytype) void {
+        const sink = self.log_sink orelse return;
+        sink.record(level, .@"attachment.operation_failed", fields);
+    }
+
     pub fn deinit(self: *Runtime) void {
+        self.closing = true;
         if (self.preparing_source) |source| source.deinit();
         if (self.receiving) |receive| _ = self.cancelReceive(receive.id);
         var incomplete = false;
@@ -333,7 +358,7 @@ pub const Runtime = struct {
         for (indices) |slot| self.slots[slot].?.batch_id = id;
         owns_indices = false;
         if (initialize) for (indices) |slot| {
-            fs.create(self.slots[slot].?.file) catch |err| {
+            fs.create(self.slots[slot].?.file, null) catch |err| {
                 _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
                 return err;
             };
@@ -420,7 +445,7 @@ pub const Runtime = struct {
     }
     pub fn appendReceive(self: *Runtime, id: u64, file_index: usize, offset: usize, bytes: []const u8) Error!void {
         const writer = try self.writeHandle(id, file_index, offset, bytes.len);
-        try writer.append(self.file_store.?.io, offset, bytes);
+        try writer.append(self.file_store.?.io, offset, bytes, null);
         try self.acknowledgeWrite(id, file_index, offset, bytes.len);
         // Legacy synchronous commands acknowledge one file chunk per loop
         // turn. Classify on its last chunk, preserving batch rejection at finish.
@@ -450,7 +475,7 @@ pub const Runtime = struct {
             if (std.meta.eql(writer.file, file)) return writer;
             self.closeWriter(batch);
         }
-        const writer = try (self.file_store orelse return error.StagingCapacity).openWriter(file);
+        const writer = try (self.file_store orelse return error.StagingCapacity).openWriter(file, null);
         batch.writer = writer;
         return writer;
     }
@@ -490,7 +515,7 @@ pub const Runtime = struct {
         if (self.next_id == 0 or receive.indices.len - 1 > std.math.maxInt(u64) - self.next_id) return error.IdentityExhausted;
         if (!validated) for (receive.indices) |slot| {
             const entry = &self.slots[slot].?;
-            self.file_store.?.finish(entry.file) catch |err| {
+            self.file_store.?.finish(entry.file, null) catch |err| {
                 _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
                 return err;
             };
@@ -783,7 +808,7 @@ pub const Runtime = struct {
         // record is going away with it, so nothing can address this file again.
         self.releaseThumbnailFile(entry);
         if (!entry.in_place) {
-            self.file_store.?.deleteChecked(entry.file) catch {
+            self.file_store.?.deleteChecked(entry.file, null) catch {
                 self.releaseImage(entry);
                 entry.state = .task_cleanup_pending;
                 return false;
@@ -980,7 +1005,21 @@ pub const Runtime = struct {
             entry.state = .cleanup_pending;
             return false;
         }
-        if (!keep_original) self.file_store.?.deleteChecked(entry.file) catch {
+        var delete_cause: ?anyerror = null;
+        if (!keep_original) self.file_store.?.deleteChecked(entry.file, &delete_cause) catch |err| {
+            // The staged copy stays on disk; the user is told cleanup did not
+            // finish. Every caller that surfaces it relies on this record.
+            if (!self.closing) {
+                const cause = delete_cause orelse err;
+                self.recordFailure(.warn, .{
+                    .operation = .cleanup,
+                    .stage = .delete,
+                    .@"error" = cause,
+                    .origin = failureOrigin(cause),
+                    .batch_id = entry.batch_id,
+                    .attachment_id = entry.id,
+                });
+            }
             self.releaseImage(entry);
             entry.state = .cleanup_pending;
             return false;
@@ -1283,7 +1322,7 @@ test "image attachment allocations survive task ownership and retry rollback unt
             .deletion_failed => {
                 var path_buffer: [max_original_relative_bytes]u8 = undefined;
                 const path = try store.relativePath(entry.file, &path_buffer);
-                try fixture.store.deleteChecked(entry.file);
+                try fixture.store.deleteChecked(entry.file, null);
                 try fixture.store.root.createDir(std.testing.io, path, .default_dir);
                 try std.testing.expectError(error.CleanupFailed, runtime.settleTaskInput(id, 42, false));
                 try std.testing.expectEqual(.task_cleanup_pending, entry.state);
@@ -1735,7 +1774,7 @@ test "failed physical deletion retains bounded debt and protects other grants" {
     const file = runtime.slots[runtime.findIndex(first_id).?].?.file;
     var name_buffer: [80]u8 = undefined;
     const relative = try std.fmt.bufPrint(&name_buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-    try fixture.store.deleteChecked(file);
+    try fixture.store.deleteChecked(file, null);
     try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
     try std.testing.expect(!runtime.release(first_id));
     try std.testing.expectEqual(@as(usize, 10), runtime.used_bytes);
@@ -1890,11 +1929,46 @@ test "shutdown records incomplete attachment cleanup without exposing the staged
         const file = runtime.slots[runtime.findIndex(ready[0].id).?].?.file;
         var buf: [80]u8 = undefined;
         const relative = try std.fmt.bufPrint(&buf, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-        try fixture.store.deleteChecked(file);
+        try fixture.store.deleteChecked(file, null);
         try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
     }
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"attachment.cleanup_incomplete", .warn, .{ .phase = "shutdown", .origin = "unknown" });
+}
+
+test "a staged file that cannot be removed is recorded once with the system's cause" {
+    var fixture = try TestStore.init();
+    defer fixture.deinit();
+    var records: log.testing.Records = .{ .only = .@"attachment.operation_failed" };
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{}, null);
+    defer runtime.deinit();
+    runtime.log_sink = records.sink();
+    var output: [1]Descriptor = undefined;
+    const ready = try runtime.stageBatch(&.{.{ .display_name = "a", .bytes = "x" }}, &output);
+    const id = ready[0].id;
+    const file = runtime.slots[runtime.findIndex(id).?].?.file;
+    var buf: [80]u8 = undefined;
+    const relative = try std.fmt.bufPrint(&buf, "0/{s}.{s}", .{ file.name, file.extension.slice() });
+    // A directory where the staged file was cannot be removed as a file.
+    try fixture.store.deleteChecked(file, null);
+    try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
+    try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));
+    // Asking again while the cleanup is pending tries nothing new.
+    try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    const entry = records.entries[0];
+    try std.testing.expectEqual(log.Level.warn, entry.level);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, entry.fields.json(), .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try std.testing.expectEqualStrings("cleanup", fields.get("operation").?.string);
+    try std.testing.expectEqualStrings("delete", fields.get("stage").?.string);
+    try std.testing.expectEqualStrings("environment", fields.get("origin").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(id)), fields.get("attachment_id").?.integer);
+    // The platform's own refusal (IsDir, AccessDenied or PermissionDenied),
+    // not the store's collapsed name.
+    try std.testing.expect(!std.mem.eql(u8, fields.get("error").?.string, "DeleteFailed"));
+    try fixture.store.root.deleteDir(std.testing.io, relative);
 }
 
 test "more than one message of failed deletions remains charged until physical cleanup" {
@@ -1914,7 +1988,7 @@ test "more than one message of failed deletions remains charged until physical c
         const file = runtime.slots[runtime.findIndex(id).?].?.file;
         const relative = try std.fmt.bufPrint(buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
         len.* = relative.len;
-        try fixture.store.deleteChecked(file);
+        try fixture.store.deleteChecked(file, null);
         try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
         try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));
         try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));

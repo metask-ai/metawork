@@ -123,10 +123,10 @@ if (process.argv[3] === "--bridge") {
     "error",
     { origin, command, error },
   ];
-  const workspace = (reason, path) => [
+  const workspace = (reason, error, path) => [
     "workspace.open_failed",
     "error",
-    { origin: "environment", reason, path },
+    { origin: "environment", reason, error, path },
   ];
   assert.deepEqual(actual, [
     ["app.started", "info", {}],
@@ -136,7 +136,7 @@ if (process.argv[3] === "--bridge") {
     connection("disconnected", 1),
     connection("connected", 2),
     failed("metawork.workspaces.open", "InvalidBridgeId"),
-    workspace("system_open_failed", {
+    workspace("system_open_failed", "InjectedOpenFailure", {
       bytes: Buffer.byteLength("/tmp/metawork-test"),
       non_ascii: false,
       spaces: false,
