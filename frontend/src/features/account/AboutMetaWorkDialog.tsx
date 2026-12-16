@@ -1,4 +1,4 @@
-import logoMarkUrl from "../../../../assets/brand/logo-ui-glass.png?url";
+import logoMarkUrl from "../../../../assets/brand/logo-mark.svg?url";
 import { productVersion } from "./product-identity.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";

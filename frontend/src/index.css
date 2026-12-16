@@ -691,8 +691,6 @@ summary::-webkit-details-marker {
   height: 56px;
   padding: 10px;
   place-items: center;
-  border-radius: 14px;
-  background: var(--metask-primary-soft);
 }
 
 .about-dialog-mark img {
@@ -4101,27 +4099,9 @@ button.run-process-tool:hover {
 }
 
 .commandbar-leading-actions .brand-logo {
-  width: var(--commandbar-action-width);
-  height: auto;
-  margin-inline-end: 30px;
-  justify-content: center;
-}
-
-.commandbar-leading-actions .brand-logo > img {
-  width: auto;
-  height: 32px;
-}
-
-.commandbar-leading-actions .brand-logo-horizontal {
-  width: auto;
   /* Center the 28px symbol on the same 32px track as the navigation icons. */
   margin-inline-start: calc((var(--commandbar-action-width) - 28px) / 2);
   margin-inline-end: 20px;
-}
-
-.commandbar-leading-actions .brand-logo-horizontal > img {
-  height: 24px;
-  filter: none;
 }
 
 .window-controls {
@@ -6939,14 +6919,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   display: block;
   width: auto;
   height: 24px;
-}
-.brand-logo > img,
-.new-task-logo {
-  filter: saturate(0.6) brightness(1.05);
-}
-
-.new-task-logo-symbol {
-  filter: none;
 }
 
 .brand-logo-wordmark {
