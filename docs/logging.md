@@ -340,6 +340,6 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 ## Office 组件
 
-由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。下载进度不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
+由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。安装或修复失败时，`component.state_changed` 另带安装器遇到的错误名，服务端拒绝下载时带 HTTP 状态码。下载进度不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
 
 Task 卡片上的拒绝或继续未被接受时，Task 记 `office.request_refused`，带 Task、轮次、动作和原因（`request_unavailable | not_offered | component_not_ready | run_not_completed | task_busy`）；「继续」的消息未被接收时照普通消息记 `input.rejected`，动作为 `office_continue`。

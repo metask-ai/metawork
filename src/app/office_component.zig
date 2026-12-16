@@ -73,7 +73,7 @@ pub const Coordinator = struct {
         var buffer: [Installer.mailbox_capacity + 1]Installer.Posted = undefined;
         for (self.installer.take(&buffer)) |posted| {
             if (posted.event == .finished) self.installer.collect(posted.event.finished);
-            self.management.report_fn(self.management.context, self.nowMs(), posted.job, posted.event);
+            self.management.report_fn(self.management.context, self.nowMs(), posted.job, posted.event, posted.cause);
             if (posted.event == .finished) self.installer.settle(posted.job);
         }
     }
@@ -95,7 +95,7 @@ pub fn reportUnavailable(a: Allocator, management: model.Management, input_lock:
     else
         .{ .version = "", .python = "", .bytes = 0, .installed_bytes = 0 };
     const command = management.recover_fn(management.context, description) orelse return;
-    management.report_fn(management.context, now_ms, command.recover, .{ .finished = .{ .failed = .storage } });
+    management.report_fn(management.context, now_ms, command.recover, .{ .finished = .{ .failed = .storage } }, null);
 }
 
 pub const Installer = struct {
@@ -133,7 +133,7 @@ pub const Installer = struct {
     /// wait for it; it is checked every 100 ms.
     step_limit_ms: i64 = 300_000,
 
-    pub const Posted = struct { job: model.Job, event: model.Event };
+    pub const Posted = struct { job: model.Job, event: model.Event, cause: ?model.Cause = null };
     const mailbox_capacity = 8;
     const Work = union(enum) { recover, install: bool };
 
@@ -183,8 +183,8 @@ pub const Installer = struct {
         self.job = job;
         self.received.store(0, .release);
         self.reported = 0;
-        self.thread = std.Thread.spawn(.{}, runJob, .{ self, job, work }) catch {
-            self.post(job, .{ .finished = .{ .failed = .storage } });
+        self.thread = std.Thread.spawn(.{}, runJob, .{ self, job, work }) catch |err| {
+            self.postFinished(job, .{ .failed = .storage }, .{ .err = err });
             return;
         };
     }
@@ -240,19 +240,38 @@ pub const Installer = struct {
         self.wake.signal();
     }
     fn postLocked(self: *Installer, job: model.Job, event: model.Event) void {
+        self.postLockedCause(job, event, null);
+    }
+    /// A finished job that failed carries the error behind its reason.
+    fn postFinished(self: *Installer, job: model.Job, result: model.Result, cause: ?model.Cause) void {
+        self.mutex.lockUncancelable(self.io);
+        self.postLockedCause(job, .{ .finished = result }, cause);
+        self.mutex.unlock(self.io);
+        self.wake.signal();
+    }
+    fn postLockedCause(self: *Installer, job: model.Job, event: model.Event, cause: ?model.Cause) void {
         std.debug.assert(self.mailbox_len < self.mailbox.len);
-        self.mailbox[self.mailbox_len] = .{ .job = job, .event = event };
+        self.mailbox[self.mailbox_len] = .{ .job = job, .event = event, .cause = cause };
         self.mailbox_len += 1;
     }
 
     fn runJob(self: *Installer, job: model.Job, work: Work) void {
+        var http_status: ?u16 = null;
+        var cause: ?model.Cause = null;
         const result: model.Result = switch (work) {
-            .recover => self.recover() catch |err| self.ended(err, .{ .repair = .storage }),
-            .install => |reuse| self.install(reuse) catch |err| self.ended(err, .{ .failed = failure(err) }),
+            .recover => self.recover() catch |err| failed: {
+                cause = .{ .err = err };
+                break :failed self.ended(err, .{ .repair = .storage });
+            },
+            .install => |reuse| self.install(reuse, &http_status) catch |err| failed: {
+                cause = .{ .err = err, .http_status = http_status };
+                break :failed self.ended(err, .{ .failed = failure(err) });
+            },
         };
+        if (result == .cancelled) cause = null;
         self.mutex.lockUncancelable(self.io);
         const committed = self.committed;
-        if (!committed) self.postLocked(job, .{ .finished = result });
+        if (!committed) self.postLockedCause(job, .{ .finished = result }, cause);
         self.mutex.unlock(self.io);
         if (!committed) self.wake.signal();
     }
@@ -760,7 +779,8 @@ pub const Installer = struct {
         return term;
     }
 
-    fn install(self: *Installer, reuse: bool) !model.Result {
+    /// `http_status` learns the status of a download the service refused.
+    fn install(self: *Installer, reuse: bool, http_status: *?u16) !model.Result {
         const lock = try self.acquireInstallLock();
         defer lock.close(self.io);
         if (reuse) {
@@ -807,7 +827,7 @@ pub const Installer = struct {
                 const fetched = fetched: {
                     const file = try downloads.createFile(self.io, partial, .{ .exclusive = true, .read = true });
                     defer file.close(self.io);
-                    break :fetched self.fetchInput(input, file, completed);
+                    break :fetched self.fetchInput(input, file, completed, http_status);
                 };
                 // Nothing resumes a partial file.
                 fetched catch |err| {
@@ -909,25 +929,26 @@ pub const Installer = struct {
     /// Reads one input from the site, then from its locked upstream when the
     /// site is unreachable or serves other bytes. A site that answers sends
     /// nothing upstream.
-    fn fetchInput(self: *Installer, input: *const model.Input, file: Io.File, completed: u64) !void {
-        self.fetch(input, .mirror, file, completed) catch |err| switch (err) {
+    fn fetchInput(self: *Installer, input: *const model.Input, file: Io.File, completed: u64, http_status: *?u16) !void {
+        self.fetch(input, .mirror, file, completed, http_status) catch |err| switch (err) {
             error.Network, error.Checksum => {
                 try self.checkCancel();
                 try file.setLength(self.io, 0);
                 self.received.store(completed, .release);
-                try self.fetch(input, .upstream, file, completed);
+                try self.fetch(input, .upstream, file, completed, http_status);
             },
             else => return err,
         };
     }
 
-    fn fetch(self: *Installer, input: *const model.Input, source: download.Source, file: Io.File, completed: u64) !void {
+    fn fetch(self: *Installer, input: *const model.Input, source: download.Source, file: Io.File, completed: u64, http_status: *?u16) !void {
         var buffer: [65536]u8 = undefined;
         var sink = Download{ .interface = .{ .vtable = &.{ .drain = Download.drain }, .buffer = &buffer }, .owner = self, .file = file, .limit = input.bytes, .completed = completed };
         const status = self.fetcher.fetch(input, source, &sink.interface, &self.cancel) catch |err| return sink.failure orelse switch (err) {
             error.Cancelled => error.Cancelled,
             error.Network => error.Network,
         };
+        http_status.* = status;
         if (status != 200) return error.Network;
         sink.interface.flush() catch return sink.failure orelse error.WriteFailed;
         if (sink.count != input.bytes or !std.mem.eql(u8, &std.fmt.bytesToHex(sink.sha.finalResult(), .lower), input.sha256)) return error.Checksum;
@@ -1112,7 +1133,7 @@ pub const TestHarness = struct {
         const self: *TestHarness = @ptrCast(@alignCast(context));
         return self.runtime.request(revision, action);
     }
-    fn report(context: *anyopaque, _: u64, job: model.Job, event: model.Event) void {
+    fn report(context: *anyopaque, _: u64, job: model.Job, event: model.Event, _: ?model.Cause) void {
         const self: *TestHarness = @ptrCast(@alignCast(context));
         _ = self.runtime.report(job, event);
     }
@@ -1245,7 +1266,8 @@ test "Office component reads an input from its upstream only when the site fails
         defer installer.deinit();
         const file = try tmp.dir.createFile(io, "input", .{ .read = true, .truncate = true });
         defer file.close(io);
-        try installer.fetchInput(&input, file, 7);
+        var http_status: ?u16 = null;
+        try installer.fetchInput(&input, file, 7, &http_status);
         var buffer: [64]u8 = undefined;
         try std.testing.expectEqualStrings(data, buffer[0..try file.readPositionalAll(io, &buffer, 0)]);
         try std.testing.expectEqual(@as(usize, 1), site.mirror_calls);
@@ -1257,7 +1279,8 @@ test "Office component reads an input from its upstream only when the site fails
     defer installer.deinit();
     const file = try tmp.dir.createFile(io, "input", .{ .read = true, .truncate = true });
     defer file.close(io);
-    try std.testing.expectError(error.Checksum, installer.fetchInput(&input, file, 0));
+    var http_status: ?u16 = null;
+    try std.testing.expectError(error.Checksum, installer.fetchInput(&input, file, 0, &http_status));
 }
 
 /// A small published generation, the way an installation leaves one, with
