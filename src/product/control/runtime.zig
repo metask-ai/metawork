@@ -1877,7 +1877,7 @@ pub const Runtime = struct {
     /// Application's port to the component's jobs; null until Application
     /// attaches its installer, and while it has none.
     office_jobs: ?office_component.Jobs = null,
-    /// Office requests Runs raised on LoadOfficeDependencies' thread, for
+    /// Office requests Runs raised on LoadPythonRuntime' thread, for
     /// the main thread to hand to their Tasks.
     office_handoff: office_handoff.Mailbox = .{},
     /// Runs' ManageScheduledTasks calls, from their callbacks' threads to
@@ -9363,13 +9363,13 @@ pub const Runtime = struct {
             .version = product_log.Version.init(before.version),
             .action = action,
         });
-        self.recordOfficeComponentChange(before, now_ms);
+        self.recordOfficeComponentChange(before, now_ms, null);
         return answer;
     }
-    fn officeComponentReport(context: *anyopaque, now_ms: u64, job: office_component.Job, event: office_component.Event) void {
+    fn officeComponentReport(context: *anyopaque, now_ms: u64, job: office_component.Job, event: office_component.Event, cause: ?office_component.Cause) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         const before = self.office_python.snapshot();
-        if (self.office_python.report(job, event)) self.recordOfficeComponentChange(before, now_ms);
+        if (self.office_python.report(job, event)) self.recordOfficeComponentChange(before, now_ms, cause);
     }
     /// Publishes a change of the component. Progress changes only its own
     /// block; a new phase also changes what each Task's card allows.
@@ -9384,7 +9384,8 @@ pub const Runtime = struct {
         }
         _ = self.change_notifier.notify();
     }
-    fn recordOfficeComponentChange(self: *Runtime, before: office_component.Snapshot, now_ms: u64) void {
+    /// `cause` is the error behind a failure the installer reported.
+    fn recordOfficeComponentChange(self: *Runtime, before: office_component.Snapshot, now_ms: u64, cause: ?office_component.Cause) void {
         self.publishOfficeComponentChange(before);
         const after = self.office_python.snapshot();
         if (after.phase == before.phase and after.reason == before.reason) return;
@@ -9401,6 +9402,8 @@ pub const Runtime = struct {
                 .environment => .environment,
             }) else null,
             .reason = after.reason,
+            .@"error" = @as(?anyerror, if (after.reason == null) null else if (cause) |known| known.err else null),
+            .http_status = @as(?u16, if (after.reason == null) null else if (cause) |known| known.http_status else null),
             .bytes = after.received,
         });
     }
@@ -9482,7 +9485,7 @@ test "an Office request reaches its Task through the handoff, and its card's com
     control.attachOfficeComponentJobs(.{ .context = &jobs, .run_fn = Jobs.run, .interpreter_fn = Jobs.interpreter });
     const management = control.officeComponentManagement();
     const recovery = management.recover_fn(management.context, .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 }).?;
-    management.report_fn(management.context, 1, recovery.recover, .{ .finished = .absent });
+    management.report_fn(management.context, 1, recovery.recover, .{ .finished = .absent }, null);
     const revision = control.office_python.snapshot().revision;
     var snapshot: [256 * 1024]u8 = undefined;
 
@@ -9512,7 +9515,7 @@ test "an Office request reaches its Task through the handoff, and its card's com
     try std.testing.expectEqual(@as(usize, 1), jobs.count);
     // Progress reaches the context block the snapshot already encoded.
     _ = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
-    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .progress = 50 });
+    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .progress = 50 }, null);
     json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
     try std.testing.expect(std.mem.indexOf(u8, json, "\"received\":\"50\"") != null);
     // Declining waits while it runs; continuing waits for ready.
@@ -9523,7 +9526,7 @@ test "an Office request reaches its Task through the handoff, and its card's com
     try std.testing.expect(try control.answerOfficeRequest(3, 7, revision +% 1, .cancel, null));
     try std.testing.expectEqual(@as(usize, 2), jobs.count);
     try std.testing.expect(jobs.commands[1] == .cancel);
-    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .finished = .cancelled });
+    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .finished = .cancelled }, null);
     // Cancelled: the card offers a retry and says how far it got, and no
     // longer offers to skip a download the user started.
     json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
@@ -9595,10 +9598,12 @@ test "Office component state lives in Control and is logged as it changes" {
     const description: office_component.Description = .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 };
     const recovery = management.recover_fn(management.context, description).?.recover;
     try std.testing.expectEqual(office_component.Phase.verifying, control.office_python.snapshot().phase);
-    management.report_fn(management.context, 10, recovery, .{ .finished = .{ .repair = .checksum } });
+    // A failure carries the error the installer met.
+    management.report_fn(management.context, 10, recovery, .{ .finished = .{ .repair = .checksum } }, .{ .err = error.AccessDenied });
     try records.expect(0, .@"component.state_changed", .warn, .{
         .stage = "repair_required",
         .reason = "checksum",
+        .@"error" = "AccessDenied",
         .origin = "environment",
         .version = "2026.12.12",
         .component = "office-python",
@@ -9607,13 +9612,27 @@ test "Office component state lives in Control and is logged as it changes" {
     const answer = management.request_fn(management.context, 20, control.office_python.snapshot().revision, .repair);
     try std.testing.expect(answer.accepted);
     const job = answer.command.?.install.job;
-    management.report_fn(management.context, 25, job + 1, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }); // not the current job
+    management.report_fn(management.context, 25, job + 1, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }, null); // not the current job
     try std.testing.expectEqual(office_component.Phase.downloading, control.office_python.snapshot().phase);
-    management.report_fn(management.context, 520, job, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } });
+    management.report_fn(management.context, 520, job, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }, null);
     try std.testing.expectEqual(office_component.Phase.ready, control.office_python.snapshot().phase);
     try records.expect(2, .@"component.state_changed", .info, .{
         .stage = "ready",
         .elapsed_ms = @as(i64, 500),
+        .version = "2026.12.12",
+        .component = "office-python",
+        .target = office_component.target,
+    });
+    // A download the service refused carries its status.
+    const reinstall = management.request_fn(management.context, 600, control.office_python.snapshot().revision, .reinstall);
+    try std.testing.expect(reinstall.accepted);
+    management.report_fn(management.context, 700, reinstall.command.?.install.job, .{ .finished = .{ .failed = .network } }, .{ .err = error.Network, .http_status = 503 });
+    try records.expect(records.count - 1, .@"component.state_changed", .warn, .{
+        .stage = "failed",
+        .reason = "network",
+        .@"error" = "Network",
+        .http_status = @as(i64, 503),
+        .origin = "external_service",
         .version = "2026.12.12",
         .component = "office-python",
         .target = office_component.target,

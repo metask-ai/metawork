@@ -828,7 +828,7 @@ export const zhCN: Record<MessageId, string> = {
   "office.request.cancel_install": "取消安装",
   "office.request.refused": "没有执行，卡片显示的是当前状态。",
   "office.request.phase.not_installed":
-    "创建和编辑 Office 文件需要 Office 组件（{version}，Python {python}）：下载 {download}，安装后占用 {installed}。",
+    "处理 Office 文件需要 Office 组件（{version}，Python {python}）：下载 {download}，安装后占用 {installed}。",
   "office.request.phase.downloading": "正在下载…",
   "office.request.phase.verifying": "正在校验…",
   "office.request.phase.installing": "正在安装…",

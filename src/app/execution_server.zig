@@ -930,7 +930,7 @@ fn answerSession(
                 mcp_manage,
                 if (request.video != null) effects.videoInput() else null,
                 if (request.vision != null) effects.visionInput() else null,
-                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .dependencies_fn = RunEffects.loadOfficeDependencies } else null,
+                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .python_runtime_fn = RunEffects.loadPythonRuntime } else null,
                 scheduled_tasks,
             ) catch |err| {
                 effects.destroy();
@@ -1503,9 +1503,9 @@ const RunEffects = struct {
     }
 
     /// The Host froze the answer when the Run started; it is read back here.
-    fn loadOfficeDependencies(ctx: *anyopaque, allocator: std.mem.Allocator, _: u64) ?contract.load_office_dependencies.Outcome {
+    fn loadPythonRuntime(ctx: *anyopaque, allocator: std.mem.Allocator, _: u64) ?contract.load_python_runtime.Outcome {
         const self: *RunEffects = @ptrCast(@alignCast(ctx));
-        var answer = callBack(self.server, .office_dependencies, self.handle, .{ .run_id = self.run_id }, null) orelse return null;
+        var answer = callBack(self.server, .python_runtime, self.handle, .{ .run_id = self.run_id }, null) orelse return null;
         defer answer.deinit();
         const outcome = answer.value orelse return null;
         return .{

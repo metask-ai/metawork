@@ -933,7 +933,7 @@ export const enUS = {
   "office.request.refused":
     "That did not go through. The card shows what is true now.",
   "office.request.phase.not_installed":
-    "Creating and editing Office files needs the Office component ({version}, Python {python}): a {download} download, {installed} once installed.",
+    "Working with Office files needs the Office component ({version}, Python {python}): a {download} download, {installed} once installed.",
   "office.request.phase.downloading": "Downloading…",
   "office.request.phase.verifying": "Verifying…",
   "office.request.phase.installing": "Installing…",

@@ -97,8 +97,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 |---|---|
 | Application | 启动，包括未成为主实例时的结果、阶段和 Native SDK 的交接结果（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败），用户退出只指 MetaWork 自己的退出入口（托盘、界面恢复对话框和更新重启），macOS 应用菜单的「退出」（⌘Q）由 SDK 作为一般关闭送达，同其他关闭一样记为 `unknown`；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；后来的启动交到时激活主窗口及其失败，收不到后来的启动（SDK 未取得 ownership 或启动通道没有打开）时记一条警告；Runtime 启动后记一条 `app.webview_engine`，含 SDK 报告的 WebView 引擎名和版本号（WebView2 预览渠道附带的渠道名不记），SDK 说不出时记一条警告；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
 | 执行进程管理 | 启动、就绪、心跳超时、重启及退避、退出码 |
-| Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识） |
-| Models | 目录刷新结果、来源变更、解析失败 |
+| Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识）；充值页打不开、后台刷新余额摘要失败时记录 |
+| Models | 目录刷新结果、来源变更、解析失败；用户要求的 Provider 与模型变更、推理强度保存和模型存储重置失败时，记录操作、阶段、界面原因、错误名和 `origin` |
 | Task 与 Run | Run 的开始与终态（结果、原因、耗时）、恢复、压缩、终止请求 |
 | 定时任务 | 触发结果、延迟及错过的计划时间点数，准入延后状态变化、需人工处理的原因、一次性计划完成，以及持久化故障使自动执行停止 |
 | 审批与自动审核 | 自动审核的结果、失败原因及转交用户的情况，最终审批决定及决定方；Run 终态汇总审批请求与自动允许次数 |
@@ -306,7 +306,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - Models 记录每次目录请求的结果，以及来源切换或目录替换时移除的模型数。加载的短间隔重试与下一次独立的周期刷新分别结算。Account 和 Models 使用同一 HTTP 引擎编号与经校验的网关响应头 `X-Metask-Request-Id` 关联请求。日志字段不含账户标识或凭据。
 - 定时任务记录自动触发和手动运行的结果、与最近计划时间点的时差，以及补跑时跳过的时间点数。准入延后按计划记录首次观察和原因变化。若到点前已观察到账号限制，且限制持续至到点后，延后时长从应触发时间算起。首次观察到延后超过一小时就记 warn，同一原因持续期间只记一次 warn。一次性计划提交后记录完成，计划停用时记录原因，持久化故障阻止自动执行时沿用存储事件的归属。
 - §10 的 Renderer 首次错误和重复汇总已接入 `ui.log`。Bridge 记录连接、断开、合同不匹配、已提交变更的唤醒失败，以及 Host 命令的意外失败。任务忙、关闭中等预期业务结果跳过记录。定时任务立即运行时的内部资源耗尽和持久化失败记为 `internal`。权限或文件系统故障归入 `environment`，其余意外命令失败归入 `internal`。打开目录时，工作区已失效或请求过期属于预期结果；实际目录访问或系统打开失败才记录路径特征（§5）。
-- 收件箱记录连接状态变化、请求拒绝、丢弃含凭据的事件及运行中缓存失败。发送请求的客户端关联键限于收件箱生成的 UUIDv4。
+- 收件箱记录连接状态变化、请求拒绝、丢弃含凭据的事件及运行中缓存失败。请求在本机就失败、没有到达服务端时（编码发送内容、启动请求线程、系统打不开下载的文件）记 `inbox.request_failed`：字段 `request`、`stage`、`error`、`origin`；用户在等的请求记 error，后台的转发、列表、同步和长连接记 warn；未绑定时没有可启动的请求，不记。发送请求的客户端关联键限于收件箱生成的 UUIDv4。
 - 更新只记 SDK 明确给出的事实。Application 挂在 SDK 更新引擎上的只读观察者在状态的 `state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，另带 `installed` 和 `channel`；`state = error` 记 warn，其余记 info。`authorization` 是 SDK 的 `required`/`pending`，表示 macOS 安装需要管理员授权，不是凭据。换版后的第一次启动，状态带 `last updated` 时记一次 `update.installed`，字段 `from_version`、`to_version`。不记下载进度、耗时、地址，也不推导观察者挂上之前发生的事：启动检查在 runner 配置引擎时就已发起，挂上时 SDK 给出的当前状态就是第一条记录。经「重启以更新」退出时，`app.exited` 的原因是 `unknown`。
 - 每次反馈提交按交付方式记录一条上传或另存结果。上传另记 HTTP 执行编号、响应状态和读取的响应字节数。限流及服务端不可用记 warn，传输失败记 `origin=unknown`，通过执行编号关联 HTTP 明细。另存记录保存、取消或失败的原因，省略文件路径和反馈内容。
 - 启动时记录故障捕获不可用、上次未正常退出及内置 Office Skill 资源不可用（`app.office_skill_unavailable`）；运行中内置 Skill 根打不开时，每个根记一次 `skill.builtin_unavailable`。旧格式的存储在启动时写回当前格式失败时记 `storage.rewrite_failed`，存储照常可用。
@@ -339,12 +339,20 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 存储和凭据的写入只回报环境是否拒绝，所以这几步的 `error` 为空，`origin` 是 `environment` 或 `unknown`；编码出错时记 Zig 错误名，`origin=internal`。
   - 不记：用户输入没通过校验、存储在请求前就已阻塞（变为阻塞时已由 `storage.health_changed` 记过），以及授权、刷新这类 MCP 自己发起的变更（它们有自己的结果记录）。
   - HTTP 草稿探测的应答编码失败、验证后添加的结果编码失败，由 Bridge 记 `bridge.command_failed`。
+- 用户要求的 Models 变更失败时，Models 记一次 `models.operation_failed`。
+  - 操作：新建、修改、删除 Provider，测试模型，增、改、删模型，记录测试结果，修改内置 Provider 的地址，替换密钥，保存推理强度，重置模型存储。
+  - 字段：`operation`、`stage`、界面得到的 `reason`、`error`、`origin`。阶段区分取新代次（随机数）、编码、凭据存储、注册表自身的账目、提交、读回存储和替换为空存储。提交失败记折叠前的系统错误。
+  - 不记：输入校验、Provider 或模型已不在、代次已变、容量、正在进行，以及存储在请求前就已不可用。Models 自己发起的账目写入（清理凭据、标记凭据缺失）不记。
+- Account 记 `account.operation_failed`，补两类没有用户尝试记录的失败：
+  - 系统打不开充值页：error，`operation=open_recharge`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
+  - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。
+- 反馈暂存对话记录的一段失败时，暂存返回有类型的错误（键不对、偏移不对、会话过大、内存不足），由 `bridge.command_failed` 记录，`origin=internal`；会话过大是用户自己的内容，不记。
 - §7.2 的启动结果由单实例仲裁记录。§12 中反馈附带的日志与 §13 的读取脚本已实现；"打开日志文件夹"与"导出诊断包"、§6 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。
 
 ## Office 组件
 
-由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。下载进度不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
+由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。安装或修复失败时，`component.state_changed` 另带安装器遇到的错误名，服务端拒绝下载时带 HTTP 状态码。下载进度不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
 
 Task 卡片上的拒绝或继续未被接受时，Task 记 `office.request_refused`，带 Task、轮次、动作和原因（`request_unavailable | not_offered | component_not_ready | run_not_completed | task_busy`）；「继续」的消息未被接收时照普通消息记 `input.rejected`，动作为 `office_continue`。

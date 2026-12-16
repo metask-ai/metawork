@@ -1,5 +1,5 @@
 // A local Anthropic Messages provider for a Task's Office request. On each
-// user turn the model calls LoadOfficeDependencies; given its answer it says
+// user turn the model calls LoadPythonRuntime; given its answer it says
 // what it got and ends the turn. Every answer is traced for the test.
 import { createServer } from "node:http";
 import { appendFileSync } from "node:fs";
@@ -29,7 +29,7 @@ function toolCall() {
       content_block: {
         type: "tool_use",
         id: "dependencies-" + requests,
-        name: "LoadOfficeDependencies",
+        name: "LoadPythonRuntime",
         input: {},
       },
     },

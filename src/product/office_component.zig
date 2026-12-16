@@ -191,6 +191,10 @@ pub const Result = union(enum) {
     cancelled,
 };
 
+/// The error behind a failure as the job met it, and the status of a
+/// download the service refused, for the failure's one record.
+pub const Cause = struct { err: anyerror, http_status: ?u16 = null };
+
 /// What Application reports about a job.
 pub const Event = union(enum) {
     stage: Phase,
@@ -214,7 +218,8 @@ pub const Management = struct {
     /// recovery. Null while Product is shutting down.
     recover_fn: *const fn (*anyopaque, Description) ?Command,
     request_fn: *const fn (*anyopaque, u64, u32, Action) Answer,
-    report_fn: *const fn (*anyopaque, u64, Job, Event) void,
+    /// A finished job that failed passes the error behind its reason.
+    report_fn: *const fn (*anyopaque, u64, Job, Event, ?Cause) void,
 };
 
 pub const Answer = struct {

@@ -424,18 +424,22 @@ pub const Coordinator = struct {
         };
     }
 
+    /// Why a part of a transcript was not staged: a key or offset the
+    /// Renderer got wrong, a session too large to send, or memory.
+    pub const StageError = error{ InvalidFeedbackKey, FeedbackOffsetMismatch, FeedbackTooLarge, OutOfMemory };
+
     /// Appends one part of a report's transcript at `offset`, which must be
     /// where the staged bytes end; offset 0 starts the transcript over, so a
     /// retry or an export of the same report stages it again whole. A new key
-    /// replaces the oldest staging. Null when the part does not continue it
-    /// or the session is too large.
-    pub fn stage(self: *Coordinator, key: []const u8, offset: u64, text: []const u8) ?u64 {
+    /// replaces the oldest staging.
+    pub fn stage(self: *Coordinator, key: []const u8, offset: u64, text: []const u8) StageError!u64 {
         self.assertMain();
-        if (!feedback.validKey(key)) return null;
-        const staged = self.staging(key) orelse return null;
+        if (!feedback.validKey(key)) return error.InvalidFeedbackKey;
+        const staged = self.staging(key) orelse return error.InvalidFeedbackKey;
         if (offset == 0) staged.bytes.clearRetainingCapacity();
-        if (offset != staged.bytes.items.len or text.len > feedback.Limits.transcript_bytes - staged.bytes.items.len) return null;
-        staged.bytes.appendSlice(self.allocator, text) catch return null;
+        if (offset != staged.bytes.items.len) return error.FeedbackOffsetMismatch;
+        if (text.len > feedback.Limits.transcript_bytes - staged.bytes.items.len) return error.FeedbackTooLarge;
+        try staged.bytes.appendSlice(self.allocator, text);
         return staged.bytes.items.len;
     }
 
@@ -808,9 +812,10 @@ test "feedback uploads a staged transcript as the only session file" {
     const key = "1f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
     const first = "{\"role\":\"user\",\"blocks\":[]}\n";
     const second = "{\"role\":\"assistant\",\"blocks\":[]}\n";
-    try std.testing.expectEqual(@as(?u64, first.len), coordinator.stage(key, 0, first));
-    try std.testing.expectEqual(@as(?u64, null), coordinator.stage(key, 1, second));
-    try std.testing.expectEqual(@as(?u64, first.len + second.len), coordinator.stage(key, first.len, second));
+    try std.testing.expectEqual(@as(u64, first.len), try coordinator.stage(key, 0, first));
+    try std.testing.expectError(error.FeedbackOffsetMismatch, coordinator.stage(key, 1, second));
+    try std.testing.expectError(error.InvalidFeedbackKey, coordinator.stage("not a key", 0, second));
+    try std.testing.expectEqual(@as(u64, first.len + second.len), try coordinator.stage(key, first.len, second));
     var request: feedback.Submission = .{
         .delivery = .upload,
         .request_id = 8,
@@ -828,8 +833,8 @@ test "feedback uploads a staged transcript as the only session file" {
     settle(&coordinator);
     // The same report staged again for a retry or an export replaces, never
     // appends to, what it staged before.
-    try std.testing.expectEqual(@as(?u64, first.len), coordinator.stage(key, 0, first));
-    try std.testing.expectEqual(@as(?u64, first.len + second.len), coordinator.stage(key, first.len, second));
+    try std.testing.expectEqual(@as(u64, first.len), try coordinator.stage(key, 0, first));
+    try std.testing.expectEqual(@as(u64, first.len + second.len), try coordinator.stage(key, first.len, second));
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge-2", request));
     settle(&coordinator);
     const body = harness.body[0..harness.body_len];
@@ -923,7 +928,7 @@ test "feedback archives record one result for each dialog, encoding and file out
         defer coordinator.shutdown();
         var request = submission(.archive);
         const transcript = "private-log-sentinel";
-        request.transcript_bytes = coordinator.stage(request.key, 0, transcript).?;
+        request.transcript_bytes = try coordinator.stage(request.key, 0, transcript);
         try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
         // The worker frames the same report: no logs for a launch without a
         // log directory.
