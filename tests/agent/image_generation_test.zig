@@ -1522,13 +1522,16 @@ const image_product = struct {
         var stopped = false;
         for (0..10000) |_| {
             try control.drainAgentEvents();
-            var access = try task.runtime.acquireAccess();
-            defer access.deinit();
-            if (access.pendingUiObservation()) |request| if (answered != request.request_id) {
-                try control.respondUi(task_id, id, request.request_id, .{ .permission = .allow_once });
-                answered = request.request_id;
+            // The user answers only what Product shows: a request Product
+            // adopted and did not settle itself. A request the Agent raised
+            // after this drain is not a card yet; Product may still answer it
+            // at the next drain, as it does routine Host tools.
+            const request_id = task.runtime.pending_ui_request_id;
+            if (request_id != 0 and answered != request_id) {
+                try control.respondUi(task_id, id, request_id, .{ .permission = .allow_once });
+                answered = request_id;
                 cards += 1;
-            };
+            }
             if (stop_effects) |effects| if (!stopped and effects.image_calls.load(.acquire) != 0 and try effects.serverRecordedImage()) {
                 try control.cancel(task_id, id);
                 stopped = true;
