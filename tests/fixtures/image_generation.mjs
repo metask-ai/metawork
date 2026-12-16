@@ -62,6 +62,13 @@ let imageCalls = 0;
 let dialogueCalls = 0;
 let videoPolls = 0;
 const pending = [];
+// The whole create request, byte for byte: seedance-2.0-fast's parameters,
+// lowercase resolution, no audio field.
+const videoCreateBody = JSON.stringify({
+  model: "seedance-2.0-fast",
+  input: { prompt: "A black screen" },
+  parameters: { duration: 5, resolution: "720p", ratio: "16:9" },
+});
 function image(response) {
   response.writeHead(200, { "content-type": "application/json" });
   response.end(
@@ -90,16 +97,8 @@ const server = createServer(async (request, response) => {
         throw Error("video credential or fixture mode");
       const id = "video_fixture";
       if (request.method === "POST" && request.url === "/v1/videos") {
-        const video = JSON.parse(Buffer.concat(chunks));
-        if (
-          video.model !== "wan3.0-video-prime" ||
-          video.input?.prompt !== "A black screen" ||
-          video.parameters?.duration !== 5 ||
-          video.parameters.resolution !== "720P" ||
-          video.parameters.ratio !== "16:9" ||
-          video.parameters.audio !== true
-        )
-          throw Error("video payload");
+        const video = Buffer.concat(chunks).toString();
+        if (video !== videoCreateBody) throw Error(`video payload ${video}`);
         trace({ kind: "video_create", videoAcceptEncoding });
         if (mode === "video-hold") {
           setTimeout(() => response.destroy(), 10_000).unref();

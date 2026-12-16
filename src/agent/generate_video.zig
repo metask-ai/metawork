@@ -218,7 +218,9 @@ pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, ca
     const body = std.json.Stringify.valueAlloc(allocator, .{
         .model = input.model,
         .input = .{ .prompt = value },
-        .parameters = .{ .duration = @as(u8, 5), .resolution = "720P", .ratio = "16:9", .audio = true },
+        // Written for seedance-2.0-fast, the default Metask video model:
+        // 4-15 s, 480p or 720p as its catalog spells them, no audio output.
+        .parameters = .{ .duration = @as(u8, 5), .resolution = "720p", .ratio = "16:9" },
     }, .{}) catch return .{ .failed = .capacity };
     defer allocator.free(body);
     const buffer = allocator.alloc(u8, max_json_bytes) catch return .{ .failed = .capacity };
