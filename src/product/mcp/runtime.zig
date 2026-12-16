@@ -1885,7 +1885,7 @@ pub const Runtime = struct {
             },
             else => null,
         };
-        const outcome = try self.commitPreparedMutation(&preparation);
+        const outcome = try self.commitPreparedMutation(&preparation, .install);
         return .{ .outcome = outcome, .server_id = if (outcome == .saved or outcome == .saved_recovery_required) id else null };
     }
 
@@ -1893,7 +1893,7 @@ pub const Runtime = struct {
         defer std.crypto.secureZero(u8, secret);
         const management = self.mutableManagement(generation, server_id) orelse return self.generationOutcome(generation);
         var preparation = try management.prepareCaptureInstallationCredential(generation, server_id, name, secret);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .save_secret);
     }
 
     pub fn installationConnectionFailed(self: *const Runtime, server_id: []const u8) bool {
@@ -1909,7 +1909,7 @@ pub const Runtime = struct {
     pub fn updateInstallation(self: *Runtime, expected_generation: u64, input: configuration.InstallationUpdate) Error!configuration.ManagementOutcome {
         const management = self.mutableManagement(expected_generation, null) orelse return self.generationOutcome(expected_generation);
         var preparation = try management.prepareInstallationUpdate(expected_generation, input);
-        const outcome = try self.commitPreparedMutation(&preparation);
+        const outcome = try self.commitPreparedMutation(&preparation, null);
         if (outcome == .saved or outcome == .saved_recovery_required) {
             self.updateAdmissionDeadline();
             self.expireAdmission();
@@ -2086,7 +2086,7 @@ pub const Runtime = struct {
         const management = self.mutableManagement(expected_generation, input.server_id) orelse
             return self.generationOutcome(expected_generation);
         var preparation = try management.prepareUpdateHttpConnection(expected_generation, input);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .update);
     }
 
     pub fn updateOauthHttpConnection(
@@ -2100,7 +2100,7 @@ pub const Runtime = struct {
             expected_generation,
             input,
         );
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .update);
     }
 
     pub fn updateStdioConnection(
@@ -2111,7 +2111,7 @@ pub const Runtime = struct {
         const management = self.mutableManagement(expected_generation, input.server_id) orelse
             return self.generationOutcome(expected_generation);
         var preparation = try management.prepareUpdateStdioConnection(expected_generation, input);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .update);
     }
 
     pub fn captureStaticSecret(
@@ -2123,7 +2123,7 @@ pub const Runtime = struct {
         const management = self.mutableManagement(expected_generation, input.server_id) orelse
             return self.generationOutcome(expected_generation);
         var preparation = try management.prepareCaptureStaticSecret(expected_generation, input);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .save_secret);
     }
 
     pub fn captureOauthClientSecret(
@@ -2138,7 +2138,7 @@ pub const Runtime = struct {
             expected_generation,
             input,
         );
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .save_secret);
     }
 
     pub fn captureOauthResource(self: *Runtime, expected_generation: u64, input: configuration.CaptureOauthResourceInput) Error!configuration.CaptureOauthResourceResult {
@@ -2146,7 +2146,7 @@ pub const Runtime = struct {
         if (self.shutting_down or !policy.authorizationAt(&self.state, input.server_id, &.{.awaiting_consent})) return .{ .outcome = .rejected };
         const management = if (self.state.management) |*value| value else return .{ .outcome = .rejected };
         var prepared = try management.prepareCaptureOauthResource(expected_generation, input);
-        const outcome = try self.commitPreparedMutation(&prepared);
+        const outcome = try self.commitPreparedMutation(&prepared, .update);
         var result: configuration.CaptureOauthResourceResult = .{ .outcome = outcome };
         if (outcome == .saved) {
             const registry = management.desiredRegistry() orelse return result;
@@ -2168,7 +2168,7 @@ pub const Runtime = struct {
         const management = self.mutableManagement(expected_generation, input.server_id) orelse
             return self.generationOutcome(expected_generation);
         var preparation = try management.prepareRenameServer(expected_generation, input);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .rename);
     }
 
     pub fn approveConnection(
@@ -2179,7 +2179,7 @@ pub const Runtime = struct {
         const management = self.mutableManagement(expected_generation, input.server_id) orelse
             return self.generationOutcome(expected_generation);
         var preparation = try management.prepareApproveConnection(expected_generation, input);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .approve);
     }
 
     pub fn setServerEnabled(
@@ -2190,7 +2190,7 @@ pub const Runtime = struct {
         const management = self.mutableManagement(expected_generation, input.server_id) orelse
             return self.generationOutcome(expected_generation);
         var preparation = try management.prepareSetServerEnabled(expected_generation, input);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .set_enabled);
     }
 
     pub fn setAllowedTools(
@@ -2201,7 +2201,7 @@ pub const Runtime = struct {
         const management = self.mutableManagement(expected_generation, input.server_id) orelse
             return self.generationOutcome(expected_generation);
         var preparation = try management.prepareSetAllowedTools(expected_generation, input);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .set_allowed_tools);
     }
 
     pub fn removeServer(
@@ -2212,7 +2212,7 @@ pub const Runtime = struct {
         const management = self.mutableManagement(expected_generation, server_id) orelse
             return self.generationOutcome(expected_generation);
         var preparation = try management.prepareRemoveServer(expected_generation, server_id);
-        return self.commitPreparedMutation(&preparation);
+        return self.commitPreparedMutation(&preparation, .delete);
     }
 
     fn mutableManagement(
@@ -2249,13 +2249,34 @@ pub const Runtime = struct {
             },
             else => null,
         };
-        const outcome = try self.commitPreparedMutation(preparation);
+        const outcome = try self.commitPreparedMutation(preparation, .create);
         return .{ .outcome = outcome, .server_id = if (outcome == .saved or outcome == .saved_recovery_required) identity else null };
     }
 
+    /// The configuration changes a user asks for, as their failure record
+    /// names them.
+    pub const ChangeOperation = enum { create, install, update, rename, set_enabled, set_allowed_tools, delete, save_secret, approve };
+
+    /// Records once a configuration change the user asked for that was not
+    /// saved: where it stopped and why. A change refused for what the user
+    /// entered, or because the store was already blocked, leaves no record.
+    fn recordChangeFailure(self: *const Runtime, operation: ChangeOperation, failure: configuration.CommitFailure) void {
+        const sink = self.ports.log_sink orelse return;
+        sink.record(.@"error", .@"mcp.operation_failed", .{
+            .operation = operation,
+            .stage = failure.stage,
+            .@"error" = failure.err,
+            .origin = failure.origin,
+        });
+    }
+
+    /// `operation` names a change the user asked for; flows the Runtime
+    /// drives itself, such as authorization, pass null and are recorded by
+    /// their own result.
     fn commitPreparedMutation(
         self: *Runtime,
         preparation: *configuration.MutationPreparation,
+        operation: ?ChangeOperation,
     ) Error!configuration.ManagementOutcome {
         switch (preparation.*) {
             .unchanged => return .unchanged,
@@ -2267,7 +2288,8 @@ pub const Runtime = struct {
                 var candidate_owned = true;
                 defer if (candidate_owned) candidate.deinit();
                 const management = &self.state.management.?;
-                const outcome = try management.commitPreparedMutation(mutation);
+                var failure: ?configuration.CommitFailure = null;
+                const outcome = try management.commitPreparedMutationReporting(mutation, &failure);
                 const reported_outcome = if (outcome == .saved_recovery_required and
                     management.inspect().health == .outcome_unknown)
                     configuration.ManagementOutcome.indeterminate
@@ -2285,9 +2307,12 @@ pub const Runtime = struct {
                         policy.blockAdmission(&self.state, .persistence_outcome_unknown);
                         self.markChanged();
                     },
-                    .rejected => if (management.inspect().health != .ready) {
-                        policy.blockAdmissionForCurrentState(&self.state);
-                        self.markChanged();
+                    .rejected => {
+                        if (operation) |known| if (failure) |stopped| self.recordChangeFailure(known, stopped);
+                        if (management.inspect().health != .ready) {
+                            policy.blockAdmissionForCurrentState(&self.state);
+                            self.markChanged();
+                        }
                     },
                     .unchanged, .stale_generation => unreachable,
                 }
@@ -2437,7 +2462,7 @@ pub const Runtime = struct {
                 .token_revision = grant.token_revision,
             },
         );
-        const result: state_module.McpRuntimeAuthorizationFailureOutcome = switch (try self.commitPreparedMutation(&preparation)) {
+        const result: state_module.McpRuntimeAuthorizationFailureOutcome = switch (try self.commitPreparedMutation(&preparation, null)) {
             .saved, .saved_recovery_required => .applied,
             .indeterminate => .persistence_outcome_unknown,
             .rejected => .rejected,
@@ -2651,7 +2676,7 @@ pub const Runtime = struct {
                     .redirect_uri = plan.redirect_uri,
                 },
             );
-            switch (try self.commitPreparedMutation(&preparation)) {
+            switch (try self.commitPreparedMutation(&preparation, null)) {
                 .saved, .saved_recovery_required => {},
                 .indeterminate => return .persistence_outcome_unknown,
                 .unchanged, .stale_generation, .rejected => return .rejected,
@@ -2711,7 +2736,7 @@ pub const Runtime = struct {
             return .rejected;
         const management = if (self.state.management) |*value| value else return .rejected;
         var preparation = try management.prepareCompleteDynamicRegistration(input);
-        const outcome = try self.commitPreparedMutation(&preparation);
+        const outcome = try self.commitPreparedMutation(&preparation, null);
         switch (outcome) {
             .saved, .saved_recovery_required => self.releaseBoundary(),
             else => {},
@@ -2771,7 +2796,7 @@ pub const Runtime = struct {
             return .rejected;
         const management = if (self.state.management) |*value| value else return .rejected;
         var preparation = try management.prepareCompleteCodeExchange(input);
-        const outcome = try self.commitPreparedMutation(&preparation);
+        const outcome = try self.commitPreparedMutation(&preparation, null);
         switch (outcome) {
             .saved, .saved_recovery_required => self.releaseBoundary(),
             else => {},
@@ -2951,7 +2976,7 @@ pub const Runtime = struct {
         if (self.shutting_down or self.refresh_job != null) return .rejected;
         const management = if (self.state.management) |*value| value else return .rejected;
         var preparation = try management.prepareOauthOperationRecovery(operation_id);
-        const outcome = try self.commitPreparedMutation(&preparation);
+        const outcome = try self.commitPreparedMutation(&preparation, null);
         switch (outcome) {
             .saved, .saved_recovery_required => self.releaseBoundary(),
             else => {},
@@ -4246,10 +4271,20 @@ test "cold absence supports consent DCR with a secret and reauthorization throug
             .url = "https://other.example.test/mcp",
             .client = .{ .pre_registered = .{ .client_id = "other-client" } },
         };
+        // A change that is not saved is recorded once, with where it stopped:
+        // whether the environment refused the write or it failed otherwise.
+        var records: @import("metawork_log_contract").testing.Records = .{ .only = .@"mcp.operation_failed" };
+        runtime.ports.log_sink = records.sink();
+        defer runtime.ports.log_sink = null;
         effects.registry_effect = .failed;
         try std.testing.expectEqual(.rejected, try runtime.updateOauthHttpConnection(edited_generation, replacement));
         try std.testing.expectEqualStrings(auth_ref, runtime.state.management.?.desiredRegistry().?.servers[0].auth.oauth.?.grant.?.access_token_ref);
         try std.testing.expectEqual(deletion_count, effects.deleted);
+        effects.registry_effect = .environment_failed;
+        try std.testing.expectEqual(.rejected, try runtime.updateOauthHttpConnection(edited_generation, replacement));
+        try std.testing.expectEqual(@as(usize, 2), records.count);
+        try records.expect(0, .@"mcp.operation_failed", .@"error", .{ .operation = "update", .stage = "registry", .origin = "unknown" });
+        try records.expect(1, .@"mcp.operation_failed", .@"error", .{ .operation = "update", .stage = "registry", .origin = "environment" });
         effects.registry_effect = .committed;
         try std.testing.expectEqual(.saved, try runtime.updateOauthHttpConnection(edited_generation, replacement));
         const replaced = runtime.state.management.?.desiredRegistry().?.servers[0].auth.oauth.?;

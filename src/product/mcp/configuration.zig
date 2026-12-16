@@ -559,6 +559,24 @@ pub const MutationCommit = enum {
     blocked,
 };
 
+/// Where a configuration change that was not saved stopped, for the one
+/// record of the operation that asked for it. The store and credential
+/// effects say only whether the environment refused, so `err` is the error
+/// of a step that returned one.
+pub const CommitFailure = struct {
+    stage: enum { encode, credential_probe, journal, credential, registry },
+    err: ?anyerror = null,
+    origin: log.Origin,
+
+    fn note(out: ?*?CommitFailure, value: CommitFailure) void {
+        if (out) |failure| failure.* = value;
+    }
+
+    fn effectOrigin(effect: PersistenceEffect) log.Origin {
+        return if (effect == .environment_failed) .environment else .unknown;
+    }
+};
+
 /// Serial owner for the single durable MCP credential transaction. The plan
 /// owns the registry bytes; callers retain candidate secret storage, which is
 /// securely zeroed on every return path.
@@ -579,6 +597,21 @@ pub const TransactionCoordinator = struct {
         plan: *const MutationPlan,
         candidates: []CandidateCredential,
         limits: Limits,
+    ) (Error || std.mem.Allocator.Error)!MutationCommit {
+        return self.commitReporting(allocator, persistence, credentials, plan, candidates, limits, null);
+    }
+
+    /// `commit`, telling a caller that records the change where one that was
+    /// not saved stopped. A store already blocked is not a new failure.
+    pub fn commitReporting(
+        self: *TransactionCoordinator,
+        allocator: std.mem.Allocator,
+        persistence: MutationPersistence,
+        credentials: CredentialEffects,
+        plan: *const MutationPlan,
+        candidates: []CandidateCredential,
+        limits: Limits,
+        failure: ?*?CommitFailure,
     ) (Error || std.mem.Allocator.Error)!MutationCommit {
         defer for (candidates) |candidate| std.crypto.secureZero(u8, candidate.secret);
         if (self.health != .ready) return .blocked;
@@ -601,33 +634,52 @@ pub const TransactionCoordinator = struct {
 
         for (plan.transaction.candidate_locators) |locator| switch (credentials.probe(locator)) {
             .missing => {},
-            .present, .unavailable => return .not_saved,
+            // A fresh locator that already holds a secret is MetaWork's own.
+            .present => {
+                CommitFailure.note(failure, .{ .stage = .credential_probe, .origin = .internal });
+                return .not_saved;
+            },
+            .unavailable => {
+                CommitFailure.note(failure, .{ .stage = .credential_probe, .origin = .environment });
+                return .not_saved;
+            },
         };
 
-        switch (persistence.commitJournal(journal_bytes)) {
+        const journal = persistence.commitJournal(journal_bytes);
+        switch (journal) {
             .committed => {},
-            .failed, .environment_failed => return .not_saved,
+            .failed, .environment_failed => {
+                CommitFailure.note(failure, .{ .stage = .journal, .origin = CommitFailure.effectOrigin(journal) });
+                return .not_saved;
+            },
             .outcome_unknown => {
+                CommitFailure.note(failure, .{ .stage = .journal, .origin = .unknown });
                 self.setHealth(.outcome_unknown, .unknown);
                 return .not_saved_recovery_required;
             },
         }
         for (plan.transaction.candidate_locators) |locator| {
             const candidate = candidateForLocator(candidates, locator) orelse unreachable;
-            if (!credentials.create(locator, candidate.secret))
+            if (!credentials.create(locator, candidate.secret)) {
+                CommitFailure.note(failure, .{ .stage = .credential, .origin = .unknown });
                 return self.recoverBase(
                     persistence,
                     credentials,
                     plan.transaction.candidate_locators,
                 );
+            }
         }
-        switch (persistence.commitRegistry(registry_bytes)) {
+        const registry = persistence.commitRegistry(registry_bytes);
+        switch (registry) {
             .committed => {},
-            .failed, .environment_failed => return self.recoverBase(
-                persistence,
-                credentials,
-                plan.transaction.candidate_locators,
-            ),
+            .failed, .environment_failed => {
+                CommitFailure.note(failure, .{ .stage = .registry, .origin = CommitFailure.effectOrigin(registry) });
+                return self.recoverBase(
+                    persistence,
+                    credentials,
+                    plan.transaction.candidate_locators,
+                );
+            },
             .outcome_unknown => {
                 self.setHealth(.outcome_unknown, .unknown);
                 return .registry_outcome_unknown;
@@ -3031,18 +3083,32 @@ pub const ManagementPort = struct {
         self: *ManagementPort,
         mutation: *PreparedMutation,
     ) std.mem.Allocator.Error!ManagementOutcome {
+        return self.commitPreparedMutationReporting(mutation, null);
+    }
+
+    /// `commitPreparedMutation`, telling a caller that records the change
+    /// where one that was not saved stopped.
+    pub fn commitPreparedMutationReporting(
+        self: *ManagementPort,
+        mutation: *PreparedMutation,
+        failure: ?*?CommitFailure,
+    ) std.mem.Allocator.Error!ManagementOutcome {
         if (!self.mutationReady(mutation.plan.transaction.base_generation))
             return .rejected;
-        const commit = self.coordinator.commit(
+        const commit = self.coordinator.commitReporting(
             self.allocator,
             self.persistence,
             self.credentials,
             &mutation.plan,
             mutation.candidates,
             self.limits,
+            failure,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return .rejected,
+            else => {
+                CommitFailure.note(failure, .{ .stage = .encode, .err = err, .origin = .internal });
+                return .rejected;
+            },
         };
         return switch (commit) {
             .saved => saved: {

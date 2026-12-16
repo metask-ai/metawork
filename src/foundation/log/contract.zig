@@ -60,6 +60,7 @@ pub const Event = enum {
     @"skill.builtin_unavailable",
     @"skill.operation_failed",
     @"mcp.server_state_changed",
+    @"mcp.operation_failed",
     @"mcp.refresh_paused",
     @"mcp.refresh_stats",
     @"mcp.authorization_finished",

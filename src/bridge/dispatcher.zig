@@ -5657,7 +5657,12 @@ pub const Dispatcher = struct {
         const pending = self.mcp_draft_probe orelse return;
         var buffer: [32 * 1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        std.json.Stringify.value(.{ .outcome = "redirected", .endpoint = result.redirected }, .{}, &writer) catch return self.finishMcpHttpDraft("failed");
+        std.json.Stringify.value(.{ .outcome = "redirected", .endpoint = result.redirected }, .{}, &writer) catch |err| {
+            // The probe itself is recorded with its result; answering it
+            // failed here.
+            self.recordCommandFailure(@field(commands.Name, commands.mcp_probe_http_draft), err);
+            return self.finishMcpHttpDraft("failed");
+        };
         self.mcp_draft_probe = null;
         pending.success(writer.buffered());
     }
@@ -5707,7 +5712,10 @@ pub const Dispatcher = struct {
         const saved = result orelse return reply.success("{\"outcome\":\"failed\"}");
         const control = self.control orelse return reply.success("{\"outcome\":\"unavailable\"}");
         var buffer: [256]u8 = undefined;
-        const response = self.finishMcpCreate(control, &buffer, saved) catch return reply.success("{\"outcome\":\"unavailable\"}");
+        const response = self.finishMcpCreate(control, &buffer, saved) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.mcp_verify_add_http_draft), err);
+            return reply.success("{\"outcome\":\"unavailable\"}");
+        };
         reply.success(response);
     }
 
