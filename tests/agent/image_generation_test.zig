@@ -1559,7 +1559,7 @@ test "ViewImage first restore invalidates a legacy Write grant, matching policy 
     try checkpointTools(current_host_tools, true, .current);
 }
 
-test "LoadOfficeDependencies first restore invalidates a six-Host-tool Write grant once" {
+test "LoadPythonRuntime first restore invalidates a six-Host-tool Write grant once" {
     // The release before it registered six Host tools and no allow rule.
     try checkpointTools(6, true, .current);
     try checkpointTools(6, false, .current);

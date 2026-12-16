@@ -1,4 +1,4 @@
-//! A Task's Office request: the Run whose LoadOfficeDependencies found the
+//! A Task's Office request: the Run whose LoadPythonRuntime found the
 //! managed Office Python not ready while someone could answer, and what the
 //! user did with it. It lives only in memory: after a restart the user asks
 //! again and the model calls again.

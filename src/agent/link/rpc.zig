@@ -158,9 +158,9 @@ pub const Callback = enum(u16) {
     /// exchange; only a catalog refresh opens a replacement. Names the
     /// transport.
     mcp_connection_lost = 15,
-    /// A Run's LoadOfficeDependencies: the managed Python's state the Run
+    /// A Run's LoadPythonRuntime: the managed Python's state the Run
     /// started with. Names the Session and carries the Run.
-    office_dependencies = 16,
+    python_runtime = 16,
     /// A Run's ManageScheduledTasks call, for the Host's main thread to
     /// answer with `answer_scheduled_tasks`. Names the Session and carries
     /// the Run. Since revision 19.
@@ -459,7 +459,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_manage => McpManageCall,
         .scheduled_tasks => ScheduledTasksCall,
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
-        .office_dependencies => struct { run_id: u64 },
+        .python_runtime => struct { run_id: u64 },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
@@ -477,7 +477,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_manage => McpManageReply,
         .scheduled_tasks => contract.scheduled_tasks.Submitted,
         .office_read => contract.read_office.Outcome,
-        .office_dependencies => ?contract.load_office_dependencies.Outcome,
+        .python_runtime => ?contract.load_python_runtime.Outcome,
         .vision_read => contract.view_image.Read,
         .delivery_inspect => contract.FileDeliveryInspection,
         .media_credential_read => ?[]const u8,
@@ -1160,19 +1160,19 @@ test "a callback is read with the callback set, and a control frame says which i
     try testing.expect((try decodeResponse(Callback.mcp_connection_lost, arena.allocator(), lost_answer)) == .ok);
 
     // A Run asks for the Office Python's state it started with.
-    const office = try encodeRequest(Callback.office_dependencies, testing.allocator, 5, .{ .run_id = 31 });
+    const office = try encodeRequest(Callback.python_runtime, testing.allocator, 5, .{ .run_id = 31 });
     defer testing.allocator.free(office);
     const office_header = try decodeHeader(Callback, office);
-    try testing.expectEqual(Callback.office_dependencies, office_header.method);
-    try testing.expectEqual(@as(u64, 31), (try decodeRequest(Callback.office_dependencies, arena.allocator(), office_header.body)).run_id);
-    const ready = try encodeOk(Callback.office_dependencies, testing.allocator, .{ .status = .ready, .python = "/data/components/python/bin/python3.14", .version = "2026.12.12" });
+    try testing.expectEqual(Callback.python_runtime, office_header.method);
+    try testing.expectEqual(@as(u64, 31), (try decodeRequest(Callback.python_runtime, arena.allocator(), office_header.body)).run_id);
+    const ready = try encodeOk(Callback.python_runtime, testing.allocator, .{ .status = .ready, .python = "/data/components/python/bin/python3.14", .version = "2026.12.12" });
     defer testing.allocator.free(ready);
-    const decoded = (try decodeResponse(Callback.office_dependencies, arena.allocator(), ready)).ok.?;
-    try testing.expectEqual(contract.load_office_dependencies.Status.ready, decoded.status);
+    const decoded = (try decodeResponse(Callback.python_runtime, arena.allocator(), ready)).ok.?;
+    try testing.expectEqual(contract.load_python_runtime.Status.ready, decoded.status);
     try testing.expectEqualStrings("/data/components/python/bin/python3.14", decoded.python.?);
-    const none = try encodeOk(Callback.office_dependencies, testing.allocator, null);
+    const none = try encodeOk(Callback.python_runtime, testing.allocator, null);
     defer testing.allocator.free(none);
-    try testing.expect((try decodeResponse(Callback.office_dependencies, arena.allocator(), none)).ok == null);
+    try testing.expect((try decodeResponse(Callback.python_runtime, arena.allocator(), none)).ok == null);
 
     for ([_]Control{ .{ .ping = 3 }, .{ .pong = 3 }, .{ .cancel = 77 }, .{ .credit = .{ .count = 1, .bytes = 2 } } }) |sent| {
         const encoded = try payload.encodeAlloc(Control, testing.allocator, sent);

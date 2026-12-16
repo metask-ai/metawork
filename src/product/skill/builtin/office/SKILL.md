@@ -1,11 +1,11 @@
 ---
 name: office
-description: "Create or edit Word (.docx), PowerPoint (.pptx) and Excel (.xlsx) files while keeping existing content and formatting, and calculate over spreadsheet data (.xlsx, .csv, .tsv) with scripts: count, sum, group, sort, filter or compare rows and sheets. To read, summarize or locate content, call ReadOffice instead."
+description: "Work on Word (.docx), PowerPoint (.pptx) and Excel (.xlsx) files with Python scripts: analyze what ReadOffice does not return (layouts, masters, styles, colors, shape positions, charts), create or edit files while keeping existing content and formatting, and calculate over spreadsheet data (.xlsx, .csv, .tsv): count, sum, group, sort, filter or compare rows and sheets. To read, summarize or locate text, call ReadOffice instead."
 ---
 
 Read source documents, .csv and .tsv included, with `ReadOffice`: its first page is an overview; then read only what the task needs with `sheet`, `range` or `find`. To count, sum, group, sort, filter or compare across many rows or sheets, run a script instead of computing from pages; in a script, open .csv and .tsv with `encoding="utf-8-sig"`, or `"gb18030"` if that fails, and parse them with the `csv` module.
 
-Call `LoadOfficeDependencies` before writing or calculating. Only `ready` supplies the Python: run your scripts with it through the shell. It has python-docx, python-pptx, openpyxl, XlsxWriter, lxml and Pillow; installing anything else into it breaks it. For any other status, stop and tell the user what the tool says that status means.
+Call `LoadPythonRuntime` before running any script, for reading and analysis too. Only `ready` supplies the Python: run your scripts with it through the shell, never with a system `python`. It has python-docx, python-pptx, openpyxl, XlsxWriter, lxml and Pillow, and no pandas or numpy; installing anything else into it breaks it. For any other status, stop and tell the user what the tool says that status means.
 
 Work on a copy in the task workspace and keep the original unless the user asks to replace it. Change only what was asked. These calls silently lose content:
 - Word: assigning `paragraph.text` or `cell.text` drops runs, links, fields and formatting; edit the matching run. Chinese, Japanese and Korean text needs a `w:eastAsia` font as well as `run.font.name`. Tracked changes, comment anchors, headers and footers are not in the body paragraph list; inspect them separately.

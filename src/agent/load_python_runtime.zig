@@ -1,11 +1,11 @@
-//! LoadOfficeDependencies: where the product-managed Office Python is, as
+//! LoadPythonRuntime: where the product-managed Office Python is, as
 //! Product found it when the Run started. The tool takes no path, URL or
 //! command and starts nothing; whether a download may start is the user's
 //! answer on the product card.
 const std = @import("std");
 
-pub const name = "LoadOfficeDependencies";
-pub const description = "Get the product-managed Python for Office creation, editing and calculation. This query never starts a download. Only ready returns an executable. Any other status means stop and tell the user: awaiting_confirmation, downloading, verifying, installing, failed, repair_required and cancelled are handled on the download card in this conversation, and the user continues from there; declined means the user chose not to download it for this request, so do what you can without it; unattended means no one can answer in this run, so the component must first be installed from a conversation.";
+pub const name = "LoadPythonRuntime";
+pub const description = "Get MetaWork's own Python, with python-docx, python-pptx, openpyxl, XlsxWriter, lxml, Pillow and the standard library; it has no pandas or numpy, and installing anything into it breaks it. Call this before any Python script that works on files: reading and analyzing Word, PowerPoint, Excel, CSV or TSV files (layouts, masters, styles, colors, shape positions and charts included), creating, editing or calculating. Run the script through the shell with the python it returns; never use a system python for these files. The user's own Python projects keep their own environment. This call never starts a download. Only ready returns an executable. Any other status means stop and tell the user: awaiting_confirmation, downloading, verifying, installing, failed, repair_required and cancelled are handled on the download card in this conversation, and the user continues from there; declined means the user chose not to download it for this request, so do what you can without it; unattended means no one can answer in this run, so it must first be installed from a conversation.";
 pub const schema =
     \\{"type":"object","properties":{},"additionalProperties":false}
 ;

@@ -2520,7 +2520,7 @@ test "a routine read is answered at adoption with no card and no record" {
 }
 
 test "MetaWork's routine tools are answered at adoption in manual and automatic review: no card, no record, no review" {
-    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "DeliverFile", "LoadOfficeDependencies", "GenerateImage" }) |name| {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "DeliverFile", "LoadPythonRuntime", "GenerateImage" }) |name| {
         var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
         var transport: ReviewerTransport = .{};
         var configuration = productControlConfiguration();
@@ -6106,7 +6106,7 @@ test "restart recovery revalidates live authority and continues the same Convers
     );
     try std.testing.expectEqual(@as(usize, 18), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
-    for ([_][]const u8{ "ViewImage", "LoadOfficeDependencies" }) |expected| for (restored_tools) |name| {
+    for ([_][]const u8{ "ViewImage", "LoadPythonRuntime" }) |expected| for (restored_tools) |name| {
         if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), expected)) break;
     } else return error.TestExpectedEqual;
 

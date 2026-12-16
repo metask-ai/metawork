@@ -1,5 +1,5 @@
 //! A Task's Office request end to end: real Core, a local provider whose
-//! model calls LoadOfficeDependencies, Product Control, and Application's
+//! model calls LoadPythonRuntime, Product Control, and Application's
 //! component installer over a flat input directory (METAWORK_OFFICE_INPUT_DIR)
 //! or, without one, a fetcher that never reaches a download site.
 const f = @import("lifecycle_fixture");
@@ -122,7 +122,7 @@ const SchedulePersistence = struct {
 };
 
 /// Product's own completions: a Task's title, and the review of an
-/// auto-review Task, which LoadOfficeDependencies must never reach. A
+/// auto-review Task, which LoadPythonRuntime must never reach. A
 /// review here denies, so reaching it would show in the tool's result.
 const FixtureReviewer = struct {
     fn create(_: ?*anyopaque, a: std.mem.Allocator, binding: f.lifecycle.ModelBinding) anyerror!*f.lifecycle.Completion {
@@ -344,7 +344,7 @@ const Rig = struct {
 
     /// Waits until the Run has ended and its Task is idle, and until the
     /// projection shows `expected` in the Task page. A Run that asks the
-    /// user anything fails the test: LoadOfficeDependencies never asks.
+    /// user anything fails the test: LoadPythonRuntime never asks.
     fn waitRun(self: *Rig, task_id: u64, run_id: u64, expected: []const u8) !task_api.RunOutcome {
         var wait = self.wakes.begin();
         while (true) : (try wait.next()) {
