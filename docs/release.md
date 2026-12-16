@@ -5,7 +5,7 @@
 1. 更新 `app.zon` 中的产品版本及各包的版本镜像，在 `CHANGELOG.md` 写入该版本的发布说明。通过 PR 将 `chore: release` 提交合入 `main`。
 2. 在合入的确切提交上推送 `v<major>.<minor>.<patch>` 标签。[Release workflow](../.github/workflows/release.yml) 核对标签属于 `main` 的历史、版本与 `app.zon` 一致，并从 CHANGELOG 对应版本段创建或更新 Release 草稿。
 3. 草稿作业通过后，CI 从该标签为 Windows 和 macOS 的 x64、ARM64 分别运行打包脚本。Windows 验证未签名安装器，macOS 验证 ad hoc 签名的 `.app`。正式分发使用**同一标签的提交**和对应 target 的锁定 AgentCore bundle，在持有签名身份的机器上按[Windows 分发](windows-distribution.md)生成并验证签名安装器，按[macOS 分发](macos-distribution.md)签名、公证并验证 DMG。
-4. 将两份 macOS DMG、两份 Windows NSIS EXE 和打包同时产出的四份更新 ZIP 上传到本版本的下载目录，逐一读回验证；再按[更新包与签名 feed](#更新包与签名-feed)签名并最后上传四份 feed。在同一发布窗口公开 GitHub Release、更新浏览器清单，并从公开的 `manifest.json` 核对四个下载地址。GitHub Release 只刊载版本说明，安装包由下载主机分发。已发布版本的修正使用新的 patch 版本和标签。
+4. 将两份 macOS DMG、两份 Windows NSIS EXE 和打包同时产出的四份更新 ZIP 上传到本版本的下载目录，逐一读回验证；再在发布机上运行 `node scripts/sign-update.mjs release <版本>` 一次签出四份 feed（见[更新包与签名 feed](#更新包与签名-feed)），最后上传。在同一发布窗口公开 GitHub Release、更新浏览器清单，并从公开的 `manifest.json` 核对四个下载地址。GitHub Release 只刊载版本说明，安装包由下载主机分发。已发布版本的修正使用新的 patch 版本和标签。
 
 ## 浏览器下载清单
 
@@ -35,29 +35,19 @@
 
 应用内更新由 Native SDK 负责：客户端按 `app.zon` 的 `.updates` 读取 `https://downloads.metask-ai.com/metawork/updates/{channel}/{target}/native-update.json`，用其中信任的公钥验签后下载、校验并安装更新 ZIP。渠道只有 `stable`。feed 的地址固定，与版本无关：已安装的客户端只会请求这一个地址。
 
-`npm run package:windows` 用同一个已签名镜像同时产出安装器和 `metawork-<版本>-windows-<x64|arm64>.zip`；`npm run package:macos` 在 Developer ID 签名、公证之后产出与 DMG 内应用逐字节相同的 `metawork-<版本>-macos-<arm64|x64>.zip`，以及 SDK 放入应用包的 `Contents/Helpers/native-update` 和 `native-update.keys`。签名打包在 `app.zon` 仍是占位公钥时拒绝运行。
+`npm run package:windows` 用同一个已签名镜像同时产出安装器和 `metawork-<版本>-windows-<x64|arm64>.zip`；`npm run package:macos` 在 Developer ID 签名、公证之后产出与 DMG 内应用逐字节相同的 `metawork-<版本>-macos-<arm64|x64>.zip`，以及 SDK 放入应用包的 `Contents/Helpers/native-update` 和 `native-update.keys`。签名打包拒绝占位公钥。
 
 从第一个打开 SDK 更新的版本起，每次发版依次：
 
 1. 把四份 ZIP 与安装包一起上传到 `https://downloads.metask-ai.com/metawork/v<版本>/`，逐一取回，核对字节数和 SHA-256。
-2. 在发布机上用主钥（或[换钥](#换钥)规程指定的那把钥）签四份 feed。脚本按版本和 target 推出归档地址，只用 `app.zon` 声明的渠道，不提供降级，签完立即自验：
+2. 在发布机上用主钥（或[换钥](#换钥)规程指定的那把钥）一次签出四份 feed。主钥放在默认位置（见[发布更新密钥](#发布更新密钥)）时不用任何配置，每次发版在该版本标签的检出里只运行：
 
 ```bash
-set -eu
-for target in macos-aarch64 macos-x86_64 windows-x86_64 windows-aarch64; do
-  case "$target" in
-    macos-aarch64)   zip="metawork-${VERSION}-macos-arm64.zip" ;;
-    macos-x86_64)    zip="metawork-${VERSION}-macos-x64.zip" ;;
-    windows-x86_64)  zip="metawork-${VERSION}-windows-x64.zip" ;;
-    windows-aarch64) zip="metawork-${VERSION}-windows-arm64.zip" ;;
-  esac
-  mkdir -p "feeds/updates/stable/$target"
-  node scripts/sign-update.mjs sign "zig-out/package/$zip" "$target" \
-    --private-key "$UPDATE_KEY" --output "feeds/updates/stable/$target/native-update.json"
-done
+node scripts/sign-update.mjs release <版本>
 ```
 
-3. **最后**把 `feeds/updates/stable/` 下的四份 feed 按原目录名上传到 `https://downloads.metask-ai.com/metawork/updates/stable/`，再以客户端请求的地址取回 feed 和 ZIP，逐一核对：`node scripts/sign-update.mjs verify <取回的 ZIP> <target> <取回的 feed>`。下载主机对不存在的路径返回 200 的兜底页，CDN 会缓存它，所以 feed 上传之前任何人都不请求 feed 的地址；第一个打开 SDK 更新的版本必须在它公开之前上传自己的四份 feed。
+命令只从 `https://downloads.metask-ai.com/metawork/v<版本>/` 的固定地址读回第 1 步上传的四份 ZIP，逐一按 `verify` 的规则核对（文件名不带 `-updatetest`，应用信任的公钥与 `app.zon` 一致），再签出并自验四份 feed，写到 `zig-out/update-feeds/v<版本>/updates/stable/<target>/native-update.json`（`--output` 可换目录，目录必须还不存在）。任何一份失败，整条命令失败，不留半套 feed。归档地址按版本和 target 推出，只用 `app.zon` 声明的渠道，不提供降级；`app.zon` 的版本必须就是 `<版本>`。私钥只由 SDK 签名器读取，命令不打印、不记录它的内容和路径。
+3. **最后**把 `zig-out/update-feeds/v<版本>/updates/stable/` 下的四份 feed 按原目录名上传到 `https://downloads.metask-ai.com/metawork/updates/stable/`，再以客户端请求的地址取回 feed 和 ZIP，逐一核对：`node scripts/sign-update.mjs verify <取回的 ZIP> <target> <取回的 feed>`。下载主机对不存在的路径返回 200 的兜底页，CDN 会缓存它，所以 feed 上传之前任何人都不请求 feed 的地址；第一个打开 SDK 更新的版本必须在它公开之前上传自己的四份 feed。
 4. 保留本次四份 feed 的副本。撤回坏版本时把上一版的副本原样重新上传；已装上的用户由新的 patch 版本修复，不签降级。下载主机返回 `Cache-Control: public, max-age=300, s-maxage=600`（2026-12-15 实测），撤回或更新后的 feed 最长约 10 分钟才到达全部客户端；读回仍是旧内容时等待或在 CloudBase 刷新该路径。
 
 CI 的 Windows 打包作业用一次性生成的密钥对本次 ZIP 运行 `node scripts/sign-update.mjs check`，确认它能通过 SDK 的签名检查；发布密钥从不进入 CI。
@@ -70,9 +60,15 @@ CI 的 Windows 打包作业用一次性生成的密钥对本次 ZIP 运行 `node
 
 ### 发布更新密钥
 
-客户端信任 `app.zon` `.updates` 中的 `public_key`（主钥 A）和 `public_keys`（离线备用钥 B）。两把私钥都只由发布负责人在发布机上生成和保管，不进入仓库、构建产物、下载主机或 CI。仓库现在填的是两把**占位公钥**（固定标签的 SHA-256，没有人持有对应私钥）：签名打包、`sign-update.mjs sign` 和推送的版本标签都会拒绝它们。
+客户端信任 `app.zon` `.updates` 中的 `public_key`（主钥 A）和 `public_keys`（离线备用钥 B）。两把私钥都只由发布负责人在发布机上生成和保管，不进入仓库、任何检出或 worktree、构建产物、下载主机或 CI；签 feed 只在发布机上做。
 
-首次填写，在第一个打开 SDK 更新的版本之前：
+`sign-update.mjs` 的 `release` 和 `sign` 按这个顺序找 A：`--private-key <路径>`（单次指定）；环境变量 `METAWORK_UPDATE_SIGNING_KEY`（值是路径，用来覆盖默认位置）；默认位置 `~/.native/update-keys/com.metask.metawork/update-A.key`。`~` 照 Native SDK 工具的做法取：先 `HOME`，再 `USERPROFILE`。`~/.native` 是 Native SDK 的用户级工具目录（SDK 自己的 Android 调试签名钥也在 `~/.native/android/debug.keystore`），按 app id 分子目录，同一台机器上别的应用不会混用。三处都没有时命令报错，并写出默认位置。默认位置不放在 `~/.metawork` 下：那里是 MetaWork 的全局指令目录，App 的 Agent 会去读。落在仓库目录里的路径（worktree 也在其中）无论从哪里给出都会被拒绝。脚本不读、不打印、不记录私钥内容，签名出错时也不写出它的路径。
+
+**清理 Native SDK 缓存时只删 `~/.native/toolchains`（下载的工具链），不能删整个 `~/.native`：** 那样会连同 `update-keys` 下的主钥一起删掉，丢了只能按[换钥](#换钥)规程处理。
+
+仓库已填入两把正式公钥（2026-12-16）。此前的两把**占位公钥**（固定标签的 SHA-256，没有人持有对应私钥）仍被签名打包、`sign-update.mjs sign`/`release` 和推送的版本标签拒绝，防止退回到占位值。
+
+首次填写（已于 2026-12-16 完成，换钥时照同样步骤生成新钥）：
 
 1. 在发布机上分别生成两把钥，命令各打印一行 base64 公钥：
 
@@ -82,7 +78,7 @@ native update keygen --private-key <备用钥 B 的保管路径>
 ```
 
 2. 把 A 的公钥填入 `app.zon` 的 `.public_key = "…"`，把 B 的公钥填入 `.public_keys = .{"…"}`，两处都替换掉占位值，其余字段不动。
-3. A 存放在发布机的加密位置并另存一份离线副本；B 只存离线副本，平时不放在发布机上。任何一把丢失都无法补回。
+3. A 存放在发布机的默认位置 `~/.native/update-keys/com.metask.metawork/update-A.key`（或 `METAWORK_UPDATE_SIGNING_KEY` 指向的位置），并另存一份离线副本；B 只存离线副本，平时不放在发布机上。任何一把丢失都无法补回。
 
 #### 换钥
 

@@ -10,11 +10,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const updatesOpenLine = "    .updates = .{";
 export const updatesCloseLine = "    },";
 
-// Until the release keys exist, app.zon names two public keys nobody holds
-// a private key for: each is the SHA-256 of a fixed label. A build that still
-// carries them verifies no feed at all, so it fails closed instead of
-// trusting a key someone could sign with. Signed packages, release feeds and
-// tagged release builds refuse them (requireReleaseUpdateKeys).
+// Before the release keys existed, app.zon named two public keys nobody
+// holds a private key for: each is the SHA-256 of a fixed label. A build
+// carrying them verifies no feed at all. Signed packages, release feeds and
+// tagged release builds still refuse them (requireReleaseUpdateKeys), so
+// app.zon cannot slip back to them.
 export const placeholderUpdateKeyLabels = Object.freeze([
   "MetaWork update public key placeholder: primary",
   "MetaWork update public key placeholder: backup",
@@ -194,8 +194,8 @@ export function releaseArchive(target, version, executableName) {
   });
 }
 
-// `node scripts/update-config.mjs --require-release-keys` fails while
-// app.zon still names the placeholders; release.yml runs it on every tag.
+// `node scripts/update-config.mjs --require-release-keys` fails if app.zon
+// names a placeholder; release.yml runs it on every tag.
 const invokedPath = process.argv[1]
   ? pathToFileURL(path.resolve(process.argv[1])).href
   : null;
