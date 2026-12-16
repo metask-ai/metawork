@@ -774,9 +774,10 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         return if (self.feedback) |*coordinator| coordinator.submit(responder, bridge_id, request) else false;
     }
-    fn stageFeedback(context: *anyopaque, key: []const u8, offset: u64, text: []const u8) ?u64 {
+    fn stageFeedback(context: *anyopaque, key: []const u8, offset: u64, text: []const u8) anyerror!u64 {
         const self: *App = @ptrCast(@alignCast(context));
-        return if (self.feedback) |*coordinator| coordinator.stage(key, offset, text) else null;
+        const coordinator = if (self.feedback) |*value| value else return error.FeedbackUnavailable;
+        return coordinator.stage(key, offset, text);
     }
     fn automaticReportsAllowed(context: *const anyopaque) bool {
         const self: *const App = @ptrCast(@alignCast(context));

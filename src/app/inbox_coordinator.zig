@@ -1604,13 +1604,15 @@ pub const Coordinator = struct {
             return true;
         }
         var body: std.Io.Writer.Allocating = .init(self.allocator);
-        inbox.writeSendBody(&body.writer, address.slice(), request.text) catch {
+        inbox.writeSendBody(&body.writer, address.slice(), request.text) catch |err| {
             body.deinit();
+            self.recordLocalFailure(.send, .encode, err);
             respondSendState(target, .failed);
             return true;
         };
-        const owned = body.toOwnedSlice() catch {
+        const owned = body.toOwnedSlice() catch |err| {
             body.deinit();
+            self.recordLocalFailure(.send, .encode, err);
             respondSendState(target, .failed);
             return true;
         };
@@ -1619,8 +1621,9 @@ pub const Coordinator = struct {
             .body = owned,
             .request_key = request_key,
             .log_id = .generate(self.io),
-        } }) catch {
+        } }) catch |err| {
             self.allocator.free(owned);
+            self.recordLocalFailure(.send, .start, err);
             respondSendState(target, .failed);
             return true;
         };
@@ -1994,13 +1997,45 @@ pub const Coordinator = struct {
         respondSend(self.allocator, work.reply, state, if (job.sent) |*message| message else null);
     }
 
+    /// What the inbox was doing when it failed on this device, before any
+    /// request reached the service.
+    const LocalRequest = enum { send, page, remote, task, file, people, open_file, forward, list, sync, stream };
+
+    /// Records once a request that failed here, before it reached the
+    /// service; the service's refusals are inbox.request_rejected. A
+    /// coordinator that is not bound has nothing to start, and is not a
+    /// failure. A request the person is waiting on is an error; the
+    /// background's own work is a warning.
+    fn recordLocalFailure(self: *const Coordinator, request: LocalRequest, stage: enum { encode, start, open }, err: anyerror) void {
+        if (err == error.Unbound) return;
+        const sink = self.log_sink orelse return;
+        const level: log.Level = switch (request) {
+            .send, .page, .remote, .task, .file, .people, .open_file => .@"error",
+            .forward, .list, .sync, .stream => .warn,
+        };
+        sink.record(level, .@"inbox.request_failed", .{
+            .request = request,
+            .stage = stage,
+            .@"error" = err,
+            .origin = switch (err) {
+                error.OutOfMemory, error.WrongThread => log.Origin.internal,
+                // A thread the system would not start, or a page it would
+                // not open.
+                else => if (stage == .encode) log.Origin.internal else log.Origin.environment,
+            },
+        });
+    }
+
     fn openDownload(self: *Coordinator, detail: *const inbox.Detail, key: []const u8) inbox.FileOpenState {
         const url = switch (detail.kind) {
             .file => |file| file.download_url orelse return .not_downloadable,
             else => return .not_downloadable,
         };
         if (url.len > native_sdk.platform.max_external_url_bytes or !inbox.validDownloadUrl(url, key)) return .not_downloadable;
-        self.host.open_fn(self.host.context, url) catch return .failed;
+        self.host.open_fn(self.host.context, url) catch |err| {
+            self.recordLocalFailure(.open_file, .open, err);
+            return .failed;
+        };
         return .opened;
     }
 
@@ -2021,7 +2056,8 @@ pub const Coordinator = struct {
                 if (self.forward == null) {
                     var forward: ?inbox.ForwardStart = null;
                     self.call(.{ .begin_forward = .{ .now_ms = now_ms, .out = &forward } });
-                    if (forward) |value| self.forward = self.startJob(.{ .forward = value }) catch failed: {
+                    if (forward) |value| self.forward = self.startJob(.{ .forward = value }) catch |err| failed: {
+                        self.recordLocalFailure(.forward, .start, err);
                         self.call(.{ .complete_forward = .{ .now_ms = now_ms, .wall_ms = 0, .id = value.id, .result = .{ .failure = .{ .transport = .{} } } } });
                         break :failed null;
                     };
@@ -2029,21 +2065,24 @@ pub const Coordinator = struct {
                 if (self.list == null) {
                     var list: ?inbox.ListStart = null;
                     self.call(.{ .begin_list = &list });
-                    if (list) |value| self.list = self.startJob(.{ .list = value }) catch failed: {
+                    if (list) |value| self.list = self.startJob(.{ .list = value }) catch |err| failed: {
+                        self.recordLocalFailure(.list, .start, err);
                         self.call(.{ .complete_list = .{ .id = value.id, .result = .failed } });
                         break :failed null;
                     };
                 }
                 if (self.page == null) if (self.page_next) |work| {
                     self.page_next = null;
-                    self.page = self.startJob(.{ .page = work }) catch failed: {
+                    self.page = self.startJob(.{ .page = work }) catch |err| failed: {
+                        self.recordLocalFailure(.page, .start, err);
                         respondPageState(work.reply, work.peer.slice(), .failed);
                         break :failed null;
                     };
                 };
                 if (self.remote == null) if (self.remote_next) |work| {
                     self.remote_next = null;
-                    self.remote = self.startJob(.{ .remote = work }) catch failed: {
+                    self.remote = self.startJob(.{ .remote = work }) catch |err| failed: {
+                        self.recordLocalFailure(.remote, .start, err);
                         if (work.kind == .before) respondPageState(work.kind.before.reply, work.peer.slice(), .failed);
                         break :failed null;
                     };
@@ -2052,28 +2091,32 @@ pub const Coordinator = struct {
             if (self.sync == null and self.mirror.broken == null) {
                 var sync: ?inbox.SyncStart = null;
                 self.call(.{ .begin_sync = .{ .now_ms = now_ms, .out = &sync } });
-                if (sync) |value| self.sync = self.startJob(.{ .sync = value }) catch failed: {
+                if (sync) |value| self.sync = self.startJob(.{ .sync = value }) catch |err| failed: {
+                    self.recordLocalFailure(.sync, .start, err);
                     self.call(.{ .complete_sync = .{ .now_ms = now_ms, .wall_ms = 0, .id = value.id, .result = .{ .failed = .{ .transport = .{} } } } });
                     break :failed null;
                 };
             }
             if (self.task == null) if (self.task_next) |work| {
                 self.task_next = null;
-                self.task = self.startJob(.{ .task = work }) catch failed: {
+                self.task = self.startJob(.{ .task = work }) catch |err| failed: {
+                    self.recordLocalFailure(.task, .start, err);
                     respondTaskState(work.reply, .failed);
                     break :failed null;
                 };
             };
             if (self.file == null) if (self.file_next) |work| {
                 self.file_next = null;
-                self.file = self.startJob(.{ .file = work }) catch failed: {
+                self.file = self.startJob(.{ .file = work }) catch |err| failed: {
+                    self.recordLocalFailure(.file, .start, err);
                     respondFileState(work.reply, .failed);
                     break :failed null;
                 };
             };
             if (self.people == null) if (self.people_next) |work| {
                 self.people_next = null;
-                self.people = self.startJob(.{ .people = work }) catch failed: {
+                self.people = self.startJob(.{ .people = work }) catch |err| failed: {
+                    self.recordLocalFailure(.people, .start, err);
                     respondPeopleState(work.reply, .failed);
                     break :failed null;
                 };
@@ -2165,7 +2208,8 @@ pub const Coordinator = struct {
         var opening: ?inbox.StreamStart = null;
         self.call(.{ .begin_stream = .{ .now_ms = now_ms, .out = &opening } });
         const value = opening orelse return;
-        self.stream = self.startJob(.{ .stream = value }) catch failed: {
+        self.stream = self.startJob(.{ .stream = value }) catch |err| failed: {
+            self.recordLocalFailure(.stream, .start, err);
             self.call(.{ .complete_stream = .{ .now_ms = now_ms, .id = value.id, .end = .{ .ended = null } } });
             break :failed null;
         };
@@ -3218,6 +3262,24 @@ test "inbox coordinator keeps a member page's messages under another sender once
     try testing.expect(fixture.read(2, "ann", .latest, null, null));
     fixture.settle();
     try testing.expect((try fixture.store().locate(&scope, "ann", "x1")) != null);
+}
+
+test "inbox coordinator records a request that failed before it reached the service" {
+    var fixture: Fixture = .{ .host = .{ .main_thread = std.Thread.getCurrentId() } };
+    fixture.init();
+    defer fixture.deinit();
+    var records: log.testing.Records = .{ .only = .@"inbox.request_failed" };
+    fixture.coordinator.log_sink = records.sink();
+    // Nothing to start while unbound is not a failure.
+    fixture.coordinator.recordLocalFailure(.send, .start, error.Unbound);
+    try testing.expectEqual(@as(usize, 0), records.count);
+    fixture.coordinator.recordLocalFailure(.open_file, .open, error.OpenFailed);
+    fixture.coordinator.recordLocalFailure(.sync, .start, error.SystemResources);
+    fixture.coordinator.recordLocalFailure(.send, .encode, error.OutOfMemory);
+    try testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"inbox.request_failed", .@"error", .{ .request = "open_file", .stage = "open", .@"error" = "OpenFailed", .origin = "environment" });
+    try records.expect(1, .@"inbox.request_failed", .warn, .{ .request = "sync", .stage = "start", .@"error" = "SystemResources", .origin = "environment" });
+    try records.expect(2, .@"inbox.request_failed", .@"error", .{ .request = "send", .stage = "encode", .@"error" = "OutOfMemory", .origin = "internal" });
 }
 
 test "inbox coordinator holds a conversation opened before the first batch and answers it from the mirror" {
