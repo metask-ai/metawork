@@ -6980,6 +6980,12 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             => null,
             else => .internal,
         },
+        // Product records a Task deletion that failed, with where it stopped
+        // and why; these are the names the command answers it with.
+        @field(commands.Name, commands.delete_task) => switch (err) {
+            error.TaskPersistenceFailed, error.TaskPersistenceOutcomeUnknown => null,
+            else => .internal,
+        },
         @field(commands.Name, commands.choose_workspace), @field(commands.Name, commands.add_project) => switch (err) {
             error.WorkspaceDirectoryCapacity, error.WorkspaceCapacity, error.ProjectionCapacity, error.WorkspaceRemovalInProgress => null,
             // Product maps an inaccessible or disappeared selection to InvalidWorkspace.
@@ -11238,6 +11244,13 @@ test "local Schedule requests validate their clock, zone and frequency fields" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidBridgePayload, handlers.parseScheduledTaskRecurrence(parsed.value));
     }
+}
+
+test "Bridge diagnostics leave a Task deletion that failed to Product's record" {
+    const delete = @field(commands.Name, commands.delete_task);
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(delete, error.TaskPersistenceFailed));
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(delete, error.TaskPersistenceOutcomeUnknown));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(delete, error.OutOfMemory));
 }
 
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {

@@ -454,6 +454,8 @@ pub const RemovalFailure = struct {
     task_id: u64,
     /// Null when the Session could not be released.
     write: ?enum { failed, outcome_unknown } = null,
+    /// Why the Session could not be released.
+    err: ?anyerror = null,
 };
 
 /// One step of an Automatic Task's first catalog.

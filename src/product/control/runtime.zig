@@ -13872,7 +13872,8 @@ test "Task persistence failure rolls back deletion before physical release" {
         .storage = persistence_storage,
         .result = .failed,
     };
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"task.delete_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
 
     const task = control.testTaskSlots()[0].?;
@@ -13887,6 +13888,10 @@ test "Task persistence failure rolls back deletion before physical release" {
     const tracked_before_delete = control.projection_bytes;
 
     try std.testing.expectError(error.TaskPersistenceFailed, control.deleteTask(3));
+    // Recorded once by Product, with the step; the Bridge leaves this
+    // answer to it.
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.delete_failed", .@"error", .{ .task_id = 3, .stage = "write", .write = "failed", .origin = "unknown" });
     try std.testing.expect(control.testTask(3) != null);
     try std.testing.expectEqual(tracked_before_delete, control.projection_bytes);
     try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
