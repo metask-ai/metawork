@@ -2,7 +2,7 @@
 //! Executor jobs, Agent Runtime effects, Workspace ownership, and publication
 //! remain outside this module.
 
-const log = @import("metawork_log_contract");
+pub const log = @import("metawork_log_contract");
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
@@ -141,6 +141,157 @@ pub fn importReason(err: anyerror) ImportReason {
         error.ExecutorShuttingDown => .shutting_down,
         error.PersistenceOutcomeUnknown => .outcome_unknown,
         else => .local_storage_failed,
+    };
+}
+
+/// The reason a refused change to an installed Skill, its enablement or its
+/// detail gives the user. Null leaves the error to the caller.
+pub const MutationReason = enum {
+    source_changed,
+    asset_unavailable,
+    state_changed,
+    target_exists,
+    busy,
+    catalog_loading,
+    workspace_changed,
+    workspace_unavailable,
+    capacity_reached,
+    shutting_down,
+    local_storage_failed,
+    detail_unavailable,
+};
+
+pub fn mutationReason(err: anyerror) ?MutationReason {
+    return switch (err) {
+        error.InvalidAsset,
+        error.InvalidDefinition,
+        error.SkillDefinitionMissing,
+        error.SourceUnavailable,
+        error.ArchiveCorrupt,
+        error.InvalidSkillId,
+        => .source_changed,
+        error.AssetNotFound, error.SkillNotFound => .asset_unavailable,
+        error.TransactionAlreadyActive,
+        error.TransactionMissing,
+        error.InvalidTransaction,
+        error.RevisionMismatch,
+        error.StaleCatalog,
+        error.CatalogUnavailable,
+        => .state_changed,
+        error.TargetAlreadyExists, error.DuplicateTarget => .target_exists,
+        error.TaskBusy => .busy,
+        error.CatalogLoading => .catalog_loading,
+        error.WorkspaceEpochMismatch => .workspace_changed,
+        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => .workspace_unavailable,
+        error.ProjectionCapacity,
+        error.QueueFull,
+        error.WorkspaceCapacity,
+        error.RevisionExhausted,
+        error.StoreTooLarge,
+        error.StoreEncodeFailed,
+        => .capacity_reached,
+        error.ExecutorShuttingDown => .shutting_down,
+        error.PersistenceFailed,
+        error.PersistenceOutcomeUnknown,
+        error.WriteFailed,
+        error.FileTransactionFailed,
+        error.CandidateUnavailable,
+        error.TargetUnavailable,
+        error.RootUnavailable,
+        error.RecoveryUnavailable,
+        => .local_storage_failed,
+        else => null,
+    };
+}
+
+/// A Skill detail always answers; an error no other reason names is
+/// detail_unavailable.
+pub fn detailReason(err: anyerror) MutationReason {
+    return mutationReason(err) orelse .detail_unavailable;
+}
+
+/// Whether a refused change may still have written files or inventory, so
+/// observers must look again.
+pub fn mutationMayHaveCommitted(err: anyerror) bool {
+    return switch (err) {
+        error.PersistenceFailed,
+        error.PersistenceOutcomeUnknown,
+        error.FileTransactionFailed,
+        error.CandidateUnavailable,
+        error.TargetUnavailable,
+        => true,
+        else => false,
+    };
+}
+
+/// The Skill operations whose refusal reaches the user, as the log names them.
+pub const Operation = enum {
+    prepare_import,
+    retarget_import,
+    install,
+    reimport,
+    @"export",
+    detail,
+    uninstall,
+    uninstall_external,
+    retry,
+    set_enabled,
+    catalog_query,
+};
+
+/// Whether an import, install or export the user sees refused with this
+/// reason failed, rather than answering the request. `gated` says the store
+/// was already unusable before the request: that was recorded when it
+/// became so.
+pub fn importFailed(reason: ImportReason, err: anyerror, gated: bool) bool {
+    return switch (reason) {
+        // The package itself, the user's choices, or state that moved on.
+        .definition_missing,
+        .multiple_definitions,
+        .invalid_layout,
+        .invalid_definition,
+        .invalid_path,
+        .unsupported_entry,
+        .archive_corrupt,
+        .too_large,
+        .source_changed,
+        .target_changed,
+        .invalid_preview,
+        .invalid_scope,
+        .asset_unavailable,
+        .state_changed,
+        .busy,
+        .catalog_loading,
+        .workspace_changed,
+        .workspace_unavailable,
+        .shutting_down,
+        => false,
+        // The user's own source could not be opened or read.
+        .source_unavailable => true,
+        .capacity_reached => err == error.OutOfMemory,
+        // A destination that already holds the file is the user's choice.
+        .local_storage_failed => err != error.TargetAlreadyExists and !(gated and err == error.PersistenceFailed),
+        .outcome_unknown => true,
+    };
+}
+
+/// The same judgement for a change to an installed Skill, its enablement,
+/// or its detail.
+pub fn mutationFailed(reason: MutationReason, err: anyerror, gated: bool) bool {
+    return switch (reason) {
+        .source_changed,
+        .asset_unavailable,
+        .state_changed,
+        .target_exists,
+        .busy,
+        .catalog_loading,
+        .workspace_changed,
+        .workspace_unavailable,
+        .shutting_down,
+        => false,
+        .capacity_reached => err == error.OutOfMemory or err == error.StoreEncodeFailed,
+        .local_storage_failed => !(gated and (err == error.PersistenceFailed or err == error.RecoveryUnavailable)),
+        .detail_unavailable => true,
     };
 }
 
@@ -755,4 +906,39 @@ test "catalog slot keeps product availability separate from release effect" {
         catalog.CatalogAvailability.ready,
         committed.availability(true),
     );
+}
+
+test "a refused change to an installed Skill answers the reasons the Bridge always answered" {
+    const cases = .{
+        .{ error.ArchiveCorrupt, "source_changed" },
+        .{ error.SkillNotFound, "asset_unavailable" },
+        .{ error.StaleCatalog, "state_changed" },
+        .{ error.DuplicateTarget, "target_exists" },
+        .{ error.TaskBusy, "busy" },
+        .{ error.CatalogLoading, "catalog_loading" },
+        .{ error.WorkspaceEpochMismatch, "workspace_changed" },
+        .{ error.WorkspaceIdentityUntrusted, "workspace_unavailable" },
+        .{ error.StoreEncodeFailed, "capacity_reached" },
+        .{ error.ExecutorShuttingDown, "shutting_down" },
+        .{ error.RecoveryUnavailable, "local_storage_failed" },
+    };
+    inline for (cases) |case| try std.testing.expectEqualStrings(case[1], @tagName(mutationReason(case[0]).?));
+    try std.testing.expectEqual(@as(?MutationReason, null), mutationReason(error.OutOfMemory));
+    try std.testing.expectEqualStrings("detail_unavailable", @tagName(detailReason(error.OutOfMemory)));
+    try std.testing.expect(mutationMayHaveCommitted(error.CandidateUnavailable));
+    try std.testing.expect(!mutationMayHaveCommitted(error.RootUnavailable));
+}
+
+test "a refusal that answers the request is not a failure, and a store already unusable is not one again" {
+    try std.testing.expect(!importFailed(.archive_corrupt, error.ArchiveCorrupt, false));
+    try std.testing.expect(importFailed(.source_unavailable, error.SourceUnavailable, false));
+    try std.testing.expect(!importFailed(.local_storage_failed, error.TargetAlreadyExists, false));
+    try std.testing.expect(importFailed(.local_storage_failed, error.PersistenceFailed, false));
+    try std.testing.expect(!importFailed(.local_storage_failed, error.PersistenceFailed, true));
+    try std.testing.expect(!importFailed(.capacity_reached, error.QueueFull, false));
+    try std.testing.expect(importFailed(.capacity_reached, error.OutOfMemory, false));
+    try std.testing.expect(!mutationFailed(.target_exists, error.TargetAlreadyExists, false));
+    try std.testing.expect(mutationFailed(.local_storage_failed, error.FileTransactionFailed, true));
+    try std.testing.expect(!mutationFailed(.local_storage_failed, error.RecoveryUnavailable, true));
+    try std.testing.expect(mutationFailed(.detail_unavailable, error.OutOfMemory, false));
 }

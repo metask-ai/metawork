@@ -13,6 +13,7 @@ const package = @import("product_skill_package");
 const policy = @import("product_skill_policy");
 const ports = @import("product_skill_ports");
 const state = @import("product_skill_state");
+const log = state.log;
 const sources = @import("product_skill_sources");
 const view = @import("product_skill_view");
 
@@ -38,6 +39,9 @@ pub const ImportTarget = state.ImportTarget;
 pub const ImportEffect = state.ImportEffect;
 pub const ImportReason = state.ImportReason;
 pub const importReason = state.importReason;
+pub const mutationReason = state.mutationReason;
+pub const detailReason = state.detailReason;
+pub const mutationMayHaveCommitted = state.mutationMayHaveCommitted;
 pub const ImportOperation = state.ImportOperation;
 
 pub const ImportPreparation = struct {
@@ -180,6 +184,13 @@ pub const ProjectionBudget = struct {
 const JobState = enum(u8) { queued, running, completed, cancelled };
 const JobOutcome = union(enum) { success: agent.CatalogAcquisition, failure };
 
+/// Where a catalog query stopped and why, carried from the worker to the
+/// owner thread that records it.
+const QueryFailure = struct {
+    stage: enum { discover, builtin, sources, query, compile },
+    err: anyerror,
+};
+
 const CatalogJob = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -196,6 +207,7 @@ const CatalogJob = struct {
     epoch_token: []u8,
     state: std.atomic.Value(JobState) = .init(.queued),
     outcome: JobOutcome = .failure,
+    failure: ?QueryFailure = null,
 
     fn execute(context: *anyopaque) void {
         const self: *CatalogJob = @ptrCast(@alignCast(context));
@@ -218,11 +230,20 @@ const CatalogJob = struct {
             self.allocator,
             self.canonical_user_home,
             if (self.scope == .personal or self.personal_only) null else self.canonical_root,
-        ) catch return;
+        ) catch |err| {
+            self.failure = .{ .stage = .discover, .err = err };
+            return;
+        };
         defer discovery.deinit();
-        if (self.source_roots.builtin_root) |root| discovery.appendBuiltin(self.io, root) catch return;
+        if (self.source_roots.builtin_root) |root| discovery.appendBuiltin(self.io, root) catch |err| {
+            self.failure = .{ .stage = .builtin, .err = err };
+            return;
+        };
         self.root_checks = discovery.rootChecks();
-        const additional = discovery.additionalSources() catch return;
+        const additional = discovery.additionalSources() catch |err| {
+            self.failure = .{ .stage = .sources, .err = err };
+            return;
+        };
         self.outcome = if (self.catalog_port.query(.{
             .canonical_user_home = self.canonical_user_home,
             .additional_sources = additional,
@@ -238,8 +259,10 @@ const CatalogJob = struct {
             },
         })) |acquisition|
             .{ .success = acquisition }
-        else |_|
-            .failure;
+        else |err| failed: {
+            self.failure = .{ .stage = .query, .err = err };
+            break :failed .failure;
+        };
     }
 
     fn cancel(context: *anyopaque) void {
@@ -1081,7 +1104,7 @@ pub const Runtime = struct {
             var candidate_owned = true;
             defer if (candidate_owned) candidate.deinit();
             if (!candidate.retire(workspace_id)) break :enablement_store;
-            self.commitEnablementCandidate(&candidate, budget) catch break :enablement_store;
+            self.commitEnablementCandidate(&candidate, budget, null) catch break :enablement_store;
             candidate_owned = false;
             changed = true;
         }
@@ -1136,10 +1159,12 @@ pub const Runtime = struct {
         self.prepared_import = null;
     }
 
-    fn importSourcePreview(self: *Runtime, path: []const u8, kind: management.SourceKind) PackageError!package.Preview {
+    fn importSourcePreview(self: *Runtime, path: []const u8, kind: management.SourceKind, failure: ?*?management_runtime.Failure) PackageError!package.Preview {
+        try self.requireManagementReady();
+        const context = self.managementContextFor(failure);
         return switch (kind) {
-            .local_directory => self.previewDirectory(path),
-            .local_package => self.previewArchive(path),
+            .local_directory => management_runtime.previewDirectory(context, path),
+            .local_package => management_runtime.previewArchive(context, path),
             .external => error.InvalidAsset,
         };
     }
@@ -1151,21 +1176,30 @@ pub const Runtime = struct {
         };
     }
 
-    fn importTargetExpectation(self: *Runtime, scope: management.Scope, target: ImportTarget, invocation: []const u8) AssetError!state.ImportExpectation {
-        return management_runtime.inspectImportTarget(self.managementContext(), try self.canonicalBase(scope), scope, invocation, switch (target) {
+    fn importTargetExpectation(self: *Runtime, scope: management.Scope, target: ImportTarget, invocation: []const u8, failure: ?*?management_runtime.Failure) AssetError!state.ImportExpectation {
+        return management_runtime.inspectImportTarget(self.managementContextFor(failure), try self.canonicalBase(scope), scope, invocation, switch (target) {
             .scope => null,
             .reimport => |id| id,
         });
     }
 
     pub fn prepareImport(self: *Runtime, path: []const u8, kind: management.SourceKind, target: ImportTarget) AssetError!ImportPreparation {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        return self.prepareImportFrom(path, kind, target, &failure) catch |err| {
+            self.recordRefusal(.prepare_import, err, failure, gated, self.importTargetScope(target) catch null, null);
+            return err;
+        };
+    }
+
+    fn prepareImportFrom(self: *Runtime, path: []const u8, kind: management.SourceKind, target: ImportTarget, failure: *?management_runtime.Failure) AssetError!ImportPreparation {
         try self.requireManagementReady();
         self.discardPreparedImport(null);
         if (self.next_preparation_id == std.math.maxInt(u64)) return error.PreparationExhausted;
         const scope = try self.importTargetScope(target);
-        var preview = try self.importSourcePreview(path, kind);
+        var preview = try self.importSourcePreview(path, kind, failure);
         errdefer preview.deinit();
-        const expectation = try self.importTargetExpectation(scope, target, preview.invocation_name);
+        const expectation = try self.importTargetExpectation(scope, target, preview.invocation_name, failure);
         const owned_path = try self.allocator.dupe(u8, path);
         self.prepared_import = .{ .id = self.next_preparation_id, .revision = 1, .source_kind = kind, .path = owned_path, .preview = preview, .scope = scope, .target = target, .expectation = expectation };
         self.next_preparation_id += 1;
@@ -1196,14 +1230,23 @@ pub const Runtime = struct {
         };
     }
 
-    fn verifyImportSource(self: *Runtime, current: *const PreparedImport) AssetError!void {
-        var observed = self.importSourcePreview(current.path, current.source_kind) catch |err| return if (err == error.OutOfMemory) err else error.SourceChanged;
+    fn verifyImportSource(self: *Runtime, current: *const PreparedImport, failure: *?management_runtime.Failure) AssetError!void {
+        var observed = self.importSourcePreview(current.path, current.source_kind, failure) catch |err| return if (err == error.OutOfMemory) err else error.SourceChanged;
         defer observed.deinit();
         if (!std.mem.eql(u8, &observed.content_hash, &current.preview.content_hash) or
             !std.mem.eql(u8, observed.source_root orelse "", current.preview.source_root orelse "")) return error.SourceChanged;
     }
 
     pub fn retargetImport(self: *Runtime, id: u64, revision: u64, target: ImportTarget) AssetError!ImportPreparation {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        return self.retargetImportFrom(id, revision, target, &failure) catch |err| {
+            self.recordRefusal(.retarget_import, err, failure, gated, self.importTargetScope(target) catch null, id);
+            return err;
+        };
+    }
+
+    fn retargetImportFrom(self: *Runtime, id: u64, revision: u64, target: ImportTarget, failure: *?management_runtime.Failure) AssetError!ImportPreparation {
         errdefer |err| if (err == error.SourceChanged or err == error.TargetChanged) {
             self.discardPreparedImport(id);
             if (self.state.import_operation) |*operation| if (operation.id == id) {
@@ -1215,9 +1258,9 @@ pub const Runtime = struct {
         const current = &self.prepared_import.?;
         if (current.target == .reimport and (target != .reimport or !std.mem.eql(u8, &current.target.reimport, &target.reimport))) return error.InvalidConfirmation;
         if (current.revision == std.math.maxInt(u64)) return error.PreparationExhausted;
-        try self.verifyImportSource(current);
+        try self.verifyImportSource(current, failure);
         const scope = try self.importTargetScope(target);
-        const expectation = try self.importTargetExpectation(scope, target, current.preview.invocation_name);
+        const expectation = try self.importTargetExpectation(scope, target, current.preview.invocation_name, failure);
         current.scope = scope;
         current.target = target;
         current.expectation = expectation;
@@ -1228,6 +1271,16 @@ pub const Runtime = struct {
 
     /// Read-only pre-admission validation; no grant, files or transaction is consumed.
     pub fn validatePreparedImport(self: *Runtime, id: u64, revision: u64, confirmation: ImportEffect) MutationError!management.Scope {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        const scope = self.preparedScope(id);
+        return self.checkPreparedImport(id, revision, confirmation, &failure) catch |err| {
+            self.recordRefusal(importOperation(confirmation), err, failure, gated, scope, id);
+            return err;
+        };
+    }
+
+    fn checkPreparedImport(self: *Runtime, id: u64, revision: u64, confirmation: ImportEffect, failure: *?management_runtime.Failure) MutationError!management.Scope {
         errdefer |err| if (err == error.SourceChanged or err == error.TargetChanged) {
             self.discardPreparedImport(id);
             if (self.state.import_operation) |*operation| if (operation.id == id) {
@@ -1239,26 +1292,36 @@ pub const Runtime = struct {
         if (preparation.effect != confirmation) return error.InvalidConfirmation;
         try self.requireMutationAvailable(preparation.scope);
         const current = &self.prepared_import.?;
-        try self.verifyImportSource(current);
-        const observed = self.importTargetExpectation(current.scope, current.target, current.preview.invocation_name) catch |err| return if (err == error.OutOfMemory or err == error.TaskBusy) err else error.TargetChanged;
+        try self.verifyImportSource(current, failure);
+        const observed = self.importTargetExpectation(current.scope, current.target, current.preview.invocation_name, failure) catch |err| return if (err == error.OutOfMemory or err == error.TaskBusy) err else error.TargetChanged;
         if (!std.meta.eql(observed, current.expectation)) return error.TargetChanged;
         return current.scope;
     }
 
     pub fn commitPreparedImport(self: *Runtime, id: u64, revision: u64, confirmation: ImportEffect, now: ?u64) MutationError!state.MutationResult {
-        _ = try self.validatePreparedImport(id, revision, confirmation);
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        const scope = self.preparedScope(id);
+        return self.commitPreparedImportFrom(id, revision, confirmation, now, &failure) catch |err| {
+            self.recordRefusal(importOperation(confirmation), err, failure, gated, scope, id);
+            return err;
+        };
+    }
+
+    fn commitPreparedImportFrom(self: *Runtime, id: u64, revision: u64, confirmation: ImportEffect, now: ?u64, failure: *?management_runtime.Failure) MutationError!state.MutationResult {
+        _ = try self.checkPreparedImport(id, revision, confirmation, failure);
         var current = self.prepared_import.?;
         self.prepared_import = null;
         defer current.deinit(self.allocator);
         const result = switch (current.expectation.effect) {
             .create, .replace_directory => switch (current.source_kind) {
-                .local_directory => self.installDirectory(current.path, .{ .source_kind = current.source_kind, .scope = current.scope, .expected_invocation_name = current.preview.invocation_name, .expected_content_hash = current.preview.content_hash, .allow_replace = current.expectation.effect == .replace_directory }, now),
-                .local_package => self.installArchive(current.path, .{ .source_kind = current.source_kind, .scope = current.scope, .expected_invocation_name = current.preview.invocation_name, .expected_content_hash = current.preview.content_hash, .allow_replace = current.expectation.effect == .replace_directory }, now),
+                .local_directory => self.installFrom(.directory, current.path, .{ .source_kind = current.source_kind, .scope = current.scope, .expected_invocation_name = current.preview.invocation_name, .expected_content_hash = current.preview.content_hash, .allow_replace = current.expectation.effect == .replace_directory }, now, failure),
+                .local_package => self.installFrom(.archive, current.path, .{ .source_kind = current.source_kind, .scope = current.scope, .expected_invocation_name = current.preview.invocation_name, .expected_content_hash = current.preview.content_hash, .allow_replace = current.expectation.effect == .replace_directory }, now, failure),
                 .external => error.InvalidAsset,
             },
             .update => switch (current.source_kind) {
-                .local_directory => self.reimportDirectory(current.expectation.install_id.?, current.path, current.preview.invocation_name, current.preview.content_hash),
-                .local_package => self.reimportArchive(current.expectation.install_id.?, current.path, current.preview.invocation_name, current.preview.content_hash),
+                .local_directory => self.reimportFrom(.directory, current.expectation.install_id.?, current.path, current.preview.invocation_name, current.preview.content_hash, failure),
+                .local_package => self.reimportFrom(.archive, current.expectation.install_id.?, current.path, current.preview.invocation_name, current.preview.content_hash, failure),
                 .external => error.InvalidAsset,
             },
         } catch |err| {
@@ -1327,10 +1390,19 @@ pub const Runtime = struct {
         self: *Runtime,
         install_id: management.InstallId,
     ) AssetError!package.Preview {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        return self.readDefinitionFrom(install_id, &failure) catch |err| {
+            self.recordRefusal(.detail, err, failure, gated, self.assetScope(install_id) catch null, null);
+            return err;
+        };
+    }
+
+    fn readDefinitionFrom(self: *Runtime, install_id: management.InstallId, failure: *?management_runtime.Failure) AssetError!package.Preview {
         try self.requireManagementReady();
         const scope = try self.assetScope(install_id);
         return management_runtime.readDefinition(
-            self.managementContext(),
+            self.managementContextFor(failure),
             scope,
             install_id,
             try self.canonicalBase(scope),
@@ -1342,10 +1414,19 @@ pub const Runtime = struct {
         install_id: management.InstallId,
         absolute_destination: []const u8,
     ) AssetError!state.ExportResult {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        return self.exportPackageFrom(install_id, absolute_destination, &failure) catch |err| {
+            self.recordRefusal(.@"export", err, failure, gated, self.assetScope(install_id) catch null, null);
+            return err;
+        };
+    }
+
+    fn exportPackageFrom(self: *Runtime, install_id: management.InstallId, absolute_destination: []const u8, failure: *?management_runtime.Failure) AssetError!state.ExportResult {
         try self.requireManagementReady();
         const scope = try self.assetScope(install_id);
         return management_runtime.exportPackage(
-            self.managementContext(),
+            self.managementContextFor(failure),
             scope,
             install_id,
             try self.canonicalBase(scope),
@@ -1359,18 +1440,7 @@ pub const Runtime = struct {
         input: state.InstallInput,
         now_unix_seconds: ?u64,
     ) MutationError!state.MutationResult {
-        try self.requireMutationAvailable(input.scope);
-        const result = try management_runtime.installDirectory(
-            self.managementContext(),
-            try self.canonicalBase(input.scope),
-            absolute_path,
-            input,
-            now_unix_seconds,
-        );
-        self.scheduleReconciliation(input.scope) catch {
-            self.state.reconciliation = null;
-        };
-        return result;
+        return self.installFrom(.directory, absolute_path, input, now_unix_seconds, null);
     }
 
     pub fn installArchive(
@@ -1379,14 +1449,26 @@ pub const Runtime = struct {
         input: state.InstallInput,
         now_unix_seconds: ?u64,
     ) MutationError!state.MutationResult {
+        return self.installFrom(.archive, absolute_path, input, now_unix_seconds, null);
+    }
+
+    const SourceShape = enum { directory, archive };
+
+    fn installFrom(
+        self: *Runtime,
+        shape: SourceShape,
+        absolute_path: []const u8,
+        input: state.InstallInput,
+        now_unix_seconds: ?u64,
+        failure: ?*?management_runtime.Failure,
+    ) MutationError!state.MutationResult {
         try self.requireMutationAvailable(input.scope);
-        const result = try management_runtime.installArchive(
-            self.managementContext(),
-            try self.canonicalBase(input.scope),
-            absolute_path,
-            input,
-            now_unix_seconds,
-        );
+        const context = self.managementContextFor(failure);
+        const canonical_base = try self.canonicalBase(input.scope);
+        const result = try switch (shape) {
+            .directory => management_runtime.installDirectory(context, canonical_base, absolute_path, input, now_unix_seconds),
+            .archive => management_runtime.installArchive(context, canonical_base, absolute_path, input, now_unix_seconds),
+        };
         self.scheduleReconciliation(input.scope) catch {
             self.state.reconciliation = null;
         };
@@ -1400,21 +1482,7 @@ pub const Runtime = struct {
         expected_invocation_name: []const u8,
         expected_content_hash: management.ContentHash,
     ) MutationError!state.MutationResult {
-        const scope = try self.assetScope(install_id);
-        try self.requireMutationAvailable(scope);
-        const result = try management_runtime.reimportDirectory(
-            self.managementContext(),
-            scope,
-            try self.canonicalBase(scope),
-            install_id,
-            absolute_path,
-            expected_invocation_name,
-            expected_content_hash,
-        );
-        self.scheduleReconciliation(scope) catch {
-            self.state.reconciliation = null;
-        };
-        return result;
+        return self.reimportFrom(.directory, install_id, absolute_path, expected_invocation_name, expected_content_hash, null);
     }
 
     pub fn reimportArchive(
@@ -1424,17 +1492,26 @@ pub const Runtime = struct {
         expected_invocation_name: []const u8,
         expected_content_hash: management.ContentHash,
     ) MutationError!state.MutationResult {
+        return self.reimportFrom(.archive, install_id, absolute_path, expected_invocation_name, expected_content_hash, null);
+    }
+
+    fn reimportFrom(
+        self: *Runtime,
+        shape: SourceShape,
+        install_id: management.InstallId,
+        absolute_path: []const u8,
+        expected_invocation_name: []const u8,
+        expected_content_hash: management.ContentHash,
+        failure: ?*?management_runtime.Failure,
+    ) MutationError!state.MutationResult {
         const scope = try self.assetScope(install_id);
         try self.requireMutationAvailable(scope);
-        const result = try management_runtime.reimportArchive(
-            self.managementContext(),
-            scope,
-            try self.canonicalBase(scope),
-            install_id,
-            absolute_path,
-            expected_invocation_name,
-            expected_content_hash,
-        );
+        const context = self.managementContextFor(failure);
+        const canonical_base = try self.canonicalBase(scope);
+        const result = try switch (shape) {
+            .directory => management_runtime.reimportDirectory(context, scope, canonical_base, install_id, absolute_path, expected_invocation_name, expected_content_hash),
+            .archive => management_runtime.reimportArchive(context, scope, canonical_base, install_id, absolute_path, expected_invocation_name, expected_content_hash),
+        };
         self.scheduleReconciliation(scope) catch {
             self.state.reconciliation = null;
         };
@@ -1446,10 +1523,19 @@ pub const Runtime = struct {
         install_id: management.InstallId,
         now_unix_seconds: ?u64,
     ) MutationError!state.MutationResult {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        return self.uninstallFrom(install_id, now_unix_seconds, &failure) catch |err| {
+            self.recordRefusal(.uninstall, err, failure, gated, self.assetScope(install_id) catch null, null);
+            return err;
+        };
+    }
+
+    fn uninstallFrom(self: *Runtime, install_id: management.InstallId, now_unix_seconds: ?u64, failure: *?management_runtime.Failure) MutationError!state.MutationResult {
         const scope = try self.assetScope(install_id);
         try self.requireMutationAvailable(scope);
         const result = try management_runtime.uninstall(
-            self.managementContext(),
+            self.managementContextFor(failure),
             scope,
             try self.canonicalBase(scope),
             install_id,
@@ -1467,6 +1553,21 @@ pub const Runtime = struct {
         expected_catalog_revision: []const u8,
         now_unix_seconds: ?u64,
     ) MutationError!state.MutationResult {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        return self.uninstallExternalFrom(skill_id, expected_catalog_revision, now_unix_seconds, &failure) catch |err| {
+            self.recordRefusal(.uninstall_external, err, failure, gated, .personal, null);
+            return err;
+        };
+    }
+
+    fn uninstallExternalFrom(
+        self: *Runtime,
+        skill_id: []const u8,
+        expected_catalog_revision: []const u8,
+        now_unix_seconds: ?u64,
+        failure: *?management_runtime.Failure,
+    ) MutationError!state.MutationResult {
         try self.requireMutationAvailable(.personal);
         const snapshot = self.state.catalog.slot.snapshotConst() orelse return error.CatalogUnavailable;
         if (!std.mem.eql(u8, expected_catalog_revision, snapshot.revision)) return error.StaleCatalog;
@@ -1475,7 +1576,7 @@ pub const Runtime = struct {
             self.state.inventoryConst().findTarget(.personal, skill.invocation_name) != null)
             return error.AssetNotFound;
         const result = try management_runtime.uninstallExternal(
-            self.managementContext(),
+            self.managementContextFor(failure),
             try self.canonicalBase(.personal),
             skill.invocation_name,
             now_unix_seconds,
@@ -1491,12 +1592,21 @@ pub const Runtime = struct {
         install_id: management.InstallId,
         now_unix_seconds: ?u64,
     ) MutationError!state.MutationResult {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.managementReady();
+        return self.retryVerificationFrom(install_id, now_unix_seconds, &failure) catch |err| {
+            self.recordRefusal(.retry, err, failure, gated, self.assetScope(install_id) catch null, null);
+            return err;
+        };
+    }
+
+    fn retryVerificationFrom(self: *Runtime, install_id: management.InstallId, now_unix_seconds: ?u64, failure: *?management_runtime.Failure) MutationError!state.MutationResult {
         const scope = try self.assetScope(install_id);
         try self.requireRecoveryAvailable(scope);
         const current = self.state.inventoryConst().findConst(install_id).?;
         if (current.recovery == null) return error.InvalidAsset;
         const result = try management_runtime.retryVerification(
-            self.managementContext(),
+            self.managementContextFor(failure),
             scope,
             install_id,
             try self.canonicalBase(scope),
@@ -1575,6 +1685,24 @@ pub const Runtime = struct {
         mutation: state.EnablementMutation,
         budget: ProjectionBudget,
         snapshot_limits: catalog.Limits,
+    ) EnablementError!u64 {
+        var failure: ?management_runtime.Failure = null;
+        const gated = !self.enablementTrusted() or self.state.enablement_file_store == null;
+        return self.setEnabledFrom(mutation, budget, snapshot_limits, &failure) catch |err| {
+            self.recordRefusal(.set_enabled, err, failure, gated, switch (mutation.scope) {
+                .personal => .personal,
+                .project => |project| .{ .project = .{ .workspace_id = project.workspace_id, .workspace_epoch = project.expected_workspace_epoch } },
+            }, null);
+            return err;
+        };
+    }
+
+    fn setEnabledFrom(
+        self: *Runtime,
+        mutation: state.EnablementMutation,
+        budget: ProjectionBudget,
+        snapshot_limits: catalog.Limits,
+        failure: *?management_runtime.Failure,
     ) EnablementError!u64 {
         if (!self.enablementTrusted() or
             self.state.enablement_file_store == null)
@@ -1672,7 +1800,7 @@ pub const Runtime = struct {
             ),
         }
 
-        try self.commitEnablementCandidate(&store_candidate, budget);
+        try self.commitEnablementCandidate(&store_candidate, budget, failure);
         store_candidate_owned = false;
         for (authority_candidates.items) |*item| {
             const authority = &item.control.slot.committed;
@@ -1760,6 +1888,26 @@ pub const Runtime = struct {
         } };
     }
 
+    /// A catalog query that failed leaves its scope's last good catalog, or
+    /// none. Skills still run from what the catalog last held, so this is a
+    /// warning.
+    fn recordQueryFailure(self: *const Runtime, scope: Scope, failure: QueryFailure) void {
+        const sink = self.state.log_sink orelse return;
+        sink.record(.warn, .@"skill.operation_failed", .{
+            .operation = state.Operation.catalog_query,
+            .stage = failure.stage,
+            .@"error" = failure.err,
+            .origin = switch (failure.err) {
+                error.OutOfMemory => log.Origin.internal,
+                else => log.storageFailureOrigin(failure.err),
+            },
+            .workspace_id = switch (scope) {
+                .personal => null,
+                .workspace => |workspace| workspace.id,
+            },
+        });
+    }
+
     fn finishJob(
         self: *Runtime,
         job: *CatalogJob,
@@ -1795,7 +1943,8 @@ pub const Runtime = struct {
                         if (job.personal_only) .personal else scope.managementScope(),
                         snapshot_limits,
                         budget.available(old_bytes),
-                    ) catch {
+                    ) catch |err| {
+                        self.recordQueryFailure(scope, .{ .stage = .compile, .err = err });
                         acquisition.projection.deinit();
                         self.ports.catalog.release(acquisition.lease);
                         if (control.slot.snapshotConst() == null) control.slot = .unavailable;
@@ -1842,6 +1991,7 @@ pub const Runtime = struct {
                     job.outcome = .failure;
                 },
                 .failure => if (current) {
+                    if (job.failure) |failure| self.recordQueryFailure(scope, failure);
                     if (control.slot.snapshotConst() == null) control.slot = .unavailable;
                     self.reconcileCatalogResultNoFail(
                         job,
@@ -1887,6 +2037,7 @@ pub const Runtime = struct {
         self: *Runtime,
         candidate: *enablement.Store,
         budget: ProjectionBudget,
+        failure: ?*?management_runtime.Failure,
     ) (enablement.Error || enablement.FileStoreError)!void {
         const file_store = self.state.enablement_file_store orelse {
             self.noteEnablementPersistenceFailure(error.WriteFailed, error.WriteFailed, budget);
@@ -1896,6 +2047,7 @@ pub const Runtime = struct {
         defer self.allocator.free(output);
         const bytes = try enablement.encode(output, candidate);
         file_store.commitWithCause(bytes) catch |cause| {
+            if (failure) |out| out.* = .{ .stage = .write_selection, .cause = cause };
             const err: enablement.FileStoreError = if (cause == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
             self.noteEnablementPersistenceFailure(err, cause, budget);
             return err;
@@ -1907,11 +2059,100 @@ pub const Runtime = struct {
     }
 
     fn managementContext(self: *Runtime) management_runtime.Context {
+        return self.managementContextFor(null);
+    }
+
+    /// A management context whose system errors reach `failure`, for an
+    /// operation that records its own refusal.
+    fn managementContextFor(self: *Runtime, failure: ?*?management_runtime.Failure) management_runtime.Context {
         return .{
             .allocator = self.allocator,
             .io = self.io,
             .state = &self.state,
+            .failure = failure,
         };
+    }
+
+    fn managementReady(self: *const Runtime) bool {
+        return self.state.management_health == .ready and !self.shutting_down;
+    }
+
+    fn preparedScope(self: *const Runtime, id: u64) ?management.Scope {
+        const current = self.prepared_import orelse return null;
+        return if (current.id == id) current.scope else null;
+    }
+
+    fn importOperation(effect: ImportEffect) state.Operation {
+        return switch (effect) {
+            .create, .replace_directory => .install,
+            .update => .reimport,
+        };
+    }
+
+    /// Records once a Skill operation the user sees refused because it
+    /// failed. A refusal that answers the request, a store that was already
+    /// unusable (`gated`), and an error the caller returns instead of a
+    /// reason leave no record. A system error the operation reported by a
+    /// Skill name is a failure whatever the reason, unless the file is
+    /// simply gone.
+    fn recordRefusal(
+        self: *const Runtime,
+        operation: state.Operation,
+        err: anyerror,
+        failure: ?management_runtime.Failure,
+        gated: bool,
+        scope: ?management.Scope,
+        preparation_id: ?u64,
+    ) void {
+        const sink = self.state.log_sink orelse return;
+        const system_failed = if (failure) |known| known.cause != error.FileNotFound else false;
+        switch (operation) {
+            .prepare_import, .retarget_import, .install, .reimport, .@"export" => {
+                const reason = state.importReason(err);
+                if (!system_failed and !state.importFailed(reason, err, gated)) return;
+                writeRefusal(sink, operation, reason, err, failure, scope, preparation_id);
+            },
+            .detail => {
+                const reason = state.detailReason(err);
+                if (!system_failed and !state.mutationFailed(reason, err, gated)) return;
+                writeRefusal(sink, operation, reason, err, failure, scope, preparation_id);
+            },
+            .uninstall, .uninstall_external, .retry, .set_enabled => {
+                // Without a reason the caller fails the command, and the
+                // command's failure is recorded there.
+                const reason = state.mutationReason(err) orelse return;
+                if (!system_failed and !state.mutationFailed(reason, err, gated)) return;
+                writeRefusal(sink, operation, reason, err, failure, scope, preparation_id);
+            },
+            // finishJob records a query with the step that failed.
+            .catalog_query => return,
+        }
+    }
+
+    fn writeRefusal(
+        sink: log.Sink,
+        operation: state.Operation,
+        reason: anytype,
+        err: anyerror,
+        failure: ?management_runtime.Failure,
+        scope: ?management.Scope,
+        preparation_id: ?u64,
+    ) void {
+        sink.record(.@"error", .@"skill.operation_failed", .{
+            .operation = operation,
+            .stage = if (failure) |known| known.stage else null,
+            .reason = reason,
+            .@"error" = if (failure) |known| known.cause else err,
+            .origin = if (failure) |known| log.storageFailureOrigin(known.cause) else switch (err) {
+                error.OutOfMemory, error.StoreEncodeFailed => log.Origin.internal,
+                else => log.storageFailureOrigin(err),
+            },
+            .workspace_id = if (scope) |value| switch (value) {
+                .personal => null,
+                .project => |project| project.workspace_id,
+            } else null,
+            .preparation_id = preparation_id,
+        });
     }
 
     fn requireManagementReady(self: *const Runtime) PackageError!void {
@@ -3245,12 +3486,64 @@ test "installed definition read and export resolve managed root inside Runtime" 
         .{ .follow_symlinks = false },
     );
     try std.testing.expectEqual(std.Io.File.Kind.file, exported_stat.kind);
+
+    // A file the user already has where the export goes is their choice,
+    // and leaves no record. A destination the system cannot open is
+    // recorded once with the system's error, not the Skill name.
+    var records: log.testing.Records = .{};
+    runtime.state.log_sink = records.sink();
+    try std.testing.expectError(error.TargetAlreadyExists, runtime.exportPackage(install_id, export_storage[0..export_len]));
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+    try export_dir.dir.writeFile(std.testing.io, .{ .sub_path = "not-a-folder", .data = "" });
+    const not_a_folder = try std.fs.path.join(std.testing.allocator, &.{ export_storage[0..export_len], "not-a-folder" });
+    defer std.testing.allocator.free(not_a_folder);
+    const system_error = if (std.Io.Dir.openDirAbsolute(std.testing.io, not_a_folder, .{ .follow_symlinks = false })) |opened| {
+        opened.close(std.testing.io);
+        return error.TestUnexpectedResult;
+    } else |err| err;
+    try std.testing.expectError(error.DestinationUnavailable, runtime.exportPackage(install_id, not_a_folder));
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"skill.operation_failed", .@"error", .{
+        .operation = "export",
+        .stage = "open_destination",
+        .reason = "local_storage_failed",
+        .@"error" = @errorName(system_error),
+        .origin = @tagName(log.storageFailureOrigin(system_error)),
+    });
+
+    // The installed Skill's files are gone from under its record: the
+    // detail fails, and the record says where.
+    try skills.deleteTree(std.testing.io, "demo");
+    try std.testing.expectError(error.TargetUnavailable, runtime.readDefinition(install_id));
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(1, .@"skill.operation_failed", .@"error", .{
+        .operation = "detail",
+        .stage = "open_target",
+        .reason = "local_storage_failed",
+        .@"error" = "FileNotFound",
+        .origin = @tagName(log.storageFailureOrigin(error.FileNotFound)),
+    });
+}
+
+test "a Skill store that was unusable before a request leaves no record of its refusal" {
+    var harness: TestHarness = .{};
+    var runtime = try testRuntime(&harness);
+    defer runtime.deinit();
+    try std.testing.expect(runtime.managementHealth() != .ready);
+    var records: log.testing.Records = .{};
+    runtime.state.log_sink = records.sink();
+    const install_id: management.InstallId = @splat(0x2a);
+    try std.testing.expectError(error.PersistenceFailed, runtime.readDefinition(install_id));
+    try std.testing.expectError(error.PersistenceFailed, runtime.exportPackage(install_id, "/exports"));
+    try std.testing.expectEqual(@as(usize, 0), records.count);
 }
 
 test "catalog job failure is committed by the Product Skill owner" {
     var harness: TestHarness = .{};
     var runtime = try testRuntime(&harness);
     defer runtime.deinit();
+    var records: log.testing.Records = .{};
+    runtime.state.log_sink = records.sink();
     try runtime.registerWorkspaceOwned(.{
         .id = 7,
         .epoch = 3,
@@ -3280,6 +3573,13 @@ test "catalog job failure is committed by the Product Skill owner" {
         catalog.CatalogAvailability.unavailable,
         (try runtime.workspaceCatalogProjection(7, 3)).availability,
     );
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"skill.operation_failed", .warn, .{
+        .operation = "catalog_query",
+        .stage = "query",
+        .@"error" = "QueryFailed",
+        .origin = @tagName(log.storageFailureOrigin(error.QueryFailed)),
+    });
 }
 
 test "expiry queries each catalog again and does not take the answer of a query in flight" {

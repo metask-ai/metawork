@@ -224,6 +224,7 @@ pub fn prepare(
                 &plan,
                 &.{},
                 configuration_limits,
+                null,
             );
             const migrated_bytes = mcp_configuration.encode(buffer, try plan.targetRegistry(), configuration_limits) catch unreachable;
             switch (commit) {
@@ -281,6 +282,7 @@ pub fn prepare(
                 &plan,
                 &.{},
                 configuration_limits,
+                null,
             );
             switch (commit) {
                 .saved, .saved_recovery_required => {
