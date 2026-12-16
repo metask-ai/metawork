@@ -102,6 +102,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 | 反馈 | 上传和另存为各记录一次结果，包括准备失败、服务端拒绝、用户取消和文件写入失败。 |
 | 收件箱、更新 | 连接状态变化、检查结果、失败 |
 | 存储 | 数据库打开、迁移结果、损坏后的处理 |
+| 附件 | 添加附件（选择、拖放、粘贴、从对话或工作区引用）在界面上显示失败时，记录阶段、原因、错误名、`origin`、请求与批次编号，读取源文件时另带路径特征；已暂存的文件删不掉时记 warn |
 | HTTP | 失败请求，以及按消费者每小时汇总的统计 |
 | Bridge | Renderer 连接与断开、命令失败、Renderer 错误；Renderer 选定的显示语言（连接后首次上报一条，之后每次变更一条） |
 | Application 计时器 | 心跳观察间隔过长时记录观察者与间隔时长。仅凭计时器间隔不能推断系统睡眠。 |
@@ -300,6 +301,12 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 更新只记 SDK 明确给出的事实。Application 挂在 SDK 更新引擎上的只读观察者在状态的 `state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，另带 `installed` 和 `channel`；`state = error` 记 warn，其余记 info。`authorization` 是 SDK 的 `required`/`pending`，表示 macOS 安装需要管理员授权，不是凭据。换版后的第一次启动，状态带 `last updated` 时记一次 `update.installed`，字段 `from_version`、`to_version`。不记下载进度、耗时、地址，也不推导观察者挂上之前发生的事：启动检查在 runner 配置引擎时就已发起，挂上时 SDK 给出的当前状态就是第一条记录。经「重启以更新」退出时，`app.exited` 的原因是 `unknown`。
 - 每次反馈提交按交付方式记录一条上传或另存结果。上传另记 HTTP 执行编号、响应状态和读取的响应字节数。限流及服务端不可用记 warn，传输失败记 `origin=unknown`，通过执行编号关联 HTTP 明细。另存记录保存、取消或失败的原因，省略文件路径和反馈内容。
 - 启动时记录故障捕获不可用、上次未正常退出及内置 Office Skill 资源不可用（`app.office_skill_unavailable`）；运行中内置 Skill 根打不开时，每个根记一次 `skill.builtin_unavailable`。旧格式的存储在启动时写回当前格式失败时记 `storage.rewrite_failed`，存储照常可用。
+- 添加附件失败记 `attachment.operation_failed`（`operation=add`）。
+  - 字段：阶段、界面得到的 `reason`、错误名、`origin`、`completion_id`、批次编号；读取用户的源文件时另带路径特征。
+  - 附件存储把系统错误折成 `ReadFailed`、`WriteFailed`、`DeleteFailed` 时，记录用折叠前的系统错误。
+  - 不记：用户取消、类型或大小不收、文件太多、读取时文件变了、传输被取代或正忙、正在关闭；容量拒绝只在内存不足时记。
+  - 已暂存的文件删不掉时，在删除处记一次 `operation=cleanup` 的 warn。
+  - 附件错误的含义只由 Product 决定（`refuseAttachmentAdd`），Bridge 只编码结果。
 - §7.2 的启动结果由单实例仲裁记录。§12 中反馈附带的日志与 §13 的读取脚本已实现；"打开日志文件夹"与"导出诊断包"、§6 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。

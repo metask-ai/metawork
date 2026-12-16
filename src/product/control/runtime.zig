@@ -2367,6 +2367,7 @@ pub const Runtime = struct {
     pub const appendAttachmentBytes = control_files.appendAttachmentBytes;
     pub const finishAttachmentBytes = control_files.finishAttachmentBytes;
     pub const cancelAttachmentStaging = control_files.cancelAttachmentStaging;
+    pub const refuseAttachmentAdd = control_files.refuseAttachmentAdd;
     pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
     pub const beginFilePreview = control_files.beginFilePreview;
     pub const beginFileDescription = control_files.beginFileDescription;

@@ -4,6 +4,34 @@ const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 
 pub const Error = std.mem.Allocator.Error || error{ DirectoryUnavailable, ReadFailed, WriteFailed, UnsupportedType, FileChanged, FileTooLarge, DeleteFailed };
+
+/// The system error behind the last ReadFailed, WriteFailed, DeleteFailed or
+/// DirectoryUnavailable this thread got from the store. The store's errors
+/// stay a closed set; only its owner's log record names the cause, read on
+/// the same thread right after the call that failed.
+threadlocal var last_cause: ?anyerror = null;
+
+/// The cause of the store failure this thread saw last, once.
+pub fn takeCause() ?anyerror {
+    defer last_cause = null;
+    return last_cause;
+}
+
+/// The error to record for `err`, which the calling thread just got: the
+/// system cause behind a store failure, or `err` itself. Any older cause is
+/// dropped either way.
+pub fn causeOf(err: anyerror) anyerror {
+    const cause = takeCause();
+    return switch (err) {
+        error.ReadFailed, error.WriteFailed, error.DeleteFailed, error.DirectoryUnavailable => cause orelse err,
+        else => err,
+    };
+}
+
+fn because(failure: Error, cause: anyerror) Error {
+    last_cause = cause;
+    return failure;
+}
 /// Hex text of the 16 random bytes that name an owned file. It is the whole
 /// identity of a store file: unguessable, so it can be persisted with a message
 /// and resolved again without becoming a user-visible path.
@@ -69,7 +97,7 @@ pub const Writer = struct {
 
     pub fn append(self: Writer, io: std.Io, offset: usize, bytes: []const u8) Error!void {
         if (offset > self.file.size or bytes.len > self.file.size - offset) return error.WriteFailed;
-        self.handle.writePositionalAll(io, bytes, offset) catch return error.WriteFailed;
+        self.handle.writePositionalAll(io, bytes, offset) catch |cause| return because(error.WriteFailed, cause);
     }
     pub fn close(self: Writer, io: std.Io) void {
         self.handle.close(io);
@@ -88,11 +116,11 @@ pub const FileStore = struct {
         const root = std.Io.Dir.cwd().createDirPathOpen(io, directory, .{
             .open_options = .{ .follow_symlinks = false },
             .permissions = directoryPermissions(),
-        }) catch return error.DirectoryUnavailable;
+        }) catch |cause| return because(error.DirectoryUnavailable, cause);
         errdefer root.close(io);
-        const lock_file = root.createFile(io, ".attachment-store.lock", .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = filePermissions(), .resolve_beneath = true }) catch return error.DirectoryUnavailable;
+        const lock_file = root.createFile(io, ".attachment-store.lock", .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = filePermissions(), .resolve_beneath = true }) catch |cause| return because(error.DirectoryUnavailable, cause);
         errdefer lock_file.close(io);
-        root.deleteTree(io, "0") catch return error.DirectoryUnavailable;
+        root.deleteTree(io, "0") catch |cause| return because(error.DirectoryUnavailable, cause);
         const owned = try allocator.dupe(u8, directory);
         return .{ .io = io, .root = root, .lock_file = lock_file, .directory = owned, .allocator = allocator };
     }
@@ -110,16 +138,16 @@ pub const FileStore = struct {
 
     pub fn allocate(self: *FileStore, size: usize) Error!File {
         var random: [16]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
+        std.Io.randomSecure(self.io, &random) catch |cause| return because(error.WriteFailed, cause);
         return .{ .name = std.fmt.bytesToHex(random, .lower), .size = size };
     }
 
     pub fn create(self: *FileStore, value: File) Error!void {
-        var dir = self.root.createDirPathOpen(self.io, "0", .{ .open_options = .{ .follow_symlinks = false }, .permissions = directoryPermissions() }) catch return error.WriteFailed;
+        var dir = self.root.createDirPathOpen(self.io, "0", .{ .open_options = .{ .follow_symlinks = false }, .permissions = directoryPermissions() }) catch |cause| return because(error.WriteFailed, cause);
         defer dir.close(self.io);
         var name_buffer: [max_filename_bytes]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buffer, "{s}.{s}", .{ value.name, value.extension.slice() }) catch return error.WriteFailed;
-        const file = dir.createFile(self.io, name, .{ .exclusive = true, .permissions = filePermissions(), .resolve_beneath = true }) catch return error.WriteFailed;
+        const name = std.fmt.bufPrint(&name_buffer, "{s}.{s}", .{ value.name, value.extension.slice() }) catch |cause| return because(error.WriteFailed, cause);
+        const file = dir.createFile(self.io, name, .{ .exclusive = true, .permissions = filePermissions(), .resolve_beneath = true }) catch |cause| return because(error.WriteFailed, cause);
         file.close(self.io);
     }
 
@@ -132,7 +160,7 @@ pub const FileStore = struct {
     pub fn openWriter(self: *FileStore, value: File) Error!Writer {
         var buffer: [max_relative_bytes]u8 = undefined;
         const path = try relative(value, &buffer);
-        const file = no_follow_file.open(self.root, self.io, path, .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.WriteFailed;
+        const file = no_follow_file.open(self.root, self.io, path, .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch |cause| return because(error.WriteFailed, cause);
         return .{ .handle = file, .file = value };
     }
 
@@ -147,11 +175,11 @@ pub const FileStore = struct {
 
     pub fn finish(self: *FileStore, value: File) Error!void {
         var buffer: [max_relative_bytes]u8 = undefined;
-        const file = no_follow_file.open(self.root, self.io, try relative(value, &buffer), .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.WriteFailed;
+        const file = no_follow_file.open(self.root, self.io, try relative(value, &buffer), .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch |cause| return because(error.WriteFailed, cause);
         defer file.close(self.io);
-        const stat = file.stat(self.io) catch return error.WriteFailed;
+        const stat = file.stat(self.io) catch |cause| return because(error.WriteFailed, cause);
         if (stat.kind != .file or stat.size != value.size) return error.FileChanged;
-        file.sync(self.io) catch return error.WriteFailed;
+        file.sync(self.io) catch |cause| return because(error.WriteFailed, cause);
     }
 
     pub fn put(self: *FileStore, bytes: []const u8) Error!File {
@@ -163,9 +191,9 @@ pub const FileStore = struct {
     }
 
     pub fn openSource(self: *FileStore, path: []const u8) Error!Source {
-        const source = no_follow_file.openAbsolute(self.io, path, .{ .allow_directory = false, .follow_symlinks = false }) catch return error.ReadFailed;
+        const source = no_follow_file.openAbsolute(self.io, path, .{ .allow_directory = false, .follow_symlinks = false }) catch |cause| return because(error.ReadFailed, cause);
         errdefer source.close(self.io);
-        const stat = source.stat(self.io) catch return error.ReadFailed;
+        const stat = source.stat(self.io) catch |cause| return because(error.ReadFailed, cause);
         if (stat.kind != .file or stat.size == 0) return error.UnsupportedType;
         return .{ .handle = source, .before = stat };
     }
@@ -183,14 +211,14 @@ pub const FileStore = struct {
             while (offset < value.size) {
                 if (cancelled) |token| if (token.load(.acquire)) return error.Cancelled;
                 const chunk = bytes[0..@min(bytes.len, value.size - offset)];
-                const count = source.handle.readPositionalAll(self.io, chunk, offset) catch return error.ReadFailed;
+                const count = source.handle.readPositionalAll(self.io, chunk, offset) catch |cause| return because(error.ReadFailed, cause);
                 if (count != chunk.len) return error.FileChanged;
                 if (cancelled) |token| if (token.load(.acquire)) return error.Cancelled;
                 try writer.append(self.io, offset, chunk);
                 offset += count;
             }
         }
-        const after = source.handle.stat(self.io) catch return error.ReadFailed;
+        const after = source.handle.stat(self.io) catch |cause| return because(error.ReadFailed, cause);
         const before = source.before;
         if (before.inode != after.inode or before.size != after.size or !std.meta.eql(before.mtime, after.mtime) or !std.meta.eql(before.ctime, after.ctime)) return error.FileChanged;
         try self.finish(value);
@@ -211,7 +239,7 @@ pub const FileStore = struct {
 
     pub fn read(self: *FileStore, value: File, offset: usize, bytes: []u8) Error!usize {
         var buffer: [max_relative_bytes]u8 = undefined;
-        const file = no_follow_file.open(self.root, self.io, try relative(value, &buffer), .{ .follow_symlinks = false, .resolve_beneath = true }) catch return error.ReadFailed;
+        const file = no_follow_file.open(self.root, self.io, try relative(value, &buffer), .{ .follow_symlinks = false, .resolve_beneath = true }) catch |cause| return because(error.ReadFailed, cause);
         defer file.close(self.io);
         return file.readPositionalAll(self.io, bytes, offset) catch error.ReadFailed;
     }
@@ -241,16 +269,16 @@ pub const FileStore = struct {
         var source_buffer: [max_relative_bytes]u8 = undefined;
         var target_buffer: [max_relative_bytes]u8 = undefined;
         var dir_buffer: [32]u8 = undefined;
-        const task_dir = std.fmt.bufPrint(&dir_buffer, "{d}", .{task_id}) catch return error.WriteFailed;
-        var dir = self.root.createDirPathOpen(self.io, task_dir, .{ .open_options = .{ .follow_symlinks = false }, .permissions = directoryPermissions() }) catch return error.WriteFailed;
+        const task_dir = std.fmt.bufPrint(&dir_buffer, "{d}", .{task_id}) catch |cause| return because(error.WriteFailed, cause);
+        var dir = self.root.createDirPathOpen(self.io, task_dir, .{ .open_options = .{ .follow_symlinks = false }, .permissions = directoryPermissions() }) catch |cause| return because(error.WriteFailed, cause);
         defer dir.close(self.io);
-        self.root.rename(try relative(value.*, &source_buffer), self.root, try relative(target, &target_buffer), self.io) catch return error.WriteFailed;
+        self.root.rename(try relative(value.*, &source_buffer), self.root, try relative(target, &target_buffer), self.io) catch |cause| return because(error.WriteFailed, cause);
         value.* = target;
         if (@import("builtin").os.tag != .windows) {
             const directory_file: std.Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-            directory_file.sync(self.io) catch return error.WriteFailed;
+            directory_file.sync(self.io) catch |cause| return because(error.WriteFailed, cause);
             const root_file: std.Io.File = .{ .handle = self.root.handle, .flags = .{ .nonblocking = false } };
-            root_file.sync(self.io) catch return error.WriteFailed;
+            root_file.sync(self.io) catch |cause| return because(error.WriteFailed, cause);
         }
     }
 
@@ -267,7 +295,7 @@ pub const FileStore = struct {
         var buffer: [max_relative_bytes]u8 = undefined;
         self.root.deleteFile(self.io, try relative(value, &buffer)) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => return error.DeleteFailed,
+            else => return because(error.DeleteFailed, err),
         };
     }
 
@@ -282,11 +310,11 @@ pub const FileStore = struct {
     /// Any entry counts, whatever it is: a later Task with that number would
     /// share its path.
     pub fn highestTaskNumber(self: *FileStore) Error!u64 {
-        var root = self.root.openDir(self.io, ".", .{ .iterate = true, .follow_symlinks = false }) catch return error.DirectoryUnavailable;
+        var root = self.root.openDir(self.io, ".", .{ .iterate = true, .follow_symlinks = false }) catch |cause| return because(error.DirectoryUnavailable, cause);
         defer root.close(self.io);
         var iterator = root.iterate();
         var highest: u64 = 0;
-        while (iterator.next(self.io) catch return error.DirectoryUnavailable) |entry| {
+        while (iterator.next(self.io) catch |cause| return because(error.DirectoryUnavailable, cause)) |entry| {
             const task_id = parseTaskDirectory(entry.name) orelse continue;
             highest = @max(highest, task_id);
         }
@@ -300,10 +328,10 @@ pub const FileStore = struct {
         var orphans: std.ArrayList(u64) = .empty;
         defer orphans.deinit(allocator);
         {
-            var root = self.root.openDir(self.io, ".", .{ .iterate = true, .follow_symlinks = false }) catch return error.DirectoryUnavailable;
+            var root = self.root.openDir(self.io, ".", .{ .iterate = true, .follow_symlinks = false }) catch |cause| return because(error.DirectoryUnavailable, cause);
             defer root.close(self.io);
             var iterator = root.iterate();
-            while (iterator.next(self.io) catch return error.DirectoryUnavailable) |entry| {
+            while (iterator.next(self.io) catch |cause| return because(error.DirectoryUnavailable, cause)) |entry| {
                 if (entry.kind != .directory) continue;
                 const task_id = parseTaskDirectory(entry.name) orelse continue;
                 if (task_id < owned_floor or std.mem.indexOfScalar(u64, referenced, task_id) != null) continue;
@@ -313,7 +341,7 @@ pub const FileStore = struct {
         for (orphans.items) |task_id| {
             var buffer: [32]u8 = undefined;
             const path = std.fmt.bufPrint(&buffer, "{d}", .{task_id}) catch unreachable;
-            self.root.deleteTree(self.io, path) catch return error.DeleteFailed;
+            self.root.deleteTree(self.io, path) catch |cause| return because(error.DeleteFailed, cause);
         }
     }
 };

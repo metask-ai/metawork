@@ -53,6 +53,7 @@ pub const Event = enum {
     @"task.history_invariant_rejected",
     @"task.history_commit_slow",
     @"attachment.cleanup_incomplete",
+    @"attachment.operation_failed",
     @"storage.open_failed",
     @"storage.health_changed",
     @"storage.rewrite_failed",
