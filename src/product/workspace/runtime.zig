@@ -324,6 +324,18 @@ pub const Runtime = struct {
     automatic_root_store: ?root_configuration.Persistence,
     next_id: u64 = 1,
     next_recent_order: u64 = 1,
+    /// Why the Automatic Workspace root became unavailable without anyone
+    /// asking, for Product Control to record once.
+    root_failure: ?RootFailure = null,
+
+    /// Opening the root at start, or checking it against the restored
+    /// Workspaces, and the error that stopped it.
+    pub const RootFailure = struct { stage: enum { open, validate }, err: anyerror };
+
+    pub fn takeRootFailure(self: *Runtime) ?RootFailure {
+        defer self.root_failure = null;
+        return self.root_failure;
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -402,12 +414,16 @@ pub const Runtime = struct {
     fn openInitialAutomaticRoot(self: *Runtime) void {
         const settings = &self.automatic_root_configuration;
         const path = settings.effectiveRoot(self.automatic_root_system_path) orelse {
-            if (settings.configuration != null and (settings.health == .ready or settings.health == .write_failed))
+            if (settings.configuration != null and (settings.health == .ready or settings.health == .write_failed)) {
                 settings.health = .path_unavailable;
+                self.root_failure = .{ .stage = .open, .err = error.NoAutomaticRootPath };
+            }
             return;
         };
-        var root = self.openAutomaticRoot(path, settings.configuration.?.mode) catch {
+        _ = automatic_root.takeCause();
+        var root = self.openAutomaticRoot(path, settings.configuration.?.mode) catch |err| {
             settings.health = .path_unavailable;
+            self.root_failure = .{ .stage = .open, .err = automatic_root.takeCause() orelse err };
             return;
         };
         defer root.deinit();
@@ -416,7 +432,10 @@ pub const Runtime = struct {
 
     pub fn validateRestoredAutomaticRoot(self: *Runtime) void {
         const path = self.automaticRootPath() orelse return;
-        self.validateAutomaticRootCandidate(path) catch self.markAutomaticRootUnavailable();
+        self.validateAutomaticRootCandidate(path) catch |err| {
+            self.root_failure = .{ .stage = .validate, .err = err };
+            self.markAutomaticRootUnavailable();
+        };
     }
 
     fn openAutomaticRoot(self: *const Runtime, path: []const u8, mode: root_configuration.Mode) Error!AutomaticRoot {

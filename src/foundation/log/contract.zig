@@ -19,6 +19,7 @@ pub const Event = enum {
     @"bridge.command_failed",
     @"bridge.wake_schedule_failed",
     @"workspace.open_failed",
+    @"workspace.operation_failed",
     @"app.started",
     @"inbox.state_changed",
     @"inbox.request_rejected",

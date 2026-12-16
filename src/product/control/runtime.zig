@@ -2291,6 +2291,7 @@ pub const Runtime = struct {
             }
         }
         control.workspace.validateRestoredAutomaticRoot();
+        control.recordAutomaticRootFailure();
         control.task_persistence.restore_fn = null;
         control.reserveTaskNumbersNoFail(history_next_task_id);
         control.reconcileCheckpointStoreNoFail();
@@ -3721,6 +3722,32 @@ pub const Runtime = struct {
             .path = product_log.PathFeatures.init(path, .external, path.len >= std.Io.Dir.max_path_bytes),
         });
     }
+
+    /// The Automatic Workspace root became unavailable at start, before anyone
+    /// asked: Settings shows it as unavailable, and this is the record of why.
+    /// New Tasks still run in the Workspaces the user picks.
+    fn recordAutomaticRootFailure(self: *Runtime) void {
+        const failure = self.workspace.takeRootFailure() orelse return;
+        const sink = self.log_sink orelse return;
+        const root = self.workspace.automaticRootView(false).canonical_root;
+        sink.record(.warn, .@"workspace.operation_failed", .{
+            .operation = switch (failure.stage) {
+                .open => WorkspaceOperation.open_automatic_root,
+                .validate => .validate_automatic_root,
+            },
+            .@"error" = failure.err,
+            .origin = switch (failure.err) {
+                // The chosen root is not a directory MetaWork may use, or it
+                // holds or sits inside a Workspace the user added.
+                error.InvalidWorkspace, error.InvalidAutomaticRoot => product_log.Origin.user,
+                error.OutOfMemory => .internal,
+                else => product_log.storageFailureOrigin(failure.err),
+            },
+            .path = if (root) |path| product_log.PathFeatures.init(path, .external, path.len >= std.Io.Dir.max_path_bytes) else null,
+        });
+    }
+
+    const WorkspaceOperation = enum { open_automatic_root, validate_automatic_root };
 
     fn instructionCredentialCheck(self: *Runtime) instructions_file.CredentialCheck {
         return .{ .context = self, .contains_fn = containsKnownCredentialText };
@@ -11811,6 +11838,57 @@ test "automatic Workspace root bootstrap restores a committed custom root" {
         view.mode.?,
     );
     try std.testing.expectEqualStrings(custom_storage[0..custom_len], view.canonical_root.?);
+}
+
+test "automatic Workspace root that cannot be opened at start is recorded once with the system's error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "default", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "custom", .default_dir);
+    var default_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var custom_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const default_len = try tmp.dir.realPathFile(std.testing.io, "default", &default_storage);
+    const custom_len = try tmp.dir.realPathFile(std.testing.io, "custom", &custom_storage);
+    const custom = custom_storage[0..custom_len];
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{
+        .io = std.testing.io,
+        .dir = tmp.dir,
+    };
+    var configuration = try product_workspace.AutomaticRootConfiguration.custom(std.testing.allocator, custom);
+    defer configuration.deinit();
+    var encoded_storage: [product_workspace.automatic_root_configuration.max_store_bytes]u8 = undefined;
+    try store.commit(try product_workspace.automatic_root_configuration.encode(&encoded_storage, &configuration));
+    // The chosen folder is gone by the next start.
+    try tmp.dir.deleteDir(std.testing.io, "custom");
+
+    var records: TestRunLog = .{ .only = .@"workspace.operation_failed" };
+    var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
+        .directories = .{
+            .automatic_workspace_system_root = default_storage[0..default_len],
+            .automatic_workspace_configuration_store = &store,
+        },
+        .log_sink = records.sink(),
+    });
+    defer control.deinit();
+    try std.testing.expectEqual(
+        product_workspace.AutomaticRootConfigurationHealth.path_unavailable,
+        control.automaticWorkspaceRootConfiguration().health,
+    );
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"workspace.operation_failed", .warn, .{
+        .operation = "open_automatic_root",
+        .@"error" = "FileNotFound",
+        .origin = "environment",
+        .path = .{
+            .bytes = custom.len,
+            .non_ascii = for (custom) |byte| {
+                if (!std.ascii.isAscii(byte)) break true;
+            } else false,
+            .spaces = std.mem.indexOfScalar(u8, custom, ' ') != null,
+            .location = "external",
+            .over_limit = false,
+        },
+    });
 }
 
 test "Workspace registry owns empty selection recent use authorization and capacity" {

@@ -1616,7 +1616,19 @@ pub const Dispatcher = struct {
         self.platform.open_external_url_fn(
             self.platform.context,
             parsed.value.url,
-        ) catch return encodeExternalLinkOutcome(output, "unavailable");
+        ) catch |err| {
+            // The command answers `unavailable`; the record says why, never
+            // the address.
+            if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.command_failed", .{
+                .origin = switch (err) {
+                    error.WrongThread, error.RuntimeUnavailable => log.Origin.internal,
+                    else => .environment,
+                },
+                .command = @field(commands.Name, commands.open_external_link),
+                .@"error" = err,
+            });
+            return encodeExternalLinkOutcome(output, "unavailable");
+        };
         return encodeExternalLinkOutcome(output, "opened");
     }
 
@@ -4220,15 +4232,21 @@ pub const Dispatcher = struct {
         };
         return switch (self.platform.open_directory_fn(self.platform.context, directory)) {
             .opened => "{\"opened\":true}",
-            .directory_unavailable => self.workspaceOpenFailed("directory_unavailable", directory),
-            .system_open_failed => self.workspaceOpenFailed("system_open_failed", directory),
+            .directory_unavailable => |err| self.workspaceOpenFailed("directory_unavailable", directory, err),
+            .system_open_failed => |err| self.workspaceOpenFailed("system_open_failed", directory, err),
         };
     }
 
-    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8) []const u8 {
+    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8, err: anyerror) []const u8 {
         if (self.log_sink) |sink| sink.record(.@"error", .@"workspace.open_failed", .{
-            .origin = log.Origin.environment,
+            // The Host had no runtime or was asked off its thread; anything else
+            // is the folder or the system that opens it.
+            .origin = switch (err) {
+                error.WrongThread, error.RuntimeUnavailable => log.Origin.internal,
+                else => .environment,
+            },
             .reason = log.literal(reason),
+            .@"error" = err,
             .path = log.PathFeatures.init(directory, .workspace, directory.len >= std.Io.Dir.max_path_bytes),
         });
         return "{\"opened\":false,\"reason\":\"" ++ reason ++ "\"}";
@@ -10136,13 +10154,20 @@ test "Dispatcher validates authority before domain calls and preserves committed
     }
     try std.testing.expectEqual(@as(usize, 3), harness.external_link_calls);
     harness.external_link_error = error.SystemHandlerUnavailable;
+    var link_records: log.testing.Records = .{};
+    const previous_sink = dispatcher.log_sink;
+    dispatcher.log_sink = link_records.sink();
     const unavailable_link = native_dispatcher.dispatch(
         "{\"id\":\"unavailable-link\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com\"}}",
         source,
         &response,
     );
+    dispatcher.log_sink = previous_sink;
     try std.testing.expect(std.mem.indexOf(u8, unavailable_link, "\"outcome\":\"unavailable\"") != null);
     try std.testing.expectEqual(@as(usize, 4), harness.external_link_calls);
+    // The answer is `unavailable`; the one record says why, never the address.
+    try std.testing.expectEqual(@as(usize, 1), link_records.count);
+    try link_records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "environment", .command = commands.open_external_link, .@"error" = "SystemHandlerUnavailable" });
     harness.external_link_error = null;
     var recovery_request_storage: [256]u8 = undefined;
     const task_recovery_request = try std.fmt.bufPrint(

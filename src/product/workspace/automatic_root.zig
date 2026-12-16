@@ -56,6 +56,22 @@ pub fn strictPathWithin(parent: []const u8, child: []const u8) bool {
     return strictPathWithinFor(nativePathSemantics(), parent, child);
 }
 
+/// The system error behind the last RootUnavailable or AllocationUnavailable
+/// this thread got. The errors stay a closed set; only the workspace owner's
+/// log record names the cause, read on the same thread right after.
+threadlocal var last_cause: ?anyerror = null;
+
+fn unavailable(failure: Error, cause: anyerror) Error {
+    last_cause = cause;
+    return failure;
+}
+
+/// The cause of the root failure this thread saw last, once.
+pub fn takeCause() ?anyerror {
+    defer last_cause = null;
+    return last_cause;
+}
+
 pub const Error = std.mem.Allocator.Error || error{
     RootUnavailable,
     AllocationUnavailable,
@@ -106,17 +122,17 @@ pub const Root = struct {
                     .open_options = .{ .follow_symlinks = false },
                     .permissions = directoryPermissions(),
                 },
-            ) catch return error.RootUnavailable
+            ) catch |cause| return unavailable(error.RootUnavailable, cause)
         else
             std.Io.Dir.cwd().openDir(
                 io,
                 absolute_path,
                 .{ .follow_symlinks = false },
-            ) catch return error.RootUnavailable;
+            ) catch |cause| return unavailable(error.RootUnavailable, cause);
         errdefer dir.close(io);
         var canonical_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const canonical_len = dir.realPath(io, &canonical_storage) catch
-            return error.RootUnavailable;
+        const canonical_len = dir.realPath(io, &canonical_storage) catch |cause|
+            return unavailable(error.RootUnavailable, cause);
         const canonical = canonical_storage[0..canonical_len];
         if (!std.fs.path.isAbsolute(canonical) or
             !std.unicode.utf8ValidateSlice(canonical))
@@ -211,7 +227,7 @@ pub const Allocator = struct {
                 directoryPermissions(),
             ) catch |err| switch (err) {
                 error.PathAlreadyExists => continue,
-                else => return error.AllocationUnavailable,
+                else => return unavailable(error.AllocationUnavailable, err),
             };
             var directory_exists = true;
             errdefer if (directory_exists)
@@ -221,13 +237,13 @@ pub const Allocator = struct {
                 self.root.io,
                 &key,
                 .{ .follow_symlinks = false },
-            ) catch return error.AllocationUnavailable;
+            ) catch |cause| return unavailable(error.AllocationUnavailable, cause);
             defer child.close(self.root.io);
             var canonical_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const canonical_len = child.realPath(
                 self.root.io,
                 &canonical_storage,
-            ) catch return error.AllocationUnavailable;
+            ) catch |cause| return unavailable(error.AllocationUnavailable, cause);
             const canonical = canonical_storage[0..canonical_len];
             if (!strictPathWithin(self.root.canonical_path, canonical) or
                 !std.mem.eql(u8, std.fs.path.basename(canonical), &key) or
