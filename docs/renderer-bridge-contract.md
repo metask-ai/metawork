@@ -173,7 +173,7 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 
 工具明细的 edit presentation 可以携带 `lineChanges = { added, removed }`，计数来自完整、可读的工具结果 diff。缺少该证据时省略计数。
 
-工具类别为 `read | write | edit | glob | grep | bash | bash_output | kill_shell | web_search | web_fetch | view_image | generate_image | generate_video | deliver_file | skill | scheduled_tasks | mcp | other`。
+工具类别为 `read | write | edit | glob | grep | bash | bash_output | kill_shell | web_search | web_fetch | view_image | generate_image | generate_video | deliver_file | skill | manage_mcp | scheduled_tasks | mcp | other`。`manage_mcp` 表示 `ManageMcp` 对服务的管理操作，`mcp` 表示调用服务提供的工具。
 
 当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。呈现方式见 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)。
 

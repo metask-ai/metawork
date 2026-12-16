@@ -641,6 +641,7 @@ export const processToolKinds = [
   "generate_video",
   "deliver_file",
   "skill",
+  "manage_mcp",
   "scheduled_tasks",
   "mcp",
   "other",
