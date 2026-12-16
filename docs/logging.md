@@ -348,8 +348,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。
 - 反馈暂存对话记录的一段失败时，暂存返回有类型的错误（键不对、偏移不对、会话过大、内存不足），由 `bridge.command_failed` 记录，`origin=internal`；会话过大是用户自己的内容，不记。
 - Task 的命令（运行、切换审批模式、切换模型、手动压缩、恢复会话）被拒、原因是真失败时，Product Control 记一次 `task.command_rejected`：`command`、界面得到的 `reason`、`error`、`origin`、`task_id`。
-  - 记：运行的 `binding_unavailable`、`mcp_update_failed`、`capacity_reached`；审批模式的 `unavailable`、`revision_exhausted`、`review_exhausted`；切换模型的 `persistence_failed`、`capacity_reached`；压缩的 `capacity_reached` 和 Session 关闭失败、执行不可用造成的 `binding_unavailable`；恢复会话的 `session_close_failed`、`capacity_reached`。
-  - 不记：状态已变、正忙、已关闭、Workspace 或目录的状态、用户输入，以及存储在请求前就已不可用。
+  - 记：运行的 `binding_unavailable`、`mcp_update_failed`、`capacity_reached`；审批模式的 `unavailable`、`revision_exhausted`、`review_exhausted`；切换模型的 `persistence_failed`、`capacity_reached`；压缩的 `capacity_reached` 和执行不可用造成的 `binding_unavailable`；恢复会话的 `capacity_reached`。
+  - 不记：状态已变、正忙、已关闭、Workspace 或目录的状态、用户输入，以及存储在请求前就已不可用。因为有 Session 关闭失败、还占着位置而被拒的压缩和恢复会话也不记：关闭失败时已记过 `task.session_close_failed`。
   - 命令的原因只由 Product Control 决定（`task_rejection.zig`），Bridge 只编码；没有原因的错误由 Bridge 当作命令失败返回，由 `bridge.command_failed` 记，Product 不再记第二次。`task.create_rejected` 也照此只记有原因的拒绝。
 - 定时任务「立即运行」因 Host 时钟不可用而没能开始时，`bridge.command_failed` 记一次，`origin=environment`；以前这个错误被当作正常结果跳过。
 - 运行中追加的消息没能续上当前 Run 时，Task 记一条 `input.failed`，带 `kind=additional` 和原因背后的 `error`；级别和 `origin` 与排队消息失败的规则相同。

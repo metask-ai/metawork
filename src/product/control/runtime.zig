@@ -27474,14 +27474,17 @@ test "a refused Task command is recorded once when it failed, and not when it an
     control.recordCommandRejected(.run, error.TaskBusy, 3);
     control.recordCommandRejected(.compact, error.SessionReleasing, 3);
     control.recordCommandRejected(.select_model, error.TaskPersistenceUnavailable, 3);
+    // A Session that failed to close was recorded when it failed.
+    control.recordCommandRejected(.restore, error.SessionReleaseFailed, 4);
+    control.recordCommandRejected(.compact, error.SessionReleaseFailed, 4);
     // No reason: the Bridge fails the command and records it.
     control.recordCommandRejected(.run, error.RestoreBusy, 3);
     try std.testing.expectEqual(0, records.count);
     control.recordCommandRejected(.run, error.QueueFull, 3);
-    control.recordCommandRejected(.restore, error.SessionReleaseFailed, 4);
+    control.recordCommandRejected(.restore, error.RestoreAttemptExhausted, 4);
     try std.testing.expectEqual(2, records.count);
     try records.expect(0, .@"task.command_rejected", .@"error", .{ .command = "run", .reason = "capacity_reached", .@"error" = "QueueFull", .origin = "internal", .task_id = 3 });
-    try records.expect(1, .@"task.command_rejected", .@"error", .{ .command = "restore", .reason = "session_close_failed", .@"error" = "SessionReleaseFailed", .origin = "unknown", .task_id = 4 });
+    try records.expect(1, .@"task.command_rejected", .@"error", .{ .command = "restore", .reason = "capacity_reached", .@"error" = "RestoreAttemptExhausted", .origin = "internal", .task_id = 4 });
 }
 
 test "a message that could not continue the Run is recorded with the error behind its reason" {
