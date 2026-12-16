@@ -11,6 +11,7 @@ const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
 const task_driver = @import("task_driver.zig");
+const task_rejection = @import("task_rejection.zig");
 const lifecycle_sync = @import("lifecycle.zig");
 const snapshot_view = @import("snapshot.zig");
 const schedule_bridge = @import("schedule_bridge.zig");
@@ -237,6 +238,9 @@ const input_admission_dispositions = struct {
     };
 };
 
+test {
+    _ = task_rejection;
+}
 test "Product ownership: input admission dispositions are pinned (S0 table a)" {
     for (input_admission_dispositions.rows) |row| {
         errdefer std.debug.print("input admission row {s}\n", .{@errorName(row.err)});
@@ -935,6 +939,13 @@ pub const SkillImportPreparation = skill_runtime.ImportPreparation;
 pub const SkillImportTarget = skill_runtime.ImportTarget;
 pub const SkillImportEffect = skill_runtime.ImportEffect;
 pub const SkillImportSourceKind = skill_runtime.SourceKind;
+pub const TaskCreateReason = task_rejection.CreateReason;
+pub const taskCreateReason = task_rejection.createReason;
+pub const taskRunReason = task_rejection.runReason;
+pub const taskApprovalModeReason = task_rejection.approvalModeReason;
+pub const taskModelSelectionReason = task_rejection.modelSelectionReason;
+pub const taskCompactReason = task_rejection.compactReason;
+pub const taskRestoreReason = task_rejection.restoreReason;
 pub const skillImportReason = skill_runtime.importReason;
 pub const skillMutationReason = skill_runtime.mutationReason;
 pub const skillDetailReason = skill_runtime.detailReason;
@@ -3887,7 +3898,35 @@ pub const Runtime = struct {
         }
     }
 
+    /// Records once a Task command refused because it failed. A refusal
+    /// that answers the request is not one, and an error with no reason is
+    /// the Bridge's to fail the command with and record.
+    fn recordCommandRejected(self: *const Runtime, command: task_rejection.Command, err: anyerror, task_id: u64) void {
+        if (!(task_rejection.failure(command, err) orelse return)) return;
+        const sink = self.log_sink orelse return;
+        switch (command) {
+            .run => writeCommandRejected(sink, command, task_rejection.runReason(err).?, err, task_id),
+            .set_approval_mode => writeCommandRejected(sink, command, task_rejection.approvalModeReason(err).?, err, task_id),
+            .select_model => writeCommandRejected(sink, command, task_rejection.modelSelectionReason(err).?, err, task_id),
+            .compact => writeCommandRejected(sink, command, task_rejection.compactReason(err).?, err, task_id),
+            .restore => writeCommandRejected(sink, command, task_rejection.restoreReason(err).?, err, task_id),
+        }
+    }
+
+    fn writeCommandRejected(sink: product_log.Sink, command: task_rejection.Command, reason: anytype, err: anyerror, task_id: u64) void {
+        sink.record(.@"error", .@"task.command_rejected", .{
+            .command = command,
+            .reason = reason,
+            .@"error" = err,
+            .origin = task_rejection.failureOrigin(err),
+            .task_id = task_id,
+        });
+    }
+
     fn recordCreateRejected(self: *Runtime, err: Error, entry: enum { ordinary, handoff }, kind: std.meta.Tag(TaskWorkspaceRequest), selection: NewTaskModelSelectionInput) void {
+        // An error with no reason fails the command, and the Bridge records
+        // it; a busy handoff is answered as history_unavailable.
+        if (task_rejection.createReason(err) == null and !(err == error.TaskBusy and entry == .handoff)) return;
         const sink = self.log_sink orelse return;
         const anticipated: ?product_log.Origin = switch (err) {
             error.TaskBusy => if (entry == .handoff) .internal else null,
@@ -4465,6 +4504,17 @@ pub const Runtime = struct {
         task_id: u64,
         expected_binding_epoch: u64,
     ) Error!u64 {
+        return self.restoreTaskConversationUnrecorded(task_id, expected_binding_epoch) catch |err| {
+            self.recordCommandRejected(.restore, err, task_id);
+            return err;
+        };
+    }
+
+    fn restoreTaskConversationUnrecorded(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+    ) Error!u64 {
         if (self.task_runtime.userRestoreBlocker(task_id, self.shutting_down)) |err| return err;
         self.syncLifecycle();
         return switch (task_driver.driveRestore(self, task_id, expected_binding_epoch, .user)) {
@@ -4476,6 +4526,13 @@ pub const Runtime = struct {
 
     // guard: reentry-root
     pub fn setApprovalMode(self: *Runtime, task_id: u64, target: product_task.ApprovalMode, expected_binding_epoch: u64, expected_revision: u64) Error!u64 {
+        return self.setApprovalModeUnrecorded(task_id, target, expected_binding_epoch, expected_revision) catch |err| {
+            self.recordCommandRejected(.set_approval_mode, err, task_id);
+            return err;
+        };
+    }
+
+    fn setApprovalModeUnrecorded(self: *Runtime, task_id: u64, target: product_task.ApprovalMode, expected_binding_epoch: u64, expected_revision: u64) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
@@ -4920,6 +4977,17 @@ pub const Runtime = struct {
         task_id: u64,
         input: TaskModelSelectionInput,
     ) Error!u64 {
+        return self.selectTaskModelUnrecorded(task_id, input) catch |err| {
+            self.recordCommandRejected(.select_model, err, task_id);
+            return err;
+        };
+    }
+
+    fn selectTaskModelUnrecorded(
+        self: *Runtime,
+        task_id: u64,
+        input: TaskModelSelectionInput,
+    ) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         if (!input.target.valid() or input.expected_source_generation == 0 or
@@ -5002,6 +5070,18 @@ pub const Runtime = struct {
     // guard: command
     // guard: reentry-root
     pub fn runTaskAtBinding(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+        input: TaskRunInput,
+    ) Error!u64 {
+        return self.runTaskAtBindingUnrecorded(task_id, expected_binding_epoch, input) catch |err| {
+            self.recordCommandRejected(.run, err, task_id);
+            return err;
+        };
+    }
+
+    fn runTaskAtBindingUnrecorded(
         self: *Runtime,
         task_id: u64,
         expected_binding_epoch: u64,
@@ -5099,6 +5179,17 @@ pub const Runtime = struct {
     }
 
     pub fn compactTaskAtBinding(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+    ) Error!u64 {
+        return self.compactTaskAtBindingUnrecorded(task_id, expected_binding_epoch) catch |err| {
+            self.recordCommandRejected(.compact, err, task_id);
+            return err;
+        };
+    }
+
+    fn compactTaskAtBindingUnrecorded(
         self: *Runtime,
         task_id: u64,
         expected_binding_epoch: u64,
@@ -27328,26 +27419,55 @@ test "Product logs task and input admission failures at the caller boundary" {
     records.only = .@"task.create_rejected";
     control.task_runtime.next_task_id = std.math.maxInt(u64);
     try std.testing.expectError(error.TaskIdentityExhausted, control.createTaskInWorkspace(1, 1, try TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null }));
-    try records.expect(0, .@"task.create_rejected", .@"error", .{ .workspace_kind = "manual", .reason = "TaskIdentityExhausted", .origin = "internal" });
+    // No reason answers it: the Bridge fails the command and records it,
+    // so Product does not record it a second time.
+    try std.testing.expectEqual(0, records.count);
     records.only = .@"input.rejected";
     const input: TaskRunInput = .{ .multimodal = .{ .text = "private-log-sentinel", .attachment_ids = &.{} } };
     const sent = try control.sendInput("private-log-sentinel", 3, input);
     try std.testing.expectEqual(.admission_failed, sent.reason.?);
-    try records.expect(1, .@"input.rejected", .@"error", .{ .task_id = 3, .action = "send", .reason = "admission_failed", .origin = "internal" });
+    try records.expect(0, .@"input.rejected", .@"error", .{ .task_id = 3, .action = "send", .reason = "admission_failed", .origin = "internal" });
     _ = try control.editTaskInput("edit", 3, 7, input);
-    try records.expect(2, .@"input.rejected", .@"error", .{ .action = "edit", .reason = "admission_failed", .origin = "internal" });
+    try records.expect(1, .@"input.rejected", .@"error", .{ .action = "edit", .reason = "admission_failed", .origin = "internal" });
     _ = try control.retryTaskInput(3, "absent", "retry");
-    try records.expect(3, .@"input.rejected", .info, .{ .action = "retry", .reason = "invalid_input", .origin = "user" });
+    try records.expect(2, .@"input.rejected", .info, .{ .action = "retry", .reason = "invalid_input", .origin = "user" });
     const selection = try TestSupport.fixtureModelSelection(&control);
     control.shutting_down = true;
     defer control.shutting_down = false;
     const stopped = try control.sendInput("shutdown", 3, .{ .text = "private-log-sentinel" });
     try std.testing.expectEqual(.shutting_down, stopped.reason.?);
-    try records.expect(4, .@"input.rejected", .info, .{ .action = "send", .reason = "shutting_down", .origin = "user" });
+    try records.expect(3, .@"input.rejected", .info, .{ .action = "send", .reason = "shutting_down", .origin = "user" });
     records.only = .@"task.create_rejected";
     try std.testing.expectError(error.ExecutorShuttingDown, control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null }));
-    try records.expect(5, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "ExecutorShuttingDown", .origin = "user" });
-    try std.testing.expectEqual(6, records.count);
+    try records.expect(4, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "ExecutorShuttingDown", .origin = "user" });
+    try std.testing.expectEqual(5, records.count);
+}
+
+test "a refused Task command is recorded once when it failed, and not when it answered or the Bridge records it" {
+    var records: TestRunLog = .{ .only = .@"task.command_rejected" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    // The state answered: not a failure.
+    control.recordCommandRejected(.run, error.TaskBusy, 3);
+    control.recordCommandRejected(.compact, error.SessionReleasing, 3);
+    control.recordCommandRejected(.select_model, error.TaskPersistenceUnavailable, 3);
+    // No reason: the Bridge fails the command and records it.
+    control.recordCommandRejected(.run, error.RestoreBusy, 3);
+    try std.testing.expectEqual(0, records.count);
+    control.recordCommandRejected(.run, error.QueueFull, 3);
+    control.recordCommandRejected(.restore, error.SessionReleaseFailed, 4);
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"task.command_rejected", .@"error", .{ .command = "run", .reason = "capacity_reached", .@"error" = "QueueFull", .origin = "internal", .task_id = 3 });
+    try records.expect(1, .@"task.command_rejected", .@"error", .{ .command = "restore", .reason = "session_close_failed", .@"error" = "SessionReleaseFailed", .origin = "unknown", .task_id = 4 });
+}
+
+test "a message that could not continue the Run is recorded with the error behind its reason" {
+    var records: TestRunLog = .{ .only = .@"input.failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.task_runtime.recordContinuationFailed(3, .{ .reason = .capacity_reached, .cause = error.OutOfMemory });
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"input.failed", .@"error", .{ .task_id = 3, .kind = "additional", .reason = "capacity_reached", .@"error" = "OutOfMemory", .origin = "internal" });
 }
 
 test "sendInput distinguishes allocation failure from a product capacity limit" {

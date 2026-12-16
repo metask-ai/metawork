@@ -1365,6 +1365,7 @@ fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void 
             switch (task_policy.dispose(unit, refusal)) {
                 .wait => finishEnding(self, admission, .{ .published = false, .pass_done = true }, out),
                 .fail => |failure| {
+                    self.recordContinuationFailed(admission.task_id, .{ .reason = failure.reason, .cause = failure.cause });
                     if (unit == .continuation_run)
                         input_queue.finishInputContinuation(self, admission.task_id, source_id, failure.reason)
                     else

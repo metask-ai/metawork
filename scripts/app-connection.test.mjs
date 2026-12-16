@@ -6,6 +6,7 @@ import {
   AppScopeSupersededError,
 } from "../frontend/src/services/connection.ts";
 import { RendererBridgeContractError } from "../frontend/src/services/client.ts";
+import { TaskDetailContractError } from "../frontend/src/contracts/contract-error.ts";
 import { initialViewScope } from "../frontend/src/contracts/contracts.ts";
 import {
   connectionFailurePresentation,
@@ -21,6 +22,7 @@ function snapshot(revision, tasks = []) {
   return {
     revision,
     securityEpoch: "1",
+    taskIndex: tasks.map(({ id }) => ({ id })),
     account: {
       state: "signed_out",
       catalogState: "unavailable",
@@ -335,7 +337,9 @@ test("App connection publishes only synchronized snapshots", async () => {
   signalReject(new Error("malformed signal"));
   assert.equal(failed.at(-1), true);
 
-  revisionHandler("1");
+  revisionHandler("1", "1");
+  assert.equal(ready.at(-1), false);
+  assert.equal(snapshots.length, 1);
   await connection.stop();
 });
 
@@ -499,6 +503,9 @@ function deferred() {
 
 function fixture(fetchSnapshot = async () => snapshot("1")) {
   const statuses = [],
+    taskFailures = [],
+    invalidated = [],
+    scopes = [],
     publications = [],
     ready = [],
     failures = [],
@@ -525,9 +532,11 @@ function fixture(fetchSnapshot = async () => snapshot("1")) {
     disconnect: async (value) => {
       disconnected.push(value);
     },
-    fetchSnapshot: () => {
+    fetchSnapshot: (scope) => {
       reads++;
+      scopes.push(scope);
       return fetchSnapshot({
+        scope,
         reads,
         generation,
         notify: (value, epoch = "1") => notify(value, epoch),
@@ -545,12 +554,17 @@ function fixture(fetchSnapshot = async () => snapshot("1")) {
     onStatus: (value) => statuses.push(value),
     onReady: (value) => ready.push(value),
     onViewSyncFailed: (value) => failures.push(value),
+    onTaskFailure: (failure) => taskFailures.push(failure),
+    onSecurityInvalidated: (epoch) => invalidated.push(epoch),
     onGeneration: (value) => generations.push(value),
   });
   return {
     client,
     connection,
     statuses,
+    taskFailures,
+    invalidated,
+    scopes,
     publications,
     ready,
     failures,
@@ -567,6 +581,304 @@ function fixture(fetchSnapshot = async () => snapshot("1")) {
 const flush = async () => {
   for (let i = 0; i < 20; i++) await Promise.resolve();
 };
+
+const taskScope = {
+  ...initialViewScope,
+  taskId: "3",
+  beforeRunId: "7",
+  search: true,
+  searchQuery: "find",
+  management: "skills",
+  receipts: [{ taskId: "3", operationId: "send-1" }],
+};
+const detailError = (revision = "2") =>
+  new TaskDetailContractError("3", "1", revision, "invalid content");
+
+test("a rejected Task read commits nothing and only a fresh reduced view restores global readiness", async () => {
+  const globalRead = deferred();
+  let broken = true;
+  const f = fixture(async ({ reads, scope }) => {
+    if (scope.taskId && broken) throw detailError(String(reads));
+    if (reads === 3) return globalRead.promise;
+    return snapshot(String(reads));
+  });
+  await f.connection.start();
+  const navigation = f.connection.setScope(taskScope);
+  const command = f.connection.refresh();
+  await Promise.all(
+    [navigation, command].map((waiter) =>
+      assert.rejects(waiter, TaskDetailContractError),
+    ),
+  );
+  await flush();
+  const reduced = { ...taskScope, taskId: null, beforeRunId: null };
+  assert.deepEqual(f.scopes, [initialViewScope, taskScope, reduced]);
+  assert.equal(f.ready.at(-1), false);
+  assert.deepEqual(f.publications, [{ revision: "1", generation: "1" }]);
+  assert.equal(f.taskFailures.at(-1).phase, "recovering");
+  globalRead.resolve(snapshot("3"));
+  await flush();
+  assert.equal(f.ready.at(-1), true);
+  assert.equal(f.taskFailures.at(-1).phase, "failed");
+  assert.equal(f.failures.includes(true), false);
+  f.notify("4");
+  await f.connection.setScope({ ...taskScope, receipts: [] });
+  assert.deepEqual(f.scopes.at(-1), { ...reduced, receipts: [] });
+  f.connection.retryTask("3");
+  f.connection.retryTask("3");
+  await flush();
+  assert.deepEqual(
+    f.scopes.slice(4).map((s) => s.taskId),
+    ["3", null],
+  );
+  assert.equal(f.taskFailures.at(-1).phase, "failed");
+  broken = false;
+  f.connection.retryTask("3");
+  await flush();
+  assert.equal(f.taskFailures.at(-1), null);
+  assert.deepEqual(f.scopes.at(-1), { ...taskScope, receipts: [] });
+  assert.deepEqual(
+    f.publications.map((p) => p.revision),
+    ["1", "3", "4", "6", "7"],
+  );
+  assert.equal(f.pings(), 1);
+  assert.deepEqual(f.disconnected, []);
+  await f.connection.stop();
+});
+
+test("automatic detail reads stay isolated per Task until verified reopen, removal or revocation", async () => {
+  const broken = new Set(["3", "4"]);
+  let ids = ["3", "4"];
+  let epoch = "1";
+  const f = fixture(async ({ scope, reads }) => {
+    if (broken.has(scope.taskId))
+      throw new TaskDetailContractError(
+        scope.taskId,
+        epoch,
+        String(reads),
+        "bad detail",
+      );
+    return {
+      ...snapshot(String(reads)),
+      securityEpoch: epoch,
+      taskIndex: ids.map((id) => ({ id })),
+    };
+  });
+  const open = (id) =>
+    f.connection.setScope({ ...initialViewScope, taskId: id });
+  await f.connection.start();
+  for (const id of ids) {
+    await assert.rejects(open(id), TaskDetailContractError);
+    await flush();
+  }
+  await open(null);
+  assert.ok(f.connection.isTaskIsolated("3"));
+  assert.ok(f.connection.isTaskIsolated("4"));
+  broken.delete("3");
+  await open("3");
+  assert.equal(f.connection.isTaskIsolated("3"), false);
+  assert.ok(f.connection.isTaskIsolated("4"));
+  ids = ["3"];
+  await f.connection.refresh();
+  assert.equal(f.connection.isTaskIsolated("4"), false);
+  broken.add("3");
+  await assert.rejects(f.connection.refresh(), TaskDetailContractError);
+  await flush();
+  await open(null);
+  assert.ok(f.connection.isTaskIsolated("3"));
+  epoch = "2";
+  f.notify(String(f.reads() + 1), epoch);
+  assert.equal(f.connection.isTaskIsolated("3"), false);
+  await f.connection.stop();
+});
+
+test("a late reduced response cannot replace another Task or cross a security boundary", async () => {
+  for (const revoke of [false, true]) {
+    const old = deferred();
+    const f = fixture(async ({ reads }) => {
+      if (reads === 2) throw detailError();
+      if (reads === 3) return old.promise;
+      return {
+        ...snapshot(String(reads)),
+        securityEpoch: revoke && reads > 3 ? "2" : "1",
+      };
+    });
+    await f.connection.start();
+    await assert.rejects(
+      f.connection.setScope(taskScope),
+      TaskDetailContractError,
+    );
+    await flush();
+    if (revoke) f.notify("4", "2");
+    const next = revoke
+      ? f.connection.refresh()
+      : f.connection.setScope({ ...initialViewScope, taskId: "4" });
+    old.resolve(snapshot("3"));
+    await next;
+    assert.deepEqual(
+      f.publications.map((p) => p.revision),
+      ["1", "4"],
+    );
+    assert.equal(f.taskFailures.at(-1), null);
+    assert.equal(f.scopes.at(-1).taskId, revoke ? "3" : "4");
+    await f.connection.stop();
+  }
+});
+
+test("a failed reduced read escalates once and cannot be bypassed by Task retry", async () => {
+  for (const error of [
+    new Error("offline"),
+    new RendererBridgeContractError("invalid_response", "bad index"),
+  ]) {
+    const f = fixture(async ({ reads }) => {
+      if (reads === 1) return snapshot("1");
+      throw reads === 2 ? detailError() : error;
+    });
+    await f.connection.start();
+    await assert.rejects(
+      f.connection.setScope(taskScope),
+      TaskDetailContractError,
+    );
+    await flush();
+    assert.equal(
+      f.statuses.at(-1).kind,
+      error instanceof RendererBridgeContractError
+        ? "contract_failed"
+        : "refresh_failed",
+    );
+    assert.equal(f.ready.at(-1), false);
+    assert.equal(f.failures.at(-1), true);
+    f.connection.retryTask("3");
+    f.notify("4");
+    await assert.rejects(f.connection.refresh(), error);
+    await flush();
+    assert.equal(f.reads(), 3);
+    await f.connection.stop();
+  }
+});
+
+test("a reduced view cannot predate the failed read and global retry still requires a real read", async () => {
+  const f = fixture(async ({ reads }) => {
+    if (reads === 2) throw detailError("8");
+    return snapshot(reads === 4 ? "8" : "1");
+  });
+  await f.connection.start();
+  await assert.rejects(
+    f.connection.setScope(taskScope),
+    TaskDetailContractError,
+  );
+  await flush();
+  assert.equal(f.statuses.at(-1).kind, "refresh_failed");
+  assert.equal(f.publications.length, 1);
+  assert.equal(f.ready.at(-1), false);
+  await f.connection.retry();
+  assert.equal(f.reads(), 4);
+  assert.equal(f.scopes.at(-1).taskId, null);
+  assert.equal(f.publications.at(-1).revision, "8");
+  assert.equal(f.taskFailures.at(-1).phase, "failed");
+  assert.equal(f.ready.at(-1), true);
+  await f.connection.stop();
+});
+
+test("security revocation clears the view even on a rejected Task or a blocked connection", async () => {
+  const f = fixture(async ({ reads }) => {
+    if (reads === 1) return snapshot("1");
+    throw new TaskDetailContractError("3", "2", "2", "different epoch");
+  });
+  await f.connection.start();
+  await assert.rejects(
+    f.connection.setScope(taskScope),
+    TaskDetailContractError,
+  );
+  assert.deepEqual(f.invalidated, ["1", "2"]);
+  f.notify("3", "3");
+  await flush();
+  assert.deepEqual(f.invalidated, ["1", "2", "3"]);
+  assert.equal(f.ready.at(-1), false);
+  assert.equal(f.reads(), 2);
+  await f.connection.stop();
+});
+
+test("a superseded Task revokes the old epoch before the new Task can publish, even on decode failure", async () => {
+  for (const malformed of [false, true]) {
+    const old = deferred();
+    const f = fixture(async ({ reads }) => {
+      if (reads === 2) return old.promise;
+      return snapshot(String(reads));
+    });
+    await f.connection.start();
+    const first = assert.rejects(
+      f.connection.setScope(taskScope),
+      AppScopeSupersededError,
+    );
+    await flush();
+    const second = assert.rejects(
+      f.connection.setScope({ ...initialViewScope, taskId: "4" }),
+      /revoked/,
+    );
+    if (malformed)
+      old.reject(new TaskDetailContractError("3", "2", "2", "bad Task"));
+    else old.resolve({ ...snapshot("2"), securityEpoch: "2" });
+    await Promise.all([first, second]);
+    assert.deepEqual(f.invalidated, ["1", "2"]);
+    assert.deepEqual(f.publications, [{ revision: "1", generation: "1" }]);
+    assert.equal(f.taskFailures.length, 0);
+    assert.equal(f.ready.at(-1), false);
+    assert.equal(f.statuses.at(-1).kind, "contract_failed");
+    await f.connection.stop();
+  }
+});
+
+test("a stale reduced view with a new epoch revokes content without a second automatic recovery", async () => {
+  const f = fixture(async ({ reads }) => {
+    if (reads === 1) return snapshot("1");
+    if (reads === 2) throw detailError("4");
+    return { ...snapshot(String(reads)), securityEpoch: "2" };
+  });
+  await f.connection.start();
+  await assert.rejects(
+    f.connection.setScope(taskScope),
+    TaskDetailContractError,
+  );
+  await flush();
+  assert.deepEqual(f.invalidated, ["1", "2"]);
+  assert.equal(f.statuses.at(-1).kind, "refresh_failed");
+  assert.equal(f.reads(), 3);
+  assert.equal(f.publications.length, 1);
+  await f.connection.stop();
+});
+
+test("only an identified Task fault in a confirmed matching scope may be isolated", async () => {
+  for (const error of [
+    new RendererBridgeContractError(
+      "invalid_response",
+      "$.taskPage.task.runs[0]",
+    ),
+    new TaskDetailContractError("4", "1", "2", "wrong task"),
+    new TaskDetailContractError("3", "2", "2", "different epoch"),
+    new TaskDetailContractError("3", "1", "0", "stale revision"),
+  ]) {
+    const f = fixture(async ({ reads }) => {
+      if (reads === 1) return snapshot("1");
+      throw error;
+    });
+    await f.connection.start();
+    await assert.rejects(f.connection.setScope(taskScope), error);
+    await flush();
+    assert.equal(f.statuses.at(-1).kind, "contract_failed");
+    assert.equal(f.taskFailures.length, 0);
+    assert.equal(f.reads(), 2);
+    await f.connection.stop();
+  }
+  const f = fixture(async () => {
+    throw detailError();
+  });
+  await f.connection.setScope(taskScope);
+  await assert.rejects(f.connection.start(), TaskDetailContractError);
+  assert.equal(f.statuses.at(-1).failure, "bootstrap_failed");
+  assert.equal(f.reads(), 1);
+  await f.connection.stop();
+});
 
 test("refresh before start and after stop rejects without reading, and cannot poison startup", async () => {
   const f = fixture();
@@ -825,8 +1137,9 @@ test("generation replacement rejects old waiters, ignores old ACK failure and wa
   await rejected;
   assert.equal(f.reads(), 2);
   ack.reject(new Error("late old ACK"));
-  read.resolve(snapshot("99"));
+  read.resolve({ ...snapshot("99"), securityEpoch: "99" });
   await replacement;
+  assert.deepEqual(f.invalidated, ["1", "1"]);
   assert.equal(f.reads(), 3);
   assert.deepEqual(f.publications, [
     { revision: "1", generation: "1" },

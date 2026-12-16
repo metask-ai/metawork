@@ -1,0 +1,36 @@
+{
+  "kinds": {
+    "Read": "read",
+    "Write": "write",
+    "Edit": "edit",
+    "Glob": "glob",
+    "Grep": "grep",
+    "Bash": "bash",
+    "BashOutput": "bash_output",
+    "KillShell": "kill_shell",
+    "WebSearch": "web_search",
+    "WebFetch": "web_fetch",
+    "ViewImage": "view_image",
+    "GenerateImage": "generate_image",
+    "GenerateVideo": "generate_video",
+    "DeliverFile": "deliver_file",
+    "Skill": "skill",
+    "ManageMcp": "manage_mcp",
+    "ManageScheduledTasks": "scheduled_tasks",
+    "mcp__demo__lookup": "mcp",
+    "UnknownTool": "other"
+  },
+  "segment": {
+    "afterOutputCount": 2,
+    "firstOrder": "5",
+    "lastOrder": "6",
+    "tools": { "manage_mcp": 2 },
+    "firstTool": { "kind": "manage_mcp", "target": null },
+    "thinkingElapsedMs": "0",
+    "failed": 0,
+    "unfinished": 0,
+    "thinking": 0,
+    "runningCount": 1,
+    "running": { "order": "6", "kind": "manage_mcp", "target": "demo", "startedAtMs": null }
+  }
+}
