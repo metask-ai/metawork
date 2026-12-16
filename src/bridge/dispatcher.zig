@@ -6967,7 +6967,6 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.WorkspaceCapacity,
             error.SessionCapacity,
             error.RunCapacity,
-            error.ScheduleTimerUnavailable,
             error.WorkspaceUnavailable,
             error.InvalidWorkspace,
             error.UnknownWorkspace,
@@ -6978,6 +6977,9 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.UnknownScheduledTask,
             error.ScheduledTaskNeedsAttention,
             => null,
+            // The Host clock the schedule reads was not there: the run the
+            // person asked for could not start.
+            error.ScheduleTimerUnavailable => .environment,
             else => .internal,
         },
         @field(commands.Name, commands.choose_workspace), @field(commands.Name, commands.add_project) => switch (err) {
@@ -11103,6 +11105,11 @@ test "local Schedule requests validate their clock, zone and frequency fields" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidBridgePayload, handlers.parseScheduledTaskRecurrence(parsed.value));
     }
+}
+
+test "Bridge diagnostics record a run now the schedule's clock could not start" {
+    const run_now = @field(commands.Name, commands.run_scheduled_task_now);
+    try std.testing.expectEqual(@as(?log.Origin, .environment), commandFailureOrigin(run_now, error.ScheduleTimerUnavailable));
 }
 
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {
