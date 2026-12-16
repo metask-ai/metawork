@@ -7523,7 +7523,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   padding: 16px;
   border: 1px solid color-mix(in srgb, var(--ui-border) 65%, transparent);
   border-radius: 20px;
-  background: var(--ui-surface-panel);
+  background: var(--ui-surface-raised);
 }
 
 .approval-panel .ai-intervention-header {
