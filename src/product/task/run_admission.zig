@@ -11,7 +11,6 @@ const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const task_execution = @import("product_task_execution");
 const task_agent_session = @import("product_task_agent_session");
-const owned_task_execution = @import("product_task_execution_binding");
 const input_queue = @import("input_queue.zig");
 const model_binding = @import("model_binding.zig");
 const recovery_runtime = @import("recovery_runtime.zig");
@@ -266,23 +265,10 @@ pub fn prepareRun(
         .checkpoint_lease = checkpoint_lease.take(),
         .notifier = effects.worker.notifier,
         .projector = effects.worker.projector,
-        .completion_factory = effects.worker.completion_factory,
         .checkpoint = effects.worker.checkpoint,
     };
     run_lease_owned = false;
     checkpoint_lease_owned = false;
-    if (run_record.execution.?.automatic_title.state.load(.acquire) == .pending) {
-        job.title_execution = owned_task_execution.OwnedTaskExecution.cloneTarget(self.allocator, .{
-            .provider_id = execution.target.provider_id,
-            .protocol = execution.target.protocol,
-            .base_url = execution.target.base_url,
-            .model = execution.target.model,
-        }, execution.execution_generation) catch null;
-        if (job.title_execution != null)
-            job.title_credential = task.runtime.execution().?.reader(effects.worker.checkpoint.io) catch null;
-        if (job.title_execution == null or job.title_credential == null)
-            run_record.execution.?.automatic_title.state.store(.ready, .release);
-    }
     run_record.execution.?.checkpoint_export_context = .{
         .task_id = task.durable.id,
         .binding_epoch = task.durable.binding_epoch,

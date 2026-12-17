@@ -33,6 +33,7 @@ const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
 const permission_job = @import("permission_job.zig");
+const title_job = @import("title_job.zig");
 const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
@@ -1999,7 +2000,8 @@ pub const Runtime = struct {
     file_effects: ?control_ports.FileEffects = null,
     file_save: ?control_ports.FileSave = null,
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
-    permission_jobs: [permission_job.capacity]?*permission_job.Job = @splat(null),
+    permission_jobs: permission_job.Jobs = .{},
+    automatic_title_jobs: title_job.Jobs = .{},
     mcp: ?mcp_runtime.Runtime = null,
 
     pub fn init(
@@ -4597,7 +4599,9 @@ pub const Runtime = struct {
         self.syncLifecycle();
         const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse
             return error.UnknownTask;
-        return commandRunId(try task_driver.driveCommand(self, task_id, binding_epoch, &input));
+        const result = try task_driver.driveCommand(self, task_id, binding_epoch, &input);
+        self.syncAutomaticTitleJobs();
+        return commandRunId(result);
     }
 
     /// What an explicit Run command reports: the Run, or why there is none.
@@ -5538,6 +5542,7 @@ pub const Runtime = struct {
         };
         // Claimed and registered: launched now that Schedule's call has
         // returned.
+        defer self.syncAutomaticTitleJobs();
         return schedule_bridge.launchPendingOccurrence(self, &authority);
     }
 
@@ -5705,30 +5710,26 @@ pub const Runtime = struct {
             self.history_writer.commitProjection();
             self.bumpRevision();
         };
-        for (&self.permission_jobs) |*slot| {
-            const job = slot.* orelse continue;
-            if (!self.permissionReviewAuthorized(job.prepared.identity)) job.cancel();
-            if (!job.done.load(.acquire)) continue;
-            job.thread.?.join();
-            job.thread = null;
+        for (self.permission_jobs.jobs) |entry| if (entry) |job|
+            if (!self.permissionReviewAuthorized(job.work.prepared.identity)) job.cancel();
+        while (self.permission_jobs.reap()) |job| {
+            defer permission_job.Jobs.destroy(job);
             // The watchdog also requests cancellation. Preserve its typed
             // failure (notably timeout), but never accept a cancelled vote.
-            if (self.permissionReviewAuthorized(job.prepared.identity) and
-                (!job.cancellation.isRequested() or job.outcome == .failure))
+            if (self.permissionReviewAuthorized(job.work.prepared.identity) and
+                (!job.cancellation.isRequested() or job.work.outcome == .failure))
             {
                 // A credential may have become known while the review ran.
-                switch (job.outcome) {
+                switch (job.work.outcome) {
                     .suggestion => |*suggestion| _ = self.redactWithKnownCredentialsNoFail(suggestion.reason.bytes[0..suggestion.reason.len]),
                     .failure => {},
                 }
-                _ = self.task_runtime.acceptPermissionReview(job.prepared.identity, job.outcome, .{
+                _ = self.task_runtime.acceptPermissionReview(job.work.prepared.identity, job.work.outcome, .{
                     .context = self,
                     .commit_fn = commitPermissionReviewCandidate,
                     .text = self.taskRuntimeTextProjection(),
                 });
-            } else self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
-            job.deinit();
-            slot.* = null;
+            } else self.task_runtime.cancelPreparedPermissionReview(&job.work.prepared);
             self.bumpRevision();
         }
         if (self.shutting_down) return;
@@ -5738,20 +5739,14 @@ pub const Runtime = struct {
                 .clock = .awake,
             });
             var prepared = self.task_runtime.prepareNextPermissionReview(self.taskRuntimeTextProjection()) orelse break;
-            var vacant: ?*?*permission_job.Job = null;
-            for (&self.permission_jobs) |*slot| if (slot.* == null) {
-                vacant = slot;
-                break;
-            };
-            if (vacant == null or
-                !self.permissionReviewAuthorized(prepared.identity))
-            {
-                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = if (vacant == null) .capacity else .state_changed });
+            const full = self.permission_jobs.full();
+            if (full or !self.permissionReviewAuthorized(prepared.identity)) {
+                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = if (full) .capacity else .state_changed });
                 prepared.deinit();
                 self.bumpRevision();
                 continue;
             }
-            self.startPermissionReview(prepared, deadline, vacant.?) catch |err| {
+            self.startPermissionReview(prepared, deadline) catch |err| {
                 _ = self.task_runtime.failPermissionReviewPreparation(prepared.identity, permissionReviewPreparationFailure(err));
                 self.bumpRevision();
             };
@@ -5769,7 +5764,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp, slot: *?*permission_job.Job) !void {
+    fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp) !void {
         var prepared = value;
         errdefer prepared.deinit();
         for ([_][]const u8{ prepared.input.user_intent, prepared.input.context, prepared.input.request.tool_name, prepared.input.request.working_directory }) |field|
@@ -5803,17 +5798,31 @@ pub const Runtime = struct {
             prepared.input.user_history_json = history_json.buffered();
         }
         const config = prepared.execution.input();
-        const owner = try self.completion_factory.create(self.allocator, .{
+        const owner = try self.auxiliaryCompletion(config);
+        errdefer owner.deinit();
+        _ = try self.permission_jobs.start(self.allocator, .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .prepared = prepared,
+            .arguments = arguments,
+            .owner = owner,
+            .can_disable_reasoning = config.target.declared().can_disable_reasoning,
+            .deadline = deadline,
+        }, owner.newCancellation(), self.auxiliaryWake());
+        self.bumpRevision();
+    }
+
+    /// The Completion an auxiliary call of a Task goes to: the model and the
+    /// credential its caller froze on the Task's execution.
+    fn auxiliaryCompletion(self: *Runtime, config: models_contract.ConfigInput) !*lifecycle.Completion {
+        return self.completion_factory.create(self.allocator, .{
             .target = .{ .provider_id = config.target.provider_id, .protocol = agent_protocol.toAgent(config.target.protocol), .base_url = config.target.base_url, .model = config.target.model },
             .credential = config.api_key,
         });
-        errdefer owner.deinit();
-        const job = try self.allocator.create(permission_job.Job);
-        errdefer self.allocator.destroy(job);
-        job.* = .{ .allocator = self.allocator, .io = self.io, .prepared = prepared, .arguments = arguments, .owner = owner, .cancellation = owner.newCancellation(), .deadline = deadline, .notify_context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
-        try job.start();
-        slot.* = job;
-        self.bumpRevision();
+    }
+
+    fn auxiliaryWake(self: *Runtime) lifecycle.auxiliary.Wake {
+        return .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake };
     }
 
     fn scrubPermissionArguments(self: *Runtime, value: *std.json.Value) !void {
@@ -5859,12 +5868,55 @@ pub const Runtime = struct {
     }
 
     fn shutdownPermissionReviews(self: *Runtime) void {
-        for (self.permission_jobs) |entry| if (entry) |job| job.cancel();
-        for (&self.permission_jobs) |*slot| if (slot.*) |job| {
-            self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
-            job.deinit();
-            slot.* = null;
-        };
+        for (self.permission_jobs.jobs) |entry| if (entry) |job| job.cancel();
+        while (self.permission_jobs.stop()) |job| {
+            self.task_runtime.cancelPreparedPermissionReview(&job.work.prepared);
+            permission_job.Jobs.destroy(job);
+        }
+    }
+
+    /// Requests the automatic titles admitted first Runs ask for, and
+    /// settles the ones that are done or no longer wanted. Each runs beside
+    /// its Run as an auxiliary call of its own, holding nothing of the Task's.
+    pub fn syncAutomaticTitleJobs(self: *Runtime) void {
+        for (self.automatic_title_jobs.jobs) |entry| if (entry) |job|
+            if (self.shutting_down or !self.task_runtime.automaticTitleCurrent(job.work.prepared.identity)) job.cancel();
+        while (self.automatic_title_jobs.reap()) |job| {
+            defer title_job.Jobs.destroy(job);
+            // A request no longer wanted, or out of time, leaves the
+            // provisional title; Task checks a taken answer again.
+            if (job.cancellation.isRequested())
+                self.task_runtime.abandonAutomaticTitle(job.work.prepared.identity)
+            else
+                self.task_runtime.acceptAutomaticTitle(job.work.prepared.identity, &job.work.generated);
+        }
+        if (self.shutting_down) return;
+        while (!self.automatic_title_jobs.full()) {
+            const prepared = self.task_runtime.prepareNextAutomaticTitle() orelse break;
+            const identity = prepared.identity;
+            self.startAutomaticTitle(prepared) catch self.task_runtime.abandonAutomaticTitle(identity);
+        }
+    }
+
+    fn startAutomaticTitle(self: *Runtime, value: product_task.PreparedAutomaticTitle) !void {
+        var prepared = value;
+        errdefer prepared.deinit();
+        const config = prepared.route();
+        const owner = try self.auxiliaryCompletion(config);
+        errdefer owner.deinit();
+        _ = try self.automatic_title_jobs.start(self.allocator, .{
+            .io = self.io,
+            .prepared = prepared,
+            .owner = owner,
+            .can_disable_reasoning = config.target.declared().can_disable_reasoning,
+        }, owner.newCancellation(), self.auxiliaryWake());
+    }
+
+    fn shutdownAutomaticTitleJobs(self: *Runtime) void {
+        while (self.automatic_title_jobs.stop()) |job| {
+            self.task_runtime.abandonAutomaticTitle(job.work.prepared.identity);
+            title_job.Jobs.destroy(job);
+        }
     }
 
     pub fn checkpointStoreHealth(self: *const Runtime) checkpoint_store.Health {
@@ -6997,6 +7049,7 @@ pub const Runtime = struct {
     pub fn shutdownExecutor(self: *Runtime) void {
         self.beginShutdown();
         self.shutdownPermissionReviews();
+        self.shutdownAutomaticTitleJobs();
         self.shutdownAttachmentStagingExecutor();
         self.shutdownFilePreviewExecutor();
         self.shutdownFileChangeExecutor();
@@ -8023,10 +8076,6 @@ pub const Runtime = struct {
                     .notify_fn = self.change_notifier.wake,
                 },
                 .run_trace = self.run_trace,
-                .completion_factory = .{
-                    .context = self.completion_factory.context,
-                    .create_fn = self.completion_factory.create_fn,
-                },
                 .checkpoint = .{
                     .allocator = self.allocator,
                     .io = self.io,
@@ -9313,11 +9362,14 @@ pub const Runtime = struct {
         task_driver.driveRetirements(self);
     }
 
-    /// A permission review of the Task is in the job pool: what it borrows
-    /// stays held.
-    pub fn taskPermissionReviewPending(self: *const Runtime, task_id: u64) bool {
-        for (self.permission_jobs) |entry| if (entry) |job| {
-            if (job.prepared.identity.task_id == task_id) return true;
+    /// A permission review or an automatic title of the Task is in its job
+    /// lane: what it borrows stays held.
+    pub fn taskAuxiliaryCallPending(self: *const Runtime, task_id: u64) bool {
+        for (self.permission_jobs.jobs) |entry| if (entry) |job| {
+            if (job.work.prepared.identity.task_id == task_id) return true;
+        };
+        for (self.automatic_title_jobs.jobs) |entry| if (entry) |job| {
+            if (job.work.prepared.identity.task_id == task_id) return true;
         };
         return false;
     }

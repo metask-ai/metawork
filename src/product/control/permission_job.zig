@@ -7,45 +7,35 @@ const reviewer = @import("product_permission_review");
 pub const capacity = 8;
 pub const timeout_ms = reviewer.timeout_ms;
 
-pub const Job = struct {
+/// What one review job owns and brings back. Its thread runs `run` only.
+pub const Work = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     prepared: task.PreparedPermissionReview,
     arguments: []u8,
     owner: *agent.Completion,
-    cancellation: agent.CompletionCancellation,
+    /// What the Run's model declares on the Task's execution.
+    can_disable_reasoning: bool,
     deadline: std.Io.Clock.Timestamp,
-    notify_context: ?*anyopaque,
-    notify_fn: *const fn (?*anyopaque) bool,
-    thread: ?std.Thread = null,
-    done: std.atomic.Value(bool) = .init(false),
     outcome: reviewer.Outcome = .{ .failure = .{ .cancelled = null } },
 
-    pub fn start(self: *Job) !void {
-        self.thread = try std.Thread.spawn(.{}, execute, .{self});
+    pub fn run(self: *Work, cancellation: *agent.CompletionCancellation) void {
+        self.outcome = reviewer.review(self.allocator, self.io, .{
+            .completion = self.owner,
+            .can_disable_reasoning = self.can_disable_reasoning,
+        }, self.prepared.input, cancellation, self.deadline);
     }
 
-    fn execute(self: *Job) void {
-        self.outcome = reviewer.review(self.allocator, self.io, self.owner, self.prepared.input, &self.cancellation, self.deadline);
-        self.done.store(true, .release);
-        _ = self.notify_fn(self.notify_context);
-    }
-
-    pub fn cancel(self: *Job) void {
-        self.cancellation.request();
-    }
-
-    /// The owner joins even after observing done; notifier and transport are
-    /// still borrowed until the actual thread has returned.
-    pub fn deinit(self: *Job) void {
-        self.cancel();
-        if (self.thread) |thread| thread.join();
+    /// Only after the thread has returned: the transport and the prepared
+    /// input are borrowed until then.
+    pub fn deinit(self: *Work) void {
         self.owner.deinit();
         self.prepared.deinit();
         std.crypto.secureZero(u8, self.arguments);
         self.allocator.free(self.arguments);
         std.crypto.secureZero(u8, std.mem.asBytes(&self.outcome));
-        const allocator = self.allocator;
-        allocator.destroy(self);
     }
 };
+
+pub const Jobs = agent.auxiliary.Jobs(Work, capacity);
+pub const Job = Jobs.Job;

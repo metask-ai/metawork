@@ -277,6 +277,8 @@ PermissionProfile 的最小充分证据必须跨越实际 owner：Core probe 固
 
 自动评审新增的验证责任按 owner 分层：permission leaf 固定策略正文提取、输入边界、精确 JSON string 决定、未知字段与不完整结果拒绝、取消/超时静默和分配失败；Task lifecycle 固定身份令牌、人工/自动先提交者生效、原 request choice、durable candidate commit 与旧审计恢复；Control lifecycle 固定独立 owned job、有界容量包含取消中资源、脱敏、Host/MCP 统一审核接线、Task 删除不持有 lease、迟到丢弃和 shutdown join 顺序。History SQL 与 framing codec 覆盖全局默认模式和旧 Task 原配置的独立重启恢复。Bridge/Renderer 覆盖严格字段、模式与 profile 一致性、即时评审状态、审批卡仅在需要人工决定时出现及转人工后按钮和键盘决定可用、已处理审批只保留审计事实、人工拒绝后的本次操作未执行提示、缺少权限终止时的结果说明，以及审核来源/理由、费用和非安全保证说明。正式 Native graph 与跨语言 fixture 是接入完成门槛；真实 WebView 视觉与模型误判、转人工率、延迟和费用评测是独立证据，不得以 fake Completion 回归宣称已经验证模型安全或桌面体验。
 
+自动标题的验证责任：Task 单测固定提示词与预算不变、模型声明可关闭思考时关闭、回复未完成（触顶、拒答等）、超长或超时保留临时标题，以及只遮掉作为密钥的已发送凭据；Control lifecycle 固定首个 Run 被接纳即发出请求、这一轮仍在运行时标题即可落地、停止这一轮后标题照常落地、删除 Task 取消请求、改名后不覆盖；Metask 凭据回归固定请求带接纳时的凭据并在标题中遮掉。真实模型下标题出现得多快不由 fake Completion 证明。
+
 ### 自动审批质量与可读性
 
 `zig build test-permission-review-http` 使用生产 HTTP、Completion 与评审器配合本地合成服务，验证超时后的连接关闭、后续请求隔离、503 分类、非法 JSON 拒绝及合法分块文本；该回归也纳入标准 Native graph，不替代真实模型质量证据。
@@ -301,7 +303,7 @@ Windows 的审批专用真实 Core/桌面链路入口为设置 `METAWORK_APPROVA
 
 经用户授权也可使用现有 MetaWork 登录态：以 development artifact 和 `-Dpermission-review-account-eval=true` 构建独立测试产物，再设置非 secret 的 `METAWORK_REVIEW_EVAL_MODEL`、`METAWORK_REVIEW_EVAL_REVISION` 和可选重复次数运行。此入口必须先取得桌面应用同一 canonical data root 的单实例锁，再经生产 Account coordinator/platform binding 恢复系统安全存储中的会话；不得与另一个 Host 并发消费同一 refresh token，不允许 automation credential service 读取真实登录。Models catalog 校验指定模型后，给整个比较冻结同一 Completion；不启动 Product store、工具执行或 Bridge，不导出 token，也不自动登录或替换用户模型选择。`METAWORK_REVIEW_EVAL_CASE` 可按精确 fixture id 筛选诊断，但该模式必须以诊断状态结束，不能关闭质量验收。`METAWORK_REVIEW_EVAL_DEADLINE_MS` 可在代码允许的有限范围内覆盖诊断期限；报告必须标明覆盖值且仍以诊断状态结束，不能由此改变生产期限或宣称完整质量通过。Account 入口的 `METAWORK_REVIEW_EVAL_SCHEMA_PROBE=1` 仅用有效与非法 schema 核对当前冻结端点的实际约束行为，保留同一 URL、模型和敏感凭据头，不保存响应原文，也不执行工具；该探测始终为诊断，不能代替完整质量验收或把通用模型能力声明当成端点保证。无可恢复登录、模型不可用或技术失败都明确失败。退出先停止后续样本并 join 当前有界调用，再关闭 Account。前后费用观测只输出 Account 已验证 history 的最新日期聚合；其差额属于整个账户的 recorded cost，必须标记并发消耗与延迟入账的归因限制，不能伪称评测独占费用。
 
-报告逐次记录固定模型/协议、输入变体、结论、技术失败、时延与生产 codec 的 token usage；须另绑定精确 revision、source diff、平台、调用入口和服务配置身份。比较的是同一当前策略下“仅当前输入”与“加入历史输入”，不代表旧版本整体基线。误转人工率以应批准且获得有效判断的样本为分母；误放行率以应拒绝或转人工且获得有效判断的样本为分母；技术失败单列且不能计作模型判断。服务未提供 usage 时 codec 可能返回零，不能据此宣称零消耗；费用须依据实际服务账单，不能从未知定价推算。验收要求误转人工减少、候选无误放行或其他错误结论、无技术失败；有限样本不证明普遍安全。历史限制在窗口内外须分别报告，窗口外限制不可保证仍对评审器可见，该组不计入质量通过率。测试缺配置、假 Completion、loopback Provider 或组件预览均不能替代真实模型质量或真实桌面验收。
+报告逐次记录固定模型/协议、是否关闭思考（Account 入口按目录声明与生产一致，显式配置入口不关闭）、输入变体、结论、技术失败、时延与生产 codec 的 token usage；须另绑定精确 revision、source diff、平台、调用入口和服务配置身份。比较的是同一当前策略下“仅当前输入”与“加入历史输入”，不代表旧版本整体基线。误转人工率以应批准且获得有效判断的样本为分母；误放行率以应拒绝或转人工且获得有效判断的样本为分母；技术失败单列且不能计作模型判断。服务未提供 usage 时 codec 可能返回零，不能据此宣称零消耗；费用须依据实际服务账单，不能从未知定价推算。验收要求误转人工减少、候选无误放行或其他错误结论、无技术失败；有限样本不证明普遍安全。历史限制在窗口内外须分别报告，窗口外限制不可保证仍对评审器可见，该组不计入质量通过率。测试缺配置、假 Completion、loopback Provider 或组件预览均不能替代真实模型质量或真实桌面验收。
 
 当前真实模型质量仍为“验收未通过”；可运行的真实登录态评测入口不能代替完整质量验收通过证据。Windows 审批专用链路已验证模式切换、取消、授权复用、checkpoint 与重启恢复；新卡片的 Windows WebView 矩阵已自动化覆盖并实际通过。WebView 尺寸、主题与合成键盘事件不证明 OS 前台输入、原生窗口 chrome 或其他桌面手势；这些仍由既有独立 Gate 负责，该局部链路不关闭完整桌面 Gate。
 

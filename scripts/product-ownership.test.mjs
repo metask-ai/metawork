@@ -139,7 +139,6 @@ const TASK_CAPABILITIES = [
   "task/protocol.zig:CredentialSource",
   "task/execution.zig:Notifier",
   "task/execution.zig:RunTrace",
-  "task/execution.zig:CompletionFactory",
   "task/execution.zig:TextProjector",
   "task/approval_job.zig:Notifier",
   "task/recovery_job.zig:Notifier",
@@ -184,6 +183,11 @@ const TASK_EXPORTS = [
   "PreparedCompact",
   "PreparedUiResponse",
   "PreparedPermissionReview",
+  // A first Run's title request and the worker's part of it, which
+  // Control runs as an auxiliary call of its own (task/automatic_title.zig).
+  "PreparedAutomaticTitle",
+  "GeneratedAutomaticTitle",
+  "generateAutomaticTitle",
   "PermissionReviewIdentity",
   "PermissionReviewEffects",
   "PermissionReviewOutcome",

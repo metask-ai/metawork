@@ -60,6 +60,8 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     // One Account sample serves this pass's plan due times, reconcile
     // and timer alike.
     const schedule_authority = self.scheduleAuthority();
+    // Titles that came back settle in this same reconciliation.
+    self.syncAutomaticTitleJobs();
     const task_sync = self.task_runtime.reconcileLifecycle(.{
         .now_ms = self.run_clock.now(),
         .now_unix_ms = self.run_clock.nowUnixMs(),
@@ -117,7 +119,10 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
             schedule_authority.binding(),
             self.scheduleRedaction(),
             self.scheduleTaskEffects(),
-        )) _ = schedule_bridge.launchPendingOccurrence(self, &schedule_authority) catch {};
+        )) {
+            _ = schedule_bridge.launchPendingOccurrence(self, &schedule_authority) catch {};
+            self.syncAutomaticTitleJobs();
+        }
     }
     if (self.schedule.takeChanged()) changed = true;
     // Every owner's facts have settled by here, so each observation is of
@@ -157,6 +162,8 @@ pub fn scheduleContinuationConfirmation(schedule: *const product_schedule.Runtim
 pub fn advanceTaskInputs(self: *Runtime) void {
     defer reapTaskInputResources(self);
     task_driver.drive(self);
+    // A first Run admitted here asks for its title now, beside the Run.
+    self.syncAutomaticTitleJobs();
 }
 
 pub fn reapTaskInputResources(self: *Runtime) void {

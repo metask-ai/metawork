@@ -964,15 +964,23 @@ pub const CheckpointExportContext = struct {
 
 pub const AutomaticTitleState = enum(u8) {
     none,
+    /// Asked for; not yet handed to Product Control.
     pending,
+    /// Product Control is requesting it.
     running,
+    /// An answer, or none, waits to settle against the Task's title.
     ready,
     settled,
 };
 
 pub const AutomaticTitle = struct {
     state: std.atomic.Value(AutomaticTitleState) = .init(.none),
+    /// The app is shutting down: no answer is wanted any more.
     cancel_requested: std.atomic.Value(bool) = .init(false),
+    /// Which request Product Control runs while `state` is `running`.
+    serial: u64 = 0,
+    /// The Run was submitted: from here its title may be asked for.
+    submitted: bool = false,
     provisional_applied: bool = false,
     user_overrode: bool = false,
     generated: bool = false,
@@ -1198,8 +1206,8 @@ pub const OwnedVideoExecution = struct {
     }
 };
 
-/// Worker control and title production exist only while a Run owns execution.
-/// History restoration deliberately never allocates this structure.
+/// Worker control and the automatic title's state exist only while a Run owns
+/// execution. History restoration deliberately never allocates this structure.
 pub const RunExecution = struct {
     run_control: agent.RunControl = undefined,
     checkpoint_export_context: CheckpointExportContext = undefined,

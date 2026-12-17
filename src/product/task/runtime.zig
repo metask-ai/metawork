@@ -15,6 +15,7 @@ const task_create = @import("create.zig");
 const deletion_runtime = @import("deletion_runtime.zig");
 const task_session = @import("session.zig");
 const credential_retirement = @import("credential_retirement.zig");
+const automatic_title = @import("automatic_title.zig");
 const initial_catalog = @import("initial_catalog.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
@@ -314,6 +315,13 @@ const ReviewLogResult = task_permission.ReviewLogResult;
 
 pub const PreparedPermissionReview = task_permission.PreparedPermissionReview;
 
+/// A first Run's title request, for Product Control to run as its own
+/// auxiliary call; see automatic_title.zig.
+pub const PreparedAutomaticTitle = automatic_title.Prepared;
+pub const AutomaticTitleIdentity = automatic_title.Identity;
+pub const GeneratedAutomaticTitle = automatic_title.Generated;
+pub const generateAutomaticTitle = automatic_title.generate;
+
 const reviewUsage = task_permission.reviewUsage;
 
 pub const PermissionReviewEffects = task_permission.PermissionReviewEffects;
@@ -371,7 +379,6 @@ pub const ExecutorPort = struct {
 pub const WorkerResources = struct {
     notifier: task_execution.Notifier,
     run_trace: task_execution.RunTrace = .{},
-    completion_factory: task_execution.CompletionFactory,
     projector: task_execution.TextProjector = .{
         .project_fn = task_execution.projectSanitized,
     },
@@ -795,6 +802,7 @@ pub const PreparedRun = struct {
         self.runtime.noteSearchChange();
         const run_record = &self.task.durable.runs[self.slot].?;
         run_record.admitted_at_ms = self.effects.run_clock.now();
+        run_record.execution.?.automatic_title.submitted = true;
         if (self.runtime.log_sink) |sink| sink.record(.info, .@"run.started", .{
             .task_id = self.task.durable.id,
             .run_id = run_record.id,
@@ -813,7 +821,7 @@ pub const PreparedRun = struct {
             task_execution.executeRun,
             task_execution.cancelRun,
         ) catch |err| {
-            task_execution.publishAutomaticTitleFallback(run_record);
+            automatic_title.fallback(run_record);
             task_execution.cancelPreparedRunOrPanic(self.job.sessionAccess(), self.run_id);
             self.job.destroy();
             task_state.excludeRunFromConversation(self.task, run_record);
@@ -1284,6 +1292,8 @@ pub const Runtime = struct {
     test_rebind_close_join_observer: if (@import("builtin").is_test) ?struct { context: *anyopaque, observe_fn: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     agent_runtime_shutdown_complete: bool = false,
     permission_reviews_closed: bool = false,
+    /// The last automatic title request handed to Product Control.
+    automatic_title_serial: u64 = 0,
     approval_cleanup_leases: worker_lease.WorkerLeaseSet = .{},
     approval_jobs: [approval_job.max_operations]?struct { recipient: ApprovalJobRecipient, job: *approval_job.Job } = @splat(null),
     pending_model_intent: ?PreparedModelIntent = null,
@@ -2433,6 +2443,26 @@ pub const Runtime = struct {
         remember_text: ?task_view.TextProjection,
     ) @typeInfo(@TypeOf(task_permission.respondUi)).@"fn".return_type.? {
         return task_permission.respondUi(self, task_id, run_id, request_id, response, remember_text);
+    }
+
+    /// Main thread: the next automatic title an admitted first Run asks
+    /// for, claimed for Product Control to request.
+    pub fn prepareNextAutomaticTitle(self: *Runtime) ?PreparedAutomaticTitle {
+        return automatic_title.prepareNext(self);
+    }
+
+    /// Whether a title request is still the one its Run waits for, and still
+    /// wanted.
+    pub fn automaticTitleCurrent(self: *const Runtime, identity: AutomaticTitleIdentity) bool {
+        return automatic_title.current(self, identity);
+    }
+
+    pub fn acceptAutomaticTitle(self: *Runtime, identity: AutomaticTitleIdentity, generated: *const GeneratedAutomaticTitle) void {
+        automatic_title.accept(self, identity, generated);
+    }
+
+    pub fn abandonAutomaticTitle(self: *Runtime, identity: AutomaticTitleIdentity) void {
+        automatic_title.abandon(self, identity);
     }
 
     pub fn preparePermissionReview(
@@ -4483,7 +4513,7 @@ pub const Runtime = struct {
     }
 
     /// Frozen tool effects and projection scrub credentials outlive execution
-    /// and event drain. Worker leases also cover automatic title production.
+    /// and event drain, and an automatic title that is still asked for.
     pub fn releaseQuiescentRunEffects(self: *Runtime, effects: ReleaseEffects) void {
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
@@ -6943,8 +6973,9 @@ fn releaseSelectedSkill(self: *Runtime, effects: ReleaseEffects, skill: task_sta
     releaseProjectedSlice(self, effects, skill.display_name);
 }
 
+/// A title Product Control still requests holds nothing of this record: its
+/// answer finds no claim and is dropped.
 fn releaseAutomaticTitle(title: *task_state.AutomaticTitle) void {
-    std.debug.assert(title.state.load(.acquire) != .running);
     std.crypto.secureZero(u8, &title.result);
     title.state.store(.settled, .release);
 }
@@ -7079,7 +7110,7 @@ fn cancelTaskAutomaticTitles(task: *task_state.Task) void {
         const run = &(entry.* orelse continue);
         const execution = run.execution orelse continue;
         execution.automatic_title.cancel_requested.store(true, .release);
-        task_execution.publishAutomaticTitleFallback(run);
+        automatic_title.fallback(run);
     }
 }
 
@@ -11499,11 +11530,12 @@ test "a retired credential is scrubbed from every Task while still known, releas
         .history_blocked = false,
         .checkpoint_detach_open = true,
         .workspace_catalog = .{ .refused = error.CatalogUnavailable },
-        .permission_review_pending = true,
+        .auxiliary_call_pending = true,
     };
-    // A permission review of the Task may borrow it: nothing is asked.
+    // A permission review or automatic title of the Task may carry it:
+    // nothing is asked.
     try std.testing.expect(runtime.step(1, &facts, leaves) == .idle);
-    facts.permission_review_pending = false;
+    facts.auxiliary_call_pending = false;
     var unit = runtime.unitsWithWork().retiring();
     try std.testing.expectEqual(@as(?u64, 1), unit.next());
     try std.testing.expectEqual(@as(?u64, null), unit.next());
@@ -11614,4 +11646,5 @@ test "a person's create remembers its mode only once it is open, and its rollbac
 
 test {
     _ = office_request;
+    _ = automatic_title;
 }
