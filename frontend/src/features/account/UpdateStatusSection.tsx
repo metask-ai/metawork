@@ -1,17 +1,16 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
-import type { UpdateStatus } from "../../contracts/update-status.ts";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
+import { Spinner } from "../../components/ui/spinner.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { restartInterruptsMessageId } from "../../i18n/formatters.ts";
-import { desktopPlatform } from "../../platform/keyboard.ts";
 import { snapshotStore } from "../../stores/snapshot.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import {
-  presentUpdate,
   refusedMessage,
   type UpdateAction,
+  type UpdatePresentation,
   type Updates,
 } from "./update-model.ts";
 
@@ -26,28 +25,15 @@ function useRunningTaskCount() {
 }
 
 /**
- * The updater's status line, its small print, a refused action's line, and
- * the one button the state offers ("check for updates" where it offers
- * none). A restart while tasks are running asks first.
+ * Runs what a state offers. A restart while tasks are running asks first:
+ * `confirm` is that question, to render beside the button.
  */
-export function UpdateStatusSection({
-  updates,
-  status,
-}: {
-  updates: Updates;
-  status: UpdateStatus;
-}) {
+export function useUpdateRun(updates: Updates) {
   const { locale, t } = useI18n();
   const running = useRunningTaskCount();
   const [confirmRestart, setConfirmRestart] = useState(false);
   const later = useRef<HTMLButtonElement>(null);
-  const view = presentUpdate(status, desktopPlatform());
   const busy = updates.pending !== null;
-  const action: { action: UpdateAction; label: string } | null = view.action
-    ? { action: view.action.action, label: t(view.action.label) }
-    : view.canCheck
-      ? { action: "check", label: t("updates.check") }
-      : null;
 
   function run(chosen: UpdateAction) {
     if (chosen === "restart" && running > 0) {
@@ -57,60 +43,93 @@ export function UpdateStatusSection({
     updates.act(chosen);
   }
 
+  const confirm = (
+    <AlertDialog.Root open={confirmRestart} onOpenChange={setConfirmRestart}>
+      <AlertDialog.Portal>
+        <AlertDialog.Backdrop />
+        <AlertDialog.Popup initialFocus={later}>
+          <AlertDialog.Title>
+            {t("updates.restart_confirm_title")}
+          </AlertDialog.Title>
+          <AlertDialog.Description>
+            {t(restartInterruptsMessageId(locale, running), {
+              count: String(running),
+            })}
+          </AlertDialog.Description>
+          <div className="flex justify-end gap-2">
+            <AlertDialog.Close
+              ref={later}
+              render={<Button variant="secondary" />}
+            >
+              {t("updates.later")}
+            </AlertDialog.Close>
+            <AlertDialog.Close
+              render={<Button variant="danger" />}
+              disabled={busy}
+              onClick={() => updates.act("restart")}
+            >
+              {t("updates.restart_confirm")}
+            </AlertDialog.Close>
+          </div>
+        </AlertDialog.Popup>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  );
+  return { run, confirm, busy };
+}
+
+/**
+ * What the updater's state says: its title (placed by the surface, a
+ * dialog title or a status line), text and small print in a live region;
+ * a checking indicator; a download's progress, which is not announced; and
+ * the line for an action the SDK refused.
+ */
+export function UpdateStatusContent({
+  view,
+  title,
+  refused,
+}: {
+  view: UpdatePresentation;
+  title: ReactNode;
+  refused: UpdateAction | null;
+}) {
+  const { t } = useI18n();
   return (
     <>
-      <div className="about-update-status" role="status" aria-live="polite">
-        {view.message && <p>{t(view.message.id, view.message.values)}</p>}
+      <div className="update-status" role="status" aria-live="polite">
+        {title && (
+          <div className="update-status-title">
+            {view.checking && (
+              <Spinner role="presentation" aria-label={undefined} aria-hidden />
+            )}
+            {title}
+          </div>
+        )}
+        {view.body && <p>{t(view.body.id, view.body.values)}</p>}
         {view.detail && <small>{t(view.detail.id, view.detail.values)}</small>}
       </div>
-      {updates.refused && (
-        <p className="about-update-error" role="alert">
-          {t(refusedMessage(updates.refused))}
-        </p>
-      )}
-      {action && (
-        <div className="about-update-actions">
-          <Button
-            type="button"
-            size="md"
-            variant={action.action === "check" ? "secondary" : "primary"}
-            disabled={busy}
-            onClick={() => run(action.action)}
+      {view.progress !== null && (
+        <div className="update-progress">
+          <div
+            className="update-progress-track"
+            role="progressbar"
+            aria-label={t("updates.progress_label")}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={view.progress}
           >
-            {action.label}
-          </Button>
+            <span style={{ width: `${view.progress}%` }} />
+          </div>
+          <span aria-hidden="true">
+            {t("updates.percent", { percent: String(view.progress) })}
+          </span>
         </div>
       )}
-      <AlertDialog.Root open={confirmRestart} onOpenChange={setConfirmRestart}>
-        <AlertDialog.Portal>
-          <AlertDialog.Backdrop />
-          <AlertDialog.Popup initialFocus={later}>
-            <AlertDialog.Title>
-              {t("updates.restart_confirm_title")}
-            </AlertDialog.Title>
-            <AlertDialog.Description>
-              {t(restartInterruptsMessageId(locale, running), {
-                count: String(running),
-              })}
-            </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <AlertDialog.Close
-                ref={later}
-                render={<Button variant="secondary" />}
-              >
-                {t("updates.restart_later")}
-              </AlertDialog.Close>
-              <AlertDialog.Close
-                render={<Button variant="danger" />}
-                disabled={busy}
-                onClick={() => updates.act("restart")}
-              >
-                {t("updates.restart_confirm")}
-              </AlertDialog.Close>
-            </div>
-          </AlertDialog.Popup>
-        </AlertDialog.Portal>
-      </AlertDialog.Root>
+      {refused && (
+        <p className="about-update-error" role="alert">
+          {t(refusedMessage(refused))}
+        </p>
+      )}
     </>
   );
 }

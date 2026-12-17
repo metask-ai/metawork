@@ -18,12 +18,28 @@ export type Updates = {
 type Text = { id: MessageId; values?: Record<string, string> };
 
 export type UpdatePresentation = {
-  /** The main line; null where the state has nothing to say (idle). */
-  message: Text | null;
+  /**
+   * The state in a few words: the check dialog's title and About's status
+   * line. Null where the state has nothing to say (idle).
+   */
+  title: Text | null;
+  /** What the state says under its title. */
+  body: Text | null;
   /** The small print under it. */
   detail: Text | null;
+  /** Whether the SDK is checking: an indeterminate progress indicator. */
+  checking: boolean;
+  /** Download progress, 0–100, only while downloading. */
+  progress: number | null;
   /** The one button the state offers, besides "check for updates". */
   action: { action: UpdateAction; label: MessageId } | null;
+  /**
+   * Whether the check dialog offers the official website: a failure, or an
+   * installation that cannot update itself. About always offers it.
+   */
+  website: boolean;
+  /** The check dialog's dismiss button; null where the state's action is the way out. */
+  dismiss: MessageId | null;
   /** Whether "check for updates" can be asked now. */
   canCheck: boolean;
 };
@@ -66,7 +82,7 @@ export function updateMarker(
 }
 
 /**
- * The status as text and buttons. `platform` picks the small
+ * The status as a title, text and buttons. `platform` picks the small
  * print of a ready release: Windows switches at the next launch, a macOS
  * install the person can write replaces itself when MetaWork quits.
  */
@@ -82,70 +98,130 @@ export function presentUpdate(
     !busy &&
     status.authorization !== "pending";
   const shown = (
-    message: Text | null,
-    action: UpdatePresentation["action"] = null,
-    detail: Text | null = null,
-  ): UpdatePresentation => ({ message, detail, action, canCheck });
+    title: Text | null,
+    {
+      body = null,
+      detail = null,
+      action = null,
+      website = false,
+      dismiss = "common.close",
+    }: Partial<
+      Pick<
+        UpdatePresentation,
+        "body" | "detail" | "action" | "website" | "dismiss"
+      >
+    > = {},
+  ): UpdatePresentation => ({
+    title,
+    body,
+    detail,
+    checking: status.state === "checking",
+    progress: status.state === "downloading" ? (status.percent ?? 0) : null,
+    action,
+    website,
+    dismiss,
+    canCheck,
+  });
+  const ready: Text = { id: "updates.ready", values: { version } };
   if (status.authorization === "pending")
-    return shown({ id: "updates.authorizing" });
+    return shown(status.state === "ready" ? ready : null, {
+      body: { id: "updates.authorizing" },
+    });
   switch (status.state) {
     case "unsupported":
-      return shown(
-        status.reason === "read_only"
-          ? { id: "updates.read_only" }
-          : status.reason === "not_installed"
-            ? { id: "updates.not_installed" }
-            : null,
-      );
+      return status.reason === "read_only" || status.reason === "not_installed"
+        ? shown(
+            { id: "updates.cannot_update" },
+            {
+              body: {
+                id:
+                  status.reason === "read_only"
+                    ? "updates.read_only"
+                    : "updates.not_installed",
+              },
+              website: true,
+              dismiss: "updates.ok",
+            },
+          )
+        : shown(null);
     case "idle":
       return shown(null);
     case "checking":
       return shown({ id: "updates.checking" });
     case "up_to_date":
-      return shown({ id: "updates.latest" });
+      return shown(
+        { id: "updates.latest" },
+        {
+          body: {
+            id: "updates.latest_detail",
+            values: { version: status.installed },
+          },
+          dismiss: "updates.ok",
+        },
+      );
     case "available":
-      return status.authorization === null
-        ? shown(
-            { id: "updates.available", values: { version } },
-            { action: "download", label: "updates.download" },
-          )
-        : shown(
-            { id: "updates.available_protected", values: { version } },
-            { action: "download", label: "updates.update" },
-          );
+      return shown(
+        { id: "updates.available", values: { version } },
+        {
+          body: {
+            id: "updates.current_version",
+            values: { version: status.installed },
+          },
+          detail:
+            status.authorization === null
+              ? null
+              : { id: "updates.available_protected" },
+          action:
+            status.authorization === null
+              ? { action: "download", label: "updates.download" }
+              : { action: "download", label: "updates.update" },
+          dismiss: "updates.later",
+        },
+      );
     case "downloading":
       return shown(
+        { id: "updates.downloading", values: { version } },
         {
-          id: "updates.downloading",
-          values: { version, percent: String(status.percent ?? 0) },
+          action: { action: "cancel", label: "updates.cancel" },
+          dismiss: null,
         },
-        { action: "cancel", label: "updates.cancel" },
       );
     case "ready":
       return status.authorization === null
-        ? shown(
-            { id: "updates.ready", values: { version } },
-            { action: "restart", label: "updates.restart_to_install" },
-            {
+        ? shown(ready, {
+            body: {
               id:
                 platform === "macos"
                   ? "updates.ready_macos"
                   : "updates.ready_windows",
             },
-          )
-        : shown(
-            { id: "updates.ready_protected", values: { version } },
-            { action: "restart", label: "updates.restart_and_install" },
-            { id: "updates.ready_protected_detail" },
-          );
+            action: { action: "restart", label: "updates.restart_to_install" },
+            dismiss: "updates.later",
+          })
+        : shown(ready, {
+            body: { id: "updates.ready_protected" },
+            detail: { id: "updates.ready_protected_detail" },
+            action: { action: "restart", label: "updates.restart_and_install" },
+            dismiss: "updates.later",
+          });
     case "error":
       // A failure that still names a release is a download to retry; a
       // failed check has forgotten its release.
       return shown(
-        { id: failureMessage[status.error!] },
         {
-          action: status.version === null ? "check" : "download",
-          label: "updates.retry",
+          id:
+            status.version === null
+              ? "updates.check_failed"
+              : "updates.download_failed",
+        },
+        {
+          body: { id: failureMessage[status.error!] },
+          action: {
+            action: status.version === null ? "check" : "download",
+            label: "updates.retry",
+          },
+          website: true,
+          dismiss: null,
         },
       );
   }

@@ -110,6 +110,7 @@ export function AboutSettingsContent({
         onOpenChange={setShowCheck}
         updates={updates}
         returnFocus={checkButton}
+        onOpenWebsite={() => void visit(officialWebsite)}
       />
     </>
   );
