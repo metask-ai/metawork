@@ -11190,6 +11190,98 @@ test "a final name that cannot be keyed leaves a read unverifiable and a write u
     try std.testing.expect(write.write_final_key == null);
 }
 
+test "a read whose arguments name no path is the tool's to refuse, and arguments read another way still go to a person" {
+    const windows = @import("builtin").os.tag == .windows;
+    const root = if (windows) "C:/w" else "/w";
+    const allocator = std.testing.allocator;
+    const Case = struct { namespace: agent.PermissionToolNamespace = .builtin, tool: []const u8 = "Read", arguments: []const u8, allowed: bool };
+    const common = [_]Case{
+        // Each tool refuses these itself, before it opens anything.
+        .{ .arguments = "{}", .allowed = true },
+        .{ .arguments = "{\"offset\":1,\"limit\":5}", .allowed = true },
+        .{ .namespace = .host, .tool = "ViewImage", .arguments = "{}", .allowed = true },
+        .{ .namespace = .host, .tool = "ReadOffice", .arguments = "{\"sheet\":\"S\"}", .allowed = true },
+        // MetaWork and the tool might take these differently.
+        .{ .arguments = "{\"file_path\":123}", .allowed = false },
+        .{ .arguments = "{\"file_path\":null}", .allowed = false },
+        .{ .arguments = "{\"file_path\":\"a.txt\",\"file_path\":\"~/.ssh/id_rsa\"}", .allowed = false },
+        .{ .arguments = "{\"file_path\":", .allowed = false },
+        .{ .arguments = "[]", .allowed = false },
+        .{ .namespace = .host, .tool = "ViewImage", .arguments = "{\"path\":7}", .allowed = false },
+        // AgentCore's Read also opens `path`.
+        .{ .arguments = "{\"path\":\"~/.ssh/id_rsa\"}", .allowed = false },
+    };
+    // A path that names something MetaWork does not resolve.
+    const odd_paths = [_]Case{
+        .{ .arguments = "{\"file_path\":\"\\\\\\\\server\\\\share\\\\x\"}", .allowed = false },
+        .{ .arguments = "{\"file_path\":\"\\\\\\\\?\\\\C:\\\\x\"}", .allowed = false },
+        .{ .arguments = "{\"file_path\":\"C:\\\\x\\\\a:zone\"}", .allowed = false },
+        .{ .namespace = .host, .tool = "ReadOffice", .arguments = "{\"path\":\"//server/share/a.xlsx\"}", .allowed = false },
+    };
+    const cases: []const Case = if (windows) &(common ++ odd_paths) else &common;
+    var mismatches: usize = 0;
+    for (cases) |case| {
+        var facts = try agent.permission_facts.establish(allocator, switch (case.namespace) {
+            .builtin => .builtin,
+            .host => .host,
+            .mcp => .mcp,
+        }, case.tool, case.arguments, .{ .workspace_root = root, .home = root });
+        defer facts.deinit(allocator);
+        const permission: agent.PermissionRequest = .{
+            .type = "permission",
+            .request_id = "r",
+            .session_id = "s",
+            .run_id = 1,
+            .tool_call_id = "t",
+            .hard_to_undo = false,
+            .tool = .{ .namespace = case.namespace, .name = case.tool, .binding = "" },
+            .canonical_arguments_digest = "d",
+            .policy_generation = 1,
+            .arguments_json = case.arguments,
+            .responses = &.{ .deny_once, .allow_once },
+            .candidate = null,
+        };
+        var keys: PolicyKeys = .{};
+        const request = try keys.request(allocator, root, permission, facts);
+        for ([_]permission_decision.Mode{ .approval_required, .full_access }) |mode| {
+            const outcome = permission_decision.decide(request, .{ .mode = mode });
+            const expected: permission_decision.Outcome = if (case.allowed)
+                .{ .allow = .routine }
+            else
+                .{ .ask = .{ .reason = .unverifiable_path, .reviewable = false } };
+            std.testing.expectEqualDeep(expected, outcome) catch {
+                std.debug.print("{s} {s} in {s}\n", .{ case.tool, case.arguments, @tagName(mode) });
+                mismatches += 1;
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
+
+    // A write without a path is no read: its file still cannot be keyed,
+    // and it asks as before.
+    var write_facts = try agent.permission_facts.establish(allocator, .builtin, "Write", "{\"content\":\"x\"}", .{ .workspace_root = root, .home = root });
+    defer write_facts.deinit(allocator);
+    const write_permission: agent.PermissionRequest = .{
+        .type = "permission",
+        .request_id = "r",
+        .session_id = "s",
+        .run_id = 1,
+        .tool_call_id = "t",
+        .hard_to_undo = false,
+        .tool = .{ .namespace = .builtin, .name = "Write", .binding = "" },
+        .canonical_arguments_digest = "d",
+        .policy_generation = 1,
+        .arguments_json = "{\"content\":\"x\"}",
+        .responses = &.{ .deny_once, .allow_once },
+        .candidate = null,
+    };
+    var keys: PolicyKeys = .{};
+    const write = try keys.request(allocator, root, write_permission, write_facts);
+    try std.testing.expect(write.read == null);
+    try std.testing.expect(write.write_target_key == null);
+    try std.testing.expectEqualDeep(permission_decision.Outcome{ .ask = .{} }, permission_decision.decide(write, .{ .mode = .approval_required }));
+}
+
 test "a remembered allow is offered only for what the card can state, judged with the card's projection" {
     const Known = struct {
         fn contains(_: *const anyopaque, value: []const u8) bool {

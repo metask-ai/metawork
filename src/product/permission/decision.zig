@@ -15,7 +15,8 @@
 //!   3. MetaWork's own routine tools (`routine_host_tools`), in every mode:
 //!      allowed. GenerateVideo and ManageMcp's add and remove still ask.
 //!   4. Reads (Read, Grep, Glob, ViewImage, ReadOffice), in every mode: a
-//!      target MetaWork cannot verify goes to a person; a target in a
+//!      read whose arguments name no path is allowed, and the tool refuses
+//!      it; a target MetaWork cannot verify goes to a person; a target in a
 //!      sensitive place (or a search reaching one) is allowed by a remembered
 //!      allow for that path or goes to a person; any other read is allowed.
 //!   5. Fetches: allowed in full access; a URL MetaWork and curl might read
@@ -77,10 +78,14 @@ pub const Grant = struct {
 pub const Read = struct {
     access: ReadAccess = .read,
     /// False when MetaWork cannot verify where the path leads: a network,
-    /// device or stream spelling, a path the OS would not resolve, or no path.
+    /// device or stream spelling, a path the OS would not resolve, or a path
+    /// argument MetaWork cannot read the way the tool would.
     resolved: bool,
     /// AgentCore's own results for this Session: nothing on disk is named.
     artifact: bool = false,
+    /// The arguments have no path field: the tool refuses them before it
+    /// opens anything, so nothing is read.
+    no_path: bool = false,
     /// Key of the path as the tool opens it.
     opened_key: ?[]const u8 = null,
     /// Key of the OS's final name for it.
@@ -252,8 +257,9 @@ pub const Facts = struct {
 pub const Source = union(enum) {
     hard_limit,
     grant: u64,
-    /// A read that reaches no sensitive place, a fetch in full access, or
-    /// ManageMcp's list, which reads only what the MCP page shows.
+    /// A read that reaches no sensitive place or names no path, a fetch in
+    /// full access, or ManageMcp's list, which reads only what the MCP page
+    /// shows.
     routine,
     /// One of MetaWork's own routine tools (`routine_host_tools`).
     routine_host_tool,
@@ -373,7 +379,7 @@ pub fn decide(request: Request, facts: Facts) Outcome {
 }
 
 fn decideRead(read: Read, facts: Facts) Outcome {
-    if (read.artifact) return .{ .allow = .routine };
+    if (read.artifact or read.no_path) return .{ .allow = .routine };
     if (!read.resolved) return .{ .ask = .{ .reason = .unverifiable_path, .reviewable = false } };
     const place = readPlace(read, facts.places) orelse return .{ .allow = .routine };
     const key = read.key().?;
@@ -805,6 +811,22 @@ test "a read outside every place is allowed in every mode, a place goes to a per
     try testing.expect(odd.ask.reason.? == .unverifiable_path);
     try testing.expect(odd.ask.remember == null);
     try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = false, .artifact = true }), facts));
+}
+
+test "a read that names no path is the tool's to refuse in every mode, and a remembered denial still wins" {
+    const grants = [_]Grant{testGrant(6, .deny, .exact_call, "Read", "dd")};
+    for ([_]Mode{ .approval_required, .full_access }) |mode| {
+        var facts: Facts = .{ .mode = mode, .places = .{ .roots = &test_places } };
+        for ([_]ReadAccess{ .read, .list, .search }) |access|
+            try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .access = access, .resolved = false, .no_path = true }), facts));
+        // A path MetaWork cannot verify still goes to a person.
+        const odd = decide(readRequest(.{ .resolved = false }), facts);
+        try testing.expect(odd.ask.reason.? == .unverifiable_path);
+        try testing.expect(!odd.ask.reviewable);
+        try testing.expect(odd.ask.remember == null);
+        facts.grants = &grants;
+        try testing.expectEqual(Outcome{ .deny = .{ .grant = 6 } }, decide(readRequest(.{ .resolved = false, .no_path = true }), facts));
+    }
 }
 
 test "a search reaches the places inside its root, and this Task's attachments are read by design" {

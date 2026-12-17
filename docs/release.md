@@ -102,7 +102,7 @@ NATIVE_SDK_UPDATES_FEED_URL=http://127.0.0.1:9/{channel}/{target}/native-update.
 
 9 号端口没有服务，检查很快以 `network` 失败；端到端测试时改指本机的测试 feed 服务。这个变量在正式构建里也生效，只额外放开 loopback 的 http，信任的公钥仍以 `app.zon` 为准。
 
-- **CI：** `scripts/ci/windows-identity-retire.ps1`、`windows-migration.ps1` 和 `windows-update-acceptance.ps1` 在脚本开头设置它，子进程和启动器拉起的 App 都继承；验收脚本指向本机的测试 feed 服务。`windows-identity-retire.ps1` 另在 hosts 里挡住 `downloads.metask-ai.com`（在取得 0.3.7、0.3.8 安装包之后），并要求正式版构建首次启动后的日志出现 `update.state` 的 `state=error`、`error=network`；出现 `up_to_date`、`available` 或校验类错误即失败，说明请求到达了真实的 feed。`scripts/ci-feed-isolation.test.mjs` 钉住这些。
+- **CI：** `scripts/ci/windows-identity-retire.ps1`、`windows-migration.ps1` 和 `windows-update-acceptance.ps1` 在脚本开头设置它，子进程和启动器拉起的 App 都继承；验收脚本指向本机的测试 feed 服务。`windows-migration.ps1` 静默安装已发布的正式版再原地升级，静默安装不运行 App，所以那个版本全程不启动。`windows-identity-retire.ps1` 另在 hosts 里挡住 `downloads.metask-ai.com`（在取得 0.3.7、0.3.8 安装包之后），并要求正式版构建首次启动后的日志出现 `update.state` 的 `state=error`、`error=network`；出现 `up_to_date`、`available` 或校验类错误即失败，说明请求到达了真实的 feed。`scripts/ci-feed-isolation.test.mjs` 钉住这些。
 - **Windows 实机：** 在终端里设好变量，再从同一个终端启动 `<安装目录>\metawork.exe`。
 - **macOS 实机：** 经 LaunchServices 启动：`open -n --env "NATIVE_SDK_UPDATES_FEED_URL=<地址>" <App 路径>`。SDK 装好新版本后用 `open` 重新打开 App，那一次不带 `--env`，所以先在已登录用户的「终端」里 `launchctl setenv NATIVE_SDK_UPDATES_FEED_URL <地址>`，之后这个会话里打开的 App 都继承它，测完 `launchctl unsetenv`。不要从终端直接运行 `Contents/MacOS/metawork`：这时终端是责任进程，没有「App 管理」权限的终端写不进 App 包，SDK 会把用户可写的安装当成要管理员授权（见 [E-MAC-UPDATE-T2-20261216](validation.md#e-mac-update-t2-20261216)）。
 - 实机上不用 hosts 封锁：下载主机同时托管 Office Python 组件，整站挡掉会让组件检查也失败。

@@ -1281,7 +1281,9 @@ pub const PolicyKeys = struct {
     }
 
     /// What a read reaches. A target the Agent did not establish, or one it
-    /// could not resolve, is not one MetaWork can verify.
+    /// could not resolve, is not one MetaWork can verify. Arguments the
+    /// Agent read and found no path field in name nothing to verify: the
+    /// tool refuses them itself.
     pub fn read(self: *PolicyKeys, access: permission_decision.ReadAccess, facts: agent.PermissionFacts) permission_decision.Read {
         const path = switch (facts.target) {
             .path => |value| value,
@@ -1289,6 +1291,7 @@ pub const PolicyKeys = struct {
         };
         switch (path.state) {
             .artifact => return .{ .access = access, .resolved = true, .artifact = true },
+            .absent => return .{ .access = access, .resolved = false, .no_path = true },
             .file, .directory, .missing => {},
             .unresolved, .network, .device, .stream => return .{ .access = access, .resolved = false },
         }
