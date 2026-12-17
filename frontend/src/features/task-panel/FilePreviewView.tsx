@@ -81,7 +81,7 @@ function PreviewedImage({
   const [expanded, setExpanded] = useState(false);
   const imageFile = file && {
     ...file,
-    copyImage: previewImageCopy(image, decoded),
+    ...previewImageCopy(image, decoded),
   };
   const trigger = useFileMenuTrigger(imageFile);
   return (
@@ -110,6 +110,14 @@ function PreviewedImage({
             }}
           />
         </Dialog.Trigger>
+        {image.original && (
+          <p className="task-panel-preview-image-note">
+            {t("file_preview.reduced", {
+              width: image.original.width,
+              height: image.original.height,
+            })}
+          </p>
+        )}
       </div>
       <MediaLightboxPopup
         fileActions={imageFile && <ImageFileActions file={imageFile} />}

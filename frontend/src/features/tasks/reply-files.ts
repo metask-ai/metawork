@@ -5,6 +5,7 @@ import type {
   FilePreview,
   FilePreviewLoadOptions,
   FileTarget,
+  MediaThumbnailResult,
   TaskView,
   WorkspaceView,
 } from "../../contracts/contracts.ts";
@@ -23,6 +24,12 @@ export type FilePreviewLoader = (
   target: FileTarget,
   options?: FilePreviewLoadOptions,
 ) => Promise<FilePreview>;
+
+/** The reduced image a picture shows in place, derived by the Host. */
+export type FileThumbnailLoader = (
+  target: FileTarget,
+  options?: FilePreviewLoadOptions,
+) => Promise<MediaThumbnailResult>;
 
 export type FileDescriber = (
   target: FileTarget,

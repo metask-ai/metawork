@@ -35,6 +35,7 @@ import {
   menuFile,
   type FileDescriber,
   type FilePreviewLoader,
+  type FileThumbnailLoader,
 } from "./reply-files.ts";
 import { ReplyImage } from "./ReplyImage.tsx";
 import { ReplyVideo } from "./ReplyVideo.tsx";
@@ -150,6 +151,7 @@ export function RunOutputs({
   onPreview,
   describe,
   loadPreview,
+  loadThumbnail,
   onOpenGenerated,
   filter,
   onFilterChange,
@@ -163,6 +165,8 @@ export function RunOutputs({
   /** Asks the Host what each file holds now before enabling its row. */
   describe?: FileDescriber;
   loadPreview?: FilePreviewLoader;
+  /** The Host's reduced image each image row shows. */
+  loadThumbnail?: FileThumbnailLoader;
   onOpenGenerated?: OpenGenerated;
   filter?: OutputFilter;
   onFilterChange?: (value: OutputFilter) => void;
@@ -259,6 +263,7 @@ export function RunOutputs({
                   disabled={disabled}
                   visible={visible[index]}
                   load={loadPreview}
+                  loadThumbnail={loadThumbnail}
                   describe={describe}
                   onOpen={onOpenGenerated}
                 />
@@ -322,6 +327,7 @@ export function RunOutputs({
                           openable={!!output.open}
                           enabled
                           load={loadPreview}
+                          loadThumbnail={loadThumbnail}
                           describe={describe}
                           thumbnail
                           onOpen={open}
@@ -426,6 +432,7 @@ function GeneratedItem({
   disabled,
   visible,
   load,
+  loadThumbnail,
   describe,
   onOpen,
 }: {
@@ -434,6 +441,7 @@ function GeneratedItem({
   disabled: boolean;
   visible: boolean;
   load?: FilePreviewLoader;
+  loadThumbnail?: FileThumbnailLoader;
   describe?: FileDescriber;
   onOpen?: OpenGenerated;
 }) {
@@ -491,7 +499,11 @@ function GeneratedItem({
             {output.generated === "video" ? (
               <ReplyVideo {...thumbnail} />
             ) : (
-              <ReplyImage {...thumbnail} enabled />
+              <ReplyImage
+                {...thumbnail}
+                loadThumbnail={loadThumbnail}
+                enabled
+              />
             )}
           </div>
         )}

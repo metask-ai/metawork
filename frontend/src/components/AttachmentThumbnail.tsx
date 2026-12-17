@@ -10,7 +10,15 @@ import { useI18n } from "../i18n/context.ts";
 /// and off the Host client boundary.
 export type AttachmentThumbnailOutcome =
   | { state: "ready"; image: PreviewImageResource; release: () => void }
-  | { state: "missing" | "restricted" | "unsupported" | "error" | "capacity" };
+  | {
+      state:
+        | "missing"
+        | "restricted"
+        | "unsupported"
+        | "changing"
+        | "error"
+        | "capacity";
+    };
 
 /// The target is opaque here: this primitive forwards it and uses it only to
 /// tell one chip's image from another's.

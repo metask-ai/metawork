@@ -84,10 +84,30 @@ const view = (props = {}) =>
       createElement(RunOutputs, {
         taskId: "3",
         ...props,
+        // An image row shows the Host's reduced image; answered here with the
+        // image a preview of the same file gives.
+        loadThumbnail: props.loadPreview && thumbnailFrom(props.loadPreview),
         outputs: (props.outputs ?? [output]).map((o) => ({ ...o, runId: "7" })),
       }),
     ),
   );
+function reducedFrom(preview) {
+  if (preview.state === "ready" && preview.image)
+    return {
+      state: "ready",
+      image: preview.image,
+      source: null,
+      release: preview.release ?? (() => {}),
+    };
+  if (preview.state === "ready") return { state: "unsupported" };
+  return preview.reason
+    ? { state: preview.state, reason: preview.reason }
+    : { state: preview.state };
+}
+const thumbnailFrom =
+  (load) =>
+  async (...request) =>
+    reducedFrom(await load(...request));
 test.afterEach(() => cleanup());
 test.after(async () => {
   await vite.close();

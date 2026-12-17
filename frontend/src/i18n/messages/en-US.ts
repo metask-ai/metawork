@@ -1737,9 +1737,10 @@ export const enUS = {
   "file_preview.state.capacity":
     "Image preview limit reached. Close other images and retry.",
   "file_preview.state.image_limit":
-    "Image exceeds the preview file size or dimension limit.",
+    "This image is too large to preview in the app.",
   "file_preview.state.animated_image": "Only static images can be previewed.",
   "file_preview.loading": "Loading preview…",
+  "file_preview.reduced": "Original {width} × {height}, shown reduced",
   "file_preview.close": "Close file preview",
   "file_preview.open": "Preview {path}",
   "file_preview.link_unavailable.outside_workspace":
@@ -1775,6 +1776,8 @@ export const enUS = {
   "outputs.edit": "Reference in conversation",
   "outputs.copy_path": "Copy path",
   "outputs.copy_image": "Copy image",
+  "outputs.copy_image_too_large":
+    "The original is too large to copy. Save it or open it in its default app.",
   "outputs.register": "Add to outputs",
   "outputs.state.registered": "Added to outputs",
   "outputs.state.edit_prepared": "File reference added to the input.",

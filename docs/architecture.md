@@ -118,7 +118,7 @@ Native SDK Bridge API 是独立的正式 transport surface，不属于系统 eff
 | `single_instance` 与 Effects 通道源 `native-sdk.app.launches` | Application 的启动交接 | 只以 canonical data root 认领单实例 ownership、接收后来的启动；Effects 只开这一个通道源，不发起任何 Effects 请求或文件、进程、网络 effect |
 | 内置 bridge 的 `native-sdk.updates.{status,check,download,cancel,restart}` 与 `updates:status` 窗口事件 | Renderer，经 services 层 | 由 SDK 应答，不属于 `metawork.renderer-bridge` 合同；内置策略只列这 5 条，runner 的 `security.permissions` 恰好是 `filesystem`（只供 `openPath`）与 `updates`，JavaScript window API 保持关闭 |
 | `updater.engine.attach/detach` 只读 sink | Application 的更新日志 | 只复制 SDK 的状态记录并写日志；SDK 在投递锁内调用它，所以从不向引擎发请求 |
-| `PlatformServices` public primitive | Application 的主循环唤醒、附件图片解码、外部打开 | 附件解码与外部打开限于 Native loop thread，唤醒、附件与外部打开仅按下述边界消费                                         |
+| `PlatformServices` public primitive | Application 的主循环唤醒、图片解码、外部打开 | 外部打开限于 Native loop thread；SDK 允许任意线程并发解码，Product worker 直接调用；唤醒、解码与外部打开仅按下述边界消费 |
 | `PlatformServices.context`          | 无                                                                    | SDK 私有 opaque 数据，MetaWork 永不访问、解释或强转                                                     |
 
 Application 只通过以下受限路径消费系统 effect、主循环唤醒、附件图片处理、外部打开与启动交接：
@@ -136,7 +136,7 @@ Application 只通过以下受限路径消费系统 effect、主循环唤醒、�
 
 主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
 
-Application 在 Native loop thread 调用公开的 `PlatformServices.decodeImage`，将像素写入附件 lane 提供的有界缓冲区。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-能力证据)的已知缺口。添加附件时，每轮主循环最多解码一张图片。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
+Application 把公开的 `PlatformServices.decodeImage` 包成解码能力交给 Product。SDK 合同允许任意线程并发调用，所以附件 lane、ViewImage 与 File Preview 的 worker 在各自线程上解码，像素写入 worker 提供的有界缓冲区；Product Control 在 Application 停止平台服务之前关闭这些 worker。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-能力证据)的已知缺口。添加附件时同批图片逐张解码，解码和转换都在附件 worker 上，不占主循环。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
 
 系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 只在本节定义的正常路径内使用。MetaWork 不访问 `PlatformServices.context`、SDK 私有实现类型或未登记的 system handle，也不建立第二份窗口、WebView、托盘、实例、credential 或应用生命周期状态，不让 OS 状态与 Runtime 状态静默分裂。
 

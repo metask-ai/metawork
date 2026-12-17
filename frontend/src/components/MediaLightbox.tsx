@@ -114,7 +114,7 @@ export function MediaLightbox<T>({
           file &&
           image && (
             <ImageFileActions
-              file={{ ...file, copyImage: previewImageCopy(image, true) }}
+              file={{ ...file, ...previewImageCopy(image, true) }}
             />
           )
         }

@@ -970,6 +970,8 @@ pub const Configuration = struct {
     checkpoint_store: CheckpointStoreConfiguration = .{},
     file_change_store: FileChangeStoreConfiguration = .{},
     attachment_store: ?*product_attachment.FileStore = null,
+    /// The platform image decoder. Attachment staging and File Preview's
+    /// derived previews both decode with it, on their own workers.
     attachment_images: product_attachment.ImagePreparation = .{},
     attachment_archive_tool: ?AttachmentArchiveTool = null,
     schedule_notifier: ScheduleNotifier = .{},
@@ -1653,6 +1655,9 @@ pub const FilePreviewMedia = struct {
     height: u32 = 0,
     media_type: []const u8,
     security_epoch: u64,
+    /// The original's upright size when this image is the Host's fit of an
+    /// original past the WebView limits; null when it is the original.
+    original: ?@import("metawork_image_pixels").Size = null,
 };
 pub const FileDescription = file_preview.Description;
 
@@ -1668,6 +1673,8 @@ pub const FilePreviewResult = struct {
     description: ?FileDescription = null,
     entries: []const DirectoryEntry = &.{},
     media: ?FilePreviewMedia = null,
+    /// Of a thumbnail request that is ready, and only of that.
+    thumbnail: ?MediaThumbnail = null,
     completion_id: u64,
     state: FilePreviewState,
     content: []const u8,
@@ -1683,14 +1690,17 @@ pub const FilePreviewSink = struct {
 pub const MediaKind = media_source.Kind;
 pub const MediaTier = media_source.Tier;
 
-/// Callback-scoped derived pixels for one chip. The bytes are borrowed from the
-/// owning aggregate and must not be retained after the caller's response.
+/// Callback-scoped derived pixels for one thumbnail. The bytes are borrowed
+/// from their owner and must not be retained after the caller's response.
 pub const MediaThumbnail = struct {
     bytes: []const u8,
     width: u32,
     height: u32,
     media_type: []const u8,
     security_epoch: u64,
+    /// The original's upright size. An attachment's chip derivative does not
+    /// record it.
+    source: ?@import("metawork_image_pixels").Size = null,
 };
 
 pub const MediaThumbnailResult = union(enum) {
@@ -2162,10 +2172,11 @@ pub const Runtime = struct {
             attachment_lane.finishShutdown(&attachments);
             attachment_lane.deinit();
         };
+        // The one platform decoder attachments decode with derives previews too.
         const preview_lane = try file_preview.Lane.create(io, allocator, .{
             .context = configuration.change_notifier.context,
             .wake_fn = configuration.change_notifier.wake,
-        }, filePreviewExecutor(preview_executor));
+        }, filePreviewExecutor(preview_executor), configuration.attachment_images);
         var preview_lane_owned = true;
         errdefer if (preview_lane_owned) {
             preview_lane.stopAdmission();
@@ -2386,6 +2397,7 @@ pub const Runtime = struct {
     pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
     pub const beginFilePreview = control_files.beginFilePreview;
     pub const beginFileDescription = control_files.beginFileDescription;
+    pub const beginFileThumbnail = control_files.beginFileThumbnail;
     pub const beginDirectory = control_files.beginDirectory;
     const queueFilePreview = control_files.queueFilePreview;
     const attachmentReferenceCurrent = control_files.attachmentReferenceCurrent;
@@ -21708,12 +21720,20 @@ const PreviewTestCapture = struct {
     state: FilePreviewState = .failed,
     image: ?FilePreviewMedia = null,
     description: ?FileDescription = null,
+    /// A thumbnail's facts; its bytes are only lent for the callback.
+    thumbnail: ?MediaThumbnail = null,
+    thumbnail_jpeg: bool = false,
     fn receive(context: *anyopaque, result: FilePreviewResult) void {
         const self: *@This() = @ptrCast(@alignCast(context));
         self.calls += 1;
         self.state = result.state;
         self.image = result.media;
         self.description = result.description;
+        self.thumbnail = result.thumbnail;
+        if (result.thumbnail) |value| {
+            self.thumbnail_jpeg = std.mem.startsWith(u8, value.bytes, "\xff\xd8\xff");
+            self.thumbnail.?.bytes = &.{};
+        }
         std.debug.assert(result.content.len == 0);
     }
     fn sink(self: *@This()) FilePreviewSink {
@@ -21967,6 +21987,66 @@ test "file preview scans all original bytes including a credential across the sc
     try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
     try std.testing.expect(capture.image == null);
     try std.testing.expect(!control.hasFilePreviews());
+}
+
+test "file preview derives a thumbnail and fits an original past the limits, scanning only what it delivers" {
+    // A 6016 by 6016 JPEG whose container trailer holds a known credential.
+    // The derived images are new pixels without that trailer, so they are
+    // shown; the original itself would be refused.
+    const Decoder = struct {
+        fn decode(_: ?*anyopaque, _: []const u8, buffer: []u8, max_pixels: usize) anyerror!@import("metawork_image_pixels").Size {
+            const size = (@import("metawork_image_pixels").Size{ .width = 6016, .height = 6016 }).fit(max_pixels);
+            @memset(buffer[0..@intCast(size.pixels() * 4)], 0xff);
+            return size;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9".*;
+    std.mem.writeInt(u16, jpeg[7..9], 6016, .big);
+    std.mem.writeInt(u16, jpeg[9..11], 6016, .big);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &jpeg ++ "trailer SECRET-KEY" });
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try initTestRuntimeWithLimits(control, testLimits(), .{ .attachment_images = .{ .decode_fn = Decoder.decode } });
+    defer control.deinit();
+    try bindTestImageWorkspace(control, root);
+
+    var thumbnail: PreviewTestCapture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileThumbnail(81, testReference(7, "file-3-1-1-1")));
+    try thumbnail.wait(control);
+    try std.testing.expectEqual(FilePreviewState.ready, thumbnail.state);
+    const reduced = thumbnail.thumbnail.?;
+    try std.testing.expectEqual(@as(u32, 1024), reduced.width);
+    try std.testing.expectEqual(@as(u32, 1024), reduced.height);
+    try std.testing.expectEqualStrings("image/jpeg", reduced.media_type);
+    try std.testing.expect(thumbnail.thumbnail_jpeg);
+    try std.testing.expectEqual(@as(u32, 6016), reduced.source.?.width);
+    // A thumbnail holds nothing once it is answered.
+    try std.testing.expect(!control.hasFilePreviews());
+
+    var viewer: PreviewTestCapture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(82, testReference(7, "file-3-1-1-1")));
+    try viewer.wait(control);
+    try std.testing.expectEqual(FilePreviewState.ready, viewer.state);
+    const fit = viewer.image.?;
+    try std.testing.expectEqual(@as(u32, 2880), fit.width);
+    try std.testing.expectEqual(@as(u32, 2880), fit.height);
+    try std.testing.expectEqual(@as(u32, 6016), fit.original.?.width);
+    try std.testing.expectEqualStrings("image/jpeg", fit.media_type);
+    const first = try control.readFilePreviewMedia(fit.id, 0);
+    try std.testing.expect(std.mem.startsWith(u8, first, "\xff\xd8\xff"));
+    try std.testing.expect(control.releaseFilePreview(fit.id));
+
+    // Text has no thumbnail.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "now it is text" });
+    var text: PreviewTestCapture = .{};
+    _ = control.beginFileThumbnail(83, testReference(7, "file-3-1-1-1"));
+    try text.wait(control);
+    try std.testing.expectEqual(FilePreviewState.unsupported, text.state);
+    try std.testing.expect(text.thumbnail == null);
 }
 
 test "file preview immutable original transfer is sequential and revoked by security epoch" {
@@ -22436,10 +22516,10 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
             count.* += 1;
             return product_attachment.testing.decode(null, bytes, buffer, budget);
         }
-        fn render(context: *anyopaque, work: *product_attachment.image.Work) product_attachment.Error!void {
+        fn render(context: *anyopaque, work: *product_attachment.image.Work, decoder: product_attachment.ImagePreparation) product_attachment.Error!void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.renders += 1;
-            return self.worker.render_fn(self.worker.context, work);
+            return self.worker.render_fn(self.worker.context, work, decoder);
         }
     };
     var tmp = std.testing.tmpDir(.{});

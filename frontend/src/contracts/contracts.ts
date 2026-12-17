@@ -365,11 +365,16 @@ export type WorkspaceDirectory = {
   redacted: boolean;
 };
 
+/// An original's size as it is shown, upright.
+export type PreviewSourceSize = { width: number; height: number };
 export type FilePreviewImage = {
   readonly id: string;
   readonly mediaType: PreviewMediaType;
   readonly width: number;
   readonly height: number;
+  /// Set when this is the Host's fit of an original past the WebView limits:
+  /// the original's own size. Null when it is the original.
+  readonly original: PreviewSourceSize | null;
   readonly src: string;
   readonly securityEpoch: string;
   valid: () => boolean;
@@ -384,12 +389,19 @@ export type FilePreviewVideo = {
   subscribe: (changed: () => void) => () => void;
 };
 export const maxPreviewVideoBytes = 64 * 1024 * 1024;
-// Host ceilings for the two media tiers. The viewer tier refuses an original
-// above its own limit, so a chip whose original is larger offers no viewer
-// entry at all instead of an entry that is certain to fail.
+// Host ceilings for the two media tiers. The viewer tier delivers an original
+// within the WebView limits as it is, and a fit of one past them; past the
+// derivation limits nothing is derived, so a chip whose original is larger
+// offers no viewer entry at all instead of an entry that is certain to fail.
 export const maxPreviewImageBytes = 10 * 1024 * 1024;
-export const maxAttachmentThumbnailBytes = 160 * 1024;
-export const maxAttachmentThumbnailSide = 256;
+export const maxDerivedSourceBytes = 64 * 1024 * 1024;
+export const maxDerivedSourceSide = 16384;
+export const maxFittedImageSide = 4096;
+export const maxFittedImagePixels = 8294400;
+// The reduced tier: a Workspace image's thumbnail, and an attachment chip's
+// smaller one, both whole in one answer.
+export const maxReducedImageBytes = 384 * 1024;
+export const maxReducedImageSide = 1024;
 export type FilePreview = {
   image?: FilePreviewImage;
   video?: FilePreviewVideo;
@@ -413,6 +425,7 @@ export type FilePreviewResponse = Omit<
     sizeBytes: number;
     width: number;
     height: number;
+    original: PreviewSourceSize | null;
     chunkBytes: number;
     securityEpoch: string;
   };
@@ -471,31 +484,39 @@ export type MediaTarget =
       message: MessageIdentity;
       index: number;
     };
-/// One synchronous answer per chip: the derived PNG arrives inline, so this
-/// tier has no grant, no chunk reader and nothing held between calls.
-export type AttachmentThumbnailResponse =
+/// What a thumbnail may be asked of: a Workspace file by any of its
+/// identities, or a registered attachment.
+export type ThumbnailTarget = FileTarget | MediaTarget;
+/// One answer per thumbnail: the derived image arrives whole, so this tier has
+/// no grant, no chunk reader and nothing held between calls. A Workspace
+/// image's is derived from its current content; an attachment chip's was
+/// derived when it was staged and does not record the original's size.
+export type MediaThumbnailResponse =
   | {
       state: "ready";
       thumbnail: {
-        mediaType: PreviewMediaType;
+        mediaType: "image/png" | "image/jpeg";
         sizeBytes: number;
         width: number;
         height: number;
+        source: PreviewSourceSize | null;
         securityEpoch: string;
         dataBase64: string;
       };
     }
-  | {
-      state: "missing" | "restricted" | "unsupported" | "error";
-    };
-export type AttachmentThumbnailResult =
+  | { state: "unsupported"; reason?: "image_limit" | "animated_image" }
+  | { state: "busy" | "missing" | "restricted" | "changing" | "error" };
+export type MediaThumbnailResult =
   | {
       state: "ready";
       image: FilePreviewImage;
+      /// The original's size, upright, when the Host knows it.
+      source: PreviewSourceSize | null;
       release: () => void;
     }
+  | { state: "unsupported"; reason?: "image_limit" | "animated_image" }
   | {
-      state: "missing" | "restricted" | "unsupported" | "error" | "capacity";
+      state: "missing" | "restricted" | "changing" | "error" | "capacity";
     };
 export type FilePreviewLoadOptions = {
   signal?: AbortSignal;

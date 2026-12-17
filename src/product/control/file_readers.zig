@@ -327,9 +327,9 @@ const Files = struct {
         const format = attachment.image.visionFormat(bytes) catch return .{ .failed = .unsupported_format };
         var work = attachment.image.Work.fromOriginal(a, bytes, format) catch return .{ .failed = .{ .size_limit = .resource } };
         defer work.deinit(a);
-        var decoder = self.decoder;
-        decoder.cancellation = &cancel.state;
-        work.decode(a, decoder) catch return .{ .failed = if (cancel.isRequested()) .cancelled else .unsupported_format };
+        // The platform decoder runs on this worker; one decode is bounded
+        // by the model's pixel budget, so a stop waits for it to return.
+        work.decode(a, self.decoder) catch return .{ .failed = if (cancel.isRequested()) .cancelled else .unsupported_format };
         if (cancel.isRequested()) return .{ .failed = .cancelled };
         work.renderModel(a) catch |err| return .{ .failed = .{ .size_limit = if (err == error.OutOfMemory) .resource else .input } };
         return .{ .image = .{

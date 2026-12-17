@@ -7,30 +7,8 @@ const Allocator = std.mem.Allocator;
 
 const Size = pixels.Size;
 
-fn limitSide(self: Size, limit: u32) Size {
-    const longest = @max(self.width, self.height);
-    if (longest <= limit) return self;
-    return .{
-        .width = @intCast(@max(1, @as(u64, self.width) * limit / longest)),
-        .height = @intCast(@max(1, @as(u64, self.height) * limit / longest)),
-    };
-}
-
-fn fit(self: Size, budget: usize) Size {
-    if (self.pixels() <= budget) return self;
-    const factor = @sqrt(@as(f64, @floatFromInt(budget)) / @as(f64, @floatFromInt(self.pixels())));
-    const width: u32 = @max(1, @as(u32, @intFromFloat(@as(f64, @floatFromInt(self.width)) * factor)));
-    const scaled_height: u32 = @intFromFloat(@as(f64, @floatFromInt(self.height)) * factor);
-    const height: u32 = @intCast(std.math.clamp(@as(usize, scaled_height), 1, budget));
-    return .{ .width = @intCast(@min(width, budget / height)), .height = height };
-}
-
-pub const Decoder = struct {
-    context: ?*anyopaque = null,
-    worker_fn: ?*const fn (?*anyopaque, []const u8, []u8, usize, *const std.atomic.Value(u32)) anyerror!Size = null,
-    cancellation: ?*const std.atomic.Value(u32) = null,
-    decode_fn: ?*const fn (?*anyopaque, []const u8, []u8, usize) anyerror!Size = null,
-};
+/// The Application's platform decoder, which any worker may call.
+pub const Decoder = pixels.Decoder;
 
 pub fn visionFormat(original: []const u8) !attachment.Format {
     const format = attachment.detectFormat(original) orelse return error.UnsupportedType;
@@ -99,12 +77,13 @@ pub const Work = struct {
             wipe(allocator, self.original);
             self.original = &.{};
         };
-        const size = if (decoder.worker_fn) |call|
-            call(decoder.context, self.original, self.buffer, self.buffer.len / 4, decoder.cancellation orelse return error.UnsupportedType) catch return error.UnsupportedType
-        else
-            (decoder.decode_fn orelse return error.UnsupportedType)(decoder.context, self.original, self.buffer, self.buffer.len / 4) catch return error.UnsupportedType;
-        if (size.width == 0 or size.height == 0 or @as(u64, size.width) * size.height > self.buffer.len / 4) return error.UnsupportedType;
-        self.decoded = size;
+        self.decoded = decoder.decode(self.original, self.buffer, self.buffer.len / 4) catch return error.UnsupportedType;
+    }
+
+    /// Decodes and renders in one go, for a worker that does both.
+    pub fn prepare(self: *Work, allocator: Allocator, decoder: Decoder) !void {
+        try self.decode(allocator, decoder);
+        try self.render(allocator);
     }
 
     pub fn renderModel(self: *Work, allocator: Allocator) !void {
@@ -113,8 +92,8 @@ pub const Work = struct {
             self.original = &.{};
             self.model_format = self.format;
         } else {
-            const rgba = self.buffer[0..@intCast(self.decoded.pixels() * 4)];
-            const encoded = try encodeModel(allocator, rgba, self.decoded, limitSide(self.decoded, attachment.max_image_preview_side), attachment.max_image_preview_bytes);
+            const decoded = try pixels.Image.init(self.buffer[0..@intCast(self.decoded.pixels() * 4)], self.decoded);
+            const encoded = try encodeModel(allocator, decoded, self.decoded.limitSide(attachment.max_image_preview_side), attachment.max_image_preview_bytes);
             self.model = encoded.bytes;
             self.model_format = encoded.format;
         }
@@ -125,10 +104,10 @@ pub const Work = struct {
             wipe(allocator, self.buffer);
             self.buffer = &.{};
         }
-        const rgba = self.buffer[0..@intCast(self.decoded.pixels() * 4)];
+        const decoded = try pixels.Image.init(self.buffer[0..@intCast(self.decoded.pixels() * 4)], self.decoded);
         try self.renderModel(allocator);
-        const chip = limitSide(self.decoded, attachment.max_image_thumbnail_side);
-        self.thumbnail = encodeBounded(allocator, rgba, self.decoded, chip, attachment.max_image_thumbnail_bytes, .{ .png = .{} }) catch .{};
+        const chip = self.decoded.limitSide(attachment.max_image_thumbnail_side);
+        self.thumbnail = encodeBounded(allocator, decoded, chip, attachment.max_image_thumbnail_bytes, .{ .png = .{} }) catch .{};
     }
 
     pub fn deinit(self: *Work, allocator: Allocator) void {
@@ -140,45 +119,22 @@ pub const Work = struct {
 /// so screenshots and diagrams stay lossless. An opaque image that does not
 /// fit is sent as JPEG at `model_image_jpeg_quality` instead; one with
 /// transparency, which JPEG cannot carry, keeps shrinking as PNG.
-fn encodeModel(allocator: Allocator, rgba: []const u8, source: Size, initial: Size, limit: usize) !Encoded {
-    if (isOpaque(rgba)) {
-        const png = try encodeAt(allocator, try pixels.Image.init(rgba, source), initial, .{ .png = .{} });
+fn encodeModel(allocator: Allocator, image: pixels.Image, initial: Size, limit: usize) !Encoded {
+    if (image.isOpaque()) {
+        const png = try encode.encodeScaled(allocator, image, initial, .{ .png = .{} });
         if (png.len <= limit) return .{ .bytes = png, .size = initial, .format = .png };
         wipe(allocator, png);
-        return encodeBounded(allocator, rgba, source, initial, limit, .{ .jpeg = .{ .quality = attachment.model_image_jpeg_quality } });
+        return encodeBounded(allocator, image, initial, limit, .{ .jpeg = .{ .quality = attachment.model_image_jpeg_quality } });
     }
-    return encodeBounded(allocator, rgba, source, initial, limit, .{ .png = .{} });
+    return encodeBounded(allocator, image, initial, limit, .{ .png = .{} });
 }
 
-fn isOpaque(rgba: []const u8) bool {
-    var alpha: usize = 3;
-    while (alpha < rgba.len) : (alpha += 4) if (rgba[alpha] != 255) return false;
-    return true;
-}
-
-/// Encodes at `size`, scaling first when it differs from the source; the
-/// scaled copy is wiped.
-fn encodeAt(allocator: Allocator, image: pixels.Image, size: Size, options: encode.Options) ![]u8 {
-    const scaled = if (size.pixels() == image.size.pixels()) null else try pixels.downsample(allocator, image, size);
-    defer if (scaled) |owned| owned.deinit(allocator);
-    return encode.encode(allocator, if (scaled) |owned| owned.image() else image, options);
-}
-
-fn encodeBounded(allocator: Allocator, rgba: []const u8, source: Size, initial: Size, limit: usize, options: encode.Options) !Encoded {
-    const image = try pixels.Image.init(rgba, source);
-    const format: attachment.Format = switch (options) {
+fn encodeBounded(allocator: Allocator, image: pixels.Image, initial: Size, limit: usize, options: encode.Options) !Encoded {
+    const bounded = try encode.encodeBounded(allocator, image, initial, limit, options);
+    return .{ .bytes = bounded.bytes, .size = bounded.size, .format = switch (options) {
         .png => .png,
         .jpeg => .jpeg,
-    };
-    var size = initial;
-    while (true) {
-        const bytes = try encodeAt(allocator, image, size, options);
-        if (bytes.len <= limit) return .{ .bytes = bytes, .size = size, .format = format };
-        const budget: usize = @intCast(@max(1, size.pixels() * limit / bytes.len * 9 / 10));
-        wipe(allocator, bytes);
-        if (size.pixels() == 1) return error.ImageTooLarge;
-        size = fit(size, budget);
-    }
+    } };
 }
 
 test "attachment model PNG preserves pixels within limits and bounds thin images on either axis" {

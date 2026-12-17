@@ -198,6 +198,11 @@ export function useTaskRun(input: TaskRunInput) {
       client.files.preview(target, options),
     [client],
   );
+  const loadFileThumbnail = useCallback(
+    (target: FileTarget, options?: FilePreviewLoadOptions) =>
+      client.media.thumbnail(target, options),
+    [client],
+  );
   const describeFile = useCallback(
     (target: FileTarget, options?: FilePreviewLoadOptions) =>
       client.files.describe(target, options),
@@ -533,6 +538,7 @@ export function useTaskRun(input: TaskRunInput) {
     loadRunTools,
     loadAttachmentThumbnail,
     loadFilePreview,
+    loadFileThumbnail,
     describeFile,
     compact: compactTask,
     retryInput: (taskId: string, operationId: string) =>

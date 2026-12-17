@@ -1386,6 +1386,7 @@ function AppContent() {
                   outputs={outputList}
                   onOpenGenerated={taskPanel.openGeneratedOutput}
                   loadPreview={run.loadFilePreview}
+                  loadThumbnail={run.loadFileThumbnail}
                   taskId={panelTask.id}
                   disabled={bridgeUnavailable}
                   onPreview={

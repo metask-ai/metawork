@@ -14,18 +14,21 @@ import {
 
 /**
  * A file that was to be shown in place and cannot be. It is a card like any
- * other, whose size is asked for here, and never something to preview.
+ * other, whose size is asked for here, and never something to preview. An
+ * image the Host would not show says why.
  */
 export function DescribedFileCard({
   target,
   displayPath,
   openable,
   describe,
+  reason,
 }: {
   target: FileTarget;
   displayPath: string;
   openable?: boolean;
   describe?: FileDescriber;
+  reason?: "image_limit" | "animated_image";
 }) {
   const { locale, t } = useI18n();
   const identity = JSON.stringify(target);
@@ -54,15 +57,16 @@ export function DescribedFileCard({
   return (
     <FileCard
       name={fileName(displayPath)}
-      detail={
-        value === null
+      detail={[
+        ...(value === null
           ? []
           : [
               value.state === "ready"
                 ? formatFileSize(locale, value.file.sizeBytes)
                 : t(descriptionFailure(value.state)),
-            ]
-      }
+            ]),
+        ...(reason ? [t(`file_preview.state.${reason}`)] : []),
+      ]}
       menu={menuFile(target, displayPath, {
         openable,
         available: value === null || value.state === "ready",

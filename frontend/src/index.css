@@ -11934,6 +11934,17 @@ button.reply-image-open {
   max-height: 100%;
   object-fit: contain;
 }
+/* A fit of an original past the WebView limits says so under it. */
+.task-panel-preview-image:has(.task-panel-preview-image-note) {
+  flex-direction: column;
+  gap: 8px;
+}
+.task-panel-preview-image-note {
+  margin: 0;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  text-align: center;
+}
 
 .task-panel-preview-image-open {
   min-width: 0;
@@ -12109,6 +12120,15 @@ button.reply-image-open {
 }
 .media-lightbox-mode {
   padding-inline: 8px;
+}
+/* A fit of an original past the WebView limits says so, on its own row. */
+.media-lightbox-caption {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 2px 8px 4px;
+  color: rgb(255 255 255 / 70%);
+  text-align: center;
+  white-space: normal;
 }
 .media-lightbox-state {
   margin: 0;
