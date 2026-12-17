@@ -556,3 +556,50 @@ test(
     assert.match(output, /retire-files-passed/);
   },
 );
+
+test(
+  "the profile copy leaves out the caches Chromium rebuilds and keeps the rest",
+  windowsOnly,
+  (t) => {
+    const scratch = scratchFolder(t);
+    const output = runPowerShell(`${load(scratch)}
+    # A used profile as WebView2 lays it out: its user data folder EBWebView,
+    # and in it the Default profile and a named one. Protect-UserInterfaceState
+    # finds it below LOCALAPPDATA, here this process's own.
+    $env:LOCALAPPDATA = $scratch
+    $application = Join-Path $scratch $AppId
+    $profile = Join-Path $scratch "$LegacyId\\WebView2"
+    $caches = @('Default\\Cache', 'Default\\Code Cache', 'Default\\GPUCache', 'Default\\DawnCache', 'Default\\DawnGraphiteCache',
+      'Default\\DawnWebGPUCache', 'Work\\Cache', 'Work\\Code Cache', 'GrShaderCache', 'ShaderCache', 'GraphiteDawnCache',
+      'GPUPersistentCache', 'component_crx_cache', 'extensions_crx_cache', 'Crashpad') | ForEach-Object { "EBWebView\\$_" }
+    # What pages stored and the user set, and what is not known to be a cache:
+    # the Cache API's storage, and a deeper folder named like one.
+    $kept = @('Local State', 'Default\\Preferences', 'Default\\Local Storage\\leveldb\\000003.log',
+      'Default\\IndexedDB\\https_example.com_0.indexeddb.leveldb\\000003.log', 'Default\\Network\\Cookies',
+      'Default\\Service Worker\\CacheStorage\\0a1b\\index', 'Default\\Service Worker\\ScriptCache\\index',
+      'Default\\Shared Dictionary\\cache\\index', 'Default\\blob_storage\\0361b560\\blob',
+      'Work\\Local Storage\\leveldb\\000003.log', 'Subresource Filter\\Indexed Rules\\38\\Ruleset Data') | ForEach-Object { "EBWebView\\$_" }
+    foreach ($file in @($caches | ForEach-Object { "$_\\Cache_Data\\data_0" }) + $kept) {
+      $path = Join-Path $profile $file
+      New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
+      [IO.File]::WriteAllText($path, $file)
+    }
+    $before = Read-Inventory $profile
+    Protect-UserInterfaceState
+    $target = Join-Path $application 'WebView2'
+    foreach ($cache in $caches) {
+      if (Test-Path -LiteralPath (Join-Path $target $cache)) { throw "Copied the cache $cache" }
+    }
+    foreach ($file in $kept) {
+      $copy = Join-Path $target $file
+      if (-not (Test-Path -LiteralPath $copy -PathType Leaf) -or [IO.File]::ReadAllText($copy) -cne $file) { throw "Did not copy $file" }
+    }
+    $copied = @(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count
+    if ($copied -ne $kept.Count) { throw "Copied $copied files; expected $($kept.Count)" }
+    if ((Read-Inventory $profile) -cne $before) { throw 'Original changed' }
+    if (-not ($script:logged -match [regex]::Escape('EBWebView\\Default\\Code Cache'))) { throw "The caches left out were not logged: $($script:logged -join ' | ')" }
+    Write-Output 'retire-profile-caches-passed'
+  `);
+    assert.match(output, /retire-profile-caches-passed/);
+  },
+);

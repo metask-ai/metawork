@@ -209,7 +209,8 @@ function Check-Link($Path, $Root, $Id) {
 
 # An installation of the retired identity as 0.3.x users have it: a desktop
 # shortcut from the finish page, a pinned taskbar shortcut, a notification
-# registration, and the WebView2 profile and window state under its id.
+# registration, and the WebView2 profile, with an HTTP cache, and window
+# state under its id.
 function Install-Old($Root, $Installer = $old, [switch]$NoPublisher) {
     Run-Setup $Installer $(if ($Root -eq $defaultRoot) { '/S' } else { "/S /D=$Root" })
     $entry = Get-ItemProperty -LiteralPath $legacyKey
@@ -221,8 +222,9 @@ function Install-Old($Root, $Installer = $old, [switch]$NoPublisher) {
     Write-Link $pin "$Root\metawork.exe"
     Write-Link $otherPin "$env:WINDIR\System32\notepad.exe"
     $script:otherPinHash = (Get-FileHash -LiteralPath $otherPin).Hash
-    New-Item -ItemType Directory "$legacyData\WebView2\EBWebView\Default", "$legacyData\State" -Force | Out-Null
+    New-Item -ItemType Directory "$legacyData\WebView2\EBWebView\Default\Cache\Cache_Data", "$legacyData\State" -Force | Out-Null
     Set-Content "$legacyData\WebView2\EBWebView\Default\Preferences" 'old-ui-marker'
+    Set-Content "$legacyData\WebView2\EBWebView\Default\Cache\Cache_Data\data_0" 'old-cache-marker'
     Set-Content "$legacyData\State\windows.zon" '.{ .identity_retire_marker = true }'
     Check-Link $desktop $Root $legacyId
     Check-Link $start $Root $legacyId
@@ -282,8 +284,10 @@ function Check-Retired($Root, $OldRoot, [switch]$NoProfile, [switch]$Registratio
     Check ((Get-FileHash -LiteralPath $otherPin).Hash -eq $otherPinHash) 'Unrelated pinned shortcut changed'
     Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $Root + '\metawork.exe" "%1"')) 'Wrong activation command'
     Check ((Get-Content "$legacyData\WebView2\EBWebView\Default\Preferences") -eq 'old-ui-marker') 'Old profile changed'
+    Check ((Get-Content "$legacyData\WebView2\EBWebView\Default\Cache\Cache_Data\data_0") -eq 'old-cache-marker') 'Old profile cache changed'
     if (-not $NoProfile) {
         Check ((Get-Content "$releaseData\WebView2\EBWebView\Default\Preferences") -eq 'old-ui-marker') 'Profile not copied'
+        Check (-not (Test-Path -LiteralPath "$releaseData\WebView2\EBWebView\Default\Cache")) 'The profile cache was copied'
         Check ((Get-Content "$releaseData\State\windows.zon") -eq '.{ .identity_retire_marker = true }') 'Window state not copied'
     }
     Check-Data
