@@ -424,12 +424,17 @@ test("About follows Archived tasks in settings and shows offline metadata in the
   assert.equal(rows.length, 2);
   assert.ok(within(rows[0]).getByText("当前版本"));
   assert.ok(within(rows[0]).getByText(`v${productVersion}`));
-  const check = within(rows[0]).getByRole("button", { name: "检查更新" });
-  const website = within(rows[0]).getByRole("button", {
-    name: "去官网下载",
-  });
-  assert.ok(check.parentElement === website.parentElement);
-  assert.equal(check.disabled, false);
+  // Up to date, the in-app update works: a check, and no website download.
+  assert.deepEqual(
+    within(rows[0])
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+    ["检查更新"],
+  );
+  assert.equal(
+    within(rows[0]).getByRole("button", { name: "检查更新" }).disabled,
+    false,
+  );
   assert.ok(within(rows[1]).getByText("关于我们"));
   assert.equal(within(rows[1]).getAllByRole("button").length, 2);
   assert.ok(within(rows[1]).getByRole("button", { name: "前往官网" }));
@@ -796,7 +801,7 @@ test("the check dialog's title, text and buttons follow the SDK state", async ()
   assert.match(dialog.textContent, /the next time you open it/u);
   assert.deepEqual(buttons(), ["Later", "Restart to update"]);
   rendered.rerender(
-    identityElement(callbacks(release("error", "error network\n"))),
+    identityElement(callbacks(release("error", "error archive_digest\n"))),
   );
   assert.deepEqual(buttons(), ["Download from the website", "Try again"]);
   await user.click(
@@ -820,6 +825,10 @@ test("the marker follows the SDK state: a new version, its download and a ready 
   await user.click(marker);
   const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
   assert.match(dialog.textContent, /New version v9\.0\.0 is available/u);
+  assert.equal(
+    within(dialog).queryByRole("button", { name: "Download from the website" }),
+    null,
+  );
   await user.click(
     within(dialog).getByRole("button", { name: "Download update" }),
   );
@@ -948,24 +957,39 @@ test("a restart while tasks are running asks first", async () => {
 
 test("each failure reads as one sentence and its retry repeats what failed", async () => {
   const user = userEvent.setup({ document: dom.window.document });
+  // Only a failure a retry may not fix offers the website.
   const cases = [
-    ["error network\n", false, /Can't reach the update server/u, "check"],
-    ["error http_status\n", false, /Can't reach the update server/u, "check"],
+    [
+      "error network\n",
+      false,
+      /Can't reach the update server/u,
+      "check",
+      false,
+    ],
+    [
+      "error http_status\n",
+      false,
+      /Can't reach the update server/u,
+      "check",
+      false,
+    ],
     [
       "error signature_invalid\n",
       false,
       /didn't pass verification, so the update was stopped/u,
       "check",
+      true,
     ],
     [
       "error archive_digest\n",
       true,
       /downloaded update didn't pass verification/u,
       "download",
+      true,
     ],
-    ["error disk\n", true, /Check your disk space/u, "download"],
+    ["error disk\n", true, /Check your disk space/u, "download", false],
   ];
-  for (const [line, withRelease, message, retry] of cases) {
+  for (const [line, withRelease, message, retry, website] of cases) {
     const text = withRelease
       ? release("error", line)
       : `state error\ninstalled ${productVersion}\nchannel stable\n${line}`;
@@ -989,7 +1013,8 @@ test("each failure reads as one sentence and its retry repeats what failed", asy
       within(dialog)
         .getAllByRole("button")
         .map((button) => button.textContent),
-      ["Download from the website", "Try again"],
+      [website ? "Download from the website" : "Close", "Try again"],
+      line,
     );
     await user.click(within(dialog).getByRole("button", { name: "Try again" }));
     assert.deepEqual(updates.acted, ["check", retry], line);
@@ -1011,6 +1036,10 @@ test("an install that cannot update itself explains why, and a refused action sa
     assert.equal(
       screen.getByRole("button", { name: "Check for updates" }).disabled,
       true,
+    );
+    // The in-app update cannot get the new version: the website can.
+    assert.ok(
+      screen.getByRole("button", { name: "Download from the website" }),
     );
     cleanup();
     renderIdentity({ updates });
@@ -1060,12 +1089,9 @@ test("the launch after an update says so until About is opened", async () => {
     within(dialog)
       .getAllByRole("button")
       .map((button) => button.textContent),
-    ["", "Check for updates", "Download from the website"],
+    ["", "Check for updates"],
   );
-  await user.click(
-    within(dialog).getByRole("button", { name: "Download from the website" }),
-  );
-  assert.deepEqual(opened, ["website"]);
+  assert.deepEqual(opened, []);
   await user.keyboard("{Escape}");
   await waitFor(() =>
     assert.equal(
@@ -1095,6 +1121,9 @@ test("the website and contact links hand off once per click and can retry a fail
   const calls = [];
   let finish;
   renderAboutSettings({
+    updates: updatesWith(
+      `state unsupported\ninstalled ${productVersion}\nreason read_only\n`,
+    ),
     onOpenExternalLink: (url) => {
       calls.push(url);
       return new Promise((resolve) => {

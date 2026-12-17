@@ -247,7 +247,8 @@ test("each state has its own title, text and buttons, and only some states show 
     canCheck: false,
   });
   // A failed check retries the check; a failure that still names a release
-  // retries its download. Both offer the website.
+  // retries its download. Only a failure a retry may not fix (a feed or an
+  // archive that did not verify) offers the website.
   assert.deepEqual(shows(record("error", "error wrong_app\n")), {
     title: "updates.check_failed",
     body: "updates.error_feed",
@@ -268,6 +269,27 @@ test("each state has its own title, text and buttons, and only some states show 
     view(release("error", "error archive_size\n")).action.action,
     "download",
   );
+  assert.deepEqual(shows(record("error", "error network\n")), {
+    title: "updates.check_failed",
+    body: "updates.error_network",
+    detail: null,
+    buttons: ["common.close", "updates.retry"],
+  });
+  assert.deepEqual(shows(release("error", "error disk\n")), {
+    title: "updates.download_failed",
+    body: "updates.error_disk",
+    detail: null,
+    buttons: ["common.close", "updates.retry"],
+  });
+  // While the in-app update works, the website is not offered.
+  for (const text of [
+    record("checking"),
+    record("up_to_date"),
+    release("available"),
+    release("downloading", "percent 1\n"),
+    release("ready"),
+  ])
+    assert.equal(view(text).website, false, text);
   for (const [reason, body] of [
     ["read_only", "updates.read_only"],
     ["not_installed", "updates.not_installed"],

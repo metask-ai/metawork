@@ -21,11 +21,11 @@ export function AboutSettingsContent({
   const [linkPending, setLinkPending] = useState(false);
   const [linkFailed, setLinkFailed] = useState(false);
   const status = updates.status;
-  const canCheck =
-    status !== null &&
-    updatesShown(status) &&
-    presentUpdate(status, desktopPlatform()).canCheck &&
-    updates.pending === null;
+  const view =
+    status !== null && updatesShown(status)
+      ? presentUpdate(status, desktopPlatform())
+      : null;
+  const canCheck = view !== null && view.canCheck && updates.pending === null;
 
   async function visit(url: string) {
     if (linkPending) return;
@@ -48,7 +48,7 @@ export function AboutSettingsContent({
             </span>
           </div>
           <div className="settings-about-actions">
-            {status !== null && updatesShown(status) && (
+            {view !== null && (
               <Button
                 ref={checkButton}
                 size="sm"
@@ -63,15 +63,18 @@ export function AboutSettingsContent({
                 {t("updates.check")}
               </Button>
             )}
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={linkPending}
-              onClick={() => void visit(officialWebsite)}
-            >
-              {t("updates.website")}
-              <Icon name="external-link" />
-            </Button>
+            {/* Only where the in-app update cannot get the new version. */}
+            {(view === null || view.website) && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={linkPending}
+                onClick={() => void visit(officialWebsite)}
+              >
+                {t("updates.website")}
+                <Icon name="external-link" />
+              </Button>
+            )}
           </div>
         </div>
         <div className="settings-about-row">

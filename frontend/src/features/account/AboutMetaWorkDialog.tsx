@@ -99,15 +99,17 @@ export function AboutMetaWorkDialog({
                   {action.label}
                 </Button>
               )}
-              <Button
-                type="button"
-                variant="secondary"
-                size="md"
-                onClick={onOpenWebsite}
-              >
-                {t("updates.website")}
-                <Icon name="external-link" />
-              </Button>
+              {(view === null || view.website) && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="md"
+                  onClick={onOpenWebsite}
+                >
+                  {t("updates.website")}
+                  <Icon name="external-link" />
+                </Button>
+              )}
             </div>
           </section>
           {confirm}

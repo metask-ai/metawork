@@ -34,8 +34,9 @@ export type UpdatePresentation = {
   /** The one button the state offers, besides "check for updates". */
   action: { action: UpdateAction; label: MessageId } | null;
   /**
-   * Whether the check dialog offers the official website: a failure, or an
-   * installation that cannot update itself. About always offers it.
+   * Whether to offer downloading from the official website: only where the
+   * in-app update cannot do it (an installation that cannot update itself,
+   * a failure whose text sends the person there).
    */
   website: boolean;
   /** The check dialog's dismiss button; null where the state's action is the way out. */
@@ -56,6 +57,15 @@ const failureMessage: Record<NonNullable<UpdateStatus["error"]>, MessageId> = {
   archive_invalid: "updates.error_archive",
   disk: "updates.error_disk",
 };
+
+/**
+ * The failures a retry may not fix, whose text offers the website: a feed
+ * or an archive that did not verify. A network or disk failure is retried.
+ */
+const failureNeedsWebsite = new Set<MessageId>([
+  "updates.error_feed",
+  "updates.error_archive",
+]);
 
 /**
  * Whether this installation shows an update section at all: not when the
@@ -204,9 +214,11 @@ export function presentUpdate(
             action: { action: "restart", label: "updates.restart_and_install" },
             dismiss: "updates.later",
           });
-    case "error":
+    case "error": {
       // A failure that still names a release is a download to retry; a
       // failed check has forgotten its release.
+      const message = failureMessage[status.error!];
+      const website = failureNeedsWebsite.has(message);
       return shown(
         {
           id:
@@ -215,15 +227,17 @@ export function presentUpdate(
               : "updates.download_failed",
         },
         {
-          body: { id: failureMessage[status.error!] },
+          body: { id: message },
           action: {
             action: status.version === null ? "check" : "download",
             label: "updates.retry",
           },
-          website: true,
-          dismiss: null,
+          website,
+          // The website button closes the dialog too; without it, a close.
+          dismiss: website ? null : "common.close",
         },
       );
+    }
   }
 }
 
