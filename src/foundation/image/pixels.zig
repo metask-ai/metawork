@@ -27,15 +27,17 @@ pub const Size = struct {
     }
 
     /// The same shape within `budget` pixels, or the size itself when it
-    /// already fits. No side drops below 1, and a budget below 1 counts as 1.
+    /// already fits. Sides round to the nearest pixel, so a budget that is
+    /// an exact scale of the shape is met exactly; a side that rounding
+    /// pushed over the budget is cut back. No side drops below 1, and a
+    /// budget below 1 counts as 1.
     pub fn fit(self: Size, budget: u64) Size {
         const bound = @max(1, budget);
         if (self.pixels() <= bound) return self;
         const factor = @sqrt(@as(f64, @floatFromInt(bound)) / @as(f64, @floatFromInt(self.pixels())));
-        const width: u64 = @max(1, @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.width)) * factor)));
-        const scaled_height: u64 = @intFromFloat(@as(f64, @floatFromInt(self.height)) * factor);
-        const height = std.math.clamp(scaled_height, 1, @min(bound, self.height));
-        return .{ .width = @intCast(@min(width, bound / height)), .height = @intCast(height) };
+        const width = std.math.clamp(@as(u64, @intFromFloat(@round(@as(f64, @floatFromInt(self.width)) * factor))), 1, self.width);
+        const height = std.math.clamp(@as(u64, @intFromFloat(@round(@as(f64, @floatFromInt(self.height)) * factor))), 1, @min(bound, self.height));
+        return .{ .width = @intCast(@max(1, @min(width, bound / height))), .height = @intCast(height) };
     }
 
     /// RGBA8 byte length; empty sides and sizes past the address space are invalid.
@@ -215,10 +217,10 @@ test "a size shrinks to a side or a pixel budget in its own shape, never below o
             if (size.pixels() <= @max(1, budget)) try std.testing.expectEqual(size, fitted);
         }
     }
-    // The shape holds within a pixel of rounding.
-    const square = (Size{ .width = 6016, .height = 6016 }).fit(1_048_576);
-    try std.testing.expectEqual(square.width, square.height);
-    try std.testing.expect(square.width >= 1023);
+    // A budget that is an exact scale of the shape is met exactly.
+    try std.testing.expectEqual(Size{ .width = 1024, .height = 1024 }, (Size{ .width = 6016, .height = 6016 }).fit(1_048_576));
+    try std.testing.expectEqual(Size{ .width = 2880, .height = 2880 }, (Size{ .width = 6016, .height = 6016 }).fit(8_294_400));
+    try std.testing.expectEqual(Size{ .width = 1024, .height = 576 }, (Size{ .width = 3840, .height = 2160 }).fit(589_824));
 }
 
 test "an image is opaque only when every alpha is full" {

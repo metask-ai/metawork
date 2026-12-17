@@ -38,7 +38,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
+import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
 import { ConversationRail } from "./ConversationRail.tsx";
 import {
   createRailPosition,
@@ -551,7 +551,7 @@ function TaskInput({
                     onOpen={
                       onOpenAttachment &&
                       BigInt(attachment.sizeBytes) <=
-                        BigInt(maxPreviewImageBytes)
+                        BigInt(maxDerivedSourceBytes)
                         ? (opener) =>
                             onOpenAttachment(
                               target,

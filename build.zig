@@ -2706,6 +2706,8 @@ fn wireAgentCore(
     });
     file_preview.addImport("no_follow_file", no_follow_file);
     file_preview.addImport("metawork_image_metadata", metawork_image_metadata);
+    file_preview.addImport("metawork_image_pixels", metawork_image_pixels);
+    file_preview.addImport("metawork_image_encode", metawork_image_encode);
     const file_target = b.createModule(.{
         .root_source_file = b.path("src/product/control/file_target.zig"),
         .target = target,

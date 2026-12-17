@@ -1,15 +1,16 @@
 import type {
-  AttachmentThumbnailResult,
   FilePreview,
   FilePreviewLoadOptions,
   MediaTarget,
+  MediaThumbnailResult,
+  ThumbnailTarget,
 } from "../../contracts/contracts.ts";
 import type { FilePreviewLoader } from "../file-preview.ts";
 
 /**
- * The requests of the Host's `metawork.media` namespace (D13): the
- * thumbnail and the viewer tier of an image a draft holds or a message was
- * sent with. They go through the client's preview resources, which hold
+ * The requests of the Host's `metawork.media` namespace (D13): the viewer
+ * tier of an image a draft holds or a message was sent with, and the
+ * thumbnail tier of those and of any Workspace image. They go through the client's preview resources, which hold
  * this connection's preparation slots, image pool and security epoch. The
  * client exposes them as `client.media`.
  */
@@ -25,11 +26,11 @@ export class MediaRequests {
   ): Promise<FilePreview> {
     return this.#previews.loadAttachment(target, options);
   }
-  /** The thumbnail tier for a registered image, draft or sent. */
+  /** The thumbnail tier: a reduced image of a file or an attachment. */
   thumbnail(
-    target: MediaTarget,
+    target: ThumbnailTarget,
     options?: FilePreviewLoadOptions,
-  ): Promise<AttachmentThumbnailResult> {
+  ): Promise<MediaThumbnailResult> {
     return this.#previews.loadThumbnail(target, options);
   }
 }

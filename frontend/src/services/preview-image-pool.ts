@@ -2,6 +2,7 @@ import { MetaWorkError } from "../contracts/metawork-error.ts";
 import type {
   FilePreviewImage,
   PreviewMediaType,
+  PreviewSourceSize,
 } from "../contracts/contracts.ts";
 import { Slots, PreviewCapacityError } from "./preview-slots.ts";
 
@@ -43,6 +44,8 @@ export class PreviewImagePool {
       sizeBytes: number;
       width: number;
       height: number;
+      /// The original's size when this is the Host's fit of it.
+      original?: PreviewSourceSize | null;
       securityEpoch: string;
     },
     priority = false,
@@ -77,6 +80,7 @@ export class PreviewImagePool {
       mediaType: descriptor.mediaType,
       width: descriptor.width,
       height: descriptor.height,
+      original: descriptor.original ?? null,
       securityEpoch: descriptor.securityEpoch,
       get src() {
         return source;

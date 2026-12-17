@@ -16,7 +16,7 @@ import type {
   SkillCatalogView,
   TaskView,
 } from "../../contracts/contracts.ts";
-import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
+import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
 import { Composer } from "../../components/ai/index.ts";
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -82,11 +82,11 @@ function formatAttachmentSize(value: string) {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
-/// The viewer tier refuses an original above the published Host ceiling, so a
-/// larger image keeps its thumbnail and offers no entry rather than an entry
-/// that is certain to fail.
+/// The viewer tier shows an original past the WebView limits as a fit of it,
+/// but derives nothing past its own ceiling: a larger image keeps its
+/// thumbnail and offers no entry rather than an entry that is certain to fail.
 function attachmentViewable(attachment: ComposerAttachment) {
-  return BigInt(attachment.sizeBytes) <= BigInt(maxPreviewImageBytes);
+  return BigInt(attachment.sizeBytes) <= BigInt(maxDerivedSourceBytes);
 }
 
 function attachmentTypeLabel(

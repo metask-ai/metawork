@@ -138,7 +138,7 @@ pub fn workspaceLocation(self: *const Runtime, target: FileTarget.Workspace, all
 pub const FileActionAdmission = union(enum) { choosing, queued, immediate: FileActionState };
 
 /// A file operation the user asked for, as its one failure record names it.
-pub const FileOperation = enum { open, reveal, copy_path, check_current, save, check, register, preview, describe, list_directory, media_preview, diff };
+pub const FileOperation = enum { open, reveal, copy_path, check_current, save, check, register, preview, describe, thumbnail, list_directory, media_preview, diff };
 
 /// Numeric identities only: a reference or output id, a change id and every
 /// path are text and stay out of the record. The completion id is new for
@@ -296,6 +296,7 @@ fn filePreviewFailureLevel(state: FilePreviewState, failure: ?file_preview.Failu
 
 fn previewOperation(mode: file_preview.Mode, subject: file_preview.Subject) FileOperation {
     if (mode == .describe) return .describe;
+    if (mode == .thumbnail) return .thumbnail;
     return switch (subject) {
         .file => .preview,
         .directory => .list_directory,
@@ -871,6 +872,16 @@ pub fn beginFileDescription(self: *Runtime, completion_id: u64, target: FileTarg
     return queueFilePreview(self, completion_id, .describe, .{ .file = target }, location);
 }
 
+/// The reduced image a reply, a list row or a viewer's strip shows of an
+/// image file: derived from the file's current content on the same lane,
+/// never written down, and answered whole.
+pub fn beginFileThumbnail(self: *Runtime, completion_id: u64, target: FileTarget) FilePreviewAdmission {
+    var scratch: [file_target.max_path_bytes]u8 = undefined;
+    const location = resolveFileTarget(self, target, &scratch) catch |err|
+        return .{ .immediate = filePreviewAuthorityState(err) };
+    return queueFilePreview(self, completion_id, .thumbnail, .{ .file = target }, location);
+}
+
 pub fn beginDirectory(self: *Runtime, completion_id: u64, target: FileTarget.Workspace) FilePreviewAdmission {
     const location = resolveDirectory(self, target) catch |err|
         return .{ .immediate = filePreviewAuthorityState(err) };
@@ -935,12 +946,14 @@ pub fn taskAttachmentOriginalAuthority(self: *Runtime, task_id: u64) FilePreview
     return if (self.task_runtime.mediaReadable(task_id)) .ready else .missing;
 }
 
-/// Derived pixels for one chip, answered on the main thread: no decode, no
-/// original-image slot, and the bytes leave inside a single response. A
-/// draft chip is served from memory; a Task-owned chip is one bounded read
-/// of the small derivative staging already encoded for it, which is why the
-/// caller lends the buffer that read lands in -- the result borrows it for
-/// exactly as long as it borrows a draft's own bytes.
+/// Derived pixels for one attachment chip, answered on the main thread: no
+/// decode, no original-image slot, and the bytes leave inside a single
+/// response. A draft chip is served from memory; a Task-owned chip is one
+/// bounded read of the small derivative staging already encoded for it,
+/// which is why the caller lends the buffer that read lands in -- the result
+/// borrows it for exactly as long as it borrows a draft's own bytes. A
+/// Workspace file's thumbnail is derived on the lane instead
+/// (`beginFileThumbnail`).
 pub fn mediaThumbnail(self: *Runtime, target: MediaTarget, scratch: []u8) MediaThumbnailResult {
     std.debug.assert(scratch.len >= max_attachment_thumbnail_bytes);
     if (target == .draft_attachment and !attachmentReferenceCurrent(self, target.draft_attachment)) return .{ .unavailable = .restricted };
@@ -1079,6 +1092,26 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             self.preview_lane.release(taken);
             continue;
         }
+        if (raw.mode == .thumbnail) {
+            // The bytes are derived pixels, re-encoded: no container metadata
+            // of the original comes with them, so the delivered bytes are what
+            // the scan protects, in one pass.
+            var thumbnail: ?runtime_module.MediaThumbnail = null;
+            if (state == .ready) {
+                const derived = raw.derived.?;
+                if (self.projection_security_epoch == 0) state = .failed else if (self.containsKnownCredential(raw.content)) state = .restricted else thumbnail = .{
+                    .bytes = raw.content,
+                    .width = derived.size.width,
+                    .height = derived.size.height,
+                    .media_type = derived.format.mediaType(),
+                    .security_epoch = self.projection_security_epoch,
+                    .source = derived.source,
+                };
+            }
+            sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = state, .content = "", .thumbnail = thumbnail, .truncated = false, .redacted = false });
+            self.preview_lane.release(taken);
+            continue;
+        }
         if (raw.subject == .directory) {
             var safe_entries: [file_preview.max_directory_entries]DirectoryEntry = undefined;
             var count: usize = 0;
@@ -1200,7 +1233,12 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             .media_type = "video/mp4",
             .security_epoch = image.security_epoch,
         };
-        if (raw.image_info) |info| {
+        if (raw.derived) |derived| {
+            media.media_type = derived.format.mediaType();
+            media.width = derived.size.width;
+            media.height = derived.size.height;
+            media.original = derived.source;
+        } else if (raw.image_info) |info| {
             media.media_type = info.format.mediaType();
             media.width = info.size.width;
             media.height = info.size.height;
