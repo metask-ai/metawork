@@ -20,6 +20,18 @@ const mcp_types = @import("metawork_product_mcp");
 const test_task_id: u64 = 1;
 const test_binding_epoch: u64 = 1;
 
+/// Budget for a healthy stdio fixture in cases that test negotiation, catalogs
+/// or the Product chain, not budgets. The stdio transport starts the server
+/// when AgentCore opens the connection and the first request is timed from
+/// there, so the whole process start falls inside this budget. That start is
+/// set by the machine, not by MetaWork: node answers well within a second on
+/// an idle machine, but has taken over 2 s, and npx over 20 s, with every CPU
+/// busy. These cases therefore end on the server's own answer. A server that
+/// never answers is still bounded: by `--test-timeout`, and in the Product
+/// chain first by the Host's management ceiling. Cases about budgets keep
+/// their own short values.
+const untimed_stdio_handshake_ms: u32 = std.math.maxInt(u32);
+
 const Fixture = struct {
     transport_owner: agent.McpTransportOwner = undefined,
     bound: bool = false,
@@ -510,6 +522,16 @@ fn runCatalogInterop(
     protocol_version: []const u8,
     framing: []const u8,
 ) !void {
+    try runCatalogInteropStartingAfter(negotiation, protocol_version, framing, "0");
+}
+
+/// The fixture waits `startup_delay_ms` before it reads its first request.
+fn runCatalogInteropStartingAfter(
+    negotiation: agent.McpNegotiationPolicy,
+    protocol_version: []const u8,
+    framing: []const u8,
+    startup_delay_ms: []const u8,
+) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_storage: [std.fs.max_path_bytes]u8 = undefined;
@@ -529,6 +551,8 @@ fn runCatalogInterop(
         trace_path,
         "--framing",
         framing,
+        "--startup-delay-ms",
+        startup_delay_ms,
     };
     var fixture = try Fixture.init();
     try fixture.bind(&arguments);
@@ -540,7 +564,7 @@ fn runCatalogInterop(
         .namespace = "fixture",
         .client_name = "MetaWork",
         .client_version = "test",
-        .timeout_ms = 2000,
+        .timeout_ms = untimed_stdio_handshake_ms,
         .configuration_fingerprint = [_]u8{1} ** 32,
         .negotiation = negotiation,
         .allowed_tools = &.{"echo"},
@@ -570,14 +594,17 @@ fn runCatalogInterop(
             "server state={s} configured={d} selected={d} issues={d}\n",
             .{ @tagName(health.state), health.configured_tool_count, health.selected_tool_count, health.issue_count },
         );
-        const trace = try tmp.dir.readFileAlloc(
+        // A server that never read a request leaves no trace; say so and let
+        // the state assertion below report the failure.
+        if (tmp.dir.readFileAlloc(
             std.testing.io,
             "trace.jsonl",
             std.testing.allocator,
             .limited(1024 * 1024),
-        );
-        defer std.testing.allocator.free(trace);
-        std.debug.print("MCP fixture trace:\n{s}\n", .{trace});
+        )) |trace| {
+            defer std.testing.allocator.free(trace);
+            std.debug.print("MCP fixture trace:\n{s}\n", .{trace});
+        } else |err| std.debug.print("MCP fixture trace: {s}\n", .{@errorName(err)});
     }
     try std.testing.expectEqual(agent.McpActivationState.ready, activation.state());
     try std.testing.expectEqual(@as(usize, 1), activation.catalogServers().len);
@@ -604,6 +631,12 @@ fn runCatalogInterop(
 
 test "canonical AgentCore negotiates the 2026-07-28 stdio fixture" {
     try runCatalogInterop(.modern_only, "2026-07-28", "json");
+}
+
+test "canonical AgentCore negotiates with a stdio fixture that takes three seconds to start" {
+    // Stands in for a process start slowed by a busy machine. Negotiation
+    // cases must end on the server's answer, not on how long it took to start.
+    try runCatalogInteropStartingAfter(.modern_only, "2026-07-28", "json", "3000");
 }
 
 test "canonical MCP uses bare npx and Windows command shims with an offline local package" {
@@ -657,7 +690,7 @@ test "canonical MCP uses bare npx and Windows command shims with an offline loca
     for (commands) |command| {
         const arguments = [_][]const u8{ command, "--offline", "--yes", "--userconfig", npmrc, "--globalconfig", global_npmrc, "--cache", cache, "--package", package, "metawork-mcp-process-fixture", "--protocol", "2026-07-28", "--trace", trace };
         var owner = try mcp_platform.createStdioTransportOwner(std.testing.io, std.testing.allocator, &arguments, .inherit, &environment);
-        var input = try agent.McpRuntimeInput.init(std.testing.allocator, 1, &.{.{ .id = "npx-fixture", .transport_owner = &owner, .transport = .stdio, .namespace = "fixture", .client_name = "MetaWork", .client_version = "test", .timeout_ms = 20000, .configuration_fingerprint = @splat(1), .negotiation = .modern_only, .allowed_tools = &.{"echo"} }});
+        var input = try agent.McpRuntimeInput.init(std.testing.allocator, 1, &.{.{ .id = "npx-fixture", .transport_owner = &owner, .transport = .stdio, .namespace = "fixture", .client_name = "MetaWork", .client_version = "test", .timeout_ms = untimed_stdio_handshake_ms, .configuration_fingerprint = @splat(1), .negotiation = .modern_only, .allowed_tools = &.{"echo"} }});
         defer input.deinit();
         const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1, .mcp_input = &input });
         defer {
@@ -4816,7 +4849,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         if (transport == .stdio) (try initial_control.createMcpStdioServer(0, .{
             .display_name = "Deterministic STDIO",
             .negotiation = "automatic",
-            .timeout_ms = 2000,
+            .timeout_ms = untimed_stdio_handshake_ms,
             .command = options.node_path,
             .arguments = if (static_auth) &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--require-env" } else &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--ttl-ms", "2000" },
             .auth_mode = if (static_auth) .static else .none,
@@ -5345,7 +5378,9 @@ test "canonical AgentCore contains an invalid real-server catalog" {
         .namespace = "invalid",
         .client_name = "MetaWork",
         .client_version = "test",
-        .timeout_ms = 2000,
+        // Without a deadline, `unavailable` below can only come from the
+        // invalid catalog, never from a start that outlasted the budget.
+        .timeout_ms = untimed_stdio_handshake_ms,
         .configuration_fingerprint = [_]u8{1} ** 32,
         .negotiation = .modern_only,
     }});
