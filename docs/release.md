@@ -2,10 +2,22 @@
 
 ## 从版本提交到正式产物
 
-1. 更新 `app.zon` 中的产品版本及各包的版本镜像，在 `CHANGELOG.md` 写入该版本的发布说明。通过 PR 将 `chore: release` 提交合入 `main`。
+1. 更新 `app.zon` 中的产品版本及各包的版本镜像，在 `CHANGELOG.md` 写入该版本的发布说明（写法见 [CHANGELOG 写法](#changelog-写法)）。通过 PR 将 `chore: release` 提交合入 `main`。
 2. 在合入的确切提交上推送 `v<major>.<minor>.<patch>` 标签。[Release workflow](../.github/workflows/release.yml) 核对标签属于 `main` 的历史、版本与 `app.zon` 一致，并从 CHANGELOG 对应版本段创建或更新 Release 草稿。
 3. 草稿作业通过后，CI 从该标签为 Windows 和 macOS 的 x64、ARM64 分别运行打包脚本。Windows 验证未签名安装器，macOS 验证 ad hoc 签名的 `.app`。正式分发使用**同一标签的提交**和对应 target 的锁定 AgentCore bundle，在持有签名身份的机器上按[Windows 分发](windows-distribution.md)生成并验证签名安装器，按[macOS 分发](macos-distribution.md)签名、公证并验证 DMG。
 4. 将两份 macOS DMG、两份 Windows NSIS EXE 和打包同时产出的四份更新 ZIP 上传到本版本的下载目录，逐一读回验证；再在发布机上运行 `node scripts/sign-update.mjs release <版本>` 一次签出四份 feed（见[更新包与签名 feed](#更新包与签名-feed)），最后上传。在同一发布窗口公开 GitHub Release、更新浏览器清单，并从公开的 `manifest.json` 核对四个下载地址。GitHub Release 只刊载版本说明，安装包由下载主机分发。已发布版本的修正使用新的 patch 版本和标签。
+
+### CHANGELOG 写法
+
+读者是使用 MetaWork 的人和团队成员。GitHub Release 的正文直接取 CHANGELOG 里对应版本的那一节。
+
+- 按 Keep a Changelog 分组：Added、Changed、Fixed。
+- 每条一句，写清改了什么、对使用者有什么影响；确实需要时补一句，一条不超过两行。同一主题的几项改动合成一条。
+- 不写实现细节：时长和阈值这类数值参数、快捷键、退出码、文件路径、内部接口名和 ABI 版本号、测试和验收过程。
+- 依赖升级（AgentCore、Native SDK 等）只写它带来的可见变化，没有可见变化的不写。
+- 只和开发或发布有关的变化（构建工具版本、签名配置、CI）一句带过，或者不写。
+
+参考写法是 [CHANGELOG](../CHANGELOG.md) 的 0.3.9 那一节：一条一行，只说改了什么、带来什么影响。
 
 ## 浏览器下载清单
 
