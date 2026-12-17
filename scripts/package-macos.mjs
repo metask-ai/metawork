@@ -12,10 +12,9 @@ import {
   readlinkSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 import {
   parseNativePackageMetadata,
@@ -27,7 +26,7 @@ import {
   requireUpdateTestKey,
   trustedUpdateKeys,
   updateTestArtifactName,
-  withUpdateTestKey,
+  withPackageManifest,
 } from "./update-config.mjs";
 import { preflightMacosIcon } from "./macos-icon-preflight.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
@@ -38,11 +37,7 @@ import {
 } from "./macos-executable-integrity.mjs";
 import { stageAgentCoreRuntimeAssets } from "./agentcore-runtime-assets.mjs";
 import { verifyOfficeSkill } from "./office-skill-assets.mjs";
-
-const repositoryRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "..",
-);
+import { nativeCli, repositoryRoot } from "./build.mjs";
 
 export { parseNativePackageMetadata, parseNativeProductIdentity };
 
@@ -81,14 +76,6 @@ const layoutVerifier = path.join(
   "packaging/macos/verify_layout.py",
 );
 const notarizationProfile = "metawork-notary";
-const nativeDispatcher = path.join(
-  repositoryRoot,
-  "node_modules",
-  "@native-sdk",
-  "cli",
-  "bin",
-  "native.js",
-);
 
 function distributionSigningKeychainPath() {
   const keychainPath = path.join(
@@ -106,10 +93,6 @@ function distributionSigningKeychainPath() {
 function combinedOutput(result) {
   return `${result.stdout ?? ""}${result.stderr ?? ""}`;
 }
-
-// The manifest an acceptance build packages from, written beside app.zon
-// for the packager and removed after it (ignored by git).
-export const updateTestManifestName = ".app-updatetest.zon";
 
 export function macosDistributionForAgentCoreTarget(
   targetId,
@@ -409,8 +392,8 @@ export function verifyDeveloperIdSignature(
 }
 
 function runNative(args) {
-  requireTarget(nativeDispatcher);
-  run(process.execPath, [nativeDispatcher, ...args]);
+  requireTarget(nativeCli);
+  run(process.execPath, [nativeCli, ...args]);
 }
 
 function runNode(script, args = []) {
@@ -911,28 +894,13 @@ async function packageArchitecture(distribution, bundle, identity) {
   const sdkDmg = path.join(packageDir, distribution.sdkDiskImageName);
   rmSync(packagedAppPath, { recursive: true, force: true });
   rmSync(sdkDmg, { force: true });
-  const testManifest = path.join(repositoryRoot, updateTestManifestName);
-  rmSync(testManifest, { force: true });
-  if (distribution.updateTestKey !== null)
-    writeFileSync(
-      testManifest,
-      withUpdateTestKey(
-        readFileSync(path.join(repositoryRoot, "app.zon"), "utf8"),
-        distribution.updateTestKey,
-      ),
-    );
-  try {
-    runNative(
-      nativePackageArgs(
-        identity,
-        distribution.updateTestKey === null
-          ? "app.zon"
-          : updateTestManifestName,
-      ),
-    );
-  } finally {
-    rmSync(testManifest, { force: true });
-  }
+  // The packager runs in the repository root, beside the manifest.
+  await withPackageManifest(
+    repositoryRoot,
+    distribution.updateTestKey,
+    (manifest) =>
+      runNative(nativePackageArgs(identity, path.basename(manifest))),
+  );
 
   const failures = [];
   function check(label, verify) {

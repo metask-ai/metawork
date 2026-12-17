@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import {
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -9,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   packagedUpdateArchive,
   windowsUpdateTarget,
@@ -21,9 +24,11 @@ import {
   requireUpdateTestKey,
   trustedUpdateKeys,
   updateTestArtifactName,
+  updateTestManifestName,
   updatesBlock,
   updatesCloseLine,
   updatesOpenLine,
+  withPackageManifest,
   withUpdateTestKey,
 } from "./update-config.mjs";
 
@@ -153,6 +158,37 @@ test("every Windows package's update archive is checked, by one script", () => {
     rmSync(archive);
     writeFileSync(archive.replace(/\.zip$/u, "-updatetest.zip"), "");
     assert.throws(() => packagedUpdateArchive("x64", context, root));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an acceptance build packages from a derived manifest that is always removed", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "metawork-package-manifest-"));
+  try {
+    copyFileSync(
+      fileURLToPath(new URL("../app.zon", import.meta.url)),
+      path.join(root, "app.zon"),
+    );
+    const derived = path.join(root, updateTestManifestName);
+    assert.equal(
+      await withPackageManifest(root, null, (manifest) => manifest),
+      path.join(root, "app.zon"),
+    );
+    const key = Buffer.alloc(32, 9).toString("base64");
+    const seen = await withPackageManifest(root, key, (manifest) => {
+      assert.equal(manifest, derived);
+      return parseUpdateConfig(readFileSync(manifest, "utf8")).publicKey;
+    });
+    assert.equal(seen, key);
+    assert.equal(existsSync(derived), false);
+    await assert.rejects(
+      withPackageManifest(root, key, async () => {
+        throw new Error("packaging failed");
+      }),
+      /packaging failed/u,
+    );
+    assert.equal(existsSync(derived), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 // The `.updates` block of app.zon, which the Native SDK updater reads. One
@@ -147,6 +147,32 @@ export function withUpdateTestKey(manifest, key) {
     result = result.replace(pattern, (_, cr) => `${line}${cr}`);
   }
   return result;
+}
+
+// The manifest an acceptance build packages from, written beside app.zon
+// (the SDK resolves a manifest's paths from its folder) and removed after
+// the packager ran (ignored by git).
+export const updateTestManifestName = ".app-updatetest.zon";
+
+/**
+ * Runs `pack` with the manifest the packager reads: app.zon, or for an
+ * acceptance build (`key`) app.zon trusting `key` alone, written as
+ * `updateTestManifestName` and removed afterwards, whatever `pack` does.
+ */
+export async function withPackageManifest(repositoryRoot, key, pack) {
+  const derived = path.join(repositoryRoot, updateTestManifestName);
+  rmSync(derived, { force: true });
+  const manifest = path.join(repositoryRoot, "app.zon");
+  if (key === null) return pack(manifest);
+  writeFileSync(
+    derived,
+    withUpdateTestKey(readFileSync(manifest, "utf8"), key),
+  );
+  try {
+    return await pack(derived);
+  } finally {
+    rmSync(derived, { force: true });
+  }
 }
 
 /** The release ZIP's name and download URL for a target and version. */

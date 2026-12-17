@@ -8,7 +8,6 @@ import {
   rmSync,
   statSync,
   renameSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -22,7 +21,7 @@ import {
   requireUpdateTestKey,
   trustedUpdateKeys,
   updateTestArtifactName,
-  withUpdateTestKey,
+  withPackageManifest,
 } from "./update-config.mjs";
 import { runChild } from "./run-child-process.mjs";
 import { verifyNativeAutomationIsolation } from "./verify-native-automation-isolation.mjs";
@@ -127,9 +126,6 @@ export function windowsDistributionForArchitecture(
   });
 }
 export const defaultWindowsTimestampUrl = "http://time.certum.pl";
-// The manifest an acceptance build packages from, written beside app.zon
-// for the packager and removed after it (ignored by git).
-export const updateTestManifestName = ".app-updatetest.zon";
 
 export function parseWindowsPackageArguments(arguments_) {
   let architecture = "x64";
@@ -610,26 +606,14 @@ async function packageWindows() {
   const bin = path.join(distribution.runtimeStagePath, "bin");
   await stageAgentCoreRuntimeAssets(bundle, bin);
 
-  const testManifestPath = path.join(repositoryRoot, updateTestManifestName);
-  rmSync(testManifestPath, { force: true });
-  if (updateTestKey !== null)
-    writeFileSync(
-      testManifestPath,
-      withUpdateTestKey(
-        readFileSync(path.join(repositoryRoot, "app.zon"), "utf8"),
-        updateTestKey,
-      ),
-    );
-  try {
-    await buildWindowsInstaller(repositoryRoot, {
+  await withPackageManifest(repositoryRoot, updateTestKey, (manifestPath) =>
+    buildWindowsInstaller(repositoryRoot, {
       signing: options.signing,
       runtimeStagePath: distribution.runtimeStagePath,
       releaseExecutablePath,
-      ...(updateTestKey === null ? {} : { manifestPath: testManifestPath }),
-    });
-  } finally {
-    rmSync(testManifestPath, { force: true });
-  }
+      manifestPath,
+    }),
+  );
   verifyWindowsRuntimeStage(distribution.runtimeStagePath, distribution);
   verifyWindowsUpdateKeys(
     distribution.runtimeStagePath,

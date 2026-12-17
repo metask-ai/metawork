@@ -20,6 +20,7 @@ import { homedir, tmpdir } from "node:os";
 import { inflateRawSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { nativeCli } from "./build.mjs";
 import { readNativePackageManifest } from "./package-metadata.mjs";
 import {
   isUpdateTestArtifact,
@@ -47,7 +48,6 @@ import {
 // prints or logs the key, and a signing error never names its path.
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const nativeCli = path.join(root, "node_modules/@native-sdk/cli/bin/native.js");
 
 /** Where the release machine keeps the path of the primary key's seed. */
 export const signingKeyVariable = "METAWORK_UPDATE_SIGNING_KEY";
