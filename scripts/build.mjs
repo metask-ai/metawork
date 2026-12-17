@@ -47,29 +47,25 @@ export async function buildFrontend(
 }
 
 /**
- * The Native SDK build arguments. The installed distribution is the only
- * build with official update checks, and it is the release identity; every
+ * The Native SDK build arguments. The installed distribution is the release
+ * artifact, the only build with official update checks (build.zig); every
  * other build is development or automation.
  */
 export function nativeBuildArguments({
   optimize,
   target,
   automation = false,
-  automaticUpdateCheck = false,
+  distribution = false,
   updateTestKey = null,
   installPrefix,
   frontendDir,
 } = {}) {
   if (!target) throw new Error("Native build requires a verified target");
-  if (automation && automaticUpdateCheck)
-    throw new Error(
-      "automation artifacts must not enable official update checks",
-    );
-  if (updateTestKey !== null && !automaticUpdateCheck)
-    throw new Error("an update test key needs official update checks");
+  if (automation && distribution)
+    throw new Error("an automation artifact is never the distribution");
   const artifact = automation
     ? "automation"
-    : automaticUpdateCheck
+    : distribution
       ? "release"
       : "development";
   const args = [
@@ -82,7 +78,6 @@ export function nativeBuildArguments({
     `-Dartifact=${artifact}`,
   ];
   if (automation) args.push("-Dautomation=true");
-  if (automaticUpdateCheck) args.push("-Dautomatic-update-check=true");
   if (updateTestKey !== null) args.push(`-Dupdate-test-key=${updateTestKey}`);
   if (installPrefix) args.push(`-Dinstall-prefix=${installPrefix}`);
   if (frontendDir) args.push(`-Dfrontend-dist=${frontendDir}`);
@@ -95,7 +90,7 @@ export async function buildNative(
     optimize,
     target,
     automation = false,
-    automaticUpdateCheck = false,
+    distribution = false,
     updateTestKey = null,
     installPrefix,
     frontendDir,
@@ -106,7 +101,7 @@ export async function buildNative(
     optimize,
     target,
     automation,
-    automaticUpdateCheck,
+    distribution,
     updateTestKey,
     installPrefix,
     frontendDir,
@@ -139,38 +134,42 @@ export async function buildAutomationDebugArtifact(
 const isMain =
   process.argv[1] !== undefined &&
   pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+/**
+ * `release --distribution` builds the installed distribution (the release
+ * artifact); a plain `release` is an optimized development build. A test key
+ * is only for the distribution, which build.zig enforces.
+ */
 export function parseBuildArguments(args) {
   const [mode, ...rest] = args;
-  const automaticUpdateCheck = rest.includes("--automatic-update-check");
+  const distribution = rest.includes("--distribution");
   const keyPrefix = "--update-test-key=";
   const keys = rest.filter((value) => value.startsWith(keyPrefix));
   const targets = rest.filter(
-    (value) =>
-      value !== "--automatic-update-check" && !value.startsWith(keyPrefix),
+    (value) => value !== "--distribution" && !value.startsWith(keyPrefix),
   );
   if (
     (mode !== "debug" && mode !== "release") ||
     targets.length > 1 ||
     targets.some((value) => value.startsWith("--")) ||
-    rest.filter((value) => value === "--automatic-update-check").length > 1 ||
-    (automaticUpdateCheck && mode !== "release") ||
-    keys.length > 1 ||
-    (keys.length === 1 && !automaticUpdateCheck)
+    rest.filter((value) => value === "--distribution").length > 1 ||
+    (distribution && mode !== "release") ||
+    keys.length > 1
   )
     throw new Error(
-      "usage: node scripts/build.mjs debug|release [agentcore-target-id] [--automatic-update-check [--update-test-key=<base64 key>]]",
+      "usage: node scripts/build.mjs debug|release [agentcore-target-id] [--distribution [--update-test-key=<base64 key>]]",
     );
   return {
     mode,
     targetId: targets[0],
-    automaticUpdateCheck,
+    distribution,
     updateTestKey: keys.length ? keys[0].slice(keyPrefix.length) : null,
   };
 }
 
 if (isMain) {
-  const { mode, targetId, automaticUpdateCheck, updateTestKey } =
-    parseBuildArguments(process.argv.slice(2));
+  const { mode, targetId, distribution, updateTestKey } = parseBuildArguments(
+    process.argv.slice(2),
+  );
 
   const bundle = await resolveAgentCorePackage(
     repositoryRoot,
@@ -186,7 +185,7 @@ if (isMain) {
     await buildNative(repositoryRoot, {
       optimize: "ReleaseSafe",
       target: bundle.target,
-      automaticUpdateCheck,
+      distribution,
       updateTestKey,
     });
     await verifyNativeAutomationIsolation();

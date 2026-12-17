@@ -580,7 +580,6 @@ async function packageWindows() {
       "-Doptimize=ReleaseSafe",
       // The installed distribution is the release identity.
       "-Dartifact=release",
-      "-Dautomatic-update-check=true",
       ...(updateTestKey === null ? [] : [`-Dupdate-test-key=${updateTestKey}`]),
       "--prefix",
       distribution.releaseBuildPath,

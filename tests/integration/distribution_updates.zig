@@ -2,13 +2,12 @@ const std = @import("std");
 const identity = @import("app_identity");
 const manifest = @import("runner_manifest");
 
-// Run with -Dartifact=release -Dautomatic-update-check=true: the release build
-// that opts into official checks is the only one whose runner configures the
-// Native SDK updater, from app.zon's `.updates`. Every other build's runner
-// reads app.zon without it (build.zig), so none of them reaches the feed.
+// Run with -Dartifact=release: the release build is the only one whose runner
+// configures the Native SDK updater, from app.zon's `.updates`. Every other
+// build's runner reads app.zon without it (build.zig), so none of them
+// reaches the feed.
 test "the release build hands updates to the Native SDK updater" {
     try std.testing.expectEqual(.distribution, identity.build_kind);
-    try std.testing.expect(identity.automatic_update_checks);
     try std.testing.expect(identity.sdk_updates);
     try std.testing.expectEqualStrings("app", manifest.updates.mode);
     try std.testing.expect(manifest.updates.check_on_start);

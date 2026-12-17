@@ -94,7 +94,7 @@ native update keygen --private-key <备用钥 B 的保管路径>
 
 ### 与生产 feed 隔离
 
-开了正式检查的正式版构建一启动就请求生产 feed。CI 和人工验证启动这类构建时，都先把 SDK 的 `NATIVE_SDK_UPDATES_FEED_URL` 指向 loopback：
+正式版构建一启动就请求生产 feed。CI 和人工验证启动这类构建时，都先把 SDK 的 `NATIVE_SDK_UPDATES_FEED_URL` 指向 loopback：
 
 ```
 NATIVE_SDK_UPDATES_FEED_URL=http://127.0.0.1:9/{channel}/{target}/native-update.json

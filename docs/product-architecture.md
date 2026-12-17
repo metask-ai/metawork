@@ -556,7 +556,7 @@ Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 co
 
 ### 2.8 应用内更新
 
-更新由 Native SDK 负责，Product 没有 Update aggregate。检查、下载、验签、暂存、换版和重启都在 SDK 的更新引擎里完成：feed 地址、信任的公钥和渠道来自 `app.zon` 的 `.updates`，只有开了正式检查的正式版构建的 runner 拿到这一块，其他构建看不到它，引擎报告未配置。引擎在 runner 配置时发起启动检查，此外不做周期检查。
+更新由 Native SDK 负责，Product 没有 Update aggregate。检查、下载、验签、暂存、换版和重启都在 SDK 的更新引擎里完成：feed 地址、信任的公钥和渠道来自 `app.zon` 的 `.updates`，只有正式版构建的 runner 拿到这一块，其他构建看不到它，引擎报告未配置。引擎在 runner 配置时发起启动检查，此外不做周期检查。
 
 MetaWork 只做三件事：
 

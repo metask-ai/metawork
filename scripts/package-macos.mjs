@@ -831,7 +831,7 @@ async function packageArchitecture(distribution, bundle, identity) {
   runNode("scripts/build.mjs", [
     "release",
     distribution.targetId,
-    "--automatic-update-check",
+    "--distribution",
     ...(distribution.updateTestKey === null
       ? []
       : [`--update-test-key=${distribution.updateTestKey}`]),

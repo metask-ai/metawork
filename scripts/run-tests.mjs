@@ -52,7 +52,6 @@ export async function runNativeTests(root, bundle) {
       "test-distribution-updates",
       `-Dtarget=${bundle.target}`,
       "-Dartifact=release",
-      "-Dautomatic-update-check=true",
     ],
     { cwd: root, label: "Distribution update checks", timeoutMs: null },
   );

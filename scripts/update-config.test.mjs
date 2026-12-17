@@ -54,10 +54,10 @@ test("build.zig strips .updates by the same lines the scripts read it by", () =>
   const build = read("build.zig");
   assert.ok(build.includes(`"\\n${updatesOpenLine}"`));
   assert.ok(build.includes(`"\\n${updatesCloseLine}"`));
-  // Only the released build that opts into official checks keeps it.
+  // Only the release build keeps it.
   assert.match(
     build,
-    /if \(!\(distribution and automatic_update_checks\)\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/u,
+    /if \(!distribution\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/u,
   );
 });
 
@@ -252,7 +252,7 @@ test("an acceptance build trusts one test key, never one app.zon trusts, and nam
   );
 
   // build.zig replaces the same two lines for the runner, and only for the
-  // release build that opts into official checks.
+  // release build.
   const build = read("build.zig");
   assert.ok(build.includes('"\\n        .public_key = \\""'));
   assert.ok(build.includes('"\\n        .public_keys = .{},"'));
@@ -262,7 +262,7 @@ test("an acceptance build trusts one test key, never one app.zon trusts, and nam
   );
   assert.match(
     build,
-    /if \(!\(distribution and automatic_update_checks\)\)\s*@panic\("-Dupdate-test-key needs/u,
+    /if \(!distribution\) @panic\("-Dupdate-test-key needs -Dartifact=release"\)/u,
   );
 });
 

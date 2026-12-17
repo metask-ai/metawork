@@ -93,7 +93,7 @@ signed path 使用 `/sha1` 在默认的当前用户个人证书库中精确选�
 
 该入口只调用现有 Windows certificate provider，不安装、升级、登录或修改 SimplySign，不导入导出证书，也不改变 CSP/KSP、证书库或 PIN 设置。是否弹出 SimplySign 授权由现有 provider 和证书策略决定。
 
-打包入口开启 automatic-update-check。已安装的 0.3.9 及以后版本经 SDK 更新 feed 取得更新 ZIP；下载清单只为 0.3.x 客户端交付新的 NSIS 包。见[发布流程](release.md)。
+打包入口构建的是正式版（`-Dartifact=release`），正式版本身就开启更新检查。已安装的 0.3.9 及以后版本经 SDK 更新 feed 取得更新 ZIP；下载清单只为 0.3.x 客户端交付新的 NSIS 包。见[发布流程](release.md)。
 
 ## Office Skill
 
