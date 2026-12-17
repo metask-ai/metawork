@@ -229,8 +229,7 @@ jobs:
       )
     name: Unsigned package (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
-    # Twice the 10 minutes the Windows installer measures on this image. The
-    # release job allows 45 because it also signs and notarizes.
+    # Twice the 10 minutes the Windows installer measures on this image.
     timeout-minutes: 30
     strategy:
       fail-fast: false

@@ -352,7 +352,7 @@ type UpdateHost = Pick<BridgeClient, "updates">;
  * updater), the action in flight, and the last action the SDK refused.
  *
  * One instance, held by the app layer. It also starts the background
- * download (plan §2.1): a release that becomes available is downloaded
+ * download: a release that becomes available is downloaded
  * right away, except on a macOS install that needs administrator approval
  * (its status carries `authorization`), where the person starts it, and
  * except a version the person cancelled in this run. A failed download is

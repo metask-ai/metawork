@@ -2,13 +2,15 @@
 
 > 状态：Windows 主包、内置 Office Skill、Authenticode 与发布验证的 source of truth
 
-`npm run package:windows` 是 Windows 安装 artifact 的正式工程入口，默认选择 x64；`npm run package:windows -- arm64` 选择 ARM64。每次调用只输出所选架构的一个版本化安装器：
+`npm run package:windows` 是 Windows 安装 artifact 的正式工程入口，默认选择 x64；`npm run package:windows -- arm64` 选择 ARM64。每次调用输出所选架构的一个版本化安装器和同一安装镜像的更新 ZIP：
 
 Windows development baseline 与平台证据见[验证规范](validation.md)；本文不定义 development bringup。
 
 ```text
 zig-out/package/metawork-<version>-windows-x64.exe
+zig-out/package/metawork-<version>-windows-x64.zip
 zig-out/package/metawork-<version>-windows-arm64.exe
+zig-out/package/metawork-<version>-windows-arm64.zip
 ```
 
 安装器按当前用户安装到 `%LOCALAPPDATA%\Programs\MetaWork`，不请求管理员权限；它注册开始菜单入口和卸载程序，并提供默认不勾选的桌面快捷方式。卸载项以安装器的 `app_id`（即 `app.zon` 的 id）命名。发布者是 `app.zon` 的 `.publisher`，值为 `Hangzhou Yuan Renwu Technology Co., Ltd.`：Native SDK 把它写进卸载项的 `Publisher`，以及安装包和 `metawork.exe` 的 CompanyName。它和代码签名证书上的组织名逐字一致，用户在「应用」列表里看到的发布者才和 UAC、SmartScreen、文件属性里显示的对得上。`packaging/windows/migration.nsh` 的 `MW_PUBLISHER` 是同一个值，身份退役用它核对旧卸载程序的签名；换证书时两处一起改，打包测试钉住两者相同。注册表路径 `HKCU\Software\Metask` 是品牌名，不是发布者，不随证书变。安装后运行的是 Native SDK package 中的完整目录，不能把其中的 `metawork.exe` 单独取出分发。
@@ -71,7 +73,7 @@ npm run package:windows -- arm64 --signing none
 
 发布产物前，runtime stage 必须通过主包资源检查，不混入展开的 Office 资源树、Python、Node 或文档库。内置 Skill 在安装目录的 `app\resources\skills`（现在只有 `office\SKILL.md`），runtime stage 检查和 NSIS 实装检查都要求它与源目录 `src/product/skill/builtin` 的文件集合和字节一致（`scripts/office-skill-assets.mjs`）；文件缺失不阻止应用启动。整包体积不设上限，也不记录基线：打包成功日志输出最终安装器的体积与 SHA-256，不与任何历史版本比较。应用自身代码的合理增长可以接受，主包不携带解释器、文档库和展开资源树才是边界，由 [`scripts/main-package-contents.mjs`](../scripts/main-package-contents.mjs) 的主包资源检查强制执行：命中即抛出，不接受任何体积数字替代，也不以单个 executable 或资源压缩量代替整包测量。已发布产物的权威体积在下载主机上，每个文件的 `content-length` 都可直接查询，仓库不维护副本。
 
-跨平台标签、CI 打包、正式产物上传和更新清单发布见[发布流程](release.md)。
+跨平台标签、CI 打包、正式产物上传、更新 feed 与浏览器清单的发布见[发布流程](release.md)。
 
 ## 签名边界
 
@@ -91,7 +93,7 @@ signed path 使用 `/sha1` 在默认的当前用户个人证书库中精确选�
 
 该入口只调用现有 Windows certificate provider，不安装、升级、登录或修改 SimplySign，不导入导出证书，也不改变 CSP/KSP、证书库或 PIN 设置。是否弹出 SimplySign 授权由现有 provider 和证书策略决定。
 
-打包入口开启 automatic-update-check，发布者通过下载清单交付新的 NSIS 包。见[发布流程](release.md)。
+打包入口开启 automatic-update-check。已安装的 0.3.9 及以后版本经 SDK 更新 feed 取得更新 ZIP；下载清单只为 0.3.x 客户端交付新的 NSIS 包。见[发布流程](release.md)。
 
 ## Office Skill
 

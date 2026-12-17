@@ -47,7 +47,7 @@ node scripts/sign-update.mjs release <版本>
 ```
 
 命令只从 `https://downloads.metask-ai.com/metawork/v<版本>/` 的固定地址读回第 1 步上传的四份 ZIP，逐一按 `verify` 的规则核对（文件名不带 `-updatetest`，应用信任的公钥与 `app.zon` 一致），再签出并自验四份 feed，写到 `zig-out/update-feeds/v<版本>/updates/stable/<target>/native-update.json`（`--output` 可换目录，目录必须还不存在）。任何一份失败，整条命令失败，不留半套 feed。归档地址按版本和 target 推出，只用 `app.zon` 声明的渠道，不提供降级；`app.zon` 的版本必须就是 `<版本>`。私钥只由 SDK 签名器读取，命令不打印、不记录它的内容和路径。
-3. **最后**把 `zig-out/update-feeds/v<版本>/updates/stable/` 下的四份 feed 按原目录名上传到 `https://downloads.metask-ai.com/metawork/updates/stable/`，再以客户端请求的地址取回 feed 和 ZIP，逐一核对：`node scripts/sign-update.mjs verify <取回的 ZIP> <target> <取回的 feed>`。下载主机对不存在的路径返回 200 的兜底页，CDN 会缓存它，所以 feed 上传之前任何人都不请求 feed 的地址；第一个打开 SDK 更新的版本必须在它公开之前上传自己的四份 feed。
+3. **最后**把 `zig-out/update-feeds/v<版本>/updates/stable/` 下的四份 feed 按原目录名上传到 `https://downloads.metask-ai.com/metawork/updates/stable/`，再以客户端请求的地址取回 feed 和 ZIP，逐一核对：`node scripts/sign-update.mjs verify <取回的 ZIP> <target> <取回的 feed>`。
 4. 保留本次四份 feed 的副本。撤回坏版本时把上一版的副本原样重新上传；已装上的用户由新的 patch 版本修复，不签降级。下载主机返回 `Cache-Control: public, max-age=300, s-maxage=600`（2026-12-15 实测），撤回或更新后的 feed 最长约 10 分钟才到达全部客户端；读回仍是旧内容时等待或在 CloudBase 刷新该路径。
 
 CI 的 Windows 打包作业用一次性生成的密钥对本次 ZIP 运行 `node scripts/sign-update.mjs check`，确认它能通过 SDK 的签名检查；发布密钥从不进入 CI。
