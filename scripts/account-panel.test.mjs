@@ -543,6 +543,140 @@ test("Account history calendar fills sparse days and keeps complete week columns
   assert.equal(compact.at(-1).date, "2026-09-15");
 });
 
+function usageHistory(totals) {
+  return {
+    availability: "ready",
+    startDate: "2025-09-15",
+    endDate: "2026-09-15",
+    days: Object.entries(totals).map(([date, totalTokens]) => ({
+      date,
+      inputTokens: totalTokens,
+      outputTokens: "0",
+      cacheCreationTokens: "0",
+      cacheReadTokens: "0",
+      totalTokens,
+      actualCostU: "0",
+    })),
+    syncedAt: "1789343000000",
+    errorCode: "none",
+    safeDiagnostic: "",
+  };
+}
+
+function usedDayLevels(calendar) {
+  return Object.fromEntries(
+    calendar
+      .filter((day) => day.totalTokens !== "0")
+      .map((day) => [day.date, day.level]),
+  );
+}
+
+test("Account history levels keep quartiles of the used days", () => {
+  const calendar = buildUsageCalendar(
+    usageHistory({
+      "2025-09-22": "30",
+      "2025-10-20": "80",
+      "2025-11-17": "10",
+      "2025-12-15": "50",
+      "2026-01-12": "70",
+      "2026-02-09": "20",
+      "2026-03-09": "60",
+      "2026-04-06": "40",
+    }),
+    53,
+  );
+  assert.deepEqual(usedDayLevels(calendar), {
+    "2025-09-22": 2,
+    "2025-10-20": 4,
+    "2025-11-17": 1,
+    "2025-12-15": 3,
+    "2026-01-12": 4,
+    "2026-02-09": 1,
+    "2026-03-09": 3,
+    "2026-04-06": 2,
+  });
+  assert.ok(
+    calendar
+      .filter((day) => day.totalTokens === "0")
+      .every((day) => day.level === 0),
+  );
+});
+
+test("Account history gives the heaviest days the deepest level", () => {
+  for (const visibleWeeks of [53, 13]) {
+    assert.deepEqual(
+      usedDayLevels(
+        buildUsageCalendar(usageHistory({ "2026-09-15": "10" }), visibleWeeks),
+      ),
+      { "2026-09-15": 4 },
+    );
+  }
+
+  const equal = buildUsageCalendar(
+    usageHistory({
+      "2026-01-05": "500",
+      "2026-03-02": "500",
+      "2026-07-01": "500",
+      "2026-09-14": "500",
+    }),
+    53,
+  );
+  assert.deepEqual(usedDayLevels(equal), {
+    "2026-01-05": 4,
+    "2026-03-02": 4,
+    "2026-07-01": 4,
+    "2026-09-14": 4,
+  });
+
+  const tied = buildUsageCalendar(
+    usageHistory({
+      "2025-10-06": "100",
+      "2025-12-01": "200",
+      "2026-02-02": "300",
+      "2026-04-06": "900",
+      "2026-06-01": "900",
+      "2026-08-03": "900",
+    }),
+    53,
+  );
+  assert.deepEqual(usedDayLevels(tied), {
+    "2025-10-06": 1,
+    "2025-12-01": 1,
+    "2026-02-02": 2,
+    "2026-04-06": 4,
+    "2026-06-01": 4,
+    "2026-08-03": 4,
+  });
+});
+
+test("Account history levels come from the whole history in every view", () => {
+  const history = usageHistory({
+    "2025-10-06": "1000",
+    "2025-11-03": "2000",
+    "2025-12-01": "3000",
+    "2026-01-05": "4000",
+    "2026-03-02": "5000",
+    "2026-05-04": "6000",
+    "2026-07-01": "10",
+    "2026-08-03": "20",
+    "2026-09-01": "30",
+    "2026-09-15": "7000",
+  });
+  const desktop = buildUsageCalendar(history, 53);
+  const compact = buildUsageCalendar(history, 13);
+  const desktopLevels = new Map(desktop.map((day) => [day.date, day.level]));
+  assert.equal(compact.length, 86);
+  for (const day of compact) {
+    assert.equal(day.level, desktopLevels.get(day.date), day.date);
+  }
+  assert.deepEqual(usedDayLevels(compact), {
+    "2026-07-01": 1,
+    "2026-08-03": 1,
+    "2026-09-01": 1,
+    "2026-09-15": 4,
+  });
+});
+
 test("pre-sync Account usage remains actionable without a legacy balance", () => {
   const markup = renderSettings(readyAccount, readyModels, {
     initialSection: "account",

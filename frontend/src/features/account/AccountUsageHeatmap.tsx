@@ -70,9 +70,13 @@ function intensityLevels(days: HistoryDay[]) {
   const threshold = (fraction: number) =>
     nonzero[Math.floor((nonzero.length - 1) * fraction)]!;
   const thresholds = [threshold(0.25), threshold(0.5), threshold(0.75)];
+  const maximum = nonzero.at(-1)!;
   return days.map((day) => {
     const value = BigInt(day.totalTokens);
     if (value === 0n) return 0;
+    // The heaviest day is the "more" end of the legend even when ties or a
+    // single active day leave every quartile threshold at the maximum.
+    if (value === maximum) return 4;
     if (value <= thresholds[0]!) return 1;
     if (value <= thresholds[1]!) return 2;
     if (value <= thresholds[2]!) return 3;
@@ -85,22 +89,25 @@ export function buildUsageCalendar(history: History, visibleWeeks: number) {
   const byDate = new Map(history.days.map((day) => [day.date, day]));
   const rangeStart = dayNumber(history.startDate);
   const rangeEnd = dayNumber(history.endDate);
+  const days: HistoryDay[] = [];
+  for (let day = rangeStart; day <= rangeEnd; day += 1) {
+    const date = calendarDate(day);
+    days.push(byDate.get(date) ?? emptyDay(date));
+  }
+  // Levels come from the whole history so a day keeps its level in every view.
+  const levels = intensityLevels(days);
   const visibleStart = Math.max(
     rangeStart,
     rangeEnd - mondayRow(history.endDate) - (visibleWeeks - 1) * 7,
   );
-  const days: HistoryDay[] = [];
-  for (let day = visibleStart; day <= rangeEnd; day += 1) {
-    const date = calendarDate(day);
-    days.push(byDate.get(date) ?? emptyDay(date));
-  }
-  const leading = mondayRow(days[0]!.date);
-  const levels = intensityLevels(days);
-  return days.map<CalendarDay>((day, index) => ({
+  const offset = visibleStart - rangeStart;
+  const visible = days.slice(offset);
+  const leading = mondayRow(visible[0]!.date);
+  return visible.map<CalendarDay>((day, index) => ({
     ...day,
     column: Math.floor((leading + index) / 7) + 1,
     row: ((leading + index) % 7) + 1,
-    level: levels[index]!,
+    level: levels[offset + index]!,
   }));
 }
 
