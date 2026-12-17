@@ -25,6 +25,11 @@ export type UpdatePresentation = {
   title: Text | null;
   /** What the state says under its title. */
   body: Text | null;
+  /**
+   * The line naming the installed version, for a surface that does not show
+   * it already (the check dialog; About has a version row).
+   */
+  installed: Text | null;
   /** The small print under it. */
   detail: Text | null;
   /** Whether the SDK is checking: an indeterminate progress indicator. */
@@ -111,6 +116,7 @@ export function presentUpdate(
     title: Text | null,
     {
       body = null,
+      installed = null,
       detail = null,
       action = null,
       website = false,
@@ -118,12 +124,13 @@ export function presentUpdate(
     }: Partial<
       Pick<
         UpdatePresentation,
-        "body" | "detail" | "action" | "website" | "dismiss"
+        "body" | "installed" | "detail" | "action" | "website" | "dismiss"
       >
     > = {},
   ): UpdatePresentation => ({
     title,
     body,
+    installed,
     detail,
     checking: status.state === "checking",
     progress: status.state === "downloading" ? (status.percent ?? 0) : null,
@@ -162,7 +169,7 @@ export function presentUpdate(
       return shown(
         { id: "updates.latest" },
         {
-          body: {
+          installed: {
             id: "updates.latest_detail",
             values: { version: status.installed },
           },
@@ -173,7 +180,7 @@ export function presentUpdate(
       return shown(
         { id: "updates.available", values: { version } },
         {
-          body: {
+          installed: {
             id: "updates.current_version",
             values: { version: status.installed },
           },

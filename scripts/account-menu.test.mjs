@@ -825,6 +825,12 @@ test("the marker follows the SDK state: a new version, its download and a ready 
   await user.click(marker);
   const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
   assert.match(dialog.textContent, /New version v9\.0\.0 is available/u);
+  // The version row names the installed version; the update area does not
+  // repeat it.
+  assert.equal(
+    within(dialog).getByRole("status").textContent,
+    "New version v9.0.0 is available",
+  );
   assert.equal(
     within(dialog).queryByRole("button", { name: "Download from the website" }),
     null,
@@ -1083,7 +1089,10 @@ test("the launch after an update says so until About is opened", async () => {
   assert.equal(marker.textContent, `Updated to v${productVersion}`);
   await user.click(marker);
   const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
-  assert.match(dialog.textContent, /You're up to date/u);
+  assert.equal(
+    within(dialog).getByRole("status").textContent,
+    "You're up to date",
+  );
   // About is not where a check was just made: it still offers one.
   assert.deepEqual(
     within(dialog)

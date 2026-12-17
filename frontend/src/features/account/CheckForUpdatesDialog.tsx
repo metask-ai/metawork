@@ -52,6 +52,7 @@ export function CheckForUpdatesDialog({
                   <UpdateStatusContent
                     view={view}
                     refused={updates.refused}
+                    showInstalled
                     title={
                       <Dialog.Title>
                         {view.title

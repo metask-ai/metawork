@@ -78,6 +78,8 @@ export function AboutMetaWorkDialog({
               <UpdateStatusContent
                 view={view}
                 refused={updates.refused}
+                // The version row above already names the installed version.
+                showInstalled={false}
                 title={
                   view.title && (
                     <p className="update-status-line">

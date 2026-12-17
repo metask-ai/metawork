@@ -168,6 +168,7 @@ test("each state has its own title, text and buttons, and only some states show 
     return {
       title: shown.title?.id ?? null,
       body: shown.body?.id ?? null,
+      installed: shown.installed?.id ?? null,
       detail: shown.detail?.id ?? null,
       buttons: [
         shown.dismiss,
@@ -179,14 +180,17 @@ test("each state has its own title, text and buttons, and only some states show 
   assert.deepEqual(shows(record("checking")), {
     title: "updates.checking",
     body: null,
+    installed: null,
     detail: null,
     buttons: ["common.close"],
   });
   assert.equal(view(record("checking")).checking, true);
-  // Up to date: the version it has, and no second "check for updates".
+  // Up to date: the version it has, and no second "check for updates". The
+  // installed version is a line of its own, which About leaves out.
   assert.deepEqual(view(record("up_to_date")), {
     title: { id: "updates.latest" },
-    body: { id: "updates.latest_detail", values: { version: "0.4.0" } },
+    body: null,
+    installed: { id: "updates.latest_detail", values: { version: "0.4.0" } },
     detail: null,
     checking: false,
     progress: null,
@@ -201,22 +205,25 @@ test("each state has its own title, text and buttons, and only some states show 
   });
   assert.deepEqual(shows(release("available")), {
     title: "updates.available",
-    body: "updates.current_version",
+    body: null,
+    installed: "updates.current_version",
     detail: null,
     buttons: ["updates.later", "updates.download"],
   });
-  assert.deepEqual(view(release("available")).body.values, {
+  assert.deepEqual(view(release("available")).installed.values, {
     version: "0.4.0",
   });
   assert.deepEqual(shows(release("available", "authorization required\n")), {
     title: "updates.available",
-    body: "updates.current_version",
+    body: null,
+    installed: "updates.current_version",
     detail: "updates.available_protected",
     buttons: ["updates.later", "updates.update"],
   });
   assert.deepEqual(shows(release("downloading", "percent 37\n")), {
     title: "updates.downloading",
     body: null,
+    installed: null,
     detail: null,
     buttons: ["updates.cancel"],
   });
@@ -225,6 +232,7 @@ test("each state has its own title, text and buttons, and only some states show 
   assert.deepEqual(shows(release("ready")), {
     title: "updates.ready",
     body: "updates.ready_windows",
+    installed: null,
     detail: null,
     buttons: ["updates.later", "updates.restart_to_install"],
   });
@@ -232,12 +240,14 @@ test("each state has its own title, text and buttons, and only some states show 
   assert.deepEqual(shows(release("ready", "authorization required\n")), {
     title: "updates.ready",
     body: "updates.ready_protected",
+    installed: null,
     detail: "updates.ready_protected_detail",
     buttons: ["updates.later", "updates.restart_and_install"],
   });
   assert.deepEqual(view(release("ready", "authorization pending\n")), {
     title: { id: "updates.ready", values: { version: "0.4.1" } },
     body: { id: "updates.authorizing" },
+    installed: null,
     detail: null,
     checking: false,
     progress: null,
@@ -252,6 +262,7 @@ test("each state has its own title, text and buttons, and only some states show 
   assert.deepEqual(shows(record("error", "error wrong_app\n")), {
     title: "updates.check_failed",
     body: "updates.error_feed",
+    installed: null,
     detail: null,
     buttons: ["updates.website", "updates.retry"],
   });
@@ -262,6 +273,7 @@ test("each state has its own title, text and buttons, and only some states show 
   assert.deepEqual(shows(release("error", "error archive_size\n")), {
     title: "updates.download_failed",
     body: "updates.error_archive",
+    installed: null,
     detail: null,
     buttons: ["updates.website", "updates.retry"],
   });
@@ -272,12 +284,14 @@ test("each state has its own title, text and buttons, and only some states show 
   assert.deepEqual(shows(record("error", "error network\n")), {
     title: "updates.check_failed",
     body: "updates.error_network",
+    installed: null,
     detail: null,
     buttons: ["common.close", "updates.retry"],
   });
   assert.deepEqual(shows(release("error", "error disk\n")), {
     title: "updates.download_failed",
     body: "updates.error_disk",
+    installed: null,
     detail: null,
     buttons: ["common.close", "updates.retry"],
   });
@@ -299,6 +313,7 @@ test("each state has its own title, text and buttons, and only some states show 
       {
         title: "updates.cannot_update",
         body,
+        installed: null,
         detail: null,
         buttons: ["updates.ok", "updates.website"],
       },
@@ -306,6 +321,7 @@ test("each state has its own title, text and buttons, and only some states show 
   assert.deepEqual(shows(record("idle")), {
     title: null,
     body: null,
+    installed: null,
     detail: null,
     buttons: ["common.close"],
   });

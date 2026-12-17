@@ -82,16 +82,19 @@ export function useUpdateRun(updates: Updates) {
  * What the updater's state says: its title (placed by the surface, a
  * dialog title or a status line), text and small print in a live region;
  * a checking indicator; a download's progress, which is not announced; and
- * the line for an action the SDK refused.
+ * the line for an action the SDK refused. `showInstalled` adds the line
+ * naming the installed version, where the surface does not show it.
  */
 export function UpdateStatusContent({
   view,
   title,
   refused,
+  showInstalled,
 }: {
   view: UpdatePresentation;
   title: ReactNode;
   refused: UpdateAction | null;
+  showInstalled: boolean;
 }) {
   const { t } = useI18n();
   return (
@@ -106,6 +109,9 @@ export function UpdateStatusContent({
           </div>
         )}
         {view.body && <p>{t(view.body.id, view.body.values)}</p>}
+        {showInstalled && view.installed && (
+          <p>{t(view.installed.id, view.installed.values)}</p>
+        )}
         {view.detail && <small>{t(view.detail.id, view.detail.values)}</small>}
       </div>
       {view.progress !== null && (
