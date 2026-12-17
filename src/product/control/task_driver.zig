@@ -682,7 +682,7 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
             .quiescent = self.taskRemovalQuiescent(task_id, query.workspace_id),
             .checkpoint_store_available = self.checkpoint_store_health.load(.acquire) != .unavailable,
         },
-        .permission_review_pending = self.taskPermissionReviewPending(task_id),
+        .auxiliary_call_pending = self.taskAuxiliaryCallPending(task_id),
     };
 }
 

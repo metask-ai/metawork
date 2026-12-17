@@ -130,6 +130,7 @@ const control_fields = [_]Field{
     .{ .name = "file_save", .type_name = "?ports.FileSave", .category = .component },
     .{ .name = "pending_file_saves", .type_name = "[2]?runtime.Runtime__struct_#", .category = .lane },
     .{ .name = "permission_jobs", .type_name = "completion.auxiliary.Jobs(permission_job.Work,8)", .category = .lane },
+    .{ .name = "automatic_title_jobs", .type_name = "completion.auxiliary.Jobs(title_job.Work,8)", .category = .lane },
     .{ .name = "mcp", .type_name = "?runtime.Runtime", .category = .facade },
 };
 

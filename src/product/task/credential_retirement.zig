@@ -13,9 +13,10 @@ const Runtime = runtime.Runtime;
 const Leaves = runtime.Leaves;
 
 /// One retired credential of the Task, once nothing can borrow it any more
-/// and no permission review of the Task is in Control's job pool.
+/// and no permission review or automatic title of the Task is in Control's
+/// job lanes.
 pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts) protocol.Step {
-    if (facts.permission_review_pending) return .idle;
+    if (facts.auxiliary_call_pending) return .idle;
     const value = self.retiredCredential(task_id) orelse return .idle;
     const epoch = self.taskBindingEpoch(task_id) orelse return .idle;
     self.retirement_serial += 1;

@@ -3103,16 +3103,11 @@ fn wireAgentCore(
     task_execution.addImport("metawork_agent_contract", agent_contract);
     task_execution.addImport("product_task_checkpoint_record", checkpoint_record);
     task_execution.addImport("product_task_checkpoint_store", checkpoint_store);
-    task_execution.addImport("product_task_execution_binding", owned_task_execution);
     task_execution.addImport("product_task_agent_session", task_agent_session);
     task_execution.addImport("product_task_state", task_state);
     task_execution.addImport("product_task_policy", task_policy);
     task_execution.addImport("product_task_terminal", task_terminal);
     task_execution.addImport("product_task_worker_lease", task_worker_lease);
-    task_execution.addImport(
-        "product_agent_protocol_adapter",
-        product_agent_protocol_adapter,
-    );
     task_runtime.addImport("product_task_execution", task_execution);
     const task_view = b.createModule(.{
         .root_source_file = b.path("src/product/task/view.zig"),

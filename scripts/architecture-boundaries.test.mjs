@@ -1086,7 +1086,8 @@ test("Product maps admitted protocols to Agent at one exhaustive boundary", () =
   const adapter = read(adapterPath);
   const consumers = [
     "src/app/models_coordinator.zig",
-    "src/product/task/execution.zig",
+    // The routes of auxiliary calls: permission reviews and titles.
+    "src/product/control/runtime.zig",
     "src/product/task/recovery_job.zig",
     "src/product/task/create.zig",
   ];
@@ -2978,29 +2979,39 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
   );
 });
 
-test("Control review jobs own their data without holding Task lifecycle leases", () => {
-  // Review jobs run on the auxiliary call lane, which joins a job's thread
-  // before it releases what the job owns.
+test("Control review and title jobs own their data without holding Task lifecycle leases", () => {
+  // Both run on the auxiliary call lane, which joins a job's thread before
+  // it releases what the job owns.
   const lane = read("src/agent/completion/auxiliary.zig");
   assert.match(
     lane,
     /pub fn destroy\(job: \*Job\) void \{[\s\S]*?thread\.join\(\);[\s\S]*?job\.work\.deinit\(\);/,
   );
-  const job = read("src/product/control/permission_job.zig");
-  assert.doesNotMatch(
-    job,
-    /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
-  );
-  assert.match(job, /agent\.auxiliary\.Jobs\(Work, capacity\)/);
-  const task = read("src/product/task/permission.zig");
-  const preparation = task
-    .split("pub const PreparedPermissionReview = struct {")[1]
-    ?.split("pub fn deinit")[0];
-  assert.ok(preparation);
-  assert.doesNotMatch(
-    preparation,
-    /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
-  );
+  for (const path of [
+    "src/product/control/permission_job.zig",
+    "src/product/control/title_job.zig",
+  ]) {
+    const job = read(path);
+    assert.doesNotMatch(
+      job,
+      /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
+    );
+    assert.match(job, /agent\.auxiliary\.Jobs\(Work, capacity\)/);
+  }
+  for (const [path, marker] of [
+    [
+      "src/product/task/permission.zig",
+      "pub const PreparedPermissionReview = struct {",
+    ],
+    ["src/product/task/automatic_title.zig", "pub const Prepared = struct {"],
+  ]) {
+    const preparation = read(path).split(marker)[1]?.split("pub fn deinit")[0];
+    assert.ok(preparation);
+    assert.doesNotMatch(
+      preparation,
+      /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
+    );
+  }
 });
 
 test("Product Task kernels have one physical home without taking the executor", () => {
@@ -3176,13 +3187,11 @@ test("Product Task kernels have one physical home without taking the executor", 
   assert.match(taskExecution, /pub fn cancelRun\(/);
   assert.match(taskExecution, /pub fn executeCompact\(/);
   assert.match(taskExecution, /pub fn cancelCompact\(/);
-  assert.match(
+  // The automatic title is not the Run worker's: Product Control requests
+  // it as an auxiliary call of its own, from data Task prepared for it.
+  assert.doesNotMatch(
     taskExecution,
-    /title_execution: \?execution_binding\.OwnedTaskExecution/,
-  );
-  assert.match(
-    taskExecution,
-    /if \(self\.title_execution\) \|\*execution\| execution\.deinit\(\)/,
+    /title_execution|title_credential|generateAutomaticTitle|CompletionFactory/,
   );
   const automaticTitle = taskState.match(
     /pub const AutomaticTitle = struct \{[\s\S]*?\n\};/,

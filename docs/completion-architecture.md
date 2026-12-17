@@ -155,7 +155,7 @@ Transport 的取消、响应缓冲超限和 host allocation failure 分别投影
 - 调用方可以给出去密钥钩子。它在回复离开调用前原位遮掉不该出现的内容，例如这次请求带的凭据；钩子只能缩短文本，遮掉后剩下的尾部清零。
 - 在后台运行的辅助调用由所属 owner 的有界 job 池承载：池满时不再启动，每个 job 一个线程，只碰自己持有的数据。只有 owner 的线程启动、取消和回收 job；回收前先 join 线程，shutdown 时取消并逐个 join。job 不持有 owner 的状态，带回的结果由 owner 对照自己的状态核对后才使用。
 
-输出上限、连接与空闲超时、整次期限由各调用方自己给出，不从 Run 或其他调用方继承。业务留在各自 owner：评审的输入、策略与结论落地属于 Product permission 与 Task，见 [Product 架构](product-architecture.md#22-workspace-与-task-admission)；`ViewImage` 的读图、提问与结果属于 Agent，它在 Core 的工具回调线程上同步调用，由本轮的取消约束，并发由 Session 自己的槽位限制。
+输出上限、连接与空闲超时、整次期限由各调用方自己给出，不从 Run 或其他调用方继承。业务留在各自 owner：评审的输入、策略与结论落地属于 Product permission 与 Task，标题的触发、输入与替换规则属于 Task，见 [Product 架构](product-architecture.md#22-workspace-与-task-admission)；`ViewImage` 的读图、提问与结果属于 Agent，它在 Core 的工具回调线程上同步调用，由本轮的取消约束，并发由 Session 自己的槽位限制。
 
 ## 8. AgentCore hard cut
 

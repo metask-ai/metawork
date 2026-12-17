@@ -139,7 +139,7 @@ New task 创建只接受完整 `ModelRef + source generation + catalog generatio
 
 Metask 的凭据续期与新执行接纳分开：Account 刷新或任意一次登录后，Application 通过独立 capability 借出当前 access token；Product Control 以该凭据更新已接纳的 Metask 执行，不经过 Models catalog gate。credential 的新旧由随 candidate 交付的 Account 凭据代次表示，不由 source generation 表示；已选模型失格或合法空目录时仍接收新 credential，保留的模型意图仍不可执行，其他合格模型按新 credential 解析；纯 credential 轮换不改变用户的模型 selection revision。idle、queued、在飞或等待审批的 Session 使用官方原位更新，同步替换 attachment 的当前凭据；单纯轮换不改变 Task binding epoch、execution generation、模型意图、对话或权限，也不重建 Session、重放 Run 或工具。新的 Run 接纳仍校验 Account 与当前目录；Task 已安装的凭据代次与 Account 当前代次不同，或上次原位更新失败，才算凭据旧；代次随解析出的候选带入，安装时不读取 Account 现值，因此恢复期间的续期不会把旧凭据记为当前凭据，下一次接纳原位更新。投影与接纳共用同一个绑定判断（保持、换凭据、setModel、重建、恢复、阻塞），投影不解析 credential。Task 的模型事实只用 Models 的词汇：意图是 `ModelRef`，已安装的是 `BoundModel{target, route}`；连接是否仍是那一条（source generation、protocol）、来源变化是否持久，由 Models 回答，Control 不比较 binding 的字段。续期还是重绑、候选被延后与续期失败的记账，由 Task 在采纳 Models 解析出的候选时一次决定。恢复候选沿用既有接纳校验，过时的配置、来源或目录代次拒绝发布，不新增候选热更新或自动重试路径。
 
-自动审批仍在主线程准备后立即派发，准备时复制 attachment 当前凭据；已发出的独立请求保留自己的副本。自动标题与生图在每次请求准备时读取当前凭据，目标、模型、可用性和 effect 生命周期保持冻结；读取失败使用各自既有失败语义，不回退到初始 token。生图的 Metask 授权独立于主对话来源，不能把 Metask token 注入 Custom Provider Session。旧凭据仍参与全局脱敏，不能仅因过期或进入 waiting_ui 而删除；相关 operation 返回并经过 canonical event drain、Host 请求静止且历史维护完成后，才释放最后的保留副本。单个长 operation 的保留量及扫描成本可以随刷新次数增长，不以刷新次数上限终止 Run。
+自动审批与自动标题都在主线程准备后立即派发，准备时复制 attachment 当前凭据；已发出的独立请求保留自己的副本。生图在每次请求准备时读取当前凭据，目标、模型、可用性和 effect 生命周期保持冻结；读取失败使用各自既有失败语义，不回退到初始 token。生图的 Metask 授权独立于主对话来源，不能把 Metask token 注入 Custom Provider Session。旧凭据仍参与全局脱敏，不能仅因过期或进入 waiting_ui 而删除；相关 operation 返回并经过 canonical event drain、Host 请求静止且历史维护完成后，才释放最后的保留副本。单个长 operation 的保留量及扫描成本可以随刷新次数增长，不以刷新次数上限终止 Run。
 
 Task 不与登录或账号绑定。新登录（相同或不同 principal）与正常刷新一样，已接纳的 Run 及 Session 仍在的 Task 原位采用当前凭据，binding 保持不变；退出登录停掉用 Metask 模型的 Run（`account_logout`）和整理，后面排队的消息在推进时以“需要登录”失败，内容保留，重新登录后可以重发；Session 已释放的 Task 沿既有恢复路径以当前凭据重建。退出登录或凭据清除不撤销在飞 Run 已持有的凭据，也不伪造热撤权。hard expiry 本身不阻止发送：此时 Account 处于恢复中，新消息先被 Task 接收，只等待下一次续期的结果，续期成功后按当前授权执行；冷启动正在确认登录时同样先接收，只等待这一次确认的结果。等待的那次结果失败、目录失败或候选失去授权，仍阻止新的执行。准入、各 Task 的阻塞原因、模型菜单与 Schedule 预检，读的是同一次 Account 采样与同一份 Models 目录答复，在 Product Control 的一处判断里合成一个事实：可用（Account 代次）、等 Account 的这次结果（epoch）、目录加载中、目录失败、停止、Metask 目录尚未建立；把它映射成输入阻塞原因与等待的 epoch 归 Task。Account 已就绪而 Models 尚未建立 Metask 目录时，使用 Metask 的消息按目录加载中等待。模型菜单只在没有其他可用候选时等待该目录。改选既有 Task 的模型只校验目标来源与目录，不查 Account 授权。目标模型自己的 provider、protocol、endpoint 或图片声明与已安装会话不同时，走既有 checkpoint 与 binding 事务；仅改选模型且这些一致时使用 setModel。比较不含账号、凭据和其他模型的声明；Custom Provider 改选时另比 source generation。排队和未采用的追加输入保留精确一次语义，失败或取消明确收口，不能重放已采用输入或复活已取消批次。
 
@@ -641,6 +641,8 @@ Task 拥有捕获的自动评审模式、当前请求状态、结果接纳与审
 
 人工回答入口的前置生命周期同步不得先接纳自动评审结果；有效人工回答通过当前 Task/Run/request 与当次 choice 校验后，在 Task prepare 中使对应评审失效。过期、非法或无法校验的人工响应不能撤销有效评审；已经先被 Host 提交的自动决定也不能被后来回答撤回。
 投递失败后按现有事务回滚并重新提交该观察。Task 状态失效不等于 worker 已静止：Control 必须取消、等待 Completion/watchdog 与 worker 收口后才能释放准备数据和 credential，不能用 Task 删除阻塞或遗留 lease 代替该责任。
+
+首个 Run 的自动标题由 Task 决定何时请求、用什么输入、能否替换标题；请求本身是一次[辅助调用](completion-architecture.md#7-辅助调用)，由 Product Control 在这一轮被接纳后立即作为独立 job 启动，与这一轮并行。job 只持有第一条消息的副本和这一轮模型在 Task execution 上的冻结副本（含准备时的凭据），不持有 Task/Run 指针、Session access 或 Task worker lease，因此不推迟 checkpoint、排队输入、审批切换、恢复或删除；它的请求走窗口进程的 Completion transport，不占执行链路，与这一轮的第一个模型请求同时发出时只共享服务商与密钥。每个 Task 只为第一轮请求一次；job 池同时最多 8 个，池满时标题等下一个空位。Task 删除、Session 关闭、这一轮被停止、应用退出或用户改名后，Control 取消 job；回答回到主线程后按请求身份重新校验，已不需要或不是同一请求的结果直接丢弃，保留临时标题。整次期限 15 秒，输出上限 4096 token，模型声明可以关闭思考时关闭。回复离开 job 前遮掉这次请求带的凭据（自定义服务商的占位 key 除外），成为标题前再按本轮凭据投影；job 在池中时，Task 的退役凭据不释放。
 
 Application 关闭 Product 路径时必须遵守以下顺序：
 

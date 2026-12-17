@@ -968,6 +968,148 @@ test "Task recent order counts a submitted message once through queued Run admis
     try std.testing.expectEqual(previous + 2, task.durable.recent_order);
 }
 
+/// Holds a Task's automatic title request until the test lets it answer,
+/// and marks when the request sees its cancellation.
+const TitleTransport = struct {
+    entered: fixture.Reached = .{},
+    cancelled: fixture.Reached = .{},
+    released: std.atomic.Value(bool) = .init(false),
+    calls: std.atomic.Value(usize) = .init(0),
+
+    const title = "Generated title";
+
+    fn create(context: ?*anyopaque, allocator: std.mem.Allocator, binding: lifecycle.ModelBinding) anyerror!*lifecycle.Completion {
+        return lifecycle.Completion.init(allocator, .{ .context = context, .perform_fn = perform }, binding);
+    }
+
+    fn perform(context: ?*anyopaque, _: lifecycle.CompletionHttpRequest, cancellation: *const lifecycle.CompletionCancellation, buffer: []u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        self.entered.mark();
+        while (!self.released.load(.acquire)) {
+            if (cancellation.isRequested()) {
+                self.cancelled.mark();
+                return error.Cancelled;
+            }
+            @constCast(cancellation).event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
+        }
+        var writer = std.Io.Writer.fixed(buffer);
+        std.json.Stringify.value(.{
+            .type = "message",
+            .content = .{.{ .type = "text", .text = title }},
+            .stop_reason = "end_turn",
+            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
+        }, .{}, &writer) catch return error.ResponseTooLarge;
+        return .{ .status = 200, .body = writer.buffered() };
+    }
+
+    /// Runs Control's passes until `reached` is marked; the request's own
+    /// thread wakes nobody, so marking ends the wait itself.
+    fn runUntil(control: *product_control.Runtime, reached: *fixture.Reached) !void {
+        var wait = beginControlWait(control);
+        reached.alsoEnds(&wait);
+        while (true) : (try wait.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (reached.isMarked()) return;
+        }
+    }
+
+    /// The held first Run, its Task title request in flight.
+    fn scenario(self: *@This()) !*ReviewScenario {
+        var configuration = productControlConfiguration();
+        configuration.completion_factory = .{ .context = self, .create_fn = create };
+        const value = try ReviewScenario.initConfigured(configuration, 2, .controlled, true);
+        errdefer value.deinit();
+        try runUntil(&value.control, &self.entered);
+        return value;
+    }
+};
+
+fn waitTitleJobsReaped(control: *product_control.Runtime) !void {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        const live = for (control.automatic_title_jobs.jobs) |entry| {
+            if (entry != null) break true;
+        } else false;
+        if (!live) return;
+    }
+}
+
+test "the automatic title is asked when the first Run is admitted and lands while that Run still runs" {
+    var transport: TitleTransport = .{};
+    const scenario = try transport.scenario();
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run = &task.durable.runs[0].?;
+    // Held by the fixture Core: the request went out beside the Run, not
+    // after it.
+    try std.testing.expect(task_state.terminalPayload(run) == null);
+    try std.testing.expect(!std.mem.eql(u8, TitleTransport.title, task.durable.title));
+    transport.released.store(true, .release);
+    var landed = beginControlWait(&scenario.control);
+    while (true) : (try landed.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (std.mem.eql(u8, task.durable.title, TitleTransport.title)) break;
+    }
+    try std.testing.expect(task_state.terminalPayload(run) == null);
+    try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
+}
+
+test "stopping the first Run cancels its title request and keeps the provisional title" {
+    var transport: TitleTransport = .{};
+    const scenario = try transport.scenario();
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    var provisional: [256]u8 = undefined;
+    const kept = provisional[0..task.durable.title.len];
+    @memcpy(kept, task.durable.title);
+    try scenario.control.stopTask(scenario.task_id);
+    try TitleTransport.runUntil(&scenario.control, &transport.cancelled);
+    try waitTitleJobsReaped(&scenario.control);
+    try std.testing.expectEqualStrings(kept, task.durable.title);
+    try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
+}
+
+test "a name the person gives while the title is asked is never replaced" {
+    var transport: TitleTransport = .{};
+    const scenario = try transport.scenario();
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try scenario.control.renameTask(scenario.task_id, "Named by hand");
+    // The answer could no longer be used: the request is cancelled.
+    try TitleTransport.runUntil(&scenario.control, &transport.cancelled);
+    try waitTitleJobsReaped(&scenario.control);
+    try std.testing.expectEqualStrings("Named by hand", task.durable.title);
+}
+
+test "deleting the Task cancels its title request and drops its answer" {
+    var transport: TitleTransport = .{};
+    const scenario = try transport.scenario();
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    try scenario.control.deleteTask(scenario.task_id);
+    try TitleTransport.runUntil(&scenario.control, &transport.cancelled);
+    fake_core.releaseControlled();
+    var released = beginControlWait(&scenario.control);
+    while (true) : (try released.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (scenario.control.task_runtime.taskWorkspaceId(scenario.task_id) == null) break;
+    }
+    try waitTitleJobsReaped(&scenario.control);
+}
+
 test "Control permission reviewer keeps repeated manual and full-access requests idle" {
     for ([_]product_control.ApprovalMode{ .manual, .full_access }) |mode| {
         fake_core.reset();
@@ -7037,9 +7179,9 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
         if (!control.history_writer.blocked()) break;
     }
     try control.renameTask(task_id, "Saved after retry");
-    // The first Run's worker still has work after its descriptor, the
-    // automatic title, and holds the Task's leases until it is done; a new
-    // Run is refused until then. Its last wake comes after it lets them go.
+    // The first Run's worker still has work after its descriptor and holds
+    // the Task's leases until it is done; a new Run is refused until then.
+    // Its last wake comes after it lets them go.
     var first_run_done = wakes.begin();
     while (true) : (try first_run_done.next()) {
         try control.drainAgentEvents();
@@ -15946,32 +16088,39 @@ test "Task message acceptance synchronously submits ready text without duplicati
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
 }
 
-test "Task message acceptance during title cleanup remains stoppable and preserves input after stop" {
+test "Task message acceptance while the Run's worker finishes its checkpoint remains stoppable and preserves input after stop" {
     var configuration = productControlConfiguration();
-    configuration.completion_factory = .{ .create_fn = fixture.createCompletion };
     const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
     defer std.testing.allocator.free(storage);
     var history: TaskPersistenceProbe = .{ .storage = storage };
     configuration.task_persistence = history.capability();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, root_storage[0..root_len]);
+    defer checkpoint_store.deinit();
+    configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     const scenario = try ReviewScenario.initConfigured(configuration, 2, .controlled, true);
     defer scenario.deinit();
-    fake_core.setCompletionTitle("Generated task title");
-    fake_core.controlNextCompletion();
-    var title_released = false;
-    defer if (!title_released) fake_core.releaseCompletion();
+    // The Run's worker keeps the Task's leases after its terminal while it
+    // exports the checkpoint.
+    fake_core.controlNextCheckpointExport();
+    var checkpoint_released = false;
+    defer if (!checkpoint_released) fake_core.releaseCheckpointExport();
     fake_core.releaseControlled();
-    fake_core.waitCompletionEntered();
+    fake_core.waitCheckpointExportEntered();
     try waitControlSnapshot(&scenario.control, "\"terminal\":{\"outcome\":\"completed\"");
     const task = scenario.control.testTask(scenario.task_id).?;
     try std.testing.expect(task.runtime.active_operation == .none);
     try std.testing.expect(task.runtime.worker_leases.hasLive());
     try std.testing.expect(task.durable.runs[0].?.execution != null);
-    var result = try scenario.control.sendInput("during-title", scenario.task_id, .{ .text = "cancel this pending message" });
+    var result = try scenario.control.sendInput("during-checkpoint", scenario.task_id, .{ .text = "cancel this pending message" });
     try std.testing.expectEqual(.accepted, result.outcome);
     try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
     try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
-    try waitHistoryNeedle(&scenario.control, &history, "during-title");
+    try waitHistoryNeedle(&scenario.control, &history, "during-checkpoint");
     {
         const saved_bytes = try std.testing.allocator.dupe(u8, storage[0..history.len]);
         defer std.testing.allocator.free(saved_bytes);
@@ -15984,7 +16133,7 @@ test "Task message acceptance during title cleanup remains stoppable and preserv
         const record = saved_task.input_submissions.items[0];
         try std.testing.expectEqual(.interrupted, record.state);
         try std.testing.expect(record.payload == null and record.reason == null);
-        try std.testing.expectEqualStrings("during-title", record.submission.operationId());
+        try std.testing.expectEqualStrings("during-checkpoint", record.submission.operationId());
     }
     try scenario.control.stopTask(scenario.task_id);
     try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
@@ -15995,8 +16144,8 @@ test "Task message acceptance during title cleanup remains stoppable and preserv
     try std.testing.expectEqual(.accepted, result.outcome);
     try std.testing.expectEqual(.waiting, task.input_submissions.items[1].state);
     fake_core.expected_run_text = "preserve this new intent";
-    fake_core.releaseCompletion();
-    title_released = true;
+    fake_core.releaseCheckpointExport();
+    checkpoint_released = true;
     try settleInputScenario(scenario);
     var executions_released = beginControlWait(&scenario.control);
     while (true) : (try executions_released.next()) {
