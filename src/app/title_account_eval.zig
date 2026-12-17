@@ -38,6 +38,8 @@ fn executionInput(candidate: models_contract.SourceCandidateInput) models_contra
     return .{ .target = candidate.target, .api_key = candidate.api_key, .execution_generation = 1 };
 }
 
+const Lease = @import("metawork_account_contract").OwnedAuthorizationLease;
+
 const Host = struct {
     init: std.process.Init,
     runtime: ?*native.Runtime = null,
@@ -45,11 +47,17 @@ const Host = struct {
     coordinator: *Coordinator,
     platform: ?Platform = null,
     http: *Http,
-    /// Comma-separated model ids, or `list` for the catalog alone.
+    /// Comma-separated model ids, `all` for every catalog model with a
+    /// protocol, or `list` for the catalog alone.
     models: []const u8,
     revision: []const u8,
     worker: ?std.Thread = null,
-    lease: ?@import("metawork_account_contract").OwnedAuthorizationLease = null,
+    lease: ?Lease = null,
+    /// The worker asks the main thread, which alone may read Account, for
+    /// a credential leased now; the main thread answers on `lease_ready`.
+    lease_wanted: std.atomic.Value(bool) = .init(false),
+    lease_ready: std.Io.Event = .unset,
+    pending_lease: ?Lease = null,
     stop_requested: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
@@ -121,7 +129,11 @@ const Host = struct {
                     };
                 }
             },
-            .evaluating => if (self.finished.load(.acquire)) {
+            .evaluating => if (self.lease_wanted.load(.acquire)) {
+                self.pending_lease = self.account_runtime.credential() catch null;
+                self.lease_wanted.store(false, .release);
+                self.lease_ready.set(self.init.io);
+            } else if (self.finished.load(.acquire)) {
                 self.worker.?.join();
                 self.worker = null;
                 self.phase = .billing;
@@ -160,6 +172,59 @@ const Host = struct {
         const self: *Host = @ptrCast(@alignCast(context));
         try line(self.init.io, value.*);
     }
+
+    fn note(context: *anyopaque, kind: []const u8, model: []const u8, reason: []const u8) anyerror!void {
+        const self: *Host = @ptrCast(@alignCast(context));
+        try line(self.init.io, .{ .kind = kind, .model = model, .reason = reason });
+    }
+
+    /// Worker thread. A credential leased by the main thread now; the
+    /// previous lease is cleared. Stops the run when nobody is signed in.
+    fn renewLease(self: *Host) ![]const u8 {
+        self.lease_ready.reset();
+        self.lease_wanted.store(true, .release);
+        wake(self);
+        self.lease_ready.waitTimeout(self.init.io, .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(30_000), .clock = .awake } }) catch return error.LeaseUnanswered;
+        if (self.stop_requested.load(.acquire)) return error.Cancelled;
+        const fresh = self.pending_lease orelse return error.ExistingLoginUnavailable;
+        self.pending_lease = null;
+        self.lease.?.deinit();
+        self.lease = fresh;
+        return self.lease.?.access_token;
+    }
+
+    /// The models under evaluation and their current routes. Each block
+    /// re-prepares its model's candidate with a freshly leased credential.
+    const Models = struct {
+        host: *Host,
+        catalog: *catalog_api.CatalogSession,
+        names: [evaluation.max_models][]const u8 = undefined,
+        candidates: [evaluation.max_models]models_contract.OwnedSourceCandidate = undefined,
+        routes: [evaluation.max_models]evaluation.ModelRoute = undefined,
+        count: usize = 0,
+
+        fn add(self: *Models, view: models_contract.ModelView, bearer: []const u8) !void {
+            if (self.count == evaluation.max_models) return error.TooManyModels;
+            self.candidates[self.count] = try self.catalog.prepareSourceCandidate(view.id, 1, bearer);
+            self.names[self.count] = view.id;
+            self.routes[self.count] = .{ .config = executionInput(self.candidates[self.count].input()), .catalog_can_disable_reasoning = view.metadata.capabilities.can_disable_reasoning };
+            self.count += 1;
+        }
+
+        fn deinit(self: *Models) void {
+            for (self.candidates[0..self.count]) |*candidate| candidate.deinit();
+        }
+
+        fn fresh(context: *anyopaque, index: usize) anyerror!evaluation.ModelRoute {
+            const self: *Models = @ptrCast(@alignCast(context));
+            const bearer = try self.host.renewLease();
+            const candidate = try self.catalog.prepareSourceCandidate(self.names[index], 1, bearer);
+            self.candidates[index].deinit();
+            self.candidates[index] = candidate;
+            self.routes[index].config = executionInput(self.candidates[index].input());
+            return self.routes[index];
+        }
+    };
 
     fn declaration(self: *Host, view: models_contract.ModelView, route: ?evaluation.ModelRoute) !void {
         const capabilities = view.metadata.capabilities;
@@ -202,28 +267,37 @@ const Host = struct {
             return;
         }
 
-        var candidates: [evaluation.max_models]models_contract.OwnedSourceCandidate = undefined;
-        var routes: [evaluation.max_models]evaluation.ModelRoute = undefined;
-        var count: usize = 0;
-        defer for (candidates[0..count]) |*candidate| candidate.deinit();
-        var names = std.mem.splitScalar(u8, self.models, ',');
-        while (names.next()) |raw| {
-            const name = std.mem.trim(u8, raw, " ");
-            if (name.len == 0) continue;
-            if (count == evaluation.max_models) return error.TooManyModels;
-            const view = for (views) |view| {
-                if (std.mem.eql(u8, view.id, name)) break view;
-            } else {
-                try line(self.init.io, .{ .kind = "title_model_missing", .model = name });
-                return error.ModelNotInCatalog;
-            };
-            candidates[count] = try catalog.prepareSourceCandidate(name, 1, lease.access_token);
-            routes[count] = .{ .config = executionInput(candidates[count].input()), .catalog_can_disable_reasoning = view.metadata.capabilities.can_disable_reasoning };
-            count += 1;
-            try self.declaration(view, routes[count - 1]);
+        var models: Models = .{ .host = self, .catalog = &catalog };
+        defer models.deinit();
+        if (std.mem.eql(u8, self.models, "all")) {
+            for (views) |view| {
+                models.add(view, lease.access_token) catch |err| switch (err) {
+                    error.ModelNotFound => {
+                        try self.declaration(view, null);
+                        continue;
+                    },
+                    else => return err,
+                };
+                try self.declaration(view, models.routes[models.count - 1]);
+            }
+        } else {
+            var names = std.mem.splitScalar(u8, self.models, ',');
+            while (names.next()) |raw| {
+                const name = std.mem.trim(u8, raw, " ");
+                if (name.len == 0) continue;
+                const view = for (views) |view| {
+                    if (std.mem.eql(u8, view.id, name)) break view;
+                } else {
+                    try line(self.init.io, .{ .kind = "title_model_missing", .model = name });
+                    return error.ModelNotInCatalog;
+                };
+                try models.add(view, lease.access_token);
+                try self.declaration(view, models.routes[models.count - 1]);
+            }
         }
+        const count = models.count;
         if (count == 0) return error.InvalidEvaluationConfiguration;
-        const planned = evaluation.plan(routes[0..count], self.revision);
+        const planned = evaluation.plan(models.routes[0..count], self.revision);
         try line(self.init.io, planned);
         if (planned.total_calls > evaluation.max_calls) return error.PlannedCallsOverLimit;
 
@@ -238,14 +312,17 @@ const Host = struct {
             .stop = &self.stop_requested,
             .emit_context = self,
             .emit_fn = emit,
+            .note_fn = note,
         };
-        try evaluation.runAll(&samples, routes[0..count]);
+        try evaluation.runMatrix(&samples, .{ .context = &models, .models = models.routes[0..count], .fresh_fn = Models.fresh });
         try line(self.init.io, .{ .kind = "title_evaluation_complete", .samples = samples.serial });
     }
 
     fn stop(context: *anyopaque, runtime: *native.Runtime) !void {
         const self: *Host = @ptrCast(@alignCast(context));
         self.stop_requested.store(true, .release);
+        // A worker waiting for a lease must not wait out its timeout.
+        self.lease_ready.set(self.init.io);
         if (self.worker) |worker| {
             worker.join(); // Each sample is bounded by the production 15 s deadline.
             self.worker = null;
@@ -254,6 +331,8 @@ const Host = struct {
         self.coordinator.shutdown();
         self.coordinator.drain();
         runtime.cancelTimer(poll_timer) catch {};
+        if (self.pending_lease) |*pending| pending.deinit();
+        self.pending_lease = null;
         if (self.platform) |*platform| platform.deinit();
         self.runtime = null;
     }
