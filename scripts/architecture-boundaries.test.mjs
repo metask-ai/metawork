@@ -2979,12 +2979,19 @@ test("Product Skill has one live owner behind narrow composition ports", () => {
 });
 
 test("Control review jobs own their data without holding Task lifecycle leases", () => {
+  // Review jobs run on the auxiliary call lane, which joins a job's thread
+  // before it releases what the job owns.
+  const lane = read("src/agent/completion/auxiliary.zig");
+  assert.match(
+    lane,
+    /pub fn destroy\(job: \*Job\) void \{[\s\S]*?thread\.join\(\);[\s\S]*?job\.work\.deinit\(\);/,
+  );
   const job = read("src/product/control/permission_job.zig");
   assert.doesNotMatch(
     job,
     /\*(?:const )?(?:Task|Run|Runtime)|WorkerLease|SessionAccess/,
   );
-  assert.match(job, /thread\.join\(\)/);
+  assert.match(job, /agent\.auxiliary\.Jobs\(Work, capacity\)/);
   const task = read("src/product/task/permission.zig");
   const preparation = task
     .split("pub const PreparedPermissionReview = struct {")[1]

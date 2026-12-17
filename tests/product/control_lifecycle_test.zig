@@ -733,7 +733,7 @@ fn waitReviewerJobDone(control: *product_control.Runtime) !void {
     // before it wakes Control.
     var wait = beginControlWait(control);
     while (true) : (try wait.next()) {
-        for (control.permission_jobs) |entry| if (entry) |job| {
+        for (control.permission_jobs.jobs) |entry| if (entry) |job| {
             if (job.done.load(.acquire)) return;
         };
     }
@@ -1126,9 +1126,9 @@ test "Control permission reviewer preserves cancelled timeout facts without acce
         try transport.awaitEntered(&scenario.control);
         transport.released.store(true, .release);
         try waitReviewerJobDone(&scenario.control);
-        for (scenario.control.permission_jobs) |entry| if (entry) |job| {
+        for (scenario.control.permission_jobs.jobs) |entry| if (entry) |job| {
             job.cancellation.request();
-            if (timeout) job.outcome = .{ .failure = .{ .timeout = null } };
+            if (timeout) job.work.outcome = .{ .failure = .{ .timeout = null } };
         };
         scenario.control.syncLifecycle();
         const task = scenario.control.testTask(scenario.task_id).?;
@@ -1368,7 +1368,7 @@ test "Control stopping a Run during permission review abandons the review withou
     var reaped = beginControlWait(&scenario.control);
     while (true) : (try reaped.next()) {
         scenario.control.syncLifecycle();
-        if (scenario.control.permission_jobs[0] == null) break;
+        if (scenario.control.permission_jobs.jobs[0] == null) break;
     }
     var abandoned: usize = 0;
     for (records.entries[0..records.count], 0..) |entry, index| {

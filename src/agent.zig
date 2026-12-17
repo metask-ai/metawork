@@ -174,6 +174,7 @@ pub const ModelTarget = model_binding.ModelTarget;
 pub const ModelBinding = model_binding.ModelBinding;
 pub const ModelDeclaration = model_binding.ModelDeclaration;
 pub const Completion = completion.Completion;
+pub const auxiliary = completion.auxiliary;
 pub const CompletionTransport = completion.Transport;
 pub const CompletionHttpRequest = completion.HttpRequest;
 pub const CompletionHttpHeader = completion.HttpHeader;

@@ -153,8 +153,9 @@ Transport 的取消、响应缓冲超限和 host allocation failure 分别投影
 - 失败分为调用方取消（`cancelled`）、到期（`timeout`）、看门狗无法运行（`watchdog_unavailable`）和 Completion 自身的 typed failure。取消或到期之后才到达的回复不交给调用方。回复带停止原因：完整、到达输出上限、被停止序列/拒答/内容过滤截断；是否接纳由调用方决定。
 - 有回复就有用量，包括回复到达后才到期或被取消的那次；没有回复的失败没有用量。
 - 调用方可以给出去密钥钩子。它在回复离开调用前原位遮掉不该出现的内容，例如这次请求带的凭据；钩子只能缩短文本，遮掉后剩下的尾部清零。
+- 在后台运行的辅助调用由所属 owner 的有界 job 池承载：池满时不再启动，每个 job 一个线程，只碰自己持有的数据。只有 owner 的线程启动、取消和回收 job；回收前先 join 线程，shutdown 时取消并逐个 join。job 不持有 owner 的状态，带回的结果由 owner 对照自己的状态核对后才使用。
 
-输出上限、连接与空闲超时、整次期限由各调用方自己给出，不从 Run 或其他调用方继承。业务留在各自 owner：`ViewImage` 的读图、提问与结果属于 Agent。
+输出上限、连接与空闲超时、整次期限由各调用方自己给出，不从 Run 或其他调用方继承。业务留在各自 owner：评审的输入、策略与结论落地属于 Product permission 与 Task，见 [Product 架构](product-architecture.md#22-workspace-与-task-admission)；`ViewImage` 的读图、提问与结果属于 Agent，它在 Core 的工具回调线程上同步调用，由本轮的取消约束，并发由 Session 自己的槽位限制。
 
 ## 8. AgentCore hard cut
 
@@ -178,7 +179,7 @@ MetaWork 产品代码不调用或 re-export AgentCore Completion API，也不保
 - 连接预算的零值与超限在 Transport 前拒绝；
 - Transport cancellation、response limit、allocation failure 与 unknown failure 保持各自的 typed 结果；
 - Provider Probe、自动标题与 permission 审核器使用各自对应的冻结模型执行绑定；
-- 辅助调用在路由声明可关闭思考时四种协议都发送关闭字段，不能关闭时请求体与直接调用 Completion 逐字节相同；期限到达取消阻塞的调用并等 transport 返回，调用方取消同样收口，取消或到期之后才到的回复不交出；去密钥钩子在回复离开前生效；
+- 辅助调用在路由声明可关闭思考时四种协议都发送关闭字段，不能关闭时请求体与直接调用 Completion 逐字节相同；期限到达取消阻塞的调用并等 transport 返回，调用方取消同样收口，取消或到期之后才到的回复不交出；去密钥钩子在回复离开前生效；job 池满时拒绝启动，回收、取消与 shutdown 都先 join 线程；
 - architecture guard 证明 Completion/Protocol 不导入 AgentCore SDK；
 - lifecycle 与 shutdown 验证。
 

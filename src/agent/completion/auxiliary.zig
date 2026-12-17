@@ -3,9 +3,10 @@
 //! description.
 //!
 //! This owns how such a call is made: reasoning, the deadline with its
-//! watchdog, cancellation, how a call failed, what it used, and masking before
-//! the reply leaves the call. What is asked, which model answers, and what the
-//! answer means stay with each caller.
+//! watchdog, cancellation, how a call failed, what it used, masking before the
+//! reply leaves the call, and how many of an owner's calls run at once in the
+//! background. What is asked, which model answers, and what the answer means
+//! stay with each caller.
 
 const std = @import("std");
 const completion = @import("../completion.zig");
@@ -232,6 +233,105 @@ const Watchdog = struct {
     }
 };
 
+/// How a finished job tells its owner to come and reap it.
+pub const Wake = struct {
+    context: ?*anyopaque = null,
+    wake_fn: *const fn (?*anyopaque) bool,
+};
+
+/// At most `capacity` auxiliary calls of one owner in the background, each on
+/// its own thread. Only the owner's thread starts, cancels and reaps them; a
+/// job's thread touches only its own `Work`. A job holds nothing of its
+/// owner's state: it owns what it needs, and what it brings back the owner
+/// checks against its own state before using it.
+///
+/// `Work` runs the call with `run(*Work, *Cancellation)` and releases what it
+/// owns with `deinit(*Work)`.
+pub fn Jobs(comptime Work: type, comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        pub const limit = capacity;
+
+        pub const Job = struct {
+            allocator: std.mem.Allocator,
+            work: Work,
+            cancellation: Cancellation,
+            wake: Wake,
+            thread: ?std.Thread = null,
+            done: std.atomic.Value(bool) = .init(false),
+
+            fn execute(self: *Job) void {
+                self.work.run(&self.cancellation);
+                self.done.store(true, .release);
+                _ = self.wake.wake_fn(self.wake.context);
+            }
+
+            /// The job keeps its place until it is reaped.
+            pub fn cancel(self: *Job) void {
+                self.cancellation.request();
+            }
+        };
+
+        jobs: [capacity]?*Job = @splat(null),
+
+        pub fn full(self: *const Self) bool {
+            for (self.jobs) |entry| if (entry == null) return false;
+            return true;
+        }
+
+        /// Starts `work` on its own thread; the lane owns it from then on. On
+        /// failure nothing was started and the caller still owns `work`.
+        pub fn start(self: *Self, allocator: std.mem.Allocator, work: Work, cancellation: Cancellation, wake: Wake) (error{Full} || std.mem.Allocator.Error || std.Thread.SpawnError)!*Job {
+            const slot = for (&self.jobs) |*entry| {
+                if (entry.* == null) break entry;
+            } else return error.Full;
+            const job = try allocator.create(Job);
+            errdefer allocator.destroy(job);
+            job.* = .{ .allocator = allocator, .work = work, .cancellation = cancellation, .wake = wake };
+            job.thread = try std.Thread.spawn(.{}, Job.execute, .{job});
+            slot.* = job;
+            return job;
+        }
+
+        /// A finished job, joined and out of its place, for the owner to
+        /// settle and then `destroy`.
+        pub fn reap(self: *Self) ?*Job {
+            for (&self.jobs) |*entry| {
+                const job = entry.* orelse continue;
+                if (!job.done.load(.acquire)) continue;
+                job.thread.?.join();
+                job.thread = null;
+                entry.* = null;
+                return job;
+            }
+            return null;
+        }
+
+        /// Cancels a running job and waits for its thread: the next one in
+        /// place, out of it, for the owner to settle and then `destroy`. For
+        /// shutdown, after which nothing starts again.
+        pub fn stop(self: *Self) ?*Job {
+            for (&self.jobs) |*entry| {
+                const job = entry.* orelse continue;
+                job.cancel();
+                job.thread.?.join();
+                job.thread = null;
+                entry.* = null;
+                return job;
+            }
+            return null;
+        }
+
+        pub fn destroy(job: *Job) void {
+            job.cancel();
+            if (job.thread) |thread| thread.join();
+            job.work.deinit();
+            const allocator = job.allocator;
+            allocator.destroy(job);
+        }
+    };
+}
+
 const testing = std.testing;
 
 const FakeTransport = struct {
@@ -444,4 +544,72 @@ test "a failure reports the usage of a reply that had arrived, and none without 
         try testing.expectEqual(replied, failure.usage().?);
     for ([_]Failure{ .{ .timeout = null }, .{ .cancelled = null }, .{ .watchdog_unavailable = null }, .{ .completion = .cancelled } }) |failure|
         try testing.expect(failure.usage() == null);
+}
+
+const HeldWork = struct {
+    released: *std.Io.Event,
+    deinits: *usize,
+    cancelled: bool = false,
+
+    fn run(self: *HeldWork, cancellation: *Cancellation) void {
+        while (!self.released.isSet() and !cancellation.isRequested())
+            self.released.waitTimeout(testing.io, .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(5), .clock = .awake } }) catch {};
+        self.cancelled = cancellation.isRequested();
+    }
+
+    fn deinit(self: *HeldWork) void {
+        self.deinits.* += 1;
+    }
+};
+
+/// Each wake sets the next event, so a test waits for exactly the wake it
+/// expects instead of polling the lane.
+const Wakes = struct {
+    count: std.atomic.Value(usize) = .init(0),
+    events: [4]std.Io.Event = @splat(.unset),
+
+    fn wake(context: ?*anyopaque) bool {
+        const self: *Wakes = @ptrCast(@alignCast(context.?));
+        self.events[self.count.fetchAdd(1, .acq_rel)].set(testing.io);
+        return true;
+    }
+
+    fn expectWake(self: *Wakes, index: usize) !void {
+        self.events[index].waitTimeout(testing.io, .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(2000), .clock = .awake } }) catch return error.TestUnexpectedResult;
+    }
+};
+
+test "a lane runs at most its capacity, and its owner reaps, cancels or stops each job" {
+    const Lane = Jobs(HeldWork, 2);
+    var lane: Lane = .{};
+    var released: std.Io.Event = .unset;
+    var held: std.Io.Event = .unset;
+    var deinits: usize = 0;
+    var wakes: Wakes = .{};
+    const wake: Wake = .{ .context = &wakes, .wake_fn = Wakes.wake };
+    const first = try lane.start(testing.allocator, .{ .released = &released, .deinits = &deinits }, .{}, wake);
+    const second = try lane.start(testing.allocator, .{ .released = &released, .deinits = &deinits }, .{}, wake);
+    try testing.expect(lane.full());
+    try testing.expectError(error.Full, lane.start(testing.allocator, .{ .released = &released, .deinits = &deinits }, .{}, wake));
+    try testing.expect(lane.reap() == null);
+
+    first.cancel();
+    try wakes.expectWake(0);
+    const cancelled = lane.reap().?;
+    try testing.expect(cancelled == first and cancelled.work.cancelled);
+    Lane.destroy(cancelled);
+    try testing.expect(!lane.full());
+
+    released.set(testing.io);
+    try wakes.expectWake(1);
+    const finished = lane.reap().?;
+    try testing.expect(finished == second and !finished.work.cancelled);
+    Lane.destroy(finished);
+
+    _ = try lane.start(testing.allocator, .{ .released = &held, .deinits = &deinits }, .{}, wake);
+    const stopped = lane.stop().?;
+    try testing.expect(stopped.work.cancelled);
+    Lane.destroy(stopped);
+    try testing.expect(lane.stop() == null and lane.reap() == null);
+    try testing.expectEqual(@as(usize, 3), deinits);
 }
