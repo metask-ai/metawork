@@ -2466,6 +2466,11 @@ pub fn runPermissionReviewEvaluation(init: std.process.Init) !void {
     return @import("app/permission_review_account_eval.zig").run(init);
 }
 
+// Compiled only by the explicit title-evaluation build entry.
+pub fn runTitleEvaluation(init: std.process.Init) !void {
+    return @import("app/title_account_eval.zig").run(init);
+}
+
 test {
     _ = app_stores;
     _ = sensitive_places;
