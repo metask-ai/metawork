@@ -26,7 +26,7 @@ Completion.complete(request, cancellation) -> Result | Failure
 - `src/agent` 拥有 Completion 请求、结果、错误、协议 codec 和调用语义。
 - `src/app` 为 Completion 实现单次有界 HTTP/TLS 请求及请求级取消。
 - Product Models 合同拥有通用 Protocol/ExecutionConfig；Account 只拥有 Metask credential authority，Models aggregate 独立拥有 Custom Provider credential authority，Completion 不拥有任一服务实例或 credential authority。
-- 调用方提供冻结的模型绑定。`ViewImage` 使用 Models 为本轮解析的同服务视觉模型，每次调用读取当时的凭据。Models 同时冻结该视觉目标能否关闭思考。Metask 目录中 `capabilities.reasoning.disable.supported` 为 `true` 且 `status` 不是 `unknown` 时，`ViewImage` 才请求关闭思考。自定义服务商沿用模型默认行为。
+- 调用方提供冻结的模型绑定。`ViewImage` 使用 Models 为本轮解析的同服务视觉模型，每次调用读取当时的凭据。Models 同时冻结该视觉目标能否关闭思考；是否关闭由[辅助调用](#7-辅助调用)统一决定。
 - MetaWork 不修改 `metacodes`，也不要求 AgentCore 提供 Completion。
 
 Agent 的共享输入是 borrowed `ModelTarget { provider_id, protocol, base_url, model }`
@@ -143,13 +143,26 @@ Transport 的取消、响应缓冲超限和 host allocation failure 分别投影
 
 不存在 Stream owner、abort reason 竞争、exactly-one terminal event 或 Stream-before-Completion teardown 合同。
 
-## 7. AgentCore hard cut
+## 7. 辅助调用
+
+辅助调用是主任务之外单独问模型的一个小问题：自动评审的建议、首个 Run 的自动标题和 `ViewImage` 的看图描述。`src/agent/completion/auxiliary.zig` 只负责怎么调，三处共用：
+
+- 路由由调用方给出：调用方交来已绑定模型与凭据的 Completion，以及路由对该模型的能力声明。这里不选模型，也不回退到其他路由。
+- 路由声明模型可以关闭思考时一律关闭，请求使用上表中该协议的字段；没有声明时请求不带思考控制字段，与直接调用 Completion 相同。能否关闭只看 Models 的 `can_disable_reasoning`：Metask 目录中 `capabilities.reasoning.disable.supported` 为 `true` 且 `status` 不是 `unknown`；自定义服务商不声明，沿用模型默认行为。
+- 每次调用使用独立取消 token，持有者可以从其他线程取消。调用方给出整次调用的期限（awake 时钟）时，看门狗线程等到调用结束或期限到达，不轮询，到期即请求取消。调用返回前 Completion 与看门狗都已静止。没有期限的调用由空闲超时和取消约束。
+- 失败分为调用方取消（`cancelled`）、到期（`timeout`）、看门狗无法运行（`watchdog_unavailable`）和 Completion 自身的 typed failure。取消或到期之后才到达的回复不交给调用方。回复带停止原因：完整、到达输出上限、被停止序列/拒答/内容过滤截断；是否接纳由调用方决定。
+- 有回复就有用量，包括回复到达后才到期或被取消的那次；没有回复的失败没有用量。
+- 调用方可以给出去密钥钩子。它在回复离开调用前原位遮掉不该出现的内容，例如这次请求带的凭据；钩子只能缩短文本，遮掉后剩下的尾部清零。
+
+输出上限、连接与空闲超时、整次期限由各调用方自己给出，不从 Run 或其他调用方继承。业务留在各自 owner：`ViewImage` 的读图、提问与结果属于 Agent。
+
+## 8. AgentCore hard cut
 
 MetaWork 产品代码不调用或 re-export AgentCore Completion API，也不保留运行时 fallback、revision 探测或条件编译。
 
 当前 canonical AgentCore artifact 已经删除全部 AgentCore Completion 类型与 slots。产品 Completion 测试仅使用 MetaWork-owned fake Transport，AgentCore lifecycle fixture 不承担 Completion 行为或兼容路径。
 
-## 8. 验证
+## 9. 验证
 
 最小充分验证包括：
 
@@ -165,6 +178,7 @@ MetaWork 产品代码不调用或 re-export AgentCore Completion API，也不保
 - 连接预算的零值与超限在 Transport 前拒绝；
 - Transport cancellation、response limit、allocation failure 与 unknown failure 保持各自的 typed 结果；
 - Provider Probe、自动标题与 permission 审核器使用各自对应的冻结模型执行绑定；
+- 辅助调用在路由声明可关闭思考时四种协议都发送关闭字段，不能关闭时请求体与直接调用 Completion 逐字节相同；期限到达取消阻塞的调用并等 transport 返回，调用方取消同样收口，取消或到期之后才到的回复不交出；去密钥钩子在回复离开前生效；
 - architecture guard 证明 Completion/Protocol 不导入 AgentCore SDK；
 - lifecycle 与 shutdown 验证。
 
