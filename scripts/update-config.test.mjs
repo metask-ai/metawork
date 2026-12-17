@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import {
+  packagedUpdateArchive,
+  windowsUpdateTarget,
+} from "./ci/check-update-archive.mjs";
 import {
   parseUpdateConfig,
   releaseArchive,
@@ -100,15 +112,50 @@ test("release archives live in the version directory under the target's names", 
   );
 });
 
-test("every Windows package is checked", () => {
+test("every Windows package's update archive is checked, by one script", () => {
   for (const workflow of [
-    read(".github/workflows/release.yml"),
-    read(".github/workflows/ci.yml"),
+    ".github/workflows/release.yml",
+    ".github/workflows/ci.yml",
   ])
     assert.match(
+      read(workflow),
+      /run: node scripts\/ci\/check-update-archive\.mjs "\$ARCHITECTURE"/u,
       workflow,
-      /node scripts\/sign-update\.mjs check "\$\{archives\[0\]\}" "\$target"/u,
     );
+  // The packaging architectures map to update targets through updateTargets.
+  assert.equal(windowsUpdateTarget("x64"), "windows-x86_64");
+  assert.equal(windowsUpdateTarget("arm64"), "windows-aarch64");
+  assert.throws(() => windowsUpdateTarget("x86_64"), /usage:/u);
+  // The archive is the one the release publishes under its own name.
+  const root = mkdtempSync(path.join(tmpdir(), "metawork-update-archive-"));
+  try {
+    const context = {
+      identity: { executableName: "metawork" },
+      metadata: { version: "1.2.3" },
+    };
+    assert.throws(
+      () => packagedUpdateArchive("x64", context, root),
+      /Expected the Windows x64 update archive/u,
+    );
+    const archive = path.join(
+      root,
+      "zig-out",
+      "package",
+      "metawork-1.2.3-windows-x64.zip",
+    );
+    mkdirSync(path.dirname(archive), { recursive: true });
+    writeFileSync(archive, "");
+    assert.deepEqual(packagedUpdateArchive("x64", context, root), {
+      archive,
+      target: "windows-x86_64",
+    });
+    // An acceptance build's archive is not the one the release publishes.
+    rmSync(archive);
+    writeFileSync(archive.replace(/\.zip$/u, "-updatetest.zip"), "");
+    assert.throws(() => packagedUpdateArchive("x64", context, root));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an acceptance build trusts one test key, never one app.zon trusts, and names its files *-updatetest", () => {
