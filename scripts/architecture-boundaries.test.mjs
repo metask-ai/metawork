@@ -854,9 +854,9 @@ test("official update checks belong to the distribution alone and stay outside A
     build,
     /if \(!distribution\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/,
   );
-  // Both packagers build the distribution.
+  // Both packagers build the distribution through build.mjs.
   assert.match(read("scripts/package-macos.mjs"), /"--distribution"/);
-  assert.match(read("scripts/package-windows.mjs"), /"-Dartifact=release",/);
+  assert.match(read("scripts/package-windows.mjs"), /distribution: true,/);
   // The Application only watches the SDK updater. The engine calls the
   // observer under its posting lock, so the observer never sends a request.
   const app = read("src/app.zig");
@@ -1000,7 +1000,7 @@ test("artifact identities preserve development and isolate automation namespaces
       /-Ddistribution|"distribution", "Build/,
       file,
     );
-  assert.match(read("scripts/package-windows.mjs"), /"-Dartifact=release",/);
+  assert.match(read("scripts/package-windows.mjs"), /distribution: true,/);
   assert.match(read("scripts/build.mjs"), /distribution\s*\?\s*"release"/);
   assert.match(read("scripts/run-tests.mjs"), /"-Dartifact=release",/);
 });

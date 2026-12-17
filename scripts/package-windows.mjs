@@ -13,7 +13,12 @@ import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
-import { buildFrontend, nativeCli, repositoryRoot } from "./build.mjs";
+import {
+  buildFrontend,
+  buildNative,
+  nativeCli,
+  repositoryRoot,
+} from "./build.mjs";
 import { readNativePackageManifest } from "./package-metadata.mjs";
 import {
   readUpdateConfig,
@@ -572,24 +577,14 @@ async function packageWindows() {
   });
   await buildFrontend(repositoryRoot, { target: bundle.target });
   rmSync(distribution.releaseBuildPath, { recursive: true, force: true });
-  await runChild(
-    "zig",
-    [
-      "build",
-      `-Dtarget=${bundle.target}`,
-      "-Doptimize=ReleaseSafe",
-      // The installed distribution is the release identity.
-      "-Dartifact=release",
-      ...(updateTestKey === null ? [] : [`-Dupdate-test-key=${updateTestKey}`]),
-      "--prefix",
-      distribution.releaseBuildPath,
-    ],
-    {
-      cwd: repositoryRoot,
-      label: "Isolated Windows ReleaseSafe build",
-      timeoutMs: null,
-    },
-  );
+  // The installed distribution, in its own prefix.
+  await buildNative(repositoryRoot, {
+    optimize: "ReleaseSafe",
+    target: bundle.target,
+    distribution: true,
+    updateTestKey,
+    installPrefix: distribution.releaseBuildPath,
+  });
   const releaseExecutablePath = path.join(
     distribution.releaseBuildPath,
     "bin",
