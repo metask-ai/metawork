@@ -13,7 +13,11 @@ const options = parseOptions(process.argv.slice(2));
 let catalogLists = 0;
 const imageData =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3V8AAAAASUVORK5CYII=";
-if (options.transport === "stdio") startStdio();
+// A stdio server that starts slowly: wait before reading the first request,
+// the way a busy machine delays a real server's process start.
+if (options.transport === "stdio" && options.startupDelayMs > 0)
+  setTimeout(startStdio, options.startupDelayMs);
+else if (options.transport === "stdio") startStdio();
 else startHttp();
 
 function startStdio() {
@@ -1213,6 +1217,7 @@ function trace(event) {
 function parseOptions(args) {
   let protocolVersion = null;
   let delayMs = 0;
+  let startupDelayMs = 0;
   let invalidCatalog = false;
   let tracePath = null;
   let transport = "stdio";
@@ -1236,6 +1241,9 @@ function parseOptions(args) {
         break;
       case "--delay-ms":
         delayMs = Number(args[(index += 1)] ?? "");
+        break;
+      case "--startup-delay-ms":
+        startupDelayMs = Number(args[(index += 1)] ?? "");
         break;
       case "--invalid-catalog":
         invalidCatalog = true;
@@ -1297,6 +1305,9 @@ function parseOptions(args) {
     !Number.isSafeInteger(delayMs) ||
     delayMs < 0 ||
     delayMs > 10_000 ||
+    !Number.isSafeInteger(startupDelayMs) ||
+    startupDelayMs < 0 ||
+    startupDelayMs > 10_000 ||
     !Number.isSafeInteger(brokenToolCalls) ||
     brokenToolCalls < 0 ||
     !Number.isSafeInteger(ttlMs) ||
@@ -1307,6 +1318,7 @@ function parseOptions(args) {
   return {
     protocolVersion,
     delayMs,
+    startupDelayMs,
     invalidCatalog,
     tracePath,
     transport,
