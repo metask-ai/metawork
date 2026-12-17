@@ -21,6 +21,7 @@ import {
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { nativeCli } from "../build.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -76,10 +77,15 @@ async function main([work, port]) {
   mkdirSync(served, { recursive: true });
   const trustedSeed = path.join(work, "trusted.key");
   const otherSeed = path.join(work, "untrusted.key");
-  const trustedKey = run(process.execPath, [signer, "test-key", trustedSeed], {
-    capture: true,
-  });
-  run(process.execPath, [signer, "test-key", otherSeed], { capture: true });
+  // The SDK writes each seed and prints its public key.
+  const keygen = (seed) =>
+    run(
+      process.execPath,
+      [nativeCli, "update", "keygen", "--private-key", seed],
+      { capture: true },
+    );
+  const trustedKey = keygen(trustedSeed);
+  keygen(otherSeed);
 
   const manifestPath = path.join(root, "app.zon");
   const manifest = readFileSync(manifestPath);

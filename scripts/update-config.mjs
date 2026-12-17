@@ -1,7 +1,5 @@
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
 // The `.updates` block of app.zon, which the Native SDK updater reads. One
 // copy of it serves the runner (build.zig), the packager and the feed
@@ -9,21 +7,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // it opens on `    .updates = .{` and closes on the next `    },`.
 export const updatesOpenLine = "    .updates = .{";
 export const updatesCloseLine = "    },";
-
-// Before the release keys existed, app.zon named two public keys nobody
-// holds a private key for: each is the SHA-256 of a fixed label. A build
-// carrying them verifies no feed at all. Signed packages, release feeds and
-// tagged release builds still refuse them (requireReleaseUpdateKeys), so
-// app.zon cannot slip back to them.
-export const placeholderUpdateKeyLabels = Object.freeze([
-  "MetaWork update public key placeholder: primary",
-  "MetaWork update public key placeholder: backup",
-]);
-export const placeholderUpdatePublicKeys = Object.freeze(
-  placeholderUpdateKeyLabels.map((label) =>
-    createHash("sha256").update(label).digest("base64"),
-  ),
-);
 
 export const releaseFeedUrl =
   "https://downloads.metask-ai.com/metawork/updates/{channel}/{target}/native-update.json";
@@ -108,26 +91,9 @@ export function trustedUpdateKeys(config) {
   return [config.publicKey, ...config.publicKeys];
 }
 
-export function hasPlaceholderUpdateKeys(config) {
-  return trustedUpdateKeys(config).some((key) =>
-    placeholderUpdatePublicKeys.includes(key),
-  );
-}
-
-/**
- * Refuses the placeholder keys where a release would trust them: a signed
- * package, a release feed, or a tagged release build.
- */
-export function requireReleaseUpdateKeys(config, purpose) {
-  if (hasPlaceholderUpdateKeys(config))
-    throw new Error(
-      `${purpose} needs the release update keys, but app.zon still names the placeholders (see "发布更新密钥" in docs/release.md)`,
-    );
-}
-
 // An acceptance build (--update-test-key) trusts one test key instead of
 // app.zon's and names what it builds *-updatetest; no release step
-// publishes such a file (sign-update.mjs sign refuses it).
+// publishes such a file (sign-update.mjs release and verify refuse it).
 export const updateTestSuffix = "-updatetest";
 
 /** Whether `fileName` is an acceptance build's artifact. */
@@ -192,26 +158,4 @@ export function releaseArchive(target, version, executableName) {
     fileName,
     url: `${releaseArchiveHost}metawork/v${version}/${fileName}`,
   });
-}
-
-// `node scripts/update-config.mjs --require-release-keys` fails if app.zon
-// names a placeholder; release.yml runs it on every tag.
-const invokedPath = process.argv[1]
-  ? pathToFileURL(path.resolve(process.argv[1])).href
-  : null;
-if (invokedPath === import.meta.url) {
-  try {
-    if (process.argv.slice(2).join(" ") !== "--require-release-keys")
-      throw new Error(
-        "usage: node scripts/update-config.mjs --require-release-keys",
-      );
-    requireReleaseUpdateKeys(
-      readUpdateConfig(fileURLToPath(new URL("../", import.meta.url))),
-      "A tagged release",
-    );
-    console.log("app.zon names the release update keys");
-  } catch (error) {
-    console.error(`error: ${error instanceof Error ? error.message : error}`);
-    process.exitCode = 1;
-  }
 }

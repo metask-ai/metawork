@@ -24,7 +24,6 @@ import {
 } from "./package-metadata.mjs";
 import {
   readUpdateConfig,
-  requireReleaseUpdateKeys,
   requireUpdateTestKey,
   trustedUpdateKeys,
   updateTestArtifactName,
@@ -1000,10 +999,6 @@ async function packageMacos(selection, signing, updateTestKey = null) {
     );
   }
   preflightMacosIcon(macosIconComposerSourcePath, appIconPngSourcePath);
-  // An acceptance build may be signed: it trusts its test key, not app.zon's
-  // keys, and its *-updatetest files are never published.
-  if (signing === "required" && updateTestKey === null)
-    requireReleaseUpdateKeys(updateConfig, "A signed macOS package");
   const identity =
     signing === "required" ? resolveDistributionIdentity() : null;
   if (identity) run(layoutPython, [layoutVerifier, "--check-dependencies"]);

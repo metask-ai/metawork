@@ -19,7 +19,6 @@ import { readNativePackageManifest } from "./package-metadata.mjs";
 import {
   readUpdateConfig,
   releaseArchive,
-  requireReleaseUpdateKeys,
   requireUpdateTestKey,
   trustedUpdateKeys,
   updateTestArtifactName,
@@ -571,10 +570,6 @@ async function packageWindows() {
     { updateTest: updateTestKey !== null },
   );
   const signing = windowsSigningConfiguration(options);
-  // An acceptance build may be signed: it trusts its test key, not app.zon's
-  // keys, and its *-updatetest files are never published.
-  if (signing && updateTestKey === null)
-    requireReleaseUpdateKeys(updateConfig, "A signed Windows package");
 
   const bundle = await resolveAgentCorePackage(repositoryRoot, {
     targetId: distribution.targetId,

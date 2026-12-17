@@ -1,16 +1,11 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  hasPlaceholderUpdateKeys,
   parseUpdateConfig,
-  placeholderUpdateKeyLabels,
-  placeholderUpdatePublicKeys,
   releaseArchive,
   releaseFeedUrl,
   isUpdateTestArtifact,
-  requireReleaseUpdateKeys,
   requireUpdateTestKey,
   trustedUpdateKeys,
   updateTestArtifactName,
@@ -33,45 +28,9 @@ test("app.zon hands updates to the Native SDK on one stable channel", () => {
   const keys = trustedUpdateKeys(config);
   assert.equal(keys.length, 2);
   assert.equal(new Set(keys).size, 2);
-  // The release keys replaced both placeholders: a half-replaced pair would
-  // leave an install trusting a key nobody can sign with.
-  assert.equal(hasPlaceholderUpdateKeys(config), false);
-  assert.deepEqual(
-    keys.filter((key) => placeholderUpdatePublicKeys.includes(key)),
-    [],
-  );
   for (const key of keys)
     assert.equal(Buffer.from(key, "base64").toString("base64"), key);
   for (const key of keys) assert.equal(Buffer.from(key, "base64").length, 32);
-});
-
-test("the placeholder keys are hashes of fixed labels nobody holds a key for", () => {
-  assert.deepEqual(
-    placeholderUpdatePublicKeys,
-    placeholderUpdateKeyLabels.map((label) =>
-      createHash("sha256").update(label).digest("base64"),
-    ),
-  );
-  const placeholders = {
-    publicKey: placeholderUpdatePublicKeys[0],
-    publicKeys: [placeholderUpdatePublicKeys[1]],
-  };
-  assert.equal(hasPlaceholderUpdateKeys(placeholders), true);
-  assert.throws(
-    () => requireReleaseUpdateKeys(placeholders, "A signed package"),
-    /A signed package needs the release update keys/u,
-  );
-  const release = { publicKey: "AAAA", publicKeys: ["BBBB"] };
-  assert.equal(hasPlaceholderUpdateKeys(release), false);
-  requireReleaseUpdateKeys(release, "A signed package");
-  // One placeholder left behind still counts.
-  assert.equal(
-    hasPlaceholderUpdateKeys({
-      publicKey: "AAAA",
-      publicKeys: [placeholderUpdatePublicKeys[1]],
-    }),
-    true,
-  );
 });
 
 test("build.zig strips .updates by the same lines the scripts read it by", () => {
@@ -141,17 +100,11 @@ test("release archives live in the version directory under the target's names", 
   );
 });
 
-test("tags refuse the placeholder keys and every Windows package is checked", () => {
-  const release = read(".github/workflows/release.yml");
-  const draft = release.slice(
-    release.indexOf("\n  draft:"),
-    release.indexOf("\n  windows:"),
-  );
-  assert.match(
-    draft,
-    /run: node scripts\/update-config\.mjs --require-release-keys/u,
-  );
-  for (const workflow of [release, read(".github/workflows/ci.yml")])
+test("every Windows package is checked", () => {
+  for (const workflow of [
+    read(".github/workflows/release.yml"),
+    read(".github/workflows/ci.yml"),
+  ])
     assert.match(
       workflow,
       /node scripts\/sign-update\.mjs check "\$\{archives\[0\]\}" "\$target"/u,

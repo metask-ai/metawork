@@ -35,7 +35,7 @@
 
 应用内更新由 Native SDK 负责：客户端按 `app.zon` 的 `.updates` 读取 `https://downloads.metask-ai.com/metawork/updates/{channel}/{target}/native-update.json`，用其中信任的公钥验签后下载、校验并安装更新 ZIP。渠道只有 `stable`。feed 的地址固定，与版本无关：已安装的客户端只会请求这一个地址。
 
-`npm run package:windows` 用同一个已签名镜像同时产出安装器和 `metawork-<版本>-windows-<x64|arm64>.zip`；`npm run package:macos` 在 Developer ID 签名、公证之后产出与 DMG 内应用逐字节相同的 `metawork-<版本>-macos-<arm64|x64>.zip`，以及 SDK 放入应用包的 `Contents/Helpers/native-update` 和 `native-update.keys`。签名打包拒绝占位公钥。
+`npm run package:windows` 用同一个已签名镜像同时产出安装器和 `metawork-<版本>-windows-<x64|arm64>.zip`；`npm run package:macos` 在 Developer ID 签名、公证之后产出与 DMG 内应用逐字节相同的 `metawork-<版本>-macos-<arm64|x64>.zip`，以及 SDK 放入应用包的 `Contents/Helpers/native-update` 和 `native-update.keys`。
 
 从第一个打开 SDK 更新的版本起，每次发版依次：
 
@@ -52,21 +52,21 @@ node scripts/sign-update.mjs release <版本>
 
 CI 的 Windows 打包作业用一次性生成的密钥对本次 ZIP 运行 `node scripts/sign-update.mjs check`，确认它能通过 SDK 的签名检查；发布密钥从不进入 CI。
 
-`sign` 和 `verify` 只接受正式归档：文件名带 `-updatetest` 的拒收；另外读归档里应用信任的公钥（Windows 是 `native-install.json` 的 `update_public_keys`，macOS 是应用的 `native-update.keys`），和 `app.zon` 的公钥逐把比对，不一致也拒收。验收构建改成正式文件名，仍然签不出 feed。
+`release` 和 `verify` 只接受正式归档：文件名带 `-updatetest` 的拒收；另外读归档里应用信任的公钥（Windows 是 `native-install.json` 的 `update_public_keys`，macOS 是应用的 `native-update.keys`），和 `app.zon` 的公钥逐把比对，不一致也拒收。验收构建改成正式文件名，仍然签不出 feed。
 
 ### 验收构建
 
-`npm run package:windows -- x64 --update-test-key <base64 公钥>`、`npm run package:macos -- arm64 --update-test-key <base64 公钥>` 打的是验收构建：runner 和安装包只信任这把测试钥（它不能是 `app.zon` 已信任的钥），产物名带 `-updatetest`。验收构建可以签名，但它的文件只给验收用，不上传到下载主机。测试钥由 `node scripts/sign-update.mjs test-key <种子文件>` 生成，用完即删；验收 feed 由 `test-feed` 签，只签 `-updatetest` 归档，归档地址只能是 loopback 的 http。CI 的「Update acceptance (Windows x64)」作业就是这样准备两个版本的，见[验证规范](validation.md#应用内更新工作区与-task-历史)。
+`npm run package:windows -- x64 --update-test-key <base64 公钥>`、`npm run package:macos -- arm64 --update-test-key <base64 公钥>` 打的是验收构建：runner 和安装包只信任这把测试钥（它不能是 `app.zon` 已信任的钥），产物名带 `-updatetest`。验收构建可以签名，但它的文件只给验收用，不上传到下载主机。测试钥由 `native update keygen --private-key <种子文件>` 生成，用完即删；验收 feed 由 `test-feed` 签，只签 `-updatetest` 归档，归档地址只能是 loopback 的 http。CI 的「Update acceptance (Windows x64)」作业就是这样准备两个版本的，见[验证规范](validation.md#应用内更新工作区与-task-历史)。
 
 ### 发布更新密钥
 
 客户端信任 `app.zon` `.updates` 中的 `public_key`（主钥 A）和 `public_keys`（离线备用钥 B）。两把私钥都只由发布负责人在发布机上生成和保管，不进入仓库、任何检出或 worktree、构建产物、下载主机或 CI；签 feed 只在发布机上做。
 
-`sign-update.mjs` 的 `release` 和 `sign` 按这个顺序找 A：`--private-key <路径>`（单次指定）；环境变量 `METAWORK_UPDATE_SIGNING_KEY`（值是路径，用来覆盖默认位置）；默认位置 `~/.native/update-keys/com.metask.metawork/update-A.key`。`~` 照 Native SDK 工具的做法取：先 `HOME`，再 `USERPROFILE`。`~/.native` 是 Native SDK 的用户级工具目录（SDK 自己的 Android 调试签名钥也在 `~/.native/android/debug.keystore`），按 app id 分子目录，同一台机器上别的应用不会混用。三处都没有时命令报错，并写出默认位置。默认位置不放在 `~/.metawork` 下：那里是 MetaWork 的全局指令目录，App 的 Agent 会去读。落在仓库目录里的路径（worktree 也在其中）无论从哪里给出都会被拒绝。脚本不读、不打印、不记录私钥内容，签名出错时也不写出它的路径。
+`sign-update.mjs release` 按这个顺序找 A：`--private-key <路径>`（单次指定）；环境变量 `METAWORK_UPDATE_SIGNING_KEY`（值是路径，用来覆盖默认位置）；默认位置 `~/.native/update-keys/com.metask.metawork/update-A.key`。`~` 照 Native SDK 工具的做法取：先 `HOME`，再 `USERPROFILE`。`~/.native` 是 Native SDK 的用户级工具目录（SDK 自己的 Android 调试签名钥也在 `~/.native/android/debug.keystore`），按 app id 分子目录，同一台机器上别的应用不会混用。三处都没有时命令报错，并写出默认位置。默认位置不放在 `~/.metawork` 下：那里是 MetaWork 的全局指令目录，App 的 Agent 会去读。落在仓库目录里的路径（worktree 也在其中）无论从哪里给出都会被拒绝。脚本不读、不打印、不记录私钥内容，签名出错时也不写出它的路径。
 
 **清理 Native SDK 缓存时只删 `~/.native/toolchains`（下载的工具链），不能删整个 `~/.native`：** 那样会连同 `update-keys` 下的主钥一起删掉，丢了只能按[换钥](#换钥)规程处理。
 
-仓库已填入两把正式公钥（2026-12-16）。此前的两把**占位公钥**（固定标签的 SHA-256，没有人持有对应私钥）仍被签名打包、`sign-update.mjs sign`/`release` 和推送的版本标签拒绝，防止退回到占位值。
+仓库已填入两把正式公钥（2026-12-16）。
 
 首次填写（已于 2026-12-16 完成，换钥时照同样步骤生成新钥）：
 

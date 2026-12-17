@@ -32,7 +32,7 @@ import {
   verifyFeed,
 } from "./sign-update.mjs";
 import { startUpdateFeedServer } from "./test-support/update-feed-server.mjs";
-import { placeholderUpdatePublicKeys } from "./update-config.mjs";
+import { nativeCli } from "./build.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const python = process.platform === "win32" ? "python" : "python3";
@@ -205,37 +205,6 @@ test("a release feed binds this app, version, target, channel and archive", asyn
   );
 });
 
-test("release feeds refuse the placeholder keys before reading anything back", async (t) => {
-  const dir = mkdtempSync(path.join(tmpdir(), "metawork-update-refuse-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const real = releaseContext(root);
-  // The test's own sample of a manifest that still names the placeholders.
-  const context = {
-    ...real,
-    config: {
-      ...real.config,
-      publicKey: placeholderUpdatePublicKeys[0],
-      publicKeys: [placeholderUpdatePublicKeys[1]],
-    },
-  };
-  let fetched = 0;
-  await assert.rejects(
-    signRelease({
-      version: real.metadata.version,
-      keyPath: ephemeralKey(dir).seed,
-      output: path.join(dir, "feeds"),
-      context,
-      fetchArchive: async () => {
-        fetched++;
-        return Buffer.alloc(0);
-      },
-    }),
-    /A release feed needs the release update keys/u,
-  );
-  assert.equal(fetched, 0);
-  assert.equal(existsSync(path.join(dir, "feeds")), false);
-});
-
 test("the signer takes no URL, no channel and no downgrade from its caller", () => {
   const source = readFileSync(
     new URL("./sign-update.mjs", import.meta.url),
@@ -256,9 +225,8 @@ test("the signer takes no URL, no channel and no downgrade from its caller", () 
     process.execPath,
     [
       path.join(root, "scripts/sign-update.mjs"),
-      "sign",
-      "a.zip",
-      "windows-x86_64",
+      "release",
+      "1.2.3",
       "--url",
       "https://x",
     ],
@@ -275,7 +243,7 @@ const runSigner = (args) =>
     encoding: "utf8",
   });
 
-test("the release step refuses an acceptance build's *-updatetest archive", (t) => {
+test("a release check refuses an acceptance build's *-updatetest archive", (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), "metawork-update-test-refuse-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const context = releaseContext(root);
@@ -284,13 +252,11 @@ test("the release step refuses an acceptance build's *-updatetest archive", (t) 
     `metawork-${context.metadata.version}-windows-x64-updatetest.zip`,
   );
   writeArchive(archive, "windows-x86_64", context);
-  const key = ephemeralKey(dir);
   const result = runSigner([
-    "sign",
+    "verify",
     archive,
     "windows-x86_64",
-    "--private-key",
-    key.seed,
+    path.join(dir, "feed.json"),
   ]);
   assert.notEqual(result.status, 0);
   assert.match(
@@ -313,9 +279,14 @@ test("an acceptance feed signs only *-updatetest archives, at a loopback address
   writeArchive(archive, target, nextContext);
   const url = `http://127.0.0.1:8123/metawork-${next}-windows-x64-updatetest.zip`;
 
-  // test-key writes a seed and prints its public key.
+  // The SDK's keygen, as the acceptance preparation runs it, writes a seed
+  // and prints the public key the feed is checked against.
   const seed = path.join(dir, "test.key");
-  const generated = runSigner(["test-key", seed]);
+  const generated = spawnSync(
+    process.execPath,
+    [nativeCli, "update", "keygen", "--private-key", seed],
+    { cwd: root, encoding: "utf8" },
+  );
   assert.equal(generated.status, 0, generated.stderr);
   const publicKey = generated.stdout.trim();
   assert.equal(publicKeyFromSeed(readFileSync(seed)), publicKey);
@@ -432,17 +403,14 @@ test("the release step refuses a renamed acceptance build", (t) => {
   );
   const testKey = ephemeralKey(dir);
   writeArchive(archive, "windows-x86_64", context, [testKey.publicKey]);
-  for (const command of [
-    ["sign", archive, "windows-x86_64", "--private-key", testKey.seed],
-    ["verify", archive, "windows-x86_64", path.join(dir, "feed.json")],
-  ]) {
-    const result = runSigner(command);
-    assert.notEqual(result.status, 0);
-    assert.match(
-      result.stderr,
-      /does not trust exactly app\.zon's update keys/u,
-    );
-  }
+  const result = runSigner([
+    "verify",
+    archive,
+    "windows-x86_64",
+    path.join(dir, "feed.json"),
+  ]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /does not trust exactly app\.zon's update keys/u);
 });
 
 test("the release key's default place is the Native SDK's user folder for this app id, outside the repository and ~/.metawork", () => {
@@ -478,7 +446,7 @@ test("the release key's default place is the Native SDK's user folder for this a
   assert.ok(!inside(key, path.join(home, ".native", "toolchains")), key);
 });
 
-test("the release key's path comes from --private-key, the environment or the home folder, and errors never name a given path", (t) => {
+test("the release key's path comes from --private-key, the environment or the home folder, and errors never name a given path", async (t) => {
   assert.equal(signingKeyVariable, "METAWORK_UPDATE_SIGNING_KEY");
   const dir = mkdtempSync(path.join(tmpdir(), "metawork-update-key-path-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -527,15 +495,13 @@ test("the release key's path comes from --private-key, the environment or the ho
     USERPROFILE: home,
   };
   delete environment[signingKeyVariable];
-  const run = (env) =>
-    spawnSync(process.execPath, [signer, "sign", archive, "windows-x86_64"], {
-      cwd: root,
-      encoding: "utf8",
-      env,
-    });
-  // Nothing given and nothing at the default place: a clear error that
-  // names the default place, before anything is signed.
-  const missing = run(environment);
+  // Nothing given and nothing at the default place: `release` names the
+  // default place before it reads back or signs anything.
+  const missing = spawnSync(
+    process.execPath,
+    [signer, "release", context.metadata.version],
+    { cwd: root, encoding: "utf8", env: environment },
+  );
   assert.equal(missing.status, 1);
   assert.ok(missing.stderr.includes(fallback), missing.stderr);
   assert.match(missing.stderr, /set METAWORK_UPDATE_SIGNING_KEY/u);
@@ -544,11 +510,20 @@ test("the release key's path comes from --private-key, the environment or the ho
   const seed = path.join(dir, "secret-folder", "not-the-release.key");
   mkdirSync(path.dirname(seed));
   writeFileSync(seed, readFileSync(ephemeralKey(dir).seed));
-  const wrong = run({ ...environment, [signingKeyVariable]: seed });
-  assert.equal(wrong.status, 1);
-  assert.match(wrong.stderr, /UpdateKeyMismatch|does not match/u);
-  assert.doesNotMatch(wrong.stderr, /secret-folder|not-the-release/u);
-  assert.equal(wrong.stdout, "");
+  const macos = path.join(dir, "macos.zip");
+  writeArchive(macos, "macos-aarch64", context);
+  await assert.rejects(
+    signRelease({
+      version: context.metadata.version,
+      keyPath: releaseKeyPath(undefined, { [signingKeyVariable]: seed }),
+      output: path.join(dir, "feeds"),
+      context,
+      fetchArchive: async () => readFileSync(macos),
+    }),
+    (error) =>
+      /UpdateKeyMismatch|does not match/u.test(error.message) &&
+      !/secret-folder|not-the-release/u.test(error.message),
+  );
   // A key file that is not there: the signer's error loses the path too.
   const absent = path.join(dir, "secret-folder", "absent.key");
   assert.throws(
