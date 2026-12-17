@@ -1061,20 +1061,31 @@ test "the automatic title is asked when the first Run is admitted and lands whil
     try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
 }
 
-test "stopping the first Run cancels its title request and keeps the provisional title" {
+test "stopping the first Run leaves its title request to finish and replace the provisional title" {
     var transport: TitleTransport = .{};
     const scenario = try transport.scenario();
     defer scenario.deinit();
     defer fake_core.releaseControlled();
     defer transport.released.store(true, .release);
     const task = scenario.control.testTask(scenario.task_id).?;
-    var provisional: [256]u8 = undefined;
-    const kept = provisional[0..task.durable.title.len];
-    @memcpy(kept, task.durable.title);
+    const run = &task.durable.runs[0].?;
     try scenario.control.stopTask(scenario.task_id);
-    try TitleTransport.runUntil(&scenario.control, &transport.cancelled);
-    try waitTitleJobsReaped(&scenario.control);
-    try std.testing.expectEqualStrings(kept, task.durable.title);
+    // The Run settles stopped while its title request is still held.
+    var stopped = beginControlWait(&scenario.control);
+    while (true) : (try stopped.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (task_state.terminalPayload(run) != null) break;
+    }
+    try std.testing.expect(!transport.cancelled.isMarked());
+    transport.released.store(true, .release);
+    var landed = beginControlWait(&scenario.control);
+    while (true) : (try landed.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (std.mem.eql(u8, task.durable.title, TitleTransport.title)) break;
+    }
+    try std.testing.expect(!transport.cancelled.isMarked());
     try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
 }
 

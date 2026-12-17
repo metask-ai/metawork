@@ -642,7 +642,7 @@ Task 拥有捕获的自动评审模式、当前请求状态、结果接纳与审
 人工回答入口的前置生命周期同步不得先接纳自动评审结果；有效人工回答通过当前 Task/Run/request 与当次 choice 校验后，在 Task prepare 中使对应评审失效。过期、非法或无法校验的人工响应不能撤销有效评审；已经先被 Host 提交的自动决定也不能被后来回答撤回。
 投递失败后按现有事务回滚并重新提交该观察。Task 状态失效不等于 worker 已静止：Control 必须取消、等待 Completion/watchdog 与 worker 收口后才能释放准备数据和 credential，不能用 Task 删除阻塞或遗留 lease 代替该责任。
 
-首个 Run 的自动标题由 Task 决定何时请求、用什么输入、能否替换标题；请求本身是一次[辅助调用](completion-architecture.md#7-辅助调用)，由 Product Control 在这一轮被接纳后立即作为独立 job 启动，与这一轮并行。job 只持有第一条消息的副本和这一轮模型在 Task execution 上的冻结副本（含准备时的凭据），不持有 Task/Run 指针、Session access 或 Task worker lease，因此不推迟 checkpoint、排队输入、审批切换、恢复或删除；它的请求走窗口进程的 Completion transport，不占执行链路，与这一轮的第一个模型请求同时发出时只共享服务商与密钥。每个 Task 只为第一轮请求一次；job 池同时最多 8 个，池满时标题等下一个空位。Task 删除、Session 关闭、这一轮被停止、应用退出或用户改名后，Control 取消 job；回答回到主线程后按请求身份重新校验，已不需要或不是同一请求的结果直接丢弃，保留临时标题。整次期限 15 秒，输出上限 4096 token，模型声明可以关闭思考时关闭。回复离开 job 前遮掉这次请求带的凭据（自定义服务商的占位 key 除外），成为标题前再按本轮凭据投影；job 在池中时，Task 的退役凭据不释放。
+首个 Run 的自动标题由 Task 决定何时请求、用什么输入、能否替换标题；请求本身是一次[辅助调用](completion-architecture.md#7-辅助调用)，由 Product Control 在这一轮被接纳后立即作为独立 job 启动，与这一轮并行。job 只持有第一条消息的副本和这一轮模型在 Task execution 上的冻结副本（含准备时的凭据），不持有 Task/Run 指针、Session access 或 Task worker lease，因此不推迟 checkpoint、排队输入、审批切换、恢复或删除；它的请求走窗口进程的 Completion transport，不占执行链路，与这一轮的第一个模型请求同时发出时只共享服务商与密钥。每个 Task 只为第一轮请求一次；job 池同时最多 8 个，池满时标题等下一个空位。只有 Task 删除、用户改名或应用退出时 Control 取消 job；这一轮被停止、失败或 Session 关闭都不影响它，job 自己持有所需的一切。回答回到主线程后按请求身份重新校验，已不需要或不是同一请求的结果直接丢弃，保留临时标题。整次期限 15 秒，输出上限 4096 token，模型声明可以关闭思考时关闭。回复离开 job 前遮掉这次请求带的凭据（自定义服务商的占位 key 除外），成为标题前再按本轮凭据投影；job 在池中时，Task 的退役凭据不释放。
 
 Application 关闭 Product 路径时必须遵守以下顺序：
 

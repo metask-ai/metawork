@@ -142,14 +142,13 @@ pub fn fallback(run: *task_state.RunRecord) void {
     _ = execution.automatic_title.state.cmpxchgStrong(.pending, .ready, .acq_rel, .acquire);
 }
 
-/// Whether the Task still wants the title of this Run: not deleted, its
-/// Session not closing, the Run not stopped, the app not shutting down, and
-/// no name the person gave it.
+/// Whether the Task still wants the title of this Run: not deleted, the app
+/// not shutting down, and no name the person gave it. The title names what
+/// the person asked, so how the Run ends -- stopped, failed, its Session
+/// closed -- does not matter: the request already owns all it needs.
 fn wanted(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
     const title = &run.execution.?.automatic_title;
     return task.deletion == .idle and
-        std.meta.activeTag(runtime_module.sessionState(task)) != .closing and
-        run.pending_termination.load(.acquire) == .none and
         !title.cancel_requested.load(.acquire) and !title.user_overrode;
 }
 
