@@ -185,8 +185,10 @@ pub const automatic_workspace_directory = "workspaces";
 /// The directories inside the data directory that hold MetaWork's own state:
 /// history, the user's settings, Composer drafts, credentials, MCP
 /// configuration, AgentCore state, the Office Skills earlier releases
-/// published (`builtin-office`, left on disk), product components,
-/// downloaded installers, fault records and, on macOS, the Native SDK's
+/// published (`builtin-office`, left on disk), product components, the
+/// installers Windows releases 0.3.3 to 0.3.8 downloaded (`updates`, left on
+/// disk; nothing writes it since 0.3.9: docs/transition-compatibility.md,
+/// "旧更新器的下载目录"), fault records and, on macOS, the Native SDK's
 /// single-instance lock under `data`. The Agent denies built-in Write and Edit
 /// into each of them, and into every file directly in the data directory.
 /// The automatic Workspace system root

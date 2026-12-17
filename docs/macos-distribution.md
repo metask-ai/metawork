@@ -2,7 +2,7 @@
 
 > 状态：macOS 本地签名、Developer ID、DMG、公证和发布验证的 source of truth
 
-本文定义 macOS 平台使用的两套签名身份。Apple Development 只保证本机构建在重新签名后仍有稳定 `TeamIdentifier`，从而维持 Account Keychain 身份；它不是分发身份。`npm run package:macos` 使用独立的 `Developer ID Application` identity，按显式架构选择生成经过签名、公证和验证的 DMG，以及包含已 staple 应用的更新 ZIP；ZIP 的发布与签名入口见[发布流程](release.md#macos-应用内更新)。
+本文定义 macOS 平台使用的两套签名身份。Apple Development 只保证本机构建在重新签名后仍有稳定 `TeamIdentifier`，从而维持 Account Keychain 身份；它不是分发身份。`npm run package:macos` 使用独立的 `Developer ID Application` identity，按显式架构选择生成经过签名、公证和验证的 DMG，以及包含已 staple 应用的更新 ZIP；ZIP 的发布与签名入口见[发布流程](release.md#更新包与签名-feed)。
 
 开发和打包签名彼此独立：跨平台 `scripts/dev.mjs` 独占 Apple Development 本地签名策略，setup 只复用该 owner；`scripts/package-macos.mjs` 选择 Developer ID、准备打包输入并验证 SDK 产物。正式分发不能在 identity 缺失或歧义时回退到开发证书、自签名或 ad-hoc 签名。
 
@@ -131,8 +131,6 @@ npm run package:macos -- arm64 --signing none
 
 该入口向 SDK 传 `--signing adhoc`，在没有分发凭据的 CI 上验证应用、rg 的签名、架构、主程序 section、最低系统、图标、Renderer 和声明的资源字节。输出只供验证。正式路径才使用钥匙串、归档、公证及 Gatekeeper。
 
-DMG 是拖放式分发，不提供能代替用户退出旧 Host 的安装器事务。第一次部署具备单实例能力的版本时，测试者或用户必须先显式退出仍在运行的旧 MetaWork，再替换 `/Applications` 中的 `.app`；旧 Host 尚未持有数据目录 lease，也不理解新的启动转交协议，因此这一代际边界不具备并行运行或双写保护。完成首次切换后，同一 artifact 与数据目录的兼容版本由应用自身执行单实例转交。
-
 ### 正式产物的验证与恢复
 
 打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证。检查 Icon Composer 结构、源 PNG 和 Xcode actool build 允许清单（`scripts/macos-icon-preflight.mjs`，这是 MetaWork 自己的打包检查，不是 Native SDK 兼容能力）。SDK 用 actool 编译图标；更新允许清单前须复核多尺寸渲染。主程序 ReleaseSafe 构建开启自动更新检查，打包器记录原始 Mach-O 的所有 file-backed section。macOS 最低系统由 `app.zon` 声明，开发版和正式版均要求 macOS 13.0。打包时核验 Info.plist 的 `LSMinimumSystemVersion` 和主程序的 Mach-O minos 均为 13.0。
@@ -145,11 +143,11 @@ SDK 从 `app.zon` 读取 Icon Composer 源和仅供 macOS 打包的 rg、许可�
 
 **全部校验通过后才能上传和发布。** 成功时输出带架构名的 DMG、ZIP 和各自的 SHA-256，然后才开始下一个架构。失败时整个命令返回非零；已经完成的前序架构独立有效。SDK 的 notarytool 等待没有脚本设置的两小时上限。失败后记录阶段及已有 submission ID，用原 ID 查询结果以便诊断。可恢复的网络或时间戳故障仅重新运行失败架构的完整 `npm run package:macos -- arm64` 或 `-- x64`；凭据、输入、公证拒绝或验证失败先处理原因。签名机锁屏后若找不到 `metawork-notary`，在本机恢复钥匙串访问再重试。
 
-DMG 里的应用是正式版身份 `com.metask.metawork`，数据在 `~/Library/Application Support/MetaWork/Data`，日志在 `~/Library/Logs/MetaWork`；本地开发构建仍是 `com.metask.metawork.dev` 和 `MetaWork Dev`，两者不共用数据和凭据。从 0.3.x 换成正式版身份时 bundle id 不同，SDK 更新器不能原地替换，只能由用户从 DMG 拖入覆盖。DMG 是只读拖拽分发容器，不是带安装逻辑的 PKG。装好之后由 SDK 在应用内更新（见 [Product 架构](product-architecture.md#28-应用内更新)）：用户可写的安装在重启或退出时替换；由别人拥有、需要管理员授权才能替换的安装（例如管理员装进「应用程序」的副本），要用户点「重启并安装」并输入管理员密码；不在可写位置的副本（例如直接从 DMG 打开）不能自动更新，界面提示移到「应用程序」。打包入口显式开启 `automatic-update-check`。手动验证正式版构建时不要用 `open`：LaunchServices 不带终端的环境变量；在终端设好 `NATIVE_SDK_UPDATES_FEED_URL`（见[与生产 feed 隔离](release.md#与生产-feed-隔离)）后直接运行 `/Applications/MetaWork.app/Contents/MacOS/metawork`。`.dev` identity 仍是当前产品 Bundle ID，不因产物改为 DMG 而自动升级成独立 production channel。
+DMG 里的应用是正式版身份 `com.metask.metawork`，数据在 `~/Library/Application Support/MetaWork/Data`，日志在 `~/Library/Logs/MetaWork`；本地开发构建仍是 `com.metask.metawork.dev` 和 `MetaWork Dev`，两者不共用数据和凭据。从 0.3.x 换成正式版身份时 bundle id 不同，SDK 更新器不能原地替换，只能由用户从 DMG 拖入覆盖。DMG 是只读拖拽分发容器，不是带安装逻辑的 PKG。装好之后由 SDK 在应用内更新（见 [Product 架构](product-architecture.md#28-应用内更新)）：用户可写的安装在重启或退出时替换；由别人拥有、需要管理员授权才能替换的安装（例如管理员装进「应用程序」的副本），要用户点「重启并安装」并输入管理员密码；不在可写位置的副本（例如直接从 DMG 打开）不能自动更新，界面提示移到「应用程序」。打包入口显式开启 `automatic-update-check`。手动验证正式版构建时按[与生产 feed 隔离](release.md#与生产-feed-隔离)经 LaunchServices 用 `open -n --env` 启动，不要从终端直接运行 `Contents/MacOS/metawork`。
 
 普通 `check`、`test`、Debug/Release build、Windows baseline 和 automation 不依赖 Apple Development、Developer ID 或 notary credential，也不访问真实 Keychain。
 
-跨平台标签、CI 打包、正式产物上传和更新清单发布见[发布流程](release.md)。
+跨平台标签、CI 打包、正式产物上传、更新 feed 与浏览器清单的发布见[发布流程](release.md)。
 
 ## Office Skill
 

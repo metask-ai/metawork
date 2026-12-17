@@ -66,7 +66,7 @@ export function updateMarker(
 }
 
 /**
- * The status as text and buttons (plan §3). `platform` picks the small
+ * The status as text and buttons. `platform` picks the small
  * print of a ready release: Windows switches at the next launch, a macOS
  * install the person can write replaces itself when MetaWork quits.
  */

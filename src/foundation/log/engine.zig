@@ -1006,7 +1006,7 @@ test "dedicated fields encode public facts without the original path or endpoint
         .model = log.Model.init("gpt-4.1", .responses),
         .request = log.RequestId.init("req_1529"),
         .path = log.PathFeatures.init("/tmp/私 密", .external, false),
-        .http = log.HttpSummary.init(.update, .head, 503, .read_failed, true, false),
+        .http = log.HttpSummary.init(.office_component, .head, 503, .read_failed, true, false),
     });
     const result = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, public.json(), .{});
     defer result.deinit();

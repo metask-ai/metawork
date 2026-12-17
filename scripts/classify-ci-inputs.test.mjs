@@ -54,6 +54,11 @@ test("Native test and distribution changes select their respective jobs", () => 
     "scripts/update-config.mjs",
     "scripts/sign-update.mjs",
     "src/product/skill/builtin/office/SKILL.md",
+    // The Windows installer's scripts are not inputs of the Native graph.
+    "scripts/package-windows.mjs",
+    "scripts/sign-windows-file.mjs",
+    "scripts/ci/windows-migration.ps1",
+    "scripts/ci/install-nsis.ps1",
   ];
   assert.deepEqual(classifyChangedPaths([...native, ...packaging]), {
     native,
@@ -68,6 +73,7 @@ test("Windows migration follows installer inputs", () => {
     "scripts/ci/windows-migration.ps1",
     "scripts/ci/windows-identity-retire.ps1",
     "scripts/packager-owned-files.mjs",
+    "scripts/package-windows.mjs",
     "app.zon",
     "src/product/skill/builtin/office/SKILL.md",
   ]) {

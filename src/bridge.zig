@@ -21,7 +21,6 @@ pub const Dispatcher = dispatcher_impl.Dispatcher;
 pub const DispatcherPlatform = dispatcher_impl.Platform;
 pub const DispatcherAutomationAuthority = dispatcher_impl.AutomationAuthority;
 pub const McpManagementHost = dispatcher_impl.McpManagementHost;
-pub const UpdatesHost = dispatcher_impl.UpdatesHost;
 pub const FeedbackDescription = dispatcher_impl.FeedbackDescription;
 pub const SettingsView = dispatcher_impl.SettingsView;
 pub const SettingsChange = dispatcher_impl.SettingsChange;

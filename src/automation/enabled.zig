@@ -120,7 +120,6 @@ pub const Runtime = struct {
 
     pub fn builtinPolicy(self: *Runtime, base: native_sdk.BridgePolicy) native_sdk.BridgePolicy {
         if (!self.bridgeHarnessActive()) return base;
-        if (comptime bridge.policy.builtin_command_count == 0) return base;
         std.debug.assert(base.commands.len == self.builtin_commands.len);
         for (base.commands, 0..) |command, index| {
             self.builtin_commands[index] = command;

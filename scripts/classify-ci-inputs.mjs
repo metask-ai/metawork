@@ -46,7 +46,6 @@ const windowsInputs = new Set([
   "scripts/ci/windows-identity-retire.ps1",
   "scripts/packager-owned-files.mjs",
   "scripts/ci/install-nsis.ps1",
-  "scripts/package-windows.mjs",
   "scripts/sign-windows-file.mjs",
 ]);
 
@@ -94,8 +93,7 @@ export function classifyChangedPaths(paths) {
   const packaging = [];
   for (const file of paths) {
     const shared = sharedInputs.has(file);
-    if (shared || windowsInputs.has(file) || file === "scripts/run-tests.mjs")
-      native.push(file);
+    if (shared || file === "scripts/run-tests.mjs") native.push(file);
     if (
       shared ||
       windowsInputs.has(file) ||

@@ -328,13 +328,13 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 组件身份由目标架构、组装布局和所选上游输入摘要决定。应用升级而输入不变时复用原代次。安装失败保留原来的已发布目录；重新安装产生新代次。
 
-职责按「更新」的拆法分两层：
+职责分两层：
 
-- **Product**（`src/product/office_component.zig` 的 `Runtime`）：管阶段、原因、revision、当前作业和用户动作，只在主线程运行，不做 I/O。它和更新的 Runtime 一样由 Product Control 持有，状态变化的日志也由 Product Control 写；Application 经 `office_component.Management` 的 recover、request、report 三个入口调用它。动作按 revision 提交，通过后交给 Application 一个作业：恢复、安装或取消，每个作业有自己的 id。Application 的汇报按作业 id 认领，不是当前作业的汇报一律丢弃。重复的安装请求共享正在运行的作业；作业结束后才到的取消不接受，状态也不退回。
+- **Product**（`src/product/office_component.zig` 的 `Runtime`）：管阶段、原因、revision、当前作业和用户动作，只在主线程运行，不做 I/O。它由 Product Control 持有，状态变化的日志也由 Product Control 写；Application 经 `office_component.Management` 的 recover、request、report 三个入口调用它。动作按 revision 提交，通过后交给 Application 一个作业：恢复、安装或取消，每个作业有自己的 id。Application 的汇报按作业 id 认领，不是当前作业的汇报一律丢弃。重复的安装请求共享正在运行的作业；作业结束后才到的取消不接受，状态也不退回。
 - **Application**（`src/app/office_component.zig` 的 `Installer`）：只跑作业，不判断状态。它在一个 worker 上逐文件下载、核对长度与摘要、在本机组装、验证清单及导入后原子发布，并经主线程唤醒汇报各阶段、进度和结果；进度每秒最多唤醒几次。核对过的输入以 SHA-256 为名留在组件目录的 `downloads/` 下，取消或失败后再装只下载还没有的文件，已有的重新核对长度与摘要后直接用；下载中的文件是 `<sha256>.partial`，不续传，再装时删掉重下。锁里没有的文件每次安装前删除；代次发布后，或启动时已就绪，整个 `downloads/` 删除。导入检查加载 python-docx、python-pptx、openpyxl、XlsxWriter、lxml 和 Pillow 的二进制模块。Application 的 `Coordinator` 只把命令交给 `Installer`、把汇报交回 Product，自己不持有状态。
 - 取消与切换当前代次在同一提交边界排序：替换 `current` 之前收到的取消使作业结束为已取消，之后收到的不再生效。
 
-下载规则由组件自己的模块（`src/app/office_component_download.zig`）负责。调用方只交出锁定的输入和来源，不交出地址。自家下载站与更新一样不跟随跳转；只有上游 GitHub 的运行时归档允许跳转一次，并且只能跳到 `release-assets.githubusercontent.com`。下载站可用时，上游一个请求都不发；下载站不可达或字节不符时，才读同一文件的锁定上游地址。
+下载规则由组件自己的模块（`src/app/office_component_download.zig`）负责。调用方只交出锁定的输入和来源，不交出地址。自家下载站不跟随跳转；只有上游 GitHub 的运行时归档允许跳转一次，并且只能跳到 `release-assets.githubusercontent.com`。下载站可用时，上游一个请求都不发；下载站不可达或字节不符时，才读同一文件的锁定上游地址。
 
 组件保存在数据目录的 `components` 下，该目录与其他状态目录一样对 built-in Write/Edit 关闭。启动时组件先显示校验中，由 worker 在安装锁内完成恢复后再报告结果：
 

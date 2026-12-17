@@ -38,8 +38,6 @@ $publisher = 'Hangzhou Yuan Renwu Technology Co., Ltd.'
 $manifest = (Resolve-Path 'app.zon').Path
 $manifestBytes = [IO.File]::ReadAllBytes($manifest)
 $manifestText = [Text.Encoding]::UTF8.GetString($manifestBytes)
-$packageId = [regex]::Match($manifestText, '\.id = "([^"]+)"').Groups[1].Value
-Check ($packageId -in @($legacyId, $releaseId)) "Unexpected app.zon id: $packageId"
 
 $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $legacyKey = "$uninstall\$legacyId"
@@ -77,8 +75,9 @@ $accountNames = @('metask-refresh-token', 'metask-refresh-in-flight')
 # What the release build would reach on its own during its first launch:
 # Account's token refresh, with the stand-in token below, and the automatic
 # report of the previous run, which this script ends by force. Both stay on
-# this VM. The update check (metawork.metask-ai.com, a read-only GET after
-# 30 s) and downloads.metask-ai.com stay reachable.
+# this VM. The SDK update check goes to the loopback feed set above, and
+# downloads.metask-ai.com is blocked too, once the released packages are
+# downloaded.
 $hostsFile = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
 $blockedHosts = @('www.metask-ai.com', 'support.metask-ai.com', 'downloads.metask-ai.com')
 $hostsBytes = $null
@@ -144,7 +143,7 @@ function Build-Installer($Id) {
         Check (Test-Path -LiteralPath $copied -PathType Leaf) "The staged image lacks $file"
         Remove-Item -LiteralPath $copied
     }
-    $variant = $manifestText.Replace(".id = `"$packageId`"", ".id = `"$Id`"")
+    $variant = $manifestText.Replace(".id = `"$releaseId`"", ".id = `"$Id`"")
     Check ($variant -ne $manifestText) 'Could not name the other identity in app.zon'
     try {
         [IO.File]::WriteAllText($manifest, $variant)
@@ -474,13 +473,8 @@ function Read-UpdateLog {
 
 $fakes = @()
 try {
-    if ($packageId -eq $legacyId) {
-        $old = (Resolve-Path 'zig-out/package/metawork-*-windows-x64.exe').Path
-        $new = Build-Installer $releaseId
-    } else {
-        $new = (Resolve-Path 'zig-out/package/metawork-*-windows-x64.exe').Path
-        $old = Build-Installer $legacyId
-    }
+    $new = (Resolve-Path 'zig-out/package/metawork-*-windows-x64.exe').Path
+    $old = Build-Installer $legacyId
     Check ([IO.File]::ReadAllText($manifest) -ceq $manifestText) 'app.zon was not restored'
 
     Write-Host 'G1: a silent upgrade into the old folder stops at the Native SDK folder check'
