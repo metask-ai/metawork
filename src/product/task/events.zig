@@ -261,6 +261,22 @@ pub fn admitOutput(
     owned = false;
 }
 
+/// A file the Run showed, as the worker read it again when the Run ended:
+/// the record of its path takes those facts and keeps its place. A path the
+/// Run holds no visible record of has nothing to update.
+pub fn refreshOutput(run: *task_state.RunRecord, receipt: *const agent.OutputReceipt) task_state.EventProjectionError!bool {
+    receipt.validate() catch return error.InvalidDeliveryReceipt;
+    const digest: task_state.OutputRecord.Digest = .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 };
+    for (run.outputs.items) |*existing| {
+        if (existing.redacted or !std.mem.eql(u8, existing.locator, receipt.pathView())) continue;
+        if (existing.kind == receipt.kind and existing.digest != null and std.meta.eql(existing.digest.?, digest)) return false;
+        existing.kind = receipt.kind;
+        existing.digest = digest;
+        return true;
+    }
+    return false;
+}
+
 /// Where the Run's reply has reached: after the output parts it has, in the
 /// Task's presentation order. A receipt adopted after the Run ended, or a
 /// file the user added, lands at the end of the reply this way too.

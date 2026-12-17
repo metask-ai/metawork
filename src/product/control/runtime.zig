@@ -26183,6 +26183,12 @@ test "terminal receipt tail is adopted at the end of the reply before completion
     const execution = run.execution.?;
     // The queued receipt again, and an image whose event never came.
     try execution.terminal_receipts.unsent.appendSlice(execution.allocator, &.{ receipt, try testOutputReceipt(8, "generated-images/tail.png", 32, .image) });
+    // The document as the worker read it again once the Run ended.
+    var refreshed = receipt;
+    refreshed.size_bytes = 19;
+    refreshed.sha256 = @splat(9);
+    try execution.terminal_receipts.shown.append(execution.allocator, refreshed);
+    const placed = run.outputs.items[0].anchor.?;
     _ = task_test_state.recordEventProjectionFailure(run);
     try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
     control.markTerminalRunsBeforeEventDrain();
@@ -26194,6 +26200,10 @@ test "terminal receipt tail is adopted at the end of the reply before completion
     try std.testing.expectEqual(.completed, productTerminalFacts(run).?.outcome);
     try std.testing.expectEqual(@as(usize, 2), run.outputs.items.len);
     try std.testing.expectEqualStrings(receipt.pathView(), run.outputs.items[0].locator);
+    // It holds what the file was when the turn ended, where it was shown.
+    try std.testing.expectEqual(@as(u64, 19), run.outputs.items[0].digest.?.size_bytes);
+    try std.testing.expectEqualSlices(u8, &refreshed.sha256, &run.outputs.items[0].digest.?.sha256);
+    try std.testing.expectEqual(placed, run.outputs.items[0].anchor.?);
     const tail = run.outputs.items[1];
     try std.testing.expectEqualStrings("generated-images/tail.png", tail.locator);
     try std.testing.expectEqual(lifecycle.OutputKind.image, tail.kind.?);

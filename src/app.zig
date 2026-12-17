@@ -188,7 +188,17 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp };
+    }
+
+    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) ?product_task.OwnedFileDelivery.OutputStamp {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        const proof = output_file.locate(self.io, .{
+            .workspace_root = self.root,
+            .relative_path = path,
+            .main_thread_id = self.main_thread_id,
+        }, cancelled) catch return null;
+        return .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds };
     }
 
     fn lastError(context: *anyopaque) ?anyerror {

@@ -2866,7 +2866,8 @@ pub const Runtime = struct {
             .workspace_root = task.durable.workspace_root,
             .id = output.id,
             .locator = output.locator,
-            .digest = output.digest,
+            // What the user was last given at this path.
+            .digest = task_policy.latestOutput(task, output).digest,
             .redacted = output.redacted,
         };
     }
@@ -4127,6 +4128,10 @@ pub const Runtime = struct {
         for (execution.terminal_receipts.unsent.items) |*receipt| {
             try admitOutput(&context, task, run, receipt);
             changed = true;
+        }
+        // Then every file the Run showed is recorded as the Run left it.
+        for (execution.terminal_receipts.shown.items) |*receipt| {
+            if (try refreshOutput(run, receipt)) changed = true;
         }
         execution.terminal_receipts.deinit(execution.allocator);
         return changed;
@@ -6547,6 +6552,7 @@ pub const captureTrackedOutputs = task_events.captureTrackedOutputs;
 const freeTrackedOutputs = task_events.freeTrackedOutputs;
 const admitEventOutput = task_events.admitEventOutput;
 const admitOutput = task_events.admitOutput;
+const refreshOutput = task_events.refreshOutput;
 const replaceEventFileReferences = task_events.replaceEventFileReferences;
 const clearEventFileReferences = task_events.clearEventFileReferences;
 const recordEventFileChanges = task_events.recordEventFileChanges;
@@ -9866,6 +9872,32 @@ test "image Run incremental projection keeps a credential prefix private across 
     try std.testing.expect(redactTrackedTextSecrets(&text, &.{ "dialogue-secret", "image-token" }));
     try std.testing.expectEqualStrings("prefix *** suffix", text.list.items);
     try std.testing.expectEqual(text.list.items.len, text.committed_len);
+}
+
+test "checking an output compares the file with what its path last showed" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    const base: task_state.RunRecord = .{ .id = 1, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = &.{} } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} };
+    var first = [_]task_state.OutputRecord{.{ .id = @splat(1), .locator = @constCast("report.docx"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 11, .sha256 = @splat(1) } }};
+    var second = [_]task_state.OutputRecord{.{ .id = @splat(2), .locator = @constCast("report.docx"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 22, .sha256 = @splat(2) } }};
+    var runs = [_]?task_state.RunRecord{ base, base };
+    runs[1].?.id = 2;
+    runs[1].?.generation = 2;
+    runs[0].?.outputs = .fromOwnedSlice(&first);
+    runs[1].?.outputs = .fromOwnedSlice(&second);
+    runtime.find(1).?.durable.runs = &runs;
+    // The conversation lists the path under its first showing; the check
+    // compares with the later one.
+    const reference = runtime.outputFileReference(1, 1, @splat(1)).?;
+    try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(1))), &reference.id);
+    try std.testing.expectEqual(@as(u64, 22), reference.digest.?.size_bytes);
+    try std.testing.expectEqual(@as([32]u8, @splat(2)), reference.digest.?.sha256);
+    // A later showing no one can see is no baseline.
+    runs[1].?.superseded_by_run_id = 3;
+    try std.testing.expectEqual(@as(u64, 11), runtime.outputFileReference(1, 1, @splat(1)).?.digest.?.size_bytes);
 }
 
 test "an output takes its place in the Task's order and a path shown again moves to its latest place" {

@@ -1162,6 +1162,12 @@ pub const OwnedFileDelivery = struct {
     /// record. The inspection result itself crosses the execution link and
     /// names only the kind of failure.
     last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
+    /// A file's size and modification time, read without reading the file:
+    /// the check at the end of a Run reads a file shown in it again only when
+    /// these moved since it was shown. Null when the file cannot be located.
+    stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) ?OutputStamp = null,
+
+    pub const OutputStamp = struct { size_bytes: u64, modified_ns: i96 };
 
     pub fn lastError(self: *const OwnedFileDelivery) ?anyerror {
         const read = self.last_error_fn orelse return null;

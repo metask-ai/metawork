@@ -256,13 +256,13 @@ pub const TerminalReceipts = struct {
     /// the queue, in call order. Product places them at the end of the Run.
     unsent: std.ArrayList(OutputReceipt) = .empty,
     /// The latest receipt of every path this Run made an output, whether or
-    /// not its event arrived: what Product checks again once the Run ends.
+    /// not its event arrived: what Product reads again once the Run ends, to
+    /// record each file as the turn left it.
     shown: std.ArrayList(OutputReceipt) = .empty,
 
     /// Whether anything here still has to be adopted into the Run's record.
-    /// `shown` is checked, not adopted.
     pub fn isEmpty(self: *const TerminalReceipts) bool {
-        return self.vision_usage == null and self.unsent.items.len == 0;
+        return self.vision_usage == null and self.unsent.items.len == 0 and self.shown.items.len == 0;
     }
 
     pub fn deinit(self: *TerminalReceipts, allocator: std.mem.Allocator) void {
