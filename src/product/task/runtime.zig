@@ -2453,7 +2453,7 @@ pub const Runtime = struct {
 
     /// Whether a title request is still the one its Run waits for, and still
     /// wanted.
-    pub fn automaticTitleCurrent(self: *Runtime, identity: AutomaticTitleIdentity) bool {
+    pub fn automaticTitleCurrent(self: *const Runtime, identity: AutomaticTitleIdentity) bool {
         return automatic_title.current(self, identity);
     }
 

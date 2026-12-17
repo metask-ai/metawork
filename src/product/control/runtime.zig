@@ -5889,7 +5889,7 @@ pub const Runtime = struct {
     fn startAutomaticTitle(self: *Runtime, value: product_task.PreparedAutomaticTitle) !void {
         var prepared = value;
         errdefer prepared.deinit();
-        const config = prepared.execution.input();
+        const config = prepared.route();
         const owner = try self.auxiliaryCompletion(config);
         errdefer owner.deinit();
         _ = try self.automatic_title_jobs.start(self.allocator, .{

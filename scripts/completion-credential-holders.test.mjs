@@ -113,11 +113,11 @@ test("a Run's own credential reaches the model as a bounded copy", () => {
       source,
       /owned_task_execution\.OwnedTaskExecution\.clone\(self\.allocator, config\)/,
     );
-    const prepared = source.split(marker)[1];
+    const prepared = source.split(marker)[1]?.split("\n};\n")[0];
     assert.ok(prepared, `${path} no longer prepares its request`);
     assert.match(
-      prepared.split("\n    }\n")[0],
-      /pub fn deinit\([\s\S]*self\.execution\.deinit\(\);/,
+      prepared,
+      /pub fn deinit\([^)]*\) void \{[^}]*self\.execution\.deinit\(\);/,
     );
   }
 });

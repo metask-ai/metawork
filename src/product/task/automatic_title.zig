@@ -10,12 +10,14 @@
 
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
+const models_contract = @import("metawork_product_models_contract");
 const task_state = @import("product_task_state");
 const task_execution = @import("product_task_execution");
 const owned_task_execution = @import("product_task_execution_binding");
 const runtime_module = @import("runtime.zig");
 const Runtime = runtime_module.Runtime;
 const find = runtime_module.findTask;
+const findConst = runtime_module.findTaskConst;
 
 const capacity = task_state.automatic_title_result_capacity;
 const timeout_ms: u32 = 15_000;
@@ -43,6 +45,12 @@ pub const Prepared = struct {
     /// The Run's model on the Task's execution, with the credential of the
     /// moment the request was prepared.
     execution: owned_task_execution.OwnedTaskExecution,
+
+    /// Where the request goes: the Run's model on the Task's execution, with
+    /// its declarations and the credential copied when it was prepared.
+    pub fn route(self: *const Prepared) models_contract.ConfigInput {
+        return self.execution.input();
+    }
 
     pub fn deinit(self: *Prepared) void {
         std.crypto.secureZero(u8, self.source);
@@ -211,9 +219,12 @@ fn claimed(self: *Runtime, identity: Identity) ?struct { task: *task_state.Task,
 
 /// Main thread. Whether the request is still the one this Run's title
 /// waits for and still wanted; Control cancels a job that is not.
-pub fn current(self: *Runtime, identity: Identity) bool {
-    const found = claimed(self, identity) orelse return false;
-    return wanted(found.task, found.run);
+pub fn current(self: *const Runtime, identity: Identity) bool {
+    const task = findConst(self, identity.task_id) orelse return false;
+    const run = task_state.findRunConst(task.durable.runs, identity.run_id) orelse return false;
+    const execution = run.execution orelse return false;
+    if (execution.automatic_title.state.load(.acquire) != .running or execution.automatic_title.serial != identity.serial) return false;
+    return wanted(task, run);
 }
 
 /// Main thread. Takes a job's answer while the same request is still
