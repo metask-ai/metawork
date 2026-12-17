@@ -5119,6 +5119,65 @@ test("transition T6 is imported only by the Application composition", () => {
 });
 
 /**
+ * Long-term item 「历史中的旧成果形状」 (src/product/task/legacy_outputs.zig):
+ * only Product Task persistence reads through it, and the Host generation
+ * markers older history carries are named only where history is decoded:
+ * the read-only fields of the file reference wire and the SQL row reader's
+ * one normalization.
+ */
+const legacyOutputsModule = "src/product/task/legacy_outputs.zig";
+const legacyOutputMarkerFiles = new Set([
+  legacyOutputsModule,
+  "src/product/task/persistence.zig",
+  "src/product/control/persistence/codec.zig",
+]);
+
+function legacyOutputViolations(file, source) {
+  const violations = [];
+  if (
+    file !== "src/product/task/persistence.zig" &&
+    file !== legacyOutputsModule &&
+    /@import\("[^"]*legacy_outputs\.zig"\)/u.test(source)
+  )
+    violations.push(`${file} imports ${legacyOutputsModule}`);
+  if (!legacyOutputMarkerFiles.has(file)) {
+    const code = zigWithoutTests(source);
+    for (const [name] of code.matchAll(
+      /\b(?:generated_image|generated_video|isGeneratedVideo|normalizeLegacyVideo)\b/gu,
+    ))
+      violations.push(`${file} names ${name}`);
+  }
+  return violations;
+}
+
+test("older history's output shapes are read in one module and named only where history is decoded", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(legacyOutputViolations(file, read(file)), [], file);
+  assert.ok(existsSync(new URL(legacyOutputsModule, root)));
+  for (const [file, source] of [
+    [
+      "src/product/task/view.zig",
+      'const legacy = @import("legacy_outputs.zig");',
+    ],
+    ["src/product/task/runtime.zig", "if (reference.generated_image) return;"],
+    ["src/product/control/files.zig", "ref.normalizeLegacyVideo();"],
+  ])
+    assert.equal(
+      legacyOutputViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  // A name that only contains a marker is not one.
+  assert.deepEqual(
+    legacyOutputViolations(
+      "src/agent/session.zig",
+      "pub const max_generated_video_bytes = 1;",
+    ),
+    [],
+  );
+});
+
+/**
  * Transition T3, the release identity migration
  * (docs/transition-compatibility.md): the identity 0.3.x releases ran as is
  * spelled only in its legacy module, and only Application's composition

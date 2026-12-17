@@ -83,13 +83,10 @@ export function withToolSummary(run) {
         : null,
     });
   }
-  const media = [];
   const candidates = [];
   for (const tool of tools)
     tool.fileRefs.forEach((reference, index) => {
-      if (reference.generatedImage || reference.generatedVideo)
-        media.push(reference);
-      if (!reference.generatedVideo && reference.displayPath)
+      if (reference.displayPath)
         candidates.push({ order: BigInt(tool.order ?? "0"), index, reference });
     });
   candidates.sort((left, right) =>
@@ -126,7 +123,7 @@ export function withToolSummary(run) {
       : run.toolLog,
     fileReferences:
       derived || !run.fileReferences
-        ? { media, links, linksComplete: true }
+        ? { links, linksComplete: true }
         : run.fileReferences,
   };
 }

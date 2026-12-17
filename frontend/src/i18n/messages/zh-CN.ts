@@ -1571,6 +1571,7 @@ export const zhCN: Record<MessageId, string> = {
   "outputs.copy_image": "复制图片",
   "outputs.register": "加入交付成果",
   "outputs.state.registered": "已加入交付成果",
+  "outputs.state.outputs_full": "这一轮的成果已满",
   "outputs.state.edit_prepared": "文件引用已加入输入框。",
   "outputs.state.edit_unavailable": "当前无法引用，请重新检查文件。",
   "outputs.check": "检查文件",

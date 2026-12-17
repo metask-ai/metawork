@@ -1815,6 +1815,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     cases.addImport("image_output", modules.image_output);
     cases.addImport("video_output", modules.video_output);
     cases.addImport("app_output_file", modules.output_file);
+    cases.addImport("product_control_file_preview", modules.product_control_file_preview);
     cases.addImport("account_coordinator", modules.account_coordinator);
     cases.addImport("models_coordinator", modules.models_coordinator);
     cases.addImport("metawork_account", modules.account);
@@ -2142,7 +2143,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     event_sink.addImport("metask_agentcore", sdk);
-    event_sink.addImport("agent_file_delivery", agent_file_delivery);
+    event_sink.addImport("agent_output_receipt", agent_output_receipt);
     const event_pump = b.createModule(.{
         .root_source_file = b.path("src/agent/event_pump.zig"),
         .target = target,
@@ -2232,6 +2233,7 @@ fn wireAgentCore(
     agent_contract.addImport("metask_agentcore", sdk);
     agent_contract.addImport("agent_protocol", agent_protocol);
     agent_contract.addImport("agent_file_delivery", agent_file_delivery);
+    agent_contract.addImport("agent_output_receipt", agent_output_receipt);
     agent_contract.addImport("agent_http_transport", agent_http_transport);
     agent_contract.addImport("metawork_image_metadata", metawork_image_metadata);
     agent_contract.addImport("agent_model_binding", agent_model_binding);
@@ -2323,6 +2325,7 @@ fn wireAgentCore(
     for (bundle.system_frameworks) |framework|
         session.linkFramework(framework, .{});
     session.addImport("agent_file_delivery", agent_file_delivery);
+    session.addImport("agent_output_receipt", agent_output_receipt);
     session.addImport("app_manifest_zon", existingImport(runner, "app_manifest_zon"));
     session.addImport("agent_protocol", agent_protocol);
     session.addImport("agent_model_binding", agent_model_binding);
@@ -3399,7 +3402,7 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption([]const u8, "scheduled_occurrences", @embedFile("frontend/src/contracts/__fixtures__/scheduled-occurrences.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/contracts/__fixtures__/output-save.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "delivered_output", @embedFile("frontend/src/contracts/__fixtures__/delivered-output.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "run_output", @embedFile("frontend/src/contracts/__fixtures__/run-output.fixture"));
     product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));
     product_control_contract_fixture.addOption([]const u8, "session_pressure", @embedFile("frontend/src/contracts/__fixtures__/session-pressure.fixture"));
     product_control_contract_fixture.addOption([]const u8, "search_page", @embedFile("frontend/src/contracts/__fixtures__/search-page.fixture"));

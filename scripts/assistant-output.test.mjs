@@ -368,13 +368,15 @@ function positionedInput(id, anchor, order) {
   };
   return value;
 }
+// An image output of the Run, placed where the reply had reached.
 function image(id, anchor, order) {
   return {
     id,
-    title: "",
     displayPath: `${id}.png`,
-    generatedImage: true,
-    presentationAnchor: { afterOutputCount: anchor, presentationOrder: order },
+    kind: "image",
+    anchor: { afterOutputCount: anchor, presentationOrder: order },
+    sizeBytes: "1",
+    redacted: false,
   };
 }
 function flowLabels(flow) {
@@ -382,9 +384,9 @@ function flowLabels(flow) {
     entry.kind === "assistant"
       ? entry.parts.map((part) => part.ordinal)
       : entry.kind === "image"
-        ? `image:${entry.reference.id}`
+        ? `image:${entry.output.id}`
         : entry.kind === "video"
-          ? `video:${entry.reference.id}`
+          ? `video:${entry.output.id}`
           : entry.kind === "input"
             ? `user:${entry.input.id}`
             : entry.kind,
@@ -404,7 +406,7 @@ function projectedRun(id, overrides = {}) {
     output: output({ response: "done", responseKind: "final" }),
     ...overrides,
   });
-  if (overrides.media) view.fileReferences.media = overrides.media;
+  if (overrides.media) view.outputs = overrides.media;
   return view;
 }
 
@@ -446,10 +448,11 @@ test("generated media follows its assistant text in streaming and terminal Runs"
   const picture = image("picture", 0, "1");
   const video = {
     id: "clip",
-    title: "",
     displayPath: "clip.mp4",
-    generatedVideo: true,
-    presentationAnchor: { afterOutputCount: 0, presentationOrder: "2" },
+    kind: "video",
+    anchor: { afterOutputCount: 0, presentationOrder: "2" },
+    sizeBytes: "1",
+    redacted: false,
   };
   const previews = [video, picture];
   const commentary = ["Generating"];
@@ -557,7 +560,7 @@ test("terminal supplements precede trailing messages and missing anchor pages ca
 test("legacy images follow Run text and precede details and old or new continuation messages", () => {
   const pictures = ["old-a", "old-b"].map((id) => ({
     ...image(id, 0, "1"),
-    presentationAnchor: null,
+    anchor: null,
   }));
   for (const presentationOrder of [null, "1"]) {
     const previous = projectedRun("7", {
@@ -714,7 +717,7 @@ test("legacy image-only Runs place the image and details before trailing input",
       projectedRun("7", {
         output: output(),
         additionalInputs: [input("1", 0)],
-        media: [{ ...image("old", 0, "1"), presentationAnchor: null }],
+        media: [{ ...image("old", 0, "1"), anchor: null }],
       }),
     ],
   });

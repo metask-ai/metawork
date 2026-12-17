@@ -35,6 +35,7 @@ const image_generation = contract.image_generation;
 const generate_image = contract.generate_image;
 const generate_video = contract.generate_video;
 const deliver_file = @import("agent_file_delivery");
+const output_receipt = @import("agent_output_receipt");
 const image_http = @import("agent_http_transport");
 
 pub const Protocol = surface.Protocol;
@@ -96,7 +97,8 @@ const RunImage = struct {
 };
 
 pub const OwnedCoreEvent = event_pump.OwnedCoreEvent;
-pub const FileDeliveryReceipt = deliver_file.Receipt;
+pub const OutputReceipt = output_receipt.OutputReceipt;
+pub const OutputKind = output_receipt.Kind;
 pub const mcp_manage = contract.mcp_manage;
 pub const McpManageInput = mcp_manage.Input;
 pub const McpManageSubmission = mcp_manage.Submission;
@@ -111,6 +113,10 @@ pub const view_image = @import("agent_contract").view_image;
 pub const FileDeliveryInput = deliver_file.Input;
 pub const FileDeliveryInspection = deliver_file.Inspection;
 pub const max_file_deliveries_per_run = deliver_file.max_receipts_per_run;
+pub const max_outputs_per_run = contract.max_outputs_per_run;
+pub const outputTool = contract.outputTool;
+pub const generationTool = contract.generationTool;
+pub const max_shown_outputs_per_run = contract.max_shown_outputs_per_run;
 pub const MultimodalInputLimits = multimodal.InputLimits;
 pub const multimodal_input_limits = multimodal.input_limits;
 comptime {
@@ -538,8 +544,6 @@ pub const Session = struct {
     image_fixture_binding: ?image_generation.OwnedBinding = null,
     run_image: ?RunImage = null,
     image_sends: usize = 0,
-    image_receipts: [image_generation.production_limits.sends_per_run]?image_generation.Receipt = @splat(null),
-    matched_image_receipts: [image_generation.production_limits.sends_per_run]?[tool_route_digest_bytes]u8 = @splat(null),
     image_calls: [image_generation.max_active_calls]?*image_generation.Call = @splat(null),
     run_office: ?read_office.Input = null,
     office_calls: [2]?*std.atomic.Value(bool) = @splat(null),
@@ -556,12 +560,16 @@ pub const Session = struct {
     scheduled_tasks_next_request: u64 = 0,
     run_video: ?VideoGenerationRunInput = null,
     video_attempted: bool = false,
-    video_receipt: ?VideoGenerationReceipt = null,
-    matched_video_receipt: ?[tool_route_digest_bytes]u8 = null,
     video_cancellation: ?*image_http.Cancellation = null,
     delivery_attempts: usize = 0,
-    delivery_receipts: [deliver_file.max_receipts_per_run]?FileDeliveryReceipt = @splat(null),
-    matched_delivery_receipts: [deliver_file.max_receipts_per_run]bool = @splat(false),
+    /// File tool calls whose receipts wait for Core's tool result, each
+    /// matched by the exact result the model got. In call order.
+    pending_outputs: std.ArrayList(PendingOutputs) = .empty,
+    /// Their receipts, in the same order.
+    pending_receipts: std.ArrayList(OutputReceipt) = .empty,
+    next_pending_outputs: u64 = 0,
+    /// The latest receipt of each path this Run made an output.
+    shown_outputs: std.ArrayList(OutputReceipt) = .empty,
     delivery_calls: [deliver_file.max_active_calls]?*std.atomic.Value(bool) = @splat(null),
     id: u64,
     task_id: u64,
@@ -771,8 +779,6 @@ pub const Session = struct {
         self.run_image = image.*;
         image.* = null;
         self.image_sends = 0;
-        @memset(&self.image_receipts, null);
-        @memset(&self.matched_image_receipts, null);
         self.run_office = office;
         self.run_vision = vision;
         self.vision_usage = .{};
@@ -783,11 +789,10 @@ pub const Session = struct {
         std.debug.assert(self.run_video == null and self.video_cancellation == null);
         self.run_video = video;
         self.video_attempted = false;
-        self.video_receipt = null;
-        self.matched_video_receipt = null;
         self.delivery_attempts = 0;
-        @memset(&self.delivery_receipts, null);
-        @memset(&self.matched_delivery_receipts, false);
+        self.pending_outputs.clearRetainingCapacity();
+        self.pending_receipts.clearRetainingCapacity();
+        self.shown_outputs.clearRetainingCapacity();
         self.input_ready = false;
         self.input_window_started = false;
         self.submitted_inputs = .{};
@@ -2893,6 +2898,9 @@ pub const Session = struct {
         std.debug.assert(self.skill_restore_inputs == null);
         std.debug.assert(self.run_image == null);
         if (self.image_fixture_binding) |*binding| binding.deinit(self.agent_runtime.allocator);
+        self.pending_outputs.deinit(self.agent_runtime.allocator);
+        self.pending_receipts.deinit(self.agent_runtime.allocator);
+        self.shown_outputs.deinit(self.agent_runtime.allocator);
         self.mcp_tools.deinit();
         self.control_block.deinit();
         self.agent_runtime.allocator.destroy(self.control_block);
@@ -3132,14 +3140,7 @@ pub const Session = struct {
         // hears the outcome is unknown, and the record says it was MetaWork's.
         const encoded = generate_image.result(allocation[@sizeOf(ImageResultHeader)..], outcome) catch
             return self.staticImageFailureRecorded(raw_run.?.run_id, result_out, .outcome_unknown, .capacity);
-        if (outcome == .saved) {
-            self.lock();
-            defer self.unlock();
-            for (&self.image_receipts) |*slot| if (slot.* == null) {
-                slot.* = outcome.saved;
-                break;
-            };
-        }
+        if (outcome == .saved) self.holdSavedOutput(generate_image.name, outcome.saved.pathView(), encoded);
         reserved -= allocation_len;
         transferred = true;
         std.mem.bytesAsValue(ImageResultHeader, allocation[0..@sizeOf(ImageResultHeader)]).* = .{ .allocation_len = allocation_len };
@@ -3265,11 +3266,7 @@ pub const Session = struct {
             result_out.* = emptyOwnedBytes();
             return self.failHostCallback();
         };
-        if (outcome == .saved) {
-            self.lock();
-            self.video_receipt = outcome.saved;
-            self.unlock();
-        }
+        if (outcome == .saved) self.holdSavedOutput(generate_video.name, outcome.saved.pathView(), encoded);
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
         return if (outcome == .saved) wire.HOST_OK else self.videoToolFailed(raw_run.?.run_id, outcome.failed, download);
@@ -3816,8 +3813,18 @@ pub const Session = struct {
             return self.toolFailed(raw_run.?.run_id, deliver_file.Failure.capacity);
         };
         defer if (!transferred) runtime.allocator.free(allocation);
-        const outcome = self.performDelivery(arguments);
-        const encoded = deliver_file.result(allocation[@sizeOf(DeliveryResultHeader)..], outcome) catch return self.failHostCallback();
+        var outcome = self.performDelivery(arguments);
+        const buffer = allocation[@sizeOf(DeliveryResultHeader)..];
+        var encoded = deliver_file.result(buffer, outcome) catch return self.failHostCallback();
+        if (outcome == .verified) {
+            self.lock();
+            const held = self.holdOutputsLocked(deliver_file.name, encoded, &.{outcome.verified});
+            self.unlock();
+            held catch {
+                outcome = .{ .failed = .capacity };
+                encoded = deliver_file.result(buffer, outcome) catch return self.failHostCallback();
+            };
+        }
         std.mem.bytesAsValue(DeliveryResultHeader, allocation[0..@sizeOf(DeliveryResultHeader)]).* = .{ .allocation_len = allocation_len };
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
@@ -3881,18 +3888,82 @@ pub const Session = struct {
             .failed => |failure| return .{ .failed = failure },
             .verified => |value| value,
         };
-        const receipt = FileDeliveryReceipt.init(id, path, checked.size_bytes, checked.sha256) catch return .{ .failed = .invalid_arguments };
-        for (&self.delivery_receipts) |*entry| if (entry.* == null) {
-            entry.* = receipt;
-            return .{ .verified = receipt };
-        };
-        return .{ .failed = .capacity };
+        return .{ .verified = OutputReceipt.init(id, path, checked) catch return .{ .failed = .invalid_arguments } };
     }
 
-    const MatchedDelivery = struct { slot: usize, receipt: FileDeliveryReceipt };
-    const MatchedImage = struct { slot: usize, path: []u8 };
+    /// A generation tool saved a file: the same check a presentation makes
+    /// turns it into an output of the Run. Stopping the Run does not cancel
+    /// it: the file is saved and paid for, and the check is one bounded read.
+    /// A check that fails, or no room to hold its receipt, leaves the file
+    /// saved and the model's result as it is, with no output.
+    fn holdSavedOutput(self: *Session, tool: []const u8, path: []const u8, result: []const u8) void {
+        const never: std.atomic.Value(bool) = .init(false);
+        const receipt = switch (self.checkOutput(path, &never)) {
+            .verified => |value| value,
+            .failed => return,
+        };
+        self.lock();
+        defer self.unlock();
+        self.holdOutputsLocked(tool, result, &.{receipt}) catch {};
+    }
 
-    fn matchDeliveredFile(self: *Session, event: sdk.DecodedCoreEvent) ?MatchedDelivery {
+    /// One check of a file through the Run's frozen Workspace capability,
+    /// under a fresh output identity.
+    fn checkOutput(self: *Session, path: []const u8, cancelled: *const std.atomic.Value(bool)) deliver_file.Outcome {
+        self.lock();
+        const input = self.run_delivery orelse {
+            self.unlock();
+            return .{ .failed = .unavailable };
+        };
+        self.unlock();
+        var id: [16]u8 = undefined;
+        std.Io.randomSecure(self.agent_runtime.io, &id) catch return .{ .failed = .read_failed };
+        if (std.mem.allEqual(u8, &id, 0)) return .{ .failed = .read_failed };
+        return switch (input.inspect_fn(input.context, path, cancelled)) {
+            .failed => |failure| .{ .failed = failure },
+            .verified => |facts| .{ .verified = OutputReceipt.init(id, path, facts) catch return .{ .failed = .invalid_arguments } },
+        };
+    }
+
+    const PendingOutputs = struct {
+        serial: u64,
+        /// The tool whose result carries them; a static name.
+        tool: []const u8,
+        /// Digest of the exact result bytes the model got.
+        result: [32]u8,
+        count: usize,
+        matched: bool = false,
+    };
+
+    /// Holds what one call made outputs until Core records its result. Room
+    /// for all of it is taken first, so a call either holds every receipt or
+    /// none.
+    fn holdOutputsLocked(self: *Session, tool: []const u8, result: []const u8, receipts: []const OutputReceipt) std.mem.Allocator.Error!void {
+        const allocator = self.agent_runtime.allocator;
+        try self.pending_outputs.ensureUnusedCapacity(allocator, 1);
+        try self.pending_receipts.ensureUnusedCapacity(allocator, receipts.len);
+        try self.shown_outputs.ensureUnusedCapacity(allocator, receipts.len);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(result, &digest, .{});
+        self.next_pending_outputs += 1;
+        self.pending_outputs.appendAssumeCapacity(.{ .serial = self.next_pending_outputs, .tool = tool, .result = digest, .count = receipts.len });
+        self.pending_receipts.appendSliceAssumeCapacity(receipts);
+        for (receipts) |receipt| {
+            for (self.shown_outputs.items) |*shown| {
+                if (std.mem.eql(u8, shown.pathView(), receipt.pathView())) {
+                    shown.* = receipt;
+                    break;
+                }
+            } else self.shown_outputs.appendAssumeCapacity(receipt);
+        }
+    }
+
+    const MatchedOutputs = struct { serial: u64, receipts: []OutputReceipt };
+
+    /// The receipts of the one held call whose result this successful
+    /// tool_result is, copied for the event that carries them. Core's own
+    /// JSON never makes a receipt.
+    fn matchOutputs(self: *Session, event: sdk.DecodedCoreEvent) std.mem.Allocator.Error!?MatchedOutputs {
         const result = switch (event) {
             .known => |value| switch (value) {
                 .tool_result => |value_result| value_result,
@@ -3900,106 +3971,63 @@ pub const Session = struct {
             },
             .unknown => return null,
         };
-        if (result.is_error or !std.mem.eql(u8, result.name, deliver_file.name)) return null;
+        if (result.is_error) return null;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(result.content, &digest, .{});
         self.lock();
         defer self.unlock();
-        for (self.delivery_receipts, 0..) |entry, index| {
-            if (self.matched_delivery_receipts[index]) continue;
-            const receipt = entry orelse continue;
-            var buffer: [deliver_file.result_bytes]u8 = undefined;
-            const expected = deliver_file.result(&buffer, .{ .verified = receipt }) catch unreachable;
-            if (!std.mem.eql(u8, expected, result.content)) continue;
-            self.matched_delivery_receipts[index] = true;
-            return .{ .slot = index, .receipt = receipt };
+        var offset: usize = 0;
+        for (self.pending_outputs.items) |*entry| {
+            const start = offset;
+            offset += entry.count;
+            if (entry.matched or !std.mem.eql(u8, entry.tool, result.name) or !std.mem.eql(u8, &entry.result, &digest)) continue;
+            const receipts = try self.agent_runtime.allocator.dupe(OutputReceipt, self.pending_receipts.items[start..][0..entry.count]);
+            entry.matched = true;
+            return .{ .serial = entry.serial, .receipts = receipts };
         }
         return null;
     }
 
-    fn matchGeneratedImage(self: *Session, event: sdk.DecodedCoreEvent) !?MatchedImage {
-        const result = switch (event) {
-            .known => |value| switch (value) {
-                .tool_result => |result| result,
-                else => return null,
-            },
-            .unknown => return null,
-        };
-        if (result.is_error or !std.mem.eql(u8, result.name, generate_image.name)) return null;
+    /// The event carrying a call's receipts reached the queue.
+    fn acknowledgeOutputs(self: *Session, serial: u64) void {
         self.lock();
         defer self.unlock();
-        for (self.image_receipts, 0..) |slot, index| {
-            if (self.matched_image_receipts[index] != null) continue;
-            const receipt = slot orelse continue;
-            var buffer: [4096]u8 = undefined;
-            const expected = generate_image.result(&buffer, .{ .saved = receipt }) catch unreachable;
-            if (!std.mem.eql(u8, result.content, expected)) continue;
-            self.matched_image_receipts[index] = toolRouteDigest(result.id);
-            const path = try self.agent_runtime.allocator.dupe(u8, receipt.pathView());
-            return .{ .slot = index, .path = path };
+        var offset: usize = 0;
+        for (self.pending_outputs.items, 0..) |entry, index| {
+            if (entry.serial != serial) {
+                offset += entry.count;
+                continue;
+            }
+            std.debug.assert(entry.matched);
+            self.pending_receipts.replaceRangeAssumeCapacity(offset, entry.count, &.{});
+            _ = self.pending_outputs.orderedRemove(index);
+            return;
         }
-        return null;
+        unreachable;
     }
 
-    fn matchGeneratedVideo(self: *Session, event: sdk.DecodedCoreEvent) !?[]u8 {
-        const result = switch (event) {
-            .known => |value| switch (value) {
-                .tool_result => |result| result,
-                else => return null,
-            },
-            .unknown => return null,
-        };
-        if (result.is_error or !std.mem.eql(u8, result.name, generate_video.name)) return null;
-        self.lock();
-        defer self.unlock();
-        if (self.matched_video_receipt != null) return null;
-        const receipt = self.video_receipt orelse return null;
-        var buffer: VideoResultBuffer = undefined;
-        const expected = generate_video.result(&buffer, .{ .saved = receipt }) catch unreachable;
-        if (!std.mem.eql(u8, result.content, expected)) return null;
-        self.matched_video_receipt = toolRouteDigest(result.id);
-        return try self.agent_runtime.allocator.dupe(u8, receipt.pathView());
-    }
-
-    fn acknowledgeReceipts(self: *Session, delivery: ?usize, image: ?usize, video: bool) void {
-        self.lock();
-        defer self.unlock();
-        if (delivery) |index| {
-            std.debug.assert(self.matched_delivery_receipts[index]);
-            self.delivery_receipts[index] = null;
-            self.matched_delivery_receipts[index] = false;
-        }
-        if (image) |index| {
-            std.debug.assert(self.matched_image_receipts[index] != null);
-            self.image_receipts[index] = null;
-            self.matched_image_receipts[index] = null;
-        }
-        if (video) {
-            std.debug.assert(self.matched_video_receipt != null);
-            self.video_receipt = null;
-            self.matched_video_receipt = null;
-        }
-    }
-
+    /// Hands over, without allocating, the receipts whose result Core
+    /// recorded but whose event never reached the queue, and every path the
+    /// Run made an output. Receipts of a call Core never recorded are dropped.
     fn takeTerminalReceiptsLocked(self: *Session) TerminalReceipts {
         var receipts: TerminalReceipts = .{};
         if (!std.meta.eql(self.vision_usage, view_image.Usage{})) receipts.vision_usage = self.vision_usage;
         self.vision_usage = .{};
-        for (&self.delivery_receipts, 0..) |*entry, index| {
-            if (!self.matched_delivery_receipts[index]) continue;
-            receipts.delivered_files[index] = entry.*;
-            entry.* = null;
-            self.matched_delivery_receipts[index] = false;
+        var kept: usize = 0;
+        var offset: usize = 0;
+        for (self.pending_outputs.items) |entry| {
+            if (entry.matched) {
+                std.mem.copyForwards(OutputReceipt, self.pending_receipts.items[kept..], self.pending_receipts.items[offset..][0..entry.count]);
+                kept += entry.count;
+            }
+            offset += entry.count;
         }
-        for (&self.image_receipts, 0..) |*entry, index| {
-            const digest = self.matched_image_receipts[index] orelse continue;
-            receipts.generated_images[index] = .{ .tool_route_digest = digest, .receipt = entry.*.? };
-            entry.* = null;
-            self.matched_image_receipts[index] = null;
-        }
-        if (self.matched_video_receipt) |digest| {
-            receipts.generated_video = .{ .tool_route_digest = digest, .receipt = self.video_receipt.? };
-            self.video_receipt = null;
-            self.matched_video_receipt = null;
-        }
+        self.pending_receipts.shrinkRetainingCapacity(kept);
+        self.pending_outputs.clearRetainingCapacity();
+        receipts.unsent = self.pending_receipts;
+        self.pending_receipts = .empty;
+        receipts.shown = self.shown_outputs;
+        self.shown_outputs = .empty;
         return receipts;
     }
 
@@ -4190,26 +4218,15 @@ pub const Session = struct {
             self.recordCallbackRejection(.{ .boundary = .event_copy, .reason = .allocation, .event = kind, .encoded_bytes = encoded.len });
             return wire.EVENT_FATAL;
         };
-        const generated_image = self.matchGeneratedImage(parsed.value) catch {
-            self.recordCallbackRejection(.{ .boundary = .event_copy, .reason = .allocation, .event = std.meta.activeTag(parsed.value.known), .encoded_bytes = encoded.len });
-            self.agent_runtime.allocator.free(owned_json);
-            parsed.deinit();
-            self.recordTerminationSignal(.{ .event_pump_failure = .allocation });
-            return wire.EVENT_FATAL;
-        };
-        const generated_video = self.matchGeneratedVideo(parsed.value) catch {
+        const matched = self.matchOutputs(parsed.value) catch {
             self.recordCallbackRejection(.{ .boundary = .event_copy, .reason = .allocation, .event = .tool_result, .encoded_bytes = encoded.len });
-            if (generated_image) |image| self.agent_runtime.allocator.free(image.path);
             self.agent_runtime.allocator.free(owned_json);
             parsed.deinit();
             self.recordTerminationSignal(.{ .event_pump_failure = .allocation });
             return wire.EVENT_FATAL;
         };
-        const delivered_file = self.matchDeliveredFile(parsed.value);
         var envelope = OwnedCoreEvent{
-            .generated_image_path = if (generated_image) |image| image.path else null,
-            .generated_video_path = generated_video,
-            .delivered_file = if (delivered_file) |delivery| delivery.receipt else null,
+            .output_receipts = if (matched) |value| value.receipts else &.{},
             .session_id = self.id,
             .run_id = run_id,
             .encoded_bytes = encoded.len,
@@ -4248,7 +4265,7 @@ pub const Session = struct {
         };
         // The consumer may already have released the envelope. Only captured
         // slot identities are used after successful ownership transfer.
-        self.acknowledgeReceipts(if (delivered_file) |delivery| delivery.slot else null, if (generated_image) |image| image.slot else null, generated_video != null);
+        if (matched) |value| self.acknowledgeOutputs(value.serial);
         const notification_failed = self.agent_runtime.notifyEventConsumer() == .unavailable;
         if (notification_failed) {
             self.stopEventDelivery();
@@ -5086,8 +5103,8 @@ test "a Core diagnostic is kept as whole characters within the Host capacity" {
     }
 }
 
-test "generated image attestation requires one matching committed Host receipt" {
-    // Exercise the matching boundary with only its allocator, mutex and receipt storage.
+test "an output receipt crosses only with the exact successful result of the call that held it" {
+    // Exercise the matching boundary with only its allocator, mutex and lists.
     var runtime: Runtime = undefined;
     runtime.io = std.testing.io;
     runtime.allocator = std.testing.allocator;
@@ -5095,73 +5112,84 @@ test "generated image attestation requires one matching committed Host receipt" 
     session.agent_runtime = &runtime;
     session.mutex = .init;
     session.vision_usage = .{};
-    session.image_receipts = @splat(null);
-    session.matched_image_receipts = @splat(null);
-    const receipt = try image_generation.Receipt.init("generated-images/real.jpg", 123, .jpeg);
+    session.pending_outputs = .empty;
+    session.pending_receipts = .empty;
+    session.shown_outputs = .empty;
+    session.next_pending_outputs = 0;
+    const facts: output_receipt.Facts = .{ .size_bytes = 123, .sha256 = @splat(2), .kind = .image, .modified_ns = 7 };
+    const image = try OutputReceipt.init(@splat(1), "generated-images/real.jpg", facts);
+    const delivered = try OutputReceipt.init(@splat(3), "outputs/final.docx", .{ .size_bytes = 9, .sha256 = @splat(4), .kind = .file, .modified_ns = 8 });
     var buffer: [4096]u8 = undefined;
-    const content = try generate_image.result(&buffer, .{ .saved = receipt });
+    const content = try generate_image.result(&buffer, .{ .saved = try image_generation.Receipt.init(image.pathView(), 123, .jpeg) });
     var event: sdk.DecodedCoreEvent = .{ .known = .{ .tool_result = .{ .id = "call", .name = generate_image.name, .input = "{}", .content = content, .is_error = false } } };
-    try std.testing.expect((try session.matchGeneratedImage(event)) == null);
-    session.image_receipts[0] = receipt;
+    try std.testing.expect((try session.matchOutputs(event)) == null);
+    try session.holdOutputsLocked(generate_image.name, content, &.{image});
+    // Another tool, an error or forged text never claims it.
     event.known.tool_result.name = "Read";
-    try std.testing.expect((try session.matchGeneratedImage(event)) == null);
+    try std.testing.expect((try session.matchOutputs(event)) == null);
     event.known.tool_result.name = generate_image.name;
     event.known.tool_result.is_error = true;
-    try std.testing.expect((try session.matchGeneratedImage(event)) == null);
+    try std.testing.expect((try session.matchOutputs(event)) == null);
     event.known.tool_result.is_error = false;
     event.known.tool_result.content = "{\"status\":\"saved\",\"path\":\"generated-images/forged.jpg\"}";
-    try std.testing.expect((try session.matchGeneratedImage(event)) == null);
+    try std.testing.expect((try session.matchOutputs(event)) == null);
     event.known.tool_result.content = content;
-    const matched = (try session.matchGeneratedImage(event)).?;
-    const path = matched.path;
-    defer std.testing.allocator.free(path);
-    try std.testing.expectEqualStrings(receipt.pathView(), path);
-    try std.testing.expect((try session.matchGeneratedImage(event)) == null);
-    try std.testing.expect(session.image_receipts[0] != null);
-    session.image_receipts[1] = try image_generation.Receipt.init("generated-images/unmatched.jpg", 9, .jpeg);
-    const tail = session.takeTerminalReceiptsLocked();
-    try std.testing.expectEqualSlices(u8, &toolRouteDigest("call"), &tail.generated_images[0].?.tool_route_digest);
-    try std.testing.expectEqualStrings(receipt.pathView(), tail.generated_images[0].?.receipt.pathView());
-    try std.testing.expect(tail.generated_images[1] == null);
-    try std.testing.expect(session.takeTerminalReceiptsLocked().isEmpty());
-    try std.testing.expect(session.image_receipts[1] != null);
+    const matched = (try session.matchOutputs(event)).?;
+    defer std.testing.allocator.free(matched.receipts);
+    try std.testing.expectEqual(@as(usize, 1), matched.receipts.len);
+    try std.testing.expectEqualDeep(image, matched.receipts[0]);
+    // Once matched, the same result claims nothing more.
+    try std.testing.expect((try session.matchOutputs(event)) == null);
+
+    // A second call on the same path: the latest receipt is what the Run shows.
+    const again = try OutputReceipt.init(@splat(5), image.pathView(), .{ .size_bytes = 124, .sha256 = @splat(6), .kind = .image, .modified_ns = 9 });
+    try session.holdOutputsLocked(deliver_file.name, "{\"later\":true}", &.{ again, delivered });
+    try std.testing.expectEqual(@as(usize, 2), session.shown_outputs.items.len);
+    try std.testing.expectEqualDeep(again, session.shown_outputs.items[0]);
+
+    // The matched call whose event never reached the queue is the tail; the
+    // call Core never recorded is not.
+    var tail = session.takeTerminalReceiptsLocked();
+    defer tail.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), tail.unsent.items.len);
+    try std.testing.expectEqualDeep(image, tail.unsent.items[0]);
+    try std.testing.expectEqual(@as(usize, 2), tail.shown.items.len);
+    var empty = session.takeTerminalReceiptsLocked();
+    try std.testing.expect(empty.isEmpty());
+    try std.testing.expectEqual(@as(usize, 0), empty.shown.items.len);
+    empty.deinit(std.testing.allocator);
+    session.pending_outputs.deinit(std.testing.allocator);
+    session.pending_receipts.deinit(std.testing.allocator);
+    session.shown_outputs.deinit(std.testing.allocator);
 }
 
-test "delivery attestation claims only the exact successful Host receipt once" {
+test "an acknowledged call's receipts leave the tail" {
     var runtime: Runtime = undefined;
     runtime.io = std.testing.io;
+    runtime.allocator = std.testing.allocator;
     var session: Session = undefined;
     session.agent_runtime = &runtime;
     session.mutex = .init;
     session.vision_usage = .{};
-    session.delivery_receipts = @splat(null);
-    session.matched_delivery_receipts = @splat(false);
-    const receipt = try FileDeliveryReceipt.init(@splat(1), "outputs/final.docx", 123, @splat(2));
-    var buffer: [deliver_file.result_bytes]u8 = undefined;
-    const content = try deliver_file.result(&buffer, .{ .verified = receipt });
-    var event: sdk.DecodedCoreEvent = .{ .known = .{ .tool_result = .{ .id = "call", .name = deliver_file.name, .input = "{}", .content = content, .is_error = false } } };
-    try std.testing.expect(session.matchDeliveredFile(event) == null);
-    session.delivery_receipts[0] = receipt;
-    event.known.tool_result.name = "Read";
-    try std.testing.expect(session.matchDeliveredFile(event) == null);
-    event.known.tool_result.name = deliver_file.name;
-    event.known.tool_result.is_error = true;
-    try std.testing.expect(session.matchDeliveredFile(event) == null);
-    event.known.tool_result.is_error = false;
-    event.known.tool_result.content = "forged receipt";
-    try std.testing.expect(session.matchDeliveredFile(event) == null);
-    // A receipt written with the retired status name, as old history carries it, is not this Run's receipt.
-    event.known.tool_result.content = "{\"status\":\"verified_for_delivery\",\"delivery_id\":\"" ++ "01" ** 16 ++
-        "\",\"path\":\"outputs/final.docx\",\"size_bytes\":123,\"sha256\":\"" ++ "02" ** 32 ++ "\"}";
-    try std.testing.expect(session.matchDeliveredFile(event) == null);
-    event.known.tool_result.content = content;
-    try std.testing.expectEqualStrings(receipt.pathView(), session.matchDeliveredFile(event).?.receipt.pathView());
-    try std.testing.expect(session.matchDeliveredFile(event) == null);
-    try std.testing.expect(session.delivery_receipts[0] != null);
-    session.delivery_receipts[1] = try FileDeliveryReceipt.init(@splat(3), "outputs/unmatched.docx", 9, @splat(4));
-    const tail = session.takeTerminalReceiptsLocked();
-    try std.testing.expectEqualStrings(receipt.pathView(), tail.delivered_files[0].?.pathView());
-    try std.testing.expect(tail.delivered_files[1] == null);
-    try std.testing.expect(session.takeTerminalReceiptsLocked().isEmpty());
-    try std.testing.expect(session.delivery_receipts[1] != null);
+    session.pending_outputs = .empty;
+    session.pending_receipts = .empty;
+    session.shown_outputs = .empty;
+    session.next_pending_outputs = 0;
+    const first = try OutputReceipt.init(@splat(1), "a.docx", .{ .size_bytes = 1, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 });
+    const second = try OutputReceipt.init(@splat(2), "b.docx", .{ .size_bytes = 2, .sha256 = @splat(2), .kind = .file, .modified_ns = 2 });
+    try session.holdOutputsLocked(deliver_file.name, "one", &.{first});
+    try session.holdOutputsLocked(deliver_file.name, "two", &.{second});
+    for ([_][]const u8{ "one", "two" }) |content| {
+        const event: sdk.DecodedCoreEvent = .{ .known = .{ .tool_result = .{ .id = content, .name = deliver_file.name, .input = "{}", .content = content, .is_error = false } } };
+        const matched = (try session.matchOutputs(event)).?;
+        std.testing.allocator.free(matched.receipts);
+        if (std.mem.eql(u8, content, "one")) session.acknowledgeOutputs(matched.serial);
+    }
+    var tail = session.takeTerminalReceiptsLocked();
+    defer tail.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), tail.unsent.items.len);
+    try std.testing.expectEqualDeep(second, tail.unsent.items[0]);
+    session.pending_outputs.deinit(std.testing.allocator);
+    session.pending_receipts.deinit(std.testing.allocator);
+    session.shown_outputs.deinit(std.testing.allocator);
 }

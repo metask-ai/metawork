@@ -15,45 +15,13 @@ pub const max_active_calls = 2;
 pub const Input = output.Input;
 pub const Inspection = output.Inspection;
 
-pub const Receipt = struct {
-    pub const tool_name = name;
-    pub const max_path_bytes = 512;
-    id: [16]u8,
-    path: [max_path_bytes]u8 = @splat(0),
-    path_len: usize,
-    size_bytes: u64,
-    sha256: [32]u8,
-
-    pub fn init(id: [16]u8, path: []const u8, size_bytes: u64, sha256: [32]u8) !Receipt {
-        if (std.mem.allEqual(u8, &id, 0)) return error.InvalidReceipt;
-        try validatePath(path);
-        var value: Receipt = .{ .id = id, .path_len = path.len, .size_bytes = size_bytes, .sha256 = sha256 };
-        @memcpy(value.path[0..path.len], path);
-        return value;
-    }
-
-    pub fn pathView(self: *const Receipt) []const u8 {
-        return self.path[0..self.path_len];
-    }
-
-    pub fn validate(self: *const Receipt) !void {
-        if (std.mem.allEqual(u8, &self.id, 0) or self.path_len > self.path.len) return error.InvalidReceipt;
-        try validatePath(self.pathView());
-    }
-};
+/// A delivery's receipt is the one every output of a Run has.
+pub const Receipt = output.OutputReceipt;
 
 pub const Failure = output.Failure;
 pub const Outcome = union(enum) { verified: Receipt, failed: Failure };
 
-pub fn validatePath(path: []const u8) !void {
-    if (path.len == 0 or path.len > Receipt.max_path_bytes or !std.unicode.utf8ValidateSlice(path)) return error.InvalidArguments;
-    for (path) |byte| if (std.ascii.isControl(byte) or std.mem.indexOfScalar(u8, "\\:<>\"|?*", byte) != null) return error.InvalidArguments;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or part[part.len - 1] == '.' or part[part.len - 1] == ' ')
-            return error.InvalidArguments;
-    }
-}
+pub const validatePath = output.validatePath;
 
 const PathText = struct {
     value: []const u8,
@@ -117,7 +85,7 @@ test "delivery receipts are bounded values and success records delivery rather t
     // A valid path of maximum byte size, not one overlong filesystem component.
     path[255] = '/';
     path[510] = '/';
-    const receipt = try Receipt.init(@splat(1), &path, std.math.maxInt(u64), @splat(2));
+    const receipt = try Receipt.init(@splat(1), &path, .{ .size_bytes = std.math.maxInt(u64), .sha256 = @splat(2), .kind = .file, .modified_ns = 0 });
     var storage: [result_bytes]u8 = undefined;
     const bytes = try result(&storage, .{ .verified = receipt });
     const parsed = try std.json.parseFromSlice(struct { status: []const u8 }, std.testing.allocator, bytes, .{ .ignore_unknown_fields = true });
@@ -125,7 +93,7 @@ test "delivery receipts are bounded values and success records delivery rather t
     try std.testing.expectEqualStrings("delivered", parsed.value.status);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "verified") == null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "18446744073709551615") != null);
-    try std.testing.expectError(error.InvalidReceipt, Receipt.init(@splat(0), "file", 0, @splat(0)));
+    try std.testing.expectError(error.InvalidReceipt, Receipt.init(@splat(0), "file", .{ .size_bytes = 0, .sha256 = @splat(0), .kind = .file, .modified_ns = 0 }));
 }
 
 fn argumentAllocationCase(allocator: std.mem.Allocator) !void {

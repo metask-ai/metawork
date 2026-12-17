@@ -191,7 +191,7 @@ Manual、Scheduled 首次创建及后续 Run、自动 follow-up 共用图片准�
 
 Product 的每 Run owned 图片 candidate 与输出 effect 在准备失败、回滚或执行结束后按所有权释放。Agent 的执行副本在 callback/I/O 静止后清零；Product 的独立投影清理副本须等该 Task 的 worker 静止且该 Run canonical event drain 已完成，先清洗已知产品投影再清零释放。增量文本、工具字段、权限记录、review、标题及终态诊断同时覆盖对话和图片 credential；未决文本后缀不能因新增凭据类型而提前公开。上述图片配置、secret 和 effect owner 都是临时执行数据，不进入历史或 checkpoint；恢复后的新 Run 重新取得当前配置。
 
-交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功即作为 Host 生成媒体进入会话成果投影；`DeliverFile` 的可信回执仍进入既有成果登记。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。
+交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功后经与呈现相同的 Workspace 文件检查成为所属 Run 的成果；`DeliverFile` 的可信回执进入同一种成果记录。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。
 
 图片输出的 Workspace authority 由 Product 在 Run admission 校验并冻结，Application 文件 effect 只复制执行所需的 Workspace identity、epoch 与有界 canonical root，不保存可变 Task/Workspace 指针。捕获不打开目录或预创建文件；Agent 只借用窄 output port，Application 对象必须存活到全部调用与文件 I/O 静止。实际效果在 worker 上逐级以 no-follow 打开并检查目录句柄类型，拒绝 symlink/reparse 跳转；Host 在固定 `generated-images/` 内以随机名称独占创建文件，不覆盖既存文件，名称冲突只在同一次落盘中有界换名。文件名和 receipt 在写入前准备，完整写入、同步、命名文件及目录身份复核均在关闭前完成，关闭后返回 committed receipt。该结果不承诺崩溃持久性或对任意 Workspace 写入者的完整原子隔离。
 
@@ -756,11 +756,11 @@ Agent worker 只在预留的 Run execution owner 中写入有界回执尾部，�
 
 Run 模型错误作为可空 typed 附属值与该 Run 的终态在同一历史事务保存；保留安全文本、执行来源、typed 分类、请求重试事实及上游/Host 清洗截断事实。旧 SQL 和首次导入的旧 Run 缺少该值时恢复为 null，不从诊断文本重建。恢复只重建观察，不执行登录、支付、请求或工具；当前操作资格不得从历史错误继承。字段继续参与 SQL、只读/保留 payload 和候选的统一 credential 检查与再清洗，实际清洗须保留 Host redacted 事实。持久化通过追加迁移扩展已发布身份，不改写既有迁移。
 
-成果归属 Task；同一 Task 中相同的 Workspace 相对 locator 对应一个成果，首个可见登记提供成果身份，以及“检查文件”与交付时比对的依据，随后交付的可见 Run 引用该成果。编辑重跑沿正常 Run 可见性移除被取代的登记。Agent 交付使用独立 Host 回执，回执记录交付时的文件身份，不表示内容经过检查；普通工具文字、普通文件引用和 File Changes 本身不构成成果。Run 保存登记证据，包括非零身份、Workspace 相对 locator、交付时的大小和 SHA-256。文件字节存在 Workspace。相同回执身份与内容重复到达不增加记录，身份冲突或超出有界容量必须拒绝。locator 经过现有 credential sanitizer；被脱敏或截断的 locator 丧失文件操作 authority，写入历史时必须为空。恢复仍须重新检查 Workspace authority 与当前文件内容，历史元数据本身不授予读取权限。该附属集合随所属 Run 的 SQL 记录保存，旧记录缺少 `outputs` 时恢复为空；不得重放交付动作。回执随既有 Tool result durable boundary 提交，保存失败继续遵守本节的 best-effort health 语义。
+成果归属 Task，只有一种记录。模型呈现（`DeliverFile`）、Host 生成（`GenerateImage`、`GenerateVideo` 保存成功）和用户加入三个触发，都经 Product Task 的同一个接纳函数写成同一种记录，记录不保存来路。Agent 对每个文件做一次 no-follow、根内、普通文件的 Workspace 读取，产出回执 `{id, path, size, sha256, kind}`；类型按内容头判断（静态 PNG、JPEG、WebP 为 `image`，主品牌在名单里的 MP4 为 `video`，其余为 `file`），规则只在 Product Control 一处。回执与 Core 的 `tool_result` 精确匹配后随该事件交给 Product；结果已被 Core 记录、事件却没进入队列的回执作为终态尾部，在终态接纳时放到回复末尾。每条记录有非零身份、Workspace 相对 locator、类型、在回复中的位置 `{after_output_count, presentation_order}`（与插话和 Run 过程分段共用 Task 的呈现顺序）、最后一次读到的大小和 SHA-256，以及脱敏标记。同一 Run 里同一路径只有一条记录：再次出现时保留身份，类型、大小、摘要和位置以最后一次为准；相同回执重复到达不增加记录，一个身份对应两组事实必须拒绝。同一 Task 中相同 locator 的首个可见记录提供会话中的成果身份，以后各 Run 的记录以该身份出现；编辑重跑沿正常 Run 可见性移除被取代的记录。回执只说明文件当时的身份，不表示内容经过检查；普通工具文字、普通文件引用和 File Changes 本身不构成成果。一个 Run 至多有 64 个模型呈现或用户加入的不同文件，另加生成工具各自上限内的媒体（4 张图、1 段视频），共 69 条：每个 Run 的成果都在 Product 快照里，快照预算按每条记录计结构开销，路径作为投影文本计入全局投影额度，由此定下这个数。locator 经过现有 credential sanitizer；被脱敏或截断的 locator 丧失文件操作 authority，写入历史时必须为空。恢复仍须重新检查 Workspace authority 与当前文件内容，历史元数据本身不授予读取权限。该集合随所属 Run 的 SQL 记录（`runs.outputs_json`）保存，旧记录缺少 `outputs` 时恢复为空；不得重放呈现动作。回执随既有 Tool result durable boundary 提交，保存失败继续遵守本节的 best-effort health 语义。
 
-用户登记命中可见 Run 的 applied created 或 modified 记录。只有 Product 终态已发布且事件与回执收口后才开放。Product Control 使用 Application 同一交付路径规则及 Workspace 文件读取能力验证当前文件，并在提交前复核会话、记录、权限和安全代次。相同 locator 已登记时复用成果，容量不足时拒绝新登记。新登记使用已有 Run history 事务，结果仅在确认成功时返回 registered，文件仍留在原 Workspace 路径。
+用户加入命中可见 Run 的 applied created 或 modified 记录。只有 Product 终态已发布且事件与回执收口后才开放。Product Control 使用 Application 同一路径规则及 Workspace 文件检查验证当前文件，得到同一种回执，并在提交前复核会话、记录、权限和安全代次；回执经同一个接纳函数记在该 Run，位置在回复末尾。相同 locator 已是会话成果时复用，该 Run 已有 64 条记录时拒绝并返回 `outputs_full`。新记录使用已有 Run history 事务，结果仅在确认成功时返回 registered，文件仍留在原 Workspace 路径。
 
-Host 生图、生视频保存成功的媒体也是所属 Run 的成果，不经交付。会话成果投影合并两个已持久化的来源：Run 的成果登记（Agent 交付或用户登记），以及 Agent 验证的生图、生视频保存凭据所形成的生成媒体引用。判定只在 Product Task policy 一处：可见 Run 中带 Host 来源标记、locator 为 Workspace 相对路径的生成引用，在同一 locator 上没有可见登记、也没有更早的生成引用时成为一项成果；更早按 Run 顺序，同一 Run 内按 Tool 顺序。它以 Run 文件引用身份寻址，没有交付时的大小和摘要，所以不提供“检查文件”，也不参与 Run 期间的成果更新观测。所属 Tool 记录因学到的 credential 被清洗过时，该项只以脱敏形态出现，不提供路径和文件动作。投影不写历史，不增加持久化字段，也不占每轮交付回执的数量；旧历史中带来源标记的生成媒体在升级后同样出现，没有来源标记的旧记录不补猜。
+生成工具的 Tool 记录以普通文件引用（kind `created`）指向它保存的文件，引用不带任何来源标记，成果由回执记下。更早的历史按旧形状严格读取，不做数据迁移、读出时不写回：只有 `id`、`locator`、`size_bytes`、`sha256`、`redacted` 五个键的交付或加入记录读成类型和位置为空的记录，类型由描述当前内容决定，显示在回复末尾；工具文件引用上带 Host 生成标记的生图、生视频读成该 Run 的一条记录，身份取（Task、Run、Tool id、引用序号）的 SHA-256 前 16 字节，类型取标记，位置取引用上的锚点，没有大小和摘要，所以不提供“检查文件”，也不参与成果更新观测；所属 Tool 记录被凭据清洗过时只以脱敏形态出现；同一 Run 已有同一路径的记录时不转。引用本身读成普通引用。两种转换集中在 Product Task persistence 的一个读取函数里，保留帧和只读 Task 的载荷走同一个解码；该 Run 以后被正常写回时按新形状保存。没有来源标记的更老记录不补猜。
 
 Run worker 对开始前已登记的可见成果复用冻结的 Workspace 文件检查，在执行前后读取稳定内容身份。两次都可验证且摘要不同，才记录该 Run 期间的成果更新。观察不区分 Agent 工具、脚本和用户保存。运行期只持有观察所需的路径和临时摘要，发布终态时保留相应成果身份，随 Run 历史提交。观察只引用已登记成果，允许原登记被编辑替换后随正常会话可见性消失。
 
@@ -862,6 +862,8 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 迁移 0028（`permission_review_audit`）不改 DDL，作为审核审计三处 typed JSON 变化的 migration identity：`review` 增加 `duration_ms` 和 `usage`，`outcome` 增加 `superseded`。之前写下的记录两个字段都没有，照常读取；旧版本在解码前拒绝这个库。严格解码拒绝审核不会产生的组合：`not_started` 带时长或 usage；`superseded` 带 cause、理由或 usage（它只出现在人的回答或没人回答的记录上：取消、关闭、无人值守释放；审核器的回答必须是它的决定，policy 回答不带审核，这两条已有规则排除了其他来源）；审核的三种结论（`allow_once`、`deny`、`needs_user`）记了时长就必须有 usage。Product 写出审计的每条路径在每个审核阶段写出的形状，列在 Renderer 合同 fixture `permission-review-audits.fixture` 里：Product 的生命周期测试逐条驱动并校验历史，Renderer 的合同测试逐条解码。
 
 迁移 0029（`default_approval_mode_reset`）不改 DDL，把 `history_state` 里新 Task 的默认审批模式一次性重置：`default_permission_profile` 为 `approval_required` 且 `default_approval_mode` 为 `manual` 或为空的，改为 `auto_review`；`full_access` 不动，各 Task 自己的模式不动。原因是接入 SQL 历史以来，新数据目录第一次发布的历史没写默认模式，读回时派生成人工审批并在下一次提交写成 `manual`，和用户自己选的人工审批无法区分。迁移只执行一次，之后用户再选人工审批照常保留。旧版本在解码前拒绝这个库。
+
+迁移 0030（`output_kinds_and_places`）不改 DDL，也不改写任何行，作为 `runs.outputs_json` 新记录形状的 migration identity：每条记录都有 `kind` 与 `anchor` 两个键（读回旧记录再写出时可为 null），`size_bytes` 与 `sha256` 同时存在或同时为 null，`kind` 为 null 时必须有摘要，没有摘要时必须是 `image` 或 `video`；Host 生成的媒体是成果记录，不再是工具文件引用上的标记。旧形状按上文规则读取；旧版本在解码前拒绝这个库。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

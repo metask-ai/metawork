@@ -8,7 +8,6 @@ import type {
   FilePreviewLoadOptions,
   FileReferenceView,
   FileTarget,
-  GeneratedOutputView,
   TaskView,
 } from "../../contracts/contracts.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
@@ -172,30 +171,6 @@ export function useTaskPanel({
       taskId,
       runId,
       findRunFileReference(run, reference.id) ?? reference,
-      opener,
-    );
-  }
-  /**
-   * Opens an image or video the Host lists among the Task's outputs. Its Run
-   * may be outside the loaded history: the Host resolves the reference in
-   * that Run, and the tab keeps the Run's history read like any preview tab.
-   */
-  function openGeneratedOutput(
-    taskId: string,
-    output: GeneratedOutputView,
-    opener: HTMLButtonElement,
-  ) {
-    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
-    if (!task || output.redacted || activeTaskIdRef.current !== taskId) return;
-    const run = task.runs.find((candidate) => candidate.id === output.runId);
-    openReference(
-      taskId,
-      output.runId,
-      (run && findRunFileReference(run, output.fileReferenceId)) ?? {
-        id: output.fileReferenceId,
-        title: "",
-        displayPath: output.displayPath,
-      },
       opener,
     );
   }
@@ -715,7 +690,6 @@ export function useTaskPanel({
     workspaceFilesAvailable,
     /** Opens a file a Run refers to in a preview tab. */
     openFilePreview,
-    openGeneratedOutput,
     /** Opens the review of a Run's file changes, at one file if given. */
     openFileChanges,
     /** Opens the Task's outputs, for the Task it names only. */

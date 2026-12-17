@@ -4388,12 +4388,17 @@ test "close returns a matched generated image through the terminal tail when its
         defer thread.join();
         defer fake_core.releaseControlled();
         fake_core.waitRunEntered();
-        const receipt = try lifecycle.ImageGenerationReceipt.init("generated-images/tail.png", 123, .png);
+        const receipt = try lifecycle.OutputReceipt.init(@splat(1), "generated-images/tail.png", .{ .size_bytes = 123, .sha256 = @splat(2), .kind = .image, .modified_ns = 0 });
+        const content = "{\"status\":\"saved\",\"path\":\"generated-images/tail.png\",\"media_type\":\"image/png\",\"size_bytes\":123}";
+        // What GenerateImage holds once its save is checked: the receipt and
+        // the exact result the model gets.
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
         session.mutex.lockUncancelable(std.testing.io);
-        session.image_receipts[0] = receipt;
+        try session.pending_outputs.append(session.agent_runtime.allocator, .{ .serial = 1, .tool = "GenerateImage", .result = digest, .count = 1 });
+        try session.pending_receipts.append(session.agent_runtime.allocator, receipt);
         session.mutex.unlock(std.testing.io);
         try runtime.events.enqueue(try fixture.pumpEnvelope(session.id, id, "{\"text_chunk\":\"retained queue owner\"}"));
-        const content = "{\"status\":\"saved\",\"path\":\"generated-images/tail.png\",\"media_type\":\"image/png\",\"size_bytes\":123}";
         var buffer: [1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try std.json.Stringify.value(.{ .tool_result = .{ .id = "tail-image", .name = "GenerateImage", .input = "{}", .content = content, .is_error = false } }, .{}, &writer);
@@ -4404,7 +4409,7 @@ test "close returns a matched generated image through the terminal tail when its
         var matched = false;
         for (0..5000) |_| {
             session.mutex.lockUncancelable(std.testing.io);
-            matched = session.matched_image_receipts[0] != null;
+            matched = session.pending_outputs.items[0].matched;
             session.mutex.unlock(std.testing.io);
             if (matched) break;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -4422,10 +4427,10 @@ test "close returns a matched generated image through the terminal tail when its
     try std.testing.expect(terminal.failure == null);
     try std.testing.expect(terminal.first_callback_rejection == null);
     try std.testing.expect(terminal.event_delivery_lost);
-    const image = terminal.receipts.generated_images[0].?;
-    try std.testing.expectEqualStrings("generated-images/tail.png", image.receipt.pathView());
-    try std.testing.expectEqualSlices(u8, &lifecycle.toolRouteDigest("tail-image"), &image.tool_route_digest);
-    try std.testing.expect(session.image_receipts[0] == null);
+    // Matched, never queued: the receipt is the tail.
+    try std.testing.expectEqual(@as(usize, 1), terminal.receipts.unsent.items.len);
+    try std.testing.expectEqualStrings("generated-images/tail.png", terminal.receipts.unsent.items[0].pathView());
+    try std.testing.expectEqual(@as(usize, 0), session.pending_outputs.items.len);
     var retained = runtime.takeEvent().?;
     retained.deinit();
     try std.testing.expect(runtime.takeEvent() == null);

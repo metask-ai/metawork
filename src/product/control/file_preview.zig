@@ -37,9 +37,9 @@ pub const Subject = union(enum) {
     /// Only an identity the reply plays in place is read as a video. A path
     /// in the file tree or a plain link shows one the way it shows any file it
     /// cannot show.
-    fn video(self: Subject, location: file_target.Location) VideoRule {
+    fn video(self: Subject, _: file_target.Location) VideoRule {
         return switch (self) {
-            .file => |target| if (location.generated_video) .generated else if (target == .output) .recognized else .none,
+            .file => |target| if (target == .output) .recognized else .none,
             .directory, .draft_attachment, .task_attachment => .none,
         };
     }
@@ -201,9 +201,8 @@ pub const Executor = struct {
     }
 };
 
-/// How an MP4 is recognized for a subject. `generated` is the Host's own
-/// record that it wrote one; it is the only subject that has no other reading.
-const VideoRule = enum { none, recognized, generated };
+/// How an MP4 is recognized for a subject: by its content, for an output.
+const VideoRule = enum { none, recognized };
 
 /// The major brands of an MP4 a video element plays. HEIC, AVIF, QuickTime and
 /// M4A open with the same box, so the box alone says nothing.
@@ -217,7 +216,6 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
     const boxed = header.len >= min_video_bytes and size <= max_video_bytes and std.mem.eql(u8, header[4..8], "ftyp");
     switch (video) {
         .none => {},
-        .generated => return if (boxed) .video else .unsupported,
         .recognized => if (boxed) for (video_brands) |brand| {
             if (std.mem.eql(u8, header[8..12], brand)) return .video;
         },

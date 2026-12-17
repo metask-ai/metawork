@@ -35,7 +35,6 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
         { id: "o", displayPath: "reports/quote.xlsx", redacted: false },
       ],
       fileReferences: {
-        media: [],
         links: [{ id: "r", displayPath: "reports/quote.xlsx" }],
       },
     };
@@ -64,26 +63,23 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
   assert.equal(conversationFiles(task).filter((f) => !f.available).length, 1);
   assert.equal(conversationFiles(task).length, 3);
 });
-test("the picker offers a generated output of a Run outside the loaded history by its reference", () => {
+test("the picker offers an output of a Run outside the loaded history by its identity", () => {
+  const output = (id, displayPath, kind, redacted = false) => ({
+    id,
+    runId: "5",
+    displayPath,
+    kind,
+    anchor: null,
+    sizeBytes: "1",
+    redacted,
+  });
   const task = {
     id: "3",
     inputSubmissions: [],
     runs: [],
     conversationOutputs: [
-      {
-        generated: "image",
-        runId: "5",
-        fileReferenceId: "file-3-5-2-1",
-        displayPath: "generated-images/early.png",
-        redacted: false,
-      },
-      {
-        generated: "video",
-        runId: "5",
-        fileReferenceId: "file-3-5-3-1",
-        displayPath: "",
-        redacted: true,
-      },
+      output("0a".repeat(16), "generated-images/early.png", "image"),
+      output("0b".repeat(16), "", "video", true),
     ],
   };
   const files = conversationFiles(task);
@@ -93,10 +89,10 @@ test("the picker offers a generated output of a Run outside the loaded history b
       [
         "generated-images/early.png",
         {
-          kind: "reference",
+          kind: "output",
           taskId: "3",
           runId: "5",
-          fileReferenceId: "file-3-5-2-1",
+          outputId: "0a".repeat(16),
         },
       ],
     ],

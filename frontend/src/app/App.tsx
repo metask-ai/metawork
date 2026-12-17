@@ -1384,7 +1384,6 @@ function AppContent() {
                 <RunOutputs
                   key={JSON.stringify([panelTask.id, snapshot.securityEpoch])}
                   outputs={outputList}
-                  onOpenGenerated={taskPanel.openGeneratedOutput}
                   loadPreview={run.loadFilePreview}
                   taskId={panelTask.id}
                   disabled={bridgeUnavailable}

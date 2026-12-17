@@ -205,11 +205,11 @@ test "event pump does not wait for an envelope that cannot fit an empty queue" {
     try std.testing.expectError(error.EventTooLarge, pump.enqueueWaiting(envelope, &stopped, null));
 }
 
-test "delivery sideband uses event byte admission and transport retains only original Core JSON" {
+test "output receipts use event byte admission and transport retains only original Core JSON" {
     const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"ok\",\"is_error\":false,\"elapsed_ms\":1}}";
     var envelope = try pumpEnvelope(1, 1, encoded);
-    const Receipt = std.meta.Child(@TypeOf(envelope.delivered_file));
-    envelope.delivered_file = try Receipt.init(@splat(1), "result.docx", 42, @splat(2));
+    const Receipt = std.meta.Child(@TypeOf(envelope.output_receipts));
+    envelope.output_receipts = try std.testing.allocator.dupe(Receipt, &.{try Receipt.init(@splat(1), "result.docx", .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
     const owned_bytes = encoded.len + @sizeOf(Receipt);
     try std.testing.expectEqual(owned_bytes, envelope.ownedBytes());
     var pump = try event_pump.EventPump.init(std.testing.io, std.testing.allocator, .{

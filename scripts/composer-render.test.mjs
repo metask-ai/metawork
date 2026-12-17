@@ -1794,6 +1794,8 @@ test("Task shows only explicit delivered Output records and hides redacted paths
   const output = {
     id: "01".repeat(16),
     displayPath: "results/年度报告.docx",
+    kind: "file",
+    anchor: null,
     sizeBytes: "42",
     redacted: false,
   };

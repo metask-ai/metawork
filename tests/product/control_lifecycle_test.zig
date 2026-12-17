@@ -227,7 +227,7 @@ test "recording gaps continue execution while later retention or Host failures r
             },
             .receipt => {
                 var envelope = try fixture.pumpEnvelope(route, run.id, "{\"tool_progress\":{\"id\":\"retained-0\",\"text\":\"not a delivery\"}}");
-                envelope.delivered_file = std.mem.zeroes(lifecycle.FileDeliveryReceipt);
+                envelope.output_receipts = try envelope.allocator.dupe(lifecycle.OutputReceipt, &.{std.mem.zeroes(lifecycle.OutputReceipt)});
                 try scenario.runtime.events.enqueue(envelope);
                 try std.testing.expectError(error.InvalidDeliveryReceipt, control.drainAgentEvents());
                 try std.testing.expectEqual(error.InvalidDeliveryReceipt, run.first_event_rejection.?.failure);

@@ -250,25 +250,25 @@ pub fn toolRouteDigest(id: []const u8) [tool_route_digest_bytes]u8 {
 /// Only exact successful tool-result matches may enter this bounded tail.
 /// A route digest retains tool identity without copying raw tool text.
 pub const TerminalReceipts = struct {
-    const delivery = @import("agent_file_delivery");
-    const images = @import("../image_generation.zig");
-    pub const GeneratedImage = struct {
-        tool_route_digest: [tool_route_digest_bytes]u8,
-        receipt: images.Receipt,
-    };
+    const OutputReceipt = @import("agent_output_receipt").OutputReceipt;
     vision_usage: ?@import("../view_image.zig").Usage = null,
-    delivered_files: [delivery.max_receipts_per_run]?delivery.Receipt = @splat(null),
-    generated_images: [images.production_limits.sends_per_run]?GeneratedImage = @splat(null),
-    generated_video: ?struct {
-        tool_route_digest: [tool_route_digest_bytes]u8,
-        receipt: @import("../generate_video.zig").Receipt,
-    } = null,
+    /// Receipts whose tool result Core recorded but whose event never reached
+    /// the queue, in call order. Product places them at the end of the Run.
+    unsent: std.ArrayList(OutputReceipt) = .empty,
+    /// The latest receipt of every path this Run made an output, whether or
+    /// not its event arrived: what Product checks again once the Run ends.
+    shown: std.ArrayList(OutputReceipt) = .empty,
 
+    /// Whether anything here still has to be adopted into the Run's record.
+    /// `shown` is checked, not adopted.
     pub fn isEmpty(self: *const TerminalReceipts) bool {
-        if (self.vision_usage != null) return false;
-        for (self.delivered_files) |entry| if (entry != null) return false;
-        for (self.generated_images) |entry| if (entry != null) return false;
-        return self.generated_video == null;
+        return self.vision_usage == null and self.unsent.items.len == 0;
+    }
+
+    pub fn deinit(self: *TerminalReceipts, allocator: std.mem.Allocator) void {
+        self.unsent.deinit(allocator);
+        self.shown.deinit(allocator);
+        self.* = .{};
     }
 };
 
@@ -330,6 +330,7 @@ pub const TerminalResult = struct {
 
     pub fn deinit(self: *TerminalResult) void {
         self.allocator.free(self.diagnostic_storage);
+        self.receipts.deinit(self.allocator);
         self.* = undefined;
     }
 };

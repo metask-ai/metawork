@@ -6,6 +6,7 @@ import { createElement, Fragment } from "react";
 import { createServer } from "vite";
 import {
   deriveTaskReadingPlan,
+  mediaOutputs,
   undisplayedOutputs,
 } from "../frontend/src/features/tasks/assistant-output.ts";
 import { formatFileSize } from "../frontend/src/i18n/formatters.ts";
@@ -103,6 +104,8 @@ const outputTarget = (outputId) => ({
 const output = (id, displayPath, values = {}) => ({
   id,
   displayPath,
+  kind: "file",
+  anchor: null,
   sizeBytes: "1",
   redacted: false,
   ...values,
@@ -618,7 +621,6 @@ test("a file is referenced only while the interface still shows it", () => {
         id: "7",
         outputs: [output("a", "a.md"), output("h", "", { redacted: true })],
         fileReferences: {
-          media: [],
           links: [{ id: "file-3-1-1-1", title: "", displayPath: "a.md" }],
           linksComplete: true,
         },
@@ -627,24 +629,15 @@ test("a file is referenced only while the interface still shows it", () => {
     conversationOutputs: [
       { ...output("old", "old.md"), runId: "5" },
       {
-        generated: "image",
+        ...output("early", "generated-images/early.png", { kind: "image" }),
         runId: "5",
-        fileReferenceId: "file-3-5-2-1",
-        displayPath: "generated-images/early.png",
-        redacted: false,
       },
-      {
-        generated: "image",
-        runId: "5",
-        fileReferenceId: "file-3-5-3-1",
-        displayPath: "",
-        redacted: true,
-      },
+      { ...output("gone", "", { kind: "image", redacted: true }), runId: "5" },
     ],
   };
   const workspaces = [{ id: "2", epoch: "4" }];
-  // A generated output of a Run outside the loaded history, as the Host lists it.
-  const early = { ...reference, runId: "5", fileReferenceId: "file-3-5-2-1" };
+  // An output of a Run outside the loaded history, as the Host lists it.
+  const early = { ...outputTarget("early"), runId: "5" };
   const workspace = {
     kind: "workspace",
     taskId: "3",
@@ -670,7 +663,7 @@ test("a file is referenced only while the interface still shows it", () => {
     outputTarget("missing"),
     { ...outputTarget("old"), runId: "6" },
     { ...early, runId: "6" },
-    { ...early, fileReferenceId: "file-3-5-3-1" },
+    { ...outputTarget("gone"), runId: "5" },
     { ...workspace, workspaceEpoch: "5" },
     { ...workspace, workspaceId: "9" },
   ])
@@ -1858,11 +1851,14 @@ test("a click on the empty area closes the viewer, and a press on the image, a c
 });
 
 test("a reply shows each of its files once", () => {
-  const media = (kind, displayPath) => ({
+  const place = { afterOutputCount: 1, presentationOrder: "1" };
+  const media = (kind, item) => ({
     kind,
-    identity: `9:${kind}:${displayPath}`,
-    reference: { id: displayPath, title: "", displayPath },
+    identity: `9:${kind}:${item.id}`,
+    output: item,
   });
+  const picture = output("1", "a.png", { kind: "image", anchor: place });
+  const clip = output("2", "clip.mp4", { kind: "video", anchor: place });
   const text = {
     kind: "assistant",
     identity: "9:output:0",
@@ -1876,24 +1872,31 @@ test("a reply shows each of its files once", () => {
     ],
     redacted: false,
   };
-  const entries = [text, media("image", "a.png"), media("video", "clip.mp4")];
+  const entries = [text, media("image", picture), media("video", clip)];
   const shown = (outputs, flow = entries) =>
     undisplayedOutputs(outputs, flow).map((item) => item.id);
-  // An image or a video of this reply is the delivery itself.
-  assert.deepEqual(shown([output("1", "a.png"), output("2", "clip.mp4")]), []);
+  // An image or a video of this reply is the output itself.
+  assert.deepEqual(shown([picture, clip]), []);
   // A link is a mention: the card stays.
   assert.deepEqual(shown([output("3", "notes.md")]), ["3"]);
   assert.deepEqual(shown([output("4", "other/clip.mp4")]), ["4"]);
-  // A hidden path matches nothing, not even another hidden path.
-  assert.deepEqual(
-    shown([output("5", "", { redacted: true })], [media("image", "")]),
-    ["5"],
-  );
   // Another reply showing it does not count.
-  assert.deepEqual(shown([output("1", "a.png")], [text]), ["1"]);
+  assert.deepEqual(shown([picture], [text]), ["1"]);
   // Nor does a video that has no place in the reading flow.
-  assert.deepEqual(shown([output("2", "clip.mp4")], [text]), ["2"]);
+  assert.deepEqual(shown([clip], [text]), ["2"]);
   assert.deepEqual(shown([], entries), []);
+  // Only an image or a video with a path left shows where it happened; an
+  // earlier output this Run only updated has no place in it.
+  assert.deepEqual(
+    mediaOutputs([
+      picture,
+      clip,
+      output("3", "notes.md"),
+      output("5", "", { kind: "image", anchor: place, redacted: true }),
+      output("6", "old.png", { kind: "image", updated: true }),
+    ]).map((item) => item.id),
+    ["1", "2"],
+  );
 });
 
 test("the files of a reply follow its last output and come before what supplements it", () => {
@@ -1913,33 +1916,18 @@ test("the files of a reply follow its last output and come before what supplemen
       redacted: false,
       provisionalRedacted: false,
     },
-    fileReferences: {
-      media: [
-        {
-          id: "image",
-          title: "",
-          displayPath: "a.png",
-          generatedImage: true,
-          presentationAnchor: { afterOutputCount: 1, presentationOrder: "1" },
-        },
-        // An old video without an anchor has no place in the flow.
-        {
-          id: "video",
-          title: "",
-          displayPath: "old.mp4",
-          generatedVideo: true,
-        },
-      ],
-      links: [],
-      linksComplete: true,
-    },
+    fileReferences: { links: [], linksComplete: true },
     toolLog: { count: "0", revision: "0" },
     process: { revision: "0", segments: [] },
     fileChanges: null,
     outputs: [
-      output("1", "a.png"),
+      output("1", "a.png", {
+        kind: "image",
+        anchor: { afterOutputCount: 1, presentationOrder: "1" },
+      }),
       output("2", "notes.md"),
-      output("3", "old.mp4"),
+      // An old video without a place has none in the flow.
+      output("3", "old.mp4", { kind: "video" }),
     ],
     ...values,
   });
@@ -1961,9 +1949,16 @@ test("the files of a reply follow its last output and come before what supplemen
   );
   // Nothing left to show is no entry at all.
   assert.equal(
-    plan(run({ outputs: [output("1", "a.png")] })).some(
-      (entry) => entry.kind === "files",
-    ),
+    plan(
+      run({
+        outputs: [
+          output("1", "a.png", {
+            kind: "image",
+            anchor: { afterOutputCount: 1, presentationOrder: "1" },
+          }),
+        ],
+      }),
+    ).some((entry) => entry.kind === "files"),
     false,
   );
 });

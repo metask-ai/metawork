@@ -184,6 +184,26 @@ fn registered(err: anyerror) ?u16 {
     return null;
 }
 
+/// `control.TerminalReceipts` with its lists as their items: the receiving
+/// side owns its own copies.
+pub const TerminalReceipts = struct {
+    vision_usage: @FieldType(control.TerminalReceipts, "vision_usage"),
+    unsent: []const contract.OutputReceipt,
+    shown: []const contract.OutputReceipt,
+
+    fn from(value: *const control.TerminalReceipts) TerminalReceipts {
+        return .{ .vision_usage = value.vision_usage, .unsent = value.unsent.items, .shown = value.shown.items };
+    }
+
+    fn into(self: TerminalReceipts, allocator: std.mem.Allocator) std.mem.Allocator.Error!control.TerminalReceipts {
+        var value: control.TerminalReceipts = .{ .vision_usage = self.vision_usage };
+        errdefer value.deinit(allocator);
+        try value.unsent.appendSlice(allocator, self.unsent);
+        try value.shown.appendSlice(allocator, self.shown);
+        return value;
+    }
+};
+
 /// `control.TerminalResult` without its allocator. The diagnostic travels as
 /// the bytes it actually holds rather than as its backing storage, so the
 /// receiving side allocates its own and the truncation flag keeps its meaning.
@@ -199,7 +219,7 @@ pub const TerminalResult = struct {
     termination_signal: ?control.TerminationSignal,
     file_changes_lost: bool,
     event_delivery_lost: bool,
-    receipts: control.TerminalReceipts,
+    receipts: TerminalReceipts,
     failure: ?control.TerminalFailure,
     session_disposition_at_completion: control.SessionDisposition,
     durable_budget: ?control.DurableBudgetObservation,
@@ -224,7 +244,7 @@ pub const TerminalResult = struct {
             .termination_signal = value.termination_signal,
             .file_changes_lost = value.file_changes_lost,
             .event_delivery_lost = value.event_delivery_lost,
-            .receipts = value.receipts,
+            .receipts = .from(&value.receipts),
             .failure = value.failure,
             .session_disposition_at_completion = value.session_disposition_at_completion,
             .durable_budget = value.durable_budget,
@@ -250,6 +270,8 @@ pub const TerminalResult = struct {
         allocator: std.mem.Allocator,
     ) std.mem.Allocator.Error!control.TerminalResult {
         const storage = try allocator.dupe(u8, self.diagnostic);
+        errdefer allocator.free(storage);
+        const receipts = try self.receipts.into(allocator);
         return .{
             .allocator = allocator,
             .diagnostic_storage = storage,
@@ -264,7 +286,7 @@ pub const TerminalResult = struct {
             .termination_signal = self.termination_signal,
             .file_changes_lost = self.file_changes_lost,
             .event_delivery_lost = self.event_delivery_lost,
-            .receipts = self.receipts,
+            .receipts = receipts,
             .failure = self.failure,
             .session_disposition_at_completion = self.session_disposition_at_completion,
             .durable_budget = self.durable_budget,
@@ -718,7 +740,7 @@ test "every shape round-trips through the structural codec" {
         .termination_signal = null,
         .file_changes_lost = false,
         .event_delivery_lost = true,
-        .receipts = .{},
+        .receipts = .{ .vision_usage = null, .unsent = &.{}, .shown = &.{try contract.OutputReceipt.init(@splat(1), "a.png", .{ .size_bytes = 1, .sha256 = @splat(2), .kind = .image, .modified_ns = 3 })} },
         .failure = null,
         .session_disposition_at_completion = .reusable,
         .durable_budget = null,
@@ -733,6 +755,10 @@ test "every shape round-trips through the structural codec" {
     try testing.expectEqualStrings(terminal.diagnostic, terminal_back.diagnostic);
     try testing.expectEqual(true, terminal_back.event_delivery_lost);
     try testing.expectEqual(@as(?u32, 7), terminal_back.raw_status_code);
+    try testing.expectEqualDeep(terminal.receipts.shown[0], terminal_back.receipts.shown[0]);
+    var owned = try terminal_back.into(testing.allocator);
+    defer owned.deinit();
+    try testing.expectEqualStrings("a.png", owned.receipts.shown.items[0].pathView());
 }
 
 test "a terminal result's diagnostic travels as its bytes, not its storage" {

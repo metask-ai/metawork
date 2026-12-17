@@ -163,14 +163,11 @@ pub const custom_provider_snapshot_overhead: usize = 1024 +
 pub const task_snapshot_overhead: usize = 1024;
 pub const scheduled_task_snapshot_overhead: usize = 1024;
 pub const skill_snapshot_structure = skill_runtime.Runtime.snapshotStructureBounds();
-// Output identities, decimal sizes and object syntax are fixed overhead;
-// locator bytes already belong to the globally bounded text projection.
-// A Run's generated images and video are listed as outputs too, each with
-// its Run id, file reference id and flags.
-pub const generated_output_snapshot_overhead: usize = 256;
-pub const generated_outputs_per_run: usize = lifecycle.image_generation_limits.sends_per_run + 1;
-pub const run_snapshot_overhead: usize = 1024 + 128 * lifecycle.max_file_deliveries_per_run +
-    generated_output_snapshot_overhead * generated_outputs_per_run;
+// One output's entry in its Run: identity, flags, kind, place and decimal
+// size, at most 244 bytes of JSON beside its path. The path is projected text
+// and belongs to the globally bounded projection.
+pub const output_snapshot_overhead: usize = 256;
+pub const run_snapshot_overhead: usize = 1024 + output_snapshot_overhead * lifecycle.max_outputs_per_run;
 pub const commentary_segment_snapshot_overhead: usize = 3;
 pub const compact_snapshot_overhead: usize = 512;
 pub const catalog_snapshot_overhead: usize = 256;

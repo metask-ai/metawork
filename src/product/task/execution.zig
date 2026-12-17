@@ -658,8 +658,14 @@ pub fn commitRunTerminal(
 }
 
 fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: *const agent.TerminalResult) bool {
-    if (!result.receipts.isEmpty() and state.terminalPayload(run) == null)
-        run.execution.?.terminal_receipts = result.receipts;
+    if (!result.receipts.isEmpty() and state.terminalPayload(run) == null) {
+        // The Agent's lists go with its result; the Run keeps its own copy.
+        const execution = run.execution.?;
+        execution.terminal_receipts.vision_usage = result.receipts.vision_usage;
+        execution.terminal_receipts.unsent.appendSlice(execution.allocator, result.receipts.unsent.items) catch {
+            _ = state.recordEventProjectionFailure(run);
+        };
+    }
     run.completed_input_counts = result.input_counts;
     run.permission_verification = result.permission_verification;
     if (result.file_changes_lost and run.file_change_observation != null) {

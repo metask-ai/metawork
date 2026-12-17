@@ -4694,6 +4694,8 @@ async function renderReferenceApp(ctx) {
   const output = {
     id: "0a".repeat(16),
     displayPath: "results/report.txt",
+    kind: "file",
+    anchor: null,
     sizeBytes: "12",
     redacted: false,
   };

@@ -73,6 +73,7 @@
 | [读取工具认旧路径](#读取工具认旧路径) | 长期 | macOS 0.1.0 至 0.3.9 的前一个版本 |
 | [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 长期 | 待核实 |
 | [历史中位置未知的旧记录](#历史中位置未知的旧记录) | 长期 | 0.1.0–0.2.6 |
+| [历史中的旧成果形状](#历史中的旧成果形状) | 长期 | 0.3.9 及之前 |
 | [定时任务旧间隔规则的编辑](#定时任务旧间隔规则的编辑) | 长期 | 0.1.0–0.2.11 |
 
 ### Inno 安装迁移
@@ -269,11 +270,20 @@
 ### 历史中位置未知的旧记录
 
 - **类型**：长期。
-- **做什么**：没有 `presentation_format` 的旧 Task 记录读取为位置未知，下一次写回时显式保存 `legacy`；Renderer 把这些没有锚点的生成图片放在该 Run 的输出之后、后续用户输入之前。合同见 [Product 架构](product-architecture.md#42-durable-history-与-runtime-attachment)。
+- **做什么**：没有 `presentation_format` 的旧 Task 记录读取为位置未知，下一次写回时显式保存 `legacy`；Renderer 把这些没有锚点的图片成果放在该 Run 的输出之后、后续用户输入之前。合同见 [Product 架构](product-architecture.md#42-durable-history-与-runtime-attachment)。
 - **代码**：`src/product/task/persistence.zig` 对空 `presentation_format` 的读取和 `legacy` 呈现状态；`src/product/task/view.zig` 投影空锚点；`frontend/src/features/tasks/assistant-output.ts` 的旧图片放置。
 - **owner**：Product Control 持有的 Task aggregate；Renderer 呈现。
 - **为什么需要**：0.1.0–0.2.6 写入的记录没有位置事实，0.2.7 起写入。
 - **边界**：只有无 format 的旧记录和显式 `legacy` 状态可以没有位置；新接收或生成的记录只能写 anchored；不伪造旧数据的顺序。旧记录的顺序事实已经丢失，无法一次性改写，只要历史存在就要能读。
+
+### 历史中的旧成果形状
+
+- **类型**：长期。
+- **做什么**：成果只用一种记录之前写下的两种形状，读取时严格转成该记录，不做数据迁移，读出时不写回：只有五个键的交付或用户加入记录（`runs.outputs_json`）读成类型和位置为空的成果；工具文件引用上带 Host 生成标记（`generated_image`、`generated_video`、旧的 `presentation_state: "generated_video"`）的生图、生视频读成该 Run 的成果，身份由记录位置派生，没有大小和摘要。该 Run 以后被正常写回时按新形状保存。合同见 [Product 架构](product-architecture.md#43-workbench-历史存储)。
+- **代码**：`src/product/task/legacy_outputs.zig`：`Delivery` 是旧交付形状，由 `src/product/task/persistence.zig` 的 `OutputWire.jsonParseFromValue` 严格读取；`appendGenerated` 把带生成标记的引用读成成果，由同一文件的 `restoreOutputs` 调用。生成标记字段只在 `FileReferenceWire`（只供读取）和 SQL 行读取的 `normalizeLegacyVideo` 中出现。guard：`scripts/architecture-boundaries.test.mjs` 的 “older history's output shapes are read in one module…”，附违规样本。
+- **owner**：Product Control 持有的 Task aggregate。
+- **为什么需要**：0.3.9 及之前的版本按来路把成果写成两种记录。
+- **边界**：旧交付形状只认那五个键，多一个少一个都拒绝；生成标记只认既有组合；同一 Run 已有同一路径的成果时不转；没有标记的更老记录不补猜；写出永远是新形状。旧记录只要历史还在就要能读，所以长期保留。
 
 ### 定时任务旧间隔规则的编辑
 

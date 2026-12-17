@@ -1741,9 +1741,7 @@ fn sendEvent(self: *Server, event: *contract.OwnedCoreEvent) void {
         .run_id = event.run_id,
         .encoded_bytes = event.encoded_bytes,
         .json = event.json,
-        .generated_image_path = event.generated_image_path,
-        .generated_video_path = event.generated_video_path,
-        .delivered_file = event.delivered_file,
+        .output_receipts = event.output_receipts,
     }) catch self.fail(.resource_unavailable);
     event.deinit();
     defer self.allocator.free(bytes);

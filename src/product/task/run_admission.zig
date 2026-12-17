@@ -891,7 +891,7 @@ pub fn reserveRun(
     errdefer self.allocator.destroy(run_execution);
     const model_error_storage = try self.allocator.create(task_state.RunModelError);
     errdefer self.allocator.destroy(model_error_storage);
-    run_execution.* = .{};
+    run_execution.* = .{ .allocator = self.allocator };
     task.durable.next_run_generation += 1;
     var title = task_state.AutomaticTitle{};
     if (task.durable.next_run_generation == 1 and task.durable.title.len == 0)

@@ -62,6 +62,7 @@ pub const PendingInterruption = state.PendingInterruption;
 pub const OwnedFileReaders = state.OwnedFileReaders;
 pub const FileReaderPreparation = runtime.FileReaderPreparation;
 pub const OwnedFileDelivery = state.OwnedFileDelivery;
+pub const OutputKind = state.OutputKind;
 pub const RunError = runtime.RunError;
 pub const EditError = runtime.EditError;
 pub const EventRejection = state.EventRejection;
