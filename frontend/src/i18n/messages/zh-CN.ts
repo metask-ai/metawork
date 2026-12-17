@@ -459,20 +459,22 @@ export const zhCN: Record<MessageId, string> = {
   "updates.website": "去官网下载",
   "updates.checking": "正在检查更新…",
   "updates.latest": "已是最新版本",
+  "updates.latest_detail": "MetaWork v{version} 是目前的最新版本。",
   "updates.available": "发现新版本 v{version}",
-  "updates.available_protected":
-    "发现新版本 v{version}。安装时需要输入这台 Mac 的管理员密码。",
+  "updates.current_version": "当前版本 v{version}",
+  "updates.available_protected": "安装时需要输入这台 Mac 的管理员密码。",
   "updates.download": "下载更新",
   "updates.update": "更新",
-  "updates.downloading": "正在下载 v{version}…{percent}%",
+  "updates.downloading": "正在下载 v{version}",
+  "updates.progress_label": "下载进度",
+  "updates.percent": "{percent}%",
   "updates.cancel": "取消",
-  "updates.ready": "v{version} 已下载。",
+  "updates.ready": "v{version} 已准备好",
   "updates.ready_windows":
     "现在重启即可使用新版本；不重启的话，下次打开 MetaWork 时会自动换成新版本。",
   "updates.ready_macos":
     "现在重启即可使用新版本；不重启的话，退出 MetaWork 时会自动安装。",
-  "updates.ready_protected":
-    "v{version} 已下载，需要重启并输入这台 Mac 的管理员密码才能安装。",
+  "updates.ready_protected": "需要重启并输入这台 Mac 的管理员密码才能安装。",
   "updates.ready_protected_detail":
     "现在不安装的话，下次打开 MetaWork 时需要重新下载。",
   "updates.restart_to_install": "重启以更新",
@@ -484,7 +486,10 @@ export const zhCN: Record<MessageId, string> = {
   "updates.error_archive":
     "下载的更新包没有通过校验，已丢弃。请重试，或去官网下载。",
   "updates.error_disk": "无法保存更新包，请检查磁盘空间后重试。",
+  "updates.check_failed": "检查更新失败",
+  "updates.download_failed": "下载失败",
   "updates.retry": "重试",
+  "updates.cannot_update": "不能自动更新",
   "updates.read_only":
     "MetaWork 当前所在的位置不能自动更新。请把它拖到「应用程序」文件夹后重新打开，或去官网下载新版本。",
   "updates.not_installed":
@@ -497,7 +502,8 @@ export const zhCN: Record<MessageId, string> = {
   "updates.restart_confirm_body.other":
     "有 {count} 个任务正在运行，重启会中断它们。",
   "updates.restart_confirm": "重启",
-  "updates.restart_later": "稍后",
+  "updates.later": "稍后",
+  "updates.ok": "好",
   "request.diagnostic_line": "阶段：{phase} · 原因：{cause} · 耗时：{elapsed}",
   "request.phase.admission": "开始请求",
   "request.phase.resolve": "查找服务器",

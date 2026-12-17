@@ -159,46 +159,172 @@ test("a status record decodes into what the page shows, and nothing the SDK does
     assert.throws(() => decodeUpdateStatus(bad), /Invalid Host contract/u);
 });
 
-test("each state shows the plan's line and button, and only some states show a marker", () => {
+test("each state has its own title, text and buttons, and only some states show a marker", () => {
   const view = (text, platform = "windows") =>
     presentUpdate(decodeUpdateStatus(text), platform);
-  assert.deepEqual(view(record("up_to_date")), {
-    message: { id: "updates.latest" },
+  // What the check dialog shows for a state: its title, text, buttons.
+  const shows = (text, platform) => {
+    const shown = view(text, platform);
+    return {
+      title: shown.title?.id ?? null,
+      body: shown.body?.id ?? null,
+      installed: shown.installed?.id ?? null,
+      detail: shown.detail?.id ?? null,
+      buttons: [
+        shown.dismiss,
+        shown.website ? "updates.website" : null,
+        shown.action?.label ?? null,
+      ].filter(Boolean),
+    };
+  };
+  assert.deepEqual(shows(record("checking")), {
+    title: "updates.checking",
+    body: null,
+    installed: null,
     detail: null,
+    buttons: ["common.close"],
+  });
+  assert.equal(view(record("checking")).checking, true);
+  // Up to date: the version it has, and no second "check for updates". The
+  // installed version is a line of its own, which About leaves out.
+  assert.deepEqual(view(record("up_to_date")), {
+    title: { id: "updates.latest" },
+    body: null,
+    installed: { id: "updates.latest_detail", values: { version: "0.4.0" } },
+    detail: null,
+    checking: false,
+    progress: null,
     action: null,
+    website: false,
+    dismiss: "updates.ok",
     canCheck: true,
   });
-  assert.deepEqual(view(release("available")).action, {
-    action: "download",
-    label: "updates.download",
+  assert.deepEqual(view(release("available")).title, {
+    id: "updates.available",
+    values: { version: "0.4.1" },
   });
-  assert.equal(
-    view(release("available", "authorization required\n")).action.label,
-    "updates.update",
-  );
-  assert.equal(view(release("ready")).detail.id, "updates.ready_windows");
-  assert.equal(
-    view(release("ready"), "macos").detail.id,
-    "updates.ready_macos",
-  );
-  assert.equal(
-    view(release("ready", "authorization required\n")).action.label,
-    "updates.restart_and_install",
-  );
-  assert.deepEqual(view(release("ready", "authorization pending\n")), {
-    message: { id: "updates.authorizing" },
+  assert.deepEqual(shows(release("available")), {
+    title: "updates.available",
+    body: null,
+    installed: "updates.current_version",
     detail: null,
+    buttons: ["updates.later", "updates.download"],
+  });
+  assert.deepEqual(view(release("available")).installed.values, {
+    version: "0.4.0",
+  });
+  assert.deepEqual(shows(release("available", "authorization required\n")), {
+    title: "updates.available",
+    body: null,
+    installed: "updates.current_version",
+    detail: "updates.available_protected",
+    buttons: ["updates.later", "updates.update"],
+  });
+  assert.deepEqual(shows(release("downloading", "percent 37\n")), {
+    title: "updates.downloading",
+    body: null,
+    installed: null,
+    detail: null,
+    buttons: ["updates.cancel"],
+  });
+  assert.equal(view(release("downloading", "percent 37\n")).progress, 37);
+  assert.equal(view(release("available")).progress, null);
+  assert.deepEqual(shows(release("ready")), {
+    title: "updates.ready",
+    body: "updates.ready_windows",
+    installed: null,
+    detail: null,
+    buttons: ["updates.later", "updates.restart_to_install"],
+  });
+  assert.equal(view(release("ready"), "macos").body.id, "updates.ready_macos");
+  assert.deepEqual(shows(release("ready", "authorization required\n")), {
+    title: "updates.ready",
+    body: "updates.ready_protected",
+    installed: null,
+    detail: "updates.ready_protected_detail",
+    buttons: ["updates.later", "updates.restart_and_install"],
+  });
+  assert.deepEqual(view(release("ready", "authorization pending\n")), {
+    title: { id: "updates.ready", values: { version: "0.4.1" } },
+    body: { id: "updates.authorizing" },
+    installed: null,
+    detail: null,
+    checking: false,
+    progress: null,
     action: null,
+    website: false,
+    dismiss: "common.close",
     canCheck: false,
+  });
+  // A failed check retries the check; a failure that still names a release
+  // retries its download. Only a failure a retry may not fix (a feed or an
+  // archive that did not verify) offers the website.
+  assert.deepEqual(shows(record("error", "error wrong_app\n")), {
+    title: "updates.check_failed",
+    body: "updates.error_feed",
+    installed: null,
+    detail: null,
+    buttons: ["updates.website", "updates.retry"],
   });
   assert.equal(
     view(record("error", "error wrong_app\n")).action.action,
     "check",
   );
+  assert.deepEqual(shows(release("error", "error archive_size\n")), {
+    title: "updates.download_failed",
+    body: "updates.error_archive",
+    installed: null,
+    detail: null,
+    buttons: ["updates.website", "updates.retry"],
+  });
   assert.equal(
     view(release("error", "error archive_size\n")).action.action,
     "download",
   );
+  assert.deepEqual(shows(record("error", "error network\n")), {
+    title: "updates.check_failed",
+    body: "updates.error_network",
+    installed: null,
+    detail: null,
+    buttons: ["common.close", "updates.retry"],
+  });
+  assert.deepEqual(shows(release("error", "error disk\n")), {
+    title: "updates.download_failed",
+    body: "updates.error_disk",
+    installed: null,
+    detail: null,
+    buttons: ["common.close", "updates.retry"],
+  });
+  // While the in-app update works, the website is not offered.
+  for (const text of [
+    record("checking"),
+    record("up_to_date"),
+    release("available"),
+    release("downloading", "percent 1\n"),
+    release("ready"),
+  ])
+    assert.equal(view(text).website, false, text);
+  for (const [reason, body] of [
+    ["read_only", "updates.read_only"],
+    ["not_installed", "updates.not_installed"],
+  ])
+    assert.deepEqual(
+      shows(`state unsupported\ninstalled 0.4.0\nreason ${reason}\n`),
+      {
+        title: "updates.cannot_update",
+        body,
+        installed: null,
+        detail: null,
+        buttons: ["updates.ok", "updates.website"],
+      },
+    );
+  assert.deepEqual(shows(record("idle")), {
+    title: null,
+    body: null,
+    installed: null,
+    detail: null,
+    buttons: ["common.close"],
+  });
   for (const reason of ["not_configured", "platform"])
     assert.equal(
       updatesShown(
