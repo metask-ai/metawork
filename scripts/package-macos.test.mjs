@@ -6,7 +6,6 @@ import {
   mkdirSync,
   writeFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -50,6 +49,7 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
   assert.deepEqual(macosDistributionForAgentCoreTarget("aarch64-macos"), {
     artifact: "arm64",
     sdkDiskImageName: `${artifactStem}-macos-aarch64-ReleaseSafe.dmg`,
+    sdkUpdateArchiveName: `${artifactStem}-macos-aarch64-ReleaseSafe-update.zip`,
     diskImageName: `${artifactStem}-macos-arm64.dmg`,
     diskImagePath: fileURLToPath(
       new URL(
@@ -74,6 +74,10 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
   assert.equal(
     macosDistributionForAgentCoreTarget("x86_64-macos").sdkDiskImageName,
     `${artifactStem}-macos-x86_64-ReleaseSafe.dmg`,
+  );
+  assert.equal(
+    macosDistributionForAgentCoreTarget("x86_64-macos").sdkUpdateArchiveName,
+    `${artifactStem}-macos-x86_64-ReleaseSafe-update.zip`,
   );
   assert.throws(
     () => macosDistributionForAgentCoreTarget("x86_64-windows-msvc"),
@@ -180,6 +184,7 @@ test("the SDK owns distribution signing and credentials-free ad hoc packaging", 
     "--notary-profile",
     "metawork-notary",
     "--archive",
+    "--update-archive",
   ]);
 });
 
@@ -331,31 +336,29 @@ test("ZIP and DMG comparison rejects different bytes under identical names", asy
   assert.throws(() => compareAppTrees(a, b), /bundle file differs/);
 });
 
-test(
-  "rename the SDK archive per architecture and preserve the app in the update ZIP",
-  { skip: process.platform !== "darwin" },
-  async (t) => {
-    const root = await mkdtemp(path.join(tmpdir(), "macos-dmg-zip-"));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const app = path.join(root, "metawork.app"),
-      sdk = path.join(root, "sdk.dmg");
-    mkdirSync(app);
-    for (const target of macosPackageTargetIds("all")) {
-      const { diskImageName, updateArchivePath } =
-        macosDistributionForAgentCoreTarget(target);
-      const dmg = path.join(root, diskImageName),
-        zip = path.join(root, path.basename(updateArchivePath));
-      writeFileSync(sdk, target);
-      writeFileSync(path.join(app, "payload"), target);
-      prepareArchives(sdk, dmg, app, zip);
-      assert.equal(readFileSync(dmg, "utf8"), target);
-      assert.throws(() => readFileSync(sdk), /ENOENT/);
-      const unpack = path.join(root, target);
-      execFileSync("/usr/bin/ditto", ["-x", "-k", zip, unpack]);
-      compareAppTrees(app, path.join(unpack, "metawork.app"));
-    }
-  },
-);
+test("rename the SDK's DMG and update ZIP per architecture", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "macos-dmg-zip-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const target of macosPackageTargetIds("all")) {
+    const {
+      diskImageName,
+      updateArchivePath,
+      sdkDiskImageName,
+      sdkUpdateArchiveName,
+    } = macosDistributionForAgentCoreTarget(target);
+    const sdkDmg = path.join(root, sdkDiskImageName),
+      sdkZip = path.join(root, sdkUpdateArchiveName),
+      dmg = path.join(root, diskImageName),
+      zip = path.join(root, path.basename(updateArchivePath));
+    writeFileSync(sdkDmg, `${target} dmg`);
+    writeFileSync(sdkZip, `${target} zip`);
+    prepareArchives(sdkDmg, dmg, sdkZip, zip);
+    assert.equal(readFileSync(dmg, "utf8"), `${target} dmg`);
+    assert.equal(readFileSync(zip, "utf8"), `${target} zip`);
+    assert.throws(() => readFileSync(sdkDmg), /ENOENT/);
+    assert.throws(() => readFileSync(sdkZip), /ENOENT/);
+  }
+});
 
 const developerId = `1) ${fingerprint} "${distributionIdentityName}"`;
 const otherIdentity = `2) ${secondFingerprint} "Apple Distribution: Developer Name (${teamId})"`;

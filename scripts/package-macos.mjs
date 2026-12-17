@@ -116,6 +116,7 @@ export function macosDistributionForAgentCoreTarget(
   return Object.freeze({
     ...architecture,
     sdkDiskImageName: `${stem}-${targetId.split("-")[0]}-ReleaseSafe.dmg`,
+    sdkUpdateArchiveName: `${stem}-${targetId.split("-")[0]}-ReleaseSafe-update.zip`,
     diskImageName,
     diskImagePath: path.join(
       repositoryRoot,
@@ -575,6 +576,8 @@ export function nativePackageArgs(identity, manifest = "app.zon") {
         "--notary-profile",
         notarizationProfile,
         "--archive",
+        // The SDK zips the same notarized, stapled app after the DMG.
+        "--update-archive",
       ]
     : [...args, "--signing", "adhoc"];
 }
@@ -859,16 +862,10 @@ export function parseMacosPackageArguments(arguments_) {
   return Object.freeze({ architecture, signing, updateTestKey });
 }
 
-export function prepareArchives(sdkDmg, dmg, app, zip) {
+/** The SDK's DMG and update ZIP, moved to the names this release uses. */
+export function prepareArchives(sdkDmg, dmg, sdkZip, zip) {
   renameSync(sdkDmg, dmg);
-  run("/usr/bin/ditto", [
-    "-c",
-    "-k",
-    "--sequesterRsrc",
-    "--keepParent",
-    app,
-    zip,
-  ]);
+  renameSync(sdkZip, zip);
 }
 
 async function packageArchitecture(distribution, bundle, identity) {
@@ -892,8 +889,10 @@ async function packageArchitecture(distribution, bundle, identity) {
   const packageDir = path.dirname(packagedAppPath);
   mkdirSync(packageDir, { recursive: true });
   const sdkDmg = path.join(packageDir, distribution.sdkDiskImageName);
+  const sdkZip = path.join(packageDir, distribution.sdkUpdateArchiveName);
   rmSync(packagedAppPath, { recursive: true, force: true });
   rmSync(sdkDmg, { force: true });
+  rmSync(sdkZip, { force: true });
   // The packager runs in the repository root, beside the manifest.
   await withPackageManifest(
     repositoryRoot,
@@ -917,7 +916,7 @@ async function packageArchitecture(distribution, bundle, identity) {
     const dmg = path.join(work, distribution.diskImageName);
     const zip = path.join(work, path.basename(distribution.updateArchivePath));
     if (identity) {
-      prepareArchives(sdkDmg, dmg, packagedAppPath, zip);
+      prepareArchives(sdkDmg, dmg, sdkZip, zip);
     }
     verifyApp(check, packagedAppPath, identity, distribution, sections);
     if (identity)
