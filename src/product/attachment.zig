@@ -22,9 +22,10 @@ pub const Candidate = struct {
 pub const testing = if (@import("builtin").is_test) @import("attachment/testing.zig") else void;
 pub const image = @import("attachment/image.zig");
 pub const ImagePreparation = image.Decoder;
+/// Decodes and renders one image off the calling thread.
 pub const RenderPort = struct {
     context: *anyopaque,
-    render_fn: *const fn (*anyopaque, *image.Work) Error!void,
+    render_fn: *const fn (*anyopaque, *image.Work, ImagePreparation) Error!void,
 };
 /// Application-validated development resources. An ordinary Bash invocation,
 /// not a filesystem or shell authority grant.
@@ -821,11 +822,10 @@ pub const Runtime = struct {
     fn classify(self: *Runtime, entry: *Entry) Error!void {
         var work = (try image.Work.load(self.allocator, self.file_store.?, entry.file)) orelse return;
         defer work.deinit(self.allocator);
-        try work.decode(self.allocator, self.images);
         if (self.render_port) |port| {
-            try port.render_fn(port.context, &work);
+            try port.render_fn(port.context, &work, self.images);
         } else if (@import("builtin").is_test) {
-            work.render(self.allocator) catch return error.UnsupportedType;
+            work.prepare(self.allocator, self.images) catch return error.UnsupportedType;
         } else return error.StagingCapacity;
         try self.installImage(entry, &work);
     }

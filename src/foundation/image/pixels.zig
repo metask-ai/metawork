@@ -87,6 +87,24 @@ pub const Image = struct {
     }
 };
 
+/// The shape of a platform image decoder: it writes straight RGBA8 into
+/// `buffer`, turned upright by the image's Exif orientation and shrunk in
+/// its own shape to at most `max_pixels`, and returns the size it wrote.
+/// This family decodes nothing itself; the Application supplies the codec.
+/// A decoder may be called from any thread, several at once.
+pub const Decoder = struct {
+    context: ?*anyopaque = null,
+    decode_fn: ?*const fn (?*anyopaque, []const u8, []u8, usize) anyerror!Size = null,
+
+    /// The size written, checked against the budget and the buffer.
+    pub fn decode(self: Decoder, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!Size {
+        const call = self.decode_fn orelse return error.DecoderUnavailable;
+        const size = try call(self.context, bytes, buffer, max_pixels);
+        if (size.width == 0 or size.height == 0 or size.pixels() > max_pixels or size.pixels() > buffer.len / 4) return error.InvalidImage;
+        return size;
+    }
+};
+
 /// Pixels allocated for the caller.
 pub const Owned = struct {
     size: Size,

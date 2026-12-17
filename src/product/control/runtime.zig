@@ -22436,10 +22436,10 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
             count.* += 1;
             return product_attachment.testing.decode(null, bytes, buffer, budget);
         }
-        fn render(context: *anyopaque, work: *product_attachment.image.Work) product_attachment.Error!void {
+        fn render(context: *anyopaque, work: *product_attachment.image.Work, decoder: product_attachment.ImagePreparation) product_attachment.Error!void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.renders += 1;
-            return self.worker.render_fn(self.worker.context, work);
+            return self.worker.render_fn(self.worker.context, work, decoder);
         }
     };
     var tmp = std.testing.tmpDir(.{});
