@@ -15,6 +15,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readNativePackageManifest } from "./package-metadata.mjs";
+import { updateTestManifestName } from "./update-config.mjs";
 
 import {
   buildWindowsInstaller,
@@ -25,7 +26,6 @@ import {
   resolveWindowsSignTool,
   stageWindowsTrayIcon,
   stageWindowsWindowIcon,
-  updateTestManifestName,
   verifyWindowsInstaller,
   verifyWindowsRuntimeStage,
   verifyWindowsUpdateKeys,

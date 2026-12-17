@@ -53,10 +53,9 @@ pub const build_kind: enum(u8) { development, distribution, automation } = switc
     .release => .distribution,
     .automation => .automation,
 };
-pub const automatic_update_checks = artifact_options.automatic_update_checks;
 /// Whether this build's runner configures the Native SDK updater: only the
-/// release build that opts into official checks (build.zig strips app.zon's
-/// `.updates` for every other build).
+/// release build (build.zig strips app.zon's `.updates` for every other
+/// build).
 pub const sdk_updates = @hasField(@TypeOf(app_manifest), "updates");
 /// The one key an acceptance build's updater trusts in place of app.zon's
 /// (`-Dupdate-test-key`), or empty for every other build.
@@ -135,8 +134,8 @@ pub fn customProviderCredentialService() []const u8 {
 
 const testing = std.testing;
 
-test "only the release build with official checks configures the SDK updater" {
-    try std.testing.expectEqual(build_kind == .distribution and automatic_update_checks, sdk_updates);
+test "only the release build configures the SDK updater" {
+    try std.testing.expectEqual(build_kind == .distribution, sdk_updates);
 }
 
 test "identity table: development and automation values are byte for byte the ones before the table" {

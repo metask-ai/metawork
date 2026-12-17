@@ -144,13 +144,6 @@ jobs:
           fi
           echo "app.zon declares $VERSION"
 
-      # A released build trusts only the keys app.zon names. Had it kept the
-      # placeholders, it would trust keys nobody can sign with and never
-      # update in the app; a tag is the last point to stop that.
-      - name: Require the release update keys
-        shell: bash
-        run: node scripts/update-config.mjs --require-release-keys
-
       - name: Take the release notes from the changelog
         shell: bash
         run: |
@@ -345,17 +338,7 @@ jobs:
         shell: bash
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
-        run: |
-          case "$ARCHITECTURE" in
-            x64) target=windows-x86_64 ;;
-            arm64) target=windows-aarch64 ;;
-          esac
-          archives=(zig-out/package/metawork-*-windows-"$ARCHITECTURE".zip)
-          if [[ ${#archives[@]} -ne 1 || ! -f "${archives[0]}" ]]; then
-            echo "::error::Expected one Windows $ARCHITECTURE update archive, found ${archives[*]}"
-            exit 1
-          fi
-          node scripts/sign-update.mjs check "${archives[0]}" "$target"
+        run: node scripts/ci/check-update-archive.mjs "$ARCHITECTURE"
 
       - name: Verify Windows x64 installation and migration
         if: matrix.architecture == 'x64'

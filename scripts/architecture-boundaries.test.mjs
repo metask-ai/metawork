@@ -843,24 +843,20 @@ test("release version has a dated changelog section", () => {
   );
 });
 
-test("official update checks require distribution opt-in and stay outside Agent and Renderer networking", () => {
+test("official update checks belong to the distribution alone and stay outside Agent and Renderer networking", () => {
   const build = read("build.zig");
+  // The release artifact is the distribution; no second switch turns its
+  // update checks on or off.
+  assert.doesNotMatch(build, /automatic-update-check|automatic_update_checks/);
+  // Every runner but the distribution's reads app.zon without `.updates`, so
+  // it never configures the SDK updater.
   assert.match(
     build,
-    /b\.option\(bool, "automatic-update-check"[\s\S]*?orelse false/,
+    /if \(!distribution\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/,
   );
-  assert.match(build, /artifact == \.automation and automatic_update_checks/);
-  // Every runner but the distribution build that opts into official checks
-  // reads app.zon without `.updates`, so it never configures the SDK updater.
-  assert.match(
-    build,
-    /if \(!\(distribution and automatic_update_checks\)\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/,
-  );
-  assert.match(read("scripts/package-macos.mjs"), /"--automatic-update-check"/);
-  assert.match(
-    read("scripts/package-windows.mjs"),
-    /"-Dautomatic-update-check=true"/,
-  );
+  // Both packagers build the distribution through build.mjs.
+  assert.match(read("scripts/package-macos.mjs"), /"--distribution"/);
+  assert.match(read("scripts/package-windows.mjs"), /distribution: true,/);
   // The Application only watches the SDK updater. The engine calls the
   // observer under its posting lock, so the observer never sends a request.
   const app = read("src/app.zig");
@@ -1004,11 +1000,8 @@ test("artifact identities preserve development and isolate automation namespaces
       /-Ddistribution|"distribution", "Build/,
       file,
     );
-  assert.match(read("scripts/package-windows.mjs"), /"-Dartifact=release",/);
-  assert.match(
-    read("scripts/build.mjs"),
-    /automaticUpdateCheck\s*\?\s*"release"/,
-  );
+  assert.match(read("scripts/package-windows.mjs"), /distribution: true,/);
+  assert.match(read("scripts/build.mjs"), /distribution\s*\?\s*"release"/);
   assert.match(read("scripts/run-tests.mjs"), /"-Dartifact=release",/);
 });
 

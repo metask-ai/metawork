@@ -1,22 +1,34 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import test from "node:test";
 import {
-  hasPlaceholderUpdateKeys,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  packagedUpdateArchive,
+  windowsUpdateTarget,
+} from "./ci/check-update-archive.mjs";
+import {
   parseUpdateConfig,
-  placeholderUpdateKeyLabels,
-  placeholderUpdatePublicKeys,
   releaseArchive,
   releaseFeedUrl,
   isUpdateTestArtifact,
-  requireReleaseUpdateKeys,
   requireUpdateTestKey,
   trustedUpdateKeys,
   updateTestArtifactName,
+  updateTestManifestName,
   updatesBlock,
   updatesCloseLine,
   updatesOpenLine,
+  withPackageManifest,
   withUpdateTestKey,
 } from "./update-config.mjs";
 
@@ -33,55 +45,19 @@ test("app.zon hands updates to the Native SDK on one stable channel", () => {
   const keys = trustedUpdateKeys(config);
   assert.equal(keys.length, 2);
   assert.equal(new Set(keys).size, 2);
-  // The release keys replaced both placeholders: a half-replaced pair would
-  // leave an install trusting a key nobody can sign with.
-  assert.equal(hasPlaceholderUpdateKeys(config), false);
-  assert.deepEqual(
-    keys.filter((key) => placeholderUpdatePublicKeys.includes(key)),
-    [],
-  );
   for (const key of keys)
     assert.equal(Buffer.from(key, "base64").toString("base64"), key);
   for (const key of keys) assert.equal(Buffer.from(key, "base64").length, 32);
-});
-
-test("the placeholder keys are hashes of fixed labels nobody holds a key for", () => {
-  assert.deepEqual(
-    placeholderUpdatePublicKeys,
-    placeholderUpdateKeyLabels.map((label) =>
-      createHash("sha256").update(label).digest("base64"),
-    ),
-  );
-  const placeholders = {
-    publicKey: placeholderUpdatePublicKeys[0],
-    publicKeys: [placeholderUpdatePublicKeys[1]],
-  };
-  assert.equal(hasPlaceholderUpdateKeys(placeholders), true);
-  assert.throws(
-    () => requireReleaseUpdateKeys(placeholders, "A signed package"),
-    /A signed package needs the release update keys/u,
-  );
-  const release = { publicKey: "AAAA", publicKeys: ["BBBB"] };
-  assert.equal(hasPlaceholderUpdateKeys(release), false);
-  requireReleaseUpdateKeys(release, "A signed package");
-  // One placeholder left behind still counts.
-  assert.equal(
-    hasPlaceholderUpdateKeys({
-      publicKey: "AAAA",
-      publicKeys: [placeholderUpdatePublicKeys[1]],
-    }),
-    true,
-  );
 });
 
 test("build.zig strips .updates by the same lines the scripts read it by", () => {
   const build = read("build.zig");
   assert.ok(build.includes(`"\\n${updatesOpenLine}"`));
   assert.ok(build.includes(`"\\n${updatesCloseLine}"`));
-  // Only the released build that opts into official checks keeps it.
+  // Only the release build keeps it.
   assert.match(
     build,
-    /if \(!\(distribution and automatic_update_checks\)\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/u,
+    /if \(!distribution\) \{\s*const manifest = b\.addWriteFiles\(\)\.add\("app\.zon", withoutUpdates\(b, @embedFile\("app\.zon"\)\)\);\s*runner\.addImport\("app_manifest_zon"/u,
   );
 });
 
@@ -141,21 +117,81 @@ test("release archives live in the version directory under the target's names", 
   );
 });
 
-test("tags refuse the placeholder keys and every Windows package is checked", () => {
-  const release = read(".github/workflows/release.yml");
-  const draft = release.slice(
-    release.indexOf("\n  draft:"),
-    release.indexOf("\n  windows:"),
-  );
-  assert.match(
-    draft,
-    /run: node scripts\/update-config\.mjs --require-release-keys/u,
-  );
-  for (const workflow of [release, read(".github/workflows/ci.yml")])
+test("every Windows package's update archive is checked, by one script", () => {
+  for (const workflow of [
+    ".github/workflows/release.yml",
+    ".github/workflows/ci.yml",
+  ])
     assert.match(
+      read(workflow),
+      /run: node scripts\/ci\/check-update-archive\.mjs "\$ARCHITECTURE"/u,
       workflow,
-      /node scripts\/sign-update\.mjs check "\$\{archives\[0\]\}" "\$target"/u,
     );
+  // The packaging architectures map to update targets through updateTargets.
+  assert.equal(windowsUpdateTarget("x64"), "windows-x86_64");
+  assert.equal(windowsUpdateTarget("arm64"), "windows-aarch64");
+  assert.throws(() => windowsUpdateTarget("x86_64"), /usage:/u);
+  // The archive is the one the release publishes under its own name.
+  const root = mkdtempSync(path.join(tmpdir(), "metawork-update-archive-"));
+  try {
+    const context = {
+      identity: { executableName: "metawork" },
+      metadata: { version: "1.2.3" },
+    };
+    assert.throws(
+      () => packagedUpdateArchive("x64", context, root),
+      /Expected the Windows x64 update archive/u,
+    );
+    const archive = path.join(
+      root,
+      "zig-out",
+      "package",
+      "metawork-1.2.3-windows-x64.zip",
+    );
+    mkdirSync(path.dirname(archive), { recursive: true });
+    writeFileSync(archive, "");
+    assert.deepEqual(packagedUpdateArchive("x64", context, root), {
+      archive,
+      target: "windows-x86_64",
+    });
+    // An acceptance build's archive is not the one the release publishes.
+    rmSync(archive);
+    writeFileSync(archive.replace(/\.zip$/u, "-updatetest.zip"), "");
+    assert.throws(() => packagedUpdateArchive("x64", context, root));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an acceptance build packages from a derived manifest that is always removed", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "metawork-package-manifest-"));
+  try {
+    copyFileSync(
+      fileURLToPath(new URL("../app.zon", import.meta.url)),
+      path.join(root, "app.zon"),
+    );
+    const derived = path.join(root, updateTestManifestName);
+    assert.equal(
+      await withPackageManifest(root, null, (manifest) => manifest),
+      path.join(root, "app.zon"),
+    );
+    const key = Buffer.alloc(32, 9).toString("base64");
+    const seen = await withPackageManifest(root, key, (manifest) => {
+      assert.equal(manifest, derived);
+      return parseUpdateConfig(readFileSync(manifest, "utf8")).publicKey;
+    });
+    assert.equal(seen, key);
+    assert.equal(existsSync(derived), false);
+    await assert.rejects(
+      withPackageManifest(root, key, async () => {
+        throw new Error("packaging failed");
+      }),
+      /packaging failed/u,
+    );
+    assert.equal(existsSync(derived), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an acceptance build trusts one test key, never one app.zon trusts, and names its files *-updatetest", () => {
@@ -216,7 +252,7 @@ test("an acceptance build trusts one test key, never one app.zon trusts, and nam
   );
 
   // build.zig replaces the same two lines for the runner, and only for the
-  // release build that opts into official checks.
+  // release build.
   const build = read("build.zig");
   assert.ok(build.includes('"\\n        .public_key = \\""'));
   assert.ok(build.includes('"\\n        .public_keys = .{},"'));
@@ -226,7 +262,7 @@ test("an acceptance build trusts one test key, never one app.zon trusts, and nam
   );
   assert.match(
     build,
-    /if \(!\(distribution and automatic_update_checks\)\)\s*@panic\("-Dupdate-test-key needs/u,
+    /if \(!distribution\) @panic\("-Dupdate-test-key needs -Dartifact=release"\)/u,
   );
 });
 

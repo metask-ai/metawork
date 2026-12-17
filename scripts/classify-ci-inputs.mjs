@@ -32,6 +32,7 @@ const packagingInputs = new Set([
   // job signs each Windows update archive with the signer.
   "scripts/update-config.mjs",
   "scripts/sign-update.mjs",
+  "scripts/ci/check-update-archive.mjs",
   "frontend/vite.config.ts",
   "frontend/index.html",
   "frontend/package.json",

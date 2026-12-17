@@ -20,13 +20,13 @@ import { homedir, tmpdir } from "node:os";
 import { inflateRawSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { nativeCli } from "./build.mjs";
 import { readNativePackageManifest } from "./package-metadata.mjs";
 import {
   isUpdateTestArtifact,
   readUpdateConfig,
   releaseArchive,
   releaseArchiveHost,
-  requireReleaseUpdateKeys,
   trustedUpdateKeys,
   updateTargets,
   updateTestSuffix,
@@ -39,16 +39,15 @@ import {
 //
 // Acceptance builds (*-updatetest, scripts/package-*.mjs --update-test-key)
 // get their feeds from `test-feed` alone: a loopback archive URL, signed
-// with a test key. `sign`, the release step, refuses their archives.
+// with a test key made by `native update keygen`. `release` and `verify`
+// refuse their archives.
 //
-// The release key stays on the release machine: `sign` and `release` take
-// its path from --private-key, else METAWORK_UPDATE_SIGNING_KEY, else its
-// place in the Native SDK's user folder (defaultSigningKeyPath). Nothing
-// here reads, prints or logs the key, and a signing error never names its
-// path.
+// The release key stays on the release machine: `release` takes its path
+// from --private-key, else METAWORK_UPDATE_SIGNING_KEY, else its place in
+// the Native SDK's user folder (defaultSigningKeyPath). Nothing here reads,
+// prints or logs the key, and a signing error never names its path.
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const nativeCli = path.join(root, "node_modules/@native-sdk/cli/bin/native.js");
 
 /** Where the release machine keeps the path of the primary key's seed. */
 export const signingKeyVariable = "METAWORK_UPDATE_SIGNING_KEY";
@@ -80,13 +79,11 @@ function isInside(candidate, folder) {
 const usage = [
   "usage:",
   `  node scripts/sign-update.mjs release <version> [--output <folder>] [--private-key <seed file>]`,
-  "  node scripts/sign-update.mjs sign <archive.zip> <target> [--private-key <seed file>] [--output <feed.json>]",
   "  node scripts/sign-update.mjs verify <archive.zip> <target> <feed.json>",
   "  node scripts/sign-update.mjs check <archive.zip> <target>",
-  "  node scripts/sign-update.mjs test-key <seed file>",
   `  node scripts/sign-update.mjs test-feed <archive${updateTestSuffix}.zip> <target> --private-key <seed file> --url <http://127.0.0.1:port/...> [--version <version>] [--output <feed.json>]`,
   `targets: ${Object.keys(updateTargets).join(", ")}`,
-  `Without --private-key, release and sign take the key's path from ${signingKeyVariable}, else ~/.native/update-keys/<app id>/update-A.key.`,
+  `Without --private-key, release takes the key's path from ${signingKeyVariable}, else ~/.native/update-keys/<app id>/update-A.key.`,
 ].join("\n");
 
 /**
@@ -458,7 +455,6 @@ export async function signRelease({
     throw new Error(
       `app.zon declares ${context.metadata.version}; sign ${version}'s feeds from its tag`,
     );
-  requireReleaseUpdateKeys(context.config, "A release feed");
   const destination = path.resolve(output);
   if (existsSync(destination))
     throw new Error(`${destination} exists; release feeds go to a new folder`);
@@ -538,29 +534,6 @@ async function main(argv) {
     );
     return;
   }
-  if (command === "sign") {
-    const options = parseOptions(rest, ["--private-key", "--output"]);
-    if (!archive || !target) throw new Error(usage);
-    requireReleaseArchive(archive, target, context.config);
-    requireReleaseUpdateKeys(context.config, "A release feed");
-    const feed = signFeed(
-      archive,
-      target,
-      releaseKeyPath(options["--private-key"]),
-      context,
-      trustedUpdateKeys(context.config),
-    );
-    await verifyFeed(
-      archive,
-      target,
-      feed,
-      context,
-      trustedUpdateKeys(context.config),
-    );
-    if (options["--output"]) writeFileSync(options["--output"], feed);
-    else process.stdout.write(feed);
-    return;
-  }
   if (command === "verify") {
     if (!archive || !target || rest.length !== 1) throw new Error(usage);
     requireReleaseArchive(archive, target, context.config);
@@ -578,19 +551,6 @@ async function main(argv) {
     if (!archive || !target || rest.length !== 0) throw new Error(usage);
     await checkArchive(archive, target, context);
     console.log(`checked ${target} update archive ${archive}`);
-    return;
-  }
-  if (command === "test-key") {
-    // `archive` is the seed file to write here.
-    if (!archive || target !== undefined) throw new Error(usage);
-    const work = mkdtempSync(path.join(tmpdir(), "metawork-update-key-"));
-    try {
-      const key = ephemeralKey(work);
-      writeFileSync(archive, readFileSync(key.seed), { mode: 0o600 });
-      console.log(key.publicKey);
-    } finally {
-      rmSync(work, { recursive: true, force: true });
-    }
     return;
   }
   if (command === "test-feed") {

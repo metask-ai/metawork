@@ -8,22 +8,25 @@ import {
   rmSync,
   statSync,
   renameSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
-import { buildFrontend, nativeCli, repositoryRoot } from "./build.mjs";
+import {
+  buildFrontend,
+  buildNative,
+  nativeCli,
+  repositoryRoot,
+} from "./build.mjs";
 import { readNativePackageManifest } from "./package-metadata.mjs";
 import {
   readUpdateConfig,
   releaseArchive,
-  requireReleaseUpdateKeys,
   requireUpdateTestKey,
   trustedUpdateKeys,
   updateTestArtifactName,
-  withUpdateTestKey,
+  withPackageManifest,
 } from "./update-config.mjs";
 import { runChild } from "./run-child-process.mjs";
 import { verifyNativeAutomationIsolation } from "./verify-native-automation-isolation.mjs";
@@ -128,9 +131,6 @@ export function windowsDistributionForArchitecture(
   });
 }
 export const defaultWindowsTimestampUrl = "http://time.certum.pl";
-// The manifest an acceptance build packages from, written beside app.zon
-// for the packager and removed after it (ignored by git).
-export const updateTestManifestName = ".app-updatetest.zon";
 
 export function parseWindowsPackageArguments(arguments_) {
   let architecture = "x64";
@@ -571,35 +571,20 @@ async function packageWindows() {
     { updateTest: updateTestKey !== null },
   );
   const signing = windowsSigningConfiguration(options);
-  // An acceptance build may be signed: it trusts its test key, not app.zon's
-  // keys, and its *-updatetest files are never published.
-  if (signing && updateTestKey === null)
-    requireReleaseUpdateKeys(updateConfig, "A signed Windows package");
 
   const bundle = await resolveAgentCorePackage(repositoryRoot, {
     targetId: distribution.targetId,
   });
   await buildFrontend(repositoryRoot, { target: bundle.target });
   rmSync(distribution.releaseBuildPath, { recursive: true, force: true });
-  await runChild(
-    "zig",
-    [
-      "build",
-      `-Dtarget=${bundle.target}`,
-      "-Doptimize=ReleaseSafe",
-      // The installed distribution is the release identity.
-      "-Dartifact=release",
-      "-Dautomatic-update-check=true",
-      ...(updateTestKey === null ? [] : [`-Dupdate-test-key=${updateTestKey}`]),
-      "--prefix",
-      distribution.releaseBuildPath,
-    ],
-    {
-      cwd: repositoryRoot,
-      label: "Isolated Windows ReleaseSafe build",
-      timeoutMs: null,
-    },
-  );
+  // The installed distribution, in its own prefix.
+  await buildNative(repositoryRoot, {
+    optimize: "ReleaseSafe",
+    target: bundle.target,
+    distribution: true,
+    updateTestKey,
+    installPrefix: distribution.releaseBuildPath,
+  });
   const releaseExecutablePath = path.join(
     distribution.releaseBuildPath,
     "bin",
@@ -615,26 +600,14 @@ async function packageWindows() {
   const bin = path.join(distribution.runtimeStagePath, "bin");
   await stageAgentCoreRuntimeAssets(bundle, bin);
 
-  const testManifestPath = path.join(repositoryRoot, updateTestManifestName);
-  rmSync(testManifestPath, { force: true });
-  if (updateTestKey !== null)
-    writeFileSync(
-      testManifestPath,
-      withUpdateTestKey(
-        readFileSync(path.join(repositoryRoot, "app.zon"), "utf8"),
-        updateTestKey,
-      ),
-    );
-  try {
-    await buildWindowsInstaller(repositoryRoot, {
+  await withPackageManifest(repositoryRoot, updateTestKey, (manifestPath) =>
+    buildWindowsInstaller(repositoryRoot, {
       signing: options.signing,
       runtimeStagePath: distribution.runtimeStagePath,
       releaseExecutablePath,
-      ...(updateTestKey === null ? {} : { manifestPath: testManifestPath }),
-    });
-  } finally {
-    rmSync(testManifestPath, { force: true });
-  }
+      manifestPath,
+    }),
+  );
   verifyWindowsRuntimeStage(distribution.runtimeStagePath, distribution);
   verifyWindowsUpdateKeys(
     distribution.runtimeStagePath,

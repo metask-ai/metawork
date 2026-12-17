@@ -58,9 +58,6 @@ pub fn build(b: *std.Build) void {
     // already passes in `build/app.zig`.
     artifacts.exe.root_module.sanitize_c = .off;
     const artifact = selectedArtifact(b);
-    const automatic_update_checks = b.option(bool, "automatic-update-check", "Enable periodic official version checks for this distribution artifact") orelse false;
-    if (artifact == .automation and automatic_update_checks)
-        @panic("automation artifacts must not enable official update checks");
     // An acceptance build trusts this key alone instead of app.zon's: its
     // updates come from a test feed signed with the matching private key.
     // The packaging scripts set it with --update-test-key and name what they
@@ -101,13 +98,12 @@ pub fn build(b: *std.Build) void {
     const commit = std.mem.trim(u8, output, " \r\n");
     if (distribution and commit.len != 40) @panic("the release build requires a full build commit");
     if (update_test_key) |key| {
-        if (!(distribution and automatic_update_checks))
-            @panic("-Dupdate-test-key needs -Dartifact=release -Dautomatic-update-check=true");
+        if (!distribution) @panic("-Dupdate-test-key needs -Dartifact=release");
         if (!updateKeyShaped(key)) @panic("-Dupdate-test-key must be a base64 Ed25519 public key");
     }
-    const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, automatic_update_checks, update_test_key, distribution, commit);
+    const modules = wireAgentCore(b, artifacts.exe.root_module, bundle, artifact, update_test_key, distribution, commit);
     const test_modules = if (artifacts.tests.root_module != artifacts.exe.root_module)
-        wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, automatic_update_checks, update_test_key, distribution, commit)
+        wireAgentCore(b, artifacts.tests.root_module, bundle, artifact, update_test_key, distribution, commit)
     else
         modules;
     const logging = existingImport(test_modules.app, "app_logging");
@@ -409,8 +405,8 @@ pub fn build(b: *std.Build) void {
     const dialog_bridge_tests = b.addTest(.{ .name = "metawork-dialog-bridge", .root_module = test_modules.bridge, .filters = &.{ "dialog", "Skill import admission", "unified add", "Output action Bridge", "Automatic Workspace root Bridge", "Dispatcher validates authority" } });
     dialog_step.dependOn(&b.addRunArtifact(dialog_bridge_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-output", .root_module = test_modules.product_control_runtime, .filters = &.{ "Save As", "Output file", "Output inspection", "Output checks" } })).step);
-    // What the runner of each build trusts: the release build that opts into
-    // official checks hands updates to the Native SDK; no other build does.
+    // What the runner of each build trusts: the release build hands updates
+    // to the Native SDK; no other build does.
     const distribution_updates = b.createModule(.{
         .root_source_file = b.path("tests/integration/distribution_updates.zig"),
         .target = modules.app.resolved_target,
@@ -788,7 +784,6 @@ pub fn build(b: *std.Build) void {
     const other_manifest_options = b.addOptions();
     other_manifest_options.addOption([]const u8, "kind", "development");
     other_manifest_options.addOption([]const u8, "commit", "0" ** 40);
-    other_manifest_options.addOption(bool, "automatic_update_checks", false);
     const other_manifest = b.addWriteFiles().add("other-app.zon", ".{ .id = \"com.metask.metawork.other\", .version = \"0.0.0\" }\n");
     const other_manifest_identity = b.createModule(.{
         .root_source_file = b.path("src/app/identity.zig"),
@@ -1976,7 +1971,6 @@ fn wireAgentCore(
     root_module: *std.Build.Module,
     bundle: agentcore_bundle.Bundle,
     artifact: ArtifactOption,
-    automatic_update_checks: bool,
     update_test_key: ?[]const u8,
     distribution: bool,
     commit: []const u8,
@@ -1989,10 +1983,10 @@ fn wireAgentCore(
 
     const runner = existingImport(root_module, "runner");
     // The SDK runner configures its updater from the manifest before
-    // App.start. Only the released build that opts into official checks
-    // keeps `.updates`; development, automation and test builds must never
-    // reach the release feed, so their runner reads app.zon without it.
-    if (!(distribution and automatic_update_checks)) {
+    // App.start. Only the release build keeps `.updates`; development,
+    // automation and test builds must never reach the release feed, so their
+    // runner reads app.zon without it.
+    if (!distribution) {
         const manifest = b.addWriteFiles().add("app.zon", withoutUpdates(b, @embedFile("app.zon")));
         runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
     } else if (update_test_key) |key| {
@@ -2002,7 +1996,6 @@ fn wireAgentCore(
     const artifact_options = b.addOptions();
     artifact_options.addOption([]const u8, "kind", @tagName(artifact));
     artifact_options.addOption([]const u8, "commit", commit);
-    artifact_options.addOption(bool, "automatic_update_checks", automatic_update_checks);
     artifact_options.addOption([]const u8, "update_test_key", update_test_key orelse "");
     const app_identity = b.createModule(.{
         .root_source_file = b.path("src/app/identity.zig"),
