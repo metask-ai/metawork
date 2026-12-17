@@ -17,9 +17,15 @@ function Run-Setup($Exe, $Arguments, $Expected = 0) {
     Check ($process.ExitCode -eq $Expected) "$Exe $Arguments returned $($process.ExitCode); expected $Expected"
 }
 
-# The installer's app_id, as the Native SDK and the hooks read it from app.zon.
-$id = [regex]::Match((Get-Content app.zon -Raw), '\.id = "([^"]+)"').Groups[1].Value
+# The installer's app_id and version, as the Native SDK and the hooks read
+# them from app.zon.
+$appManifest = Get-Content app.zon -Raw
+$id = [regex]::Match($appManifest, '\.id = "([^"]+)"').Groups[1].Value
 Check ($id -match '^com\.metask\.metawork') "Cannot read the app_id from app.zon: $id"
+$version = [regex]::Match($appManifest, '\.version = "([^"]+)"').Groups[1].Value
+Check ($version -match '^\d+\.\d+\.\d+') "Cannot read the version from app.zon: $version"
+# The code signing certificate's organization (packaging/windows/migration.nsh).
+$publisher = 'Hangzhou Yuan Renwu Technology Co., Ltd.'
 $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $inno = "$uninstall\{D91F0757-EE64-4D3C-9CA0-686FE2C12CF4}_is1"
 $sdk = "$uninstall\$id"
@@ -38,11 +44,18 @@ $links = New-Object -ComObject WScript.Shell
 $shell = New-Object -ComObject Shell.Application
 $data = Join-Path $env:LOCALAPPDATA 'MetaWork\Data'
 $old = Join-Path $env:RUNNER_TEMP 'metawork-0.3.4-legacy.exe'
+# A released package of this identity, as users have it: the first one, V.
+$releasedVersion = '0.3.9'
+$released = Join-Path $env:RUNNER_TEMP "metawork-$releasedVersion-released.exe"
+# A folder the user chose, not the default one: the upgrade has to find it
+# from the installation, and leave nothing in the default folder.
+$releasedRoot = Join-Path $env:RUNNER_TEMP 'Released MetaWork'
+$windowState = Join-Path $env:LOCALAPPDATA "$id\State"
 $stage = (Get-Item 'zig-out/package/windows-runtime-x64').FullName
 $new = @(Get-Item 'zig-out/package/metawork-*-windows-x64.exe')
 Check ($new.Count -eq 1) 'Expected one built Windows x64 installer'
 $new = $new[0].FullName
-foreach ($path in @($inno, $sdk, $recoveryKey, $defaultRoot, $newProfile, $data)) {
+foreach ($path in @($inno, $sdk, $recoveryKey, $defaultRoot, $newProfile, $windowState, $releasedRoot, $data)) {
     Check (-not (Test-Path -LiteralPath $path)) "Expected clean runner: $path"
 }
 New-Item -ItemType Directory $data -Force | Out-Null
@@ -77,6 +90,22 @@ function Check-Data {
         Check ((Read-DataInventory) -ceq $dataInventory) 'User data inventory changed'
     }
     Check ((Get-FileHash "$data\history-marker").Hash -eq $dataHash) 'User data changed'
+}
+# The install image in $Folder, file by file. The Native SDK installs the
+# staged image into <root>\app whole, after removing the image there, all but
+# the portable artifact's registration scripts (install\).
+function Read-ImageInventory($Folder) {
+    @(Get-ChildItem -LiteralPath $Folder -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($Folder.Length + 1) } |
+        Where-Object { -not $_.StartsWith('install\', [StringComparison]::OrdinalIgnoreCase) } | Sort-Object | ForEach-Object {
+            $_ + ' ' + (Get-FileHash -LiteralPath (Join-Path $Folder $_)).Hash
+        })
+}
+function Check-Image($Root) {
+    $expected = Read-ImageInventory $stage
+    $actual = Read-ImageInventory "$Root\app"
+    $differences = @($expected | Where-Object { $_ -cnotin $actual } | ForEach-Object { "missing $_" }) +
+        @($actual | Where-Object { $_ -cnotin $expected } | ForEach-Object { "not this build's $_" })
+    Check ($differences.Count -eq 0) "The image in $Root\app is not this build's: $(($differences | Select-Object -First 10) -join '; ')"
 }
 function Check-Installed($Root, $WithDesktop, $WithPin = $false) {
     $entry = Get-ItemProperty -LiteralPath $sdk
@@ -165,6 +194,9 @@ function Stop-StandIn($Process) {
 curl.exe --fail --silent --show-error --location --retry 3 --output $old https://downloads.metask-ai.com/metawork/v0.3.4/metawork-0.3.4-windows-x64.exe
 Check ($LASTEXITCODE -eq 0 -and (Get-Item $old).Length -eq 12363840 -and
     (Get-FileHash $old).Hash -eq '3309f31613a53947abd970a955b1e5c257a534e831940cca8badb9ccd41a761d') 'Legacy installer failed verification'
+curl.exe --fail --silent --show-error --location --retry 3 --output $released "https://downloads.metask-ai.com/metawork/v$releasedVersion/metawork-$releasedVersion-windows-x64.exe"
+Check ($LASTEXITCODE -eq 0 -and (Get-Item $released).Length -eq 11351816 -and
+    (Get-FileHash $released).Hash -eq '78f6c70f22520fb7e7b3ceb119fd7f871ce9cfe48236e68c9f14ceb2ffb22509') "Released $releasedVersion installer failed verification"
 
 Write-Host 'Fresh install and NSIS overwrite'
 Run-Setup $new '/S'
@@ -177,6 +209,52 @@ Run-Setup $new "/S /D=$defaultRoot"
 Check (Test-Path -LiteralPath $manifest -PathType Leaf) 'Repair did not restore the SDK manifest'
 Check-Installed $defaultRoot $false
 Uninstall-New $defaultRoot
+
+Write-Host "Upgrade the released $releasedVersion installation in place, in the folder its user chose"
+# The release's own signed package, as users have it. A silent install starts
+# nothing (only the finish page runs the app), so no release build runs here;
+# whatever the installers start inherits the loopback feed set at the top.
+foreach ($image in @("$defaultRoot\app", "$defaultRoot\metawork.exe")) {
+    Check (-not (Test-Path -LiteralPath $image)) "Expected nothing installed in the default folder: $image"
+}
+Run-Setup $released "/S /D=$releasedRoot"
+$releasedId = (Get-Content "$releasedRoot\app\native-install.json" -Raw | ConvertFrom-Json).bundle_id
+Check ($releasedId -ceq $id) "$releasedVersion installed as $releasedId and this package is ${id}: an installation of another identity is retired, not upgraded in place"
+$entry = Get-ItemProperty -LiteralPath $sdk
+Check ($entry.DisplayVersion -eq $releasedVersion -and $entry.InstallLocation -eq $releasedRoot) "The released installer did not register $releasedVersion in $releasedRoot"
+Check-Link $start $releasedRoot
+Check ((Get-Item "$scheme\shell\open\command").GetValue('') -eq ('"' + $releasedRoot + '\metawork.exe" "%1"')) 'The released installer did not register metawork://'
+# Nothing of it runs.
+Wait-ProfilesReleased $releasedRoot @($newProfile)
+# The interface state a used installation keeps under its id.
+New-Item -ItemType Directory "$newProfile\EBWebView\Default", $windowState -Force | Out-Null
+Set-Content "$newProfile\EBWebView\Default\Preferences" 'released-ui-marker'
+Set-Content "$windowState\windows.zon" '.{ .released_marker = true }'
+# The release's Host carries the release signature and this build's none,
+# here and on the tag, so the upgrade has it to replace.
+Check ((Get-FileHash "$stage\bin\metawork.exe").Hash -ne (Get-FileHash "$releasedRoot\app\bin\metawork.exe").Hash) "$releasedVersion already holds this build's Host"
+# Without /D, the installer takes the folder the installation registered.
+Run-Setup $new '/S'
+Check-Installed $releasedRoot $false
+Check-Image $releasedRoot
+$entry = Get-ItemProperty -LiteralPath $sdk
+Check ($entry.DisplayVersion -eq $version) "The upgrade registered $($entry.DisplayVersion), not $version"
+Check ($entry.Publisher -ceq $publisher) 'The upgrade did not name the Publisher'
+# One MetaWork: one uninstall entry, this id's (the retired 0.3.x identity's
+# is a longer one), and no other image, in the default folder or beside this.
+$entries = @(Get-ChildItem -LiteralPath $uninstall | Where-Object {
+    $_.PSChildName.StartsWith($id, [StringComparison]::OrdinalIgnoreCase) -or $_.GetValue('DisplayName') -eq 'MetaWork'
+} | ForEach-Object { $_.PSChildName })
+Check ($entries.Count -eq 1 -and $entries[0] -ceq $id) "Expected one MetaWork in Apps, $id; found $($entries -join ', ')"
+foreach ($image in @("$defaultRoot\app", "$defaultRoot\metawork.exe", "$releasedRoot\app.next", "$releasedRoot\app.prev")) {
+    Check (-not (Test-Path -LiteralPath $image)) "A second MetaWork image: $image"
+}
+Check ((Get-Content "$newProfile\EBWebView\Default\Preferences") -eq 'released-ui-marker') 'The upgrade changed the WebView2 profile'
+Check ((Get-Content "$windowState\windows.zon") -eq '.{ .released_marker = true }') 'The upgrade changed the window state'
+Uninstall-New $releasedRoot
+foreach ($dir in @($newProfile, $windowState, $releasedRoot)) {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+}
 
 Write-Host 'Default-directory migration while another app runs WebView2'
 Install-Legacy $defaultRoot
