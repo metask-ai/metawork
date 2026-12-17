@@ -72,7 +72,7 @@ const Fixture = struct {
 fn invoke(owner: *agent.Completion, trace: *@import("permission_review_network_trace").Trace, mode: []const u8, milliseconds: i64) review.Outcome {
     trace.prepare();
     var cancellation = owner.newCancellation();
-    return review.review(std.testing.allocator, std.testing.io, owner, .{
+    return review.review(std.testing.allocator, std.testing.io, .{ .completion = owner, .can_disable_reasoning = false }, .{
         .host = .{ .delegated = true, .constraints = "local fixture only", .authorization = "synthetic review" },
         .user_intent = mode,
         .request = .{ .tool_name = "Bash", .arguments_json = "{\"command\":\"printf fixture\"}", .working_directory = "/workspace" },

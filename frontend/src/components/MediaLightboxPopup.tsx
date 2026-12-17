@@ -107,6 +107,10 @@ function MediaLightboxContent({
         )
       : 1;
   const minScale = Math.min(fit, 0.1);
+  // A fit of an original past the WebView limits has no more detail to show
+  // than its own pixels: it zooms to its 1:1 and no further.
+  const reduced = image?.original ?? null;
+  const ceiling = reduced ? Math.max(fit, 1) : maxScale;
   const scale = view.scale ?? fit;
   const width = (size?.width ?? 0) * scale;
   const height = (size?.height ?? 0) * scale;
@@ -191,7 +195,7 @@ function MediaLightboxContent({
     if (!natural) return;
     setView((previous) => {
       const before = previous.scale ?? fit;
-      const after = clamp(before * multiplier, minScale, maxScale);
+      const after = clamp(before * multiplier, minScale, ceiling);
       // Keep the same image pixel under the pointer as its distance from
       // the center grows, while keeping the image within reach.
       function offset(
@@ -377,6 +381,14 @@ function MediaLightboxContent({
           role="group"
           aria-label={t("image_view.controls")}
         >
+          {reduced && (
+            <p className="media-lightbox-caption">
+              {t("file_preview.reduced", {
+                width: reduced.width,
+                height: reduced.height,
+              })}
+            </p>
+          )}
           <button
             type="button"
             aria-label={t("image_view.zoom_out")}
@@ -391,7 +403,7 @@ function MediaLightboxContent({
             type="button"
             aria-label={t("image_view.zoom_in")}
             title={t("image_view.zoom_in")}
-            disabled={scale >= maxScale}
+            disabled={scale >= ceiling}
             onClick={() => zoom(step)}
           >
             <Icon name="plus" />

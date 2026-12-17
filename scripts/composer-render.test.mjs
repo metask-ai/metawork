@@ -851,12 +851,12 @@ test("a sent image chip reserves the same box and keeps the rest static", () => 
       text: "Inspect these files",
       attachments: [
         attachment({}),
-        // Above the published viewer ceiling: the chip still shows what was
-        // attached but offers no entry that is certain to fail.
+        // Above the published derivation ceiling: the chip still shows what
+        // was attached but offers no entry that is certain to fail.
         attachment({
           displayName: "huge.jpg",
           format: "jpeg",
-          sizeBytes: String(10 * 1024 * 1024 + 1),
+          sizeBytes: String(64 * 1024 * 1024 + 1),
         }),
         // No media to ask for, a redacted record, and a plain file each keep
         // the static chip.
@@ -1173,6 +1173,14 @@ test("image chips reserve a thumbnail box and only offer a viewer within the Hos
         format: "jpeg",
         token: "b".repeat(48),
         displayName: "huge.jpg",
+        sizeBytes: String(64 * 1024 * 1024 + 1),
+      },
+      // Past the WebView limits the viewer shows a fit of it, so it opens.
+      {
+        kind: "image",
+        format: "png",
+        token: "d".repeat(48),
+        displayName: "large.png",
         sizeBytes: String(10 * 1024 * 1024 + 1),
       },
       {
@@ -1188,14 +1196,14 @@ test("image chips reserve a thumbnail box and only offer a viewer within the Hos
     attachmentsEnabled: true,
     onOpenAttachment: () => {},
   });
-  // Both images reserve the box; a plain file keeps the generic icon.
-  assert.equal(markup.match(/class="attachment-thumbnail"/g)?.length, 2);
+  // Every image reserves the box; a plain file keeps the generic icon.
+  assert.equal(markup.match(/class="attachment-thumbnail"/g)?.length, 3);
   assert.match(markup, /small\.png/);
   assert.match(markup, /huge\.jpg/);
   assert.match(markup, /lucide-file-text/);
   // The viewer entry depends on the original alone: present before any
-  // thumbnail decoded, and never for the oversized original.
-  assert.equal(markup.match(/attachment-thumbnail-open/g)?.length, 1);
+  // thumbnail decoded, and never for an original past the derivation limit.
+  assert.equal(markup.match(/attachment-thumbnail-open/g)?.length, 2);
   assert.match(
     markup,
     /attachment-thumbnail-open[^>]*aria-label="[^"]*small\.png"/,

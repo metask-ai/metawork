@@ -13,10 +13,15 @@ import {
   fileOpenKinds,
   outputKinds,
   maxPreviewVideoBytes,
-  maxAttachmentThumbnailBytes,
-  maxAttachmentThumbnailSide,
+  maxPreviewImageBytes,
+  maxDerivedSourceSide,
+  maxFittedImageSide,
+  maxFittedImagePixels,
+  maxReducedImageBytes,
+  maxReducedImageSide,
   runExcerptMaxBytes,
-  type AttachmentThumbnailResponse,
+  type MediaThumbnailResponse,
+  type PreviewSourceSize,
   modelErrorCategories,
   runGuidances,
   runProviderReasons,
@@ -2162,27 +2167,16 @@ export function decodeFileDescription(
     ...(kind === "file" ? ["previewable"] : []),
   ]);
   const sizeBytes = u64WireInteger(file.sizeBytes, "$.file.sizeBytes");
-  if (kind === "image") {
-    const side = (value: unknown, path: string) => {
-      if (
-        typeof value !== "number" ||
-        !Number.isInteger(value) ||
-        value < 1 ||
-        value > 8192
-      )
-        fail(path, "invalid image dimension");
-      return value;
-    };
+  if (kind === "image")
     return {
       state,
       file: {
         kind,
         sizeBytes,
-        width: side(file.width, "$.file.width"),
-        height: side(file.height, "$.file.height"),
+        width: sourceSide(file.width, "$.file.width"),
+        height: sourceSide(file.height, "$.file.height"),
       },
     };
-  }
   if (kind === "video") return { state, file: { kind, sizeBytes } };
   return {
     state,
@@ -2192,6 +2186,17 @@ export function decodeFileDescription(
       previewable: booleanValue(file.previewable, "$.file.previewable"),
     },
   };
+}
+/// One side of an image the Host derives from: past this it is a file.
+function sourceSide(value: unknown, path: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > maxDerivedSourceSide
+  )
+    fail(path, "invalid image dimension");
+  return value as number;
 }
 export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const raw = record(value, "$");
@@ -2273,6 +2278,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       "sizeBytes",
       "width",
       "height",
+      "original",
       "chunkBytes",
       "securityEpoch",
     ]);
@@ -2294,19 +2300,37 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       entry.securityEpoch,
       "$.image.securityEpoch",
     );
+    let original: PreviewSourceSize | null = null;
+    if (entry.original !== null) {
+      const size = object(entry.original, "$.image.original", [
+        "width",
+        "height",
+      ]);
+      original = {
+        width: sourceSide(size.width, "$.image.original.width"),
+        height: sourceSide(size.height, "$.image.original.height"),
+      };
+    }
+    // An original within the WebView limits, or the Host's fit of one past
+    // them: re-encoded, so never WebP, and no larger than what it fits.
+    const bounded = original
+      ? mediaType !== "image/webp" &&
+        Math.max(width, height) <= maxFittedImageSide &&
+        width * height <= maxFittedImagePixels &&
+        width <= Math.max(original.width, original.height) &&
+        height <= Math.max(original.width, original.height)
+      : width <= 8192 && height <= 8192 && width * height <= 16777216;
     if (
       state !== "ready" ||
       content !== "" ||
       truncated ||
       redacted ||
       !/^[a-f0-9]{48}$/.test(token) ||
-      sizeBytes > 10 * 1024 * 1024 ||
+      sizeBytes > maxPreviewImageBytes ||
       chunkBytes !== 262143 ||
       !Number.isInteger(width) ||
       !Number.isInteger(height) ||
-      width > 8192 ||
-      height > 8192 ||
-      width * height > 16777216
+      !bounded
     )
       fail("$.image", "invalid bounded original-image descriptor");
     image = {
@@ -2315,6 +2339,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       sizeBytes,
       width,
       height,
+      original,
       chunkBytes,
       securityEpoch,
     };
@@ -2334,17 +2359,27 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     ...(reason ? { reason } : {}),
   };
 }
-export function decodeAttachmentThumbnail(
-  value: unknown,
-): AttachmentThumbnailResponse {
+export function decodeMediaThumbnail(value: unknown): MediaThumbnailResponse {
   const raw = record(value, "$");
   const state = enumValue(raw.state, "$.state", [
     "ready",
+    "busy",
     "missing",
     "restricted",
     "unsupported",
+    "changing",
     "error",
   ] as const);
+  if (state === "unsupported" && Object.hasOwn(raw, "reason")) {
+    object(value, "$", ["state", "reason"]);
+    return {
+      state,
+      reason: enumValue(raw.reason, "$.reason", [
+        "image_limit",
+        "animated_image",
+      ] as const),
+    };
+  }
   if (state !== "ready") {
     object(value, "$", ["state"]);
     return { state };
@@ -2355,27 +2390,40 @@ export function decodeAttachmentThumbnail(
     "sizeBytes",
     "width",
     "height",
+    "sourceWidth",
+    "sourceHeight",
     "securityEpoch",
     "dataBase64",
   ]);
   const mediaType = enumValue(entry.mediaType, "$.thumbnail.mediaType", [
     "image/png",
+    "image/jpeg",
   ] as const);
   const sizeBytes = Number(
     positiveU64WireId(entry.sizeBytes, "$.thumbnail.sizeBytes"),
   );
   const width = positiveNumber(entry.width, "$.thumbnail.width");
   const height = positiveNumber(entry.height, "$.thumbnail.height");
+  // Both are known, or neither is: a chip's derivative does not record them.
+  if ((entry.sourceWidth === null) !== (entry.sourceHeight === null))
+    fail("$.thumbnail", "partial source size");
+  const source =
+    entry.sourceWidth === null
+      ? null
+      : {
+          width: sourceSide(entry.sourceWidth, "$.thumbnail.sourceWidth"),
+          height: sourceSide(entry.sourceHeight, "$.thumbnail.sourceHeight"),
+        };
   const securityEpoch = positiveU64WireId(
     entry.securityEpoch,
     "$.thumbnail.securityEpoch",
   );
   const dataBase64 = stringValue(entry.dataBase64, "$.thumbnail.dataBase64");
   if (
-    sizeBytes > maxAttachmentThumbnailBytes ||
+    sizeBytes > maxReducedImageBytes ||
     !Number.isInteger(width) ||
     !Number.isInteger(height) ||
-    Math.max(width, height) > maxAttachmentThumbnailSide ||
+    Math.max(width, height) > maxReducedImageSide ||
     dataBase64.length !== Math.ceil(sizeBytes / 3) * 4 ||
     !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)
   )
@@ -2387,6 +2435,7 @@ export function decodeAttachmentThumbnail(
       sizeBytes,
       width,
       height,
+      source,
       securityEpoch,
       dataBase64,
     },

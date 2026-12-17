@@ -412,15 +412,17 @@ response result 精确为：
 }
 ```
 
-`loading` 只属于 Renderer 临时状态，不进入 wire。仅 `ready` 可以携带正文与 true 的 `truncated/redacted`；其他状态必须返回空 `content` 和两个 false。`unsupported` 可以附带 `reason: "image_limit" | "animated_image"`。`changing` 表示同一次有界读取的 before/after metadata 连续两次不稳定，不是 FileChange observation。Host 结果编码必须容纳 256 KiB 正文在 JSON escaping 后仍落在 Native SDK 1 MiB async response 上限内；容量不足独立返回 `busy`，解析、authority 或 shutdown failure 以一次 terminal result 收口，不悬挂 responder。
+`loading` 只属于 Renderer 临时状态，不进入 wire。仅 `ready` 可以携带正文与 true 的 `truncated/redacted`；其他状态必须返回空 `content` 和两个 false。`unsupported` 可以附带 `reason: "image_limit" | "animated_image"`：`image_limit` 表示图片超过 Host 的派生上限（见下文），Host 不解码它。`changing` 表示同一次有界读取的 before/after metadata 连续两次不稳定，不是 FileChange observation。Host 结果编码必须容纳 256 KiB 正文在 JSON escaping 后仍落在 Native SDK 1 MiB async response 上限内；容量不足独立返回 `busy`，解析、authority 或 shutdown failure 以一次 terminal result 收口，不悬挂 responder。
 
 Product Control 使用独立 2-worker、最多 8 个 in-flight 的 File Preview lane 执行 no-follow、root-contained、regular-file-only 的有界读取；worker 不持有 Product Control/Bridge/Renderer。图片类型及实际大小识别后才在 lane 锁内预留原图额度，文本不占图片槽，锁内不执行文件 IO。主线程交付前重新解析同一 target，并有界分步扫描当前及历史 Task execution credential（含分步边界及全部尾部字节）。文本仅在 callback 期间借用；图片由 Product 保留不可变原图，释放时 secure-zero。正文不进入 Snapshot、Task persistence、日志或磁盘缓存。
 
-同一 `metawork.files.preview` 接纳静态 PNG、JPEG 和静态 WebP；不解码、不缩小、不转码。图片成功响应保留 `state: "ready"`、空 `content` 与两个 false flag，额外且精确提供 `image: { token, mediaType, sizeBytes, chunkBytes, width, height, securityEpoch }`。token 是 24 随机字节的小写十六进制串，三个 byte/epoch 字段使用 canonical decimal u64 string，尺寸使用正整数。mediaType 只允许 `image/png | image/jpeg | image/webp`；chunkBytes 固定 `"262143"`。文本响应不含 image；非 ready 响应不得携带图片。容器结构校验允许有效主图或 RIFF 容器之后的尾部数据，但完整原件仍受大小及凭据检查；APNG/动画 WebP 拒绝。
+同一 `metawork.files.preview` 是图片的查看器档，接纳静态 PNG、JPEG 和静态 WebP。原图在 WebView 上限内（单图 10 MiB、16777216 像素、最长边 8192）时交付原图本身，不解码、不缩小、不转码；超出任何一项、但在派生上限内时，交付 Host 按上限缩小的适配版。图片成功响应保留 `state: "ready"`、空 `content` 与两个 false flag，额外且精确提供 `image: { token, mediaType, sizeBytes, chunkBytes, securityEpoch, width, height, original }`。token 是 24 随机字节的小写十六进制串，三个 byte/epoch 字段使用 canonical decimal u64 string，尺寸使用正整数。mediaType 只允许 `image/png | image/jpeg | image/webp`；chunkBytes 固定 `"262143"`。`original` 必填：交付原图时为 null；交付适配版时为原图按 Exif 转正后的尺寸 `{ width, height }`（正整数，最长边不超过 16384），这时 width/height 是适配版的尺寸。文本响应不含 image；非 ready 响应不得携带图片。容器结构校验允许有效主图或 RIFF 容器之后的尾部数据，但完整原件仍受大小及凭据检查；APNG/动画 WebP 拒绝。
+
+适配版不超过 3840×2160 的面积（8294400 像素），最长边不超过 4096，编码字节不超过 10 MiB；没有透明像素时编码为 JPEG（质量 90），有透明时为 PNG，超出字节上限就等比再缩，所以 mediaType 只会是 `image/jpeg` 或 `image/png`。适配版占用与原图相同的额度并走同一分块 grant；它是重新解码再编码的像素，不带原件容器 metadata，凭据检查扫描的是交付的适配版字节。Host 只派生 64 MiB 以内、头部声明最长边不超过 16384 且总像素不超过 100000000 的图片，超出的不解码，回答 `unsupported` 并带 `reason: "image_limit"`。解码由 Application 提供的 Native 解码能力在 File Preview worker 上完成，按所需像素数边解码边缩小，不分配原尺寸缓冲。
 
 `metawork.files.preview.readImageChunk` 是同步 command，精确接收 `{ generation, previewId, token, offset, securityEpoch }`，只接受所属 window/connection 的 grant 与连续 offset。ready 精确返回 `{ state: "ready", token, offset, bytes, dataBase64 }`，offset/bytes 是 canonical u64 string，每块最多 262143 原始字节，独立 Base64 编码且受 SDK response 上限约束；非 ready 只返回 `{ state: "stale_security" | "restricted" | "expired" | "error" }`。每次读取重新检查 authority、安全代次和期限。`metawork.files.preview.release` 是异步 command，精确接收 `{ generation, previewId }`，返回同 key 加 `released: true`；准备尚未返回 token 时也能取消，ack 表示原图已释放或未创建。先 release 后迟到的同编号 prepare 不得重新创建资源。
 
-Host 原图生命周期合计最多 2 份 / 20 MiB，每次请求总期限 30 秒、交付 grant 闲置期限 15 秒；连接替换、取消、失效、过期及 shutdown 都收口并释放。Renderer 准备请求最多 2 个、接收链路 1 个、显式解码准入 1 个；`busy` 有界重新排队。窗口保留最多 32 张 / 40 MiB 编码字节 / 33554432 像素；额度不足明确反馈，不静默缩图。以上是逻辑准入额度，不是 WebView 物理内存保证。
+Host 原图生命周期合计最多 2 份 / 20 MiB（交付原图和适配版都计入），每次请求总期限 30 秒、交付 grant 闲置期限 15 秒；派生另有 lane 额度：持有的源文件字节合计不超过 64 MiB，解码缓冲合计不超过 40 MiB，不够时回答 `busy`；描述与缩略图档读源文件只占这份额度，不占原图名额；连接替换、取消、失效、过期及 shutdown 都收口并释放。Renderer 准备请求最多 2 个、接收链路 1 个、显式解码准入 1 个；`busy` 有界重新排队。窗口保留最多 32 张 / 40 MiB 编码字节 / 33554432 像素；额度不足明确反馈，不静默缩图。以上是逻辑准入额度，不是 WebView 物理内存保证。
 
 Renderer 完整接收后释放 Host grant，以受限 MIME 的 data URL 交给实际 `<img>` 解码；实际 `decode()` 完成前保持 loading。安全代次变化清除已交付资源；还在展示的待发图片缩略图和打开的附件查看器随即按新代次重新读取一次，转录里的图片随正文重新挂载，都不当作失败；传输中的 `stale_security` 只在观察到更新的 canonical epoch 并重新授权后最多重试一次。关闭、跨 Task、引用/连接失效、内联预览离开保留区域都会取消并释放；打开的标签允许保留 bytes，刷新和关闭后重开重新读取，不建立跨 Task、跨连接或磁盘缓存。模型图片输入准备不属于此协议，继续保持原有策略。
 
@@ -440,7 +442,7 @@ Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视�
 { "state": "ready | busy | missing | restricted | changing | error", "file": null }
 ```
 
-只有 `ready` 携带 `file`，按 `kind` 精确取下列一种，`sizeBytes` 是 canonical decimal `u64` string，尺寸是 1–8192 的整数：
+只有 `ready` 携带 `file`，按 `kind` 精确取下列一种，`sizeBytes` 是 canonical decimal `u64` string，尺寸是 1–16384 的整数：
 
 ```json
 { "kind": "image", "sizeBytes": "10485760", "width": 1600, "height": 1200 }
@@ -448,7 +450,7 @@ Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视�
 { "kind": "file", "sizeBytes": "51712", "previewable": true }
 ```
 
-描述就是不交付正文的预览：同一个 lane、同一次读取、同一段判定，读完只留下结论，正文和图片字节在 worker 上清零释放。图片是能内联显示的那些；视频按 [MP4 preview](#mp4-preview) 的规则，只看头部，不读正文、不占视频资源；其余都是文件，`previewable` 表示同一文件的 `workspace` 预览能不能显示内容，超限图片、动图和不合格的文本为 false。不是普通文件、路径或授权不符为 `restricted`。判断只看当前内容，不看扩展名；结果不携带正文、路径、摘要，也不携带能否在默认应用打开。描述不做正文凭据扫描，因为没有正文离开 Host；真正预览时的脱敏与拒绝不变。描述图片占用与预览相同的图片名额直到 worker 判完，名额满时为 `busy`，Renderer 退避重试。
+描述就是不交付正文的预览：同一个 lane、同一次读取、同一段判定，读完只留下结论，正文和图片字节在 worker 上清零释放。图片是能内联显示的那些，包括超过 WebView 上限、但在派生上限内的图片，尺寸是原图头部声明的尺寸；视频按 [MP4 preview](#mp4-preview) 的规则，只看头部，不读正文、不占视频资源；其余都是文件，`previewable` 表示同一文件的 `workspace` 预览能不能显示内容，超过派生上限的图片、动图和不合格的文本为 false。不是普通文件、路径或授权不符为 `restricted`。判断只看当前内容，不看扩展名；结果不携带正文、路径、摘要，也不携带能否在默认应用打开。描述不做正文凭据扫描，因为没有正文离开 Host；真正预览时的脱敏与拒绝不变。描述图片读取的源文件占用派生额度直到 worker 判完，不占原图名额；额度不够时为 `busy`，Renderer 退避重试。
 
 ### Workspace file browsing commands
 
@@ -460,9 +462,9 @@ Host 以 [File target](#file-target) 的同一套工作区规则解析目录，�
 
 Renderer 的目录缓存与请求绑定 Task、Workspace id/epoch、连接和安全代次；关闭 Task、工作区失效或换代后旧结果不可显示。隐藏视图可保留同一有效 Task 的目录数据，不自动轮询。每个 Task 会话最多缓存 64 个目录，超限明确提示用户刷新；刷新清空缓存及展开状态。目录与打开文件的请求共享准备并发和取消链路，不新增持久读取授权。
 
-### Attachment media commands
+### Media commands
 
-可预览媒体按来源注册，每一类身份自带授权依据；工作区文件使用 File preview command，附件这类不在工作区内的来源使用自己的 command 并精确接收一个 typed target。在册的 target 有两种：草稿，和 Task 已接收的一条消息里的附件：
+可预览媒体按来源注册，每一类身份自带授权依据。工作区文件的查看器档使用 File preview command，附件这类不在工作区内的来源使用自己的 command 并精确接收一个 typed target；缩略图档对两类来源都使用同一个 `metawork.media.thumbnail`。附件 target 有两种：草稿，和 Task 已接收的一条消息里的附件：
 
 ```json
 {
@@ -483,29 +485,36 @@ Renderer 的目录缓存与请求绑定 Task、Workspace id/epoch、连接和安
 
 本地添加的草稿附件在 New Task 也可凭 grant 请求；引用对话文件取得的 grant 同时要求来源 Task 的原目标在当前安全代次下仍获授权；安全代次推进后按新代次重新核对，推进本身不使它失效。两种来源的图片均读取 Product 私有 store 中的暂存字节；引用的非图片工作区文件不复制，也不是媒体目标。Task 侧 target 不交换 grant：授权依据就是 command 本身已经校验的 connection/window，加上 Product 侧该消息记录仍登记着可解码的持久化标识且未被脱敏；Host 不据此开放下载或重新发送。记录不存在、Run 不再投影、用 Run id 寻址带提交的 Run、提交已不在等待（已取消或失败）、位置不是图片、记录已脱敏、Task 正在删除，或该图片是登记标识之前发送的，一律返回 `missing`——Task 里没有那张图片不是协议违规。附件位置是 Renderer 已经显示的顺序，标识本身始终留在 Product 内，不进入投影。
 
-`metawork.media.thumbnail` 是同步 command，精确接收 `{ generation, target }`。它交付 Host 在 staging 时从同一张图派生的小图——草稿来自内存，已发送的来自随消息写入 Product store 的同一份派生物，一次有界读取，两者都不读原件、不解码图片、不占原图槽位。ready 精确返回：
+`metawork.media.thumbnail` 是异步 command，精确接收 `{ generation, previewId, target }`，`previewId` 与 File preview command 共享连接内单调递增空间。target 是一个 [File target](#file-target)（`reference`、`output`、`workspace`），或上面两种附件 target 之一，各自的字段规则不变。它交付缩小版：
+
+- 附件：Host 在 staging 时从同一张图派生的小图。草稿来自内存，已发送的来自随消息写入 Product store 的同一份派生物，一次有界读取；不读原件、不解码图片，在请求内立即回答。单件是 PNG，最长边不超过 256px、编码字节不超过 160 KiB。
+- 工作区文件：File Preview worker 从文件的当前内容派生，不落盘，答完不留。最长边不超过 1024px、总像素不超过 1048576、编码字节不超过 384 KiB；没有透明像素时编码为 JPEG（质量 85），有透明时为 PNG，超出字节上限就等比再缩。派生上限、解码方式与额度同 File preview command；它不占原图名额。文件不是图片时回答 `unsupported`，超过派生上限时为 `unsupported` 并带 `reason: "image_limit"`，动图带 `reason: "animated_image"`。
+
+ready 精确返回：
 
 ```json
 {
   "state": "ready",
   "thumbnail": {
-    "mediaType": "image/png",
+    "mediaType": "image/jpeg",
     "sizeBytes": "41234",
-    "width": 256,
-    "height": 171,
+    "width": 1024,
+    "height": 576,
+    "sourceWidth": 3840,
+    "sourceHeight": 2160,
     "securityEpoch": "7",
     "dataBase64": "…"
   }
 }
 ```
 
-`mediaType` 固定为 `image/png`——Host 侧唯一可用的编码器是无损 PNG，这一档不承诺编码器做不到的格式。单件最长边不超过 256px、编码字节不超过 160 KiB；字节与安全代次是 canonical decimal u64 string，尺寸是正整数，`dataBase64` 是该字节数的标准 Base64。非 ready 精确返回 `{ state: "missing" | "restricted" | "unsupported" | "error" }` 且不得携带 `thumbnail`。
+`mediaType` 是 `image/png` 或 `image/jpeg`。字节与安全代次是 canonical decimal u64 string，尺寸是正整数，`dataBase64` 是该字节数的标准 Base64。`sourceWidth` 与 `sourceHeight` 必填，是原图按 Exif 转正后的尺寸（最长边不超过 16384）；附件的派生物不记录原图尺寸，两者同为 null。非 ready 精确返回 `{ state: "busy" | "missing" | "restricted" | "unsupported" | "changing" | "error" }`，只有 `unsupported` 可以另带上述 `reason`，且都不得携带 `thumbnail`。`busy` 表示派生额度或 lane 名额不够，Renderer 以新的 `previewId` 有界退避重试。
 
-这一档没有 `previewId`、没有 token、没有 chunk 读取，也没有 release：一次响应整件交付（160 KiB 的 Base64 远低于 SDK 响应上限），Host 在调用之间不持有字节，因此它结构上不占原图槽位，而不是靠额度记账留出空间。它的凭据检查扫描**被交付的派生字节**，一次扫完，没有跨块边界；派生是重新解码再编码，原件的容器 metadata（EXIF/XMP/文本块）不会进入结果，所以扫描未交付的原件保护不了任何东西。两档都不声称能识别画面内容里的密钥：截图里的 token 是字形而非字节，既有查看器档同样如此，这不是本能力引入的暴露面。
+这一档没有 token、没有 chunk 读取：一次响应整件交付（384 KiB 的 Base64 低于 SDK 1 MiB 的异步响应上限），Host 在调用之间不持有字节，因此它结构上不占原图槽位，而不是靠额度记账留出空间。还在派生的请求可以用 `metawork.files.preview.release` 取消，已回答的无需释放。它的凭据检查扫描**被交付的派生字节**，一次扫完，没有跨块边界；派生是重新解码再编码，原件的容器 metadata（EXIF/XMP/文本块）不会进入结果，所以扫描未交付的原件保护不了任何东西。两档都不声称能识别画面内容里的密钥：截图里的 token 是字形而非字节，既有查看器档同样如此，这不是本能力引入的暴露面。
 
-`metawork.media.preview` 是异步 command，精确接收 `{ generation, previewId, target }`，`previewId` 与 File preview command 共享连接内单调递增空间。它是同一个查看器档：response shape、原图描述符、`metawork.files.preview.readImageChunk`、`metawork.files.preview.release`、2 份 / 20 MiB 原图生命周期、30 秒请求与 15 秒 grant 期限、单图 10 MiB / 16777216 像素 / 最长边 8192 全部沿用，只有 target 的授权依据与字节来源不同。Host 在交付前及每次分块时重新证明该目标仍成立：草稿 target 要求该草稿仍拥有同一 staged 原件，批次被 Task 借用或附件被移除后目标即不再解析，grant 当即释放而不是继续读一份已经改变归属的文件；Task 侧 target 要求该 Task 仍可读，已接收的原件不再易手，而清洗改写了展示内容，或期间取得此前未知的 credential，都会推进安全代次，交付与分块本来就据此拒绝。原件被 staging 分类为图片，若读取时已不再是图片则返回 `unsupported`，这一来源不得回落到文本正文路径。
+`metawork.media.preview` 是异步 command，精确接收 `{ generation, previewId, target }`，只接受两种附件 target，`previewId` 与 File preview command 共享连接内单调递增空间。它是同一个查看器档：response shape、原图描述符、超出 WebView 上限时的适配版与 `original`、派生上限、`metawork.files.preview.readImageChunk`、`metawork.files.preview.release`、2 份 / 20 MiB 原图生命周期、30 秒请求与 15 秒 grant 期限全部沿用，只有 target 的授权依据与字节来源不同。Host 在交付前及每次分块时重新证明该目标仍成立：草稿 target 要求该草稿仍拥有同一 staged 原件，批次被 Task 借用或附件被移除后目标即不再解析，grant 当即释放而不是继续读一份已经改变归属的文件；Task 侧 target 要求该 Task 仍可读，已接收的原件不再易手，而清洗改写了展示内容，或期间取得此前未知的 credential，都会推进安全代次，交付与分块本来就据此拒绝。原件被 staging 分类为图片，若读取时已不再是图片则返回 `unsupported`，这一来源不得回落到文本正文路径。
 
-Renderer 为缩略图档使用独立准入（最多 3 个在途、32 个排队），不与查看器档的 2 个准备名额竞争；派生资源登记在同一窗口图片池（32 张 / 40 MiB / 33554432 像素）并服从同一安全代次失效规则，离开保留区域即释放。池内资源按 target 自身的身份区分，同一条消息内的两张图片是两份资源。原件字节数已随 chip 投影给 Renderer，因此超过上述单图 10 MiB 上限的附件不提供查看入口，只显示缩略图；像素与动图等只能在读取后判定的限制仍由查看器档的既有状态说明。
+Renderer 为缩略图档使用独立准入（最多 3 个在途、32 个排队），不与查看器档的 2 个准备名额竞争；派生资源登记在同一窗口图片池（32 张 / 40 MiB / 33554432 像素）并服从同一安全代次失效规则，离开保留区域即释放。池内资源按 target 自身的身份区分，同一条消息内的两张图片是两份资源。原件字节数已随 chip 投影给 Renderer，因此超过派生上限 64 MiB 的附件不提供查看入口，只显示缩略图；超过 10 MiB 的附件在查看器里看到适配版；像素、动图等只能在读取后判定的限制仍由查看器档的既有状态说明。
 
 已发送消息的每个图片 chip 另有一个必填布尔事实，说明 Host 还能不能为它提供媒体；非图片附件没有这个字段。该事实为 false 的 chip 保持既有元数据形态，Renderer 不得据此构造 target，也不得按名称、大小或任何其他投影字段猜测一个可能存在的标识。
 

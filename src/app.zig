@@ -254,7 +254,6 @@ const App = struct {
     main_thread_id: std.Thread.Id,
     automation: app_automation.Adapter,
     platform: app_platform.Adapter,
-    vision_decodes: attachment_images.Queue = .{},
     completion_transport: completion_http_transport.Backend,
     account_path: []const u8 = "",
     /// What `startup_migrations` use once the credential store answers.
@@ -915,7 +914,6 @@ const App = struct {
         // now, and it closes last, after the execution process.
         if (self.account_started) if (self.account_coordinator) |coordinator|
             coordinator.beginShutdown();
-        self.vision_decodes.drain(&self.platform, true);
         if (self.control) |control| control.beginShutdown();
         if (self.office_component) |*component| {
             if (self.control) |control| control.attachOfficeComponentJobs(null);
@@ -1189,7 +1187,6 @@ const App = struct {
                 // The SDK adopts dialog results before this wake, so a
                 // dialog that kept the prompt busy may have settled now.
                 if (self.recovery_deferred == .busy) self.promptRecovery(native_runtime);
-                self.vision_decodes.drain(&self.platform, false);
                 if (self.office_component) |*component| component.drain();
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
@@ -1849,7 +1846,6 @@ pub fn run(init: std.process.Init) !void {
     var control: product_control.Runtime = undefined;
     app.control_storage = &control;
     app.history_restore_owner = &stores_state;
-    app.vision_decodes.adapter = &app.platform;
     app.control_configuration = .{
         .log_sink = log_sink,
         .process_number_for_session = execution_client.processNumberForSession,
@@ -1933,7 +1929,7 @@ pub fn run(init: std.process.Init) !void {
             .open_failed = stores_state.checkpoint_open_failed,
         },
         .attachment_store = if (stores_state.attachments) |*store| store else null,
-        .file_readers = .{ .decoder = .{ .context = &app.vision_decodes, .worker_fn = attachment_images.Queue.worker }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read },
+        .file_readers = .{ .decoder = .{ .context = &app.platform, .decode_fn = attachment_images.decode }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read },
         .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{

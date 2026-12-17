@@ -7,12 +7,17 @@ import {
   type CSSProperties,
   type RefObject,
 } from "react";
-import type { FilePreview, FileTarget } from "../../contracts/contracts.ts";
+import type {
+  FilePreview,
+  FileTarget,
+  MediaThumbnailResult,
+  PreviewSourceSize,
+} from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
-import { previewImageCopy } from "../../components/preview-image-copy.ts";
+import { originalImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { MediaLightbox } from "../../components/MediaLightbox.tsx";
@@ -24,6 +29,7 @@ import {
   previewNotInline,
   type FileDescriber,
   type FilePreviewLoader,
+  type FileThumbnailLoader,
 } from "./reply-files.ts";
 
 import {
@@ -43,9 +49,39 @@ export type ReplyImageItem = {
 
 type ImageOptions = {
   enabled: boolean;
+  /** The viewer tier: the original, or the Host's fit of one past the limits. */
   load?: FilePreviewLoader;
+  /** What the picture shows in place: the Host's reduced image of it. */
+  loadThumbnail?: FileThumbnailLoader;
   describe?: FileDescriber;
 };
+
+/** A picture shown in place, with its original's size when the Host gave it. */
+type Picture = FilePreview & { source?: PreviewSourceSize | null };
+
+function reducedPicture(result: MediaThumbnailResult): Picture {
+  const empty = { content: "", truncated: false, redacted: false };
+  switch (result.state) {
+    case "ready":
+      return {
+        ...empty,
+        state: "ready",
+        image: result.image,
+        release: result.release,
+        source: result.source,
+      };
+    case "capacity":
+      return { ...empty, state: "error", reason: "capacity" };
+    case "unsupported":
+      return {
+        ...empty,
+        state: "unsupported",
+        ...(result.reason ? { reason: result.reason } : {}),
+      };
+    default:
+      return { ...empty, state: result.state };
+  }
+}
 
 type ImageProps = ReplyImageItem &
   ImageOptions & {
@@ -75,14 +111,15 @@ function imageBox(size: MediaSize, bounds: MediaSize): CSSProperties {
   } as CSSProperties;
 }
 
-const failure: FilePreview = {
+const failure: Picture = {
   state: "error",
   content: "",
   truncated: false,
   redacted: false,
 };
 
-// The inline picture and the viewer's thumbnail share one prefetch lease.
+// The inline picture and the viewer's thumbnail share one prefetch lease of
+// the Host's reduced image.
 function ImageRequest({
   id,
   load,
@@ -94,13 +131,13 @@ function ImageRequest({
   publish,
 }: {
   id: string;
-  load?: FilePreviewLoader;
+  load?: FileThumbnailLoader;
   root: RefObject<HTMLDivElement | null>;
   viewerRail: HTMLDivElement | null;
   index: number;
   selected: boolean;
   strip: boolean;
-  publish: (key: string, value?: FilePreview) => void;
+  publish: (key: string, value?: Picture) => void;
 }) {
   const [visible, setVisible] = useState(
     typeof IntersectionObserver === "undefined",
@@ -134,7 +171,7 @@ function ImageRequest({
 
   useEffect(() => {
     if (!visible || !load || asCard.current) return;
-    let owned: FilePreview | undefined;
+    let owned: Picture | undefined;
     function release() {
       const previous = owned;
       owned = undefined;
@@ -146,7 +183,8 @@ function ImageRequest({
       signal,
       priority: "prefetch",
     }).then(
-      (value) => {
+      (result) => {
+        const value = reducedPicture(result);
         if (signal.aborted) return value.release?.();
         if (previewNotInline(value)) {
           asCard.current = true;
@@ -206,6 +244,7 @@ function ImageGroupContent({
   items,
   enabled,
   load,
+  loadThumbnail,
   describe,
   generated,
   thumbnail,
@@ -216,13 +255,13 @@ function ImageGroupContent({
   const opener = useRef<HTMLButtonElement>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
-  const [previews, setPreviews] = useState<ReadonlyMap<string, FilePreview>>(
+  const [previews, setPreviews] = useState<ReadonlyMap<string, Picture>>(
     () => new Map(),
   );
   // Sizes outlive the preview lease so horizontal scrolling never collapses a released tile.
   const [decoded, setDecoded] = useState<Record<string, DecodedPicture>>({});
   const [attempts, setAttempts] = useState<Record<string, number>>({});
-  const publish = useCallback((key: string, value?: FilePreview) => {
+  const publish = useCallback((key: string, value?: Picture) => {
     setPreviews((previous) => {
       if (previous.get(key) === value) return previous;
       const next = new Map(previous);
@@ -280,7 +319,13 @@ function ImageGroupContent({
       previewNotInline(preview) &&
       (!expanded || index !== selected)
     )
-      return <DescribedFileCard {...picture} describe={describe} />;
+      return (
+        <DescribedFileCard
+          {...picture}
+          describe={describe}
+          reason={preview.reason === "capacity" ? undefined : preview.reason}
+        />
+      );
     return (
       <ImageFigure
         opener={index === selected ? opener : undefined}
@@ -292,6 +337,11 @@ function ImageGroupContent({
         }
         enabled={enabled}
         preview={preview}
+        readOriginal={
+          load &&
+          ((signal) =>
+            load(picture.target, { signal, priority: "interactive" }))
+        }
         onOpen={
           !thumbnail && load
             ? () => {
@@ -329,7 +379,7 @@ function ImageGroupContent({
             <ImageRequest
               key={key + ":" + (attempts[key] ?? 0)}
               id={key}
-              load={load}
+              load={loadThumbnail}
               root={root}
               viewerRail={viewerRail}
               index={index}
@@ -367,6 +417,7 @@ function ImageFigure({
   preview,
   item,
   enabled,
+  readOriginal,
   onOpen,
   style,
   decoded,
@@ -375,9 +426,11 @@ function ImageFigure({
   onRetry,
 }: {
   opener?: RefObject<HTMLButtonElement | null>;
-  preview?: FilePreview;
+  preview?: Picture;
   item: ReplyImageItem;
   enabled: boolean;
+  /** Reads the original through the viewer tier, for a copy of it. */
+  readOriginal?: (signal: AbortSignal) => Promise<FilePreview>;
   onOpen?: ImageProps["onOpen"];
   style?: CSSProperties;
   decoded: boolean;
@@ -388,9 +441,10 @@ function ImageFigure({
   const { t } = useI18n();
   const { target, displayPath, openable } = item;
   const image = preview?.image;
+  // The picture is the Host's reduced image: a copy is of the original.
   const trigger = useFileMenuTrigger({
     ...menuFile(target, displayPath, { openable }),
-    copyImage: previewImageCopy(image, decoded),
+    ...originalImageCopy(readOriginal, decoded, preview?.source),
   });
   const state =
     image || preview?.state === "ready" ? undefined : preview?.state;

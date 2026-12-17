@@ -111,6 +111,7 @@ export function TaskConversation({
         workspaceIdentity={given.workspaceIdentity}
         onPreviewWorkspaceFile={given.onPreviewWorkspaceFile}
         loadFilePreview={run.loadFilePreview}
+        loadFileThumbnail={run.loadFileThumbnail}
         describeFile={run.describeFile}
         loadAttachmentThumbnail={run.loadAttachmentThumbnail}
         onOpenSentAttachment={given.onOpenSentAttachment}

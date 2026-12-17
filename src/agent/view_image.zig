@@ -91,7 +91,7 @@ fn parseArguments(arena: std.mem.Allocator, raw: []const u8) error{ InvalidArgum
     return .{ .path = path.string, .question = prompt };
 }
 
-pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancellation: *const completion.Cancellation, usage: *Usage) Outcome {
+pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancellation: *completion.Cancellation, usage: *Usage) Outcome {
     const args = parseArguments(arena, raw) catch |err| return .{ .failed = switch (err) {
         error.InvalidArguments => .invalid_arguments,
         error.SizeLimit => .{ .size_limit = .input },
@@ -112,24 +112,30 @@ pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancella
     } };
     defer client.deinit();
     const parts = [_]completion.Part{ .{ .image = image }, .{ .text = if (args.question.len != 0) args.question else "Describe the image." } };
-    const result = switch (client.complete(.{
+    // No deadline: the Run's own cancellation bounds the call, with the idle
+    // timeout for a stalled connection.
+    var outcome = completion.auxiliary.call(.{ .completion = client, .can_disable_reasoning = input.can_disable_reasoning }, .{
         .system = "Answer the question about the image. Transcribe visible text verbatim. Say when a detail is uncertain.",
         .messages = &.{.{ .role = .user, .parts = &parts }},
         .max_output_tokens = 8192,
-        .disable_reasoning = input.can_disable_reasoning,
         .connect_timeout_ms = 10_000,
         .idle_timeout_ms = 30 * std.time.ms_per_min,
-    }, cancellation)) {
-        .failure => |failure| return .{ .completion_failed = failure },
-        .result => |r| r,
+    }, cancellation, null);
+    if (outcome.usage()) |used| usage.* = used;
+    const reply = switch (outcome) {
+        .failure => |failure| return switch (failure) {
+            .completion => |reason| .{ .completion_failed = reason },
+            .cancelled, .timeout, .watchdog_unavailable => .{ .failed = .cancelled },
+        },
+        .reply => |*value| value,
     };
-    usage.* = result.usage;
-    if (result.stop_reason == .max_tokens and result.text.len == 0) return .{ .failed = .output_limit };
-    var end = @min(result.text.len, 32 * 1024);
-    while (end < result.text.len and result.text[end] & 0xc0 == 0x80) end -= 1;
+    const text = reply.text();
+    if (reply.ending() == .output_limit and text.len == 0) return .{ .failed = .output_limit };
+    var end = @min(text.len, 32 * 1024);
+    while (end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
     return .{ .described = .{
-        .description = result.text[0..end],
+        .description = text[0..end],
         .model = input.target.model,
-        .truncated = result.stop_reason == .max_tokens or end < result.text.len,
+        .truncated = reply.ending() == .output_limit or end < text.len,
     } };
 }

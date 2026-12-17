@@ -273,6 +273,7 @@ export function AccountIdentity({
         onOpenChange={setCheckOpen}
         updates={updates}
         returnFocus={trigger}
+        onOpenWebsite={onOpenWebsite}
       />
       <AboutMetaWorkDialog
         updates={updates}

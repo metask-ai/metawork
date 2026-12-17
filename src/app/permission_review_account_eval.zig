@@ -193,7 +193,7 @@ const Host = struct {
             .credential = input.api_key,
         });
         defer completion.deinit();
-        try evaluation.runWithCompletion(self.init, completion, self.revision, protocol, input.target.model, self.repeats, &self.stop_requested, &observed);
+        try evaluation.runWithCompletion(self.init, .{ .completion = completion, .can_disable_reasoning = input.target.declared().can_disable_reasoning }, self.revision, protocol, input.target.model, self.repeats, &self.stop_requested, &observed);
     }
 
     fn stop(context: *anyopaque, runtime: *native.Runtime) !void {

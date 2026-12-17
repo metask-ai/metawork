@@ -8,13 +8,11 @@ const credential_match = @import("product_credential_match");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
-const execution_binding = @import("product_task_execution_binding");
 const agent_session = @import("product_task_agent_session");
 const state = @import("product_task_state");
 const policy = @import("product_task_policy");
 const terminal_rules = @import("product_task_terminal");
 const worker_lease = @import("product_task_worker_lease");
-const agent_protocol = @import("product_agent_protocol_adapter");
 
 pub const Notifier = struct {
     context: ?*anyopaque = null,
@@ -46,25 +44,6 @@ pub const RunTrace = struct {
         const value = claim orelse return;
         const finish_fn = self.finish_fn orelse return;
         finish_fn(self.context, value, task_id, run_id);
-    }
-};
-
-pub const CompletionFactory = struct {
-    context: ?*anyopaque = null,
-    create_fn: ?*const fn (
-        ?*anyopaque,
-        std.mem.Allocator,
-        agent.ModelBinding,
-    ) anyerror!*agent.Completion = null,
-
-    fn create(
-        self: CompletionFactory,
-        allocator: std.mem.Allocator,
-        binding: agent.ModelBinding,
-    ) anyerror!*agent.Completion {
-        if (self.create_fn) |create_fn|
-            return create_fn(self.context, allocator, binding);
-        return error.CompletionUnavailable;
     }
 };
 
@@ -167,10 +146,7 @@ pub const RunJob = struct {
     checkpoint_lease: ?worker_lease.WorkerLease,
     notifier: Notifier,
     projector: TextProjector,
-    completion_factory: CompletionFactory,
     checkpoint: CheckpointResources,
-    title_execution: ?execution_binding.OwnedTaskExecution = null,
-    title_credential: ?*execution_binding.credential.Source = null,
     access: ?agent_session.Access = null,
 
     pub fn sessionAccess(self: *RunJob) *agent_session.Access {
@@ -191,10 +167,6 @@ pub const RunJob = struct {
 
     pub fn destroy(self: *RunJob) void {
         self.releaseSessionAccess();
-        if (self.title_execution) |*execution| execution.deinit();
-        self.title_execution = null;
-        if (self.title_credential) |reader| reader.release();
-        self.title_credential = null;
         if (self.checkpoint_lease) |*lease| lease.deinit();
         self.checkpoint_lease = null;
         self.lease.deinit();
@@ -234,45 +206,6 @@ pub const CompactJob = struct {
     }
 };
 
-const automatic_title_result_capacity = state.automatic_title_result_capacity;
-const automatic_title_timeout_ms: u32 = 15_000;
-/// DNS, TCP and TLS share at most 15 s of the title budget.
-const automatic_title_connect_timeout_ms: u32 = @min(automatic_title_timeout_ms, 15_000);
-const automatic_title_watchdog_poll_ms: u32 = 10;
-const automatic_title_system_prompt =
-    "Generate a concise title for this task. Return only one plain-text title " ++
-    "in the user's language, without quotes or Markdown. Use at most 32 Unicode characters.";
-
-const AutomaticTitleWatchdog = struct {
-    io: std.Io,
-    title: *state.AutomaticTitle,
-    request_cancellation: *agent.CompletionCancellation,
-    finished: std.atomic.Value(bool) = .init(false),
-    timed_out: std.atomic.Value(bool) = .init(false),
-
-    fn run(self: *AutomaticTitleWatchdog) void {
-        var elapsed_ms: u32 = 0;
-        while (elapsed_ms < automatic_title_timeout_ms) : (elapsed_ms += automatic_title_watchdog_poll_ms) {
-            if (self.finished.load(.acquire)) return;
-            if (self.title.cancel_requested.load(.acquire)) {
-                self.request_cancellation.request();
-                return;
-            }
-            std.Io.Timeout.sleep(.{ .duration = .{
-                .raw = std.Io.Duration.fromMilliseconds(automatic_title_watchdog_poll_ms),
-                .clock = .awake,
-            } }, self.io) catch break;
-        }
-        if (self.finished.load(.acquire)) return;
-        if (self.title.cancel_requested.load(.acquire)) {
-            self.request_cancellation.request();
-            return;
-        }
-        self.timed_out.store(true, .release);
-        self.request_cancellation.request();
-    }
-};
-
 pub fn executeRun(context: *anyopaque) void {
     const job: *RunJob = @ptrCast(@alignCast(context));
     defer job.finish();
@@ -289,7 +222,6 @@ pub fn executeRun(context: *anyopaque) void {
         .failure => |failure| {
             run.agent_handoff.store(.finishing, .release);
             commitBeginFailure(job.projector, run, failure);
-            publishAutomaticTitleFallback(run);
             job.notifier.notify();
             return;
         },
@@ -339,8 +271,6 @@ pub fn executeRun(context: *anyopaque) void {
         &job.checkpoint_lease,
     );
     job.releaseSessionAccess();
-    job.notifier.notify();
-    generateAutomaticTitle(job);
     job.notifier.notify();
 }
 
@@ -510,7 +440,6 @@ pub fn cancelRun(context: *anyopaque) void {
         null,
         false,
     );
-    publishAutomaticTitleFallback(run);
     job.notifier.notify();
 }
 
@@ -575,139 +504,6 @@ pub fn cancelCompact(context: *anyopaque) void {
         true,
     );
     job.notifier.notify();
-}
-
-fn generateAutomaticTitle(job: *RunJob) void {
-    const run = job.run;
-    const claimed = run.execution.?.automatic_title.state.cmpxchgStrong(.pending, .running, .acq_rel, .acquire);
-    if (claimed != null) return;
-    defer run.execution.?.automatic_title.state.store(.ready, .release);
-    if (run.execution.?.automatic_title.cancel_requested.load(.acquire)) return;
-    const source = automaticTitleCompletionInput(&run.input) orelse return;
-    const execution = &(job.title_execution orelse return);
-    const config = execution.input();
-    var credential = (job.title_credential orelse return).copy(std.heap.c_allocator) catch return;
-    defer credential.deinit();
-    const owner = job.completion_factory.create(std.heap.c_allocator, .{
-        .target = .{
-            .provider_id = config.target.provider_id,
-            .protocol = agent_protocol.toAgent(config.target.protocol),
-            .base_url = config.target.base_url,
-            .model = config.target.model,
-        },
-        .credential = credential.bytes,
-    }) catch return;
-    defer owner.deinit();
-    const messages = [_]agent.CompletionMessage{.{ .role = .user, .text = source }};
-    var request_cancellation = owner.newCancellation();
-    var watchdog = AutomaticTitleWatchdog{
-        .io = job.checkpoint.io,
-        .title = &run.execution.?.automatic_title,
-        .request_cancellation = &request_cancellation,
-    };
-    const watchdog_thread = std.Thread.spawn(.{}, AutomaticTitleWatchdog.run, .{&watchdog}) catch {
-        return;
-    };
-    var completion_outcome = owner.complete(.{
-        .system = automatic_title_system_prompt,
-        .messages = &messages,
-        .max_output_tokens = 4096,
-        .connect_timeout_ms = automatic_title_connect_timeout_ms,
-        .idle_timeout_ms = automatic_title_timeout_ms,
-    }, &request_cancellation);
-    watchdog.finished.store(true, .release);
-    watchdog_thread.join();
-    if (watchdog.timed_out.load(.acquire) or
-        run.execution.?.automatic_title.cancel_requested.load(.acquire) or
-        request_cancellation.isRequested())
-    {
-        switch (completion_outcome) {
-            .result => |*result| result.deinit(),
-            .failure => {},
-        }
-        return;
-    }
-    var result = switch (completion_outcome) {
-        .result => |value| value,
-        .failure => return,
-    };
-    defer result.deinit();
-    if (result.stop_reason != .end_turn or
-        result.text.len > automatic_title_result_capacity)
-        return;
-    storeAutomaticTitle(
-        job.projector,
-        &run.execution.?.automatic_title,
-        run.initialRedactionSecrets(),
-        execution,
-        credential.bytes,
-        result.text,
-    );
-}
-
-/// Keeps a generated title, masked with the Run's initial credentials and the
-/// title request's own key. The request sends that key either way; it masks
-/// the title only where it is a secret, not where it is a Custom Provider
-/// placeholder.
-fn storeAutomaticTitle(
-    projector: TextProjector,
-    title: *state.AutomaticTitle,
-    initial: [3][]const u8,
-    execution: *const execution_binding.OwnedTaskExecution,
-    credential: []const u8,
-    text: []const u8,
-) void {
-    const projected = projector.project(
-        &title.result,
-        text,
-        &.{ initial[0], initial[1], execution.projectedCredential(credential) },
-    );
-    title.result_len = projected.len;
-    title.generated_redacted = projected.redacted;
-    title.generated = true;
-}
-
-test "an automatic title keeps a word that is only a Custom Provider placeholder key" {
-    const projector: TextProjector = .{ .project_fn = projectSanitized };
-    for ([_]struct { key: []const u8, kept: bool }{
-        .{ .key = "ollama", .kept = true },
-        .{ .key = "local-service-key-0001", .kept = false },
-    }) |case| {
-        var execution = try execution_binding.OwnedTaskExecution.cloneTarget(std.testing.allocator, .{
-            .provider_id = "custom_provider:local",
-            .protocol = .openai_chat_completions,
-            .model = "model",
-            .base_url = "http://127.0.0.1:11434/v1/chat/completions",
-        }, 7);
-        defer execution.deinit();
-        var title: state.AutomaticTitle = .{};
-        var storage: [64]u8 = undefined;
-        const text = try std.fmt.bufPrint(&storage, "Fix the {s} setup", .{case.key});
-        storeAutomaticTitle(projector, &title, .{ "", "", "" }, &execution, case.key, text);
-        try std.testing.expect(title.generated);
-        try std.testing.expectEqual(!case.kept, title.generated_redacted);
-        try std.testing.expectEqual(case.kept, std.mem.eql(u8, title.result[0..title.result_len], text));
-    }
-}
-
-fn automaticTitleCompletionInput(input: *const state.RunInputRecord) ?[]const u8 {
-    const value = switch (input.*) {
-        .text => |text| text.value,
-        .multimodal => |multimodal| multimodal.text orelse
-            if (multimodal.attachments.len != 0)
-                multimodal.attachments[0].display_name
-            else
-                "",
-        .skill => |skill| skill.display_name,
-    };
-    const trimmed = std.mem.trim(u8, value, " \t\r\n");
-    if (trimmed.len == 0 or !std.unicode.utf8ValidateSlice(trimmed)) return null;
-    return trimmed;
-}
-
-pub fn publishAutomaticTitleFallback(run: *state.RunRecord) void {
-    const execution = run.execution orelse return;
-    _ = execution.automatic_title.state.cmpxchgStrong(.pending, .ready, .acq_rel, .acquire);
 }
 
 pub fn commitRunTerminal(

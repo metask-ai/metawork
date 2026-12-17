@@ -515,21 +515,25 @@ export const enUS = {
   "updates.check": "Check for updates",
   "updates.website": "Download from the website",
   "updates.checking": "Checking for updates…",
-  "updates.latest": "You have the latest version",
+  "updates.latest": "You're up to date",
+  "updates.latest_detail": "MetaWork v{version} is the latest version.",
   "updates.available": "New version v{version} is available",
+  "updates.current_version": "You have v{version}.",
   "updates.available_protected":
-    "New version v{version} is available. Installing it requires this Mac's administrator password.",
+    "Installing it requires this Mac's administrator password.",
   "updates.download": "Download update",
   "updates.update": "Update",
-  "updates.downloading": "Downloading v{version}… {percent}%",
+  "updates.downloading": "Downloading v{version}",
+  "updates.progress_label": "Download progress",
+  "updates.percent": "{percent}%",
   "updates.cancel": "Cancel",
-  "updates.ready": "v{version} has been downloaded.",
+  "updates.ready": "v{version} is ready to install",
   "updates.ready_windows":
     "Restart now to use the new version. If you don't, MetaWork switches to it the next time you open it.",
   "updates.ready_macos":
     "Restart now to use the new version. If you don't, it is installed when you quit MetaWork.",
   "updates.ready_protected":
-    "v{version} has been downloaded. To install it, restart and enter this Mac's administrator password.",
+    "To install it, restart and enter this Mac's administrator password.",
   "updates.ready_protected_detail":
     "If you don't install it now, it has to be downloaded again the next time you open MetaWork.",
   "updates.restart_to_install": "Restart to update",
@@ -543,7 +547,10 @@ export const enUS = {
     "The downloaded update didn't pass verification and was discarded. Try again, or download it from the website.",
   "updates.error_disk":
     "Couldn't save the update. Check your disk space and try again.",
+  "updates.check_failed": "Couldn't check for updates",
+  "updates.download_failed": "Couldn't download the update",
   "updates.retry": "Try again",
+  "updates.cannot_update": "Can't update automatically",
   "updates.read_only":
     "MetaWork can't update itself where it is now. Drag it to the Applications folder and open it again, or download the new version from the website.",
   "updates.not_installed":
@@ -557,7 +564,8 @@ export const enUS = {
   "updates.restart_confirm_body.other":
     "{count} tasks are running. Restarting will interrupt them.",
   "updates.restart_confirm": "Restart",
-  "updates.restart_later": "Later",
+  "updates.later": "Later",
+  "updates.ok": "OK",
   "request.diagnostic_line":
     "Stage: {phase} · Reason: {cause} · Took: {elapsed}",
   "request.phase.admission": "starting the request",
@@ -1729,9 +1737,10 @@ export const enUS = {
   "file_preview.state.capacity":
     "Image preview limit reached. Close other images and retry.",
   "file_preview.state.image_limit":
-    "Image exceeds the preview file size or dimension limit.",
+    "This image is too large to preview in the app.",
   "file_preview.state.animated_image": "Only static images can be previewed.",
   "file_preview.loading": "Loading preview…",
+  "file_preview.reduced": "Original {width} × {height}, shown reduced",
   "file_preview.close": "Close file preview",
   "file_preview.open": "Preview {path}",
   "file_preview.link_unavailable.outside_workspace":
@@ -1767,6 +1776,8 @@ export const enUS = {
   "outputs.edit": "Reference in conversation",
   "outputs.copy_path": "Copy path",
   "outputs.copy_image": "Copy image",
+  "outputs.copy_image_too_large":
+    "The original is too large to copy. Save it or open it in its default app.",
   "outputs.register": "Add to outputs",
   "outputs.state.registered": "Added to outputs",
   "outputs.state.outputs_full": "This turn's outputs are full",

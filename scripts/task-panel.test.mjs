@@ -80,6 +80,33 @@ const { WorkspaceRequests } = await vite.ssrLoadModule(
 const { FileRequests } = await vite.ssrLoadModule(
   "/src/services/requests/files.ts",
 );
+const { MediaRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/media.ts",
+);
+
+/**
+ * A picture in place shows the Host's reduced image of the file. These
+ * fixtures answer it with the image a preview of the same file gives.
+ */
+function reducedFrom(preview) {
+  if (preview.state === "ready" && preview.image)
+    return {
+      state: "ready",
+      image: preview.image,
+      source: null,
+      release: preview.release ?? (() => {}),
+    };
+  if (preview.reason === "capacity") return { state: "capacity" };
+  if (preview.state === "ready") return { state: "unsupported" };
+  return preview.reason
+    ? { state: preview.state, reason: preview.reason }
+    : { state: preview.state };
+}
+const thumbnailFrom =
+  (load) =>
+  async (...request) =>
+    reducedFrom(await load(...request));
+const fileKinds = new Set(["reference", "output", "workspace"]);
 const { TaskRequests } = await vite.ssrLoadModule(
   "/src/services/requests/tasks.ts",
 );
@@ -8945,6 +8972,19 @@ async function renderAppFixture(
       new Promise((resolve, reject) =>
         previews.push({ target, options, resolve, reject }),
       ),
+    // A file's picture in place asks for the Host's reduced image; it is
+    // answered here like a preview, so a test resolves either the same way.
+    "media.thumbnail": (target, options) =>
+      fileKinds.has(target.kind)
+        ? new Promise((resolve, reject) =>
+            previews.push({
+              target,
+              options,
+              resolve: (value) => resolve(reducedFrom(value)),
+              reject,
+            }),
+          )
+        : Promise.resolve({ state: "missing" }),
     "files.diff": (...ids) =>
       new Promise((resolve, reject) => diffs.push({ ids, resolve, reject })),
     "tasks.process": (taskId, runId, afterOrder) =>
@@ -8968,6 +9008,8 @@ async function renderAppFixture(
       );
     else if (name.startsWith("files."))
       ctx.mock.method(FileRequests.prototype, name.slice("files.".length), fn);
+    else if (name.startsWith("media."))
+      ctx.mock.method(MediaRequests.prototype, name.slice("media.".length), fn);
     else if (name.startsWith("tasks."))
       ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
@@ -13991,7 +14033,7 @@ test("a panel thumbnail loads only its reference and opens the existing preview"
         displayPath: "generated-images/ocean.jpg",
         thumbnail: true,
         enabled: true,
-        load: async (...identity) => {
+        loadThumbnail: thumbnailFrom(async (...identity) => {
           calls.push(identity);
           const loadedImage =
             calls.length === 1 ? image : previewImageFixture(generatedPng);
@@ -14005,7 +14047,7 @@ test("a panel thumbnail loads only its reference and opens the existing preview"
               released++;
             },
           };
-        },
+        }),
         onOpen: (opener) => opened.push(opener),
       }),
     ),
@@ -14054,7 +14096,9 @@ test("reply image releases late previews after reference replacement and unmount
   const pending = [];
   const props = {
     enabled: true,
-    load: () => new Promise((resolve) => pending.push(resolve)),
+    loadThumbnail: thumbnailFrom(
+      () => new Promise((resolve) => pending.push(resolve)),
+    ),
     onOpen() {},
   };
   const view = render(
@@ -14538,7 +14582,11 @@ test("Assistant image stays mounted before a pending interjection through later 
     },
   });
   const value = task({ runs: [active], currentRunId: "9" });
-  const options = { synchronized: true, loadFilePreview };
+  const options = {
+    synchronized: true,
+    loadFilePreview,
+    loadFileThumbnail: thumbnailFrom(loadFilePreview),
+  };
   const view = render(taskContentElement(value, "1", options));
   await waitFor(() => assert.equal(loads, 1));
   const figure = view.container.querySelector(".reply-image");

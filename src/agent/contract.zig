@@ -92,9 +92,14 @@ pub const CheckpointSuccess = checkpoint.Success;
 pub const CloseOutcome = surface.CloseOutcome;
 pub const CompactTerminalResult = control.CompactTerminalResult;
 pub const Completion = completion.Completion;
+/// One auxiliary call on top of Completion, shared by its consumers.
+pub const auxiliary = completion.auxiliary;
 pub const CompletionCancellation = completion.Cancellation;
 pub const CompletionMessage = completion.Message;
 pub const CompletionTransport = completion.Transport;
+pub const CompletionHttpRequest = completion.HttpRequest;
+pub const CompletionTransportError = completion.TransportError;
+pub const CompletionTransportResponse = completion.TransportResponse;
 pub const ConversationBounds = surface.ConversationBounds;
 pub const CoreEventKind = control.CoreEventKind;
 pub const Error = surface.Error;

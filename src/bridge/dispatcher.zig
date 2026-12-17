@@ -25,7 +25,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 32;
+const async_product_handler_count = 33;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -419,7 +419,7 @@ pub const Dispatcher = struct {
     };
     const PreviewMedia = struct { token: []const u8, media: product_control.FilePreviewMedia };
     const PreviewInFlight = struct {
-        answer: enum { preview, directory, description } = .preview,
+        answer: enum { preview, directory, description, thumbnail } = .preview,
         active: bool = false,
         generation: u64 = 0,
         window_id: native_sdk.platform.WindowId = 0,
@@ -656,7 +656,6 @@ pub const Dispatcher = struct {
             .{ .name = commands.window_chrome_control, .function = controlWindowChrome },
             .{ .name = commands.window_chrome_disconnect, .function = disconnectWindowChrome },
             .{ .name = commands.read_preview_image, .function = readPreviewImage },
-            .{ .name = commands.media_thumbnail, .function = mediaThumbnail },
             .{ .name = commands.read_preview_video, .function = readPreviewVideo },
             .{ .name = commands.open_external_link, .function = openExternalLink },
             .{ .name = commands.register_notification_text, .function = registerNotificationText },
@@ -806,6 +805,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[29] = self.asyncHandler(commands.drafts_read, beginDraftRead, "Drafts are unavailable");
         self.registered_async_handlers[30] = self.asyncHandler(commands.drafts_write, beginDraftWrite, "Drafts are unavailable");
         self.registered_async_handlers[31] = self.asyncHandler(commands.drafts_import_legacy, beginDraftImport, "Drafts are unavailable");
+        self.registered_async_handlers[32] = self.asyncHandler(commands.media_thumbnail, beginMediaThumbnail, "Thumbnail rejected");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -2222,6 +2222,7 @@ pub const Dispatcher = struct {
             .preview => respondFilePreview(pending.responder, request_id, state, result.content, result.truncated, result.redacted, media),
             .directory => respondDirectory(pending.responder, request_id, state, result.entries, result.truncated, result.redacted),
             .description => respondFileDescription(pending.responder, request_id, state, result.description),
+            .thumbnail => respondThumbnail(pending.responder, request_id, state, result.thumbnail),
         }
     }
     fn respondPreviewRelease(responder: native_sdk.bridge.AsyncResponder, id: []const u8, generation: u64, preview_id: u64) void {
@@ -2293,47 +2294,100 @@ pub const Dispatcher = struct {
         }
     }
 
-    /// The thumbnail tier is a single synchronous answer: Product holds the
-    /// derived pixels already, so there is no queue, no grant and no chunk
-    /// reader, and nothing stays reserved after the response is written.
-    fn mediaThumbnail(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
+    /// The thumbnail tier answers once, with the whole image: no grant, no
+    /// chunk reader, and nothing held once the answer is written. An
+    /// attachment's chip was derived when it was staged and is answered at
+    /// once. A Workspace file's thumbnail is derived from its current content
+    /// on the File Preview lane, which it shares with previews and
+    /// descriptions: the same in-flight table, ids, release and deadline.
+    fn beginMediaThumbnail(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
-        try self.requireWindow(invocation.source.window_id);
-        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.MediaThumbnailRequest, invocation.request.payload);
         defer parsed.deinit();
-        const generation = try handlers.parseWireId(parsed.value.generation);
-        try self.delivery.validateConnection(generation, invocation.source.window_id);
+        const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
+        // A thumbnail released or replaced before its request arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
+        self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
-        const resolution = try self.resolveMediaTarget(generation, invocation.source.window_id, parsed.value.target);
-        const target = switch (resolution) {
-            .target => |value| value,
-            .missing => return std.fmt.bufPrint(output, "{{\"state\":\"missing\"}}", .{}),
-        };
-        // A Task-owned chip is one bounded read of an already derived item;
-        // this frame lends that read its buffer, and nothing is held once the
-        // response is written.
-        var derivative: [product_control.max_attachment_thumbnail_bytes]u8 = undefined;
-        return switch (control.mediaThumbnail(target, &derivative)) {
-            .ready => |thumbnail| writeMediaThumbnail(output, thumbnail),
-            .unavailable => |state| std.fmt.bufPrint(output, "{{\"state\":\"{s}\"}}", .{filePreviewStateName(state)}),
-        };
+        switch (parsed.value.target) {
+            .media => |media| {
+                const resolution = try self.resolveMediaTarget(key.generation, invocation.source.window_id, media);
+                const target = switch (resolution) {
+                    .target => |value| value,
+                    .missing => return respondThumbnail(responder, invocation.request.id, .missing, null),
+                };
+                // A Task-owned chip is one bounded read of an already derived
+                // item; this frame lends that read its buffer.
+                var derivative: [product_control.max_attachment_thumbnail_bytes]u8 = undefined;
+                switch (control.mediaThumbnail(target, &derivative)) {
+                    .ready => |thumbnail| respondThumbnail(responder, invocation.request.id, .ready, thumbnail),
+                    .unavailable => |state| respondThumbnail(responder, invocation.request.id, state, null),
+                }
+            },
+            .file => |target| {
+                const id = self.reserveFilePreview(responder, invocation.request.id) orelse
+                    return respondThumbnail(responder, invocation.request.id, .busy, null);
+                for (&self.preview_in_flight) |*slot| if (slot.active and slot.completion_id == id) {
+                    slot.generation = key.generation;
+                    slot.preview_id = key.preview_id;
+                    slot.window_id = invocation.source.window_id;
+                    slot.answer = .thumbnail;
+                    break;
+                };
+                switch (control.beginFileThumbnail(id, target)) {
+                    .queued => self.updatePreviewTimer(),
+                    .immediate => |state| self.completeFilePreview(.{ .completion_id = id, .state = state, .content = "", .truncated = false, .redacted = false }),
+                }
+            },
+        }
     }
 
-    fn writeMediaThumbnail(output: []u8, thumbnail: product_control.MediaThumbnail) ![]const u8 {
-        const prefix = try std.fmt.bufPrint(
-            output,
-            "{{\"state\":\"ready\",\"thumbnail\":{{\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"width\":{d},\"height\":{d},\"securityEpoch\":\"{d}\",\"dataBase64\":\"",
-            .{ thumbnail.media_type, thumbnail.bytes.len, thumbnail.width, thumbnail.height, thumbnail.security_epoch },
-        );
+    /// `ready` carries the image whole; every other answer is its state, and
+    /// an image past the limits a Host decodes also says why.
+    fn respondThumbnail(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, thumbnail: ?product_control.MediaThumbnail) void {
+        var buffer: [native_sdk.bridge.max_result_bytes]u8 = undefined;
+        const response = writeMediaThumbnail(&buffer, state, thumbnail) catch {
+            responder.fail(request_id, .internal_error, "Thumbnail encoding failed") catch {};
+            return;
+        };
+        responder.success(request_id, response) catch {};
+    }
+
+    fn writeMediaThumbnail(output: []u8, state: product_control.FilePreviewState, thumbnail: ?product_control.MediaThumbnail) ![]const u8 {
+        const ready = if (state == .ready) thumbnail else null;
+        const value = ready orelse return switch (state) {
+            .image_limit, .animated_image => std.fmt.bufPrint(output, "{{\"state\":\"unsupported\",\"reason\":\"{s}\"}}", .{@tagName(state)}),
+            else => std.fmt.bufPrint(output, "{{\"state\":\"{s}\"}}", .{thumbnailStateName(if (state == .ready) .failed else state)}),
+        };
+        var writer = std.Io.Writer.fixed(output);
+        try writer.print("{{\"state\":\"ready\",\"thumbnail\":{{\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"width\":{d},\"height\":{d},", .{ value.media_type, value.bytes.len, value.width, value.height });
+        if (value.source) |source|
+            try writer.print("\"sourceWidth\":{d},\"sourceHeight\":{d},", .{ source.width, source.height })
+        else
+            try writer.writeAll("\"sourceWidth\":null,\"sourceHeight\":null,");
+        try writer.print("\"securityEpoch\":\"{d}\",\"dataBase64\":\"", .{value.security_epoch});
+        const prefix = writer.buffered().len;
         const suffix = "\"}}";
-        const encoded_len = std.base64.standard.Encoder.calcSize(thumbnail.bytes.len);
-        if (encoded_len > output.len - prefix.len - suffix.len) return error.InvalidBridgePayload;
-        const encoded = std.base64.standard.Encoder.encode(output[prefix.len..][0..encoded_len], thumbnail.bytes);
-        @memcpy(output[prefix.len + encoded.len ..][0..suffix.len], suffix);
-        return output[0 .. prefix.len + encoded.len + suffix.len];
+        const encoded_len = std.base64.standard.Encoder.calcSize(value.bytes.len);
+        if (encoded_len > output.len - prefix - suffix.len) return error.InvalidBridgePayload;
+        const encoded = std.base64.standard.Encoder.encode(output[prefix..][0..encoded_len], value.bytes);
+        @memcpy(output[prefix + encoded.len ..][0..suffix.len], suffix);
+        return output[0 .. prefix + encoded.len + suffix.len];
+    }
+
+    /// A thumbnail has no grant to re-authorize, so a stale security epoch is
+    /// an error like any other the Renderer asks again after.
+    fn thumbnailStateName(state: product_control.FilePreviewState) []const u8 {
+        return switch (state) {
+            .ready => "ready",
+            .busy => "busy",
+            .missing => "missing",
+            .restricted => "restricted",
+            .unsupported, .image_limit, .animated_image => "unsupported",
+            .changing => "changing",
+            .stale_security, .failed => "error",
+        };
     }
 
     fn mediaPreview(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -2568,7 +2622,13 @@ pub const Dispatcher = struct {
         const info = descriptor.media;
         const video = std.mem.eql(u8, info.media_type, "video/mp4");
         try writer.print(",\"{s}\":{{\"token\":\"{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"chunkBytes\":\"{d}\",\"securityEpoch\":\"{d}\"", .{ if (video) "video" else "image", descriptor.token, info.media_type, info.size_bytes, product_control.file_preview_chunk_bytes, info.security_epoch });
-        if (!video) try writer.print(",\"width\":{d},\"height\":{d}", .{ info.width, info.height });
+        if (!video) {
+            try writer.print(",\"width\":{d},\"height\":{d},\"original\":", .{ info.width, info.height });
+            if (info.original) |original|
+                try writer.print("{{\"width\":{d},\"height\":{d}}}", .{ original.width, original.height })
+            else
+                try writer.writeAll("null");
+        }
         try writer.writeByte('}');
     }
 
@@ -7077,7 +7137,7 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.AutomaticWorkspaceRootGenerationMismatch => null,
             else => .internal,
         },
-        @field(commands.Name, commands.preview_file), @field(commands.Name, commands.describe_file), @field(commands.Name, commands.list_directory), @field(commands.Name, commands.media_preview) => switch (err) {
+        @field(commands.Name, commands.preview_file), @field(commands.Name, commands.describe_file), @field(commands.Name, commands.list_directory), @field(commands.Name, commands.media_preview), @field(commands.Name, commands.media_thumbnail) => switch (err) {
             // A preview released or replaced before its open arrived.
             error.StalePreviewRequest => null,
             else => .internal,
@@ -7751,78 +7811,86 @@ test "attachment media commands bind the draft grant to this connection and wind
 
     const output = try std.testing.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
     defer std.testing.allocator.free(output);
-    const thumbnail = native.registry.find(commands.media_thumbnail).?;
-    const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    // The thumbnail tier is asynchronous like the viewer tier and shares its
+    // preview ids; an attachment's chip is answered within the request.
+    var thumbs: Capture = .{ .control = control };
+    defer thumbs.deinit();
+    const Answer = struct {
+        fn of(capture: *Capture) !std.json.Parsed(std.json.Value) {
+            return std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+        }
+        fn state(capture: *Capture) ![]const u8 {
+            var parsed = try of(capture);
+            defer parsed.deinit();
+            const result = parsed.value.object.get("result") orelse return "rejected";
+            const value = result.object.get("state").?.string;
+            inline for (.{ "ready", "missing", "error", "unsupported" }) |name| if (std.mem.eql(u8, value, name)) return name;
+            return error.TestUnexpectedResult;
+        }
+        fn foreign(native_value: native_sdk.bridge.Dispatcher, capture: *Capture, payload_text: []const u8) !void {
+            const handler = native_value.async_registry.find(commands.media_thumbnail).?;
+            const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 4 };
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = payload_text }, .source = source }, .{ .context = capture, .source = source, .respond_fn = Capture.receive });
+        }
+    };
+    try std.testing.expect(native.registry.find(commands.media_thumbnail) == null);
+    const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"10\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
     defer std.testing.allocator.free(payload);
-    const request: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = payload },
-        .source = .{ .origin = "zero://app", .window_id = 3 },
-    };
-    const foreign: native_sdk.bridge.Invocation = .{ .request = request.request, .source = .{ .origin = "zero://app", .window_id = 4 } };
-    if (thumbnail.invoke_fn(thumbnail.context, foreign, output)) |_| return error.ForeignWindowThumbnailAllowed else |_| {}
-    const result = try thumbnail.invoke_fn(thumbnail.context, request, output);
-    var decoded_result = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result, .{});
-    defer decoded_result.deinit();
-    const item = decoded_result.value.object.get("thumbnail").?.object;
-    try std.testing.expectEqualStrings("ready", decoded_result.value.object.get("state").?.string);
-    try std.testing.expectEqualStrings("image/png", item.get("mediaType").?.string);
-    try std.testing.expectEqual(@as(i64, 3), item.get("width").?.integer);
-    try std.testing.expectEqual(@as(i64, 2), item.get("height").?.integer);
-    const encoded = item.get("dataBase64").?.string;
-    const decoded = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
-    defer std.testing.allocator.free(decoded);
-    try std.base64.standard.Decoder.decode(decoded, encoded);
-    // The chip receives the derived PNG, never the staged original's identity.
-    try std.testing.expect(std.mem.startsWith(u8, decoded, "\x89PNG\r\n\x1a\n"));
-    try std.testing.expect(result.len < native_sdk.bridge.max_result_bytes);
-
-    // An unregistered kind or a malformed token fails closed; a token this
-    // connection does not hold is an ordinary missing state.
-    for ([_][]const u8{
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"inputAttachment\",\"token\":\"" ++ "a" ** 48 ++ "\"}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"nothex\"}}",
-    }) |invalid| {
-        const rejected: native_sdk.bridge.Invocation = .{
-            .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = invalid },
-            .source = request.source,
-        };
-        if (thumbnail.invoke_fn(thumbnail.context, rejected, output)) |_| return error.InvalidTargetAccepted else |_| {}
+    try Answer.foreign(native, &thumbs, payload);
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+    const before = thumbs.calls;
+    try thumbs.invoke(native, commands.media_thumbnail, "{\"generation\":\"1\",\"previewId\":\"11\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ "b" ** 48 ++ "\"}}");
+    try std.testing.expectEqual(before + 1, thumbs.calls);
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    const draft_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"12\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(draft_payload);
+    try thumbs.invoke(native, commands.media_thumbnail, draft_payload);
+    {
+        var decoded_result = try Answer.of(&thumbs);
+        defer decoded_result.deinit();
+        const result = decoded_result.value.object.get("result").?.object;
+        const item = result.get("thumbnail").?.object;
+        try std.testing.expectEqualStrings("ready", result.get("state").?.string);
+        try std.testing.expectEqualStrings("image/png", item.get("mediaType").?.string);
+        try std.testing.expectEqual(@as(i64, 3), item.get("width").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), item.get("height").?.integer);
+        // A chip's derivative does not record the original's size.
+        try std.testing.expect(item.get("sourceWidth").? == .null and item.get("sourceHeight").? == .null);
+        const encoded = item.get("dataBase64").?.string;
+        const decoded = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
+        defer std.testing.allocator.free(decoded);
+        try std.base64.standard.Decoder.decode(decoded, encoded);
+        // The chip receives the derived PNG, never the staged original's identity.
+        try std.testing.expect(std.mem.startsWith(u8, decoded, "\x89PNG\r\n\x1a\n"));
     }
-    const unknown_payload = "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ "b" ** 48 ++ "\"}}";
-    const unknown: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = unknown_payload },
-        .source = request.source,
-    };
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, unknown, output));
+    // An id at or below the last one seen is a request already released.
+    try thumbs.invoke(native, commands.media_thumbnail, draft_payload);
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+
+    // An unregistered kind or a malformed token fails closed.
+    for ([_][]const u8{
+        "{\"generation\":\"1\",\"previewId\":\"20\",\"target\":{\"kind\":\"inputAttachment\",\"token\":\"" ++ "a" ** 48 ++ "\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"21\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"nothex\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"22\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"0\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}",
+        "{\"generation\":\"1\",\"previewId\":\"23\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"\"},\"index\":0}}",
+    }) |invalid| {
+        try thumbs.invoke(native, commands.media_thumbnail, invalid);
+        try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+    }
 
     // A Task-owned target needs no grant: the Bridge proves the shape and the
     // window, and Product answers for the message. This Task's message has no
     // image attachment, so it is an ordinary missing state rather than an
     // error, and another window cannot ask at all.
-    const sent_payload = "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}";
-    const sent: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = sent_payload },
-        .source = request.source,
-    };
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, sent, output));
-    const sent_foreign: native_sdk.bridge.Invocation = .{ .request = sent.request, .source = .{ .origin = "zero://app", .window_id = 4 } };
-    if (thumbnail.invoke_fn(thumbnail.context, sent_foreign, output)) |_| return error.ForeignWindowThumbnailAllowed else |_| {}
-    for ([_][]const u8{
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"0\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"0\"},\"index\":0}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"\"},\"index\":0}}",
-    }) |invalid| {
-        const rejected: native_sdk.bridge.Invocation = .{
-            .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = invalid },
-            .source = request.source,
-        };
-        if (thumbnail.invoke_fn(thumbnail.context, rejected, output)) |_| return error.InvalidTargetAccepted else |_| {}
-    }
+    try thumbs.invoke(native, commands.media_thumbnail, "{\"generation\":\"1\",\"previewId\":\"30\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}");
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    try Answer.foreign(native, &thumbs, "{\"generation\":\"1\",\"previewId\":\"31\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}");
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
 
     // The viewer tier shares the File Preview grant, chunk reader and release.
     var opened: Capture = .{ .control = control };
     defer opened.deinit();
-    const preview_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"1\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    const preview_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"40\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
     defer std.testing.allocator.free(preview_payload);
     try opened.invoke(native, commands.media_preview, preview_payload);
     try opened.wait(&boundary, 1);
@@ -7830,12 +7898,14 @@ test "attachment media commands bind the draft grant to this connection and wind
     defer response.deinit();
     const image = response.value.object.get("result").?.object.get("image").?.object;
     try std.testing.expectEqualStrings("image/jpeg", image.get("mediaType").?.string);
-    const chunk_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"1\",\"token\":\"{s}\",\"offset\":\"0\",\"securityEpoch\":\"{s}\"}}", .{ image.get("token").?.string, image.get("securityEpoch").?.string });
+    // Within the WebView limits the viewer gets the original itself.
+    try std.testing.expect(image.get("original").? == .null);
+    const chunk_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"40\",\"token\":\"{s}\",\"offset\":\"0\",\"securityEpoch\":\"{s}\"}}", .{ image.get("token").?.string, image.get("securityEpoch").?.string });
     defer std.testing.allocator.free(chunk_payload);
     const reader = native.registry.find(commands.read_preview_image).?;
     const chunk_result = try reader.invoke_fn(reader.context, .{
         .request = .{ .id = "read", .command = commands.read_preview_image, .payload = chunk_payload },
-        .source = request.source,
+        .source = .{ .origin = "zero://app", .window_id = 3 },
     }, output);
     var chunk = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chunk_result, .{});
     defer chunk.deinit();
@@ -7845,13 +7915,16 @@ test "attachment media commands bind the draft grant to this connection and wind
     try std.testing.expectEqualStrings(jpeg, original);
     var released: Capture = .{ .control = control };
     defer released.deinit();
-    try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"1\"}");
+    try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"40\"}");
     try std.testing.expect(!control.hasFilePreviews());
 
     // A consumed grant takes both tiers with it: the draft no longer owns it.
     boundary.attachment_grants.consume(&.{token}, 1, 3);
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, request, output));
-    const retry_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"2\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    const consumed_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"41\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(consumed_payload);
+    try thumbs.invoke(native, commands.media_thumbnail, consumed_payload);
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    const retry_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"42\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
     defer std.testing.allocator.free(retry_payload);
     try opened.invoke(native, commands.media_preview, retry_payload);
     try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"state\":\"missing\"") != null);
@@ -8240,10 +8313,28 @@ test "file preview async response preserves the exact bounded wire shape" {
     try std.testing.expectEqualStrings("image/png", result.get("image").?.object.get("mediaType").?.string);
     try std.testing.expectEqualStrings("", result.get("content").?.string);
     try std.testing.expect(result.get("image").?.object.get("dataBase64") == null);
-    const fixture = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("file_preview_image.fixture"), .{});
-    defer fixture.deinit();
-    try std.testing.expectEqualStrings(fixture.value.object.get("image").?.object.get("token").?.string, result.get("image").?.object.get("token").?.string);
+    const image_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, image.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(image_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_image.fixture"), "\r\n"), image_encoded);
     try std.testing.expect(capture.response.?.len < native_sdk.bridge.max_result_bytes);
+    // An original past the WebView limits is delivered as the Host's fit of
+    // it, and says the original's size.
+    capture.reset();
+    var fitted_descriptor = descriptor;
+    fitted_descriptor.media = .{ .id = 3, .size_bytes = 1024 * 1024, .width = 2880, .height = 2880, .media_type = "image/jpeg", .security_epoch = 1, .original = .{ .width = 6016, .height = 6016 } };
+    Dispatcher.respondFilePreview(responder, "preview-fitted", .ready, "", false, false, fitted_descriptor);
+    var fitted = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer fitted.deinit();
+    const fitted_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, fitted.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(fitted_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_fitted.fixture"), "\r\n"), fitted_encoded);
+    // A thumbnail arrives whole in its answer, in the shape the Renderer
+    // decodes; past the derivation limits it says why it is a file.
+    var thumbnail_output: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("media_thumbnail.fixture"), "\r\n"), try Dispatcher.writeMediaThumbnail(&thumbnail_output, .ready, .{ .bytes = "\x00\x00\x00", .width = 1024, .height = 576, .media_type = "image/jpeg", .security_epoch = 1, .source = .{ .width = 3840, .height = 2160 } }));
+    try std.testing.expectEqualStrings("{\"state\":\"unsupported\",\"reason\":\"image_limit\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .image_limit, null));
+    try std.testing.expectEqualStrings("{\"state\":\"error\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .stale_security, null));
+    try std.testing.expectEqualStrings("{\"state\":\"error\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .ready, null));
     capture.reset();
     Dispatcher.respondFilePreview(responder, "preview-busy", .busy, "must not appear", true, true, descriptor);
     var busy = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});

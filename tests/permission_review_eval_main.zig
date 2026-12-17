@@ -33,5 +33,7 @@ pub fn main(init: std.process.Init) !void {
         .credential = credential,
     });
     defer completion.deinit();
-    try suite.runWithCompletion(init, completion, revision, protocol, model, repeats, null, &observed);
+    // An endpoint configured here carries no model declaration, so the
+    // model keeps its default reasoning.
+    try suite.runWithCompletion(init, .{ .completion = completion, .can_disable_reasoning = false }, revision, protocol, model, repeats, null, &observed);
 }

@@ -16,6 +16,7 @@ import {
   menuFile,
   type FileDescriber,
   type FilePreviewLoader,
+  type FileThumbnailLoader,
 } from "./reply-files.ts";
 
 type Descriptions = ReadonlyMap<string, FileDescriptionResult>;
@@ -33,6 +34,7 @@ export function RunFiles({
   enabled,
   describe,
   load,
+  loadThumbnail,
   onOpen,
 }: {
   taskId: string;
@@ -41,6 +43,7 @@ export function RunFiles({
   enabled: boolean;
   describe?: FileDescriber;
   load?: FilePreviewLoader;
+  loadThumbnail?: FileThumbnailLoader;
   /** Absent while the Workspace cannot be browsed. */
   onOpen?: (displayPath: string, opener: HTMLButtonElement) => void;
 }) {
@@ -196,6 +199,7 @@ export function RunFiles({
         items={images}
         enabled={enabled}
         load={load}
+        loadThumbnail={loadThumbnail}
         describe={describe}
       />
       {load && enabled && (

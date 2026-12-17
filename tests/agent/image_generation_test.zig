@@ -2214,7 +2214,8 @@ test "ViewImage requests the vision budget and only disables reasoning when decl
         var input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
         input.can_disable_reasoning = disable;
         var usage: agent.view_image.Usage = .{};
-        const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &.init(input.transport), &usage);
+        var cancellation: agent.CompletionCancellation = .init(input.transport);
+        const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage);
         try std.testing.expect(outcome == .described);
         try std.testing.expectEqualStrings("A tree", outcome.described.description);
         try std.testing.expect(!outcome.described.truncated);
@@ -2228,7 +2229,8 @@ test "ViewImage clips descriptions at a UTF-8 boundary within 32 KiB" {
     var fixture: VisionBudgetFixture = .{ .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"" ++ prefix ++ "树\"}}]}" };
     const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
     var usage: agent.view_image.Usage = .{};
-    const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &.init(input.transport), &usage);
+    var cancellation: agent.CompletionCancellation = .init(input.transport);
+    const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage);
     try std.testing.expectEqualStrings(prefix, outcome.described.description);
     try std.testing.expect(outcome.described.truncated);
 }
@@ -2250,7 +2252,8 @@ test "ViewImage returns bounded failure facts to the calling model" {
         var fixture: VisionBudgetFixture = .{ .body = case.body, .status = case.status, .failure = case.failure };
         const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
         var usage: agent.view_image.Usage = .{};
-        const outcome = agent.view_image.inspect(allocator, input, "{\"path\":\"a\"}", &.init(input.transport), &usage);
+        var cancellation: agent.CompletionCancellation = .init(input.transport);
+        const outcome = agent.view_image.inspect(allocator, input, "{\"path\":\"a\"}", &cancellation, &usage);
         try std.testing.expectEqualStrings(case.expected, try std.json.Stringify.valueAlloc(allocator, outcome, .{}));
     }
 }
@@ -2263,7 +2266,7 @@ test "ViewImage distinguishes invalid arguments from input size limits" {
         \\{"choices":[{"finish_reason":"stop","message":{"content":"A tree"}}]}
     };
     const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
-    const cancellation = agent.CompletionCancellation.init(input.transport);
+    var cancellation = agent.CompletionCancellation.init(input.transport);
     var usage: agent.view_image.Usage = .{};
     for ([_][]const u8{ "{", "[]", "{}", "{\"path\":3}", "{\"path\":\"\"}", "{\"path\":\"a\",\"other\":0}", "{\"path\":\"a\",\"path\":\"b\"}", "{\"path\":\"a\",\"question\":false}" }) |raw|
         try std.testing.expectEqual(agent.view_image.Failure.invalid_arguments, agent.view_image.inspect(a, input, raw, &cancellation, &usage).failed);

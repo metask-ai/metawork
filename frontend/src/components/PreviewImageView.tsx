@@ -6,6 +6,9 @@ export interface PreviewImageResource {
   id: string;
   width: number;
   height: number;
+  /** The original's size when this is the Host's fit of an original past the
+   * WebView limits, and so not the original itself. */
+  readonly original?: { width: number; height: number } | null;
   readonly src: string;
   valid: () => boolean;
   subscribe: (listener: () => void) => () => void;

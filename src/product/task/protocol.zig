@@ -161,9 +161,10 @@ pub const TaskFacts = struct {
     workspace_catalog: WorkspaceCatalog,
     /// What a deletion waits on outside Task.
     removal: RemovalFacts = .{},
-    /// A permission review of this Task is in Control's job pool: a retired
-    /// credential it may borrow is not released.
-    permission_review_pending: bool = false,
+    /// A permission review or an automatic title of this Task is in one of
+    /// Control's job lanes: a retired credential it may carry is not
+    /// released.
+    auxiliary_call_pending: bool = false,
     /// An Automatic Task's first catalog, in Control's initial-catalog pass.
     initial_catalog: ?InitialCatalogFacts = null,
 };

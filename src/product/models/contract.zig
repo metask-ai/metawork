@@ -500,6 +500,11 @@ pub const Target = struct {
     protocol: Protocol,
     model: []const u8,
     base_url: []const u8,
+
+    /// What the route states about its own model's execution.
+    pub fn declared(self: Target) ModelFacts {
+        return declaredFacts(self.model_declarations, self.model);
+    }
 };
 
 pub const ConfigInput = struct {

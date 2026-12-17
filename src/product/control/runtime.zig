@@ -33,6 +33,7 @@ const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
 const permission_job = @import("permission_job.zig");
+const title_job = @import("title_job.zig");
 const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
@@ -970,6 +971,8 @@ pub const Configuration = struct {
     checkpoint_store: CheckpointStoreConfiguration = .{},
     file_change_store: FileChangeStoreConfiguration = .{},
     attachment_store: ?*product_attachment.FileStore = null,
+    /// The platform image decoder. Attachment staging and File Preview's
+    /// derived previews both decode with it, on their own workers.
     attachment_images: product_attachment.ImagePreparation = .{},
     attachment_archive_tool: ?AttachmentArchiveTool = null,
     schedule_notifier: ScheduleNotifier = .{},
@@ -1653,6 +1656,9 @@ pub const FilePreviewMedia = struct {
     height: u32 = 0,
     media_type: []const u8,
     security_epoch: u64,
+    /// The original's upright size when this image is the Host's fit of an
+    /// original past the WebView limits; null when it is the original.
+    original: ?@import("metawork_image_pixels").Size = null,
 };
 pub const FileDescription = file_preview.Description;
 
@@ -1668,6 +1674,8 @@ pub const FilePreviewResult = struct {
     description: ?FileDescription = null,
     entries: []const DirectoryEntry = &.{},
     media: ?FilePreviewMedia = null,
+    /// Of a thumbnail request that is ready, and only of that.
+    thumbnail: ?MediaThumbnail = null,
     completion_id: u64,
     state: FilePreviewState,
     content: []const u8,
@@ -1683,14 +1691,17 @@ pub const FilePreviewSink = struct {
 pub const MediaKind = media_source.Kind;
 pub const MediaTier = media_source.Tier;
 
-/// Callback-scoped derived pixels for one chip. The bytes are borrowed from the
-/// owning aggregate and must not be retained after the caller's response.
+/// Callback-scoped derived pixels for one thumbnail. The bytes are borrowed
+/// from their owner and must not be retained after the caller's response.
 pub const MediaThumbnail = struct {
     bytes: []const u8,
     width: u32,
     height: u32,
     media_type: []const u8,
     security_epoch: u64,
+    /// The original's upright size. An attachment's chip derivative does not
+    /// record it.
+    source: ?@import("metawork_image_pixels").Size = null,
 };
 
 pub const MediaThumbnailResult = union(enum) {
@@ -1989,7 +2000,8 @@ pub const Runtime = struct {
     file_effects: ?control_ports.FileEffects = null,
     file_save: ?control_ports.FileSave = null,
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
-    permission_jobs: [permission_job.capacity]?*permission_job.Job = @splat(null),
+    permission_jobs: permission_job.Jobs = .{},
+    automatic_title_jobs: title_job.Jobs = .{},
     mcp: ?mcp_runtime.Runtime = null,
 
     pub fn init(
@@ -2162,10 +2174,11 @@ pub const Runtime = struct {
             attachment_lane.finishShutdown(&attachments);
             attachment_lane.deinit();
         };
+        // The one platform decoder attachments decode with derives previews too.
         const preview_lane = try file_preview.Lane.create(io, allocator, .{
             .context = configuration.change_notifier.context,
             .wake_fn = configuration.change_notifier.wake,
-        }, filePreviewExecutor(preview_executor));
+        }, filePreviewExecutor(preview_executor), configuration.attachment_images);
         var preview_lane_owned = true;
         errdefer if (preview_lane_owned) {
             preview_lane.stopAdmission();
@@ -2386,6 +2399,7 @@ pub const Runtime = struct {
     pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
     pub const beginFilePreview = control_files.beginFilePreview;
     pub const beginFileDescription = control_files.beginFileDescription;
+    pub const beginFileThumbnail = control_files.beginFileThumbnail;
     pub const beginDirectory = control_files.beginDirectory;
     const queueFilePreview = control_files.queueFilePreview;
     const attachmentReferenceCurrent = control_files.attachmentReferenceCurrent;
@@ -4585,7 +4599,9 @@ pub const Runtime = struct {
         self.syncLifecycle();
         const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse
             return error.UnknownTask;
-        return commandRunId(try task_driver.driveCommand(self, task_id, binding_epoch, &input));
+        const result = try task_driver.driveCommand(self, task_id, binding_epoch, &input);
+        self.syncAutomaticTitleJobs();
+        return commandRunId(result);
     }
 
     /// What an explicit Run command reports: the Run, or why there is none.
@@ -5526,6 +5542,7 @@ pub const Runtime = struct {
         };
         // Claimed and registered: launched now that Schedule's call has
         // returned.
+        defer self.syncAutomaticTitleJobs();
         return schedule_bridge.launchPendingOccurrence(self, &authority);
     }
 
@@ -5693,30 +5710,26 @@ pub const Runtime = struct {
             self.history_writer.commitProjection();
             self.bumpRevision();
         };
-        for (&self.permission_jobs) |*slot| {
-            const job = slot.* orelse continue;
-            if (!self.permissionReviewAuthorized(job.prepared.identity)) job.cancel();
-            if (!job.done.load(.acquire)) continue;
-            job.thread.?.join();
-            job.thread = null;
+        for (self.permission_jobs.jobs) |entry| if (entry) |job|
+            if (!self.permissionReviewAuthorized(job.work.prepared.identity)) job.cancel();
+        while (self.permission_jobs.reap()) |job| {
+            defer permission_job.Jobs.destroy(job);
             // The watchdog also requests cancellation. Preserve its typed
             // failure (notably timeout), but never accept a cancelled vote.
-            if (self.permissionReviewAuthorized(job.prepared.identity) and
-                (!job.cancellation.isRequested() or job.outcome == .failure))
+            if (self.permissionReviewAuthorized(job.work.prepared.identity) and
+                (!job.cancellation.isRequested() or job.work.outcome == .failure))
             {
                 // A credential may have become known while the review ran.
-                switch (job.outcome) {
+                switch (job.work.outcome) {
                     .suggestion => |*suggestion| _ = self.redactWithKnownCredentialsNoFail(suggestion.reason.bytes[0..suggestion.reason.len]),
                     .failure => {},
                 }
-                _ = self.task_runtime.acceptPermissionReview(job.prepared.identity, job.outcome, .{
+                _ = self.task_runtime.acceptPermissionReview(job.work.prepared.identity, job.work.outcome, .{
                     .context = self,
                     .commit_fn = commitPermissionReviewCandidate,
                     .text = self.taskRuntimeTextProjection(),
                 });
-            } else self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
-            job.deinit();
-            slot.* = null;
+            } else self.task_runtime.cancelPreparedPermissionReview(&job.work.prepared);
             self.bumpRevision();
         }
         if (self.shutting_down) return;
@@ -5726,20 +5739,14 @@ pub const Runtime = struct {
                 .clock = .awake,
             });
             var prepared = self.task_runtime.prepareNextPermissionReview(self.taskRuntimeTextProjection()) orelse break;
-            var vacant: ?*?*permission_job.Job = null;
-            for (&self.permission_jobs) |*slot| if (slot.* == null) {
-                vacant = slot;
-                break;
-            };
-            if (vacant == null or
-                !self.permissionReviewAuthorized(prepared.identity))
-            {
-                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = if (vacant == null) .capacity else .state_changed });
+            const full = self.permission_jobs.full();
+            if (full or !self.permissionReviewAuthorized(prepared.identity)) {
+                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = if (full) .capacity else .state_changed });
                 prepared.deinit();
                 self.bumpRevision();
                 continue;
             }
-            self.startPermissionReview(prepared, deadline, vacant.?) catch |err| {
+            self.startPermissionReview(prepared, deadline) catch |err| {
                 _ = self.task_runtime.failPermissionReviewPreparation(prepared.identity, permissionReviewPreparationFailure(err));
                 self.bumpRevision();
             };
@@ -5757,7 +5764,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp, slot: *?*permission_job.Job) !void {
+    fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp) !void {
         var prepared = value;
         errdefer prepared.deinit();
         for ([_][]const u8{ prepared.input.user_intent, prepared.input.context, prepared.input.request.tool_name, prepared.input.request.working_directory }) |field|
@@ -5791,17 +5798,31 @@ pub const Runtime = struct {
             prepared.input.user_history_json = history_json.buffered();
         }
         const config = prepared.execution.input();
-        const owner = try self.completion_factory.create(self.allocator, .{
+        const owner = try self.auxiliaryCompletion(config);
+        errdefer owner.deinit();
+        _ = try self.permission_jobs.start(self.allocator, .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .prepared = prepared,
+            .arguments = arguments,
+            .owner = owner,
+            .can_disable_reasoning = config.target.declared().can_disable_reasoning,
+            .deadline = deadline,
+        }, owner.newCancellation(), self.auxiliaryWake());
+        self.bumpRevision();
+    }
+
+    /// The Completion an auxiliary call of a Task goes to: the model and the
+    /// credential its caller froze on the Task's execution.
+    fn auxiliaryCompletion(self: *Runtime, config: models_contract.ConfigInput) !*lifecycle.Completion {
+        return self.completion_factory.create(self.allocator, .{
             .target = .{ .provider_id = config.target.provider_id, .protocol = agent_protocol.toAgent(config.target.protocol), .base_url = config.target.base_url, .model = config.target.model },
             .credential = config.api_key,
         });
-        errdefer owner.deinit();
-        const job = try self.allocator.create(permission_job.Job);
-        errdefer self.allocator.destroy(job);
-        job.* = .{ .allocator = self.allocator, .io = self.io, .prepared = prepared, .arguments = arguments, .owner = owner, .cancellation = owner.newCancellation(), .deadline = deadline, .notify_context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
-        try job.start();
-        slot.* = job;
-        self.bumpRevision();
+    }
+
+    fn auxiliaryWake(self: *Runtime) lifecycle.auxiliary.Wake {
+        return .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake };
     }
 
     fn scrubPermissionArguments(self: *Runtime, value: *std.json.Value) !void {
@@ -5847,12 +5868,55 @@ pub const Runtime = struct {
     }
 
     fn shutdownPermissionReviews(self: *Runtime) void {
-        for (self.permission_jobs) |entry| if (entry) |job| job.cancel();
-        for (&self.permission_jobs) |*slot| if (slot.*) |job| {
-            self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
-            job.deinit();
-            slot.* = null;
-        };
+        for (self.permission_jobs.jobs) |entry| if (entry) |job| job.cancel();
+        while (self.permission_jobs.stop()) |job| {
+            self.task_runtime.cancelPreparedPermissionReview(&job.work.prepared);
+            permission_job.Jobs.destroy(job);
+        }
+    }
+
+    /// Requests the automatic titles admitted first Runs ask for, and
+    /// settles the ones that are done or no longer wanted. Each runs beside
+    /// its Run as an auxiliary call of its own, holding nothing of the Task's.
+    pub fn syncAutomaticTitleJobs(self: *Runtime) void {
+        for (self.automatic_title_jobs.jobs) |entry| if (entry) |job|
+            if (self.shutting_down or !self.task_runtime.automaticTitleCurrent(job.work.prepared.identity)) job.cancel();
+        while (self.automatic_title_jobs.reap()) |job| {
+            defer title_job.Jobs.destroy(job);
+            // A request no longer wanted, or out of time, leaves the
+            // provisional title; Task checks a taken answer again.
+            if (job.cancellation.isRequested())
+                self.task_runtime.abandonAutomaticTitle(job.work.prepared.identity)
+            else
+                self.task_runtime.acceptAutomaticTitle(job.work.prepared.identity, &job.work.generated);
+        }
+        if (self.shutting_down) return;
+        while (!self.automatic_title_jobs.full()) {
+            const prepared = self.task_runtime.prepareNextAutomaticTitle() orelse break;
+            const identity = prepared.identity;
+            self.startAutomaticTitle(prepared) catch self.task_runtime.abandonAutomaticTitle(identity);
+        }
+    }
+
+    fn startAutomaticTitle(self: *Runtime, value: product_task.PreparedAutomaticTitle) !void {
+        var prepared = value;
+        errdefer prepared.deinit();
+        const config = prepared.route();
+        const owner = try self.auxiliaryCompletion(config);
+        errdefer owner.deinit();
+        _ = try self.automatic_title_jobs.start(self.allocator, .{
+            .io = self.io,
+            .prepared = prepared,
+            .owner = owner,
+            .can_disable_reasoning = config.target.declared().can_disable_reasoning,
+        }, owner.newCancellation(), self.auxiliaryWake());
+    }
+
+    fn shutdownAutomaticTitleJobs(self: *Runtime) void {
+        while (self.automatic_title_jobs.stop()) |job| {
+            self.task_runtime.abandonAutomaticTitle(job.work.prepared.identity);
+            title_job.Jobs.destroy(job);
+        }
     }
 
     pub fn checkpointStoreHealth(self: *const Runtime) checkpoint_store.Health {
@@ -6985,6 +7049,7 @@ pub const Runtime = struct {
     pub fn shutdownExecutor(self: *Runtime) void {
         self.beginShutdown();
         self.shutdownPermissionReviews();
+        self.shutdownAutomaticTitleJobs();
         self.shutdownAttachmentStagingExecutor();
         self.shutdownFilePreviewExecutor();
         self.shutdownFileChangeExecutor();
@@ -7998,10 +8063,6 @@ pub const Runtime = struct {
                     .notify_fn = self.change_notifier.wake,
                 },
                 .run_trace = self.run_trace,
-                .completion_factory = .{
-                    .context = self.completion_factory.context,
-                    .create_fn = self.completion_factory.create_fn,
-                },
                 .checkpoint = .{
                     .allocator = self.allocator,
                     .io = self.io,
@@ -9284,11 +9345,14 @@ pub const Runtime = struct {
         task_driver.driveRetirements(self);
     }
 
-    /// A permission review of the Task is in the job pool: what it borrows
-    /// stays held.
-    pub fn taskPermissionReviewPending(self: *const Runtime, task_id: u64) bool {
-        for (self.permission_jobs) |entry| if (entry) |job| {
-            if (job.prepared.identity.task_id == task_id) return true;
+    /// A permission review or an automatic title of the Task is in its job
+    /// lane: what it borrows stays held.
+    pub fn taskAuxiliaryCallPending(self: *const Runtime, task_id: u64) bool {
+        for (self.permission_jobs.jobs) |entry| if (entry) |job| {
+            if (job.work.prepared.identity.task_id == task_id) return true;
+        };
+        for (self.automatic_title_jobs.jobs) |entry| if (entry) |job| {
+            if (job.work.prepared.identity.task_id == task_id) return true;
         };
         return false;
     }
@@ -21702,12 +21766,20 @@ const PreviewTestCapture = struct {
     state: FilePreviewState = .failed,
     image: ?FilePreviewMedia = null,
     description: ?FileDescription = null,
+    /// A thumbnail's facts; its bytes are only lent for the callback.
+    thumbnail: ?MediaThumbnail = null,
+    thumbnail_jpeg: bool = false,
     fn receive(context: *anyopaque, result: FilePreviewResult) void {
         const self: *@This() = @ptrCast(@alignCast(context));
         self.calls += 1;
         self.state = result.state;
         self.image = result.media;
         self.description = result.description;
+        self.thumbnail = result.thumbnail;
+        if (result.thumbnail) |value| {
+            self.thumbnail_jpeg = std.mem.startsWith(u8, value.bytes, "\xff\xd8\xff");
+            self.thumbnail.?.bytes = &.{};
+        }
         std.debug.assert(result.content.len == 0);
     }
     fn sink(self: *@This()) FilePreviewSink {
@@ -21956,6 +22028,66 @@ test "file preview scans all original bytes including a credential across the sc
     try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
     try std.testing.expect(capture.image == null);
     try std.testing.expect(!control.hasFilePreviews());
+}
+
+test "file preview derives a thumbnail and fits an original past the limits, scanning only what it delivers" {
+    // A 6016 by 6016 JPEG whose container trailer holds a known credential.
+    // The derived images are new pixels without that trailer, so they are
+    // shown; the original itself would be refused.
+    const Decoder = struct {
+        fn decode(_: ?*anyopaque, _: []const u8, buffer: []u8, max_pixels: usize) anyerror!@import("metawork_image_pixels").Size {
+            const size = (@import("metawork_image_pixels").Size{ .width = 6016, .height = 6016 }).fit(max_pixels);
+            @memset(buffer[0..@intCast(size.pixels() * 4)], 0xff);
+            return size;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9".*;
+    std.mem.writeInt(u16, jpeg[7..9], 6016, .big);
+    std.mem.writeInt(u16, jpeg[9..11], 6016, .big);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &jpeg ++ "trailer SECRET-KEY" });
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try initTestRuntimeWithLimits(control, testLimits(), .{ .attachment_images = .{ .decode_fn = Decoder.decode } });
+    defer control.deinit();
+    try bindTestImageWorkspace(control, root);
+
+    var thumbnail: PreviewTestCapture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileThumbnail(81, testReference(7, "file-3-1-1-1")));
+    try thumbnail.wait(control);
+    try std.testing.expectEqual(FilePreviewState.ready, thumbnail.state);
+    const reduced = thumbnail.thumbnail.?;
+    try std.testing.expectEqual(@as(u32, 1024), reduced.width);
+    try std.testing.expectEqual(@as(u32, 1024), reduced.height);
+    try std.testing.expectEqualStrings("image/jpeg", reduced.media_type);
+    try std.testing.expect(thumbnail.thumbnail_jpeg);
+    try std.testing.expectEqual(@as(u32, 6016), reduced.source.?.width);
+    // A thumbnail holds nothing once it is answered.
+    try std.testing.expect(!control.hasFilePreviews());
+
+    var viewer: PreviewTestCapture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(82, testReference(7, "file-3-1-1-1")));
+    try viewer.wait(control);
+    try std.testing.expectEqual(FilePreviewState.ready, viewer.state);
+    const fit = viewer.image.?;
+    try std.testing.expectEqual(@as(u32, 2880), fit.width);
+    try std.testing.expectEqual(@as(u32, 2880), fit.height);
+    try std.testing.expectEqual(@as(u32, 6016), fit.original.?.width);
+    try std.testing.expectEqualStrings("image/jpeg", fit.media_type);
+    const first = try control.readFilePreviewMedia(fit.id, 0);
+    try std.testing.expect(std.mem.startsWith(u8, first, "\xff\xd8\xff"));
+    try std.testing.expect(control.releaseFilePreview(fit.id));
+
+    // Text has no thumbnail.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "now it is text" });
+    var text: PreviewTestCapture = .{};
+    _ = control.beginFileThumbnail(83, testReference(7, "file-3-1-1-1"));
+    try text.wait(control);
+    try std.testing.expectEqual(FilePreviewState.unsupported, text.state);
+    try std.testing.expect(text.thumbnail == null);
 }
 
 test "file preview immutable original transfer is sequential and revoked by security epoch" {
@@ -22425,10 +22557,10 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
             count.* += 1;
             return product_attachment.testing.decode(null, bytes, buffer, budget);
         }
-        fn render(context: *anyopaque, work: *product_attachment.image.Work) product_attachment.Error!void {
+        fn render(context: *anyopaque, work: *product_attachment.image.Work, decoder: product_attachment.ImagePreparation) product_attachment.Error!void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.renders += 1;
-            return self.worker.render_fn(self.worker.context, work);
+            return self.worker.render_fn(self.worker.context, work, decoder);
         }
     };
     var tmp = std.testing.tmpDir(.{});

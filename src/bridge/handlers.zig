@@ -820,7 +820,26 @@ fn mediaTargetIndex(object: std.json.ObjectMap) !u32 {
     return @intCast(value);
 }
 
-pub const MediaThumbnailRequest = struct { generation: []const u8, target: MediaTarget };
+/// What a thumbnail may be asked of: a Workspace file, by any of its
+/// identities, or a registered attachment. Each keeps its exact shape.
+pub const ThumbnailTarget = union(enum) {
+    file: product_control.FileTarget,
+    media: MediaTarget,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        const value = try std.json.innerParse(std.json.Value, allocator, source, options);
+        const object = switch (value) {
+            .object => |fields| fields,
+            else => return error.UnexpectedToken,
+        };
+        const kind = try targetText(object, "kind");
+        for ([_][]const u8{ "reference", "output", "workspace" }) |file_kind| {
+            if (std.mem.eql(u8, kind, file_kind)) return .{ .file = (try FileTarget.fromValue(value)).value };
+        }
+        return .{ .media = try MediaTarget.fromValue(value) };
+    }
+};
+pub const MediaThumbnailRequest = struct { generation: []const u8, previewId: []const u8, target: ThumbnailTarget };
 pub const MediaPreviewRequest = struct { generation: []const u8, previewId: []const u8, target: MediaTarget };
 pub const FilePreviewChunkRequest = struct { generation: []const u8, previewId: []const u8, token: []const u8, offset: []const u8, securityEpoch: []const u8 };
 pub const RunProcessRequest = struct {
@@ -1569,23 +1588,24 @@ test "workspace directory payloads require a Task identity" {
 
 test "media payloads require one exact registered target" {
     const token = "a" ** 48;
-    const thumbnail_payload = "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ token ++ "\"}}";
+    const thumbnail_payload = "{\"generation\":\"1\",\"previewId\":\"3\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ token ++ "\"}}";
     const preview_payload = "{\"generation\":\"1\",\"previewId\":\"4\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ token ++ "\"}}";
     var thumbnail = try parsePayload(MediaThumbnailRequest, thumbnail_payload);
     defer thumbnail.deinit();
-    try std.testing.expectEqualStrings(token, thumbnail.value.target.draft_attachment.token);
-    try std.testing.expect(thumbnail.value.target.product() == null);
+    try std.testing.expectEqualStrings("3", thumbnail.value.previewId);
+    try std.testing.expectEqualStrings(token, thumbnail.value.target.media.draft_attachment.token);
+    try std.testing.expect(thumbnail.value.target.media.product() == null);
     var preview = try parsePayload(MediaPreviewRequest, preview_payload);
     defer preview.deinit();
     try std.testing.expectEqualStrings("4", preview.value.previewId);
-    // No previewId on the thumbnail tier, no extra or substitute target
-    // field, and no flat token outside the target.
+    // A thumbnail is asked with its own preview id, like any other read; no
+    // extra or substitute target field, and no flat token outside the target.
     for ([_][]const u8{
-        "{\"generation\":\"1\",\"previewId\":\"4\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\"}}",
-        "{\"generation\":\"1\",\"token\":\"aaa\"}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\",\"taskId\":\"3\"}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\"}}",
-        "{\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\"}}",
+        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"3\",\"token\":\"aaa\"}",
+        "{\"generation\":\"1\",\"previewId\":\"3\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\",\"taskId\":\"3\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"3\",\"target\":{\"kind\":\"draftAttachment\"}}",
+        "{\"previewId\":\"3\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"aaa\"}}",
     }) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaThumbnailRequest, payload));
     try std.testing.expectError(error.InvalidBridgePayload, parsePayload(
         MediaPreviewRequest,
@@ -1594,9 +1614,9 @@ test "media payloads require one exact registered target" {
 }
 
 test "a Task-owned attachment media target carries exactly its own message identity" {
-    const prefix = "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":";
+    const prefix = "{\"generation\":\"1\",\"previewId\":\"4\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":";
     var run = try parsePayload(
-        MediaThumbnailRequest,
+        MediaPreviewRequest,
         prefix ++ "\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"9\"},\"index\":2}}",
     );
     defer run.deinit();
@@ -1605,7 +1625,7 @@ test "a Task-owned attachment media target carries exactly its own message ident
     try std.testing.expectEqual(@as(u64, 9), run_target.message.run);
     try std.testing.expectEqual(@as(u32, 2), run_target.index);
     var accepted = try parsePayload(
-        MediaThumbnailRequest,
+        MediaPreviewRequest,
         prefix ++ "\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"op-7\"},\"index\":0}}",
     );
     defer accepted.deinit();
@@ -1633,11 +1653,35 @@ test "a Task-owned attachment media target carries exactly its own message ident
         "\"3\",\"message\":{\"kind\":\"submission\",\"runId\":\"9\"},\"index\":2}}",
         "\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"\"},\"index\":2}}",
         "\"3\",\"message\":{\"kind\":\"task\",\"runId\":\"9\"},\"index\":2}}",
-    }) |rest| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaThumbnailRequest, prefix ++ rest));
+    }) |rest| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaPreviewRequest, prefix ++ rest));
     try std.testing.expectError(error.InvalidBridgePayload, parsePayload(
-        MediaThumbnailRequest,
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"taskAttachment\",\"taskId\":\"3\"," ++ message ++ ",\"index\":2}}",
+        MediaPreviewRequest,
+        "{\"generation\":\"1\",\"previewId\":\"4\",\"target\":{\"kind\":\"taskAttachment\",\"taskId\":\"3\"," ++ message ++ ",\"index\":2}}",
     ));
+}
+
+test "a thumbnail target is a Workspace file or a registered attachment, each in its exact shape" {
+    const prefix = "{\"generation\":\"1\",\"previewId\":\"5\",\"target\":";
+    var output = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"4\",\"outputId\":\"" ++ "0a" ** 16 ++ "\"}}");
+    defer output.deinit();
+    try std.testing.expectEqual(@as(u64, 4), output.value.target.file.output.run_id);
+    var workspace = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"wallpapers/a.png\"}}");
+    defer workspace.deinit();
+    try std.testing.expectEqualStrings("wallpapers/a.png", workspace.value.target.file.workspace.path);
+    var reference = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"4\",\"fileReferenceId\":\"file-3-4-1-1\"}}");
+    defer reference.deinit();
+    try std.testing.expectEqualStrings("file-3-4-1-1", reference.value.target.file.reference.id);
+    var message = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"9\"},\"index\":1}}");
+    defer message.deinit();
+    try std.testing.expectEqual(@as(u32, 1), message.value.target.media.message_attachment.index);
+    // A file kind takes a file's fields only, and an unknown kind is neither.
+    inline for (.{
+        "{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"4\",\"outputId\":\"" ++ "0a" ** 16 ++ "\",\"token\":\"aa\"}}",
+        "{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"../a.png\",\"index\":0}}",
+        "{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"4\"}}",
+        "{\"kind\":\"file\",\"path\":\"a.png\"}}",
+        "{\"kind\":\"output\"}}",
+    }) |rest| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaThumbnailRequest, prefix ++ rest));
 }
 
 test "file change diff payload requires exact Task Run and change identity" {

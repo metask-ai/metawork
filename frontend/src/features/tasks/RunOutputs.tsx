@@ -33,6 +33,7 @@ import {
   menuFile,
   type FileDescriber,
   type FilePreviewLoader,
+  type FileThumbnailLoader,
 } from "./reply-files.ts";
 import { ReplyImage } from "./ReplyImage.tsx";
 import { ReplyVideo } from "./ReplyVideo.tsx";
@@ -137,6 +138,7 @@ export function RunOutputs({
   onPreview,
   describe,
   loadPreview,
+  loadThumbnail,
   filter,
   onFilterChange,
   searchInHeader = false,
@@ -149,6 +151,8 @@ export function RunOutputs({
   /** Asks the Host what each file holds now before enabling its row. */
   describe?: FileDescriber;
   loadPreview?: FilePreviewLoader;
+  /** The Host's reduced image each image row shows. */
+  loadThumbnail?: FileThumbnailLoader;
   filter?: OutputFilter;
   onFilterChange?: (value: OutputFilter) => void;
   searchInHeader?: boolean;
@@ -299,6 +303,7 @@ export function RunOutputs({
                           openable={!!output.open}
                           enabled
                           load={loadPreview}
+                          loadThumbnail={loadThumbnail}
                           describe={describe}
                           thumbnail
                           onOpen={open}

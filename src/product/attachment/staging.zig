@@ -135,6 +135,10 @@ const Job = struct {
     targets: []attachment.store.File = &.{},
     image_index: usize = 0,
     image: ?attachment.image.Work = null,
+    /// The platform decoder the `.rendered` phase decodes `image` with.
+    decoder: attachment.ImagePreparation = .{},
+    /// A failure in the `.rendered` phase came from decoding, not rendering.
+    decoding: bool = false,
     /// A copy of the batch's open destination handle, for `.written` only.
     /// The batch owns closing it; a job never does.
     writer: ?attachment.store.Writer = null,
@@ -147,7 +151,7 @@ const Job = struct {
         self.perform() catch |err| {
             if (err != error.Cancelled) {
                 self.rejection = reject(err);
-                self.failure = .{ .stage = phaseStage(self.phase), .err = self.cause orelse err, .path = self.sourcePath() };
+                self.failure = .{ .stage = if (self.decoding) .decode else phaseStage(self.phase), .err = self.cause orelse err, .path = self.sourcePath() };
             }
         };
         // The completion boundary proves no worker uses these handles/buffers.
@@ -238,7 +242,14 @@ const Job = struct {
                     if (self.image != null) break;
                 }
             },
-            .rendered => try self.image.?.render(self.lane.allocator),
+            .rendered => {
+                const work = &self.image.?;
+                self.decoding = true;
+                try work.decode(self.lane.allocator, self.decoder);
+                self.decoding = false;
+                try self.check();
+                try work.render(self.lane.allocator);
+            },
         }
         try self.check();
     }
@@ -442,7 +453,7 @@ pub const Lane = struct {
                 self.operation = op;
                 transferred = true;
                 // A fast worker may already have published the next completion.
-                // Its wake owns the next decode, even with a synchronous executor.
+                // Its wake owns the next image, even with a synchronous executor.
                 return;
             }
             var descriptors: [attachment.max_files_per_message]attachment.Descriptor = undefined;
@@ -468,7 +479,9 @@ pub const Lane = struct {
             job.image_index += 1;
             job.phase = .inspected;
         } else {
-            try work.decode(self.allocator, runtime.images);
+            // The worker decodes as well as renders: the platform decoder
+            // takes any thread, and the loop stays free of it.
+            job.decoder = runtime.images;
             job.phase = .rendered;
         }
         try self.enqueue(job);
@@ -479,17 +492,18 @@ pub const Lane = struct {
         return .{ .context = self, .render_fn = renderSync };
     }
 
-    fn renderSync(context: *anyopaque, work: *attachment.image.Work) attachment.Error!void {
+    fn renderSync(context: *anyopaque, work: *attachment.image.Work, decoder: attachment.ImagePreparation) attachment.Error!void {
         const lane: *Lane = @ptrCast(@alignCast(context));
         const Render = struct {
             lane: *Lane,
             work: *attachment.image.Work,
+            decoder: attachment.ImagePreparation,
             done: std.Io.Event = .unset,
             result: attachment.Error!void = error.StagingCapacity,
 
             fn execute(raw: *anyopaque) void {
                 const job: *@This() = @ptrCast(@alignCast(raw));
-                job.result = job.work.render(job.lane.allocator) catch error.UnsupportedType;
+                job.result = job.work.prepare(job.lane.allocator, job.decoder) catch error.UnsupportedType;
                 job.done.set(job.lane.io);
             }
             fn cancelQueued(raw: *anyopaque) void {
@@ -497,7 +511,7 @@ pub const Lane = struct {
                 job.done.set(job.lane.io);
             }
         };
-        var job: Render = .{ .lane = lane, .work = work };
+        var job: Render = .{ .lane = lane, .work = work, .decoder = decoder };
         lane.executor.enqueue(.{ .identity = &job, .context = &job, .execute_fn = Render.execute, .cancel_fn = Render.cancelQueued }) catch return error.StagingCapacity;
         job.done.waitUncancelable(lane.io);
         return job.result;
@@ -813,7 +827,7 @@ test "path probe reserves before copy and cancellation joins the writer" {
     try std.testing.expect(runtime.release(ready[0].id));
 }
 
-test "one main-loop decode per image and turn; lane preserves original bytes and bounds transcoded pixels" {
+test "one worker decode per image and turn; lane preserves original bytes and bounds transcoded pixels" {
     const Harness = struct {
         main: std.Thread.Id,
         turn: usize = 0,
@@ -832,12 +846,11 @@ test "one main-loop decode per image and turn; lane preserves original bytes and
         fn execute(self: *@This(), item: ExecutorJob) void {
             std.debug.assert(std.Thread.getCurrentId() != self.main);
             const job: *Job = @ptrCast(@alignCast(item.context));
-            if (job.phase == .rendered and !job.image.?.passthrough) {
-                std.debug.assert(job.image.?.original.len == 0);
-            }
             item.execute_fn(item.context);
             if (job.phase == .rendered) {
                 const work = job.image.?;
+                // The worker decoded: a transcoded original is gone already.
+                std.debug.assert(work.passthrough or work.original.len == 0);
                 std.debug.assert(work.buffer.len == 0 and work.thumbnail.bytes.len != 0);
                 std.debug.assert(work.model.len > 0 and work.model.len <= attachment.max_image_preview_bytes);
                 if (!work.passthrough) {
@@ -849,7 +862,7 @@ test "one main-loop decode per image and turn; lane preserves original bytes and
         }
         fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, budget: usize) anyerror!@import("metawork_image_pixels").Size {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            try std.testing.expectEqual(self.main, std.Thread.getCurrentId());
+            try std.testing.expect(self.main != std.Thread.getCurrentId());
             try self.decode_turns.append(std.testing.allocator, self.turn);
             if (std.mem.eql(u8, bytes, attachment.testing.webp)) {
                 try std.testing.expectEqual(@as(usize, 6), budget);

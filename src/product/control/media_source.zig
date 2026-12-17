@@ -77,7 +77,8 @@ pub const Sources = struct {
 pub const Tier = enum {
     /// Many at once, each tiny, loaded by viewport. Derived pixels only.
     thumbnail,
-    /// One at a time, the original, on the existing bounded-read slot model.
+    /// One at a time on the bounded-read slot model: the original, or the
+    /// File Preview lane's fit of one past the WebView limits.
     viewer,
 };
 
@@ -85,8 +86,9 @@ pub const Tier = enum {
 /// onto the File Preview states the Renderer already knows.
 pub const Availability = enum { missing, restricted, unsupported };
 
-/// The derived image is PNG because the Application image capability only
-/// encodes PNG; a tier must not promise a media type the encoder cannot make.
+/// An attachment chip's derivative is PNG: staging encodes it losslessly at
+/// its small size, and the chip spec stays as it was when Workspace files
+/// gained their own reduced spec.
 pub const thumbnail_media_type = "image/png";
 
 /// What each tier is allowed to do. These are the facts the two tiers differ

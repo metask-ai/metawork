@@ -1385,6 +1385,7 @@ function AppContent() {
                   key={JSON.stringify([panelTask.id, snapshot.securityEpoch])}
                   outputs={outputList}
                   loadPreview={run.loadFilePreview}
+                  loadThumbnail={run.loadFileThumbnail}
                   taskId={panelTask.id}
                   disabled={bridgeUnavailable}
                   onPreview={
