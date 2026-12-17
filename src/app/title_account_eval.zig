@@ -93,6 +93,8 @@ const Host = struct {
             .availability = history.availability,
             .error_code = history.error_code,
             .latest_day = if (history.days.len > 0) history.days[history.days.len - 1] else null,
+            // A run that crosses midnight needs the day before as well.
+            .recent_days = history.days[history.days.len -| 3..],
             .attribution = "whole-account recorded cost; concurrent usage and delayed billing may affect the delta",
         });
     }
@@ -297,7 +299,8 @@ const Host = struct {
         }
         const count = models.count;
         if (count == 0) return error.InvalidEvaluationConfiguration;
-        const planned = evaluation.plan(models.routes[0..count], self.revision);
+        const only_p1_b = std.mem.eql(u8, self.init.environ_map.get("METAWORK_TITLE_EVAL_ONLY") orelse "", "P1-B");
+        const planned = evaluation.plan(models.routes[0..count], self.revision, only_p1_b);
         try line(self.init.io, planned);
         if (planned.total_calls > evaluation.max_calls) return error.PlannedCallsOverLimit;
 
@@ -313,6 +316,7 @@ const Host = struct {
             .emit_context = self,
             .emit_fn = emit,
             .note_fn = note,
+            .only_p1_b = only_p1_b,
         };
         try evaluation.runMatrix(&samples, .{ .context = &models, .models = models.routes[0..count], .fresh_fn = Models.fresh });
         try line(self.init.io, .{ .kind = "title_evaluation_complete", .samples = samples.serial });

@@ -575,6 +575,8 @@ pub const Run = struct {
     emit_fn: *const fn (*anyopaque, *const Sample) anyerror!void,
     /// Structured progress lines (skips); never credentials.
     note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror!void = null,
+    /// Only the P1-B blocks (a later run completing an earlier one).
+    only_p1_b: bool = false,
     serial: u64 = 0,
 
     /// One sample: the P0 or P1 request and the production judgement.
@@ -679,12 +681,14 @@ pub const Plan = struct {
     note: []const u8 = "Sequential, never concurrent, no retries. P0 = production request; P1 = proposed wording assembled in the evaluation only. A turns reasoning off where the route declares it can; B sends no reasoning control and runs only where A differs from it. A model is skipped after 3 consecutive connection, authorization or HTTP failures.",
 };
 
-pub fn plan(routes: []const ModelRoute, revision: []const u8) Plan {
+pub fn plan(routes: []const ModelRoute, revision: []const u8, only_p1_b: bool) Plan {
     var counted: Planned = .{ .p0_a = 0, .p1_a = 0, .p1_b = 0 };
     for (routes) |route| {
         const one = plannedCalls(route);
-        counted.p0_a += one.p0_a;
-        counted.p1_a += one.p1_a;
+        if (!only_p1_b) {
+            counted.p0_a += one.p0_a;
+            counted.p1_a += one.p1_a;
+        }
         counted.p1_b += one.p1_b;
     }
     return .{
@@ -719,25 +723,27 @@ fn step(self: *Run, route: ModelRoute, state: *ModelState, variant: Variant, mod
 /// side, then P1-B once where it differs from P1-A. Each block takes a
 /// freshly leased route. An authorization refusal stops the whole run.
 pub fn runMatrix(self: *Run, routes: Routes) !void {
-    for (routes.models, 0..) |declared, index| {
-        runModel(self, routes, index, declared) catch |err| switch (err) {
+    for (0..routes.models.len) |index| {
+        runModel(self, routes, index) catch |err| switch (err) {
             Skipped.ModelSkipped => continue,
             else => return err,
         };
     }
 }
 
-fn runModel(self: *Run, routes: Routes, index: usize, declared: ModelRoute) !void {
+/// A route is read only until the next `fresh` for its model, which may
+/// release what the previous one pointed at.
+fn runModel(self: *Run, routes: Routes, index: usize) !void {
     var state: ModelState = .{};
-    for (1..repeats + 1) |repeat| {
+    if (!self.only_p1_b) for (1..repeats + 1) |repeat| {
         const route = try routes.fresh(index);
         for (cases) |case| {
             try step(self, route, &state, .P0, .A, case, repeat);
             try step(self, route, &state, .P1, .A, case, repeat);
         }
-    }
-    if (!declared.routeCanDisableReasoning()) return;
+    };
     const route = try routes.fresh(index);
+    if (!route.routeCanDisableReasoning()) return;
     for (cases) |case| try step(self, route, &state, .P1, .B, case, 1);
 }
 
@@ -946,9 +952,68 @@ test "the matrix skips a model after three technical failures and stops at an au
     try testing.expectEqual(@as(usize, 1), refused.calls);
 }
 
+/// Like the Account entry: every `fresh` releases the route it returned
+/// before. Here the released declarations are poisoned and kept allocated
+/// until the end, so a stale route reads garbage instead of a reused block.
+const ReleasingRoutes = struct {
+    declarations: ?[]models_contract.ModelDeclaration = null,
+    retired: [16][]models_contract.ModelDeclaration = undefined,
+    retired_count: usize = 0,
+    models: [1]ModelRoute,
+
+    fn deinit(self: *ReleasingRoutes) void {
+        if (self.declarations) |current| testing.allocator.free(current);
+        for (self.retired[0..self.retired_count]) |old| testing.allocator.free(old);
+    }
+
+    fn fresh(context: *anyopaque, _: usize) anyerror!ModelRoute {
+        const self: *ReleasingRoutes = @ptrCast(@alignCast(context));
+        if (self.declarations) |old| {
+            @memset(std.mem.sliceAsBytes(old), 0);
+            self.retired[self.retired_count] = old;
+            self.retired_count += 1;
+        }
+        const fresh_declarations = try testing.allocator.dupe(models_contract.ModelDeclaration, &.{.{ .model = "fixture-model", .facts = .{ .can_disable_reasoning = true, .max_output_tokens = 8192 } }});
+        self.declarations = fresh_declarations;
+        var route = self.models[0];
+        route.config.target.model_declarations = fresh_declarations;
+        self.models[0] = route;
+        return route;
+    }
+};
+
+test "the matrix runs every planned call, B included, when each block's route replaces the last" {
+    const stop: std.atomic.Value(bool) = .init(false);
+    var source: ReleasingRoutes = .{ .models = .{fixtureRoute(true)} };
+    defer source.deinit();
+    _ = try ReleasingRoutes.fresh(&source, 0);
+    const body = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
+    var provider: FakeProvider = .{ .body = body };
+    var counter: Counted = .{};
+    var run: Run = .{ .allocator = testing.allocator, .io = testing.io, .network = provider.transport(), .stop = &stop, .emit_context = &counter, .emit_fn = Counted.emit };
+    try runMatrix(&run, .{ .context = &source, .models = &source.models, .fresh_fn = ReleasingRoutes.fresh });
+    try testing.expectEqual(plan(&source.models, "rev", false).total_calls, provider.calls);
+    try testing.expectEqual(@as(usize, cases.len), counter.b);
+    run = .{ .allocator = testing.allocator, .io = testing.io, .network = provider.transport(), .stop = &stop, .emit_context = &counter, .emit_fn = Counted.emit, .only_p1_b = true };
+    counter = .{};
+    provider.calls = 0;
+    try runMatrix(&run, .{ .context = &source, .models = &source.models, .fresh_fn = ReleasingRoutes.fresh });
+    try testing.expectEqual(plan(&source.models, "rev", true).total_calls, provider.calls);
+    try testing.expectEqual(@as(usize, cases.len), counter.b);
+}
+
+const Counted = struct {
+    b: usize = 0,
+
+    fn emit(context: *anyopaque, value: *const Sample) anyerror!void {
+        const self: *Counted = @ptrCast(@alignCast(context));
+        if (value.mode == .B) self.b += 1;
+    }
+};
+
 test "the plan counts both wordings three times and B once where it differs, within the call limit" {
     const routes = [_]ModelRoute{ fixtureRoute(true), fixtureRoute(false), fixtureRoute(true), fixtureRoute(true), fixtureRoute(false), fixtureRoute(false), fixtureRoute(false), fixtureRoute(true) };
-    const counted = plan(&routes, "rev");
+    const counted = plan(&routes, "rev", false);
     try testing.expectEqual(@as(usize, 8 * repeats * cases.len), counted.p0_a_calls);
     try testing.expectEqual(counted.p0_a_calls, counted.p1_a_calls);
     try testing.expectEqual(@as(usize, 4 * cases.len), counted.p1_b_calls);
