@@ -26495,7 +26495,7 @@ const FileActionHarness = struct {
     main_thread_id: std.Thread.Id,
     workspace_id: u64 = 1,
     relative: []const u8 = "results/年度报告.docx",
-    outcome: lifecycle.FileDeliveryInspection = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2) } },
+    outcome: lifecycle.FileDeliveryInspection = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } },
     locate_error: ?anyerror = null,
     entered: std.atomic.Value(bool) = .init(false),
     blocked: std.atomic.Value(bool) = .init(false),
@@ -26639,9 +26639,9 @@ test "Output check worker distinguishes current bytes from changed or unavailabl
     harness.bind(&control);
     const Case = struct { outcome: lifecycle.FileDeliveryInspection, expected: FileActionState };
     const cases = [_]Case{
-        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2) } }, .expected = .ready },
-        .{ .outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(2) } }, .expected = .changed },
-        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(4) } }, .expected = .changed },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } }, .expected = .ready },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } }, .expected = .changed },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(4), .kind = .file, .modified_ns = 0 } }, .expected = .changed },
         .{ .outcome = .{ .failed = .missing }, .expected = .missing },
         .{ .outcome = .{ .failed = .restricted }, .expected = .restricted },
         .{ .outcome = .{ .failed = .too_large }, .expected = .too_large },
@@ -26657,7 +26657,7 @@ test "Output check worker distinguishes current bytes from changed or unavailabl
     }
     try std.testing.expectEqual(cases.len, harness.inspections.load(.acquire));
     // Only `check` compares with the delivery, and only it reads the content.
-    harness.outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(4) } };
+    harness.outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(4), .kind = .file, .modified_ns = 0 } };
     try std.testing.expect(control.beginFileAction(cases.len + 1, testOutput(@splat(3)), .check_current) == .queued);
     try harness.drainAll(&control);
     try std.testing.expectEqual(FileActionState.ready, harness.results[cases.len].?.state);
@@ -26670,7 +26670,7 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
             if (!std.mem.eql(u8, path, "results/年度报告.docx")) return error.InvalidOutputPath;
         }
     };
-    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .outcome = .{ .verified = .{ .size_bytes = 51, .sha256 = @splat(9) } } };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .outcome = .{ .verified = .{ .size_bytes = 51, .sha256 = @splat(9), .kind = .file, .modified_ns = 0 } } };
     var storage: [256 * 1024]u8 = undefined;
     var history = TestTaskPersistence{ .storage = &storage };
     var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });

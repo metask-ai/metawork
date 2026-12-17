@@ -4,6 +4,7 @@ const native_sdk = @import("native_sdk");
 const bridge_api = @import("metawork_bridge");
 const agent = @import("metawork_agent");
 const output_file = @import("app_output_file");
+const file_preview = @import("product_control_file_preview");
 const product_task = @import("metawork_product_task");
 const product_workspace = @import("metawork_product_workspace");
 const product_control = @import("metawork_product_control");
@@ -213,7 +214,16 @@ const FrozenFileDelivery = struct {
                 else => .read_failed,
             };
         } };
-        return .{ .verified = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 } };
+        return .{ .verified = .{
+            .size_bytes = value.size_bytes,
+            .sha256 = value.sha256,
+            .kind = switch (file_preview.outputKind(value.headerView(), value.size_bytes)) {
+                .image => .image,
+                .video => .video,
+                .file => .file,
+            },
+            .modified_ns = value.modified.nanoseconds,
+        } };
     }
 
     fn release(context: *anyopaque) void {

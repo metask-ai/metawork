@@ -2020,7 +2020,7 @@ const RecordingEffects = struct {
         const self = of(context);
         @memcpy(self.inspected[0..path.len], path);
         self.inspected_len = path.len;
-        return .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(1) } };
+        return .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(1), .kind = .file, .modified_ns = 0 } };
     }
 
     fn readVision(_: *anyopaque, a: std.mem.Allocator, path: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {

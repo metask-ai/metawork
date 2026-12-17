@@ -363,7 +363,7 @@ test "Run output observation compares against bytes at execution start" {
         byte: u8,
         fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
             const self: *@This() = @ptrCast(@alignCast(context));
-            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(self.byte) } };
+            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(self.byte), .kind = .file, .modified_ns = 0 } };
         }
         fn release(_: *anyopaque) void {}
     };

@@ -2125,11 +2125,17 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_permission_review.addImport("agent_completion", agent_completion);
+    const agent_output_receipt = b.createModule(.{
+        .root_source_file = b.path("src/agent/output_receipt.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const agent_file_delivery = b.createModule(.{
         .root_source_file = b.path("src/agent/deliver_file.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    agent_file_delivery.addImport("agent_output_receipt", agent_output_receipt);
     const event_sink = b.createModule(.{
         .root_source_file = b.path("src/agent/event_sink.zig"),
         .target = target,
@@ -3548,6 +3554,8 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     app.addImport("no_follow_file", no_follow_file);
+    // What a file is, by Product Control's one rule, for the file check.
+    app.addImport("product_control_file_preview", file_preview);
     // The system time zone reader (src/app/system_time_zone.zig).
     app.addImport("tempora", b.dependency("tempora", .{ .target = target, .optimize = root_module.optimize }).module("tempora"));
     // The fs engine Application composes and injects (docs/filesystem.md).

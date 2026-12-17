@@ -3338,7 +3338,7 @@ const DeliveryReader = struct {
             error.Cancelled => .cancelled,
             else => .read_failed,
         } };
-        return .{ .verified = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 } };
+        return .{ .verified = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256, .kind = .file, .modified_ns = value.modified.nanoseconds } };
     }
 };
 

@@ -1,6 +1,7 @@
 //! Narrow Host delivery request/receipt codec. File effects and Product commit
 //! are separate owners; a model-provided path never constitutes a receipt.
 const std = @import("std");
+const output = @import("agent_output_receipt");
 
 pub const name = "DeliverFile";
 pub const description = "Hand an existing file in the current workspace to the user as a result of this turn. The file appears in your reply: images and videos inline, other files as a card. Call this for every file the user has to open to use what you produced, such as a document, web page, spreadsheet, presentation, PDF, image or video, including an existing document you edited. Images and videos saved by GenerateImage or GenerateVideo are results already; do not deliver them. Do not call it when your reply already gives the result, for code, configuration or text edits the user reviews as file changes, or for process files such as scripts, drafts, temporary data and logs. Deliver only the final version, after your last change to the file in this turn; call once per file. Supply a workspace-relative path using forward slashes. The Host reads the file and records its path, size and SHA-256 for this Task; it does not create, edit, convert, check, upload or send the file. The status delivered confirms that record, not the file's quality.";
@@ -11,16 +12,8 @@ pub const max_receipts_per_run = 8;
 pub const result_bytes = 4096;
 pub const max_active_calls = 2;
 
-/// Frozen Workspace file capability. The Application owner stays alive until
-/// Run callbacks and Product event drain are quiescent; no aggregate is borrowed.
-pub const Input = struct {
-    context: *anyopaque,
-    inspect_fn: *const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) Inspection,
-};
-pub const Inspection = union(enum) {
-    verified: struct { size_bytes: u64, sha256: [32]u8 },
-    failed: Failure,
-};
+pub const Input = output.Input;
+pub const Inspection = output.Inspection;
 
 pub const Receipt = struct {
     pub const tool_name = name;
@@ -49,7 +42,7 @@ pub const Receipt = struct {
     }
 };
 
-pub const Failure = enum { unavailable, invalid_arguments, capacity, cancelled, missing, restricted, changed, too_large, read_failed };
+pub const Failure = output.Failure;
 pub const Outcome = union(enum) { verified: Receipt, failed: Failure };
 
 pub fn validatePath(path: []const u8) !void {

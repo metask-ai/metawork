@@ -228,6 +228,32 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
     return .text;
 }
 
+/// What an output is, from its first bytes and its size: the same reading a
+/// reply's output gets when it is shown. The one rule; the file check and the
+/// preview both ask it. An animated image is a file.
+pub const OutputKind = enum { image, video, file };
+
+pub fn outputKind(header: []const u8, size: u64) OutputKind {
+    return switch (classifyHeader(header, size, .recognized)) {
+        .image, .image_limit => .image,
+        .video => .video,
+        .animated_image, .unsupported, .text => .file,
+    };
+}
+
+test "an output's kind follows its content, never its name" {
+    try std.testing.expectEqual(OutputKind.image, outputKind("\x89PNG\r\n\x1a\n", 8));
+    try std.testing.expectEqual(OutputKind.image, outputKind("\xff\xd8\xff\xe0", max_image_source_bytes + 1));
+    try std.testing.expectEqual(OutputKind.image, outputKind("RIFF\x00\x00\x00\x00WEBPVP8 ", 16));
+    try std.testing.expectEqual(OutputKind.file, outputKind("RIFF\x00\x00\x00\x00WEBPVP8X\x00\x00\x00\x00\x02", 32));
+    const mp4 = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+    try std.testing.expectEqual(OutputKind.video, outputKind(mp4, 1024));
+    try std.testing.expectEqual(OutputKind.file, outputKind(mp4, max_video_bytes + 1));
+    try std.testing.expectEqual(OutputKind.file, outputKind("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00", 1024));
+    try std.testing.expectEqual(OutputKind.file, outputKind("PK\x03\x04", 4096));
+    try std.testing.expectEqual(OutputKind.file, outputKind("", 0));
+}
+
 fn isImage(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n") or std.mem.startsWith(u8, bytes, "\xff\xd8\xff") or
         (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP"));
