@@ -221,6 +221,10 @@ const TASK_EXPORTS = [
   "FailureRecord",
   "FileReference",
   "OutputFileReference",
+  // What an output is, as the Task records it. Control's file check gives a
+  // user-added output its kind with this type; the rule that judges a kind
+  // from a file's content stays in Control alone (file_preview.outputKind).
+  "OutputKind",
   "OutputRegistrationReference",
   "FileChangeDiffAdmission",
   "ProjectionAuthorityQuery",

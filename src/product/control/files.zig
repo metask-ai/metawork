@@ -114,7 +114,10 @@ pub fn outputLocation(self: *const Runtime, target: FileTarget.Output) file_targ
         .workspace_epoch = reference.workspace_epoch,
         .root = reference.workspace_root,
         .relative = reference.locator,
-        .delivered = if (reference.digest) |digest| .{ .size_bytes = digest.size_bytes, .sha256 = digest.sha256 } else null,
+        .delivered = if (reference.size_bytes) |size_bytes|
+            (if (reference.sha256) |sha256| .{ .size_bytes = size_bytes, .sha256 = sha256 } else null)
+        else
+            null,
     };
 }
 

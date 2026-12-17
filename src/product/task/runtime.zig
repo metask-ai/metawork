@@ -98,9 +98,11 @@ pub const OutputFileReference = struct {
     workspace_root: []const u8,
     id: [16]u8,
     locator: []const u8,
-    /// The bytes as last read, what "check file" compares against; null only
-    /// for media generated before every output was read.
-    digest: ?task_state.OutputRecord.Digest,
+    /// The bytes the path last showed, what "check file" compares against:
+    /// both or neither, null only for media generated before every output
+    /// was read.
+    size_bytes: ?u64,
+    sha256: ?[32]u8,
     redacted: bool,
 };
 
@@ -2860,14 +2862,16 @@ pub const Runtime = struct {
             }
             return null;
         };
+        // What the user was last given at this path.
+        const latest_digest = task_policy.latestOutput(task, output).digest;
         return .{
             .workspace_id = task.durable.workspace_id,
             .workspace_epoch = task.durable.workspace_epoch,
             .workspace_root = task.durable.workspace_root,
             .id = output.id,
             .locator = output.locator,
-            // What the user was last given at this path.
-            .digest = task_policy.latestOutput(task, output).digest,
+            .size_bytes = if (latest_digest) |digest| digest.size_bytes else null,
+            .sha256 = if (latest_digest) |digest| digest.sha256 else null,
             .redacted = output.redacted,
         };
     }
@@ -9893,11 +9897,11 @@ test "checking an output compares the file with what its path last showed" {
     // compares with the later one.
     const reference = runtime.outputFileReference(1, 1, @splat(1)).?;
     try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(1))), &reference.id);
-    try std.testing.expectEqual(@as(u64, 22), reference.digest.?.size_bytes);
-    try std.testing.expectEqual(@as([32]u8, @splat(2)), reference.digest.?.sha256);
+    try std.testing.expectEqual(@as(u64, 22), reference.size_bytes.?);
+    try std.testing.expectEqual(@as([32]u8, @splat(2)), reference.sha256.?);
     // A later showing no one can see is no baseline.
     runs[1].?.superseded_by_run_id = 3;
-    try std.testing.expectEqual(@as(u64, 11), runtime.outputFileReference(1, 1, @splat(1)).?.digest.?.size_bytes);
+    try std.testing.expectEqual(@as(u64, 11), runtime.outputFileReference(1, 1, @splat(1)).?.size_bytes.?);
 }
 
 test "an output takes its place in the Task's order and a path shown again moves to its latest place" {

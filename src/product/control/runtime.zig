@@ -26697,8 +26697,8 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
     defer restored.deinit();
     const output = restored.task_runtime.outputFileReference(3, 7, id).?;
     try std.testing.expectEqualStrings("results/年度报告.docx", output.locator);
-    try std.testing.expectEqual(@as(u64, 51), output.digest.?.size_bytes);
-    try std.testing.expectEqual(@as([32]u8, @splat(9)), output.digest.?.sha256);
+    try std.testing.expectEqual(@as(u64, 51), output.size_bytes.?);
+    try std.testing.expectEqual(@as([32]u8, @splat(9)), output.sha256.?);
 }
 
 test "Output check cancellation bounds active and queued work without retaining effects" {
