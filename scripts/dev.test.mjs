@@ -26,15 +26,17 @@ import {
   isAppleDevelopmentIdentityName,
   localDevelopmentBundleId,
   localProductIdentity,
-  parseCodeDirectoryIdentifier,
-  parseCodeSigningIdentities,
   parseDesignatedRequirement,
   parseLocalSigningConfig,
   parseNativeProductIdentity,
-  parseTeamIdentifier,
   selectLocalCodeSigningIdentity,
   validateCanonicalDesignatedRequirement,
 } from "./dev.mjs";
+import {
+  parseCodeDirectoryIdentifier,
+  parseCodeSigningIdentities,
+  parseTeamIdentifier,
+} from "./macos-code-signature.mjs";
 import { xcodeContentsForDeveloperDirectory } from "./setup-macos-local-signing.mjs";
 import { runChild } from "./run-child-process.mjs";
 

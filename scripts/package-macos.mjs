@@ -37,6 +37,12 @@ import {
 } from "./macos-executable-integrity.mjs";
 import { stageAgentCoreRuntimeAssets } from "./agentcore-runtime-assets.mjs";
 import { verifyOfficeSkill } from "./office-skill-assets.mjs";
+import {
+  certificateRequirement,
+  parseCodeDirectoryIdentifier,
+  parseTeamIdentifier,
+  selectCodeSigningIdentity,
+} from "./macos-code-signature.mjs";
 import { nativeCli, repositoryRoot } from "./build.mjs";
 
 export { parseNativePackageMetadata, parseNativeProductIdentity };
@@ -177,43 +183,22 @@ function run(command, args, options = {}) {
   return result;
 }
 
-export function parseCodeSigningIdentities(output) {
-  const identities = [];
-  for (const line of output.split(/\r?\n/u)) {
-    const match = line.match(/^\s*\d+\)\s+([0-9a-f]{40})\s+"([^"]+)"\s*$/iu);
-    if (match) {
-      identities.push({ fingerprint: match[1].toUpperCase(), name: match[2] });
-    }
-  }
-  return identities;
-}
-
 export function isDeveloperIdApplicationIdentityName(name) {
   return /^Developer ID Application: .+ \([A-Z0-9]{10}\)$/u.test(name);
 }
+
+// Distribution signs with one Developer ID Application identity, never a
+// development or ad hoc one (docs/macos-distribution.md).
+const developerId = Object.freeze({
+  kind: "Developer ID Application",
+  accepts: isDeveloperIdApplicationIdentityName,
+});
 
 export function selectDistributionCodeSigningIdentity(
   output,
   configuredFingerprint = null,
 ) {
-  const candidates = parseCodeSigningIdentities(output).filter(({ name }) =>
-    isDeveloperIdApplicationIdentityName(name),
-  );
-  const matching = configuredFingerprint
-    ? candidates.filter(
-        ({ fingerprint }) =>
-          fingerprint === configuredFingerprint.toUpperCase(),
-      )
-    : candidates;
-  if (matching.length !== 1) {
-    const qualifier = configuredFingerprint
-      ? ` matching configured fingerprint ${configuredFingerprint.toUpperCase()}`
-      : "";
-    throw new Error(
-      `Expected exactly one valid Developer ID Application Code Signing identity${qualifier}, found ${matching.length}. See docs/macos-distribution.md.`,
-    );
-  }
-  return matching[0];
+  return selectCodeSigningIdentity(output, developerId, configuredFingerprint);
 }
 
 export function parseDeveloperIdCertificateReport(output) {
@@ -231,24 +216,6 @@ export function parseDeveloperIdCertificateReport(output) {
   return { fingerprint, teamId };
 }
 
-export function parseCodeDirectoryIdentifier(output) {
-  const match = output.match(/^Identifier=(.+)$/mu);
-  if (!match) throw new Error("codesign output did not contain Identifier");
-  return match[1].trim();
-}
-
-export function parseTeamIdentifier(output) {
-  const match = output.match(/^TeamIdentifier=(.+)$/mu);
-  if (!match) throw new Error("codesign output did not contain TeamIdentifier");
-  const teamId = match[1].trim();
-  if (!/^[A-Z0-9]{10}$/u.test(teamId)) {
-    throw new Error(
-      `code signature has no Apple-issued Team Identifier: ${teamId}`,
-    );
-  }
-  return teamId;
-}
-
 export function parseSigningAuthorities(output) {
   return [...output.matchAll(/^Authority=(.+)$/gmu)].map((match) =>
     match[1].trim(),
@@ -256,17 +223,7 @@ export function parseSigningAuthorities(output) {
 }
 
 export function buildDeveloperIdRequirement(identifier, teamId, identityName) {
-  if (
-    !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/u.test(identifier) ||
-    !/^[A-Z0-9]{10}$/u.test(teamId) ||
-    !isDeveloperIdApplicationIdentityName(identityName) ||
-    /["\\]/u.test(identityName)
-  ) {
-    throw new Error(
-      "cannot build a Developer ID requirement from invalid identity metadata",
-    );
-  }
-  return `identifier "${identifier}" and anchor apple generic and certificate leaf[subject.OU] = ${teamId} and certificate leaf[subject.CN] = "${identityName}"`;
+  return certificateRequirement(identifier, teamId, identityName, developerId);
 }
 
 function requireMacos() {

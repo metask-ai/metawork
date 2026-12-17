@@ -29,7 +29,6 @@ import {
   parseDeveloperIdCertificateReport,
   parseMacosPackageArguments,
   parseNativePackageMetadata,
-  parseTeamIdentifier,
   requireSingleMacosExecutableArchitecture,
   verifyMacosMinimumSystemVersion,
 } from "./package-macos.mjs";
@@ -429,18 +428,6 @@ test("Developer ID certificate metadata binds the selected fingerprint and Team 
   assert.throws(
     () => parseDeveloperIdCertificateReport("subject=CN=missing metadata"),
     /did not contain/u,
-  );
-});
-
-test("Developer ID signature report requires an Apple-issued TeamIdentifier", () => {
-  assert.equal(parseTeamIdentifier(`TeamIdentifier=${teamId}\n`), teamId);
-  assert.throws(
-    () => parseTeamIdentifier("TeamIdentifier=not set\n"),
-    /no Apple-issued Team Identifier/u,
-  );
-  assert.throws(
-    () => parseTeamIdentifier(`Identifier=${localProductIdentity.bundleId}\n`),
-    /did not contain TeamIdentifier/u,
   );
 });
 

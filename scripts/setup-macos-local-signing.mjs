@@ -18,11 +18,11 @@ import {
   localDevelopmentBundleId,
   localSigningConfigPath,
   localSigningKeychainPath,
-  parseCodeSigningIdentities,
   selectLocalCodeSigningIdentity,
   signWithStableRequirement,
   verifyAppleSignature,
 } from "./dev.mjs";
+import { parseCodeSigningIdentities } from "./macos-code-signature.mjs";
 
 const setupProbeIdentifier = `${localDevelopmentBundleId}.setup`;
 const repositoryRoot = path.resolve(
