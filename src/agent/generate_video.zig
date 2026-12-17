@@ -1,11 +1,11 @@
 //! Model-facing GenerateVideo contract. The Run supplies the execution effect.
 const std = @import("std");
-const delivery = @import("agent_file_delivery");
+const delivery = @import("agent_present_files");
 const http = @import("agent_http_transport");
 const images = @import("image_generation.zig");
 
 pub const name = "GenerateVideo";
-pub const description = "Generate one new MP4 video from a prompt and save it in the current workspace. The video appears in the conversation after a successful save. The saved video becomes a result of this turn automatically; do not deliver it with DeliverFile. If it is material for another file, deliver that other file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
+pub const description = "Generate one new MP4 video from a prompt and save it in the current workspace. The video appears in the conversation after a successful save. The saved video becomes a result of this turn automatically. If it is material for another file, present that other file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
 pub const schema =
     \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested video."}},"required":["prompt"],"additionalProperties":false}
 ;
@@ -364,10 +364,10 @@ const Download = struct {
     }
 };
 
-test "GenerateVideo says the saved video is already a result and its material's file is delivered" {
-    for ([_][]const u8{ "result of this turn automatically", "do not deliver it with DeliverFile", "material for another file", "charged even if", "Do not automatically submit" }) |required|
+test "GenerateVideo says the saved video is already a result and its material's file is presented" {
+    for ([_][]const u8{ "result of this turn automatically", "present that other file", "material for another file", "charged even if", "Do not automatically submit" }) |required|
         try std.testing.expect(std.mem.indexOf(u8, description, required) != null);
-    for ([_][]const u8{ "wanted the video itself", "hand the saved file over" }) |retired|
+    for ([_][]const u8{ "wanted the video itself", "hand the saved file over", "DeliverFile", "deliver" }) |retired|
         try std.testing.expect(std.mem.indexOf(u8, description, retired) == null);
     try std.testing.expect(std.mem.indexOf(u8, description, "only if the user explicitly requests") == null);
 }

@@ -1522,6 +1522,10 @@ fn toolKind(name: []const u8) ToolKind {
         .{ "ViewImage", .view_image },
         .{ "GenerateImage", .generate_image },
         .{ "GenerateVideo", .generate_video },
+        .{ "PresentFiles", .deliver_file },
+        // Long-term transition item 「历史中的旧工具名 DeliverFile」
+        // (docs/transition-compatibility.md): the tool's name before
+        // PresentFiles, in older history, shows as the same kind of step.
         .{ "DeliverFile", .deliver_file },
         .{ "Skill", .skill },
         .{ "ManageMcp", .manage_mcp },
@@ -1547,7 +1551,14 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         },
         .read => parse(ReadInput, "file_path", allocator, tool),
         .write, .edit => parse(FileMutationInput, "file_path", allocator, tool),
-        .view_image, .deliver_file => parse(struct { path: []const u8 }, "path", allocator, tool),
+        .view_image => parse(struct { path: []const u8 }, "path", allocator, tool),
+        // One path names its target; several name none. Older history names
+        // the one path it delivered.
+        .deliver_file => parse(struct { path: []const u8 }, "path", allocator, tool) orelse
+            if (std.json.parseFromSliceLeaky(struct { paths: []const []const u8 }, allocator, tool.input, .{ .ignore_unknown_fields = true })) |args|
+                (if (args.paths.len == 1) args.paths[0] else null)
+            else |_|
+                null,
         .glob => parse(GlobInput, "pattern", allocator, tool),
         .grep => parse(GrepInput, "pattern", allocator, tool),
         .bash_output, .kill_shell => parse(BackgroundJobInput, "job_id", allocator, tool),
@@ -3132,4 +3143,18 @@ test "a manifest excerpt is withheld for a redacted input or a known credential 
         .display_name = @constCast("Review"),
         .argument_values = &arguments,
     } }));
+}
+
+test "a PresentFiles call and an older DeliverFile call are the same kind of step" {
+    try std.testing.expectEqual(ToolKind.deliver_file, toolKind("PresentFiles"));
+    try std.testing.expectEqual(ToolKind.deliver_file, toolKind("DeliverFile"));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tool: ToolProjection = .{ .route_digest = @splat(0), .id = @constCast("t"), .order = 1, .name = @constCast("PresentFiles"), .input = @constCast("{\"paths\":[\"report.docx\"]}"), .progress = &.{}, .content = &.{}, .state = .running, .file_refs = null };
+    try std.testing.expectEqualStrings("report.docx", runningTarget(&tool, arena.allocator()).?);
+    tool.input = @constCast("{\"paths\":[\"report.docx\",\"chart.png\"]}");
+    try std.testing.expectEqual(@as(?[]const u8, null), runningTarget(&tool, arena.allocator()));
+    tool.name = @constCast("DeliverFile");
+    tool.input = @constCast("{\"path\":\"report.docx\"}");
+    try std.testing.expectEqualStrings("report.docx", runningTarget(&tool, arena.allocator()).?);
 }

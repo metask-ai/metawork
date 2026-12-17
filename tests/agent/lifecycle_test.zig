@@ -392,7 +392,7 @@ test "closing validates UI payloads and retains real faults without undoing clos
 }
 
 test "Host tool fatal replies retain failure facts and reject a successful Core return" {
-    for ([_]wire.HostExecuteFnV1{ lifecycle.Session.executeImage, lifecycle.Session.executeDelivery, lifecycle.Session.executeMcpManage }) |execute| {
+    for ([_]wire.HostExecuteFnV1{ lifecycle.Session.executeImage, lifecycle.Session.executePresentation, lifecycle.Session.executeMcpManage }) |execute| {
         for ([_]bool{ false, true }) |core_ok| {
             fake_core.reset();
             fake_core.setNextPlan(if (core_ok) .controlled else .controlled_callback_failed);
@@ -424,7 +424,7 @@ test "Host tool fatal replies retain failure facts and reject a successful Core 
 }
 
 test "closing Host tool fatal is controlled while unexplained callback failure has a cause" {
-    for ([_]wire.HostExecuteFnV1{ lifecycle.Session.executeImage, lifecycle.Session.executeDelivery, lifecycle.Session.executeMcpManage }) |execute| {
+    for ([_]wire.HostExecuteFnV1{ lifecycle.Session.executeImage, lifecycle.Session.executePresentation, lifecycle.Session.executeMcpManage }) |execute| {
         fake_core.reset();
         fake_core.setNextPlan(.controlled_callback_failed);
         fake_core.forced_abort_status = wire.STATUS_TOO_LATE;
@@ -3779,7 +3779,7 @@ test "Agent Runtime applies the fixed MetaWork built-in and Host tool surface to
     defer closeSession(session, .session_close) catch {};
 
     const expected = [_][]const u8{
-        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "DeliverFile", "ManageMcp", "GenerateVideo", "ViewImage", "ReadOffice", "LoadPythonRuntime", "ManageScheduledTasks",
+        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "PresentFiles", "ManageMcp", "GenerateVideo", "ViewImage", "ReadOffice", "LoadPythonRuntime", "ManageScheduledTasks",
     };
     try std.testing.expectEqual(expected.len, fake_core.last_allowed_tool_count);
     for (expected, 0..) |name, index| {
@@ -6060,7 +6060,7 @@ fn expectMetaWorkProfile(profile: fixture.FakePromptProfile) !void {
     try std.testing.expectEqualStrings("host:outputs", profile.sectionId(outputs));
     try std.testing.expectEqual(wire.PROMPT_OP_ADD, profile.ops[outputs]);
     try std.testing.expectEqual(@as(i64, 1200), profile.orders[outputs]);
-    try std.testing.expect(std.mem.indexOf(u8, profile.sectionText(outputs), "DeliverFile") != null);
+    try std.testing.expect(std.mem.indexOf(u8, profile.sectionText(outputs), "PresentFiles") != null);
 }
 
 test "Agent identity survives borrowed create input and updates old or equal restore profiles" {

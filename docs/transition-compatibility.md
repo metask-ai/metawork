@@ -74,6 +74,7 @@
 | [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 长期 | 待核实 |
 | [历史中位置未知的旧记录](#历史中位置未知的旧记录) | 长期 | 0.1.0–0.2.6 |
 | [历史中的旧成果形状](#历史中的旧成果形状) | 长期 | 0.3.9 及之前 |
+| [历史中的旧工具名 DeliverFile](#历史中的旧工具名-deliverfile) | 长期 | 0.3.9 及之前 |
 | [定时任务旧间隔规则的编辑](#定时任务旧间隔规则的编辑) | 长期 | 0.1.0–0.2.11 |
 
 ### Inno 安装迁移
@@ -284,6 +285,15 @@
 - **owner**：Product Control 持有的 Task aggregate。
 - **为什么需要**：0.3.9 及之前的版本按来路把成果写成两种记录。
 - **边界**：旧交付形状只认那五个键，多一个少一个都拒绝；生成标记只认既有组合；同一 Run 已有同一路径的成果时不转；没有标记的更老记录不补猜；写出永远是新形状。旧记录只要历史还在就要能读，所以长期保留。
+
+### 历史中的旧工具名 DeliverFile
+
+- **类型**：长期。
+- **做什么**：呈现工具改名为 `PresentFiles` 之前，历史里的工具记录名为 `DeliverFile`。过程行的工具类别映射把两个名字归到同一类（`deliver_file`），界面文字不变；旧调用只有一个 `path`，仍作为它的过程目标显示。旧工具结果文本（`{"status":"delivered",…}`）只在过程详情里当文本显示，不解码。合同见 [Product 架构](product-architecture.md#43-workbench-历史存储)。
+- **代码**：`src/product/task/view.zig` 的 `toolKind` 中 `DeliverFile` 一项和 `runningTarget` 对旧 `path` 的读取。guard：`scripts/architecture-boundaries.test.mjs` 的 “the tool's name before PresentFiles is read only where a step's kind is named…”，附违规样本。
+- **owner**：Product Task 的过程投影。
+- **为什么需要**：工具名在历史里是普通文本，0.3.9 及之前的 Task 都可能带这个名字。
+- **边界**：只用于显示历史里的步骤；`DeliverFile` 不是当前工具，不在常规工具名单里，按旧名记住的拒绝不迁移、改名后不再匹配。继续这样的旧 Task 时，模型在历史里看到当前工具表没有的工具名，两种协议都接受这样的历史（`zig build test-generate-image` 中 “a checkpoint whose Session called DeliverFile restores…” 的两个用例）。只要历史还在就要能读，所以长期保留。
 
 ### 定时任务旧间隔规则的编辑
 

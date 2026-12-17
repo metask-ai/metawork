@@ -35,6 +35,8 @@ const CoreProbe = struct {
     legacy_host_count: usize = 0,
     /// The name an earlier MetaWork gave the Host tool now called ManageMcp.
     legacy_manage_name: ?[]const u8 = null,
+    /// Declare DeliverFile, as releases before PresentFiles did, in its place.
+    legacy_delivery: bool = false,
     report: [8192]u8 = undefined,
     report_len: usize = 0,
     description: [8192]u8 = undefined,
@@ -57,6 +59,16 @@ const CoreProbe = struct {
         if (active.legacy_tools) {
             copy.host_tools = if (active.legacy_host_count == 0) null else copy.host_tools;
             copy.host_tool_count = active.legacy_host_count;
+            return active.original.runtime().create()(&copy, plugins, output, diagnostic);
+        }
+        if (active.legacy_delivery) {
+            std.debug.assert(copy.host_tool_count == current_host_tools);
+            var tools = copy.host_tools.?[0..current_host_tools].*;
+            std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(tools[1].name) catch "", "PresentFiles"));
+            tools[1].name = sdk.bytesView(legacy_delivery_name);
+            tools[1].description = sdk.bytesView(legacy_delivery_description);
+            tools[1].input_schema_json = sdk.bytesView(legacy_delivery_schema);
+            copy.host_tools = &tools;
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
         if (active.legacy_manage_name) |legacy| {
@@ -92,6 +104,14 @@ const CoreProbe = struct {
         // Outlives the Core call below.
         var six_tool_rules: sdk.types.PermissionRuleSetV1 = undefined;
         var renamed_allowlist: [10 + current_host_tools]sdk.types.BytesViewV1 = undefined;
+        if (active.legacy_delivery) {
+            std.debug.assert(host.allowed_tool_count == renamed_allowlist.len);
+            @memcpy(&renamed_allowlist, host.allowed_tools.?[0..renamed_allowlist.len]);
+            std.debug.assert(std.mem.eql(u8, sdk.borrowedBytes(renamed_allowlist[11]) catch "", "PresentFiles"));
+            renamed_allowlist[11] = sdk.bytesView(legacy_delivery_name);
+            host.allowed_tools = &renamed_allowlist;
+            copy.host = &host;
+        }
         if (active.legacy_manage_name) |legacy| {
             std.debug.assert(host.allowed_tool_count == renamed_allowlist.len);
             @memcpy(&renamed_allowlist, host.allowed_tools.?[0..renamed_allowlist.len]);
@@ -670,6 +690,108 @@ test "a checkpoint whose Session called InstallMcpServer restores and its next R
     const last = restored_request orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, last, "\"ManageMcp\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, last, "\"history\":[\"InstallMcpServer\"]") != null);
+}
+
+/// What a release before PresentFiles declared in its place.
+const legacy_delivery_name = "DeliverFile";
+const legacy_delivery_description = "Hand an existing file in the current workspace to the user as a result of this turn. The file appears in your reply: images and videos inline, other files as a card. Call this for every file the user has to open to use what you produced, such as a document, web page, spreadsheet, presentation, PDF, image or video, including an existing document you edited. Images and videos saved by GenerateImage or GenerateVideo are results already; do not deliver them. Do not call it when your reply already gives the result, for code, configuration or text edits the user reviews as file changes, or for process files such as scripts, drafts, temporary data and logs. Deliver only the final version, after your last change to the file in this turn; call once per file. Supply a workspace-relative path using forward slashes. The Host reads the file and records its path, size and SHA-256 for this Task; it does not create, edit, convert, check, upload or send the file. The status delivered confirms that record, not the file's quality.";
+const legacy_delivery_schema =
+    \\{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative path of the finished file, using forward slashes."}},"required":["path"],"additionalProperties":false}
+;
+
+/// A Task from before PresentFiles holds a DeliverFile call in its history.
+/// Restored, its next Run is offered PresentFiles alone and the provider is
+/// still sent the earlier call and its result, on either protocol.
+fn presentLegacyName(protocol: agent.Protocol) !void {
+    var h: Harness = undefined;
+    try h.init("present-legacy-name", .{});
+    defer h.deinit();
+    try h.runtime.shutdown();
+    h.runtime.deinit();
+    var legacy_probe: CoreProbe = undefined;
+    try legacy_probe.init(false);
+    legacy_probe.legacy_delivery = true;
+    h.runtime = try agent.Runtime.initWithApi(std.testing.io, std.testing.allocator, &legacy_probe.api, .{ .max_sessions = 2 });
+    const model = if (protocol == .anthropic_messages) "claude-sonnet-4-20250514" else "gpt-4o";
+    var endpoint_storage: [256]u8 = undefined;
+    const endpoint = if (protocol == .anthropic_messages)
+        h.fixture.provider_endpoint
+    else
+        try std.fmt.bufPrint(&endpoint_storage, "{s}/v1/chat/completions", .{h.fixture.provider_endpoint[0 .. h.fixture.provider_endpoint.len - "/v1/messages".len]});
+    const binding: agent.ModelBinding = .{ .target = .{ .provider_id = "fixture", .protocol = protocol, .base_url = endpoint, .model = model }, .credential = "synthetic-dialogue-key" };
+    var open_options = openOptions(h.root, &h.fixture, .default);
+    open_options.model_binding = binding;
+    const session = try h.runtime.createSession(open_options);
+    _ = try permissionRunText(h.runtime, session, "Explicitly deliver the fixture file.", .allow_once, true);
+    const last_run_id = session.active_run_id;
+    while (h.runtime.takeEvent()) |value| {
+        var event = value;
+        event.deinit();
+    }
+    const limits: agent.CheckpointLimits = .{
+        .hard_bytes = 16 * 1024 * 1024,
+        .max_section_bytes = 16 * 1024 * 1024,
+        .max_string_bytes = 8 * 1024 * 1024,
+        .max_messages = 1024,
+        .max_blocks_per_message = 128,
+        .chunk_bytes = 64 * 1024,
+    };
+    var bytes: RestoreBytes = .{};
+    defer bytes.bytes.deinit(std.testing.allocator);
+    var exported = try session.exportCheckpoint(limits, .{ .context = &bytes, .write_fn = RestoreBytes.write }, last_run_id, 0, model);
+    defer exported.deinit();
+    const checkpoint = switch (exported) {
+        .success => |value| value,
+        .failure => return error.TestUnexpectedResult,
+    };
+    try h.runtime.shutdown();
+    h.runtime.deinit();
+    var probe: CoreProbe = undefined;
+    try probe.init(false);
+    h.runtime = try agent.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &probe.api, .{ .max_sessions = 2 }, .{ .transport = h.network.transport() });
+    const restored = try h.runtime.restoreSessionRoute(.{
+        .session = .{
+            .task_id = test_task_id,
+            .binding_epoch = test_binding_epoch,
+            .model_binding = binding,
+            .permission_mode = .default,
+            .shell_policy = .unrestricted,
+            .workspace = .{ .canonical_root = h.root, .trust = .explicitly_trusted },
+            .canonical_user_home = h.root,
+            .operation_id_floor = .{ .last_run_id = last_run_id },
+        },
+        .checkpoint_limits = limits,
+        .source = .{ .context = &bytes, .read_fn = RestoreBytes.read },
+        .expectation = .{ .logical_session_id = checkpoint.description.session_id, .checkpoint_generation = checkpoint.checkpoint.generation, .last_run_id = last_run_id, .last_compact_id = 0, .model = model },
+    });
+    // Host tools hold no Session grant, so the rename invalidates nothing.
+    try std.testing.expectEqual(agent.CheckpointRestoreHealth.complete, restored.report.health);
+    try std.testing.expectEqual(@as(usize, 0), try permissionRunText(h.runtime, restored.session, "Continue.", .allow_once, true));
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    var requests: usize = 0;
+    var restored_request: ?[]const u8 = null;
+    while (lines.next()) |line| if (std.mem.indexOf(u8, line, "\"present-legacy\"") != null) {
+        requests += 1;
+        restored_request = line;
+    };
+    // The call, its result, and the Run after the restore.
+    try std.testing.expectEqual(@as(usize, 3), requests);
+    const last = restored_request orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, last, if (protocol == .anthropic_messages) "\"protocol\":\"anthropic\"" else "\"protocol\":\"chat\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "\"PresentFiles\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "\"offered_legacy\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "\"history\":[\"DeliverFile\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "\"results\":1") != null);
+}
+
+test "a checkpoint whose Session called DeliverFile restores and its next Run is offered PresentFiles, on Anthropic Messages" {
+    try presentLegacyName(.anthropic_messages);
+}
+
+test "a checkpoint whose Session called DeliverFile restores and its next Run is offered PresentFiles, on Chat Completions" {
+    try presentLegacyName(.openai_chat_completions);
 }
 
 test "GenerateImage canonical checkpoint invalidates changed tool authority and preserves unchanged grants" {
@@ -2563,7 +2685,7 @@ fn expectProductGeneratedImagePreview(control: *image_product.control_api.Runtim
         try std.testing.expect(std.mem.indexOf(u8, json, retired) == null);
 }
 
-test "DeliverFile previous GenerateImage-only checkpoints restore without recreating file authority" {
+test "PresentFiles previous GenerateImage-only checkpoints restore without recreating file authority" {
     try checkpointTools(1, false, .current);
     try checkpointTools(1, true, .current);
 }
@@ -3354,7 +3476,7 @@ const DeliveryReader = struct {
     }
 };
 
-test "DeliverFile canonical Core checks actual Workspace bytes and sends one trusted receipt to Product ingress" {
+test "PresentFiles canonical Core checks actual Workspace bytes and sends one trusted receipt to Product ingress" {
     var h: Harness = undefined;
     try h.init("delivery", .{});
     defer h.deinit();
@@ -3389,16 +3511,26 @@ test "DeliverFile canonical Core checks actual Workspace bytes and sends one tru
                 try std.testing.expect(std.mem.indexOf(u8, event.json, "output_receipts") == null);
             }
             if (event.event.value == .known and event.event.value.known == .tool_result and
-                std.mem.eql(u8, event.event.value.known.tool_result.name, "DeliverFile"))
+                std.mem.eql(u8, event.event.value.known.tool_result.name, "PresentFiles"))
             {
                 results += 1;
                 const result = event.event.value.known.tool_result;
                 try std.testing.expectEqual(index != 0, result.is_error);
-                try std.testing.expect(std.mem.indexOf(u8, result.content, switch (index) {
-                    0 => "\"status\":\"delivered\"",
-                    1 => "unavailable",
-                    else => "missing",
-                }) != null);
+                const expected = switch (index) {
+                    0 => "{\"shown\":[\"result.docx\"]}",
+                    1 => "{\"error\":\"files cannot be shown in this task\"}",
+                    else => "{\"shown\":[],\"not_shown\":[{\"path\":\"result.docx\",\"reason\":\"no such file in the workspace\"}]}",
+                };
+                if (!result.is_error) {
+                    try std.testing.expectEqualStrings(expected, result.content);
+                } else {
+                    // Core carries a failed Host result as the detail of its
+                    // own error.
+                    const Failed = struct { @"error": struct { detail: []const u8 } };
+                    const failed = try std.json.parseFromSlice(Failed, std.testing.allocator, result.content, .{ .ignore_unknown_fields = true });
+                    defer failed.deinit();
+                    try std.testing.expectEqualStrings(expected, failed.value.@"error".detail);
+                }
             }
         }
         try std.testing.expectEqual(@as(usize, if (index == 0) 1 else 0), records);
@@ -3408,7 +3540,7 @@ test "DeliverFile canonical Core checks actual Workspace bytes and sends one tru
     }
 }
 
-test "DeliverFile canonical Core cancellation joins file callbacks on stop close and shutdown" {
+test "PresentFiles canonical Core cancellation joins file callbacks on stop close and shutdown" {
     for (0..3) |action| {
         var h: Harness = undefined;
         try h.init("delivery", .{});
@@ -3450,7 +3582,7 @@ test "DeliverFile canonical Core cancellation joins file callbacks on stop close
     }
 }
 
-test "DeliverFile canonical Core approval gates file reads and refuses Session grants" {
+test "PresentFiles canonical Core approval gates file reads and refuses Session grants" {
     for ([_]agent.PermissionChoice{ .allow_once, .deny_once }) |choice| {
         var h: Harness = undefined;
         try h.init("delivery", .{});
@@ -3512,7 +3644,7 @@ const ProductDeliveryEffect = struct {
     }
 };
 
-test "GenerateVideo canonical Product prepares an ordinary Run and delivers its MP4 through DeliverFile" {
+test "GenerateVideo canonical Product prepares an ordinary Run and presents its MP4 through PresentFiles" {
     try expectProductVideoDelivery(false);
 }
 
@@ -3728,7 +3860,7 @@ fn readVideoTaskPage(control: *image_product.control_api.Runtime, task_id: u64) 
     const task = parsed.value.object.get("taskPage").?.object.get("task").?.object;
     const pending = task.get("pendingUi").?;
     const outputs = task.get("runs").?.array.items[0].object.get("outputs").?.array.items;
-    if (pending != .null) try std.testing.expectEqualStrings("DeliverFile", pending.object.get("tool").?.string);
+    if (pending != .null) try std.testing.expectEqualStrings("PresentFiles", pending.object.get("tool").?.string);
     var anchored_video = false;
     for (outputs) |output| {
         if (std.mem.eql(u8, output.object.get("kind").?.string, "video") and output.object.get("anchor").? == .object) anchored_video = true;
@@ -3840,7 +3972,7 @@ fn expectProductVideoDelivery(over_link: bool) !void {
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and run.execution == null) break;
         const request_id = task.runtime.pending_ui_request_id;
         if (request_id != 0 and previous_request != request_id) {
-            // GenerateVideo asks; DeliverFile, routine, raises no card.
+            // GenerateVideo asks; PresentFiles, routine, raises no card.
             if (approvals != 0) return error.TestUnexpectedResult;
             try std.testing.expectEqual(@as(usize, 0), run.outputs.items.len);
             try std.testing.expect(!delivery.reader.entered.load(.acquire));
@@ -3894,8 +4026,8 @@ fn expectProductVideoDelivery(over_link: bool) !void {
     try std.testing.expect(std.mem.indexOf(u8, saved, "\"generated_video\":true") == null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "video_execution") == null);
     try std.testing.expectEqual(@as(usize, 1), effects.catalog_calls.load(.acquire));
-    // The trace stores the receipt as an escaped JSON string.
-    try h.evidence(0, 0, "\\\"status\\\":\\\"delivered\\\"");
+    // The trace stores the result as an escaped JSON string.
+    try h.evidence(0, 0, "\\\"shown\\\":[\\\"");
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try expectVideoIdentityEncoding(trace);
@@ -3912,11 +4044,11 @@ const CheckedXlsxReport = struct {
     candidate: struct { bytes: usize, sha256: []const u8 },
 };
 
-test "DeliverFile canonical Product registers real Core receipt and restores its metadata from actual history" {
+test "PresentFiles canonical Product registers real Core receipt and restores its metadata from actual history" {
     try canonicalProductDelivery("explicit delivered file bytes", null, false);
 }
 
-test "DeliverFile canonical Product binds checked XLSX bytes and preserves delivery when the report is stale" {
+test "PresentFiles canonical Product binds checked XLSX bytes and preserves its record when the report is stale" {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, options.xlsx_path, std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(bytes);
     const report_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, options.xlsx_report_path, std.testing.allocator, .limited(512 * 1024));
@@ -3972,7 +4104,7 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     const id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Explicitly deliver the finished file." });
-    // No card: DeliverFile is routine, in manual approval too.
+    // No card: PresentFiles is routine, in manual approval too.
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, id, null));
     const task = control.testTask(task_id).?;
     const run = &task.durable.runs[0].?;

@@ -5178,6 +5178,56 @@ test("older history's output shapes are read in one module and named only where 
 });
 
 /**
+ * Long-term item 「历史中的旧工具名 DeliverFile」: the presentation tool's
+ * name before PresentFiles is read in one place, the map that names a
+ * step's kind, where older history shows it as the same kind of step. No
+ * code declares, offers, allows or matches a tool by that name.
+ */
+const legacyDeliveryNameFile = "src/product/task/view.zig";
+const legacyDeliveryNameEntry = '.{ "DeliverFile", .deliver_file }';
+
+function legacyDeliveryNameViolations(file, source) {
+  const code = zigWithoutTests(source).replace(/\/\/.*$/gmu, "");
+  const kept =
+    file === legacyDeliveryNameFile
+      ? code.replace(legacyDeliveryNameEntry, "")
+      : code;
+  return [...kept.matchAll(/\bDeliverFile\b/gu)].map(
+    () => `${file} names DeliverFile`,
+  );
+}
+
+test("the tool's name before PresentFiles is read only where a step's kind is named", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(legacyDeliveryNameViolations(file, read(file)), [], file);
+  assert.ok(read(legacyDeliveryNameFile).includes(legacyDeliveryNameEntry));
+  for (const [file, source] of [
+    [
+      "src/product/permission/decision.zig",
+      'pub const routine_host_tools = [_][]const u8{ "DeliverFile" };',
+    ],
+    ["src/agent/present_files.zig", 'pub const name = "DeliverFile";'],
+    [
+      legacyDeliveryNameFile,
+      `${legacyDeliveryNameEntry},\n    if (std.mem.eql(u8, name, "DeliverFile")) return null;`,
+    ],
+  ])
+    assert.equal(
+      legacyDeliveryNameViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  // A comment or a test may name it.
+  assert.deepEqual(
+    legacyDeliveryNameViolations(
+      "src/agent/session/guidance.zig",
+      '// was DeliverFile\ntest "x" {\n    _ = "DeliverFile";\n}\n',
+    ),
+    [],
+  );
+});
+
+/**
  * Transition T3, the release identity migration
  * (docs/transition-compatibility.md): the identity 0.3.x releases ran as is
  * spelled only in its legacy module, and only Application's composition

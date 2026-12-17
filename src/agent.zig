@@ -28,7 +28,6 @@ pub const read_office = session_impl.read_office;
 pub const load_python_runtime = session_impl.load_python_runtime;
 pub const FileDeliveryInput = session_impl.FileDeliveryInput;
 pub const FileDeliveryInspection = session_impl.FileDeliveryInspection;
-pub const max_file_deliveries_per_run = session_impl.max_file_deliveries_per_run;
 pub const max_outputs_per_run = session_impl.max_outputs_per_run;
 pub const outputTool = session_impl.outputTool;
 pub const generationTool = session_impl.generationTool;

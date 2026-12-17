@@ -206,7 +206,7 @@ test "event pump does not wait for an envelope that cannot fit an empty queue" {
 }
 
 test "output receipts use event byte admission and transport retains only original Core JSON" {
-    const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"ok\",\"is_error\":false,\"elapsed_ms\":1}}";
+    const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"ok\",\"is_error\":false,\"elapsed_ms\":1}}";
     var envelope = try pumpEnvelope(1, 1, encoded);
     const Receipt = std.meta.Child(@TypeOf(envelope.output_receipts));
     envelope.output_receipts = try std.testing.allocator.dupe(Receipt, &.{try Receipt.init(@splat(1), "result.docx", .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});

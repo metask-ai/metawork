@@ -1690,7 +1690,7 @@ desktopVertical: try {
       ?.runs.find((r) => r.id === deliveredOffice.runId);
     assert.deepEqual(restoredOffice?.outputs, [deliveredOffice.output]);
     process.stdout.write(
-      "Actual Office DeliverFile receipt and cold-history projection passed; Renderer output gestures are separately scoped.\n",
+      "Actual Office PresentFiles receipt and cold-history projection passed; Renderer output gestures are separately scoped.\n",
     );
     // The built-in Skill ships beside the executable; an empty copy leaves
     // the application without it and every other Skill source intact.

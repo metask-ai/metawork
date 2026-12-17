@@ -36,7 +36,7 @@ const mcp_catalog = @import("agent_mcp_catalog");
 const mcp_runtime = @import("agent_mcp_runtime");
 const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
-const delivery = @import("agent_file_delivery");
+const delivery = @import("agent_present_files");
 const outputs = @import("agent_output_receipt");
 const event_pump = @import("event_pump");
 const model_binding = @import("agent_model_binding");
@@ -184,7 +184,6 @@ pub const core_manifest_sha256 = core_identity.manifest_sha256;
 pub const decodeCoreEvent = wire.decodeCoreEvent;
 pub const decodePermissionRequest = wire.decodePermissionRequest;
 pub const image_generation_limits = image_generation.production_limits;
-pub const max_file_deliveries_per_run = delivery.max_receipts_per_run;
 /// The most outputs one Run can have: the distinct files presented or added
 /// by the user, and what GenerateImage and GenerateVideo save besides.
 pub const max_outputs_per_run = outputs.max_shown_per_run + image_generation.production_limits.sends_per_run + 1;

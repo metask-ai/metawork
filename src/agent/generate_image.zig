@@ -3,7 +3,7 @@ const std = @import("std");
 const image = @import("image_generation.zig");
 
 pub const name = "GenerateImage";
-pub const description = "Generate one new image (PNG, JPEG, or WebP) from a prompt and save it in the current workspace. Every invocation is a new generation intent and may be charged, including identical prompts. Available only when the host supplies image execution configuration. A failed or interrupted call may already have generated or charged for an image; do not automatically retry. Make another call only for an explicit new generation intent. The result is a saved file reference, not a claim that you have viewed the image. The saved image becomes a result of this turn automatically; do not deliver it with DeliverFile. If it is material for another file, such as a picture in a presentation, deliver that other file instead.";
+pub const description = "Generate one new image (PNG, JPEG, or WebP) from a prompt and save it in the current workspace. Every invocation is a new generation intent and may be charged, including identical prompts. Available only when the host supplies image execution configuration. A failed or interrupted call may already have generated or charged for an image; do not automatically retry. Make another call only for an explicit new generation intent. The result is a saved file reference, not a claim that you have viewed the image. The saved image becomes a result of this turn automatically. If it is material for another file, such as a picture in a presentation, present that other file instead.";
 pub const schema =
     \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested image."}},"required":["prompt"],"additionalProperties":false}
 ;
@@ -69,9 +69,9 @@ test "GenerateImage every valid receipt fits the minimum result budget including
     try std.testing.expect(limits.validate());
 }
 
-test "GenerateImage says the saved image is already a result and its material's file is delivered" {
-    for ([_][]const u8{ "result of this turn automatically", "do not deliver it with DeliverFile", "material for another file", "may be charged", "do not automatically retry" }) |required|
+test "GenerateImage says the saved image is already a result and its material's file is presented" {
+    for ([_][]const u8{ "result of this turn automatically", "present that other file", "material for another file", "may be charged", "do not automatically retry" }) |required|
         try std.testing.expect(std.mem.indexOf(u8, description, required) != null);
-    for ([_][]const u8{ "wanted the image itself", "hand the saved file over" }) |retired|
+    for ([_][]const u8{ "wanted the image itself", "hand the saved file over", "DeliverFile", "deliver" }) |retired|
         try std.testing.expect(std.mem.indexOf(u8, description, retired) == null);
 }

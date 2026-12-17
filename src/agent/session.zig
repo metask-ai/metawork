@@ -34,7 +34,7 @@ const session_guidance = @import("session/guidance.zig");
 const image_generation = contract.image_generation;
 const generate_image = contract.generate_image;
 const generate_video = contract.generate_video;
-const deliver_file = @import("agent_file_delivery");
+const present_files = @import("agent_present_files");
 const output_receipt = @import("agent_output_receipt");
 const image_http = @import("agent_http_transport");
 
@@ -110,9 +110,8 @@ pub const ScheduledTasksInput = scheduled_tasks.Input;
 pub const read_office = contract.read_office;
 pub const load_python_runtime = contract.load_python_runtime;
 pub const view_image = @import("agent_contract").view_image;
-pub const FileDeliveryInput = deliver_file.Input;
-pub const FileDeliveryInspection = deliver_file.Inspection;
-pub const max_file_deliveries_per_run = deliver_file.max_receipts_per_run;
+pub const FileDeliveryInput = present_files.Input;
+pub const FileDeliveryInspection = present_files.Inspection;
 pub const max_outputs_per_run = contract.max_outputs_per_run;
 pub const outputTool = contract.outputTool;
 pub const generationTool = contract.generationTool;
@@ -561,7 +560,11 @@ pub const Session = struct {
     run_video: ?VideoGenerationRunInput = null,
     video_attempted: bool = false,
     video_cancellation: ?*image_http.Cancellation = null,
-    delivery_attempts: usize = 0,
+    /// The distinct paths this Run's presentations showed, as the SHA-256
+    /// of each path, and the new paths calls are checking now: together never
+    /// more than a Run may show. A path that is not shown takes no room.
+    presented_paths: std.ArrayList([32]u8) = .empty,
+    presenting: usize = 0,
     /// File tool calls whose receipts wait for Core's tool result, each
     /// matched by the exact result the model got. In call order.
     pending_outputs: std.ArrayList(PendingOutputs) = .empty,
@@ -570,7 +573,7 @@ pub const Session = struct {
     next_pending_outputs: u64 = 0,
     /// The latest receipt of each path this Run made an output.
     shown_outputs: std.ArrayList(OutputReceipt) = .empty,
-    delivery_calls: [deliver_file.max_active_calls]?*std.atomic.Value(bool) = @splat(null),
+    delivery_calls: [present_files.max_active_calls]?*std.atomic.Value(bool) = @splat(null),
     id: u64,
     task_id: u64,
     provider_id: []u8,
@@ -789,7 +792,8 @@ pub const Session = struct {
         std.debug.assert(self.run_video == null and self.video_cancellation == null);
         self.run_video = video;
         self.video_attempted = false;
-        self.delivery_attempts = 0;
+        std.debug.assert(self.presenting == 0);
+        self.presented_paths.clearRetainingCapacity();
         self.pending_outputs.clearRetainingCapacity();
         self.pending_receipts.clearRetainingCapacity();
         self.shown_outputs.clearRetainingCapacity();
@@ -2901,6 +2905,7 @@ pub const Session = struct {
         self.pending_outputs.deinit(self.agent_runtime.allocator);
         self.pending_receipts.deinit(self.agent_runtime.allocator);
         self.shown_outputs.deinit(self.agent_runtime.allocator);
+        self.presented_paths.deinit(self.agent_runtime.allocator);
         self.mcp_tools.deinit();
         self.control_block.deinit();
         self.agent_runtime.allocator.destroy(self.control_block);
@@ -2999,7 +3004,7 @@ pub const Session = struct {
             view_image.Failure, completion_failure => view_image.name,
             read_office.Failure => read_office.name,
             load_python_runtime.Failure => load_python_runtime.name,
-            deliver_file.Failure => deliver_file.name,
+            present_files.Failure => present_files.name,
             McpManageFailure => mcp_manage.name,
             ScheduledTasksFailure => scheduled_tasks.name,
             else => @compileError("unclassified host tool failure"),
@@ -3038,7 +3043,7 @@ pub const Session = struct {
                 },
                 .malformed_response, .unsupported_response => .external_service,
             },
-            deliver_file.Failure => switch (reason) {
+            present_files.Failure => switch (reason) {
                 .invalid_arguments, .restricted, .too_large, .cancelled => .user,
                 .capacity => .internal,
                 .missing, .changed, .read_failed => .environment,
@@ -3649,9 +3654,6 @@ pub const Session = struct {
         return performed;
     }
 
-    const DeliveryResultHeader = struct { allocation_len: usize };
-    const delivery_capacity_result = "{\"status\":\"capacity\"}";
-
     pub fn executeOffice(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         const result = out orelse return wire.HOST_FATAL;
@@ -3790,105 +3792,226 @@ pub const Session = struct {
         result.* = emptyOwnedBytes();
     }
 
-    pub fn executeDelivery(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    pub fn executePresentation(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         if (out) |result_out| result_out.* = emptyOwnedBytes();
         const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
         defer self.releaseCoreCallback();
         const result_out = out orelse return self.failHostCallback();
         if (self.rejectClosingHostCallback()) return wire.HOST_FATAL;
+        const run_id = raw_run.?.run_id;
         const previous = runtime.delivery_results_outstanding.fetchAdd(1, .acq_rel);
-        if (previous >= runtime.sessions.len * deliver_file.max_receipts_per_run) {
+        if (previous >= runtime.sessions.len * present_files.max_held_results) {
             _ = runtime.delivery_results_outstanding.fetchSub(1, .acq_rel);
-            result_out.* = .{ .ptr = @constCast(delivery_capacity_result.ptr), .len = delivery_capacity_result.len };
-            return self.toolFailed(raw_run.?.run_id, deliver_file.Failure.capacity);
+            return self.presentationBusy(run_id, result_out);
         }
         var transferred = false;
         defer if (!transferred) {
             _ = runtime.delivery_results_outstanding.fetchSub(1, .acq_rel);
         };
-        const allocation_len = @sizeOf(DeliveryResultHeader) + deliver_file.result_bytes;
-        const allocation = runtime.allocator.alloc(u8, allocation_len) catch {
-            result_out.* = .{ .ptr = @constCast(delivery_capacity_result.ptr), .len = delivery_capacity_result.len };
-            return self.toolFailed(raw_run.?.run_id, deliver_file.Failure.capacity);
+        var presentation: Presentation = .{};
+        defer presentation.deinit(runtime.allocator);
+        self.performPresentation(arguments, &presentation);
+        const encoded = encodePresentation(runtime.allocator, &presentation) catch {
+            self.releasePresentation(&presentation);
+            return self.presentationBusy(run_id, result_out);
         };
-        defer if (!transferred) runtime.allocator.free(allocation);
-        var outcome = self.performDelivery(arguments);
-        const buffer = allocation[@sizeOf(DeliveryResultHeader)..];
-        var encoded = deliver_file.result(buffer, outcome) catch return self.failHostCallback();
-        if (outcome == .verified) {
+        if (presentation.shown != 0) {
+            // The receipts wait for Core's record of this exact result. A
+            // call that cannot hold them shows nothing.
             self.lock();
-            const held = self.holdOutputsLocked(deliver_file.name, encoded, &.{outcome.verified});
+            const held = self.holdPresentationLocked(&presentation, encoded);
             self.unlock();
             held catch {
-                outcome = .{ .failed = .capacity };
-                encoded = deliver_file.result(buffer, outcome) catch return self.failHostCallback();
+                runtime.allocator.free(presentationAllocation(encoded));
+                self.releasePresentation(&presentation);
+                return self.presentationBusy(run_id, result_out);
             };
-        }
-        std.mem.bytesAsValue(DeliveryResultHeader, allocation[0..@sizeOf(DeliveryResultHeader)]).* = .{ .allocation_len = allocation_len };
-        result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
+        } else self.releasePresentation(&presentation);
+        result_out.* = .{ .ptr = encoded.ptr, .len = encoded.len };
         transferred = true;
-        return if (outcome == .verified) wire.HOST_OK else self.toolFailed(raw_run.?.run_id, outcome.failed);
+        return if (presentation.shown != 0) wire.HOST_OK else self.toolFailed(run_id, presentation.failure());
     }
 
-    pub fn releaseDeliveryResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
+    pub fn releasePresentationResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
         const result_out = out orelse return;
         const ptr = result_out.ptr orelse return;
-        if (ptr != delivery_capacity_result.ptr) {
-            const base = ptr - @sizeOf(DeliveryResultHeader);
-            const header = std.mem.bytesAsValue(DeliveryResultHeader, base[0..@sizeOf(DeliveryResultHeader)]).*;
-            runtime.allocator.free(base[0..header.allocation_len]);
+        if (ptr != presentation_busy_result.ptr) {
+            runtime.allocator.free(presentationAllocation(ptr[0..result_out.len]));
             std.debug.assert(runtime.delivery_results_outstanding.fetchSub(1, .acq_rel) > 0);
         }
         result_out.* = emptyOwnedBytes();
     }
 
-    fn performDelivery(self: *Session, arguments: wire.BytesViewV1) deliver_file.Outcome {
+    fn presentationBusy(self: *Session, run_id: u64, result_out: *wire.OwnedBytesV1) u32 {
+        result_out.* = .{ .ptr = @constCast(presentation_busy_result.ptr), .len = presentation_busy_result.len };
+        return self.toolFailed(run_id, present_files.CallFailure.busy.failure());
+    }
+
+    /// One PresentFiles call as its paths were checked.
+    const Presentation = struct {
+        /// Set when the call as a whole showed nothing.
+        call_failure: ?present_files.CallFailure = null,
+        paths: ?present_files.Paths = null,
+        results: [present_files.max_paths_per_call]present_files.PathResult = undefined,
+        /// Whether each path took room in the Run's count of shown files.
+        reserved: [present_files.max_paths_per_call]bool = @splat(false),
+        /// The receipt of each path shown, in the paths' order.
+        receipts: std.ArrayList(OutputReceipt) = .empty,
+        shown: usize = 0,
+
+        fn deinit(self: *Presentation, allocator: std.mem.Allocator) void {
+            if (self.paths) |*paths| paths.deinit();
+            self.receipts.deinit(allocator);
+            self.* = undefined;
+        }
+
+        fn pathResults(self: *const Presentation) []const present_files.PathResult {
+            const paths = self.paths orelse return &.{};
+            return self.results[0..paths.items.len];
+        }
+
+        /// What the Host's log records for a call that showed nothing.
+        fn failure(self: *const Presentation) present_files.Failure {
+            if (self.call_failure) |value| return value.failure();
+            for (self.pathResults()) |entry| if (entry.failure) |value| return value;
+            unreachable;
+        }
+
+        fn write(self: *const Presentation, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            if (self.call_failure) |value| return present_files.callError(writer, value);
+            return present_files.result(writer, self.pathResults());
+        }
+
+        fn fail(self: *Presentation, value: present_files.CallFailure) void {
+            self.call_failure = value;
+            self.shown = 0;
+            self.receipts.clearRetainingCapacity();
+        }
+    };
+
+    const PresentationHeader = struct { allocation_len: usize };
+    const presentation_busy_result = std.fmt.comptimePrint("{{\"error\":\"{s}\"}}", .{present_files.CallFailure.busy.text()});
+
+    /// The result bytes, after a header that says how much to free.
+    fn encodePresentation(allocator: std.mem.Allocator, presentation: *const Presentation) error{OutOfMemory}![]u8 {
+        var counting: std.Io.Writer.Discarding = .init(&.{});
+        presentation.write(&counting.writer) catch unreachable;
+        const len: usize = @intCast(counting.fullCount());
+        const allocation = try allocator.alloc(u8, @sizeOf(PresentationHeader) + len);
+        std.mem.bytesAsValue(PresentationHeader, allocation[0..@sizeOf(PresentationHeader)]).* = .{ .allocation_len = allocation.len };
+        var writer = std.Io.Writer.fixed(allocation[@sizeOf(PresentationHeader)..]);
+        presentation.write(&writer) catch unreachable;
+        return allocation[@sizeOf(PresentationHeader)..];
+    }
+
+    fn presentationAllocation(bytes: []u8) []u8 {
+        const base = bytes.ptr - @sizeOf(PresentationHeader);
+        const header = std.mem.bytesAsValue(PresentationHeader, base[0..@sizeOf(PresentationHeader)]).*;
+        return base[0..header.allocation_len];
+    }
+
+    fn pathKey(path: []const u8) [32]u8 {
+        var key: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(path, &key, .{});
+        return key;
+    }
+
+    fn presentedLocked(self: *const Session, key: *const [32]u8) bool {
+        for (self.presented_paths.items) |*presented| if (std.mem.eql(u8, presented, key)) return true;
+        return false;
+    }
+
+    /// Checks each path of one call in turn. A path already shown in this
+    /// Run takes no new room; a new one takes room in the Run's count while
+    /// it is checked, and keeps it only if the call's receipts are held.
+    fn performPresentation(self: *Session, arguments: wire.BytesViewV1, presentation: *Presentation) void {
         const runtime = self.agent_runtime;
-        const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
-        const path = deliver_file.pathArgument(runtime.allocator, bytes) catch |err|
-            return .{ .failed = if (err == error.OutOfMemory) .capacity else .invalid_arguments };
-        defer runtime.allocator.free(path);
+        const bytes = sdk.borrowedBytes(arguments) catch return presentation.fail(.invalid_arguments);
+        presentation.paths = present_files.pathsArgument(runtime.allocator, bytes) catch |err|
+            return presentation.fail(if (err == error.OutOfMemory) .busy else .invalid_arguments);
+        const paths = presentation.paths.?.items;
+        presentation.receipts.ensureTotalCapacity(runtime.allocator, paths.len) catch return presentation.fail(.busy);
         self.lock();
         if (self.state == .closing or self.state == .closed or self.termination_signal != null) {
             self.unlock();
-            return .{ .failed = .cancelled };
+            return presentation.fail(.cancelled);
         }
-        const input = self.run_delivery orelse {
+        if (self.run_delivery == null) {
             self.unlock();
-            return .{ .failed = .unavailable };
-        };
+            return presentation.fail(.unavailable);
+        }
         var cancelled = std.atomic.Value(bool).init(false);
-        var slot: ?usize = null;
-        for (self.delivery_calls, 0..) |call, index| if (call == null) {
-            slot = index;
-            break;
-        };
-        if (slot == null or self.delivery_attempts >= deliver_file.max_receipts_per_run) {
+        const slot = for (self.delivery_calls, 0..) |call, index| {
+            if (call == null) break index;
+        } else {
             self.unlock();
-            return .{ .failed = .capacity };
+            return presentation.fail(.busy);
+        };
+        for (paths, 0..) |path, index| {
+            presentation.results[index] = .{ .path = path, .failure = null };
+            present_files.validatePath(path) catch {
+                presentation.results[index].failure = .invalid_arguments;
+                continue;
+            };
+            if (self.presentedLocked(&pathKey(path))) continue;
+            if (self.presented_paths.items.len + self.presenting >= present_files.max_shown_per_run) {
+                presentation.results[index].failure = .capacity;
+                continue;
+            }
+            self.presenting += 1;
+            presentation.reserved[index] = true;
         }
-        self.delivery_calls[slot.?] = &cancelled;
-        self.delivery_attempts += 1;
+        self.delivery_calls[slot] = &cancelled;
         self.unlock();
         defer {
             self.lock();
-            self.delivery_calls[slot.?] = null;
+            self.delivery_calls[slot] = null;
             self.unlock();
         }
-        var id: [16]u8 = undefined;
-        std.Io.randomSecure(runtime.io, &id) catch return .{ .failed = .read_failed };
-        if (std.mem.allEqual(u8, &id, 0)) return .{ .failed = .read_failed };
-        const inspected = input.inspect_fn(input.context, path, &cancelled);
+        for (paths, 0..) |path, index| {
+            if (presentation.results[index].failure != null) continue;
+            const checked = switch (self.checkOutput(path, &cancelled)) {
+                .verified => |receipt| receipt,
+                .failed => |value| {
+                    presentation.results[index].failure = value;
+                    continue;
+                },
+            };
+            presentation.receipts.appendAssumeCapacity(checked);
+            presentation.shown += 1;
+        }
         self.lock();
         defer self.unlock();
-        if (cancelled.load(.acquire) or self.termination_signal != null) return .{ .failed = .cancelled };
-        const checked = switch (inspected) {
-            .failed => |failure| return .{ .failed = failure },
-            .verified => |value| value,
+        if (cancelled.load(.acquire) or self.termination_signal != null) presentation.fail(.cancelled);
+    }
+
+    /// Gives back the room a call took in the Run's count of shown files.
+    fn releasePresentation(self: *Session, presentation: *Presentation) void {
+        self.lock();
+        defer self.unlock();
+        for (&presentation.reserved) |*reserved| if (reserved.*) {
+            self.presenting -= 1;
+            reserved.* = false;
         };
-        return .{ .verified = OutputReceipt.init(id, path, checked) catch return .{ .failed = .invalid_arguments } };
+    }
+
+    /// Holds a call's receipts until Core records its result, and counts
+    /// its new paths as shown in this Run.
+    fn holdPresentationLocked(self: *Session, presentation: *Presentation, result: []const u8) std.mem.Allocator.Error!void {
+        // Never more than the Run may show, so this allocates once a Run.
+        try self.presented_paths.ensureTotalCapacity(self.agent_runtime.allocator, present_files.max_shown_per_run);
+        try self.holdOutputsLocked(present_files.name, result, presentation.receipts.items);
+        const paths = presentation.paths.?.items;
+        for (paths, 0..) |path, index| {
+            if (!presentation.reserved[index]) continue;
+            presentation.reserved[index] = false;
+            self.presenting -= 1;
+            if (presentation.results[index].failure != null) continue;
+            const key = pathKey(path);
+            if (!self.presentedLocked(&key)) self.presented_paths.appendAssumeCapacity(key);
+        }
     }
 
     /// A generation tool saved a file: the same check a presentation makes
@@ -3909,7 +4032,7 @@ pub const Session = struct {
 
     /// One check of a file through the Run's frozen Workspace capability,
     /// under a fresh output identity.
-    fn checkOutput(self: *Session, path: []const u8, cancelled: *const std.atomic.Value(bool)) deliver_file.Outcome {
+    fn checkOutput(self: *Session, path: []const u8, cancelled: *const std.atomic.Value(bool)) present_files.Outcome {
         self.lock();
         const input = self.run_delivery orelse {
             self.unlock();
@@ -5143,7 +5266,7 @@ test "an output receipt crosses only with the exact successful result of the cal
 
     // A second call on the same path: the latest receipt is what the Run shows.
     const again = try OutputReceipt.init(@splat(5), image.pathView(), .{ .size_bytes = 124, .sha256 = @splat(6), .kind = .image, .modified_ns = 9 });
-    try session.holdOutputsLocked(deliver_file.name, "{\"later\":true}", &.{ again, delivered });
+    try session.holdOutputsLocked(present_files.name, "{\"later\":true}", &.{ again, delivered });
     try std.testing.expectEqual(@as(usize, 2), session.shown_outputs.items.len);
     try std.testing.expectEqualDeep(again, session.shown_outputs.items[0]);
 
@@ -5177,10 +5300,10 @@ test "an acknowledged call's receipts leave the tail" {
     session.next_pending_outputs = 0;
     const first = try OutputReceipt.init(@splat(1), "a.docx", .{ .size_bytes = 1, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 });
     const second = try OutputReceipt.init(@splat(2), "b.docx", .{ .size_bytes = 2, .sha256 = @splat(2), .kind = .file, .modified_ns = 2 });
-    try session.holdOutputsLocked(deliver_file.name, "one", &.{first});
-    try session.holdOutputsLocked(deliver_file.name, "two", &.{second});
+    try session.holdOutputsLocked(present_files.name, "one", &.{first});
+    try session.holdOutputsLocked(present_files.name, "two", &.{second});
     for ([_][]const u8{ "one", "two" }) |content| {
-        const event: sdk.DecodedCoreEvent = .{ .known = .{ .tool_result = .{ .id = content, .name = deliver_file.name, .input = "{}", .content = content, .is_error = false } } };
+        const event: sdk.DecodedCoreEvent = .{ .known = .{ .tool_result = .{ .id = content, .name = present_files.name, .input = "{}", .content = content, .is_error = false } } };
         const matched = (try session.matchOutputs(event)).?;
         std.testing.allocator.free(matched.receipts);
         if (std.mem.eql(u8, content, "one")) session.acknowledgeOutputs(matched.serial);

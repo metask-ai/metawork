@@ -26126,7 +26126,7 @@ test "Product view partial encoded cache fill is discarded on cancellation inval
 test "Outputs come only from receipts on a file tool's successful result, one record per path" {
     var control = try testRuntime();
     defer control.deinit();
-    const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}";
+    const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}";
     var envelope = try testEnvelope(3, 7, encoded);
     defer envelope.deinit();
     try control.applyEvent(&envelope);
@@ -26163,7 +26163,7 @@ test "Outputs come only from receipts on a file tool's successful result, one re
     defer wrong_tool.deinit();
     try attachTestReceipts(&wrong_tool, &.{try testOutputReceipt(3, "other.docx", 1, .file)});
     try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&wrong_tool));
-    var failed = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-2\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"missing\",\"is_error\":true,\"elapsed_ms\":1}}");
+    var failed = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-2\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"missing\",\"is_error\":true,\"elapsed_ms\":1}}");
     defer failed.deinit();
     try attachTestReceipts(&failed, &.{try testOutputReceipt(4, "other.docx", 1, .file)});
     try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&failed));
@@ -26175,7 +26175,7 @@ test "terminal receipt tail is adopted at the end of the reply before completion
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
     const receipt = try testOutputReceipt(7, "outputs/tail.docx", 17, .file);
-    var queued = try testEnvelope(task.runtime.routeId(), run.id, "{\"tool_result\":{\"id\":\"queued-delivery\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
+    var queued = try testEnvelope(task.runtime.routeId(), run.id, "{\"tool_result\":{\"id\":\"queued-delivery\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
     defer queued.deinit();
     try attachTestReceipts(&queued, &.{receipt});
     try control.applyEvent(&queued);
@@ -26245,7 +26245,7 @@ test "an output keeps its receipt when the Tool record's optional details hit th
         var result = try testEnvelope(task.runtime.routeId(), run.id, if (generated)
             "{\"tool_result\":{\"id\":\"image\",\"name\":\"GenerateImage\",\"input\":\"optional generation parameters exceed remaining display capacity\",\"content\":\"\",\"is_error\":false}}"
         else
-            "{\"tool_result\":{\"id\":\"delivery\",\"name\":\"DeliverFile\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
+            "{\"tool_result\":{\"id\":\"delivery\",\"name\":\"PresentFiles\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
         defer result.deinit();
         try attachTestReceipts(&result, &.{try testOutputReceipt(3, path, 12, if (generated) .image else .file)});
         try control.applyEvent(&result);
@@ -26271,7 +26271,7 @@ test "Outputs persist through real history restore and sanitized locators lose f
     {
         var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
         defer control.deinit();
-        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
         defer envelope.deinit();
         try attachTestReceipts(&envelope, &.{try testOutputReceipt(1, "成果/final.docx", 42, .file)});
         try control.applyEvent(&envelope);
@@ -26316,7 +26316,7 @@ test "late credential discovery revokes Output locators in current and durable p
     var history = TestTaskPersistence{ .storage = &storage };
     var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
     defer control.deinit();
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
     try attachTestReceipts(&envelope, &.{try testOutputReceipt(1, "late-secret/report.docx", 42, .file)});
     try control.applyEvent(&envelope);
@@ -26341,7 +26341,7 @@ test "Output projection matches the strict Renderer fixture without exposing fil
     const row = expected.value.object;
     var id: [16]u8 = undefined;
     _ = try std.fmt.hexToBytes(&id, row.get("id").?.string);
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
     try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(id, row.get("displayPath").?.string, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
     try control.applyEvent(&envelope);
@@ -26370,7 +26370,7 @@ test "Output projection matches the strict Renderer fixture without exposing fil
 }
 
 fn recordTestOutput(control: *Runtime, id: [16]u8, path: []const u8) !void {
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-authority\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-authority\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
     try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(id, path, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
     try control.applyEvent(&envelope);
@@ -26877,7 +26877,7 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     };
     for (delivered, 1..) |entry, index| {
         var buffer: [256]u8 = undefined;
-        var envelope = try testEnvelope(3, 7, try std.fmt.bufPrint(&buffer, "{{\"tool_result\":{{\"id\":\"deliver-{d}\",\"name\":\"DeliverFile\",\"input\":\"{{}}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{index}));
+        var envelope = try testEnvelope(3, 7, try std.fmt.bufPrint(&buffer, "{{\"tool_result\":{{\"id\":\"deliver-{d}\",\"name\":\"PresentFiles\",\"input\":\"{{}}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{index}));
         defer envelope.deinit();
         try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(@splat(@intCast(index)), entry.path, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
         try control.applyEvent(&envelope);
