@@ -10,6 +10,7 @@ import {
   menuFile,
   type FileDescriber,
   type FilePreviewLoader,
+  type FileThumbnailLoader,
 } from "./reply-files.ts";
 import {
   ReplyMarkdown,
@@ -649,6 +650,8 @@ type TaskContentProps = {
   /** Current Account recharge eligibility; never inherited from Run history. */
   recharge?: { available: boolean; busy: boolean; onOpen: () => void };
   loadFilePreview?: FilePreviewLoader;
+  /** The Host's reduced image of a picture a reply shows in place. */
+  loadFileThumbnail?: FileThumbnailLoader;
   describeFile?: FileDescriber;
   loadAttachmentThumbnail?: AttachmentThumbnailLoader<MediaTarget>;
   /** Opens the image a message was sent with in the media viewer. */
@@ -729,6 +732,7 @@ export function TaskContent({
   workspaceIdentity: workspace = null,
   onPreviewWorkspaceFile: onPreviewWorkspaceFileProp,
   loadFilePreview,
+  loadFileThumbnail,
   describeFile,
   loadAttachmentThumbnail,
   onOpenSentAttachment: onOpenSentAttachmentProp,
@@ -1547,6 +1551,7 @@ export function TaskContent({
               onPreviewFile={onPreviewFile}
               onReviewFileChanges={onReviewFileChanges}
               loadFilePreview={loadFilePreview}
+              loadFileThumbnail={loadFileThumbnail}
               describeFile={describeFile}
               loadRunTools={loadRunTools}
               securityEpoch={securityEpoch}
@@ -1614,6 +1619,7 @@ type RunExchangeProps = Pick<
   | "onPreviewFile"
   | "onReviewFileChanges"
   | "loadFilePreview"
+  | "loadFileThumbnail"
   | "describeFile"
   | "loadRunTools"
   | "securityEpoch"
@@ -1688,6 +1694,7 @@ const RunExchange = memo(function RunExchange({
   onPreviewFile,
   onReviewFileChanges,
   loadFilePreview,
+  loadFileThumbnail,
   describeFile,
   loadRunTools,
   securityEpoch,
@@ -2264,6 +2271,7 @@ const RunExchange = memo(function RunExchange({
           }))}
           enabled={Boolean(synchronized && !responseDisabled)}
           load={loadFilePreview}
+          loadThumbnail={loadFileThumbnail}
           describe={describeFile}
         />
         {entry.identity === lastDeliveryEntry && outputsEntry}
@@ -2315,6 +2323,7 @@ const RunExchange = memo(function RunExchange({
                 enabled={Boolean(synchronized && !responseDisabled)}
                 describe={describeFile}
                 load={loadFilePreview}
+                loadThumbnail={loadFileThumbnail}
                 onOpen={
                   onPreviewWorkspaceFile &&
                   ((path, opener) =>
