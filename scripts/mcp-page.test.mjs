@@ -74,7 +74,7 @@ const installation = {
   runId: "7",
   revision: "2",
   desiredGeneration: "9",
-  displayName: "Installed MCP",
+  displayName: "Project tools",
   phase: "connecting",
   failure: null,
   authorizationFailure: null,
@@ -83,14 +83,14 @@ const installation = {
   canCancel: true,
   missingCredentials: [],
 };
-function installationElement(operation, actions = {}) {
+function installationElement(operation, actions = {}, locale = "en-US") {
   return createElement(
     I18nContext.Provider,
     {
       value: {
-        locale: "en-US",
+        locale,
         setLocale() {},
-        t: (id, values) => translate("en-US", id, values),
+        t: (id, values) => translate(locale, id, values),
       },
     },
     createElement(McpInstallationCard, { operation, ...actions }),
@@ -139,16 +139,66 @@ test("MCP credential input clears before awaiting Host and on revision change", 
   view.rerender(installationElement({ ...operation, revision: "3" }, actions));
   await waitFor(() => assert.equal(password.value, ""));
 });
-test("MCP completed installation retains its completed state", () => {
+test("MCP completed installation summarizes the result and discloses the executable on demand", () => {
   render(
     installationElement({ ...installation, phase: "ready", canCancel: false }),
   );
-  assert.ok(screen.getByText(/Installation completed/));
+  const receipt = screen.getByRole("region", { name: "Connector setup" });
+  const details = receipt.querySelector("details");
+  const summary = within(receipt).getByText("Installation details");
+  assert.equal(details.open, false);
+  const heading = within(details.querySelector("summary"));
+  heading.getByText("Project tools installed");
+  heading.getByText("All tools found during installation were authorized.");
+  fireEvent.click(summary);
+  assert.equal(details.open, true);
+  within(details).getByText("Executable");
+  within(details).getByText("node");
+  fireEvent.click(summary);
+  assert.equal(details.open, false);
   assert.equal(
     screen.queryByRole("button", { name: "Cancel installation" }),
     null,
   );
   assert.equal(screen.queryByText(/Connecting and discovering/), null);
+});
+
+test("MCP receipt shows the HTTP origin and omits the toggle without a public target", () => {
+  const operation = {
+    ...installation,
+    phase: "ready",
+    canCancel: false,
+    targetOrigin: "https://tools.example",
+    command: null,
+  };
+  const view = render(installationElement(operation, {}, "zh-CN"));
+  screen.getByText("Project tools 已安装");
+  screen.getByText("安装时发现的工具均已授权。");
+  fireEvent.click(screen.getByText("安装详情"));
+  screen.getByText("服务地址");
+  screen.getByText("https://tools.example");
+  assert.equal(screen.queryByText("可执行文件"), null);
+  view.rerender(
+    installationElement({ ...operation, targetOrigin: null }, {}, "zh-CN"),
+  );
+  screen.getByText("Project tools 已安装");
+  assert.equal(screen.queryByText("安装详情"), null);
+  assert.equal(screen.queryByText("https://tools.example"), null);
+});
+
+test("MCP connection without tools never claims tools were authorized", () => {
+  render(
+    installationElement({
+      ...installation,
+      phase: "no_tools",
+      canCancel: false,
+    }),
+  );
+  screen.getByText(
+    "Connected. There are currently no tools available to tasks.",
+  );
+  assert.equal(screen.queryByText(/were authorized/), null);
+  assert.equal(screen.queryByText("Installation details"), null);
 });
 
 const servers = [

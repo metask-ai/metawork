@@ -340,6 +340,79 @@ function taskRows(id) {
   return document.querySelectorAll(`.task-list [data-task-id="${id}"]`);
 }
 
+function expectCurrentRow(row) {
+  const current = document.querySelectorAll('.task-list [aria-current="page"]');
+  assert.equal(current.length, row ? 1 : 0);
+  if (row) assert.ok(current[0] === row);
+}
+
+test("only the chosen task entry is current, with a visible fallback while folded", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      snapshot.tasks[0].pinned = true;
+    },
+  });
+  const [pinned, project, recent] = taskRows("3");
+  const toggle = (key) =>
+    fireEvent.click(screen.getByRole("button", { name: t(key) }));
+  fireEvent.click(recent);
+  await app.publish();
+  expectCurrentRow(recent);
+  toggle("task.collapse_recent");
+  expectCurrentRow(pinned);
+  toggle("task.collapse_pinned");
+  expectCurrentRow(project);
+  toggle("task.collapse_projects");
+  expectCurrentRow(null);
+  toggle("task.expand_projects");
+  toggle("task.expand_pinned");
+  toggle("task.expand_recent");
+  expectCurrentRow(recent);
+
+  project.focus();
+  await app.user.keyboard("{Enter}");
+  expectCurrentRow(project);
+  const heading = document.querySelector(".task-project-heading");
+  fireEvent.click(heading);
+  expectCurrentRow(pinned);
+  fireEvent.click(heading);
+  expectCurrentRow(project);
+  fireEvent.click(pinned);
+  expectCurrentRow(pinned);
+  fireEvent.click(taskRows("5")[0]);
+  await app.publish();
+  expectCurrentRow(taskRows("5")[0]);
+});
+
+test("a pinned project's task follows the pinned group and only its menu opener expands", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      snapshot.workspaces[0].projectPinned = true;
+    },
+  });
+  const [project, recent] = taskRows("3");
+  fireEvent.click(project);
+  await app.publish();
+  fireEvent.click(
+    screen.getByRole("button", { name: t("task.collapse_projects") }),
+  );
+  expectCurrentRow(project);
+  fireEvent.click(
+    screen.getByRole("button", { name: t("task.collapse_pinned") }),
+  );
+  expectCurrentRow(recent);
+  fireEvent.click(
+    screen.getByRole("button", { name: t("task.expand_pinned") }),
+  );
+  expectCurrentRow(project);
+
+  fireEvent.contextMenu(recent);
+  await screen.findByRole("menu");
+  assert.equal(recent.getAttribute("aria-expanded"), "true");
+  assert.equal(project.getAttribute("aria-expanded"), "false");
+  expectCurrentRow(project);
+});
+
 /** Chooses `item` in a Task's menu, without opening the Task. */
 async function chooseFromMenu(user, id, item) {
   const row = taskRows(id)[0];

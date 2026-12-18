@@ -1,3 +1,4 @@
+import { Check, ChevronDown, Plug } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import type {
   McpInstallationOperation,
@@ -21,6 +22,62 @@ export type McpInstallationActions = {
     secret: string,
   ) => Promise<McpMutationResult>;
 };
+
+function InstallationReceipt({
+  operation,
+}: {
+  operation: McpInstallationOperation;
+}) {
+  const { t } = useI18n();
+  const target = operation.targetOrigin ?? operation.command;
+  const result = (
+    <>
+      <span className="installation-icon" aria-hidden="true">
+        <Plug size={22} strokeWidth={1.8} />
+        <Check size={18} strokeWidth={3} />
+      </span>
+      <span className="installation-result">
+        <strong>
+          {t("mcp.install.installed", { name: operation.displayName })}
+        </strong>
+        <span>{t("mcp.install.phase.ready")}</span>
+      </span>
+    </>
+  );
+  return (
+    <section
+      className="mcp-installation-card installation-receipt"
+      aria-label={t("mcp.install.title")}
+      aria-live="polite"
+    >
+      {target ? (
+        <details>
+          <summary className="installation-summary focus-ring">
+            {result}
+            <span className="installation-toggle">
+              {t("mcp.install.details")}
+              <ChevronDown size={15} aria-hidden="true" />
+            </span>
+          </summary>
+          <dl>
+            <dt>
+              {t(
+                operation.targetOrigin
+                  ? "mcp.install.origin"
+                  : "mcp.detail.executable",
+              )}
+            </dt>
+            <dd>
+              <code>{target}</code>
+            </dd>
+          </dl>
+        </details>
+      ) : (
+        <div className="installation-summary">{result}</div>
+      )}
+    </section>
+  );
+}
 
 export function McpInstallationCard({
   operation,
@@ -47,6 +104,8 @@ export function McpInstallationCard({
     operation.desiredGeneration,
     operation.phase,
   ]);
+  if (operation.phase === "ready" && !operation.canCancel)
+    return <InstallationReceipt operation={operation} />;
   const slot =
     operation.phase === "needs_credentials"
       ? operation.missingCredentials[0]

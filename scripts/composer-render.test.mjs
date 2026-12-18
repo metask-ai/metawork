@@ -1606,7 +1606,8 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
   assert.match(projects, /title="\/repo\/beta"/);
   assert.match(projects, /Archived tasks are hidden/);
   assert.match(projects, /No tasks in this project yet/);
-  assert.equal((markup.match(/aria-current="page"/g) ?? []).length, 2);
+  assert.equal((markup.match(/aria-current="page"/g) ?? []).length, 1);
+  assert.match(alpha, /data-task-id="2"[^>]*aria-current="page"/);
   assert.equal((markup.match(/aria-label="Needs approval"/g) ?? []).length, 2);
   assert.equal((markup.match(/task-notification-dot/g) ?? []).length, 2);
 
@@ -1645,6 +1646,23 @@ test("Task list states how many saved Tasks this version kept unopened", () => {
     markup,
     /Tasks this version can&#x27;t open: 2\. They are kept unchanged\./,
   );
+});
+
+test("New tasks and conversations share the same composer dock and autosized input", async () => {
+  const css = await readFile(
+    new URL("../frontend/src/index.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    css,
+    /\.new-task-view,\s*\.composer-bar\s*\{[^}]*padding-bottom: 18px;/,
+  );
+  assert.doesNotMatch(
+    css,
+    /\.new-task-content\s+\.ai-composer(?:\s+textarea)?\s*\{[^}]*(?:min-height|border-radius|padding-top):/,
+  );
+  assert.doesNotMatch(css, /composer-dock-in/);
+  assert.match(css, /\.composer-message > textarea\s*\{[^}]*flex: auto;/);
 });
 
 test("Navigation and task titles share the reading size without bold selection", async () => {

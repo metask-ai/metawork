@@ -4721,6 +4721,11 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .workbench-view {
+  --reply-card-surface: color-mix(
+    in srgb,
+    var(--ui-surface-panel-2) 98%,
+    var(--ui-content-primary)
+  );
   position: relative;
   display: flex;
   min-width: 0;
@@ -5788,6 +5793,111 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .mcp-installation-card > p,
 .office-request-card > p {
   font-size: var(--text-body);
+}
+
+/* In a simple installation turn, show the result before the usage note and its footer. */
+.run-reading-flow > .run-assistant-output:first-child + .installation-receipt {
+  grid-row: 1;
+  margin-block: 0;
+}
+
+.mcp-installation-card.installation-receipt {
+  container-type: inline-size;
+  display: block;
+  padding: 0;
+  margin-block: 4px;
+  border-color: transparent;
+  border-radius: 14px;
+  background: var(--reply-card-surface, var(--ui-surface-panel));
+  color: var(--ui-content-muted);
+  font-size: var(--text-control);
+  line-height: 1.55;
+
+  .installation-summary {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px 14px;
+    padding: 16px 18px;
+    border-radius: 13px;
+    list-style: none;
+  }
+  summary {
+    cursor: pointer;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  .installation-icon {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    color: var(--ui-action-primary);
+    background: color-mix(in srgb, currentColor 9%, var(--ui-surface-panel));
+  }
+  .installation-icon svg:last-child {
+    position: absolute;
+    right: -3px;
+    bottom: -3px;
+    padding: 1px;
+    border: 2px solid var(--reply-card-surface, var(--ui-surface-panel));
+    border-radius: 50%;
+    background: var(--ui-content-success);
+    color: white;
+  }
+  .installation-result {
+    display: grid;
+    gap: 3px;
+    overflow-wrap: anywhere;
+  }
+  strong {
+    color: var(--ui-content-primary);
+    font-size: var(--text-lead);
+    font-weight: 500;
+  }
+  .installation-toggle {
+    color: var(--ui-content-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  details[open] .installation-toggle svg {
+    transform: rotate(180deg);
+  }
+  dl {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px 18px;
+    margin: 0 18px;
+    padding-block: 14px 16px;
+    border-top: 1px solid var(--ui-border);
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  dd {
+    color: var(--ui-content-primary);
+  }
+  @container (max-width: 420px) {
+    .installation-summary {
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: start;
+      padding: 14px;
+    }
+    .installation-toggle {
+      grid-column: 2;
+    }
+    dl {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 3px;
+      margin-inline: 14px;
+    }
+    dd + dt {
+      margin-top: 6px;
+    }
+  }
 }
 
 .office-request-card > .office-request-note,
@@ -7194,6 +7304,11 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   );
 }
 
+.task-list-entry:hover
+  .task-list-item:not([aria-current], [aria-expanded="true"]) {
+  background: var(--ui-action-hover-surface);
+}
+
 .task-project-context:hover .task-project-heading,
 .task-project-context:has(.task-list-action:focus-visible)
   .task-project-heading,
@@ -8411,18 +8526,28 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   width: 100cqw;
   min-height: 100%;
   margin: 0 auto;
-  padding-block: clamp(16px, 3vh, 32px) clamp(20px, 3.5vh, 32px);
+  padding-top: clamp(16px, 3vh, 32px);
 }
 
 .new-task-hero {
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
-  min-height: 220px;
   align-items: center;
   justify-content: center;
-  gap: 20px;
-  padding-bottom: 6px;
+  gap: 14px;
+  padding-block: 20px;
+}
+
+/* Keep the greeting closer to the starters as the window grows. */
+.new-task-hero::before,
+.new-task-hero::after {
+  content: "";
+  flex: 1 0 0;
+}
+
+.new-task-hero::before {
+  flex-grow: 2;
 }
 
 .new-task-logo-interaction {
@@ -8501,14 +8626,14 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .capability-starters-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  width: min(100%, 496px);
-  margin-inline: auto;
-  gap: 8px;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 10px;
 }
 
 @container capability-starters (max-width: 359px) {
   .capability-starters-grid {
+    grid-auto-flow: row;
     grid-template-columns: 1fr;
   }
 }
@@ -8521,15 +8646,19 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 3px;
   min-width: 0;
   min-height: 56px;
-  padding: 8px 12px;
+  padding: 12px clamp(6px, 1.5cqw, 12px);
   border: 0;
-  border-radius: 8px;
+  border-radius: 12px;
   background: color-mix(in srgb, var(--ui-surface-panel-2) 60%, transparent);
   color: var(--ui-content-muted);
   text-align: center;
   transition:
     background-color 160ms ease,
     opacity 130ms ease;
+}
+
+.capability-card:focus-visible {
+  outline-offset: -2px;
 }
 
 .capability-card:hover:not(:disabled) {
@@ -8566,7 +8695,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .capability-card-label {
   color: var(--ui-content-primary);
   font-size: var(--text-reading);
-  font-weight: 400;
+  font-weight: 500;
   letter-spacing: 0.01em;
 }
 
@@ -8593,10 +8722,11 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .capability-morph-content {
   position: absolute;
   inset: 0;
-  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
 }
 
 .capability-morph-badge {
@@ -8648,13 +8778,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   text-align: left;
 }
 
-.new-task-content .ai-composer {
-  min-height: 120px;
-  border-radius: 14px;
-  background: var(--ui-surface-panel);
-  transition: border-color 180ms ease-out;
-}
-
 .new-task-content .ai-composer[data-starter-pulse="true"] {
   border-color: color-mix(
     in srgb,
@@ -8673,15 +8796,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   .capability-card {
     min-height: 44px;
   }
-}
-
-.new-task-content .ai-composer textarea {
-  min-height: 52px;
-  padding-top: 8px;
-}
-
-.new-task-content .ai-composer-toolbar {
-  margin-top: auto;
 }
 
 .new-task-content .composer-model-context {
@@ -8711,10 +8825,11 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .new-task-view,
 .composer-bar {
   padding-inline: 24px;
+  padding-bottom: 18px;
 }
 
 .composer-bar {
-  padding-block: 10px 18px;
+  padding-top: 10px;
   background: var(--app-content-surface);
 }
 
@@ -8739,17 +8854,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .task-workspace {
   display: contents;
-}
-
-.workbench-view[data-view="task"] .task-workspace > .composer-bar {
-  animation: composer-dock-in 180ms ease-out;
-}
-
-@keyframes composer-dock-in {
-  from {
-    opacity: 0.72;
-    transform: translateY(10px);
-  }
 }
 
 .composer-shell {
@@ -9063,8 +9167,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ai-composer,
-  .new-task-content .ai-composer {
+  .ai-composer {
     transition: none;
   }
 }
@@ -9375,7 +9478,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .composer-message > textarea {
-  flex: 1;
+  /* Honor the height measured by useAutosizeTextarea as the draft grows. */
+  flex: auto;
 }
 
 .composer-skill-remove {
@@ -11555,7 +11659,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   }
 
   .new-task-view {
-    padding-block: 16px 20px;
+    padding-top: 16px;
   }
 }
 
@@ -12126,10 +12230,14 @@ button.reply-image-open {
   gap: 12px;
   padding: 10px 14px;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--ui-content-muted) 8%, white);
+  background: var(--reply-card-surface);
 }
 .run-files button.file-card:hover {
-  background: color-mix(in srgb, var(--ui-content-muted) 12%, white);
+  background: color-mix(
+    in srgb,
+    var(--ui-surface-panel-2) 96%,
+    var(--ui-content-primary)
+  );
 }
 .run-files .file-card-name {
   font-size: var(--text-reading);
@@ -12437,6 +12545,89 @@ button.file-card:hover {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Empty file panel: keep the tree control available above the launchers. */
+.task-panel-frame:has(.output-browser-empty)
+  .task-panel-header:not(:has(.task-panel-tabs)) {
+  background: var(--ui-surface-panel);
+  border-color: transparent;
+}
+
+.output-browser-empty {
+  --output-paper: var(--ui-surface-panel);
+  --output-ink: var(--ui-content-muted);
+  display: flex;
+  flex-direction: column;
+  padding: 12px 0 72px;
+
+  .output-launcher {
+    width: min(516px, 100% - 32px);
+    margin: auto;
+  }
+
+  &[data-browsing="true"] .output-launcher {
+    margin-block: 0 auto;
+  }
+
+  .management-search {
+    min-height: 49px;
+    padding-inline: 16px 12px;
+    background: var(--ui-surface-panel);
+    box-shadow: 0 4px 16px
+      color-mix(in srgb, var(--ui-content-primary) 5%, transparent);
+  }
+
+  .output-section-title {
+    margin: 28px 0 10px;
+  }
+
+  .management-search input,
+  .output-section-title h3,
+  .output-category,
+  .output-category-back {
+    font-size: var(--text-reading);
+  }
+
+  .output-category-grid {
+    gap: 8px;
+  }
+
+  .output-category {
+    gap: 12px;
+    padding-inline: clamp(10px, 4.4cqi, 24px);
+    min-height: 88px;
+    border-radius: 16px;
+  }
+
+  .output-category:not(:hover, :focus-visible) {
+    background: color-mix(in srgb, var(--output-ink) 8%, var(--output-paper));
+  }
+
+  .output-category-back {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin-top: 16px;
+    min-height: 32px;
+    padding-inline: 6px 10px;
+    border-radius: 8px;
+    color: var(--ui-content-primary);
+    cursor: pointer;
+  }
+
+  .output-category-back:hover {
+    background: var(--output-hover);
+  }
+}
+
+@container (max-width: 316px) {
+  .output-browser-empty .output-category {
+    min-height: 56px;
+    gap: 6px;
+    border-radius: 10px;
+  }
+}
+
 .output-list-title {
   margin-bottom: 6px;
 }

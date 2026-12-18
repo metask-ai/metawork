@@ -104,6 +104,7 @@ import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
 import {
   allFiles,
+  EmptyOutputBrowser,
   OutputSearch,
   type OutputFilter,
 } from "../features/tasks/OutputFilters.tsx";
@@ -980,6 +981,14 @@ function AppContent() {
   const panelTask = taskPanel.task;
   const panelTab = taskPanel.target.activeTab;
   const outputTab = panelTab?.kind === "outputs" ? panelTab : null;
+  // An absent projection is not evidence of an empty conversation.
+  const showEmptyOutputs =
+    snapshot.capabilities.typedOutputs &&
+    (!panelTab || outputTab) &&
+    (panelTask
+      ? panelTask.conversationOutputs?.length === 0
+      : showingNewTaskDraft);
+  const outputKey = JSON.stringify([panelTask?.id, snapshot.securityEpoch]);
   // With no object open, the panel shows the list when there is one.
   const outputList =
     panelTask &&
@@ -1381,9 +1390,11 @@ function AppContent() {
             webLink={markdownWebLink}
             listSearch={listSearch}
             outputs={
-              panelTask && outputList ? (
+              showEmptyOutputs ? (
+                <EmptyOutputBrowser key={outputKey} />
+              ) : panelTask && outputList ? (
                 <RunOutputs
-                  key={JSON.stringify([panelTask.id, snapshot.securityEpoch])}
+                  key={outputKey}
                   outputs={outputList}
                   loadPreview={run.loadFilePreview}
                   loadThumbnail={run.loadFileThumbnail}

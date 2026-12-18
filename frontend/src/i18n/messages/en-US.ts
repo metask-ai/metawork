@@ -913,7 +913,7 @@ export const enUS = {
     "Complete sign-in in the authorization window.",
   "mcp.install.phase.connecting": "Connecting and discovering tools…",
   "mcp.install.phase.ready":
-    "Installation completed. The tools discovered during installation were authorized.",
+    "All tools found during installation were authorized.",
   "mcp.install.phase.no_tools":
     "Connected. There are currently no tools available to tasks.",
   "mcp.install.phase.failed": "Configuration failed.",
@@ -933,6 +933,9 @@ export const enUS = {
   "mcp.install.failure.timeout": "Installation exceeded its time budget.",
   "mcp.install.credential": "Credential: {slot}",
   "mcp.install.title": "Connector setup",
+  "mcp.install.installed": "{name} installed",
+  "mcp.install.details": "Installation details",
+  "mcp.install.origin": "Server origin",
   "office.request.title": "Office component",
   "office.request.phase.cancelled_download": "The download was cancelled.",
   "office.request.phase.cancelled_install": "The installation was cancelled.",

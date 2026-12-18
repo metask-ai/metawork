@@ -10427,9 +10427,7 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   const toggle = screen.getByRole("button", { name: "Open side panel" });
   assert.equal(toggle.disabled, false);
   fireEvent.click(toggle);
-  assert.ok(
-    screen.getByText("Open a file or review changes from the conversation."),
-  );
+  assert.ok(screen.getByRole("searchbox", { name: "Search files" }));
   await act(async () => fireEvent.click(recentTaskButton(/First task/)));
   const panel = () => within(document.querySelector("#task-panel"));
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
@@ -10806,9 +10804,7 @@ test("layout visibility and share survive Task changes, invalidation, and non-Ta
   fireEvent.click(
     screen.getByRole("button", { name: "New task", exact: true }),
   );
-  assert.ok(
-    screen.getByText("Open a file or review changes from the conversation."),
-  );
+  assert.ok(screen.getByRole("searchbox", { name: "Search files" }));
   assert.equal(shell.getAttribute("data-right-panel-open"), "true");
   fireEvent.click(screen.getByRole("button", { name: "Plugins", exact: true }));
   assert.ok(
@@ -15248,7 +15244,7 @@ function panelTabs() {
   return document.querySelectorAll('#task-panel [role="tab"]');
 }
 
-test("with nothing open, the side panel toggle shows the Task's outputs, and says when there are none", async (ctx) => {
+test("empty outputs allow search and category navigation without opening files or closing the panel", async (ctx) => {
   const fixture = await renderAppFixture(ctx);
   fixture.snapshot.capabilities.typedOutputs = true;
   fixture.snapshot.tasks[0].conversationOutputs = [];
@@ -15260,12 +15256,70 @@ test("with nothing open, the side panel toggle shows the Task's outputs, and say
     await panel.findByText("No outputs yet. Generated files will appear here."),
   );
   assert.equal(panel.queryByRole("tablist", { hidden: true }), null);
-  assert.equal(panel.queryByRole("searchbox"), null);
+  const search = panel.getByRole("searchbox", { name: "Search files" });
+  assert.ok(panel.getByRole("button", { name: "Show file tree" }));
+  assert.equal(panel.queryByRole("listitem"), null);
   assert.ok(
     panel.queryByText(
       "Open a file or review changes from the conversation.",
     ) === null,
   );
+  const user = userEvent.setup({ document });
+  await user.click(panel.getByRole("button", { name: "Show more categories" }));
+  await user.click(panel.getByRole("button", { name: "Videos" }));
+  const back = panel.getByRole("button", { name: "Back Videos" });
+  assert.equal(document.activeElement, back);
+  assert.equal(panel.queryByRole("heading", { name: "File types" }), null);
+  assert.equal(panel.queryByRole("listitem"), null);
+  await user.type(search, "demo");
+  await user.keyboard("{Escape}");
+  assert.equal(search.value, "");
+  assert.equal(document.activeElement, search);
+  await user.keyboard("{Escape}");
+  assert.equal(
+    document.activeElement,
+    panel.getByRole("button", { name: "Videos" }),
+  );
+  await user.click(panel.getByRole("button", { name: "Documents" }));
+  await user.click(panel.getByRole("button", { name: "Back Documents" }));
+  assert.equal(
+    document.activeElement,
+    panel.getByRole("button", { name: "Documents" }),
+  );
+  assert.equal(fixture.previews.length, 0);
+});
+
+test("draft searches stay local, empty Tasks reset them and real outputs replace the launcher", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  fixture.snapshot.capabilities.typedOutputs = true;
+  for (const task of fixture.snapshot.tasks) task.conversationOutputs = [];
+  await publishAppFixture(fixture);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  const panel = within(document.querySelector("#task-panel"));
+  const search = () => panel.getByRole("searchbox", { name: "Search files" });
+  fireEvent.change(search(), { target: { value: "draft" } });
+  assert.equal(panel.queryByRole("button", { name: "Documents" }), null);
+  await selectRecentTask(/First task/);
+  assert.equal(search().value, "");
+  fireEvent.change(search(), { target: { value: "first" } });
+  await selectRecentTask(/Second task/);
+  assert.equal(search().value, "");
+  fireEvent.click(panel.getByRole("button", { name: "Slides" }));
+  const task = fixture.snapshot.tasks[1];
+  task.conversationOutputs = [
+    {
+      id: "0a".repeat(16),
+      displayPath: "result.txt",
+      runId: task.runs[0].id,
+      kind: "file",
+      sizeBytes: "16",
+      redacted: false,
+    },
+  ];
+  await publishAppFixture(fixture);
+  await panel.findByRole("listitem");
+  assert.equal(panel.queryByRole("button", { name: "Back Slides" }), null);
+  assert.equal(search().value, "");
 });
 
 test("while the workspace's files cannot be read, a delivered file offers no preview from it", async (ctx) => {
