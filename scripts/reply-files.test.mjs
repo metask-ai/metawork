@@ -4,11 +4,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, Fragment } from "react";
 import { createServer } from "vite";
-import {
-  deriveTaskReadingPlan,
-  mediaOutputs,
-  undisplayedOutputs,
-} from "../frontend/src/features/tasks/assistant-output.ts";
+import { deriveTaskReadingPlan } from "../frontend/src/features/tasks/assistant-output.ts";
 import { formatFileSize } from "../frontend/src/i18n/formatters.ts";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -1035,18 +1031,19 @@ function filesView(handler, props) {
   );
 }
 
-test("a reply asks about its files one by one and arranges them once, by what they are", async () => {
+test("a reply shows each output by its kind at once and asks only about cards and older history", async () => {
   const { handler } = handlerFixture();
   const asked = [];
   const describe = (target, options) =>
     new Promise((resolve) => asked.push({ target, options, resolve }));
   const outputs = [
     output("text", "results/notes.md"),
-    output("video", "results/clip.txt"),
-    output("opaque", "results/report.docx", { open: "default_app" }),
-    output("image", "results/chart.txt"),
+    output("chart", "results/chart.png", { kind: "image" }),
+    output("clip", "results/clip.mp4", { kind: "video" }),
+    // From older history: no kind until the Host says what each holds.
+    output("image", "results/old.txt", { kind: null }),
+    output("opaque", "results/report.docx", { kind: null }),
   ];
-  const layouts = new Set();
   const mounted = render(filesView(handler, { outputs, describe }));
   const layout = () =>
     [
@@ -1060,32 +1057,240 @@ test("a reply asks about its files one by one and arranges them once, by what th
           : element.className.split(" ")[0],
       )
       .join(" ");
-  for (const index of outputs.keys()) {
-    await waitFor(() => assert.equal(asked.length, index + 1));
-    layouts.add(layout());
-    // Nothing to activate, and nothing to focus, before it is known.
-    assert.ok(!mounted.container.querySelector("button, [tabindex='0']"));
-    assert.equal(
-      mounted.container.querySelectorAll('li[aria-busy="true"]').length,
-      outputs.length,
-    );
-    assert.deepEqual(asked[index].target, outputTarget(outputs[index].id));
-    assert.equal(asked[index].options.priority, "prefetch");
-    await act(async () => asked[index].resolve(described[outputs[index].id]));
-  }
+  // What has a kind takes its place before anyone is asked.
   assert.equal(
     layout(),
-    "reply-image reply-video card:notes.md card:report.docx",
+    "reply-image reply-video card:notes.md pending:old.txt pending:report.docx",
   );
-  assert.deepEqual(
-    [...layouts],
-    ["pending:notes.md pending:clip.txt pending:report.docx pending:chart.txt"],
+  const asks = ["text", "image", "opaque"];
+  for (const [index, id] of asks.entries()) {
+    await waitFor(() => assert.equal(asked.length, index + 1));
+    assert.deepEqual(asked[index].target, outputTarget(id));
+    assert.equal(asked[index].options.priority, "prefetch");
+    // A card is not a preview before the Host found its file.
+    assert.ok(!screen.queryByRole("button", { name: /notes\.md/ }));
+    await act(async () => asked[index].resolve(described[id]));
+  }
+  assert.equal(asked.length, asks.length);
+  // Older history joins its kind once described.
+  assert.equal(
+    layout(),
+    "reply-image reply-image reply-video card:notes.md card:report.docx",
   );
+  assert.ok(mounted.container.querySelector(".reply-image-strip"));
   assert.ok(!mounted.container.querySelector('li[aria-busy="true"]'));
-  // The place an image takes is its own before it is loaded.
-  const image = mounted.container.querySelector(".reply-image-open");
-  assert.equal(image.style.width, "40px");
-  assert.match(image.style.aspectRatio, /40 ?\/ ?20/);
+  assert.ok(
+    screen.getByRole("button", { name: "Preview notes.md, 1.5 KB" }) !== null,
+  );
+  // The place described older history takes is its own before it is loaded.
+  const old = screen.getByRole("button", { name: "Preview results/old.txt" });
+  assert.equal(old.style.width, "40px");
+  assert.match(old.style.aspectRatio, /40 ?\/ ?20/);
+});
+
+// The Host's reduced image of a large original: its own pixels, and the
+// original's size. Synthetic, with the sizes of real wallpapers.
+function reducedOf(id, width, height, source) {
+  return {
+    state: "ready",
+    image: { ...imageResource().image, id, width, height },
+    source,
+    release: () => {},
+  };
+}
+
+function outputsView(handler, outputs, props = {}) {
+  return view(
+    handler,
+    createElement(RunFiles, {
+      taskId: "3",
+      runId: "7",
+      enabled: true,
+      outputs,
+      onOpen: () => {},
+      ...props,
+    }),
+  );
+}
+
+test("three wallpapers past the WebView limits read as one strip, never as cards", async () => {
+  const { handler } = handlerFixture();
+  const reduced = {
+    uhd: reducedOf("uhd", 1024, 576, { width: 3840, height: 2160 }),
+    square: reducedOf("square", 1024, 1024, { width: 6016, height: 6016 }),
+    heavy: reducedOf("heavy", 1024, 1024, { width: 6016, height: 6016 }),
+  };
+  const asked = [];
+  const mounted = render(
+    outputsView(
+      handler,
+      Object.keys(reduced).map((id) =>
+        output(id, `wallpapers/${id}.jpg`, { kind: "image" }),
+      ),
+      {
+        describe: async (target) => {
+          asked.push(target);
+          return described.opaque;
+        },
+        load: async () => assert.fail("a reply shows the reduced images"),
+        loadThumbnail: async (target) => reduced[target.outputId],
+      },
+    ),
+  );
+  await waitFor(() =>
+    assert.equal(
+      mounted.container.querySelectorAll(".reply-media-tile img").length,
+      3,
+    ),
+  );
+  const strip = mounted.container.querySelector(".reply-image-strip");
+  assert.ok(strip !== null, "one strip");
+  assert.equal(strip.querySelectorAll(".reply-media-tile").length, 3);
+  assert.ok(mounted.container.querySelector(".file-card") === null, "no card");
+  assert.deepEqual(asked, []);
+  assert.deepEqual(
+    [...strip.querySelectorAll(".reply-image-open")].map((button) =>
+      button.style.aspectRatio.replaceAll(" ", ""),
+    ),
+    ["1024/576", "1024/1024", "1024/1024"],
+  );
+});
+
+test("two generated and two presented images of a reply share one strip, one box rule, one viewer and one menu", async () => {
+  const { handler } = handlerFixture();
+  const paths = [
+    "generated-images/one.png",
+    "downloads/one.jpg",
+    "generated-images/two.png",
+    "downloads/two.jpg",
+  ];
+  const outputs = paths.map((path, index) =>
+    output(String(index + 1), path, { kind: "image" }),
+  );
+  const original = {
+    state: "ready",
+    content: "",
+    truncated: false,
+    redacted: false,
+    image: imageResource().image,
+    release: () => {},
+  };
+  const mounted = render(
+    outputsView(handler, outputs, {
+      describe: async () => assert.fail("an image is what its record says"),
+      load: async () => original,
+      loadThumbnail: async (target) =>
+        reducedOf(target.outputId, 1024, 768, { width: 4096, height: 3072 }),
+    }),
+  );
+  await waitFor(() =>
+    assert.equal(
+      mounted.container.querySelectorAll(".reply-media-tile img").length,
+      4,
+    ),
+  );
+  assert.equal(
+    mounted.container.querySelectorAll(".reply-image-strip").length,
+    1,
+  );
+  const buttons = [...mounted.container.querySelectorAll(".reply-image-open")];
+  // In the order of their places, whatever made them.
+  assert.deepEqual(
+    buttons.map((button) => button.getAttribute("aria-label")),
+    paths.map((path) => `Preview ${path}`),
+  );
+  // The same box for each.
+  assert.equal(
+    new Set(
+      buttons.map(
+        (button) => `${button.style.width}|${button.style.aspectRatio}`,
+      ),
+    ).size,
+    1,
+  );
+  // The same menu for each.
+  const menus = [];
+  for (const button of buttons) {
+    const menu = await openMenu(button);
+    menus.push(JSON.stringify(menuItems(menu)));
+    await closeMenu(menu);
+  }
+  assert.equal(new Set(menus).size, 1);
+  // One viewer steps through all four, from any of them.
+  for (const index of [0, 3]) {
+    await act(async () => fireEvent.click(buttons[index]));
+    const dialog = await screen.findByRole("dialog");
+    assert.equal(
+      dialog.querySelectorAll("button.reply-image-choice").length,
+      4,
+    );
+    assert.equal(
+      dialog
+        .querySelectorAll("button.reply-image-choice")
+        [index].getAttribute("aria-pressed"),
+      "true",
+    );
+    await act(async () => fireEvent.keyDown(dialog, { key: "Escape" }));
+    await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
+  }
+  // The reply itself has nothing to step through.
+  assert.ok(mounted.container.querySelector(".reply-image-choice") === null);
+});
+
+test("an image the Host will not show in place becomes a card there, and says why", async () => {
+  const { handler } = handlerFixture();
+  const answers = {
+    huge: { state: "unsupported", reason: "image_limit" },
+    moving: { state: "unsupported", reason: "animated_image" },
+    // What it holds now is not an image at all: it is simply a file.
+    changed: { state: "unsupported" },
+    fine: reducedOf("fine", 1024, 768, null),
+  };
+  const asked = [];
+  const mounted = render(
+    outputsView(
+      handler,
+      Object.keys(answers).map((id) =>
+        output(id, `pictures/${id}.png`, {
+          kind: "image",
+          open: "default_app",
+        }),
+      ),
+      {
+        describe: async (target) => {
+          asked.push(target.outputId);
+          return described.opaque;
+        },
+        load: async () => assert.fail("no viewer was opened"),
+        loadThumbnail: async (target) => answers[target.outputId],
+      },
+    ),
+  );
+  const why = (reason) =>
+    `, ${translate("en-US", `file_preview.state.${reason}`)}`;
+  for (const [id, reason] of [
+    ["huge", why("image_limit")],
+    ["moving", why("animated_image")],
+    ["changed", ""],
+  ]) {
+    const card = await screen.findByRole("group", {
+      name: `${id}.png, 2.3 MB${reason}`,
+    });
+    // In its own place in the strip, with its menu.
+    const tiles = [...mounted.container.querySelectorAll(".reply-media-tile")];
+    assert.equal(
+      tiles.findIndex((tile) => tile.contains(card)),
+      Object.keys(answers).indexOf(id),
+    );
+    const menu = await openMenu(card);
+    assert.deepEqual(disabledItems(menu), []);
+    await closeMenu(menu);
+  }
+  assert.deepEqual([...asked].sort(), ["changed", "huge", "moving"]);
+  assert.equal(
+    mounted.container.querySelectorAll(".reply-media-tile img").length,
+    1,
+  );
 });
 
 test("a reply keeps its files while they cannot be read and asks again when one is delivered again", async () => {
@@ -1095,7 +1300,11 @@ test("a reply keeps its files while they cannot be read and asks again when one 
     asked.push(target.outputId);
     return described[target.outputId];
   };
-  const outputs = [output("video", "clip.mp4"), output("text", "notes.md")];
+  // A video from older history is one once the Host said so.
+  const outputs = [
+    output("video", "clip.mp4", { kind: null }),
+    output("text", "notes.md"),
+  ];
   const mounted = render(filesView(handler, { outputs, describe }));
   await waitFor(() =>
     assert.ok(mounted.container.querySelector(".reply-video")),
@@ -1248,7 +1457,7 @@ test("a reply asks again when it comes back into view and keeps its arrangement 
     assert.equal(asked[1].options.signal.aborted, true);
     await act(async () => asked[1].resolve(described.opaque));
     assert.equal(
-      mounted.container.querySelectorAll('[data-pending="true"]').length,
+      mounted.container.querySelectorAll('li[aria-busy="true"]').length,
       2,
     );
     await visibility.set(true);
@@ -1893,115 +2102,92 @@ test("a click on the empty area closes the viewer, and a press on the image, a c
   );
 });
 
-test("a reply shows each of its files once", () => {
-  const place = { afterOutputCount: 1, presentationOrder: "1" };
-  const media = (kind, item) => ({
-    kind,
-    identity: `9:${kind}:${item.id}`,
-    output: item,
-  });
-  const picture = output("1", "a.png", { kind: "image", anchor: place });
-  const clip = output("2", "clip.mp4", { kind: "video", anchor: place });
-  const text = {
-    kind: "assistant",
-    identity: "9:output:0",
-    parts: [
-      {
-        identity: "9:output:0",
-        ordinal: 0,
-        content: "See [notes](notes.md) and [clip](other/clip.mp4).",
-        disposition: "final",
-      },
-    ],
+const readingRun = (values = {}) => ({
+  id: "9",
+  phase: "completed",
+  terminal: { outcome: "completed", cause: null, feedback: {} },
+  activity: null,
+  input: { kind: "text", text: "", redacted: false },
+  submission: null,
+  additionalInputs: [],
+  output: {
+    commentary: ["Working"],
+    response: "See [notes](notes.md) and [clip](other/clip.mp4).",
+    responseKind: "final",
+    provisional: "",
     redacted: false,
-  };
-  const entries = [text, media("image", picture), media("video", clip)];
-  const shown = (outputs, flow = entries) =>
-    undisplayedOutputs(outputs, flow).map((item) => item.id);
-  // An image or a video of this reply is the output itself.
-  assert.deepEqual(shown([picture, clip]), []);
-  // A link is a mention: the card stays.
-  assert.deepEqual(shown([output("3", "notes.md")]), ["3"]);
-  assert.deepEqual(shown([output("4", "other/clip.mp4")]), ["4"]);
-  // Another reply showing it does not count.
-  assert.deepEqual(shown([picture], [text]), ["1"]);
-  // Nor does a video that has no place in the reading flow.
-  assert.deepEqual(shown([clip], [text]), ["2"]);
-  assert.deepEqual(shown([], entries), []);
-  // Only an image or a video with a path left shows where it happened; an
-  // earlier output this Run only updated has no place in it.
-  assert.deepEqual(
-    mediaOutputs([
-      picture,
-      clip,
-      output("3", "notes.md"),
-      output("5", "", { kind: "image", anchor: place, redacted: true }),
-      output("6", "old.png", { kind: "image", updated: true }),
-    ]).map((item) => item.id),
-    ["1", "2"],
+    provisionalRedacted: false,
+  },
+  fileReferences: { links: [], linksComplete: true },
+  toolLog: { count: "0", revision: "0" },
+  process: { revision: "0", segments: [] },
+  fileChanges: null,
+  outputs: [],
+  ...values,
+});
+const readingFlow = (run) =>
+  deriveTaskReadingPlan({ id: "3", runs: [run], inputSubmissions: [] }).runs[0]
+    .flow;
+const shownOutputs = (flow) =>
+  flow.flatMap((entry) =>
+    entry.kind === "outputs" ? entry.outputs.map((item) => item.id) : [],
   );
+
+test("a reply shows each of its outputs once, wherever it reads", () => {
+  const place = { afterOutputCount: 1, presentationOrder: "1" };
+  const outputs = [
+    output("1", "a.png", { kind: "image", anchor: place }),
+    output("2", "clip.mp4", { kind: "video", anchor: place }),
+    // A link in the answer is a mention: the card stays.
+    output("3", "notes.md"),
+    output("4", "", { kind: "image", anchor: place, redacted: true }),
+    output("5", "old.png", { kind: "image", updated: true }),
+  ];
+  for (const phase of ["running", "completed", "failed"]) {
+    const shown = shownOutputs(
+      readingFlow(
+        readingRun({
+          phase,
+          terminal:
+            phase === "running"
+              ? null
+              : { outcome: phase, cause: null, feedback: {} },
+          outputs,
+        }),
+      ),
+    );
+    assert.deepEqual([...shown].sort(), ["1", "2", "3", "4", "5"], phase);
+  }
 });
 
-test("the files of a reply follow its last output and come before what supplements it", () => {
-  const run = (values = {}) => ({
-    id: "9",
-    phase: "completed",
-    terminal: { outcome: "completed", cause: null, feedback: {} },
-    activity: null,
-    input: { kind: "text", text: "", redacted: false },
-    submission: null,
-    additionalInputs: [],
-    output: {
-      commentary: ["Working"],
-      response: "Done",
-      responseKind: "final",
-      provisional: "",
-      redacted: false,
-      provisionalRedacted: false,
-    },
-    fileReferences: { links: [], linksComplete: true },
-    toolLog: { count: "0", revision: "0" },
-    process: { revision: "0", segments: [] },
-    fileChanges: null,
-    outputs: [
-      output("1", "a.png", {
-        kind: "image",
-        anchor: { afterOutputCount: 1, presentationOrder: "1" },
-      }),
-      output("2", "notes.md"),
-      // An old video without a place has none in the flow.
-      output("3", "old.mp4", { kind: "video" }),
-    ],
-    ...values,
-  });
-  const plan = (value) =>
-    deriveTaskReadingPlan({ id: "3", runs: [value], inputSubmissions: [] })
-      .runs[0].flow;
-  const entries = plan(run());
-  assert.deepEqual(
-    entries.map((entry) => entry.kind),
-    ["fold", "assistant", "image", "files", "supplement"],
+test("the outputs of a reply follow its answer and come before what supplements it", () => {
+  const flow = readingFlow(
+    readingRun({
+      outputs: [
+        output("1", "a.png", {
+          kind: "image",
+          anchor: { afterOutputCount: 1, presentationOrder: "1" },
+        }),
+        output("2", "notes.md"),
+        // An old video without a place reads with the rest.
+        output("3", "old.mp4", { kind: "video" }),
+      ],
+    }),
   );
   assert.deepEqual(
-    entries.find((entry) => entry.kind === "files").outputs.map((o) => o.id),
-    ["2", "3"],
+    flow.map((entry) => entry.kind),
+    ["fold", "assistant", "outputs", "supplement"],
   );
-  assert.equal(
-    entries.find((entry) => entry.kind === "files").identity,
-    "9:files",
+  const block = flow.find((entry) => entry.kind === "outputs");
+  // Images, then videos, then files.
+  assert.deepEqual(
+    block.outputs.map((o) => o.id),
+    ["1", "3", "2"],
   );
-  // Nothing left to show is no entry at all.
+  assert.equal(block.identity, "9:outputs:1");
+  // Nothing to show is no entry at all.
   assert.equal(
-    plan(
-      run({
-        outputs: [
-          output("1", "a.png", {
-            kind: "image",
-            anchor: { afterOutputCount: 1, presentationOrder: "1" },
-          }),
-        ],
-      }),
-    ).some((entry) => entry.kind === "files"),
+    readingFlow(readingRun()).some((entry) => entry.kind === "outputs"),
     false,
   );
 });

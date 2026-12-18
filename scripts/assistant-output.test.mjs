@@ -379,17 +379,21 @@ function image(id, anchor, order) {
     redacted: false,
   };
 }
+// Outputs read as their kind when they share one, else as "outputs".
+function outputsLabel(outputs) {
+  const kinds = new Set(outputs.map((item) => item.kind));
+  const kind = kinds.size === 1 ? [...kinds][0] : "outputs";
+  return `${kind}:${outputs.map((item) => item.id).join("+")}`;
+}
 function flowLabels(flow) {
   return flow.map((entry) =>
     entry.kind === "assistant"
       ? entry.parts.map((part) => part.ordinal)
-      : entry.kind === "image"
-        ? `image:${entry.output.id}`
-        : entry.kind === "video"
-          ? `video:${entry.output.id}`
-          : entry.kind === "input"
-            ? `user:${entry.input.id}`
-            : entry.kind,
+      : entry.kind === "outputs"
+        ? outputsLabel(entry.outputs)
+        : entry.kind === "input"
+          ? `user:${entry.input.id}`
+          : entry.kind,
   );
 }
 function projectedRun(id, overrides = {}) {
@@ -483,9 +487,195 @@ test("generated media follows its assistant text in streaming and terminal Runs"
         deriveTaskReadingPlan({ runs: [run], inputSubmissions: [] }).runs[0]
           .flow,
       ),
-      ["fold", [1], "image:picture", "video:clip", "supplement", "user:1"],
+      ["fold", [1], "outputs:picture+clip", "supplement", "user:1"],
     );
   }
+});
+
+// A Run that searched, presented a report and a screenshot, then drew a chart
+// and a clip: every output carries a kind and a place, never how it was made.
+function presentedRun(phase, extra = {}) {
+  const place = (anchor, order) => ({
+    afterOutputCount: anchor,
+    presentationOrder: order,
+  });
+  const value = projectedRun("7", {
+    phase,
+    terminal: phase === "running" ? null : { outcome: phase },
+    output: output({
+      commentary: ["Searching", "Drawing"],
+      ...(phase === "running"
+        ? { provisional: "Here" }
+        : { response: "Here", responseKind: "final" }),
+    }),
+    media: [
+      {
+        id: "report",
+        displayPath: "report.pdf",
+        kind: "file",
+        anchor: place(1, "3"),
+        sizeBytes: "9",
+        redacted: false,
+      },
+      image("shot", 1, "4"),
+      image("chart", 2, "7"),
+      { ...image("clip", 2, "8"), displayPath: "clip.mp4", kind: "video" },
+    ],
+    ...extra,
+  });
+  value.process.segments = [processSegment("2", 1), processSegment("6", 2)];
+  return value;
+}
+const readingPlan = (run) =>
+  deriveTaskReadingPlan({ runs: [run], inputSubmissions: [] }).runs[0].flow;
+
+test("an output reads where it was shown while the Run works, and below the answer by kind once it completed", () => {
+  const working = readingPlan(presentedRun("running"));
+  // Each at its place: a card where the report was presented, the
+  // screenshot next to it, the chart and the clip after the second step.
+  assert.deepEqual(flowLabels(working), [
+    [0],
+    "group",
+    "file:report",
+    "image:shot",
+    [1],
+    "group",
+    "image:chart",
+    "video:clip",
+    [2],
+    "supplement",
+  ]);
+  const done = readingPlan(presentedRun("completed"));
+  // Images, then videos, then files, each in the order of their places.
+  assert.deepEqual(flowLabels(done), [
+    "fold",
+    [2],
+    "outputs:shot+chart+clip+report",
+    "supplement",
+  ]);
+  // The first picture keeps its identity, and so what it already shows.
+  assert.equal(
+    done.find((entry) => entry.kind === "outputs").identity,
+    working.find((entry) => entry.outputs?.[0].id === "shot").identity,
+  );
+  // A Run that stopped keeps its outputs where they happened.
+  assert.deepEqual(
+    flowLabels(readingPlan(presentedRun("stopped"))).filter((label) =>
+      String(label).includes(":"),
+    ),
+    ["file:report", "image:shot", "image:chart", "video:clip"],
+  );
+});
+
+test("adjacent outputs of one kind read together and keep the first one's identity as more arrive", () => {
+  const two = [image("a", 1, "3"), image("b", 1, "4")];
+  const run = (media) => {
+    const value = presentedRun("running", { media });
+    value.process.segments = [processSegment("2", 1)];
+    return value;
+  };
+  const first = readingPlan(run(two.slice(0, 1)));
+  const both = readingPlan(run(two));
+  assert.deepEqual(flowLabels(both), [
+    [0],
+    "group",
+    "image:a+b",
+    [1],
+    [2],
+    "supplement",
+  ]);
+  assert.equal(
+    both.find((entry) => entry.kind === "outputs").identity,
+    first.find((entry) => entry.kind === "outputs").identity,
+  );
+  // Another kind between them parts them.
+  const split = [
+    two[0],
+    { ...image("c", 1, "4"), kind: "file" },
+    image("b", 1, "5"),
+  ];
+  assert.deepEqual(
+    flowLabels(readingPlan(run(split))).filter((label) =>
+      String(label).includes(":"),
+    ),
+    ["image:a", "file:c", "image:b"],
+  );
+});
+
+test("a file presented twice in one turn reads once, where it was presented last", () => {
+  // The Host keeps one record per path and moves it to the latest place.
+  const again = {
+    id: "report",
+    displayPath: "report.pdf",
+    kind: "file",
+    anchor: { afterOutputCount: 2, presentationOrder: "7" },
+    sizeBytes: "9",
+    redacted: false,
+  };
+  const working = readingPlan(
+    presentedRun("running", { media: [again, image("shot", 1, "4")] }),
+  );
+  assert.deepEqual(
+    flowLabels(working).filter((label) => String(label).includes(":")),
+    ["image:shot", "file:report"],
+  );
+  assert.deepEqual(flowLabels(working).slice(3, 6), [
+    [1],
+    "group",
+    "file:report",
+  ]);
+});
+
+test("two generated and two presented images of one turn read as one strip of four in the order of their places", () => {
+  // Nothing in an output says how it was made: these are four images.
+  const media = [
+    { ...image("g1", 1, "3"), displayPath: "generated-images/one.png" },
+    { ...image("d1", 1, "4"), displayPath: "downloads/one.jpg" },
+    { ...image("g2", 2, "7"), displayPath: "generated-images/two.png" },
+    { ...image("d2", 2, "8"), displayPath: "downloads/two.jpg" },
+  ];
+  const done = readingPlan(presentedRun("completed", { media }));
+  assert.deepEqual(flowLabels(done), [
+    "fold",
+    [2],
+    "image:g1+d1+g2+d2",
+    "supplement",
+  ]);
+});
+
+test("an output with no place reads at the end of the reply, and after the placed ones of its kind once completed", () => {
+  const extra = (phase) => ({
+    media: [
+      image("placed", 1, "3"),
+      // An earlier output this Run updated, and a delivery from older
+      // history with no kind yet.
+      { ...image("earlier", 1, "1"), anchor: null, updated: true },
+      {
+        ...image("legacy", 1, "1"),
+        displayPath: "legacy.bin",
+        kind: null,
+        anchor: null,
+      },
+    ],
+    additionalInputs: phase === "failed" ? [positionedInput("1", 3, "9")] : [],
+  });
+  const failed = readingPlan(presentedRun("failed", extra("failed")));
+  assert.deepEqual(flowLabels(failed), [
+    [0],
+    "group",
+    "image:placed",
+    [1],
+    "group",
+    [2],
+    "outputs:earlier+legacy",
+    "supplement",
+    "user:1",
+  ]);
+  const done = readingPlan(presentedRun("completed", extra("completed")));
+  assert.deepEqual(
+    flowLabels(done).filter((label) => String(label).includes(":")),
+    ["outputs:placed+earlier+legacy"],
+  );
 });
 
 test("image and message prefix anchors survive discard followed by slot reuse", () => {
@@ -589,16 +779,15 @@ test("legacy images follow Run text and precede details and old or new continuat
       "user:1",
       "fold",
       [1],
-      "image:old-a",
-      "image:old-b",
+      "image:old-a+old-b",
       "supplement",
       "submission",
     ]);
     assert.deepEqual(
       plan.runs[0].flow
-        .filter((entry) => entry.kind === "image")
+        .filter((entry) => entry.kind === "outputs")
         .map((entry) => entry.identity),
-      ["7:image:old-a", "7:image:old-b"],
+      ["7:outputs:old-a"],
     );
     assert.equal(plan.runs[1].showRoot, false);
   }
