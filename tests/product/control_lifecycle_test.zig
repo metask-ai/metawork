@@ -6257,7 +6257,7 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 18), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 19), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
     for ([_][]const u8{ "ViewImage", "LoadPythonRuntime" }) |expected| for (restored_tools) |name| {
         if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), expected)) break;
@@ -17967,6 +17967,179 @@ test "a working directory that is not explicitly trusted, and a scheduled Task, 
     const scheduled = task.durable.runs[0].?.instructions.?;
     try std.testing.expect(scheduled.project == null);
     try std.testing.expectEqual(task_state.product_instructions.State.applied, scheduled.global.state);
+}
+
+// Memory rides a Run's profile with the user's instructions: installed
+// when its section changes, and never left stale when it cannot be.
+
+const MemoryData = struct {
+    engine: @import("metawork_fs_engine").Engine = undefined,
+
+    /// Opens the store under `<files>/data` for `control`.
+    fn open(self: *MemoryData, files: *InstructionFiles, control: *product_control.Runtime) !void {
+        self.engine.init(std.testing.io);
+        try files.tmp.dir.createDirPath(std.testing.io, "data");
+        const data = try files.tmp.dir.openDir(std.testing.io, "data", .{});
+        defer data.close(std.testing.io);
+        control.openMemory(self.engine.files(0), data);
+        try std.testing.expect(control.memory_store.?.available());
+    }
+
+    fn deinit(self: *MemoryData) void {
+        self.engine.deinit();
+    }
+
+    fn save(control: *product_control.Runtime, target: product_control.memory.store.Target, id: []const u8, description: []const u8) !void {
+        const saved = try control.memory_store.?.save(target, id, .{ .type = .feedback, .description = description, .text = "Kept for later tasks." }, .{ .seconds = 1_797_566_400 });
+        try std.testing.expect(saved == .saved);
+    }
+};
+
+fn memorySection(profile: fixture.FakePromptProfile) ?[]const u8 {
+    const index = profile.find("host:memory") orelse return null;
+    return profile.sectionText(index);
+}
+
+test "a Run carries the memory section before the user's instructions, and an unchanged one costs no Core call" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 8,
+    }, configuration);
+    defer control.deinit();
+    var data: MemoryData = .{};
+    try data.open(&files, &control);
+    defer data.deinit();
+    try installControlExecution(&control);
+    try MemoryData.save(&control, .global, "tone", "Answer briefly");
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+
+    const first = try runInstructionTurn(&control, task_id, "first");
+    try std.testing.expectEqual(@as(usize, 1), promptUpdates());
+    const profile = instructionProfile();
+    const memory_index = profile.find("host:memory").?;
+    try std.testing.expectEqual(wire.PROMPT_OP_ADD, profile.ops[memory_index]);
+    try std.testing.expectEqual(@as(i64, 9700), profile.orders[memory_index]);
+    try std.testing.expect(memory_index < profile.find("host:user-instructions-global").?);
+    const section = memorySection(profile).?;
+    try std.testing.expect(std.mem.startsWith(u8, section, "# Memory\n\n"));
+    try std.testing.expect(std.mem.indexOf(u8, section, "## Global notes\n- tone (feedback): Answer briefly\n") != null);
+    // The Task's workspace is its project: its scope is listed, still empty.
+    try std.testing.expect(std.mem.indexOf(u8, section, "## Project notes: workspace\n(none yet)") != null);
+    try std.testing.expectEqual(@as(u32, 1), first.memory.?.applied.global);
+    try std.testing.expect(first.memory.?.applied.reinstalled);
+    try std.testing.expect(first.memory_project != null);
+
+    // Nothing changed: no Core call, and the Run reports what it carries.
+    const second = try runInstructionTurn(&control, task_id, "second");
+    try std.testing.expectEqual(@as(usize, 1), promptUpdates());
+    try std.testing.expect(!second.memory.?.applied.reinstalled);
+    try std.testing.expectEqual(@as(u32, 1), second.memory.?.applied.global);
+
+    // A note another Task saved reaches this one's next Run.
+    try MemoryData.save(&control, .global, "dates", "Write absolute dates");
+    const third = try runInstructionTurn(&control, task_id, "third");
+    try std.testing.expectEqual(@as(usize, 2), promptUpdates());
+    try std.testing.expectEqual(@as(u32, 2), third.memory.?.applied.global);
+    try std.testing.expect(std.mem.indexOf(u8, memorySection(instructionProfile()).?, "- dates (feedback): Write absolute dates") != null);
+
+    // Turned off: the section goes, and the Run reports it.
+    try std.testing.expect((try control.setMemoryEnabled(false)) == .saved);
+    const off = try runInstructionTurn(&control, task_id, "off");
+    try std.testing.expectEqual(@as(usize, 3), promptUpdates());
+    try std.testing.expect(memorySection(instructionProfile()) == null);
+    try std.testing.expect(off.memory.? == .off);
+    try std.testing.expect(off.memory_project == null);
+    try std.testing.expect(instructionProfile().find("host:user-instructions-global") != null);
+}
+
+test "a memory section Core refuses is left out, and one that must change but cannot ends the turn's preparation" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 12,
+    }, configuration);
+    defer control.deinit();
+    var data: MemoryData = .{};
+    try data.open(&files, &control);
+    defer data.deinit();
+    try installControlExecution(&control);
+    try MemoryData.save(&control, .global, "tone", "Answer briefly");
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+
+    // Core refuses any profile with the section: the Agent installs the
+    // same profile without it, and the Run goes on carrying no memory.
+    fake_core.lock();
+    fake_core.prompt_reject_marker = "Answer briefly";
+    fake_core.unlock();
+    const refused = try runInstructionTurn(&control, task_id, "refused");
+    try std.testing.expectEqual(@as(usize, 2), promptUpdates());
+    try std.testing.expect(memorySection(instructionProfile()) == null);
+    try std.testing.expect(instructionProfile().find("host:user-instructions-global") != null);
+    try std.testing.expectEqual(product_task.MemoryUse{ .unavailable = .not_installed }, refused.memory.?);
+    try std.testing.expect(refused.memory_project == null);
+    fake_core.lock();
+    fake_core.prompt_reject_marker = null;
+    fake_core.unlock();
+    const installed = try runInstructionTurn(&control, task_id, "installed");
+    try std.testing.expect(installed.memory.? == .applied);
+    const carried = instructionProfile();
+    const project = (try control.taskProjectId(task_id)).?;
+
+    // Each way the section must change while no profile can be installed:
+    // the turn is not prepared, and the Session keeps the profile it had,
+    // which no Run then starts with.
+    const Change = enum { content, off, project };
+    for ([_]Change{ .content, .off, .project }) |change| {
+        switch (change) {
+            .content => try MemoryData.save(&control, .global, "dates", "Write absolute dates"),
+            .off => try std.testing.expect((try control.setMemoryEnabled(false)) == .saved),
+            .project => try control.setTaskProject(task_id, null),
+        }
+        fake_core.lock();
+        fake_core.forced_prompt_status = wire.STATUS_OUT_OF_MEMORY;
+        fake_core.unlock();
+        try std.testing.expectError(error.InstructionsUpdateFailed, runPreparedTask(&control, task_id, .{ .text = "must change" }));
+        try std.testing.expect(std.meta.eql(carried, instructionProfile()));
+        // Undone, the section is the one the Session carries again.
+        switch (change) {
+            .content => {
+                var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer arena.deinit();
+                const view = try control.viewMemory(arena.allocator(), .global, "dates.md");
+                try std.testing.expect((try control.deleteMemory(.global, "dates.md", view.ready.version)) == .deleted);
+            },
+            .off => try std.testing.expect((try control.setMemoryEnabled(true)) == .saved),
+            .project => try control.setTaskProject(task_id, project),
+        }
+        const again = try runInstructionTurn(&control, task_id, "again");
+        try std.testing.expect(again.memory.? == .applied);
+        try std.testing.expect(!again.memory.?.applied.reinstalled);
+    }
 }
 
 test "a lost Session fails only that turn, a busy one defers it, and later turns carry the instructions" {

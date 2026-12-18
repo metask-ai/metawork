@@ -1397,6 +1397,9 @@ fn addLifecycleTests(
             .link_libc = link_libc,
         });
         cases.addImport("lifecycle_fixture", fixture);
+        // Control's memory cases open the store over the engine Application
+        // composes.
+        cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
         cases.addOptions("review_audit_fixture", review_audit_fixture);
         const artifact = b.addTest(.{
             .root_module = cases,

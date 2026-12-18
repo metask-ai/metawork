@@ -17,6 +17,7 @@
     "Skill": "skill",
     "ManageMcp": "manage_mcp",
     "ManageScheduledTasks": "scheduled_tasks",
+    "ManageMemory": "memory",
     "mcp__demo__lookup": "mcp",
     "UnknownTool": "other"
   },

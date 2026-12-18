@@ -314,7 +314,10 @@ pub const Outcome = union(enum) {
 /// GenerateVideo costs far more and runs far longer, and still asks; so do
 /// ManageMcp's add and remove. Only the Host namespace's tools are these: a
 /// same-named MCP or built-in tool is not (as in `hostToolPermissionContext`).
-pub const routine_host_tools = [_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage" };
+/// ManageMemory writes only MetaWork's own memory notes, which the
+/// conversation's card shows and Settings undoes; a Run without memory never
+/// reaches it.
+pub const routine_host_tools = [_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage", "ManageMemory" };
 
 fn routineHostTool(request: Request) bool {
     if (request.tool_namespace != .host) return false;

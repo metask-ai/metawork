@@ -482,6 +482,8 @@ pub const FileReaderPreparation = struct {
     prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
 };
 
+pub const MemoryPreparation = task_state.MemoryPreparation;
+
 pub const OperationEffects = struct {
     /// Image routing for Composer acceptance before the selected Session is installed.
     reference_images: bool = false,
@@ -507,6 +509,11 @@ pub const OperationEffects = struct {
     /// The user instruction files as this turn's start found them. Borrowed
     /// only during prepareRun; null when the caller prepared none.
     instructions: ?*const product_instructions.Preparation = null,
+    /// The memory this turn's start found. Borrowed only during prepareRun;
+    /// null when the caller prepared none, which a Run takes as off.
+    memory: ?*const MemoryPreparation = null,
+    /// ManageMemory: given only to Runs that carry memory.
+    memory_tool: ?agent.ManageMemoryInput = null,
     text: TextProjection,
     release: ReleaseEffects,
     executor: ExecutorPort,
@@ -1618,6 +1625,45 @@ pub const Runtime = struct {
             .source_id = models_contract.providerSourceId(execution.provider_id) orelse execution.provider_id,
             .model_id = execution.model,
         };
+    }
+
+    /// What a Run's ManageMemory call may do: the project scope it was
+    /// prepared with. Null when the Run is not the Task's active one or does
+    /// not carry memory.
+    pub const MemoryRun = struct {
+        /// The Run is stopping or its Task is going: nothing more is done.
+        stopping: bool,
+        project: ?task_state.MemoryProject,
+    };
+
+    pub fn memoryRun(self: *const Runtime, task_id: u64, run_id: u64) ?MemoryRun {
+        const task = self.findConst(task_id) orelse return null;
+        if (task.runtime.active_run_id != run_id) return null;
+        const run = task_state.findRunConst(task.durable.runs, run_id) orelse return null;
+        const used = run.memory orelse return null;
+        if (used != .applied or run.permission_interaction != .interactive) return null;
+        const phase = task_state.runPhase(run);
+        return .{
+            .stopping = task.deletion != .idle or task.runtime.cancel_requested or task.runtime.close_requested or
+                task_state.terminalPayload(run) != null or phase == .stopping or phase == .stopped or phase == .cancelled,
+            .project = run.memory_project,
+        };
+    }
+
+    /// The memory section a Task's Session carries now, by its key.
+    pub fn installedMemoryKey(self: *const Runtime, task_id: u64) ?[32]u8 {
+        const task = self.findConst(task_id) orelse return null;
+        const attached = task.runtime.attachedConst() orelse return null;
+        return attached.memory_key;
+    }
+
+    /// Hands the Host's result for a Run's ManageMemory call to the Session,
+    /// whose call waits for it. Dropped once nobody waits.
+    pub fn answerMemory(self: *Runtime, task_id: u64, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) void {
+        const task = self.find(task_id) orelse return;
+        var access = task.runtime.acquireAccess() catch return;
+        defer access.deinit();
+        access.answerMemory(run_id, request_id, succeeded, bytes) catch {};
     }
 
     /// Hands the Host's result for a Run's ManageScheduledTasks call to the

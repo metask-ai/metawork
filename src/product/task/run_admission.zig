@@ -128,7 +128,8 @@ pub fn prepareRun(
     try applyReasoningEffort(self.log_sink, task, &access, effects.reasoning_effort);
     // The Session is idle and stays so until the Run is prepared: the one
     // place a changed instruction file reaches this Run and not a later one.
-    const instructions_used = try applyInstructions(self.log_sink, task, &access, effects, interaction);
+    const installed = try applyInstructions(self.log_sink, task, &access, effects, interaction);
+    const instructions_used = installed.instructions;
     const execution = try taskExecutionInput(task);
     var input_parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
     var input_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -145,6 +146,10 @@ pub fn prepareRun(
     // scheduled run never makes or changes one.
     var scheduled_tasks = if (interaction == .interactive) effects.schedule_tool else null;
     if (scheduled_tasks) |*value| value.task_id = task.durable.id;
+    // Only a Run that carries memory may manage it; any other leaves the
+    // tool out of its tools.
+    var memory_tool = if (installed.memory == .applied) effects.memory_tool else null;
+    if (memory_tool) |*value| value.task_id = task.durable.id;
     // The Session is idle here and stays so until the Run is prepared, so
     // this is the one place where the Conversation this input is about to
     // enter can be named. Both numbers come from one read.
@@ -203,7 +208,7 @@ pub fn prepareRun(
     };
     var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
-    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, null);
+    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, memory_tool);
     var prepared = true;
     errdefer if (prepared)
         task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -221,6 +226,8 @@ pub fn prepareRun(
     run_record.host_input_bytes = input_bytes;
     run_record.durable_budget = effects.limits.durable_budget;
     run_record.instructions = instructions_used;
+    run_record.memory = installed.memory;
+    run_record.memory_project = if (memory_tool != null) installed.project else null;
     run_record.instructions_project_path = try projectInstructionsPath(effects, instructions_used);
     // A rewind leaves the Conversation ending just below the position it
     // named, so the input takes that position exactly. Everything from
@@ -996,15 +1003,45 @@ pub fn cleanRunEffects(effects: OperationEffects) OperationEffects {
 /// cannot be read or that Core refuses is left out, and a Session that cannot
 /// be updated keeps what it had. A busy Session defers the Run, and a Session
 /// lost on the way fails it, as any other use of a lost Session would.
+/// What a Run's start left on its Session's profile.
+pub const Installed = struct {
+    instructions: ?product_instructions.InstructionsUse,
+    memory: task_state.MemoryUse,
+    /// The project scope of the memory the Run carries.
+    project: ?task_state.MemoryProject = null,
+};
+
+/// Installs the user instructions and the memory section this turn found,
+/// when they differ from what the Session's profile carries.
+///
+/// The memory section fails closed (docs/product-architecture.md, 记忆存储):
+/// when it must change and no new profile can be installed, the Run is not
+/// prepared, so it never goes on with the memory the Session had. A profile
+/// Core refuses with the section is tried without it first, by the Agent.
 pub fn applyInstructions(
     log_sink: ?log.Sink,
     task: *task_state.Task,
     access: *task_agent_session.Access,
     effects: OperationEffects,
     interaction: task_state.PermissionInteraction,
-) RunError!?product_instructions.InstructionsUse {
-    const preparation = effects.instructions orelse return null;
-    const attached = task.runtime.attached() orelse return null;
+) RunError!Installed {
+    // A scheduled Run carries no memory: nobody sees its cards.
+    const memory: runtime.MemoryPreparation = if (interaction == .interactive)
+        (if (effects.memory) |value| value.* else .off)
+    else
+        .off;
+    const wanted: ?[32]u8 = switch (memory) {
+        .ready => |ready| ready.key,
+        .off, .unavailable => null,
+    };
+    const attached = task.runtime.attached() orelse return .{ .instructions = null, .memory = memoryLeftOut(memory) };
+    const memory_changes = !std.meta.eql(wanted, attached.memory_key);
+    const preparation = effects.instructions orelse {
+        // Only a Composition that never prepares instructions gets here,
+        // and it never installed a section either.
+        if (attached.memory_key != null and memory_changes) return error.InvalidInput;
+        return .{ .instructions = null, .memory = memoryLeftOut(memory) };
+    };
     const unattended = interaction == .noninteractive;
     const candidate = switch (preparation.found) {
         .unchanged => {
@@ -1012,19 +1049,27 @@ pub fn applyInstructions(
             // bug, which must not carry the wrong section into the Run.
             if (attached.instructions) |installed| if (installed.fingerprint.unattended != unattended)
                 return error.InvalidInput;
-            return if (attached.instructions) |installed| installed.use else null;
+            // Control reads the files again whenever the memory section
+            // changes, so the profile can be installed whole.
+            if (memory_changes) return error.InvalidInput;
+            return memoryKept(.{ .instructions = if (attached.instructions) |installed| installed.use else null, .memory = .off }, memory, false);
         },
         .changed => |*value| value,
     };
     if (candidate.fingerprint.unattended != unattended) return error.InvalidInput;
     const carries = if (attached.instructions) |installed| installed.sections else false;
     // A Session without added sections needs no call to stay so.
-    if (!candidate.hasDocuments() and !unattended and !carries) {
+    if (!candidate.hasDocuments() and !unattended and !carries and wanted == null and attached.memory_key == null) {
         const use = candidate.use(.{});
         attached.instructions = .{ .fingerprint = candidate.fingerprint, .use = use, .sections = false };
-        return use;
+        return .{ .instructions = use, .memory = memoryLeftOut(memory) };
     }
-    const applied = access.setInstructions(candidate.instructions()) catch |err| switch (err) {
+    var request = candidate.instructions();
+    request.memory = switch (memory) {
+        .ready => |ready| ready.section,
+        .off, .unavailable => null,
+    };
+    const applied = access.setInstructions(request) catch |err| switch (err) {
         error.SessionNotIdle => return error.TaskBusy,
         // The Session itself is lost, not just this update: no Run can start
         // on it. Marking it poisoned hands it to the ordinary close, and the
@@ -1042,16 +1087,44 @@ pub fn applyInstructions(
                 .@"error" = err,
                 .origin = log.Origin.internal,
             });
-            return candidate.useKept(if (attached.instructions) |installed| installed.use else null);
+            // That profile carries other memory than this turn's, or memory
+            // this turn has none of: the Run does not start with it.
+            if (memory_changes) return err;
+            return memoryKept(.{ .instructions = candidate.useKept(if (attached.instructions) |installed| installed.use else null), .memory = .off }, memory, false);
         },
     };
     const use = candidate.use(applied);
     attached.instructions = .{
         .fingerprint = candidate.fingerprint,
         .use = use,
-        .sections = applied.global or applied.project or unattended,
+        .sections = applied.global or applied.project or unattended or applied.memory,
     };
-    return use;
+    attached.memory_key = if (applied.memory) wanted else null;
+    if (!applied.memory) return .{ .instructions = use, .memory = memoryLeftOut(memory) };
+    return memoryKept(.{ .instructions = use, .memory = .off }, memory, true);
+}
+
+/// The Run carries no memory section: why, for its report.
+fn memoryLeftOut(memory: runtime.MemoryPreparation) task_state.MemoryUse {
+    return switch (memory) {
+        .off => .off,
+        .unavailable => .{ .unavailable = .store },
+        .ready => .{ .unavailable = .not_installed },
+    };
+}
+
+/// The Run carries the section `memory` describes, as its Session's
+/// profile now does.
+fn memoryKept(base: Installed, memory: runtime.MemoryPreparation, reinstalled: bool) Installed {
+    var value = base;
+    switch (memory) {
+        .off, .unavailable => value.memory = memoryLeftOut(memory),
+        .ready => |ready| {
+            value.memory = .{ .applied = .{ .global = ready.global, .project = ready.project, .omitted = ready.omitted, .reinstalled = reinstalled } };
+            value.project = ready.project_scope;
+        },
+    }
+    return value;
 }
 
 /// The project instruction file this Run reports: the one its preparation
@@ -1746,6 +1819,7 @@ fn openRun(self: *Runtime, admission: *Admission, resources: protocol.RunResourc
     effects.model_target = if (admission.candidate) |*candidate| candidate.input() else null;
     effects.reasoning_effort = resources.reasoning_effort;
     effects.instructions = resources.instructions;
+    effects.memory = resources.memory;
     const prepared = switch (admission.origin) {
         .queued => startWaitingRun(self, task_id, queuedIndex(self, admission).?, leaves.workspace_order, effects),
         .continuation => |source_id| startInputContinuation(self, task_id, admission.binding_epoch, source_id, task_input, leaves.workspace_order, effects),
