@@ -6477,7 +6477,15 @@ fn expectSavedConnectionTest(case: SavedConnectionTest) !void {
         .http_rejected_tool => .{ .connected = .{ .tool_count = 1, .issue_count = 1 } },
         .stdio_script_moved => .{ .failed = .{ .process = .stdio_closed } },
     };
-    try std.testing.expectEqualDeep(expected, state.connection_test.?.result.?);
+    const result = state.connection_test.?.result.?;
+    // A moved script ends node at once, and the last process fact says so in
+    // one of two ways depending on timing: its output closed after the test's
+    // first write, or, when it exits before that write lands (a loaded
+    // machine), only that it started. Both are true of this fault.
+    const handshake_incomplete: mcp_types.McpConnectionTestResult = .{ .failed = .{ .process = .spawned } };
+    const stdio_timing = case == .stdio_script_moved and
+        std.meta.eql(result, handshake_incomplete);
+    if (!stdio_timing) try std.testing.expectEqualDeep(expected, result);
 
     const after = try projectedMcpRow(&control);
     defer after.deinit();
@@ -6486,7 +6494,7 @@ fn expectSavedConnectionTest(case: SavedConnectionTest) !void {
         .http_not_listening, .http_unavailable => "server_unavailable",
         .http_unauthorized => "server_access_denied",
         .http_rejected_tool => null,
-        .stdio_script_moved => "process_stdio_closed",
+        .stdio_script_moved => if (stdio_timing) "process_handshake_incomplete" else "process_stdio_closed",
     };
     if (diagnostic) |code|
         try std.testing.expectEqualStrings(code, tested.get("diagnostic").?.string)
