@@ -5927,6 +5927,8 @@ test "the window coming to the front asks who the login is once a minute, at onc
     runtime.refreshProfileOnActivation();
     try std.testing.expect(!runtime.profile_refresh);
     try std.testing.expect(runtime.prepareDue() == null);
+    // The picture changed on the website meanwhile.
+    transport.picture = "\"https://www.metask-ai.com/api/oauth/avatar/v2\"";
     // After it: one request, and no second while it is underway.
     platform.now_unix_seconds = 160;
     runtime.refreshProfileOnActivation();
@@ -5934,8 +5936,6 @@ test "the window coming to the front asks who the login is once a minute, at onc
     try std.testing.expect(runtime.account.verifying());
     runtime.refreshProfileOnActivation();
     try std.testing.expect(!runtime.profile_refresh);
-    // The picture changed on the website meanwhile.
-    transport.picture = "\"https://www.metask-ai.com/api/oauth/avatar/v2\"";
     try settleAttempt(&runtime);
     try std.testing.expectEqual(@as(usize, 2), transport.identities);
     try std.testing.expectEqualStrings("v2", runtime.account.currentIdentity().?.avatarVersion());
