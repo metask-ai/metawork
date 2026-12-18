@@ -653,6 +653,9 @@ pub fn storageFailureOrigin(err: anyerror) Origin {
         error.BadPathName,
         error.DirNotEmpty,
         error.FileSystem,
+        // A system credential store that is locked, or refuses the program.
+        error.CredentialStoreLocked,
+        error.CredentialStoreAccessDenied,
         => .environment,
         // The user must open this version of the store with a compatible app.
         error.VersionUnknown => .user,

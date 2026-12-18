@@ -397,8 +397,9 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{"SDK consumption"},
     });
-    b.step("test-sdk-consumption", "Run Application Native SDK effect bindings")
-        .dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
+    const sdk_consumption_step = b.step("test-sdk-consumption", "Run Application Native SDK effect bindings");
+    sdk_consumption_step.dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
+    sdk_consumption_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-credential-failure", .root_module = test_modules.app_credential_failure })).step);
     const dialog_step = b.step("test-native-dialogs", "Run asynchronous dialog ports, continuations and cancellation");
     dialog_step.dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-mcp", .root_module = test_modules.app, .filters = &.{ "MCP asynchronous", "MCP Application" } })).step);
@@ -525,6 +526,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-app-execution-mode", .root_module = test_modules.app_execution_mode },
         .{ .name = "metawork-app-execution-host", .root_module = test_modules.app_execution_host },
         .{ .name = "metawork-app-process-spawn", .root_module = test_modules.app_process_spawn },
+        .{ .name = "metawork-app-credential-failure", .root_module = test_modules.app_credential_failure },
         .{ .name = "metawork-agent-present-files", .root_module = test_modules.agent_present_files },
         .{ .name = "metawork-product-attachment", .root_module = test_modules.product_attachment },
         .{ .name = "metawork-product-control", .root_module = test_modules.product_control_runtime },
@@ -1437,6 +1439,7 @@ const WiredModules = struct {
     agent_link: *std.Build.Module,
     app_execution_host: *std.Build.Module,
     app_process_spawn: *std.Build.Module,
+    app_credential_failure: *std.Build.Module,
     app_execution_mode: *std.Build.Module,
     app_execution_server: *std.Build.Module,
     app_execution_client: *std.Build.Module,
@@ -2319,6 +2322,13 @@ fn wireAgentCore(
     // that starts a process: two instances would be two locks.
     const app_process_spawn = b.createModule(.{
         .root_source_file = b.path("src/app/process_spawn.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    // Reads why a Native SDK credential call failed. One instance, imported
+    // by every Application binding that calls the credential store.
+    const app_credential_failure = b.createModule(.{
+        .root_source_file = b.path("src/app/credential_failure.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
@@ -3545,6 +3555,7 @@ fn wireAgentCore(
     mcp_platform.addImport("metawork_select_start", metawork_select_start);
     mcp_platform.addImport("metawork_http_transport", metawork_http_transport);
     mcp_platform.addImport("app_process_spawn", app_process_spawn);
+    mcp_platform.addImport("app_credential_failure", app_credential_failure);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
@@ -3705,6 +3716,7 @@ fn wireAgentCore(
     app.addImport("metawork_http_transport", metawork_http_transport);
     app.addImport("account_ports", account_ports);
     app.addImport("account_credential_store", account_credential_store);
+    app.addImport("app_credential_failure", app_credential_failure);
     app.addImport("metask_client", metask_client);
     app.addImport("metawork_app_identity", app_identity);
     app.addImport("metawork_app_instance", app_instance);
@@ -3765,6 +3777,7 @@ fn wireAgentCore(
         .agent_link = agent_link,
         .app_execution_host = app_execution_host,
         .app_process_spawn = app_process_spawn,
+        .app_credential_failure = app_credential_failure,
         .app_execution_mode = app_execution_mode,
         .app_execution_server = app_execution_server,
         .app_execution_client = app_execution_client,
