@@ -95,8 +95,11 @@ Function MetaWorkRetireSelectDirectory
     ${IfNot} ${FileExists} "$MWRetireRoot\app\native-install.json"
       Return
     ${EndIf}
+    ; The helper's third argument is the list of this package's files that
+    ; the Native SDK extracts in .onInit; it reads it only for an app\ that
+    ; has no native-install.json, and a call without it is refused (exit 3).
     ClearErrors
-    ExecWait '"$PLUGINSDIR\native-setup-helper.exe" --installer-helper owner "$MWRetireRoot" "${MW_LEGACY_ID}"' $0
+    ExecWait '"$PLUGINSDIR\native-setup-helper.exe" --installer-helper owner "$MWRetireRoot" "${MW_LEGACY_ID}" "$PLUGINSDIR\native-image.files"' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       Return
