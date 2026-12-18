@@ -2032,7 +2032,7 @@ test "canonical Product image attachments reach Core with the media type of thei
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"media_type\":\"image/webp\",\"sniffed\":\"image/webp\""));
 }
 
-test "canonical Product image the provider rejects fails only its own Run" {
+test "canonical Product input image the provider rejects fails only its own Run" {
     const state = image_product.task_api.testing.state_module;
     var p: ImageInputProduct = undefined;
     try p.init("image-rejected");
@@ -2047,6 +2047,8 @@ test "canonical Product image the provider rejects fails only its own Run" {
     const model_error = state.productTerminalPayload(record).?.model_error.?.detail;
     try std.testing.expectEqual(agent.ModelError.Category.invalid_request, model_error.category);
     try std.testing.expectEqual(@as(?u16, 400), model_error.http_status);
+    // Core states the failure itself, quoting the provider.
+    try std.testing.expectEqualStrings("The provider rejected an image (The request failed because the image format is not supported by the API.). It has been removed from this session; send your message again to continue.", model_error.view().message);
     // The next text Run in the same Task no longer carries the image Core
     // could not deliver: Core sends a short notice in its place.
     const next = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Continue without the image." });
@@ -2057,6 +2059,45 @@ test "canonical Product image the provider rejects fails only its own Run" {
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_rejected\""));
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_part\""));
     try std.testing.expect(count(trace, "\"images\":0,\"removed_image_notes\":1") >= 1);
+}
+
+test "canonical Product image a tool returned that the provider rejects is dropped and its Run goes on" {
+    var p: ImageInputProduct = undefined;
+    try p.init("tool-image-rejected");
+    defer p.deinit();
+    try p.h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "page.png", .data = ImageInputProduct.attachment_images.png });
+    const run_id = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Read page.png." });
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&p.control, p.task_id, run_id, null));
+    const trace = try p.h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    // Read returned the image once; the provider refused it, and Core sent
+    // the request again with a note in the image's place.
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_part\""));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_rejected\""));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"images\":0,\"removed_image_notes\":0,\"removed_tool_image_notes\":1"));
+}
+
+test "canonical Product answers two identical path-less Reads of one turn and its Task goes on" {
+    var p: ImageInputProduct = undefined;
+    try p.init("identical-reads");
+    defer p.deinit();
+    // In 0.3.9 a model sent two `Read {}` in one turn. Core asks the Host
+    // about each with the same name and arguments, and Product answers both
+    // itself, a Read without a path being routine.
+    const first = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Read nothing twice." });
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&p.control, p.task_id, first, null));
+    // The Session still takes the next Run, with both calls in its history.
+    const next = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Go on." });
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&p.control, p.task_id, next, null));
+    const trace = try p.h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    // Both answers reached Core: each call ran, and Read itself reported the
+    // missing file_path, instead of a refusal standing in for the call.
+    try std.testing.expectEqual(@as(usize, 2), count(trace, "\"reads\":2,\"results\":[{\"id\":\"identical_read_1\",\"is_error\":true,"));
+    try std.testing.expectEqual(@as(usize, 2), count(trace, "{\"id\":\"identical_read_2\",\"is_error\":true,"));
+    try std.testing.expectEqual(@as(usize, 4), count(trace, "Read failed with MissingFilePath"));
 }
 
 const VisionBudgetFixture = struct {

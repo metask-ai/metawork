@@ -338,7 +338,90 @@ const server = createServer(async (request, response) => {
       );
     }
     if (request.url !== "/v1/messages") throw Error("unexpected target");
-    if (mode === "attachment-formats" || mode === "image-rejected") {
+    // Two identical path-less Reads in one turn, as a model sent them in
+    // 0.3.9: each asks for permission with the same name and arguments.
+    if (mode === "identical-reads") {
+      const blocks = payload.messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      const results = blocks.filter((p) => p.type === "tool_result");
+      trace({
+        kind: "dialogue_request",
+        stream: payload.stream === true,
+        reads: blocks.filter((p) => p.type === "tool_use" && p.name === "Read")
+          .length,
+        results: results.map((result) => ({
+          id: result.tool_use_id,
+          is_error: result.is_error === true,
+          text: (typeof result.content === "string"
+            ? result.content
+            : (result.content ?? [])
+                .filter((p) => p.type === "text")
+                .map((p) => p.text)
+                .join("")
+          ).slice(0, 200),
+        })),
+      });
+      if (payload.stream !== true) {
+        response.writeHead(200, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Fixture title" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        );
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (results.length !== 0 || blocks.some((p) => p.type === "tool_use"))
+        return response.end(protocolTextSse("anthropic", "Reads answered."));
+      const reads = ["identical_read_1", "identical_read_2"].flatMap(
+        (id, index) => [
+          {
+            type: "content_block_start",
+            index,
+            content_block: { type: "tool_use", id, name: "Read", input: {} },
+          },
+          {
+            type: "content_block_delta",
+            index,
+            delta: { type: "input_json_delta", partial_json: "{}" },
+          },
+          { type: "content_block_stop", index },
+        ],
+      );
+      return response.end(
+        [
+          {
+            type: "message_start",
+            message: {
+              id: "identical_reads",
+              role: "assistant",
+              model: "fixture",
+              usage: { input_tokens: 1, output_tokens: 0 },
+            },
+          },
+          ...reads,
+          {
+            type: "message_delta",
+            delta: { stop_reason: "tool_use" },
+            usage: { output_tokens: 1 },
+          },
+          { type: "message_stop" },
+        ]
+          .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+          .join(""),
+      );
+    }
+    if (
+      mode === "attachment-formats" ||
+      mode === "image-rejected" ||
+      mode === "tool-image-rejected"
+    ) {
       // Each image part's declared media type next to the format its own
       // leading bytes show, the check AgentCore makes before sending it.
       const sniff = (bytes) =>
@@ -352,13 +435,34 @@ const server = createServer(async (request, response) => {
               : /^GIF8[79]a/.test(bytes.subarray(0, 6).toString("latin1"))
                 ? "image/gif"
                 : "unknown";
-      const blocks = payload.messages.flatMap((m) =>
+      const messageBlocks = payload.messages.flatMap((m) =>
         typeof m.content === "string"
           ? [{ type: "text", text: m.content }]
           : m.content,
       );
+      // A tool result's own content, an image a Read returned included.
+      const blocks = messageBlocks.flatMap((p) =>
+        p.type !== "tool_result"
+          ? [p]
+          : typeof p.content === "string"
+            ? [{ type: "text", text: p.content }]
+            : (p.content ?? []),
+      );
       const images = blocks.filter((p) => p.type === "image");
       const texts = blocks.filter((p) => p.type === "text").map((p) => p.text);
+      if (
+        mode === "tool-image-rejected" &&
+        payload.stream === true &&
+        !messageBlocks.some((p) => p.type === "tool_use")
+      ) {
+        trace({ kind: "dialogue_request", images: images.length });
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        return response.end(
+          protocolToolSse("anthropic", payload.messages.length, "Read", {
+            file_path: join(dirname(tracePath), "page.png"),
+          }),
+        );
+      }
       for (const image of images) {
         const bytes = Buffer.from(image.source?.data ?? "", "base64");
         trace({
@@ -368,7 +472,10 @@ const server = createServer(async (request, response) => {
           bytes: bytes.length,
         });
       }
-      if (mode === "image-rejected" && images.length !== 0) {
+      if (
+        (mode === "image-rejected" || mode === "tool-image-rejected") &&
+        images.length !== 0
+      ) {
         trace({ kind: "image_rejected" });
         response.writeHead(400, { "content-type": "application/json" });
         return response.end(
@@ -382,11 +489,19 @@ const server = createServer(async (request, response) => {
           }),
         );
       }
+      // The notes AgentCore puts in place of an image the provider rejected:
+      // one in the user's message, one in a tool's result.
       trace({
         kind: "dialogue_request",
         images: images.length,
-        removed_image_notes: texts.filter((t) => t.startsWith("[image removed"))
-          .length,
+        removed_image_notes: texts.filter((t) =>
+          t.startsWith(
+            "[The provider rejected an image attached to this message",
+          ),
+        ).length,
+        removed_tool_image_notes: texts.filter((t) =>
+          t.startsWith("[The provider rejected the image this tool returned"),
+        ).length,
       });
       if (payload.stream !== true) {
         response.writeHead(200, { "content-type": "application/json" });
