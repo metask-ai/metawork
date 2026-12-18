@@ -11699,29 +11699,6 @@ button.reply-image-open {
 .run-output-media button.reply-image-open {
   cursor: pointer;
 }
-.reply-image-group:not(.reply-image-strip) {
-  --image-choice: 60px;
-  display: grid;
-  width: min(100%, 550px);
-  grid-template-columns: minmax(0, 1fr) var(--image-choice);
-  align-items: start;
-  gap: 10px;
-}
-.reply-image-group:not(.reply-image-strip) .reply-image {
-  display: grid;
-  container-type: inline-size;
-  grid-template-columns: minmax(0, 1fr);
-  width: 100%;
-  min-width: 0;
-  aspect-ratio: 3 / 2;
-  place-items: center;
-}
-.reply-image-group:not(.reply-image-strip) .reply-image-open[style] {
-  /* Fit a portrait in the same 3:2 slot without cropping or moving the rail. */
-  max-width: min(100%, calc(100cqw * 2 / 3 * var(--reply-image-ratio)));
-  max-height: 100%;
-  border-radius: 16px;
-}
 .reply-image-strip {
   --strip-min-height: 60px;
 }
@@ -11809,10 +11786,6 @@ button.reply-image-open {
   overscroll-behavior: contain;
   scrollbar-width: none;
 }
-.reply-image-group > .reply-image-choices {
-  height: 100%;
-  contain: size;
-}
 .reply-image-choice {
   display: grid;
   flex: none;
@@ -11877,7 +11850,6 @@ button.reply-image-open {
   inset: 12px 86px 72px 12px;
 }
 @media (max-width: 540px) {
-  .reply-image-group,
   .media-lightbox-navigation {
     --image-choice: 48px;
   }

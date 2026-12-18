@@ -833,7 +833,7 @@ async function shownImage(handler, resource) {
   };
 }
 
-test("large reply images fit the compact thumbnail before and after decoding", async (t) => {
+test("a picture alone in a reply fits 480 × 360 before and after decoding", async (t) => {
   installImageEncoding(t, { decode: async () => {} });
   const resource = imageResource();
   Object.assign(resource.image, { width: 1200, height: 2400 });
@@ -841,12 +841,14 @@ test("large reply images fit the compact thumbnail before and after decoding", a
     handlerFixture().handler,
     resource,
   );
-  assert.equal(button.style.width, "90px");
+  assert.equal(button.style.width, "180px");
   assert.match(button.style.aspectRatio, /1200 ?\/ ?2400/);
   // The displayed image's decoded dimensions take precedence over its header.
   await decode();
-  assert.equal(button.style.width, "288px");
+  assert.equal(button.style.width, "400px");
   assert.match(button.style.aspectRatio, /400 ?\/ ?200/);
+  // A picture alone has nothing to step through in the reply.
+  assert.ok(document.querySelector(".reply-image-choice") === null);
 });
 
 test("copying an image is offered first, on an image alone, once it is shown", async (t) => {

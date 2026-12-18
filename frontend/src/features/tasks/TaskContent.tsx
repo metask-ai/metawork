@@ -2252,7 +2252,6 @@ const RunExchange = memo(function RunExchange({
         data-reading-id={entry.identity}
       >
         <ReplyImageGroup
-          generated
           items={(entry.media ?? [entry.output]).map((output) => ({
             target: {
               kind: "output",
