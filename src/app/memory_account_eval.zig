@@ -94,13 +94,8 @@ const RunRoot = struct {
         self.models = try std.fs.path.join(gpa, &.{ self.root, "models" });
         self.project_p = try std.fs.path.join(gpa, &.{ self.root, evaluation.Place.project_p.folder().? });
         self.project_q = try std.fs.path.join(gpa, &.{ self.root, evaluation.Place.project_q.folder().? });
-        const root = try std.Io.Dir.openDirAbsolute(io, self.root, .{});
-        defer root.close(io);
-        for (evaluation.workspace_files) |file| {
-            const path = try std.fs.path.join(gpa, &.{ file.place.folder().?, file.name });
-            defer gpa.free(path);
-            try root.writeFile(io, .{ .sub_path = path, .data = file.text });
-        }
+        // The project files are written at the start of each scenario
+        // (memory_eval_control.zig, Side.restoreProjects).
         return self;
     }
 
@@ -127,6 +122,9 @@ const Host = struct {
     models_started: bool = false,
     control: *product_control.Runtime,
     control_ready: bool = false,
+    /// Where the automatic workspaces' root is configured, as the desktop
+    /// keeps it: without it, a Task with no project has nowhere to run.
+    automatic_store: *product_control.AutomaticWorkspaceRootConfigurationFileStore,
     execution: *execution_client.Owner,
     files: product_control.memory.store.Files,
     platform: ?Platform = null,
@@ -195,6 +193,7 @@ const Host = struct {
                 .canonical_user_home = self.run_root.home,
                 .product_data_root = self.run_root.data,
                 .automatic_workspace_system_root = self.run_root.automatic,
+                .automatic_workspace_configuration_store = self.automatic_store,
                 .attachments_root = self.run_root.attachments,
                 .sensitive_places = self.sensitive,
             },
@@ -369,6 +368,8 @@ const Host = struct {
             .view = self.view,
             .workspace_p = try self.control.openWorkspace(.{ .workspace_root = self.run_root.project_p, .trust = .explicitly_trusted }),
             .workspace_q = try self.control.openWorkspace(.{ .workspace_root = self.run_root.project_q, .trust = .explicitly_trusted }),
+            .project_p_root = self.run_root.project_p,
+            .project_q_root = self.run_root.project_q,
             .selection = .{ .context = self, .select_fn = select },
             .wake = .{ .context = self, .wake_fn = wake },
             .report = .{ .context = self, .report_fn = report },
@@ -498,6 +499,11 @@ pub fn run(init: std.process.Init, link: Link) !void {
     var models_coordinator: ModelsCoordinator = undefined;
     var models_vault: ModelsVault = .{};
     defer models_vault.deinit();
+    // Released after Product Control, which reads it until it is gone.
+    const automatic_store_dir = try std.fs.path.join(init.gpa, &.{ run_root.data, "workbench" });
+    defer init.gpa.free(automatic_store_dir);
+    var automatic_store = try product_control.AutomaticWorkspaceRootConfigurationFileStore.init(init.io, automatic_store_dir);
+    defer automatic_store.deinit();
     var control: product_control.Runtime = undefined;
     const execution = try init.gpa.create(execution_client.Owner);
     defer init.gpa.destroy(execution);
@@ -508,6 +514,7 @@ pub fn run(init: std.process.Init, link: Link) !void {
         .models = &models_coordinator,
         .models_vault = &models_vault,
         .control = &control,
+        .automatic_store = &automatic_store,
         .execution = execution,
         .files = files.files(@intFromEnum(fs_clients.Client.memory)),
         .run_root = &run_root,

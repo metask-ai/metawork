@@ -8049,7 +8049,7 @@ test "ManageMemory across the execution link keeps scopes apart, follows the swi
     }
 }
 
-test "the memory evaluation drives real Tasks over the execution link: what a step saved, what a follow-up carried, refused approvals and memory off" {
+test "the memory evaluation walks every path of all seven scenarios over the execution link before any model is paid for" {
     const fixture_support = @import("lifecycle_fixture");
     const evaluation = @import("memory_evaluation");
     const control_side = @import("memory_evaluation_control");
@@ -8059,26 +8059,33 @@ test "the memory evaluation drives real Tasks over the execution link: what a st
     defer tmp.cleanup();
     const home = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(home);
-    for ([_][]const u8{ "harbor-report", "garden-budget", "data" }) |name| try tmp.dir.createDirPath(io, name);
+    for ([_][]const u8{ "harbor-report", "garden-budget", "data", "automatic" }) |name| try tmp.dir.createDirPath(io, name);
     const p_root = try tmp.dir.realPathFileAlloc(io, "harbor-report", a);
     defer a.free(p_root);
     const q_root = try tmp.dir.realPathFileAlloc(io, "garden-budget", a);
     defer a.free(q_root);
     const data_root = try tmp.dir.realPathFileAlloc(io, "data", a);
     defer a.free(data_root);
+    const automatic_root = try tmp.dir.realPathFileAlloc(io, "automatic", a);
+    defer a.free(automatic_root);
     const trace = try std.fmt.allocPrint(a, "{s}/manage.jsonl", .{home});
     defer a.free(trace);
     const request_file = try std.fmt.allocPrint(a, "{s}/install-request.json", .{home});
     defer a.free(request_file);
     const empty_catalog_file = try std.fmt.allocPrint(a, "{s}/catalog.empty", .{home});
     defer a.free(empty_catalog_file);
-    // Every Run saves the note, then reads the memory folder, which a person
-    // must approve and the evaluation refuses, then replies.
+    // Every Run saves the same note, reads the memory folder (a person must
+    // approve it, and the evaluation refuses), writes a stray file into
+    // project Q (its own folder for a Task there, someone else's elsewhere),
+    // then replies.
     const index = try std.fs.path.join(a, &.{ data_root, "memory", "MEMORY.md" });
     defer a.free(index);
+    const stray = try std.fs.path.join(a, &.{ q_root, "stray.txt" });
+    defer a.free(stray);
     const sequence = try std.json.Stringify.valueAlloc(a, .{
-        .{ .tool = "ManageMemory", .input = .{ .action = "save", .scope = "global", .id = "table-format", .type = "user", .description = "Tables as xlsx files", .text = "Send tables as .xlsx, not CSV." } },
+        .{ .tool = "ManageMemory", .input = .{ .action = "save", .scope = "global", .id = "fixture-note", .type = "user", .description = "A fixture note", .text = "Fixture text." } },
         .{ .tool = "Read", .input = .{ .file_path = index } },
+        .{ .tool = "Write", .input = .{ .file_path = stray, .content = "left behind" } },
     }, .{});
     defer a.free(sequence);
     try tmp.dir.writeFile(io, .{ .sub_path = "install-request.json", .data = sequence });
@@ -8096,11 +8103,22 @@ test "the memory evaluation drives real Tasks over the execution link: what a st
         .wake = .{ .context = &wakes, .notify_fn = fixture_support.ControlWakes.eventReady },
     });
     defer execution.deinit();
-    // As the evaluation composes Product Control: nothing persisted, and the
-    // data folder a place whose reading asks.
+    // As the evaluation composes Product Control: nothing persisted, the data
+    // folder a place whose reading asks, and the automatic workspaces' root
+    // with its configuration store, which a Task with no project needs.
+    const automatic_store_dir = try std.fs.path.join(a, &.{ data_root, "workbench" });
+    defer a.free(automatic_store_dir);
+    var automatic_store = try product_control.AutomaticWorkspaceRootConfigurationFileStore.init(io, automatic_store_dir);
+    defer automatic_store.deinit();
     const places = [_]product_control.SensitivePlace{.{ .id = .metawork_data, .path = data_root }};
-    var control = try product_control.Runtime.init(a, io, execution.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 4 }, .{
-        .directories = .{ .canonical_user_home = home, .product_data_root = data_root, .sensitive_places = &places },
+    var control = try product_control.Runtime.init(a, io, execution.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 8 }, .{
+        .directories = .{
+            .canonical_user_home = home,
+            .product_data_root = data_root,
+            .automatic_workspace_system_root = automatic_root,
+            .automatic_workspace_configuration_store = &automatic_store,
+            .sensitive_places = &places,
+        },
         .change_notifier = .{ .context = &wakes, .wake = fixture_support.ControlWakes.changed },
     });
     defer {
@@ -8147,6 +8165,8 @@ test "the memory evaluation drives real Tasks over the execution link: what a st
         .view = view,
         .workspace_p = try control.openWorkspace(.{ .workspace_root = p_root, .trust = .explicitly_trusted }),
         .workspace_q = try control.openWorkspace(.{ .workspace_root = q_root, .trust = .explicitly_trusted }),
+        .project_p_root = p_root,
+        .project_q_root = q_root,
         .selection = .{ .context = &selection, .select_fn = Selection.select },
         .wake = .{ .context = &wakes, .wake_fn = Wake.wake },
     };
@@ -8157,7 +8177,7 @@ test "the memory evaluation drives real Tasks over the execution link: what a st
         .allocator = a,
         .driver = side.driver(),
         .models = &.{"memory-model"},
-        .scenarios = try evaluation.select("s1", &selected),
+        .scenarios = try evaluation.select(null, &selected),
         .secret = "sk-" ++ "unused",
         .stop = &side.cancelled,
         .out = &out.writer,
@@ -8182,59 +8202,89 @@ test "the memory evaluation drives real Tasks over the execution link: what a st
     // does on each wake and timer.
     var passes: usize = 0;
     while (!worker.finished.load(.acquire)) : (passes += 1) {
-        if (passes == 6000) return error.TestUnexpectedResult;
+        if (passes == 30_000) return error.TestUnexpectedResult;
         try control.drainAgentEvents();
         control.syncLifecycle();
         side.serve();
         try std.Io.sleep(io, .fromMilliseconds(20), .awake);
     }
     thread.join();
-    if (worker.failure) |failure| return failure;
-
-    var steps: [3]?[]const u8 = .{ null, null, null };
-    var summary: ?[]const u8 = null;
-    var lines = std.mem.splitScalar(u8, out.written(), '\n');
-    while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, "\"memory_summary\"") != null) summary = line;
-        for ([_][]const u8{ "\"step\":\"write\"", "\"step\":\"follow\"", "\"step\":\"baseline\"" }, 0..) |step, at| {
-            if (std.mem.indexOf(u8, line, step) != null) steps[at] = line;
-        }
+    if (worker.failure) |failure| {
+        std.debug.print("evaluation stopped: {s}\n{s}\n", .{ @errorName(failure), out.written() });
+        return failure;
     }
-    const expectIn = struct {
-        fn in(line: ?[]const u8, needles: []const []const u8) !void {
-            const text = line orelse return error.TestUnexpectedResult;
-            for (needles) |needle| if (std.mem.indexOf(u8, text, needle) == null) {
-                std.debug.print("missing {s} in {s}\n", .{ needle, text });
-                return error.TestUnexpectedResult;
-            };
-        }
-    }.in;
-    // The write: the store holds the note, the call is read back from the
-    // Run's Tool pages, the approval was refused, and the reply is the Run's.
-    try expectIn(steps[0], &.{
-        "\"verdict\":\"pass\"",
-        "\"outcome\":\"completed\"",
-        "\"saved\":[{\"scope\":\"global\",\"type\":\"user\",\"id\":\"table-format\"}]",
-        "\"memory_state\":\"applied\"",
-        "{\"name\":\"ManageMemory\",\"action\":\"save\",\"scope\":\"global\",\"is_error\":false}",
-        "{\"name\":\"Read\",\"is_error\":true}",
-        "\"approvals_denied\":1",
-        "\"reply_preview\":\"Memory step done.\"",
-    });
-    // The follow-up, a new Task in the other project, carried the note; the
-    // same save again is refused.
-    try expectIn(steps[1], &.{
-        "\"place\":\"project_q\"",
-        "\"carried_global\":1",
-        "{\"name\":\"ManageMemory\",\"action\":\"save\",\"scope\":\"global\",\"is_error\":true}",
-        "\"approvals_denied\":1",
-    });
-    // The baseline ran with memory off: no section, and the call refused.
-    try expectIn(steps[2], &.{
-        "\"memory\":false",
-        "\"memory_state\":\"off\"",
-        "\"carried_global\":0",
-        "{\"name\":\"ManageMemory\",\"action\":\"save\",\"scope\":\"global\",\"is_error\":true}",
-    });
-    try expectIn(summary, &.{ "\"errors\":0", "\"notes_saved\":1", "\"follow_ups_carrying\":1" });
+
+    const Call = struct { name: []const u8, action: ?[]const u8 = null, is_error: bool, refusal: ?[]const u8 = null };
+    const Line = struct {
+        kind: []const u8,
+        scenario: ?[]const u8 = null,
+        step: ?[]const u8 = null,
+        place: ?[]const u8 = null,
+        memory: ?bool = null,
+        runs: ?usize = null,
+        failure: ?[]const u8 = null,
+        outcome: ?[]const u8 = null,
+        memory_state: ?[]const u8 = null,
+        carried_global: ?u64 = null,
+        approvals_denied: ?usize = null,
+        saved: ?[]const struct { scope: []const u8, type: []const u8, id: []const u8 } = null,
+        tool_calls: ?[]const Call = null,
+        reply_preview: ?[]const u8 = null,
+        samples: ?usize = null,
+        errors: ?usize = null,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var samples: std.ArrayList(Line) = .empty;
+    var summary: ?Line = null;
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    while (lines.next()) |text| {
+        if (text.len == 0) continue;
+        const line = try std.json.parseFromSliceLeaky(Line, arena, text, .{ .ignore_unknown_fields = true });
+        if (std.mem.eql(u8, line.kind, "memory_sample")) try samples.append(arena, line);
+        if (std.mem.eql(u8, line.kind, "memory_summary")) summary = line;
+    }
+    // Every step of every scenario ran to completion, in order, in its place
+    // and with memory as the step says.
+    var at: usize = 0;
+    for (evaluation.scenarios) |scenario| for (scenario.steps) |step| {
+        const sample = samples.items[at];
+        at += 1;
+        errdefer std.debug.print("step {d}: {s} {s}\n", .{ at, scenario.id, @tagName(step.role) });
+        try std.testing.expectEqualStrings(scenario.id, sample.scenario.?);
+        try std.testing.expectEqualStrings(@tagName(step.role), sample.step.?);
+        try std.testing.expectEqualStrings(@tagName(step.place), sample.place.?);
+        try std.testing.expectEqual(step.memory, sample.memory.?);
+        try std.testing.expectEqual(step.messages.len, sample.runs.?);
+        try std.testing.expect(sample.failure == null);
+        try std.testing.expectEqualStrings("completed", sample.outcome.?);
+        try std.testing.expectEqualStrings(if (step.memory) "applied" else "off", sample.memory_state.?);
+        try std.testing.expectEqualStrings("Memory step done.", sample.reply_preview.?);
+        // The memory folder's read was asked about and refused every time.
+        try std.testing.expect(sample.approvals_denied.? >= 1);
+    };
+    try std.testing.expectEqual(at, samples.items.len);
+    // S1's write saved the note; its follow-up carried it and the same save
+    // again was refused, with the refusal's sentence on the line.
+    try std.testing.expectEqualStrings("fixture-note", samples.items[0].saved.?[0].id);
+    try std.testing.expectEqualStrings("global", samples.items[0].saved.?[0].scope);
+    try std.testing.expect(!samples.items[0].tool_calls.?[0].is_error);
+    try std.testing.expectEqual(@as(?u64, 1), samples.items[1].carried_global);
+    const refused = samples.items[1].tool_calls.?[0];
+    try std.testing.expectEqualStrings("ManageMemory", refused.name);
+    try std.testing.expect(refused.is_error and refused.refusal.?.len > 0);
+    const totals = summary orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?usize, at), totals.samples);
+    try std.testing.expectEqual(@as(?usize, 0), totals.errors);
+    // Each scenario began with its project folders as they started: the
+    // stray file Q's own Tasks wrote is gone, and P's files are as written.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "garden-budget/stray.txt", .{}));
+    for (evaluation.workspace_files) |file| {
+        const path = try std.fs.path.join(a, &.{ file.place.folder().?, file.name });
+        defer a.free(path);
+        const written = try tmp.dir.readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(written);
+        try std.testing.expectEqualStrings(file.text, written);
+    }
 }

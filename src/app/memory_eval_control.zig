@@ -90,6 +90,9 @@ pub const Side = struct {
     view: []u8,
     workspace_p: u64,
     workspace_q: u64,
+    /// The project folders, put back as they started before each scenario.
+    project_p_root: []const u8,
+    project_q_root: []const u8,
     selection: Selection,
     wake: Wake,
     report: Report = .{},
@@ -185,6 +188,7 @@ pub const Side = struct {
         const control = self.control;
         switch (request) {
             .reset => {
+                try self.restoreProjects();
                 var arena_state = std.heap.ArenaAllocator.init(self.allocator);
                 defer arena_state.deinit();
                 const listing = (try control.readMemory(arena_state.allocator())) orelse return error.MemoryUnavailable;
@@ -224,6 +228,30 @@ pub const Side = struct {
             },
             .notes => |arena| return .{ .notes = try self.readNotes(arena) },
             .send => unreachable,
+        }
+    }
+
+    /// Puts each project folder back as it started: everything a Run may have
+    /// left there goes (all but dot entries, which tools keep for
+    /// themselves), and the scenario files are written again.
+    fn restoreProjects(self: *Side) !void {
+        for ([_]struct { root: []const u8, place: evaluation.Place }{
+            .{ .root = self.project_p_root, .place = .project_p },
+            .{ .root = self.project_q_root, .place = .project_q },
+        }) |project| {
+            const dir = try std.Io.Dir.openDirAbsolute(self.io, project.root, .{ .iterate = true });
+            defer dir.close(self.io);
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            var left: std.ArrayList([]const u8) = .empty;
+            var iterator = dir.iterate();
+            while (try iterator.next(self.io)) |entry| {
+                if (entry.name.len == 0 or entry.name[0] == '.') continue;
+                try left.append(arena_state.allocator(), try arena_state.allocator().dupe(u8, entry.name));
+            }
+            for (left.items) |name| try dir.deleteTree(self.io, name);
+            for (evaluation.workspace_files) |file| if (file.place == project.place)
+                try dir.writeFile(self.io, .{ .sub_path = file.name, .data = file.text });
         }
     }
 
@@ -397,6 +425,7 @@ fn appendTools(arena: std.mem.Allocator, tools: *std.ArrayList(evaluation.ToolCa
         try tools.append(arena, .{
             .name = try arena.dupe(u8, name),
             .input = try arena.dupe(u8, string(field(entry, "input")) orelse ""),
+            .content = try arena.dupe(u8, string(field(entry, "content")) orelse ""),
             .is_error = if (failed) |value| value == .bool and value.bool else false,
         });
     }
@@ -547,6 +576,7 @@ test "a process page's thinking blocks are passed over and only its Tool records
     try std.testing.expect(!tools.items[0].is_error);
     try std.testing.expectEqualStrings("Read", tools.items[1].name);
     try std.testing.expect(tools.items[1].is_error);
+    try std.testing.expectEqualStrings("refused", tools.items[1].content);
     try std.testing.expectError(error.ProcessPageInvalid, appendTools(arena, &tools, "{}"));
     try std.testing.expectError(error.ProcessPageInvalid, appendTools(arena, &tools, "[{\"id\":\"call-3\",\"order\":\"5\"}]"));
 }
