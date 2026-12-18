@@ -140,7 +140,7 @@ Metask 的 401 只由 Account 判断。用 Account 令牌调 Metask 的地方（
 
 logout 是一次提交，持有登录或上次退出留下残留时都接受，不管在做什么：先写绑定当前 refresh token 的阻断记录（续期在途时这份记录已经写过，残留时它本来就在），再删除 Account-owned refresh credential 和这条记录，然后提交 `signed_out` 并结束内存中的 credential：refresh token 当场清零，access token 只留给投影检查。在途的动作被放弃：它的 worker 只被告知取消、不被等待，之后给出的任何结果（包括服务端已经轮换出的新 refresh token）都清零丢弃；worker 用的是自己的副本，所以本机删除不必等它。提交后向 Metask 的 `/api/oauth/revoke` 撤销删除的 refresh token（另起线程，5 秒，不等待，失败只记日志；新的撤销取消旧的），删不掉的残留照样撤销，再清一次（`actions.clear`）时也撤销。随后由 Application 通知 Models 授权不可用；它不读取 Models 或 consumer 状态。记录写入报错时什么都没有改变，只发布 Account error，并尽力删一次那条记录（报错不等于没写进去）。refresh token 删除失败时登录照样结束，进入带残留的 `signed_out` 并发布 Account error：那份 token 被记录挡住，永远不会再发；再次 logout 只需删除它。token 删除之后只是记录删不掉，不算失败：记录没有可匹配的 token，什么也挡不住。
 
-Account credential port 的返回合同要求：正常返回成功表示该次保存或删除已提交，正常返回错误表示该次变更未提交。SDK 维护方负责公开凭据 API 的返回合同与行为验证，Application binding 负责保持该语义并映射为 Account port 的结果，不在成功提交后追加可能失败的步骤。进程终止或调用没有返回结果不视为明确失败；若接入的 SDK 不能提供该合同，必须先增加 `outcome_unknown`、readback 或 restart reconciliation，再允许后续状态迁移。
+Account credential port 的返回合同要求：正常返回成功表示该次保存或删除已提交，正常返回错误表示该次变更未提交。错误按读、写、删分开，并说明原因：凭据库锁定且此刻不能请求解锁（`locked`）、凭据库或用户在系统对话框里拒绝了 MetaWork（`denied`）、其他（`failed`）；原因由 Application binding 从 Application 唯一的凭据失败分类取得。Account 错误码相应为 `credential_store_{read,write,delete}_{failed,locked,denied}`。后续处理只看操作，不看原因：读不到可以重读，写不进的处理与原因无关，删不掉照样结束登录并留下残留；原因只用于说明与记录。SDK 维护方负责公开凭据 API 的返回合同与行为验证，Application binding 负责保持该语义并映射为 Account port 的结果，不在成功提交后追加可能失败的步骤。进程终止或调用没有返回结果不视为明确失败；若接入的 SDK 不能提供该合同，必须先增加 `outcome_unknown`、readback 或 restart reconciliation，再允许后续状态迁移。
 
 ## 7. Persistence 与恢复
 

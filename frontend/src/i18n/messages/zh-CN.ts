@@ -89,9 +89,22 @@ export const zhCN: Record<MessageId, string> = {
   "account.feedback.rate_limited": "最近的账号请求受到频率限制，请稍后再试。",
   "account.feedback.service_unavailable":
     "最近的账号请求未能完成，当时 Metask 服务不可用。",
-  "account.feedback.credential_read": "未能读取这台设备上保存的登录凭据。",
-  "account.feedback.credential_write": "未能保存这台设备上的登录凭据。",
-  "account.feedback.credential_delete": "未能清除这台设备上的登录凭据。",
+  "account.feedback.credential_read":
+    "未能读取这台设备上保存的登录凭据。可以重试；如果仍然失败，请通过「反馈意见」提交报告，报告会附带运行日志。",
+  "account.feedback.credential_write":
+    "未能保存这台设备上的登录凭据。可以重试；如果仍然失败，请通过「反馈意见」提交报告，报告会附带运行日志。",
+  "account.feedback.credential_delete":
+    "未能清除这台设备上的登录凭据。可以重试；如果仍然失败，请通过「反馈意见」提交报告，报告会附带运行日志。",
+  "account.feedback.credential_locked_macos":
+    "macOS 登录钥匙串已锁定，MetaWork 无法访问这台设备上的登录凭据。请打开「钥匙串访问」，解锁「登录」钥匙串后重试。",
+  "account.feedback.credential_locked":
+    "系统的凭据存储已锁定，MetaWork 无法访问这台设备上的登录凭据。请解锁后重试。",
+  "account.feedback.credential_denied_macos":
+    "macOS 钥匙串拒绝了 MetaWork 访问这台设备上的登录凭据。请在系统弹出的对话框中允许 MetaWork 访问，或在「钥匙串访问」中检查该条目的访问控制，然后重试。",
+  "account.feedback.credential_denied_windows":
+    "Windows 凭据管理器拒绝了 MetaWork 访问这台设备上的登录凭据。请打开「凭据管理器」，在「Windows 凭据」中检查 MetaWork 的条目，然后重试。",
+  "account.feedback.credential_denied":
+    "系统的凭据存储拒绝了 MetaWork 访问这台设备上的登录凭据。请检查它的访问权限后重试。",
   "run.model_error.category.authentication": "模型服务验证身份失败。",
   "run.model_error.category.permission": "模型服务未授予这次请求所需的权限。",
   "run.model_error.category.payment_required": "模型服务返回了付款相关错误。",
