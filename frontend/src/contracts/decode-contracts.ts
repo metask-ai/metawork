@@ -6160,14 +6160,47 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
       const connectionTestItem = object(
         server.connectionTest,
         `${serverPath}.connectionTest`,
-        ["status", "toolCount", "issueCount"],
+        ["status", "toolCount", "issueCount", "diagnostic", "httpStatus"],
       );
+      const connectionTestStatus = enumValue(
+        connectionTestItem.status,
+        `${serverPath}.connectionTest.status`,
+        ["untested", "testing", "connected", "failed", "unavailable"] as const,
+      );
+      const connectionTestDiagnostic = nullableEnum(
+        connectionTestItem.diagnostic,
+        `${serverPath}.connectionTest.diagnostic`,
+        mcpDiagnosticValues,
+      );
+      // A failed test always names its cause; no other result has one.
+      if (
+        (connectionTestDiagnostic !== null) !==
+        (connectionTestStatus === "failed")
+      )
+        fail(
+          `${serverPath}.connectionTest.diagnostic`,
+          "expected a reason code exactly for a failed test",
+        );
+      const connectionTestHttpStatus =
+        connectionTestItem.httpStatus === null
+          ? null
+          : numberValue(
+              connectionTestItem.httpStatus,
+              `${serverPath}.connectionTest.httpStatus`,
+            );
+      if (
+        connectionTestHttpStatus !== null &&
+        (connectionTestStatus !== "failed" ||
+          !Number.isInteger(connectionTestHttpStatus) ||
+          connectionTestHttpStatus < 100 ||
+          connectionTestHttpStatus > 599)
+      )
+        fail(
+          `${serverPath}.connectionTest.httpStatus`,
+          "expected the HTTP status of a failed test",
+        );
       const connectionTest = {
-        status: enumValue(
-          connectionTestItem.status,
-          `${serverPath}.connectionTest.status`,
-          ["untested", "testing", "connected", "failed"] as const,
-        ),
+        status: connectionTestStatus,
         toolCount: nonNegativeNumber(
           connectionTestItem.toolCount,
           `${serverPath}.connectionTest.toolCount`,
@@ -6176,6 +6209,8 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
           connectionTestItem.issueCount,
           `${serverPath}.connectionTest.issueCount`,
         ),
+        diagnostic: connectionTestDiagnostic,
+        httpStatus: connectionTestHttpStatus,
       };
       const authMode = enumValue(server.authMode, `${serverPath}.authMode`, [
         "none",

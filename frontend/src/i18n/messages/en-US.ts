@@ -1002,8 +1002,11 @@ export const enUS = {
   "mcp.test.rejected": "The current configuration cannot be tested.",
   "mcp.test.unavailable": "Connection testing is temporarily unavailable.",
   "mcp.test.summary.testing": "Testing…",
-  "mcp.test.summary.connected": "Succeeded · {tools} found",
-  "mcp.test.summary.failed": "Failed · {issues} issues",
+  "mcp.test.summary.connected": "Succeeded · {tools} tools found",
+  "mcp.test.summary.connected_with_issues":
+    "Succeeded · {tools} tools available, {issues} unusable",
+  "mcp.test.summary.failed": "Failed · {reason}",
+  "mcp.test.summary.failed_http": "Failed (HTTP {status}) · {reason}",
   "mcp.next.authorization.title": "Complete sign-in",
   "mcp.next.authorization.body": "Sign in to connect and load available tools.",
   "mcp.next.credentials.body":
@@ -1038,9 +1041,12 @@ export const enUS = {
   "mcp.diagnostic.catalog_unavailable": "The tool catalog is unavailable.",
   "mcp.diagnostic.catalog_not_observed": "No current tool catalog yet.",
   "mcp.diagnostic.credential_unavailable": "The credential is unavailable.",
-  "mcp.diagnostic.server_unavailable": "The server is unavailable.",
+  "mcp.diagnostic.server_unavailable":
+    "The server is unavailable. Check that it's running and the address is correct, then try again.",
   "mcp.diagnostic.configuration_or_catalog_invalid":
     "The configuration or tool catalog is invalid.",
+  "mcp.diagnostic.server_access_denied":
+    "The server denied access. Sign in again or update the credential, then try again.",
   "mcp.next.retry_connection.body":
     "Retry the saved connection to update tools and task access.",
   "mcp.next.retry_connection.action": "Retry connection",

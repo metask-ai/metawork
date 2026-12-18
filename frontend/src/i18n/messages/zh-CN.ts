@@ -888,8 +888,11 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.test.rejected": "当前配置无法建立测试连接。",
   "mcp.test.unavailable": "连接测试暂时不可用。",
   "mcp.test.summary.testing": "正在测试…",
-  "mcp.test.summary.connected": "成功 · 发现 {tools} 个",
-  "mcp.test.summary.failed": "失败 · {issues} 个问题",
+  "mcp.test.summary.connected": "成功 · 发现 {tools} 个工具",
+  "mcp.test.summary.connected_with_issues":
+    "成功 · {tools} 个工具可用，{issues} 个无法使用",
+  "mcp.test.summary.failed": "失败 · {reason}",
+  "mcp.test.summary.failed_http": "失败（HTTP {status}）· {reason}",
   "mcp.next.authorization.title": "完成登录",
   "mcp.next.authorization.body": "登录后即可连接并加载可用工具。",
   "mcp.next.credentials.body": "设置所需凭证后即可连接并加载可用工具。",
@@ -918,8 +921,11 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.diagnostic.catalog_unavailable": "工具目录不可用。",
   "mcp.diagnostic.catalog_not_observed": "尚未获取到当前的工具目录。",
   "mcp.diagnostic.credential_unavailable": "凭证不可用。",
-  "mcp.diagnostic.server_unavailable": "服务不可用。",
+  "mcp.diagnostic.server_unavailable":
+    "服务不可用。请确认服务正在运行、地址正确，然后重试。",
   "mcp.diagnostic.configuration_or_catalog_invalid": "配置或工具目录无效。",
+  "mcp.diagnostic.server_access_denied":
+    "服务拒绝了访问。请重新登录或更新凭证后重试。",
   "mcp.next.retry_connection.body":
     "重试已保存的连接，以更新工具和任务访问权限。",
   "mcp.next.retry_connection.action": "重试连接",

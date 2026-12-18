@@ -130,7 +130,13 @@ const github = {
   connectionRecovery: null,
   newTaskAccess: "available",
   diagnostic: null,
-  connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+  connectionTest: {
+    status: "untested",
+    toolCount: 0,
+    issueCount: 0,
+    diagnostic: null,
+    httpStatus: null,
+  },
   authorizationFailure: null,
   tools: [
     {

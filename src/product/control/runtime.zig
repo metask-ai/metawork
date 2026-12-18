@@ -1038,7 +1038,7 @@ pub const McpRuntimeAuthorizationFailure = mcp_runtime.McpRuntimeAuthorizationFa
 pub const McpRuntimeAuthorizationFailureOutcome = mcp_runtime.McpRuntimeAuthorizationFailureOutcome;
 pub const McpAuthorizationPhase = mcp_runtime.McpAuthorizationPhase;
 pub const McpAuthorizationFailure = mcp_runtime.McpAuthorizationFailure;
-pub const McpConnectionTestOutcome = mcp_runtime.McpConnectionTestOutcome;
+pub const McpConnectionTestResult = mcp_runtime.McpConnectionTestResult;
 pub const McpConfigurationApplyState = mcp_runtime.McpConfigurationApplyState;
 pub const McpAuthorizationOperationView = mcp_runtime.McpAuthorizationOperationView;
 pub const McpAuthorizationStart = mcp_runtime.McpAuthorizationStart;
@@ -6422,17 +6422,10 @@ pub const Runtime = struct {
     pub fn completeMcpConnectionTest(
         self: *Runtime,
         server_id: []const u8,
-        outcome: McpConnectionTestOutcome,
-        tool_count: u32,
-        issue_count: u32,
+        result: McpConnectionTestResult,
     ) void {
         const runtime = if (self.mcp) |*value| value else return;
-        if (runtime.completeConnectionTest(
-            server_id,
-            outcome,
-            tool_count,
-            issue_count,
-        )) self.bumpRevision();
+        if (runtime.completeConnectionTest(server_id, result)) self.bumpRevision();
     }
 
     pub fn mcpAuthorizationOperation(
@@ -24809,14 +24802,23 @@ test "empty MCP startup commits a proven manageable runtime" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         testing_snapshot,
-        "\"connectionTest\":{\"status\":\"testing\",\"toolCount\":0,\"issueCount\":0}",
+        "\"connectionTest\":{\"status\":\"testing\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":null,\"httpStatus\":null}",
     ) != null);
-    control.completeMcpConnectionTest(server_id, .connected, 3, 1);
+    control.completeMcpConnectionTest(server_id, .{ .connected = .{ .tool_count = 3, .issue_count = 1 } });
     const connected_snapshot = try control.writeAggregateFixture(&output);
     try std.testing.expect(std.mem.indexOf(
         u8,
         connected_snapshot,
-        "\"connectionTest\":{\"status\":\"connected\",\"toolCount\":3,\"issueCount\":1}",
+        "\"connectionTest\":{\"status\":\"connected\",\"toolCount\":3,\"issueCount\":1,\"diagnostic\":null,\"httpStatus\":null}",
+    ) != null);
+    // A failed test names its cause, not a catalog count it never read.
+    try control.beginMcpConnectionTest(server_id);
+    control.completeMcpConnectionTest(server_id, .{ .failed = .{ .http_status = 503 } });
+    const failed_snapshot = try control.writeAggregateFixture(&output);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        failed_snapshot,
+        "\"connectionTest\":{\"status\":\"failed\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":\"server_unavailable\",\"httpStatus\":503}",
     ) != null);
     try control.beginMcpConfigurationApply(1);
     try std.testing.expectError(error.CatalogLoading, control.refreshMcpCatalog());

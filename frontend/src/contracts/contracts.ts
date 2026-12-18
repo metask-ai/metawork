@@ -2278,6 +2278,7 @@ export const mcpDiagnosticValues = [
   "credential_unavailable",
   "server_unavailable",
   "configuration_or_catalog_invalid",
+  "server_access_denied",
 ] as const;
 export const mcpNewTaskAccessValues = [
   "available",
@@ -2437,10 +2438,18 @@ export type McpManagementView = {
     connectionRecovery: (typeof mcpConnectionRecoveryValues)[number] | null;
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
     diagnostic: (typeof mcpDiagnosticValues)[number] | null;
+    /**
+     * The last connection test of this server in this process: a fact of
+     * its own, never the row's status. A failed test carries the reason
+     * code a row gives the same fact, and the failing HTTP status when one
+     * was observed; `unavailable` is a test that could not run.
+     */
     connectionTest: {
-      status: "untested" | "testing" | "connected" | "failed";
+      status: "untested" | "testing" | "connected" | "failed" | "unavailable";
       toolCount: number;
       issueCount: number;
+      diagnostic: (typeof mcpDiagnosticValues)[number] | null;
+      httpStatus: number | null;
     };
     authorizationFailure: McpAuthorizationFailure | null;
     tools: {

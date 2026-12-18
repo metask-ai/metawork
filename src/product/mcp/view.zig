@@ -324,6 +324,9 @@ pub const Diagnostic = enum {
     credential_unavailable,
     server_unavailable,
     configuration_or_catalog_invalid,
+    /// The server answered HTTP 401 or 403 to the credential it was given,
+    /// or to none.
+    server_access_denied,
 };
 
 /// A server row's diagnostic: the first that holds, in this order.
@@ -376,18 +379,48 @@ fn connectionRecovery(mcp: *const mcp_state.McpProductState, server: mcp_configu
 fn processDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire) ?Diagnostic {
     for (mcp.process_observations.items) |value| {
         if (!std.mem.eql(u8, value.server_id, server.id) or !std.mem.eql(u8, &value.source, &mcp_configuration.runtimeDescriptorFingerprint(server))) continue;
-        return switch (value.fact) {
-            .pending => null,
-            .spawned => .process_handshake_incomplete,
-            .executable_missing => .executable_missing,
-            .access_denied => .executable_access_denied,
-            .invalid_executable => .executable_invalid,
-            .spawn_failed => .process_spawn_failed,
-            .host_resource_unavailable => .host_resources_unavailable,
-            .stdio_closed => .process_stdio_closed,
-        };
+        return processFactDiagnostic(value.fact);
     }
     return null;
+}
+
+/// A STDIO process fact's reason code: one mapping for a server row and for
+/// a connection test, so both say the same of the same fact.
+fn processFactDiagnostic(fact: mcp_configuration.ProcessFact) ?Diagnostic {
+    return switch (fact) {
+        .pending => null,
+        .spawned => .process_handshake_incomplete,
+        .executable_missing => .executable_missing,
+        .access_denied => .executable_access_denied,
+        .invalid_executable => .executable_invalid,
+        .spawn_failed => .process_spawn_failed,
+        .host_resource_unavailable => .host_resources_unavailable,
+        .stdio_closed => .process_stdio_closed,
+    };
+}
+
+/// Why a connection test could not use its server. A process fact names the
+/// STDIO cause; an HTTP 401 or 403 is a refusal of access; any other failure,
+/// with or without a failing status, is a server that could not be used.
+fn connectionTestDiagnostic(failure: mcp_state.McpConnectionTestFailure) Diagnostic {
+    if (failure.process) |fact| if (processFactDiagnostic(fact)) |diagnostic| return diagnostic;
+    if (failure.http_status) |status| if (status == 401 or status == 403) return .server_access_denied;
+    return .server_unavailable;
+}
+
+fn writeConnectionTest(writer: *std.Io.Writer, connection_test: ?mcp_state.McpConnectionTest) std.Io.Writer.Error!void {
+    const test_state = connection_test orelse
+        return writer.writeAll(",\"connectionTest\":{\"status\":\"untested\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":null,\"httpStatus\":null}");
+    const result = test_state.result orelse
+        return writer.writeAll(",\"connectionTest\":{\"status\":\"testing\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":null,\"httpStatus\":null}");
+    switch (result) {
+        .connected => |counts| try writer.print(",\"connectionTest\":{{\"status\":\"connected\",\"toolCount\":{d},\"issueCount\":{d},\"diagnostic\":null,\"httpStatus\":null}}", .{ counts.tool_count, counts.issue_count }),
+        .failed => |failure| {
+            try writer.print(",\"connectionTest\":{{\"status\":\"failed\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":\"{s}\",\"httpStatus\":", .{@tagName(connectionTestDiagnostic(failure))});
+            if (failure.http_status) |status| try writer.print("{d}}}", .{status}) else try writer.writeAll("null}");
+        },
+        .unavailable => try writer.writeAll(",\"connectionTest\":{\"status\":\"unavailable\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":null,\"httpStatus\":null}"),
+    }
 }
 
 fn mcpSecretSlotReady(
@@ -766,15 +799,7 @@ pub fn writeProjection(
             if (std.mem.eql(u8, test_state.serverId(), server.id)) test_state else null
         else
             null;
-        if (connection_test) |test_state|
-            writer.print(",\"connectionTest\":{{\"status\":\"{s}\",\"toolCount\":{d},\"issueCount\":{d}}}", .{
-                @tagName(test_state.state),
-                test_state.tool_count,
-                test_state.issue_count,
-            }) catch return error.SnapshotTooLarge
-        else
-            writer.writeAll(",\"connectionTest\":{\"status\":\"untested\",\"toolCount\":0,\"issueCount\":0}") catch
-                return error.SnapshotTooLarge;
+        writeConnectionTest(writer, connection_test) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"authorizationFailure\":") catch return error.SnapshotTooLarge;
         if (connection_safe)
             try writeAuthorizationFailure(writer, input.text, mcp, server.id)

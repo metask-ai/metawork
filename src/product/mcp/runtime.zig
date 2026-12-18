@@ -64,7 +64,7 @@ pub const McpRuntimeAuthorizationFailure = state_module.McpRuntimeAuthorizationF
 pub const McpRuntimeAuthorizationFailureOutcome = state_module.McpRuntimeAuthorizationFailureOutcome;
 pub const McpAuthorizationPhase = state_module.McpAuthorizationPhase;
 pub const McpAuthorizationFailure = state_module.McpAuthorizationFailure;
-pub const McpConnectionTestOutcome = state_module.McpConnectionTestOutcome;
+pub const McpConnectionTestResult = state_module.McpConnectionTestResult;
 pub const McpConfigurationApplyState = state_module.McpConfigurationApplyState;
 pub const McpAuthorizationOperationView = state_module.McpAuthorizationOperationView;
 pub const McpAuthorizationStart = state_module.McpAuthorizationStart;
@@ -1185,7 +1185,7 @@ pub const Runtime = struct {
         if (self.state.configuration_apply_state == .applying)
             return error.CatalogLoading;
         if (self.state.connection_test) |test_state|
-            if (test_state.state == .testing) return error.CatalogLoading;
+            if (test_state.result == null) return error.CatalogLoading;
         const management = if (self.state.management) |*value| value else return error.McpManagementUnavailable;
         const registry = management.desiredRegistry() orelse
             return error.McpManagementUnavailable;
@@ -1199,19 +1199,12 @@ pub const Runtime = struct {
     pub fn completeConnectionTest(
         self: *Runtime,
         server_id: []const u8,
-        outcome: state_module.McpConnectionTestOutcome,
-        tool_count: u32,
-        issue_count: u32,
+        result: state_module.McpConnectionTestResult,
     ) bool {
         const test_state = if (self.state.connection_test) |*value| value else return false;
-        if (test_state.state != .testing or
+        if (test_state.result != null or
             !std.mem.eql(u8, test_state.serverId(), server_id)) return false;
-        test_state.state = switch (outcome) {
-            .connected => .connected,
-            .failed => .failed,
-        };
-        test_state.tool_count = tool_count;
-        test_state.issue_count = issue_count;
+        test_state.result = result;
         return true;
     }
 
@@ -5806,6 +5799,58 @@ test "Product ownership: every MCP diagnostic code is the shared fixture's (S11)
     const codes = std.meta.fieldNames(view.Diagnostic);
     try std.testing.expectEqual(codes.len, fixture.value.len);
     for (codes, fixture.value) |code, listed| try std.testing.expectEqualStrings(code, listed);
+}
+
+// What a finished connection test says, from the Host's facts, with the
+// mapping a server row uses: a process fact names the STDIO cause, 401 and
+// 403 are a refusal of access, any other failure is a server that could not
+// be used. The test is a fact of its own: the row keeps its status and
+// diagnostic, and a test does not stand in for recovery.
+test "a connection test's result is worded by the row's reason codes and leaves the row alone" {
+    const rows = [_]struct { result: state_module.McpConnectionTestResult, status: []const u8, diagnostic: ?[]const u8, http_status: ?i64, tools: i64, issues: i64 }{
+        .{ .result = .{ .connected = .{ .tool_count = 1, .issue_count = 1 } }, .status = "connected", .diagnostic = null, .http_status = null, .tools = 1, .issues = 1 },
+        .{ .result = .{ .failed = .{} }, .status = "failed", .diagnostic = "server_unavailable", .http_status = null, .tools = 0, .issues = 0 },
+        .{ .result = .{ .failed = .{ .http_status = 503 } }, .status = "failed", .diagnostic = "server_unavailable", .http_status = 503, .tools = 0, .issues = 0 },
+        .{ .result = .{ .failed = .{ .http_status = 401 } }, .status = "failed", .diagnostic = "server_access_denied", .http_status = 401, .tools = 0, .issues = 0 },
+        .{ .result = .{ .failed = .{ .http_status = 403 } }, .status = "failed", .diagnostic = "server_access_denied", .http_status = 403, .tools = 0, .issues = 0 },
+        .{ .result = .{ .failed = .{ .process = .stdio_closed } }, .status = "failed", .diagnostic = "process_stdio_closed", .http_status = null, .tools = 0, .issues = 0 },
+        .{ .result = .{ .failed = .{ .process = .spawned } }, .status = "failed", .diagnostic = "process_handshake_incomplete", .http_status = null, .tools = 0, .issues = 0 },
+        .{ .result = .{ .failed = .{ .process = .executable_missing } }, .status = "failed", .diagnostic = "executable_missing", .http_status = null, .tools = 0, .issues = 0 },
+        // A process that never reported anything says nothing of the cause.
+        .{ .result = .{ .failed = .{ .process = .pending } }, .status = "failed", .diagnostic = "server_unavailable", .http_status = null, .tools = 0, .issues = 0 },
+        .{ .result = .unavailable, .status = "unavailable", .diagnostic = null, .http_status = null, .tools = 0, .issues = 0 },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("connection test row {s}\n", .{row.status});
+        var t: ConnectionLossTest = .{};
+        try t.init("stdio");
+        defer t.deinit();
+        try t.firstCatalog();
+        try t.expectStatus("ready", null);
+        try std.testing.expect(try t.runtime.beginConnectionTest(test_server_id));
+        try std.testing.expect(t.runtime.completeConnectionTest(test_server_id, row.result));
+        // A second completion of the same test is not a second result.
+        try std.testing.expect(!t.runtime.completeConnectionTest(test_server_id, .unavailable));
+        var bytes: [16 * 1024]u8 = undefined;
+        var parsed = try t.parsedProjection(&bytes);
+        defer parsed.deinit();
+        const server = parsed.value.object.get("servers").?.array.items[0].object;
+        try std.testing.expectEqualStrings("ready", server.get("runtimeStatus").?.string);
+        try std.testing.expect(server.get("diagnostic").? == .null);
+        try std.testing.expectEqual(@as(usize, 0), t.runtime.state.process_observations.items.len);
+        const connection_test = server.get("connectionTest").?.object;
+        try std.testing.expectEqualStrings(row.status, connection_test.get("status").?.string);
+        try std.testing.expectEqual(row.tools, connection_test.get("toolCount").?.integer);
+        try std.testing.expectEqual(row.issues, connection_test.get("issueCount").?.integer);
+        if (row.diagnostic) |code|
+            try std.testing.expectEqualStrings(code, connection_test.get("diagnostic").?.string)
+        else
+            try std.testing.expect(connection_test.get("diagnostic").? == .null);
+        if (row.http_status) |status|
+            try std.testing.expectEqual(status, connection_test.get("httpStatus").?.integer)
+        else
+            try std.testing.expect(connection_test.get("httpStatus").? == .null);
+    }
 }
 
 test "a STDIO crash shows the process cause on the lost connection and refreshes once" {
