@@ -7,6 +7,7 @@ const http_execution = @import("metawork_http_transport");
 const select_start = @import("metawork_select_start");
 const builtin = @import("builtin");
 const native_sdk = @import("native_sdk");
+const credential_failure = @import("app_credential_failure");
 const agent = @import("metawork_agent");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_oauth = @import("metawork_mcp_oauth");
@@ -140,7 +141,11 @@ pub const CredentialStore = struct {
         _ = (self.runtime.getCredential(.{
             .service = credential_service,
             .account = locator,
-        }, &storage) catch return .unavailable) orelse return .missing;
+        }, &storage) catch |err| return switch (credential_failure.classify(err)) {
+            .locked => .locked,
+            .access_denied => .access_denied,
+            .failed => .unavailable,
+        }) orelse return .missing;
         return .present;
     }
 
@@ -4092,7 +4097,7 @@ test "SDK consumption MCP credentials distinguish null empty unavailable and ide
     defer std.testing.allocator.free(empty.value);
     try std.testing.expectEqual(@as(usize, 0), empty.value.len);
     harness.runtime.options.platform.services.get_credential_fn = Failure.read;
-    try std.testing.expectEqual(mcp_configuration.CredentialPresence.unavailable, effects.probe_fn(effects.context, locator));
+    try std.testing.expectEqual(mcp_configuration.CredentialPresence.access_denied, effects.probe_fn(effects.context, locator));
     try std.testing.expect(store.resolveSecret(std.testing.allocator, locator) == .unavailable);
     harness.runtime.options.platform.services.get_credential_fn = null;
     try std.testing.expect(!store.resolver().available);
@@ -4116,4 +4121,33 @@ test "SDK consumption MCP credentials distinguish null empty unavailable and ide
     try std.testing.expect(!effects.create_fn(effects.context, locator, "replacement"));
     harness.runtime.options.platform.services.set_credential_fn = set_fn;
     try std.testing.expect(store.resolveSecret(std.testing.allocator, locator) == .missing);
+}
+
+test "SDK consumption MCP credential probe says why the store refused" {
+    // What the macOS and Windows platform layers return beneath the Runtime.
+    const Inject = struct {
+        var failure: anyerror = error.CredentialStoreFailed;
+        fn read(_: ?*anyopaque, _: native_sdk.platform.CredentialKey, _: []u8) anyerror![]const u8 {
+            return failure;
+        }
+    };
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    harness.runtime.options.platform.services.get_credential_fn = Inject.read;
+    var store: CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
+    const effects = store.effects();
+    const locator = "mcp-test-locator";
+    const Case = struct { platform: anyerror, presence: mcp_configuration.CredentialPresence };
+    for ([_]Case{
+        .{ .platform = error.CredentialStoreLocked, .presence = .locked },
+        .{ .platform = error.AccessDenied, .presence = .access_denied },
+        .{ .platform = error.CredentialStoreFailed, .presence = .unavailable },
+        // What is not there is no failure.
+        .{ .platform = error.CredentialNotFound, .presence = .missing },
+    }) |case| {
+        Inject.failure = case.platform;
+        try std.testing.expectEqual(case.presence, effects.probe_fn(effects.context, locator));
+        // Only a locator found missing is written.
+        try std.testing.expectEqual(case.presence == .missing, effects.create_fn(effects.context, locator, "test-mcp-secret"));
+    }
 }

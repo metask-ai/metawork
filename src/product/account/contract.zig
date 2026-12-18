@@ -290,9 +290,19 @@ pub const ErrorCode = enum {
     metask_service_unavailable,
     metask_protocol_invalid,
     metask_platform_unsupported,
+    /// The system credential store failed for another reason than the two
+    /// below.
     credential_store_read_failed,
     credential_store_write_failed,
     credential_store_delete_failed,
+    /// The store is locked and may not ask to be unlocked now.
+    credential_store_read_locked,
+    credential_store_write_locked,
+    credential_store_delete_locked,
+    /// The store, or the person in its prompt, refused MetaWork.
+    credential_store_read_denied,
+    credential_store_write_denied,
+    credential_store_delete_denied,
     generation_mismatch,
     recovery_state_invalid,
     refresh_schedule_failed,

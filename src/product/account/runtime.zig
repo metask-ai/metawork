@@ -48,6 +48,8 @@ fn failureOrigin(code: contract.ErrorCode) ?log.Origin {
         .user_cancelled => .user,
         .oauth_callback_rejected, .oauth_exchange_failed, .metask_unauthorized, .metask_token_invalid, .metask_rate_limited, .metask_service_unavailable, .metask_protocol_invalid, .metask_platform_unsupported => .external_service,
         .deadline_exceeded, .oauth_browser_open_failed, .oauth_bind_failed => .environment,
+        // The person's credential store: locked, or refusing MetaWork.
+        .credential_store_read_locked, .credential_store_write_locked, .credential_store_delete_locked, .credential_store_read_denied, .credential_store_write_denied, .credential_store_delete_denied => .environment,
         .invalid_state, .operation_in_progress, .credential_store_read_failed, .credential_store_write_failed, .credential_store_delete_failed, .refresh_schedule_failed, .local_resource_exhausted, .generation_mismatch, .recovery_state_invalid => .internal,
         .token_refresh_failed, .account_operation_failed => .unknown,
     };
@@ -2076,7 +2078,7 @@ pub const Runtime = struct {
         }
         // The marker could not be stored, so nothing was sent.
         const store_failed = refresh_attempt and completion.payload == .failed and
-            completion.payload.failed.error_code == .credential_store_write_failed;
+            storeWriteFailure(completion.payload.failed.error_code);
         var marked = self.request.marked;
         if (completion.payload == .failed and refresh_attempt and
             marked and completion.payload.failed.refresh_not_consumed)
@@ -2085,7 +2087,7 @@ pub const Runtime = struct {
                 // The delete outcome, not the displayed failure, grants permission.
                 if (platform.credentials.clearRefreshMarker()) {
                     marked = false;
-                } else |_| completion.payload.failed.error_code = .credential_store_delete_failed;
+                } else |err| completion.payload.failed.error_code = accountStoreError(err);
             }
         }
         const verifying = self.account.verifying();
@@ -2141,10 +2143,8 @@ pub const Runtime = struct {
                 // Its marker blocks the token for good, so it is deleted and
                 // revoked: nothing is lost, and a rotation the server may have
                 // committed ends with it. One already deleted is not again.
-                const deleted = switch (completion.payload.failed.error_code) {
-                    .metask_unauthorized, .credential_store_delete_failed => true,
-                    else => false,
-                };
+                const deleted = completion.payload.failed.error_code == .metask_unauthorized or
+                    storeDeleteFailure(completion.payload.failed.error_code);
                 if (marked and !deleted) {
                     std.debug.assert(revoke == null);
                     revoke = self.discardLostLogin(&completion.payload.failed);
@@ -2191,10 +2191,9 @@ pub const Runtime = struct {
     /// ends the credential, so this process never sends it again.
     fn loseRenewal(self: *const Runtime, failure: *state_impl.WorkerFailure) void {
         if (self.account.currentIdentity() == null) return;
-        switch (failure.error_code) {
-            .metask_unauthorized, .credential_store_delete_failed => failure.retryable = false,
-            else => failure.* = .renewalLost(failure.error_code),
-        }
+        if (failure.error_code == .metask_unauthorized or storeDeleteFailure(failure.error_code)) {
+            failure.retryable = false;
+        } else failure.* = .renewalLost(failure.error_code);
     }
 
     fn prepareRenewalFailure(
@@ -2592,7 +2591,11 @@ pub const TestSupport = if (builtin.is_test) struct {
         marker_delete_fails: bool = false,
         marker_read_fails: bool = false,
         credential_read_fails: bool = false,
+        /// What a failing token read says.
+        credential_read_error: credential_store.StoreError = error.ReadFailed,
         credential_write_fails: bool = false,
+        /// What a failing token write says.
+        credential_write_error: credential_store.StoreError = error.WriteFailed,
         credential_write_count: usize = 0,
         credential_delete_fails: bool = false,
         authorization_open_fails: bool = false,
@@ -2675,8 +2678,8 @@ pub const TestSupport = if (builtin.is_test) struct {
         ) credential_store.StoreError!void {
             const self: *Platform = @ptrCast(@alignCast(context));
             self.credential_write_count += 1;
-            if (self.credential_write_fails or value.len > self.refresh_token.len)
-                return error.WriteFailed;
+            if (self.credential_write_fails) return self.credential_write_error;
+            if (value.len > self.refresh_token.len) return error.WriteFailed;
             @memcpy(self.refresh_token[0..value.len], value);
             self.refresh_token_len = value.len;
         }
@@ -2686,7 +2689,7 @@ pub const TestSupport = if (builtin.is_test) struct {
             output: []u8,
         ) credential_store.StoreError!?[]const u8 {
             const self: *Platform = @ptrCast(@alignCast(context));
-            if (self.credential_read_fails) return error.ReadFailed;
+            if (self.credential_read_fails) return self.credential_read_error;
             const len = self.refresh_token_len orelse return null;
             if (len > output.len) return error.ReadFailed;
             @memcpy(output[0..len], self.refresh_token[0..len]);
@@ -2996,9 +2999,22 @@ fn wrapPrepareResult(result: state_impl.PrepareResult) PrepareResult {
 /// (published integration guide §3.5, §6), which arrive here as
 /// `metask_unauthorized`; deleting what is stored may then have failed too.
 fn identityKeepsLogin(error_code: contract.ErrorCode) bool {
+    return error_code != .metask_unauthorized and !storeDeleteFailure(error_code);
+}
+
+/// A write to the store that did not happen, whyever.
+fn storeWriteFailure(error_code: contract.ErrorCode) bool {
     return switch (error_code) {
-        .metask_unauthorized, .credential_store_delete_failed => false,
-        else => true,
+        .credential_store_write_failed, .credential_store_write_locked, .credential_store_write_denied => true,
+        else => false,
+    };
+}
+
+/// A delete from the store that did not happen, whyever.
+fn storeDeleteFailure(error_code: contract.ErrorCode) bool {
+    return switch (error_code) {
+        .credential_store_delete_failed, .credential_store_delete_locked, .credential_store_delete_denied => true,
+        else => false,
     };
 }
 
@@ -3009,18 +3025,20 @@ fn preparedFromState(result: state_impl.PrepareResult) Prepared {
     };
 }
 
-/// A read that may succeed later: the store did not answer, or no memory was
-/// left to hold what it answered.
+/// A read that may succeed later: the store did not answer, was locked or
+/// refused, or no memory was left to hold what it answered.
 fn restoreUnreadable(err: anyerror) bool {
-    return err == error.ReadFailed or err == error.OutOfMemory;
+    return switch (err) {
+        error.ReadFailed, error.ReadLocked, error.ReadDenied, error.OutOfMemory => true,
+        else => false,
+    };
 }
 
 fn accountRestoreError(err: anyerror) contract.ErrorCode {
     return switch (err) {
         error.OutOfMemory => .local_resource_exhausted,
-        error.ReadFailed => .credential_store_read_failed,
-        error.DeleteFailed => .credential_store_delete_failed,
-        error.WriteFailed => .account_operation_failed,
+        error.ReadFailed, error.ReadLocked, error.ReadDenied, error.DeleteFailed, error.DeleteLocked, error.DeleteDenied => accountStoreError(err),
+        error.WriteFailed, error.WriteLocked, error.WriteDenied => .account_operation_failed,
         else => .recovery_state_invalid,
     };
 }
@@ -3030,6 +3048,12 @@ fn accountStoreError(err: anyerror) contract.ErrorCode {
         error.ReadFailed => .credential_store_read_failed,
         error.WriteFailed => .credential_store_write_failed,
         error.DeleteFailed => .credential_store_delete_failed,
+        error.ReadLocked => .credential_store_read_locked,
+        error.WriteLocked => .credential_store_write_locked,
+        error.DeleteLocked => .credential_store_delete_locked,
+        error.ReadDenied => .credential_store_read_denied,
+        error.WriteDenied => .credential_store_write_denied,
+        error.DeleteDenied => .credential_store_delete_denied,
         else => .account_operation_failed,
     };
 }
@@ -4927,6 +4951,73 @@ test "renewal attempt logs the scheduled retry and its success with separate seq
     try records.expect(0, .@"account.state_changed", .info, .{ .from = "checking", .to = "authenticated", .reason = "restore", .error_code = "none" });
     try records.expect(1, .@"account.attempt_finished", .warn, .{ .action = "refresh_token", .attempt_seq = 1, .outcome = "failed", .error_code = "metask_service_unavailable", .origin = "external_service", .renewal = "retry_fixed", .http_status = null, .request_id = null });
     try records.expect(2, .@"account.attempt_finished", .info, .{ .action = "refresh_token", .attempt_seq = 2, .outcome = "succeeded", .error_code = "none", .origin = null, .renewal = "token", .http_status = 200 });
+}
+
+test "a sign-in whose token cannot be saved says why the store refused, and records it" {
+    const Case = struct { refused: credential_store.StoreError, code: contract.ErrorCode, origin: []const u8 };
+    for ([_]Case{
+        .{ .refused = error.WriteLocked, .code = .credential_store_write_locked, .origin = "environment" },
+        .{ .refused = error.WriteDenied, .code = .credential_store_write_denied, .origin = "environment" },
+        .{ .refused = error.WriteFailed, .code = .credential_store_write_failed, .origin = "internal" },
+    }) |case| {
+        var transport: ConfirmTransport = .{ .refresh = .answered };
+        var runtime = transport.runtimeFor();
+        var platform: TestSupport.Platform = .{ .now_unix_seconds = 100 };
+        defer {
+            TestSupport.detachPlatform(&runtime);
+            runtime.deinit();
+        }
+        var start = runtime.prepareStart(platform.ports());
+        defer start.deinit();
+        runtime.commit(&start);
+        try std.testing.expectEqual(contract.AccountState.signed_out, runtime.view().state);
+        platform.credential_write_fails = true;
+        platform.credential_write_error = case.refused;
+        var records: log.testing.Records = .{};
+        runtime.log_sink = records.sink();
+        _ = runtime.beginAttempt(.begin_login);
+        try loginAgain(&runtime);
+        // Nothing was saved, so nothing signs in.
+        try std.testing.expectEqual(contract.AccountState.signed_out, runtime.view().state);
+        try std.testing.expectEqual(case.code, runtime.view().error_code);
+        try std.testing.expect(runtime.view().actions.login);
+        try std.testing.expect(platform.refresh_token_len == null);
+        try std.testing.expect(!runtime.credentials.available());
+        const attempt = runtime.view().attempt.?;
+        try std.testing.expectEqual(contract.AccountCommand.begin_login, attempt.action);
+        try std.testing.expectEqual(contract.AccountAttempt.Outcome.failed, attempt.outcome.?);
+        try std.testing.expectEqual(case.code, attempt.error_code);
+        try std.testing.expectEqual(@as(usize, 3), records.count);
+        try records.expect(0, .@"account.state_changed", .info, .{ .from = "signed_out", .to = "authorizing", .reason = "login", .error_code = "none" });
+        try records.expect(1, .@"account.state_changed", .info, .{ .from = "authorizing", .to = "signed_out", .reason = "failure", .error_code = @tagName(case.code), .origin = case.origin });
+        try records.expect(2, .@"account.attempt_finished", .@"error", .{ .action = "begin_login", .outcome = "failed", .error_code = @tagName(case.code), .origin = case.origin, .renewal = "keep" });
+    }
+}
+
+test "a store that cannot be read says why, and is read again" {
+    const Case = struct { refused: credential_store.StoreError, code: contract.ErrorCode };
+    for ([_]Case{
+        .{ .refused = error.ReadLocked, .code = .credential_store_read_locked },
+        .{ .refused = error.ReadDenied, .code = .credential_store_read_denied },
+        .{ .refused = error.ReadFailed, .code = .credential_store_read_failed },
+    }) |case| {
+        var transport: RuntimeTestTransport = .{};
+        var runtime = try initRuntimeForUnitTest(&transport);
+        var platform: TestSupport.Platform = .{ .now_unix_seconds = 100, .credential_read_fails = true, .credential_read_error = case.refused };
+        defer {
+            TestSupport.detachPlatform(&runtime);
+            runtime.deinit();
+        }
+        try platform.setStoredRefreshToken("stored-refresh");
+        var start = runtime.prepareStart(platform.ports());
+        defer start.deinit();
+        runtime.commit(&start);
+        try std.testing.expectEqual(contract.AccountState.signed_out, runtime.view().state);
+        try std.testing.expectEqual(case.code, runtime.view().error_code);
+        try std.testing.expect(runtime.account.readsStoreAgain());
+        try std.testing.expect(runtime.view().actions.retry);
+        try std.testing.expectEqual(@as(usize, 0), platform.credential_write_count);
+    }
 }
 
 test "a cancelled browser sign-in logs one finished attempt" {

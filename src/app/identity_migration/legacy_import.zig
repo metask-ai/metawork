@@ -197,6 +197,8 @@ pub fn importAtLaunch(
             const step: log.IdentityMigrationStep = owner;
             if (importable(a, context, owner, waiting.*)) |accounts| {
                 var moved: usize = 0;
+                // Why the store refused the first entry it refused.
+                var store_failure: ?credentials.StoreError = null;
                 var kept: std.ArrayList([]const u8) = .empty;
                 for (waiting.*) |account| {
                     const finished = if (!contains(accounts, account)) false else finished: {
@@ -208,13 +210,14 @@ pub fn importAtLaunch(
                             break :finished try retire(owner_services, store, presence, account);
                         const report = try credentials.move(&.{.{ .move = account }}, owner_services, store, reader, .delete_or_overwrite, presence, null);
                         moved += report.moved;
+                        if (store_failure == null) store_failure = report.store_failure;
                         break :finished report.result == .done;
                     };
                     if (!finished) try kept.append(a, account);
                 }
                 waiting.* = kept.items;
                 if (kept.items.len == 0) state.* = .done;
-                log.identityMigration(context.sink, step, if (kept.items.len == 0) .done else .user_action, moved, 0, null);
+                log.identityMigration(context.sink, step, if (kept.items.len == 0) .done else .user_action, moved, 0, store_failure);
             } else |err| log.identityMigration(context.sink, step, .user_action, 0, 0, err);
         }
     }

@@ -179,7 +179,8 @@ function withI18n(child) {
 }
 
 function renderSettings(account, models = readyModels, options = {}) {
-  const feedback = accountFeedback(account);
+  const { platform = "macos", ...pageOptions } = options;
+  const feedback = accountFeedback(account, platform);
   return withI18n(
     createElement(SettingsPage, {
       modelContext: "fixture:1",
@@ -198,7 +199,7 @@ function renderSettings(account, models = readyModels, options = {}) {
         : null,
       models,
       automaticWorkspaceRoot: readyAutomaticWorkspaceRoot,
-      initialSection: options.initialSection ?? "general",
+      initialSection: pageOptions.initialSection ?? "general",
       customProviderCapabilities: {
         management: false,
         secretCapture: false,
@@ -232,7 +233,7 @@ function renderSettings(account, models = readyModels, options = {}) {
       onRetryAutomaticWorkspaceRoot: async () => false,
       onSetDefaultPermissionProfile() {},
       ...callbacks,
-      ...options,
+      ...pageOptions,
     }),
   );
 }
@@ -361,6 +362,105 @@ test("Account errors stay inside the Account failure domain", () => {
   assert.equal(
     accountErrorMessageId("refresh_schedule_failed"),
     "account.error.refresh_schedule",
+  );
+});
+
+test("a credential store that refused says why in the system's own words", () => {
+  const cases = [
+    // A locked macOS keychain names the keychain and how to unlock it.
+    {
+      code: "credential_store_write_locked",
+      platform: "macos",
+      id: "account.feedback.credential_locked_macos",
+      text: /macOS login keychain is locked[\s\S]*Keychain Access/,
+    },
+    {
+      code: "credential_store_read_locked",
+      platform: "macos",
+      id: "account.feedback.credential_locked_macos",
+      text: /macOS login keychain is locked/,
+    },
+    {
+      code: "credential_store_write_locked",
+      platform: "linux",
+      id: "account.feedback.credential_locked",
+      text: /system credential store is locked/,
+    },
+    // A refusal names the store the platform has.
+    {
+      code: "credential_store_write_denied",
+      platform: "macos",
+      id: "account.feedback.credential_denied_macos",
+      text: /macOS keychain denied MetaWork[\s\S]*system prompt/,
+    },
+    {
+      code: "credential_store_delete_denied",
+      platform: "windows",
+      id: "account.feedback.credential_denied_windows",
+      text: /Windows Credential Manager denied MetaWork/,
+    },
+    {
+      code: "credential_store_read_denied",
+      platform: "linux",
+      id: "account.feedback.credential_denied",
+      text: /system credential store denied MetaWork/,
+    },
+    // Anything else keeps what it said and adds what to do next.
+    {
+      code: "credential_store_write_failed",
+      platform: "macos",
+      id: "account.feedback.credential_write",
+      text: /Could not save the sign-in credentials[\s\S]*Send feedback/,
+    },
+    {
+      code: "credential_store_write_failed",
+      platform: "windows",
+      id: "account.feedback.credential_write",
+      text: /Could not save the sign-in credentials/,
+    },
+  ];
+  for (const { code, platform, id, text } of cases) {
+    const account = {
+      ...signedOut,
+      errorCode: code,
+      safeDiagnostic: code,
+    };
+    assert.deepEqual(accountFeedback(account, platform), {
+      id,
+      diagnostic: code,
+    });
+    const markup = renderSettings(account, unavailableModels, {
+      initialSection: "account",
+      platform,
+    });
+    assert.match(markup, text, `${code} on ${platform}`);
+    // The sign-in stays on offer: nothing was saved.
+    assert.match(markup, />Sign in with Metask</);
+    // Neither store is named on a platform that does not have it.
+    if (platform !== "macos") assert.doesNotMatch(markup, /keychain/i);
+    if (platform !== "windows")
+      assert.doesNotMatch(markup, /Credential Manager/);
+  }
+  const zh = (code, platform) =>
+    translate(
+      "zh-CN",
+      accountFeedback({ ...signedOut, errorCode: code }, platform).id,
+    );
+  assert.match(
+    zh("credential_store_write_locked", "macos"),
+    /macOS 登录钥匙串已锁定.*钥匙串访问/,
+  );
+  assert.match(
+    zh("credential_store_write_denied", "macos"),
+    /macOS 钥匙串拒绝了 MetaWork/,
+  );
+  assert.match(
+    zh("credential_store_write_denied", "windows"),
+    /Windows 凭据管理器拒绝了 MetaWork/,
+  );
+  assert.match(
+    zh("credential_store_write_failed", "windows"),
+    /未能保存这台设备上的登录凭据。可以重试.*反馈意见/,
   );
 });
 

@@ -34,6 +34,7 @@ import {
 import { feedbackStore } from "../../stores/feedback.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { snapshotStore } from "../../stores/snapshot.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
 import { accountFeedback } from "./account-feedback.ts";
 import type { UpdateAction, Updates } from "./update-model.ts";
 
@@ -216,7 +217,7 @@ export function useAccountCommands(
       }
       if (!force && request.current.lastObservation === observation) return;
       request.current.lastObservation = observation;
-      const result = accountFeedback(shown);
+      const result = accountFeedback(shown, desktopPlatform());
       write.current((current) =>
         observeFeedback(
           current,

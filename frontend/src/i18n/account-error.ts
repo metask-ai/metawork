@@ -20,6 +20,12 @@ export function accountErrorMessageId(code: AccountErrorCode): MessageId {
     case "credential_store_read_failed":
     case "credential_store_write_failed":
     case "credential_store_delete_failed":
+    case "credential_store_read_locked":
+    case "credential_store_write_locked":
+    case "credential_store_delete_locked":
+    case "credential_store_read_denied":
+    case "credential_store_write_denied":
+    case "credential_store_delete_denied":
       return "account.error.credentials";
     case "refresh_schedule_failed":
       return "account.error.refresh_schedule";
