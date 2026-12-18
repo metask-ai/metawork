@@ -312,8 +312,6 @@ pub const Side = struct {
         return field(page, "task") orelse error.TaskMissing;
     }
 
-    const ToolEntry = struct { name: []const u8, input: []const u8 = "", isError: bool = false };
-
     fn observe(self: *Side, arena: std.mem.Allocator, run_view: std.json.Value, active: Active, now: i64) !evaluation.RunObservation {
         const terminal = field(run_view, "terminal").?;
         const model_error = field(terminal, "modelError");
@@ -324,8 +322,7 @@ pub const Side = struct {
         while (true) {
             const page = try self.control.writeProcessPage(self.view, active.task, active.run_id.?, after, null);
             if (page.state != .ready) break;
-            const entries = try std.json.parseFromSliceLeaky([]const ToolEntry, arena, page.json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-            for (entries) |entry| try tools.append(arena, .{ .name = entry.name, .input = entry.input, .is_error = entry.isError });
+            try appendTools(arena, &tools, page.json);
             after = page.next_after_order orelse break;
         }
         return .{
@@ -380,6 +377,23 @@ fn httpStatus(model_error: std.json.Value) ?u16 {
     return std.math.cast(u16, status);
 }
 
+/// The Tool records of one process page, in order. The page interleaves
+/// the Run's thinking blocks, which carry no Tool name: they are passed
+/// over and never kept.
+fn appendTools(arena: std.mem.Allocator, tools: *std.ArrayList(evaluation.ToolCall), page_json: []const u8) !void {
+    const entries = try std.json.parseFromSliceLeaky(std.json.Value, arena, page_json, .{});
+    if (entries != .array) return error.ProcessPageInvalid;
+    for (entries.array.items) |entry| {
+        const name = string(field(entry, "name")) orelse continue;
+        const failed = field(entry, "isError");
+        try tools.append(arena, .{
+            .name = try arena.dupe(u8, name),
+            .input = try arena.dupe(u8, string(field(entry, "input")) orelse ""),
+            .is_error = if (failed) |value| value == .bool and value.bool else false,
+        });
+    }
+}
+
 fn findRun(task_view: std.json.Value, run_id: u64) ?std.json.Value {
     const runs = field(task_view, "runs") orelse return null;
     if (runs != .array) return null;
@@ -401,4 +415,24 @@ test "projection counts are read from numbers and decimal strings, and a refused
     try std.testing.expect(field(task, "pendingUi") == null);
     try std.testing.expect(field(field(run, "terminal").?, "cause") == null);
     try std.testing.expectEqualStrings("done", string(field(field(run, "output").?, "response")).?);
+}
+
+test "a process page's thinking blocks are passed over and only its Tool records are kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tools: std.ArrayList(evaluation.ToolCall) = .empty;
+    try appendTools(arena, &tools,
+        \\[{"kind":"thinking","order":"1","afterOutputCount":0,"redacted":false,"truncated":false,"elapsedMs":"5","text":"private reasoning"},
+        \\ {"id":"call-1","order":"2","afterOutputCount":0,"name":"ManageMemory","input":"{\"action\":\"view\"}","progress":"","content":"{}","state":"completed","isError":false},
+        \\ {"kind":"thinking","order":"3","afterOutputCount":0,"redacted":false,"truncated":false,"elapsedMs":null,"text":"more"},
+        \\ {"id":"call-2","order":"4","afterOutputCount":0,"name":"Read","input":"{}","progress":"","content":"refused","state":"completed","isError":true}]
+    );
+    try std.testing.expectEqual(@as(usize, 2), tools.items.len);
+    try std.testing.expectEqualStrings("ManageMemory", tools.items[0].name);
+    try std.testing.expectEqualStrings("{\"action\":\"view\"}", tools.items[0].input);
+    try std.testing.expect(!tools.items[0].is_error);
+    try std.testing.expectEqualStrings("Read", tools.items[1].name);
+    try std.testing.expect(tools.items[1].is_error);
+    try std.testing.expectError(error.ProcessPageInvalid, appendTools(arena, &tools, "{}"));
 }
