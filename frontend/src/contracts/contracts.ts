@@ -350,9 +350,6 @@ export type PresentationAnchor = {
   presentationOrder: string;
 };
 export type FileReferenceView = {
-  presentationAnchor?: PresentationAnchor | null;
-  generatedImage?: true;
-  generatedVideo?: true;
   id: string;
   title: string;
   displayPath: string;
@@ -710,7 +707,6 @@ export type ThinkingView = {
  * `linksComplete` is false when some paths were left out.
  */
 export type RunFileReferences = {
-  media: FileReferenceView[];
   links: FileReferenceView[];
   linksComplete: boolean;
 };
@@ -1166,6 +1162,7 @@ export const fileActionStates = [
   "revealed",
   "saved",
   "registered",
+  "outputs_full",
   "opened",
   "open_unsupported",
   "open_failed",
@@ -1195,27 +1192,24 @@ export type FileActionHandler = (
 ) => Promise<FileActionState>;
 export const fileOpenKinds = ["browser", "default_app"] as const;
 export type FileOpenKind = (typeof fileOpenKinds)[number];
-export type DeliveredOutputView = {
+export const outputKinds = ["image", "video", "file"] as const;
+export type OutputKind = (typeof outputKinds)[number];
+/// One output of a Run, whatever made it: what it is and where it shows in
+/// the reply decide how it is shown. `kind`, `anchor` and `sizeBytes` are null
+/// only for records from older history: a delivery with no kind or place, or
+/// generated media with no bytes to check against.
+export type OutputView = {
   updated?: true;
   // Where the Host opens this file; absent when it does not.
   open?: FileOpenKind;
   id: string;
   displayPath: string;
-  sizeBytes: string;
+  kind: OutputKind | null;
+  anchor: PresentationAnchor | null;
+  sizeBytes: string | null;
   redacted: boolean;
 };
-/// An image or video the Host saved for a Run: an output with no delivery
-/// identity, addressed as that Run's file reference.
-export type GeneratedOutputView = {
-  generated: "image" | "video";
-  runId: string;
-  fileReferenceId: string;
-  open?: FileOpenKind;
-  displayPath: string;
-  redacted: boolean;
-};
-export type ConversationOutputView =
-  (DeliveredOutputView & { runId: string }) | GeneratedOutputView;
+export type ConversationOutputView = OutputView & { runId: string };
 export type InstructionUseState =
   | "applied"
   | "absent"
@@ -1282,7 +1276,7 @@ export type RunView = {
   process: RunProcess;
   fileReferences?: RunFileReferences;
   fileChanges: RunFileChanges | null;
-  outputs: DeliveredOutputView[];
+  outputs: OutputView[];
 };
 export type ConversationContext = {
   pressure: {

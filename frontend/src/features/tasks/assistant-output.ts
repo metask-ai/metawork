@@ -1,13 +1,12 @@
 import { sameSnapshotValue } from "../../stores/snapshot-value.ts";
 import type {
   AdditionalInputView,
-  DeliveredOutputView,
+  OutputView,
   RunOutput,
   RunFileChanges,
   RunProcess,
   UiRecord,
   WaitingInputView,
-  FileReferenceView,
   TaskView,
   RunView,
 } from "../../contracts/contracts.ts";
@@ -110,9 +109,9 @@ export type RunReadingEntry =
     }
   | { kind: "input"; identity: string; input: AdditionalInputView }
   | { kind: "submission"; identity: string; input: ReadingSubmission }
-  | { kind: "image"; identity: string; reference: FileReferenceView }
-  | { kind: "video"; identity: string; reference: FileReferenceView }
-  | { kind: "files"; identity: string; outputs: DeliveredOutputView[] }
+  | { kind: "image"; identity: string; output: OutputView }
+  | { kind: "video"; identity: string; output: OutputView }
+  | { kind: "files"; identity: string; outputs: OutputView[] }
   | { kind: "local"; identity: string; operationId: string }
   | { kind: "supplement"; identity: string };
 
@@ -138,8 +137,8 @@ export function localReadingAnchor(
     frontier = maxOrder(frontier, record.submission?.presentationOrder);
     for (const input of record.additionalInputs)
       frontier = maxOrder(frontier, input.submission?.presentationOrder);
-    for (const ref of record.fileReferences?.media ?? [])
-      frontier = maxOrder(frontier, ref.presentationAnchor?.presentationOrder);
+    for (const output of record.outputs)
+      frontier = maxOrder(frontier, output.anchor?.presentationOrder);
   }
   return {
     anchorRunId: run?.id ?? null,
@@ -175,7 +174,7 @@ function runPlan(
     run.output,
     run.additionalInputs,
     submissions,
-    run.fileReferences?.media ?? [],
+    mediaOutputs(run.outputs),
     local,
     run.process.segments,
     denials,
@@ -602,24 +601,30 @@ export function deriveTaskReadingPlan(
 }
 
 /**
- * The outputs of a reply that its own reading flow does not already show. What
- * is shown is an image or a video of this reply at the same path; a link in
- * the text is a mention, not the file. A hidden path matches nothing.
+ * The outputs a reply shows where they happened: its images and videos with a
+ * path left to show. An earlier output this Run only updated has no place in
+ * it, and shows with the reply's other files.
  */
+export function mediaOutputs(outputs: readonly OutputView[]): OutputView[] {
+  return outputs.filter(
+    (output) =>
+      (output.kind === "image" || output.kind === "video") &&
+      !output.redacted &&
+      !(output.updated && output.anchor === null),
+  );
+}
+
+/** The outputs of a reply that its own reading flow does not already show. */
 export function undisplayedOutputs(
-  outputs: readonly DeliveredOutputView[],
+  outputs: readonly OutputView[],
   entries: readonly RunReadingEntry[],
-): DeliveredOutputView[] {
+): OutputView[] {
   const displayed = new Set(
     entries.flatMap((entry) =>
-      entry.kind === "image" || entry.kind === "video"
-        ? [entry.reference.displayPath]
-        : [],
+      entry.kind === "image" || entry.kind === "video" ? [entry.output.id] : [],
     ),
   );
-  return outputs.filter(
-    (output) => output.redacted || !displayed.has(output.displayPath),
-  );
+  return outputs.filter((output) => !displayed.has(output.id));
 }
 
 /** Order belongs to received facts; output slots remain canonical, including empty ones. */
@@ -628,7 +633,7 @@ export function deriveRunReadingFlow(
   output: RunOutput,
   inputs: readonly AdditionalInputView[],
   submissions: readonly WaitingInputView[] = [],
-  media: readonly FileReferenceView[] = [],
+  media: readonly OutputView[] = [],
   local: readonly LocalReadingInput[] = [],
   segments: readonly ProcessSegment[] = [],
   denials: readonly DeniedOperation[] = [],
@@ -786,18 +791,17 @@ export function deriveRunReadingFlow(
       },
     })),
     ...media
-      .filter((reference) => reference.presentationAnchor != null)
-      .map((reference, index) => ({
-        anchor: reference.presentationAnchor?.afterOutputCount ?? parts.length,
-        order: BigInt(reference.presentationAnchor?.presentationOrder ?? 0),
+      .filter((output) => output.anchor != null)
+      .map((output, index) => ({
+        anchor: output.anchor?.afterOutputCount ?? parts.length,
+        order: BigInt(output.anchor?.presentationOrder ?? 0),
         localSequence: 0,
         index: inputs.length + submissions.length + index,
         entry: {
-          kind: reference.generatedVideo
-            ? ("video" as const)
-            : ("image" as const),
-          identity: `${runId}:${reference.generatedVideo ? "video" : "image"}:${reference.id}`,
-          reference,
+          kind:
+            output.kind === "video" ? ("video" as const) : ("image" as const),
+          identity: `${runId}:${output.kind === "video" ? "video" : "image"}:${output.id}`,
+          output,
         },
       })),
     ...local.map((input, index) => ({
@@ -848,8 +852,7 @@ export function deriveRunReadingFlow(
   // Legacy images have no precise anchor: keep their historical Assistant block
   // after this Run's output, before its trailing user messages.
   const legacyImages = media.filter(
-    (reference) =>
-      !reference.generatedVideo && reference.presentationAnchor == null,
+    (output) => output.kind === "image" && output.anchor == null,
   );
   const legacyBoundary = entries.reduce(
     (last, entry, index) =>
@@ -863,10 +866,10 @@ export function deriveRunReadingFlow(
   entries.splice(
     legacyBoundary,
     0,
-    ...legacyImages.map((reference) => ({
+    ...legacyImages.map((output) => ({
       kind: "image" as const,
-      identity: `${runId}:image:${reference.id}`,
-      reference,
+      identity: `${runId}:image:${output.id}`,
+      output,
     })),
   );
   return entries;

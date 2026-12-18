@@ -292,8 +292,8 @@ export async function runOutputDeliveryVertical({
       "Explicitly deliver the checked file",
       "OUTPUT_DELIVERED",
       [
-        toolSse("output-delivery", "output-delivery", "DeliverFile", {
-          path: relative,
+        toolSse("output-delivery", "output-delivery", "PresentFiles", {
+          paths: [relative],
         }),
         (payload) => {
           const results = payload.messages
@@ -312,10 +312,8 @@ export async function runOutputDeliveryVertical({
               ? value
               : value.map((block) => block.text ?? "").join("");
           receipt = JSON.parse(text);
-          assert.equal(receipt.status, "delivered");
-          assert.equal(receipt.sha256, digest);
-          assert.equal(receipt.size_bytes, bytes.length);
-          assert.equal(receipt.path, relative);
+          // The model learns what was shown, never the bytes.
+          assert.deepEqual(receipt, { shown: [relative] });
           return textSse("output-done", "OUTPUT_DELIVERED");
         },
       ],
@@ -324,7 +322,7 @@ export async function runOutputDeliveryVertical({
     assert.equal(delivered.outputs.length, 1);
     const output = delivered.outputs[0];
     assert.match(output.id, /^[a-f0-9]{32}$/u);
-    assert.equal(output.id, receipt.delivery_id);
+    assert.equal(output.kind, "file");
     assert.equal(output.sizeBytes, String(bytes.length));
     assert.equal(output.redacted, false);
     assert.ok(output.displayPath.endsWith(relative));
@@ -338,8 +336,8 @@ export async function runOutputDeliveryVertical({
       "Reject an escaping delivery path",
       "OUTPUT_REJECTED",
       [
-        toolSse("output-reject", "output-reject", "DeliverFile", {
-          path: `../${outsideName}`,
+        toolSse("output-reject", "output-reject", "PresentFiles", {
+          paths: [`../${outsideName}`],
         }),
         textSse("output-rejected", "OUTPUT_REJECTED"),
       ],
@@ -810,8 +808,8 @@ export async function runOutputDeliveryVertical({
             toolSse(
               `${index}-office-deliver`,
               `${index}-office-deliver`,
-              "DeliverFile",
-              { path: relative },
+              "PresentFiles",
+              { paths: [relative] },
             ),
           ),
           textSse("office-ready", "OUTPUT_OFFICE_READY"),
@@ -860,27 +858,37 @@ export async function runOutputDeliveryVertical({
         10_000,
         "The Office edit draft references the Workspace original",
       );
-      await run(" Verify the saved document.", "OUTPUT_OFFICE_SAVED_BYTES", [
-        toolSse("office-saved", "office-saved", "DeliverFile", {
-          path: wordPath,
-        }),
-        (payload) => {
-          const blocks = payload.messages.at(-1).content;
-          const result = blocks.find(
-            (block) => block.tool_use_id === "office-saved",
-          );
-          assert.equal(result?.is_error ?? false, false);
-          const content =
-            typeof result.content === "string"
-              ? result.content
-              : result.content.map((block) => block.text ?? "").join("");
-          assert.equal(
-            JSON.parse(content).sha256,
-            createHash("sha256").update(savedBytes).digest("hex"),
-          );
-          return textSse("office-saved-verified", "OUTPUT_OFFICE_SAVED_BYTES");
-        },
-      ]);
+      const savedRun = await run(
+        " Verify the saved document.",
+        "OUTPUT_OFFICE_SAVED_BYTES",
+        [
+          toolSse("office-saved", "office-saved", "PresentFiles", {
+            paths: [wordPath],
+          }),
+          (payload) => {
+            const blocks = payload.messages.at(-1).content;
+            const result = blocks.find(
+              (block) => block.tool_use_id === "office-saved",
+            );
+            assert.equal(result?.is_error ?? false, false);
+            const content =
+              typeof result.content === "string"
+                ? result.content
+                : result.content.map((block) => block.text ?? "").join("");
+            assert.deepEqual(JSON.parse(content), { shown: [wordPath] });
+            return textSse(
+              "office-saved-verified",
+              "OUTPUT_OFFICE_SAVED_BYTES",
+            );
+          },
+        ],
+      );
+      // The record holds the bytes the user saved, as the turn left them.
+      assert.equal(
+        savedRun.outputs.find((record) => record.displayPath === wordPath)
+          ?.sizeBytes,
+        String(savedBytes.length),
+      );
       evidence.office.nextTurnReadSavedOriginal = true;
       delete evidence.officeStage;
     }
@@ -973,8 +981,8 @@ export async function runOutputBrowserHostProbe({
       flag: "wx",
     });
     provider.enqueue(
-      toolSse("html-delivery", "html-delivery", "DeliverFile", {
-        path: relative,
+      toolSse("html-delivery", "html-delivery", "PresentFiles", {
+        paths: [relative],
       }),
       textSse("html-delivered", "HTML_DELIVERED"),
     );
@@ -1046,8 +1054,8 @@ export async function runOfficeDeliveryHostProbe({
   const digest = createHash("sha256").update(bytes).digest("hex");
   let receipt;
   provider.enqueue(
-    toolSse("office-delivery", "office-delivery", "DeliverFile", {
-      path: relative,
+    toolSse("office-delivery", "office-delivery", "PresentFiles", {
+      paths: [relative],
     }),
     (payload) => {
       const results = payload.messages
@@ -1064,10 +1072,7 @@ export async function runOfficeDeliveryHostProbe({
           ? content
           : content.map((b) => b.text ?? "").join(""),
       );
-      assert.equal(receipt.status, "delivered");
-      assert.equal(receipt.path, relative);
-      assert.equal(receipt.sha256, digest);
-      assert.equal(receipt.size_bytes, bytes.length);
+      assert.deepEqual(receipt, { shown: [relative] });
       return textSse("office-delivered", "OFFICE_DELIVERED");
     },
   );
@@ -1090,13 +1095,13 @@ export async function runOfficeDeliveryHostProbe({
       return run?.terminal ? run : null;
     },
     60000,
-    "Office actual DeliverFile completion",
+    "Office actual PresentFiles completion",
   );
   assert.equal(run.terminal.outcome, "completed");
   assert.ok(receipt);
   assert.equal(run.outputs.length, 1);
   const output = run.outputs[0];
-  assert.equal(output.id, receipt.delivery_id);
+  assert.equal(output.kind, "file");
   assert.equal(output.sizeBytes, String(bytes.length));
   assert.deepEqual(await readFile(path.join(workspaceRoot, relative)), bytes);
   return { taskId: created.taskId, runId: run.id, output, digest };

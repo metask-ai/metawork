@@ -5135,6 +5135,115 @@ test("transition T6 is imported only by the Application composition", () => {
 });
 
 /**
+ * Long-term item 「历史中的旧成果形状」 (src/product/task/legacy_outputs.zig):
+ * only Product Task persistence reads through it, and the Host generation
+ * markers older history carries are named only where history is decoded:
+ * the read-only fields of the file reference wire and the SQL row reader's
+ * one normalization.
+ */
+const legacyOutputsModule = "src/product/task/legacy_outputs.zig";
+const legacyOutputMarkerFiles = new Set([
+  legacyOutputsModule,
+  "src/product/task/persistence.zig",
+  "src/product/control/persistence/codec.zig",
+]);
+
+function legacyOutputViolations(file, source) {
+  const violations = [];
+  if (
+    file !== "src/product/task/persistence.zig" &&
+    file !== legacyOutputsModule &&
+    /@import\("[^"]*legacy_outputs\.zig"\)/u.test(source)
+  )
+    violations.push(`${file} imports ${legacyOutputsModule}`);
+  if (!legacyOutputMarkerFiles.has(file)) {
+    const code = zigWithoutTests(source);
+    for (const [name] of code.matchAll(
+      /\b(?:generated_image|generated_video|isGeneratedVideo|normalizeLegacyVideo)\b/gu,
+    ))
+      violations.push(`${file} names ${name}`);
+  }
+  return violations;
+}
+
+test("older history's output shapes are read in one module and named only where history is decoded", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(legacyOutputViolations(file, read(file)), [], file);
+  assert.ok(existsSync(new URL(legacyOutputsModule, root)));
+  for (const [file, source] of [
+    [
+      "src/product/task/view.zig",
+      'const legacy = @import("legacy_outputs.zig");',
+    ],
+    ["src/product/task/runtime.zig", "if (reference.generated_image) return;"],
+    ["src/product/control/files.zig", "ref.normalizeLegacyVideo();"],
+  ])
+    assert.equal(
+      legacyOutputViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  // A name that only contains a marker is not one.
+  assert.deepEqual(
+    legacyOutputViolations(
+      "src/agent/session.zig",
+      "pub const max_generated_video_bytes = 1;",
+    ),
+    [],
+  );
+});
+
+/**
+ * Long-term item 「历史中的旧工具名 DeliverFile」: the presentation tool's
+ * name before PresentFiles is read in one place, the map that names a
+ * step's kind, where older history shows it as the same kind of step. No
+ * code declares, offers, allows or matches a tool by that name.
+ */
+const legacyDeliveryNameFile = "src/product/task/view.zig";
+const legacyDeliveryNameEntry = '.{ "DeliverFile", .deliver_file }';
+
+function legacyDeliveryNameViolations(file, source) {
+  const code = zigWithoutTests(source).replace(/\/\/.*$/gmu, "");
+  const kept =
+    file === legacyDeliveryNameFile
+      ? code.replace(legacyDeliveryNameEntry, "")
+      : code;
+  return [...kept.matchAll(/\bDeliverFile\b/gu)].map(
+    () => `${file} names DeliverFile`,
+  );
+}
+
+test("the tool's name before PresentFiles is read only where a step's kind is named", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(legacyDeliveryNameViolations(file, read(file)), [], file);
+  assert.ok(read(legacyDeliveryNameFile).includes(legacyDeliveryNameEntry));
+  for (const [file, source] of [
+    [
+      "src/product/permission/decision.zig",
+      'pub const routine_host_tools = [_][]const u8{ "DeliverFile" };',
+    ],
+    ["src/agent/present_files.zig", 'pub const name = "DeliverFile";'],
+    [
+      legacyDeliveryNameFile,
+      `${legacyDeliveryNameEntry},\n    if (std.mem.eql(u8, name, "DeliverFile")) return null;`,
+    ],
+  ])
+    assert.equal(
+      legacyDeliveryNameViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  // A comment or a test may name it.
+  assert.deepEqual(
+    legacyDeliveryNameViolations(
+      "src/agent/session/guidance.zig",
+      '// was DeliverFile\ntest "x" {\n    _ = "DeliverFile";\n}\n',
+    ),
+    [],
+  );
+});
+
+/**
  * Transition T3, the release identity migration
  * (docs/transition-compatibility.md): the identity 0.3.x releases ran as is
  * spelled only in its legacy module, and only Application's composition

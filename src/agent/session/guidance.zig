@@ -51,28 +51,27 @@ pub const outputs_order: i64 = 1200;
 
 /// A turn's result files appear in its reply, so the test is
 /// whether the user has to open the file to use the result, whatever made it.
-/// Delivery only hands the final version over; checks stay with whoever asks
-/// for them.
+/// Presenting only shows a file, and the Host records it as the turn left
+/// it; checks stay with whoever asks for them.
 const outputs_text =
-    "Results for the user: hand over with DeliverFile every file the user has to open to use this turn's result; " ++
-    "the file appears in your reply: images and videos inline, other files as a card. " ++
-    "Images and videos saved by GenerateImage or GenerateVideo are results automatically; do not deliver them. " ++
-    "Judge every other file by that test alone, however it was made: written directly, produced by a script or a Skill, or edited in place.\n" ++
-    "- Deliver files the user will read, view, play, present or pass on, for example a new web page, report, spreadsheet, " ++
+    "Results for the user: present with PresentFiles every file the user has to open to use this turn's result; " ++
+    "each file appears in your reply: images and videos inline, other files as cards. " ++
+    "Judge every file by that test alone, however it was made: written directly, produced by a script or a Skill, or edited in place.\n" ++
+    "- Present files the user will read, view, play, show to others or pass on, for example a new web page, report, spreadsheet, " ++
     "presentation, PDF, chart image or video, and a Word, Excel or PowerPoint file you edited.\n" ++
-    "- Do not deliver anything when your reply already gives the result: answers, analysis, plans, explanations of code.\n" ++
-    "- Do not deliver edits the user only needs to review as changes: changed code, configuration and text files " ++
+    "- Do not present anything when your reply already gives the result: answers, analysis, plans, explanations of code.\n" ++
+    "- Do not present edits the user only needs to review as changes: changed code, configuration and text files " ++
     "appear in the file changes the user reviews.\n" ++
-    "- Do not deliver process files, even ones created in this turn: scripts that produce the result, " ++
+    "- Do not present process files, even ones created in this turn: scripts that produce the result, " ++
     "intermediate drafts, temporary data, logs.\n" ++
-    "- Code files are not results unless the user asks for the file to be delivered. " ++
+    "- Code files are not results unless the user asks for the file to be presented. " ++
     "A web page meant to be opened in a browser is a result.\n" ++
-    "- When a generated image or video is material for another file, such as a picture placed in a presentation, deliver that other file. " ++
+    "- When a generated image or video is material for another file, such as a picture placed in a presentation, present that other file. " ++
     "A file generated in another way is a result only when the user wanted it for itself.\n" ++
-    "Deliver the final version, after your last change to the file in this turn. " ++
-    "Delivering only hands the file over: it neither requires nor implies a quality check, " ++
+    "Present a file once it is ready; if you change it later in this turn, the user sees the latest version without presenting it again. " ++
+    "Presenting only shows the file: it neither requires nor implies a quality check, " ++
     "and checks a Skill asks for stay separate. " ++
-    "When several files make up the result, deliver all of them once they are final.";
+    "When several files make up the result, present all of them, in one call when they are ready together.";
 
 pub const unattended_approval_id = "host:unattended-approval";
 
@@ -208,19 +207,20 @@ test "every platform carries the result guidance after the download constraints"
         // Windows renders the download constraints first. The final reply guidance follows outputs.
         const text = try expectWellFormed(wire.PROMPT_OP_ADD, list[list.len - 3], outputs_id, outputs_order);
         for ([_][]const u8{
-            "DeliverFile",
+            "PresentFiles",
             "has to open",
-            "final version",
             "process files",
             "neither requires nor implies a quality check",
             "material for another file",
-            "deliver all of them once they are final",
-            "saved by GenerateImage or GenerateVideo are results automatically; do not deliver them",
+            "without presenting it again",
+            "present all of them, in one call when they are ready together",
             "generated in another way is a result only when the user wanted it for itself",
         }) |required| try std.testing.expect(std.mem.indexOf(u8, text, required) != null);
-        for ([_][]const u8{ "generated with GenerateImage or GenerateVideo", "A generated image, video or other file" }) |retired|
+        // The Host records a file as the turn left it and one path once, so
+        // neither the final-version rule nor the word on generated media is left.
+        for ([_][]const u8{ "DeliverFile", "deliver", "final version", "once they are final", "do not deliver them", "generated with GenerateImage or GenerateVideo", "A generated image, video or other file" }) |retired|
             try std.testing.expect(std.mem.indexOf(u8, text, retired) == null);
-        // No delivery order: a model delivers in creation order whatever the wording asks.
+        // No presentation order: a model shows files in creation order whatever the wording asks.
         for ([_][]const u8{ "most important", "answers the request", " first", " order" }) |retired|
             try std.testing.expect(std.mem.indexOf(u8, text, retired) == null);
     }

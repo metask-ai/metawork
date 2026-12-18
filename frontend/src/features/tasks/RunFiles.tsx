@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
-  DeliveredOutputView,
+  OutputView,
   FileDescriptionResult,
   FileTarget,
 } from "../../contracts/contracts.ts";
@@ -39,7 +39,7 @@ export function RunFiles({
 }: {
   taskId: string;
   runId: string;
-  outputs: readonly DeliveredOutputView[];
+  outputs: readonly OutputView[];
   enabled: boolean;
   describe?: FileDescriber;
   load?: FilePreviewLoader;
@@ -63,7 +63,7 @@ export function RunFiles({
       output.updated,
     ]),
   ]);
-  const targetOf = (output: DeliveredOutputView): FileTarget => ({
+  const targetOf = (output: OutputView): FileTarget => ({
     kind: "output",
     taskId,
     runId,
@@ -217,7 +217,7 @@ function OutputCard({
   result,
   onOpen,
 }: {
-  output: DeliveredOutputView;
+  output: OutputView;
   target: FileTarget;
   openable: boolean;
   result: FileDescriptionResult;

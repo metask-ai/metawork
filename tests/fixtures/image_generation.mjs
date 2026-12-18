@@ -288,6 +288,55 @@ const server = createServer(async (request, response) => {
       if (mode === "oversized") return response.end("x".repeat(140 * 1024));
       return image(response);
     }
+    // A Session from before PresentFiles calls DeliverFile once; the same
+    // conversation, restored under PresentFiles, then only answers. Either
+    // protocol carries the earlier call in its history.
+    if (mode === "present-legacy-name") {
+      const protocol =
+        request.url === "/v1/chat/completions"
+          ? "chat"
+          : request.url === "/v1/messages"
+            ? "anthropic"
+            : null;
+      if (!protocol) throw Error("unexpected target");
+      const offered = (payload.tools ?? []).map(
+        (tool) => tool.function?.name ?? tool.name,
+      );
+      const history = payload.messages.flatMap((message) =>
+        protocol === "chat"
+          ? (message.tool_calls ?? []).map((call) => call.function.name)
+          : Array.isArray(message.content)
+            ? message.content
+                .filter((part) => part.type === "tool_use")
+                .map((part) => part.name)
+            : [],
+      );
+      const resultCount = payload.messages.flatMap((message) =>
+        protocol === "chat"
+          ? message.role === "tool"
+            ? [message]
+            : []
+          : Array.isArray(message.content)
+            ? message.content.filter((part) => part.type === "tool_result")
+            : [],
+      ).length;
+      trace({
+        kind: "present-legacy",
+        protocol,
+        offered,
+        offered_legacy: offered.includes("DeliverFile"),
+        history,
+        results: resultCount,
+      });
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        offered.includes("DeliverFile") && !history.length
+          ? protocolToolSse(protocol, payload.messages.length, "DeliverFile", {
+              path: "result.docx",
+            })
+          : protocolTextSse(protocol, "legacy presentation fixture completed"),
+      );
+    }
     if (request.url !== "/v1/messages") throw Error("unexpected target");
     if (mode === "attachment-formats" || mode === "image-rejected") {
       // Each image part's declared media type next to the format its own
@@ -867,12 +916,17 @@ const server = createServer(async (request, response) => {
             protocolToolSse(
               "anthropic",
               payload.messages.length,
-              "DeliverFile",
-              { path: value.path },
+              "PresentFiles",
+              { paths: [value.path] },
             ),
           );
         }
-        if (value.status !== "delivered") throw Error("video delivery receipt");
+        if (
+          !Array.isArray(value.shown) ||
+          value.shown.length !== 1 ||
+          value.not_shown !== undefined
+        )
+          throw Error("video presentation result");
       }
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
@@ -929,31 +983,32 @@ const server = createServer(async (request, response) => {
       return response.end(
         results.length
           ? protocolTextSse("anthropic", "ManageMcp fixture completed")
-          : protocolToolSse(
-              "anthropic",
-              payload.messages.length,
-              "ManageMcp",
-              {
-                action: "add",
-                name: "Fixture MCP",
-                command: "node",
-                args: ["--filter=$HOME", ""],
-              },
-            ),
+          : protocolToolSse("anthropic", payload.messages.length, "ManageMcp", {
+              action: "add",
+              name: "Fixture MCP",
+              command: "node",
+              args: ["--filter=$HOME", ""],
+            }),
       );
     }
     if (mode === "delivery" || mode === "delivery-xlsx") {
-      const delivery = payload.tools.find(
-        (tool) => tool.name === "DeliverFile",
+      const presentation = payload.tools.find(
+        (tool) => tool.name === "PresentFiles",
       );
+      const paths = presentation?.input_schema.properties.paths;
       if (
-        !delivery ||
-        JSON.stringify(Object.keys(delivery.input_schema.properties)) !==
-          '["path"]' ||
-        delivery.input_schema.additionalProperties !== false ||
-        JSON.stringify(delivery.input_schema.required) !== '["path"]'
+        !presentation ||
+        payload.tools.some((tool) => tool.name === "DeliverFile") ||
+        JSON.stringify(Object.keys(presentation.input_schema.properties)) !==
+          '["paths"]' ||
+        paths.type !== "array" ||
+        paths.items?.type !== "string" ||
+        paths.minItems !== 1 ||
+        paths.maxItems !== 32 ||
+        presentation.input_schema.additionalProperties !== false ||
+        JSON.stringify(presentation.input_schema.required) !== '["paths"]'
       )
-        throw Error("delivery schema");
+        throw Error("presentation schema");
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
         results.length
@@ -961,9 +1016,11 @@ const server = createServer(async (request, response) => {
           : protocolToolSse(
               "anthropic",
               payload.messages.length,
-              "DeliverFile",
+              "PresentFiles",
               {
-                path: mode === "delivery-xlsx" ? "result.xlsx" : "result.docx",
+                paths: [
+                  mode === "delivery-xlsx" ? "result.xlsx" : "result.docx",
+                ],
               },
             ),
       );

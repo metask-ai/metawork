@@ -344,7 +344,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.agent.optimize,
         .link_libc = bundle.link_libc,
     });
-    video_unit.addImport("agent_file_delivery", test_modules.agent_file_delivery);
+    video_unit.addImport("agent_present_files", test_modules.agent_present_files);
     video_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
     video_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
     video_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
@@ -524,7 +524,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-app-execution-mode", .root_module = test_modules.app_execution_mode },
         .{ .name = "metawork-app-execution-host", .root_module = test_modules.app_execution_host },
         .{ .name = "metawork-app-process-spawn", .root_module = test_modules.app_process_spawn },
-        .{ .name = "metawork-agent-file-delivery", .root_module = test_modules.agent_file_delivery },
+        .{ .name = "metawork-agent-present-files", .root_module = test_modules.agent_present_files },
         .{ .name = "metawork-product-attachment", .root_module = test_modules.product_attachment },
         .{ .name = "metawork-product-control", .root_module = test_modules.product_control_runtime },
         .{ .name = "metawork-product-control-executor", .root_module = test_modules.product_control_executor },
@@ -1408,7 +1408,7 @@ const WiredModules = struct {
     app_execution_mode: *std.Build.Module,
     app_execution_server: *std.Build.Module,
     app_execution_client: *std.Build.Module,
-    agent_file_delivery: *std.Build.Module,
+    agent_present_files: *std.Build.Module,
     agent_catalog: *std.Build.Module,
     agent_checkpoint: *std.Build.Module,
     agent_provider_probe: *std.Build.Module,
@@ -1815,6 +1815,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     cases.addImport("image_output", modules.image_output);
     cases.addImport("video_output", modules.video_output);
     cases.addImport("app_output_file", modules.output_file);
+    cases.addImport("product_control_file_preview", modules.product_control_file_preview);
     cases.addImport("account_coordinator", modules.account_coordinator);
     cases.addImport("models_coordinator", modules.models_coordinator);
     cases.addImport("metawork_account", modules.account);
@@ -2125,18 +2126,24 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_permission_review.addImport("agent_completion", agent_completion);
-    const agent_file_delivery = b.createModule(.{
-        .root_source_file = b.path("src/agent/deliver_file.zig"),
+    const agent_output_receipt = b.createModule(.{
+        .root_source_file = b.path("src/agent/output_receipt.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
+    const agent_present_files = b.createModule(.{
+        .root_source_file = b.path("src/agent/present_files.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    agent_present_files.addImport("agent_output_receipt", agent_output_receipt);
     const event_sink = b.createModule(.{
         .root_source_file = b.path("src/agent/event_sink.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
     event_sink.addImport("metask_agentcore", sdk);
-    event_sink.addImport("agent_file_delivery", agent_file_delivery);
+    event_sink.addImport("agent_output_receipt", agent_output_receipt);
     const event_pump = b.createModule(.{
         .root_source_file = b.path("src/agent/event_pump.zig"),
         .target = target,
@@ -2225,7 +2232,8 @@ fn wireAgentCore(
     });
     agent_contract.addImport("metask_agentcore", sdk);
     agent_contract.addImport("agent_protocol", agent_protocol);
-    agent_contract.addImport("agent_file_delivery", agent_file_delivery);
+    agent_contract.addImport("agent_present_files", agent_present_files);
+    agent_contract.addImport("agent_output_receipt", agent_output_receipt);
     agent_contract.addImport("agent_http_transport", agent_http_transport);
     agent_contract.addImport("metawork_image_metadata", metawork_image_metadata);
     agent_contract.addImport("agent_model_binding", agent_model_binding);
@@ -2316,7 +2324,8 @@ fn wireAgentCore(
         session.linkSystemLibrary(library, .{ .use_pkg_config = .no });
     for (bundle.system_frameworks) |framework|
         session.linkFramework(framework, .{});
-    session.addImport("agent_file_delivery", agent_file_delivery);
+    session.addImport("agent_present_files", agent_present_files);
+    session.addImport("agent_output_receipt", agent_output_receipt);
     session.addImport("app_manifest_zon", existingImport(runner, "app_manifest_zon"));
     session.addImport("agent_protocol", agent_protocol);
     session.addImport("agent_model_binding", agent_model_binding);
@@ -3390,7 +3399,7 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption([]const u8, "scheduled_occurrences", @embedFile("frontend/src/contracts/__fixtures__/scheduled-occurrences.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/contracts/__fixtures__/output-save.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
-    product_control_contract_fixture.addOption([]const u8, "delivered_output", @embedFile("frontend/src/contracts/__fixtures__/delivered-output.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "run_output", @embedFile("frontend/src/contracts/__fixtures__/run-output.fixture"));
     product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));
     product_control_contract_fixture.addOption([]const u8, "session_pressure", @embedFile("frontend/src/contracts/__fixtures__/session-pressure.fixture"));
     product_control_contract_fixture.addOption([]const u8, "search_page", @embedFile("frontend/src/contracts/__fixtures__/search-page.fixture"));
@@ -3545,6 +3554,8 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     app.addImport("no_follow_file", no_follow_file);
+    // What a file is, by Product Control's one rule, for the file check.
+    app.addImport("product_control_file_preview", file_preview);
     // The system time zone reader (src/app/system_time_zone.zig).
     app.addImport("tempora", b.dependency("tempora", .{ .target = target, .optimize = root_module.optimize }).module("tempora"));
     // The fs engine Application composes and injects (docs/filesystem.md).
@@ -3705,7 +3716,7 @@ fn wireAgentCore(
         .app_execution_mode = app_execution_mode,
         .app_execution_server = app_execution_server,
         .app_execution_client = app_execution_client,
-        .agent_file_delivery = agent_file_delivery,
+        .agent_present_files = agent_present_files,
         .agent_catalog = agent_catalog,
         .agent_checkpoint = agent_checkpoint,
         .agent_provider_probe = agent_provider_probe,

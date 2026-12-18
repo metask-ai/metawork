@@ -12,6 +12,7 @@
 //! declarations exactly as it did when they were its own files. Product-facing
 //! flat re-exports stay in `src/agent.zig`.
 
+const std = @import("std");
 pub const control = @import("session/control.zig");
 pub const surface = @import("session/surface.zig");
 pub const port = @import("session/port.zig");
@@ -35,7 +36,8 @@ const mcp_catalog = @import("agent_mcp_catalog");
 const mcp_runtime = @import("agent_mcp_runtime");
 const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
-const delivery = @import("agent_file_delivery");
+const delivery = @import("agent_present_files");
+const outputs = @import("agent_output_receipt");
 const event_pump = @import("event_pump");
 const model_binding = @import("agent_model_binding");
 const image_http = @import("agent_http_transport");
@@ -105,7 +107,9 @@ pub const ExternalInterruption = control.ExternalInterruption;
 pub const FileDeliveryInput = delivery.Input;
 pub const FileDeliveryInspection = delivery.Inspection;
 pub const FileDeliveryFailure = delivery.Failure;
-pub const FileDeliveryReceipt = delivery.Receipt;
+pub const OutputReceipt = outputs.OutputReceipt;
+pub const OutputKind = outputs.Kind;
+pub const validateOutputPath = outputs.validatePath;
 pub const ImageGenerationCredentialReader = image_generation.CredentialReader;
 pub const ImageGenerationOutput = image_generation.Output;
 pub const ImageGenerationReceipt = image_generation.Receipt;
@@ -185,7 +189,22 @@ pub const core_manifest_sha256 = core_identity.manifest_sha256;
 pub const decodeCoreEvent = wire.decodeCoreEvent;
 pub const decodePermissionRequest = wire.decodePermissionRequest;
 pub const image_generation_limits = image_generation.production_limits;
-pub const max_file_deliveries_per_run = delivery.max_receipts_per_run;
+/// The most outputs one Run can have: the distinct files presented or added
+/// by the user, and what GenerateImage and GenerateVideo save besides.
+pub const max_outputs_per_run = outputs.max_shown_per_run + image_generation.production_limits.sends_per_run + 1;
+pub const max_shown_outputs_per_run = outputs.max_shown_per_run;
+
+/// Whether a successful result of this Host tool may carry output receipts:
+/// the tool shows files or saves new ones.
+pub fn outputTool(name: []const u8) bool {
+    return generationTool(name) or std.mem.eql(u8, name, delivery.name);
+}
+
+/// Whether this Host tool saves a new file: its file reference names what it
+/// saved.
+pub fn generationTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, generate_image.name) or std.mem.eql(u8, name, generate_video.name);
+}
 pub const max_generated_video_bytes = generate_video.max_file_bytes;
 pub const max_submitted_input_bytes = surface.max_submitted_input_bytes;
 pub const max_submitted_inputs = surface.max_submitted_inputs;

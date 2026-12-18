@@ -305,7 +305,7 @@ pub const Outcome = union(enum) {
 
 /// MetaWork's own tools whose effect is routine, allowed in every mode once
 /// no denial applies, with nobody asked:
-/// - DeliverFile hands the person a file the Task already holds;
+/// - PresentFiles shows the person files the Task already holds;
 /// - LoadPythonRuntime only reports the Office component's state, and
 ///   never starts a download;
 /// - GenerateImage writes a new file into the Workspace, which a Task writes
@@ -314,7 +314,7 @@ pub const Outcome = union(enum) {
 /// GenerateVideo costs far more and runs far longer, and still asks; so do
 /// ManageMcp's add and remove. Only the Host namespace's tools are these: a
 /// same-named MCP or built-in tool is not (as in `hostToolPermissionContext`).
-pub const routine_host_tools = [_][]const u8{ "DeliverFile", "LoadPythonRuntime", "GenerateImage" };
+pub const routine_host_tools = [_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage" };
 
 fn routineHostTool(request: Request) bool {
     if (request.tool_namespace != .host) return false;

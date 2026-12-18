@@ -8,7 +8,7 @@ const std = @import("std");
 const sdk = @import("metask_agentcore");
 const generate_image = @import("generate_image.zig");
 const generate_video = @import("generate_video.zig");
-const deliver_file = @import("agent_file_delivery");
+const present_files = @import("agent_present_files");
 const mcp_manage = @import("mcp_manage.zig");
 const scheduled_tasks = @import("scheduled_tasks.zig");
 
@@ -22,7 +22,7 @@ pub fn hostToolPermissionContext(namespace: sdk.protocol.PermissionToolNamespace
     if (std.mem.eql(u8, name, vision.name)) return vision.description;
     if (std.mem.eql(u8, name, generate_image.name)) return generate_image.description;
     if (std.mem.eql(u8, name, generate_video.name)) return generate_video.description;
-    if (std.mem.eql(u8, name, deliver_file.name)) return deliver_file.description;
+    if (std.mem.eql(u8, name, present_files.name)) return present_files.description;
     if (std.mem.eql(u8, name, mcp_manage.name)) return mcp_manage.description;
     if (std.mem.eql(u8, name, scheduled_tasks.name)) return scheduled_tasks.description;
     return null;

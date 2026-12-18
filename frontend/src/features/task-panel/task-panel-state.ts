@@ -93,12 +93,9 @@ function outputTarget({
 }
 
 function outputPath(task: TaskView, target: OutputTarget): string | null {
-  // The delivery list also includes Runs outside the loaded history page.
+  // The output list also includes Runs outside the loaded history page.
   const output = task.conversationOutputs?.find(
-    (item) =>
-      !("generated" in item) &&
-      item.runId === target.runId &&
-      item.id === target.outputId,
+    (item) => item.runId === target.runId && item.id === target.outputId,
   );
   return output && !output.redacted ? output.displayPath : null;
 }

@@ -89,7 +89,6 @@ pub const FileReference = struct {
     locator_kind: FileLocatorKind,
     locator: []const u8,
     range: ?FileRange,
-    generated_video: bool = false,
 };
 
 /// Callback-scoped Host metadata; callers must copy before asynchronous work.
@@ -100,8 +99,11 @@ pub const OutputFileReference = struct {
     workspace_root: []const u8,
     id: [16]u8,
     locator: []const u8,
-    size_bytes: u64,
-    sha256: [32]u8,
+    /// The bytes the path last showed, what "check file" compares against:
+    /// both or neither, null only for media generated before every output
+    /// was read.
+    size_bytes: ?u64,
+    sha256: ?[32]u8,
     redacted: bool,
 };
 
@@ -209,9 +211,6 @@ pub const TextProjection = struct {
         []const []const u8,
         usize,
     ) (std.mem.Allocator.Error || error{ProjectionCapacity})!ProjectedText,
-    /// Trusted receipt metadata is bounded by its own fixed slots/fields, not
-    /// by the lossy display-text budget. The Host still sanitizes every copy.
-    project_receipt_fn: *const fn (*anyopaque, []const u8, usize, []const []const u8) (std.mem.Allocator.Error || error{ProjectionCapacity})!ProjectedText,
     discard_candidate_fn: *const fn (*anyopaque, []u8) void,
     discard_previous_fn: *const fn (*anyopaque, []u8) void,
     restore_previous_fn: *const fn (*anyopaque, usize) void,
@@ -227,10 +226,6 @@ pub const TextProjection = struct {
         reclaimable: usize,
     ) (std.mem.Allocator.Error || error{ProjectionCapacity})!ProjectedText {
         return self.project_fn(self.context, value, max, sensitive, reclaimable);
-    }
-
-    pub fn projectReceipt(self: TextProjection, value: []const u8, max: usize, sensitive: []const []const u8) (std.mem.Allocator.Error || error{ProjectionCapacity})!ProjectedText {
-        return self.project_receipt_fn(self.context, value, max, sensitive);
     }
 
     pub fn discardCandidate(self: TextProjection, value: []u8) void {
@@ -1196,8 +1191,7 @@ pub const EventContext = struct {
             .replace_text_fn = replaceEventText,
             .find_or_create_tool_fn = findOrCreateEventTool,
             .replace_file_references_fn = replaceEventFileReferences,
-            .record_output_fn = recordEventOutput,
-            .retain_generated_media_fn = retainEventGeneratedMedia,
+            .admit_output_fn = admitEventOutput,
             .record_file_changes_fn = recordEventFileChanges,
         };
     }
@@ -2888,9 +2882,8 @@ pub const Runtime = struct {
         if (task.deletion != .idle) return null;
         const run = task_state.findRunConst(task.durable.runs, run_id) orelse return null;
         if (!task_policy.runProjected(task, run)) return null;
-        const output = for (&run.outputs) |*entry| {
-            const delivered = &(entry.* orelse continue);
-            const canonical = task_policy.conversationOutput(task, delivered);
+        const output = for (run.outputs.items) |*recorded| {
+            const canonical = task_policy.conversationOutput(task, recorded);
             if (std.mem.eql(u8, &canonical.id, &output_id)) break canonical;
         } else observed: {
             const hex = std.fmt.bytesToHex(output_id, .lower);
@@ -2899,14 +2892,16 @@ pub const Runtime = struct {
             }
             return null;
         };
+        // What the user was last given at this path.
+        const latest_digest = task_policy.latestOutput(task, output).digest;
         return .{
             .workspace_id = task.durable.workspace_id,
             .workspace_epoch = task.durable.workspace_epoch,
             .workspace_root = task.durable.workspace_root,
             .id = output.id,
             .locator = output.locator,
-            .size_bytes = output.size_bytes,
-            .sha256 = output.sha256,
+            .size_bytes = if (latest_digest) |digest| digest.size_bytes else null,
+            .sha256 = if (latest_digest) |digest| digest.sha256 else null,
             .redacted = output.redacted,
         };
     }
@@ -2928,28 +2923,29 @@ pub const Runtime = struct {
     }
 
     /// The Control owner first verifies the file and the current authority.
-    /// A repeated registration has no history mutation, even at capacity.
-    pub fn addUserOutput(self: *Runtime, task_id: u64, run_id: u64, receipt: *const agent.FileDeliveryReceipt, effects: EventEffects) !bool {
+    /// A repeated registration has no history mutation, even at capacity. The
+    /// user adds to a Run only while it holds fewer than the distinct files a
+    /// Run's presentations and additions may show.
+    pub fn addUserOutput(self: *Runtime, task_id: u64, run_id: u64, receipt: *const agent.OutputReceipt, effects: EventEffects) !bool {
         const task = self.find(task_id) orelse return error.UnknownTask;
         const run = task_state.findRun(task.durable.runs, run_id) orelse return error.NoSuchRun;
         if (task_policy.outputAtLocator(task, receipt.pathView()) != null) return false;
+        if (run.outputs.items.len >= agent.max_shown_outputs_per_run) return error.OutputCapacity;
         var context = EventContext{ .runtime = self, .effects = effects, .credential_views = run.redactionSecrets() };
-        try recordEventOutput(&context, run, receipt);
+        try admitOutput(&context, task, run, receipt);
         run.noteProjectionChange();
         return true;
     }
 
-    pub fn discardUserOutput(self: *Runtime, task_id: u64, run_id: u64, id: [16]u8) void {
+    /// Takes back the addition `addUserOutput` just made, when it could not
+    /// be saved. It was the Run's last record.
+    pub fn discardUserOutput(self: *Runtime, task_id: u64, run_id: u64, id: [16]u8, effects: EventEffects) void {
         const task = self.find(task_id) orelse unreachable;
         const run = task_state.findRun(task.durable.runs, run_id) orelse unreachable;
-        for (&run.outputs) |*entry| if (entry.*) |*output| {
-            if (!std.mem.eql(u8, &output.id, &id)) continue;
-            self.allocator.free(output.locator);
-            entry.* = null;
-            run.noteProjectionChange();
-            return;
-        };
-        unreachable;
+        const last = run.outputs.pop() orelse unreachable;
+        std.debug.assert(std.mem.eql(u8, &last.id, &id));
+        effects.text.discardCandidate(last.locator);
+        run.noteProjectionChange();
     }
 
     /// What addressing an accepted image needs: the identity persisted with its
@@ -3027,7 +3023,6 @@ pub const Runtime = struct {
                         .uri => .uri,
                     },
                     .locator = reference.locator,
-                    .generated_video = reference.generated_video,
                     .range = if (reference.range) |range| .{
                         .start = .{ .line = range.start.line, .column = range.start.column },
                         .end = .{ .line = range.end.line, .column = range.end.column },
@@ -4163,25 +4158,16 @@ pub const Runtime = struct {
             execution.terminal_receipts.vision_usage = null;
             changed = true;
         }
-        for (&execution.terminal_receipts.delivered_files) |*entry| if (entry.*) |*receipt| {
-            try recordEventOutput(&context, run, receipt);
-            entry.* = null;
-            changed = true;
-        };
-        for (&execution.terminal_receipts.generated_images) |*entry| if (entry.*) |*image| {
-            const tool = try retainGeneratedMedia(&context, run, image.tool_route_digest, image.receipt.pathView(), task.durable.id, .image);
-            tool.state = .completed;
-            tool.is_error = false;
-            entry.* = null;
-            changed = true;
-        };
-        if (execution.terminal_receipts.generated_video) |video| {
-            const tool = try retainGeneratedMedia(&context, run, video.tool_route_digest, video.receipt.pathView(), task.durable.id, .video);
-            tool.state = .completed;
-            tool.is_error = false;
-            execution.terminal_receipts.generated_video = null;
+        // Receipts whose events never came land at the end of the reply.
+        for (execution.terminal_receipts.unsent.items) |*receipt| {
+            try admitOutput(&context, task, run, receipt);
             changed = true;
         }
+        // Then every file the Run showed is recorded as the Run left it.
+        for (execution.terminal_receipts.shown.items) |*receipt| {
+            if (try refreshOutput(run, receipt)) changed = true;
+        }
+        execution.terminal_receipts.deinit(execution.allocator);
         return changed;
     }
 
@@ -4386,8 +4372,8 @@ pub const Runtime = struct {
                 if (execution.terminal_receipts.isEmpty() and execution.tracked_outputs.len == 0) continue;
                 const changed = self.adoptTerminalReceipts(route_id, run.id, effects.event) catch |err| failed: {
                     self.recordTerminalOutputFailure(route_id, run.id, err, effects);
-                    // No borrowed receipt outlives this fact.
-                    execution.terminal_receipts = .{};
+                    // No receipt outlives this fact.
+                    execution.terminal_receipts.deinit(execution.allocator);
                     break :failed true;
                 };
                 if (changed) effects.invalidate_event_fn(effects.context, task.durable.id, run.id);
@@ -4536,6 +4522,7 @@ pub const Runtime = struct {
                 releaseRunEffects(self, run, effects);
                 releaseAutomaticTitle(&execution.automatic_title);
                 freeTrackedOutputs(self.allocator, execution.tracked_outputs);
+                execution.terminal_receipts.deinit(execution.allocator);
                 self.allocator.destroy(execution);
                 run.execution = null;
                 trimHistoryEntries(task_state.AdditionalInput, self.allocator, &run.additional_inputs);
@@ -6395,9 +6382,9 @@ fn redactTaskProjection(
                 redacted = effects.redact(from, credential) or redacted;
             change.redacted = redacted or change.redacted;
         }
-        for (&run.outputs) |*output_entry| if (output_entry.*) |*output| {
+        for (run.outputs.items) |*output| {
             output.redacted = effects.redact(output.locator, credential) or output.redacted;
-        };
+        }
         if (task_state.terminalPayload(run)) |terminal| {
             const mutable = @constCast(terminal);
             mutable.diagnostic_redacted = effects.redact(
@@ -6597,12 +6584,10 @@ const replaceEventText = task_events.replaceEventText;
 const findOrCreateEventTool = task_events.findOrCreateEventTool;
 pub const captureTrackedOutputs = task_events.captureTrackedOutputs;
 const freeTrackedOutputs = task_events.freeTrackedOutputs;
-const recordEventOutput = task_events.recordEventOutput;
-const retainEventGeneratedMedia = task_events.retainEventGeneratedMedia;
-const retainGeneratedMedia = task_events.retainGeneratedMedia;
+const admitEventOutput = task_events.admitEventOutput;
+const admitOutput = task_events.admitOutput;
+const refreshOutput = task_events.refreshOutput;
 const replaceEventFileReferences = task_events.replaceEventFileReferences;
-const projectReferenceText = task_events.projectReferenceText;
-const discardReferenceText = task_events.discardReferenceText;
 const clearEventFileReferences = task_events.clearEventFileReferences;
 const recordEventFileChanges = task_events.recordEventFileChanges;
 const markFileChangesIncomplete = task_events.markFileChangesIncomplete;
@@ -6616,8 +6601,7 @@ const reserveToolSlot = task_events.reserveToolSlot;
 const findToolByRouteDigest = task_events.findToolByRouteDigest;
 const formatFileReferenceId = task_events.formatFileReferenceId;
 
-pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView, values: []const CoreFileReference, media: ?task_state.GeneratedMedia, credential: []const u8, task_id: u64, run_generation: u64) task_state.EventProjectionError!void {
-    const receipt = media != null;
+pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView, values: []const CoreFileReference, credential: []const u8, task_id: u64, run_generation: u64) task_state.EventProjectionError!void {
     var candidate = tool.*;
     candidate.file_refs = null;
     errdefer {
@@ -6656,8 +6640,6 @@ pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolV
             index + 1,
         );
         var owned = task_state.FileReferenceView{
-            .generated_image = media == .image,
-            .generated_video = media == .video,
             .id = undefined,
             .title = undefined,
             .display_path = undefined,
@@ -6675,17 +6657,15 @@ pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolV
         var kind_live = false;
         var locator_live = false;
         errdefer {
-            if (id_live) discardReferenceText(context, receipt, owned.id);
-            if (title_live) discardReferenceText(context, receipt, owned.title);
-            if (display_live) discardReferenceText(context, receipt, owned.display_path);
-            if (kind_live) discardReferenceText(context, receipt, owned.kind);
-            if (locator_live) discardReferenceText(context, receipt, owned.locator);
+            if (id_live) context.effects.text.discardCandidate(owned.id);
+            if (title_live) context.effects.text.discardCandidate(owned.title);
+            if (display_live) context.effects.text.discardCandidate(owned.display_path);
+            if (kind_live) context.effects.text.discardCandidate(owned.kind);
+            if (locator_live) context.effects.text.discardCandidate(owned.locator);
         }
-        owned.id = (try projectReferenceText(context, receipt, id, id.len, &.{}, 0)).value;
+        owned.id = (try context.effects.text.project(id, id.len, &.{}, 0)).value;
         id_live = true;
-        const title = try projectReferenceText(
-            context,
-            receipt,
+        const title = try context.effects.text.project(
             reference.title,
             context.effects.max_file_ref_field_bytes,
             context.secrets(credential),
@@ -6699,9 +6679,7 @@ pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolV
             reference.title
         else
             "file";
-        const display = try projectReferenceText(
-            context,
-            receipt,
+        const display = try context.effects.text.project(
             display_source,
             context.effects.max_file_ref_field_bytes,
             context.secrets(credential),
@@ -6709,9 +6687,7 @@ pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolV
         );
         owned.display_path = display.value;
         display_live = true;
-        const kind = try projectReferenceText(
-            context,
-            receipt,
+        const kind = try context.effects.text.project(
             reference.kind,
             context.effects.max_file_ref_field_bytes,
             context.secrets(credential),
@@ -6719,31 +6695,13 @@ pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolV
         );
         owned.kind = kind.value;
         kind_live = true;
-        owned.locator = (try projectReferenceText(
-            context,
-            receipt,
+        owned.locator = (try context.effects.text.project(
             locator,
             context.effects.max_file_ref_field_bytes,
             &.{},
             0,
         )).value;
         locator_live = true;
-        if (receipt) {
-            if (tool.file_refs) |previous| for (previous) |entry| {
-                const old = entry orelse continue;
-                if (old.generated_image == owned.generated_image and old.generated_video == owned.generated_video and std.mem.eql(u8, old.id, owned.id) and std.mem.eql(u8, old.locator, owned.locator)) {
-                    owned.presentation_anchor = old.presentation_anchor;
-                    break;
-                }
-            };
-            if (owned.presentation_anchor == null) {
-                const task = context.runtime.find(task_id) orelse return error.ToolCapacity;
-                const source = for (task.durable.runs) |*entry| {
-                    if (entry.*) |*run| if (run.generation == run_generation) break run;
-                } else return error.ToolCapacity;
-                owned.presentation_anchor = .{ .after_output_count = source.outputPartCount(), .presentation_order = takeRunPresentationOrder(task, source) catch return error.ToolCapacity };
-            }
-        }
         candidate.file_refs.?[index] = owned;
         id_live = false;
         title_live = false;
@@ -6892,20 +6850,16 @@ fn releaseTrackedText(
     value.* = .{};
 }
 
-fn releaseReferenceSlice(self: *Runtime, effects: ReleaseEffects, receipt: bool, value: []u8) void {
-    if (receipt) self.allocator.free(value) else releaseProjectedSlice(self, effects, value);
-}
-
 fn deinitFileReference(
     self: *Runtime,
     effects: ReleaseEffects,
     reference: *task_state.FileReferenceView,
 ) void {
-    releaseReferenceSlice(self, effects, reference.generated(), reference.id);
-    releaseReferenceSlice(self, effects, reference.generated(), reference.title);
-    releaseReferenceSlice(self, effects, reference.generated(), reference.display_path);
-    releaseReferenceSlice(self, effects, reference.generated(), reference.kind);
-    releaseReferenceSlice(self, effects, reference.generated(), reference.locator);
+    releaseProjectedSlice(self, effects, reference.id);
+    releaseProjectedSlice(self, effects, reference.title);
+    releaseProjectedSlice(self, effects, reference.display_path);
+    releaseProjectedSlice(self, effects, reference.kind);
+    releaseProjectedSlice(self, effects, reference.locator);
     reference.* = undefined;
 }
 
@@ -6926,8 +6880,8 @@ fn deinitTool(
     effects: ReleaseEffects,
     tool: *task_state.ToolView,
 ) void {
-    releaseReferenceSlice(self, effects, tool.receipt_metadata, tool.id);
-    releaseReferenceSlice(self, effects, tool.receipt_metadata, tool.name);
+    releaseProjectedSlice(self, effects, tool.id);
+    releaseProjectedSlice(self, effects, tool.name);
     releaseProjectedSlice(self, effects, tool.input);
     releaseProjectedSlice(self, effects, tool.progress);
     releaseProjectedSlice(self, effects, tool.content);
@@ -7692,6 +7646,7 @@ pub fn deinitRun(
     if (run.execution) |execution| {
         releaseAutomaticTitle(&execution.automatic_title);
         freeTrackedOutputs(self.allocator, execution.tracked_outputs);
+        execution.terminal_receipts.deinit(execution.allocator);
         self.allocator.destroy(execution);
         run.execution = null;
     }
@@ -7701,8 +7656,8 @@ pub fn deinitRun(
     for (run.file_changes) |*entry| if (entry.*) |*change|
         deinitFileChange(self, effects, change);
     if (run.file_changes.len != 0) self.allocator.free(run.file_changes);
-    for (run.outputs) |entry| if (entry) |output|
-        self.allocator.free(output.locator);
+    for (run.outputs.items) |output| releaseProjectedSlice(self, effects, output.locator);
+    run.outputs.deinit(self.allocator);
     self.allocator.free(run.updated_output_ids);
     self.allocator.free(run.commentary_ends);
     deinitRunInput(self, effects, &run.input);
@@ -9084,13 +9039,6 @@ const InputTestProjection = struct {
         self.charged -= value.len;
         self.allocator.free(value);
     }
-    fn projectReceipt(context: *anyopaque, value: []const u8, max: usize, sensitive: []const []const u8) (std.mem.Allocator.Error || error{ProjectionCapacity})!ProjectedText {
-        const self = from(context);
-        const buffer = try self.allocator.alloc(u8, @min(value.len, max));
-        defer self.allocator.free(buffer);
-        const projected = task_execution.projectSanitized(buffer, value, sensitive);
-        return .{ .value = try self.allocator.dupe(u8, buffer[0..projected.len]), .truncated = projected.truncated, .redacted = projected.redacted };
-    }
     fn reserve(context: *anyopaque, bytes: usize) error{ProjectionCapacity}!void {
         from(context).charged += bytes;
     }
@@ -9118,7 +9066,7 @@ const InputTestProjection = struct {
     }
     fn effects(self: *InputTestProjection) OperationEffects {
         return .{
-            .text = .{ .context = self, .project_fn = project, .project_receipt_fn = projectReceipt, .discard_candidate_fn = discard, .discard_previous_fn = discard, .restore_previous_fn = restore, .allocate_capacity_fn = allocate, .reserve_bytes_fn = reserve, .release_bytes_fn = release },
+            .text = .{ .context = self, .project_fn = project, .discard_candidate_fn = discard, .discard_previous_fn = discard, .restore_previous_fn = restore, .allocate_capacity_fn = allocate, .reserve_bytes_fn = reserve, .release_bytes_fn = release },
             .release = .{ .context = self, .retire_outside_task_fn = retireOutside, .release_projection_bytes_fn = release, .prepare_credential_release_fn = prepareRelease, .redaction = .{ .context = self, .redact_fn = ignoreRedaction, .release_projection_bytes_fn = release } },
             .executor = undefined,
             .worker = undefined,
@@ -9961,7 +9909,33 @@ test "image Run incremental projection keeps a credential prefix private across 
     try std.testing.expectEqual(text.list.items.len, text.committed_len);
 }
 
-test "generated image acceptance shares submission order and refresh preserves its anchor" {
+test "checking an output compares the file with what its path last showed" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    const base: task_state.RunRecord = .{ .id = 1, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = &.{} } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} };
+    var first = [_]task_state.OutputRecord{.{ .id = @splat(1), .locator = @constCast("report.docx"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 11, .sha256 = @splat(1) } }};
+    var second = [_]task_state.OutputRecord{.{ .id = @splat(2), .locator = @constCast("report.docx"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 22, .sha256 = @splat(2) } }};
+    var runs = [_]?task_state.RunRecord{ base, base };
+    runs[1].?.id = 2;
+    runs[1].?.generation = 2;
+    runs[0].?.outputs = .fromOwnedSlice(&first);
+    runs[1].?.outputs = .fromOwnedSlice(&second);
+    runtime.find(1).?.durable.runs = &runs;
+    // The conversation lists the path under its first showing; the check
+    // compares with the later one.
+    const reference = runtime.outputFileReference(1, 1, @splat(1)).?;
+    try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(1))), &reference.id);
+    try std.testing.expectEqual(@as(u64, 22), reference.size_bytes.?);
+    try std.testing.expectEqual(@as([32]u8, @splat(2)), reference.sha256.?);
+    // A later showing no one can see is no baseline.
+    runs[1].?.superseded_by_run_id = 3;
+    try std.testing.expectEqual(@as(u64, 11), runtime.outputFileReference(1, 1, @splat(1)).?.size_bytes.?);
+}
+
+test "an output takes its place in the Task's order and a path shown again moves to its latest place" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
     var task_fixture = testModelIntentTask();
@@ -9971,32 +9945,40 @@ test "generated image acceptance shares submission order and refresh preserves i
     var runs = [_]?task_state.RunRecord{.{ .id = 1, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = &.{} } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} }};
     const task = runtime.find(1).?;
     task.durable.runs = &runs;
-    const revision_before_input = runs[0].?.processRevision();
+    const run = &runs[0].?;
+    defer {
+        for (run.outputs.items) |output| InputTestProjection.discard(&projection, output.locator);
+        run.outputs.deinit(std.testing.allocator);
+    }
+    const revision_before_input = run.processRevision();
     const before = try runtime.receiveInput(1, "before", .{ .text = "first" }, projection.effects());
     var context: EventContext = .{ .runtime = &runtime, .effects = .{ .text = projection.effects().text, .file_change_diff = undefined, .max_assistant_message_bytes = 1024, .max_commentary_segments_per_run = 256, .max_tool_field_bytes = 1024, .max_file_refs_per_tool = 2, .max_file_ref_field_bytes = 1024 } };
-    var tool: task_state.ToolView = .{ .route_digest = @splat(0), .id = @constCast("tool"), .order = 100, .name = @constCast("image"), .input = &.{}, .progress = &.{}, .content = &.{}, .state = .completed, .file_refs = null };
-    defer {
-        clearEventFileReferences(&context, &tool);
-        if (tool.file_refs) |refs| runtime.allocator.free(refs);
-    }
-    const envelope: agent.OwnedCoreEvent = .{ .session_id = 1, .run_id = 1, .encoded_bytes = 0, .json = &.{}, .allocator = std.testing.allocator, .generated_image_path = @constCast("image.png"), .event = .{ .arena = undefined, .value = .{ .known = .{ .tool_result = .{ .id = "t", .name = "image", .input = "", .content = "", .is_error = false } } } } };
-    try replaceEventFileReferences(&context, &tool, &envelope, "", 1, 1);
-    // References are allocated for their count, not for the per-tool ceiling.
-    try std.testing.expectEqual(@as(usize, 1), tool.file_refs.?.len);
-    const original = tool.file_refs.?[0].?.presentation_anchor.?;
-    try std.testing.expect(runs[0].?.processRevision() > revision_before_input);
-    const image_revision = runs[0].?.processRevision();
+    const first = try agent.OutputReceipt.init(@splat(1), "images/a.png", .{ .size_bytes = 3, .sha256 = @splat(3), .kind = .image, .modified_ns = 1 });
+    try admitOutput(&context, task, run, &first);
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    const placed = run.outputs.items[0].anchor.?;
+    try std.testing.expect(run.processRevision() > revision_before_input);
     const after = try runtime.receiveInput(1, "after", .{ .text = "make blue" }, projection.effects());
-    try std.testing.expect(runs[0].?.processRevision() > image_revision);
-    try std.testing.expect(before.presentation_order.? < original.presentation_order);
-    try std.testing.expect(original.presentation_order < after.presentation_order.?);
-    runs[0].?.commentary_count = 2;
-    try replaceEventFileReferences(&context, &tool, &envelope, "", 1, 1);
-    try std.testing.expectEqualDeep(original, tool.file_refs.?[0].?.presentation_anchor.?);
-    try std.testing.expectEqual(@as(usize, 1), tool.file_refs.?.len);
-    context.effects.max_file_ref_field_bytes = 1;
-    try std.testing.expectError(error.ToolCapacity, replaceEventFileReferences(&context, &tool, &envelope, "", 1, 1));
-    try std.testing.expectEqualDeep(original, tool.file_refs.?[0].?.presentation_anchor.?);
+    try std.testing.expect(before.presentation_order.? < placed.presentation_order);
+    try std.testing.expect(placed.presentation_order < after.presentation_order.?);
+    // The same receipt again is no new showing.
+    try admitOutput(&context, task, run, &first);
+    try std.testing.expectEqualDeep(placed, run.outputs.items[0].anchor.?);
+    // The path shown again keeps its identity and takes the latest place and facts.
+    run.commentary_count = 2;
+    const again = try agent.OutputReceipt.init(@splat(2), "images/a.png", .{ .size_bytes = 9, .sha256 = @splat(9), .kind = .image, .modified_ns = 2 });
+    try admitOutput(&context, task, run, &again);
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    const moved = run.outputs.items[0];
+    try std.testing.expectEqualSlices(u8, &first.id, &moved.id);
+    try std.testing.expect(moved.anchor.?.presentation_order > after.presentation_order.?);
+    try std.testing.expectEqual(run.outputPartCount(), moved.anchor.?.after_output_count);
+    try std.testing.expectEqual(@as(u64, 9), moved.digest.?.size_bytes);
+    // Another path is another record, with its own kind.
+    const other = try agent.OutputReceipt.init(@splat(4), "report.docx", .{ .size_bytes = 5, .sha256 = @splat(5), .kind = .file, .modified_ns = 3 });
+    try admitOutput(&context, task, run, &other);
+    try std.testing.expectEqual(@as(usize, 2), run.outputs.items.len);
+    try std.testing.expectEqual(agent.OutputKind.file, run.outputs.items[1].kind.?);
 }
 
 test "Skill preparation retains one ticket until admission and rejects stale bindings" {

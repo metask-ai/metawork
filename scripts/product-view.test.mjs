@@ -334,21 +334,21 @@ test("Product view rejects invalid safety epochs and missing or misassociated hi
   assert.deepEqual(decoded.historyPage.runs, []);
 });
 
-const deliveredOutput = JSON.parse(
+const runOutput = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/contracts/__fixtures__/delivered-output.fixture",
+      "../frontend/src/contracts/__fixtures__/run-output.fixture",
       import.meta.url,
     ),
     "utf8",
   ),
 );
 
-test("delivered Output wire consumes only bounded trusted metadata and rejects path authority", () => {
+test("Output wire consumes only bounded trusted metadata and rejects path authority", () => {
   const value = structuredClone(fixture);
-  value.taskPage.task.runs[0].outputs = [structuredClone(deliveredOutput)];
+  value.taskPage.task.runs[0].outputs = [structuredClone(runOutput)];
   const decoded = decodeAppSnapshot(value).taskPage.task.runs[0].outputs;
-  assert.deepEqual(decoded, [deliveredOutput]);
+  assert.deepEqual(decoded, [runOutput]);
   for (const mutate of [
     (row) => {
       row.id = "0".repeat(32);
@@ -398,13 +398,11 @@ test("delivered Output wire consumes only bounded trusted metadata and rejects p
     assert.throws(() => decodeAppSnapshot(bad));
   }
   const duplicate = structuredClone(value);
-  duplicate.taskPage.task.runs[0].outputs.push(
-    structuredClone(deliveredOutput),
-  );
+  duplicate.taskPage.task.runs[0].outputs.push(structuredClone(runOutput));
   assert.throws(() => decodeAppSnapshot(duplicate));
   const over = structuredClone(value);
-  over.taskPage.task.runs[0].outputs = Array.from({ length: 9 }, (_, i) => ({
-    ...deliveredOutput,
+  over.taskPage.task.runs[0].outputs = Array.from({ length: 70 }, (_, i) => ({
+    ...runOutput,
     id: (i + 1).toString(16).padStart(32, "0"),
   }));
   assert.throws(() => decodeAppSnapshot(over));
@@ -429,7 +427,7 @@ test("an output says where the Host opens it, for a Run and for the conversation
   const task = value.taskPage.task;
   const runId = task.runs[0].id;
   const set = (open) => {
-    const row = structuredClone(deliveredOutput);
+    const row = structuredClone(runOutput);
     delete row.open;
     if (open !== undefined) row.open = open;
     task.runs[0].outputs = [row];
@@ -465,19 +463,18 @@ test("an output says where the Host opens it, for a Run and for the conversation
   }
 });
 
-test("the conversation lists a generated output by its Run's file reference, once per path", () => {
+test("the conversation lists each output once per path, whatever made it", () => {
   const value = structuredClone(fixture);
   const task = value.taskPage.task;
   const runId = task.runs[0].id;
   const generated = {
-    generated: "image",
+    ...structuredClone(runOutput),
+    id: "02".repeat(16),
     runId,
-    fileReferenceId: "file-3-1-4-1",
     displayPath: "generated-images/sky.png",
-    redacted: false,
-    open: "default_app",
+    kind: "image",
   };
-  const delivered = { ...structuredClone(deliveredOutput), runId };
+  const delivered = { ...structuredClone(runOutput), runId };
   const list = (...rows) => {
     const copy = structuredClone(value);
     copy.taskPage.task.conversationOutputs = rows;
@@ -486,7 +483,8 @@ test("the conversation lists a generated output by its Run's file reference, onc
   const decoded = decodeAppSnapshot(list(generated, delivered)).taskPage.task;
   assert.deepEqual(decoded.conversationOutputs[0], generated);
   assert.deepEqual(decoded.conversationOutputs[1], delivered);
-  const video = { ...generated, generated: "video" };
+  // Media generated before every output was read: no bytes to check.
+  const video = { ...generated, kind: "video", sizeBytes: null };
   delete video.open;
   assert.deepEqual(
     decodeAppSnapshot(list(video)).taskPage.task.conversationOutputs,
@@ -494,31 +492,26 @@ test("the conversation lists a generated output by its Run's file reference, onc
   );
   const hidden = { ...video, displayPath: "", redacted: true };
   assert.deepEqual(
-    decodeAppSnapshot(list(hidden, { ...hidden, fileReferenceId: "other" }))
-      .taskPage.task.conversationOutputs.length,
+    decodeAppSnapshot(list(hidden, { ...hidden, id: "03".repeat(16) })).taskPage
+      .task.conversationOutputs.length,
     2,
   );
   for (const rows of [
     // Not the Host's kinds or fields, or not a Run of this Task.
-    [{ ...generated, generated: "audio" }],
-    [{ ...generated, generated: true }],
-    [{ ...generated, id: delivered.id }],
-    [{ ...generated, sizeBytes: "1" }],
-    [{ ...generated, updated: true }],
-    [{ ...generated, fileReferenceId: 4 }],
-    [{ ...generated, fileReferenceId: "" }],
+    [{ ...generated, kind: "audio" }],
+    [{ ...generated, generated: "image" }],
+    [{ ...generated, fileReferenceId: "file-3-1-4-1" }],
+    [{ ...generated, kind: "file", sizeBytes: null }],
     [{ ...generated, runId: "999" }],
     [{ ...generated, displayPath: "../sky.png" }],
     [{ ...hidden, open: "default_app" }],
     [{ ...hidden, displayPath: "generated-images/sky.png" }],
-    // One path, one entry; one reference, one entry.
-    [generated, { ...generated, fileReferenceId: "file-3-1-5-1" }],
-    [generated, { ...delivered, displayPath: generated.displayPath }],
+    // One path, one entry; one identity, one entry.
     [generated, { ...generated, displayPath: "generated-images/other.png" }],
+    [generated, { ...delivered, displayPath: generated.displayPath }],
   ])
     assert.throws(() => decodeAppSnapshot(list(...rows)), JSON.stringify(rows));
 });
-
 test("Product bounded Host search shares Native wire and rejects oversized or stale pages", () => {
   const page = JSON.parse(
     readFileSync(

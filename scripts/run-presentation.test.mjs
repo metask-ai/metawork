@@ -85,6 +85,7 @@ function run(overrides = {}) {
     additionalInputs: [],
     tools: [],
     fileChanges: null,
+    outputs: [],
     ...overrides,
   });
 }
@@ -218,6 +219,32 @@ test("a completed Run with a recording gap keeps a visible notice without becomi
   assert.equal(deriveRunPresentation(value).showTerminalNotice, true);
   assert.equal(value.terminal.outcome, "completed");
   assert.equal(value.output.responseKind, "final");
+});
+
+test("a completed Run whose reply is a video it shows needs no missing-response notice", () => {
+  const video = (anchor, redacted = false) => ({
+    id: "01".repeat(16),
+    displayPath: redacted ? "" : "generated-videos/clip.mp4",
+    kind: "video",
+    anchor,
+    sizeBytes: "42",
+    redacted,
+  });
+  const completed = (outputs) =>
+    deriveRunPresentation(
+      run({
+        phase: "completed",
+        activity: null,
+        terminal: terminal("completed"),
+        outputs,
+      }),
+    ).showTerminalNotice;
+  const placed = { afterOutputCount: "0", presentationOrder: "1" };
+  assert.equal(completed([video(placed)]), false);
+  // An output with no place, a hidden one, or a file is no reply.
+  assert.equal(completed([video(null)]), true);
+  assert.equal(completed([video(placed, true)]), true);
+  assert.equal(completed([{ ...video(placed), kind: "file" }]), true);
 });
 
 test("failure, missing response, and partial response keep truthful terminal treatment", () => {

@@ -52,6 +52,7 @@ import {
 } from "./conversation-rail.ts";
 import type {
   FileReferenceView,
+  OutputView,
   MediaTarget,
   MessageIdentity,
   PendingUi,
@@ -1531,11 +1532,6 @@ export function TaskContent({
               fileChangesEnabled={fileChangesEnabled}
               outputsEnabled={outputsEnabled}
               outputsCount={task.conversationOutputs?.length ?? 0}
-              generatedOutputs={
-                task.conversationOutputs?.some(
-                  (output) => "generated" in output && output.runId === run.id,
-                ) ?? false
-              }
               onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
               webLink={webLink}
               workspaceIdentity={workspaceIdentity}
@@ -1629,8 +1625,6 @@ type RunExchangeProps = Pick<
 > & {
   taskId: string;
   outputsCount: number;
-  /** The Host lists images or videos this Run generated among the outputs. */
-  generatedOutputs: boolean;
   plan: RunReadingPlan;
   isCurrent: boolean;
   latestRunInfo: boolean;
@@ -1652,7 +1646,7 @@ type RunExchangeProps = Pick<
 };
 
 type DisplayEntry = (RunReadingEntry | ProcessFold) & {
-  media?: FileReferenceView[];
+  media?: OutputView[];
 };
 
 // Only adjacent media of the same kind share a strip. Preserve the first
@@ -1663,8 +1657,8 @@ function groupReplyMedia(flow: RunReadingPlan["flow"]): DisplayEntry[] {
     const previous = result.at(-1);
     if (entry.kind !== "image" && entry.kind !== "video") result.push(entry);
     else if (previous?.kind === entry.kind && previous.media)
-      previous.media.push(entry.reference);
-    else result.push({ ...entry, media: [entry.reference] });
+      previous.media.push(entry.output);
+    else result.push({ ...entry, media: [entry.output] });
   }
   return result;
 }
@@ -1678,7 +1672,6 @@ const RunExchange = memo(function RunExchange({
   fileChangesEnabled,
   outputsEnabled,
   outputsCount,
-  generatedOutputs,
   onShowOutputs,
   webLink,
   workspaceIdentity,
@@ -1836,7 +1829,7 @@ const RunExchange = memo(function RunExchange({
     )?.identity;
   const outputsEntry = outputsEnabled &&
     outputsCount > 0 &&
-    (run.outputs.length > 0 || generatedOutputs) &&
+    run.outputs.length > 0 &&
     onShowOutputs && (
       <button
         type="button"
@@ -2260,14 +2253,14 @@ const RunExchange = memo(function RunExchange({
       >
         <ReplyImageGroup
           generated
-          items={(entry.media ?? [entry.reference]).map((reference) => ({
+          items={(entry.media ?? [entry.output]).map((output) => ({
             target: {
-              kind: "reference",
+              kind: "output",
               taskId,
               runId: run.id,
-              fileReferenceId: reference.id,
+              outputId: output.id,
             },
-            displayPath: reference.displayPath,
+            displayPath: output.displayPath,
           }))}
           enabled={Boolean(synchronized && !responseDisabled)}
           load={loadFilePreview}
@@ -2286,14 +2279,14 @@ const RunExchange = memo(function RunExchange({
         >
           <ReplyVideoGroup
             key={securityEpoch}
-            items={(entry.media ?? [entry.reference]).map((reference) => ({
+            items={(entry.media ?? [entry.output]).map((output) => ({
               target: {
-                kind: "reference",
+                kind: "output",
                 taskId,
                 runId: run.id,
-                fileReferenceId: reference.id,
+                outputId: output.id,
               },
-              displayPath: reference.displayPath,
+              displayPath: output.displayPath,
             }))}
             load={videoPreviewLoader}
             describe={describeFile}

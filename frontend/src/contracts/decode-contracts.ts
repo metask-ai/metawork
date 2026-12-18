@@ -11,6 +11,7 @@ import {
   skillImportPhases,
   fileActionStates,
   fileOpenKinds,
+  outputKinds,
   maxPreviewVideoBytes,
   maxPreviewImageBytes,
   maxDerivedSourceSide,
@@ -2081,41 +2082,8 @@ function decodePresentationAnchor(value: unknown, path: string) {
   };
 }
 function decodeFileReference(value: unknown, path: string): FileReferenceView {
-  const raw = record(value, path);
-  const image = Object.hasOwn(raw, "generatedImage");
-  const video = Object.hasOwn(raw, "generatedVideo");
-  const generated = image || video;
-  const item = object(value, path, [
-    "id",
-    "title",
-    "displayPath",
-    ...(image ? ["generatedImage"] : []),
-    ...(video ? ["generatedVideo"] : []),
-    ...(generated ? ["presentationAnchor"] : []),
-  ]);
-  if (
-    (image && item.generatedImage !== true) ||
-    (video &&
-      (image ||
-        item.generatedVideo !== true ||
-        item.presentationAnchor === null))
-  )
-    fail(path, "invalid generated media attestation");
+  const item = object(value, path, ["id", "title", "displayPath"]);
   return {
-    ...(generated
-      ? {
-          ...(video
-            ? { generatedVideo: true as const }
-            : { generatedImage: true as const }),
-          presentationAnchor:
-            item.presentationAnchor === null
-              ? null
-              : decodePresentationAnchor(
-                  item.presentationAnchor,
-                  `${path}.presentationAnchor`,
-                ),
-        }
-      : {}),
     id: stringValue(item.id, `${path}.id`),
     title: stringValue(item.title, `${path}.title`),
     displayPath: stringValue(item.displayPath, `${path}.displayPath`),
@@ -3361,25 +3329,17 @@ function decodeRunFileReferences(
   value: unknown,
   path: string,
 ): RunFileReferences {
-  const item = object(value, path, ["media", "links", "linksComplete"]);
-  const media = arrayValue(item.media, `${path}.media`, decodeFileReference);
-  if (
-    media.some(
-      (reference) => !reference.generatedImage && !reference.generatedVideo,
-    )
-  )
-    fail(path, "run media must carry a Host generation attestation");
+  const item = object(value, path, ["links", "linksComplete"]);
   const links = arrayValue(item.links, `${path}.links`, decodeFileReference);
   const paths = new Set<string>();
   for (const reference of links) {
-    if (reference.generatedVideo || reference.displayPath === "")
-      fail(path, "run links are non-video references with a display path");
+    if (reference.displayPath === "")
+      fail(path, "run links are references with a display path");
     if (paths.has(reference.displayPath))
       fail(path, "run links carry one reference per display path");
     paths.add(reference.displayPath);
   }
   return {
-    media,
     links,
     linksComplete: booleanValue(item.linksComplete, `${path}.linksComplete`),
   };
@@ -3684,16 +3644,15 @@ function decodeRun(value: unknown, path: string): RunView {
         }
       : {}),
     fileChanges: decodeRunFileChanges(item.fileChanges, `${path}.fileChanges`),
-    outputs: decodeDeliveredOutputs(item.outputs, `${path}.outputs`),
+    outputs: decodeRunOutputs(item.outputs, `${path}.outputs`),
   };
 }
-function decodeDeliveredOutputs(
-  value: unknown,
-  path: string,
-): RunView["outputs"] {
-  if (!Array.isArray(value)) fail(path, "expected delivered outputs");
+/** A Run's own outputs, at most the Host's bound, then any earlier output it updated. */
+const maxOutputsPerRun = 64 + 4 + 1;
+function decodeRunOutputs(value: unknown, path: string): RunView["outputs"] {
+  if (!Array.isArray(value)) fail(path, "expected outputs");
   const ids = new Set<string>();
-  let deliveries = 0;
+  let own = 0;
   return value.map((raw, index) => {
     const itemPath = `${path}[${index}]`;
     const updated = Object.hasOwn(record(raw, itemPath), "updated");
@@ -3706,35 +3665,61 @@ function decodeDeliveredOutputs(
     );
     if (updated && item.updated !== true)
       fail(itemPath, "invalid output update flag");
-    if (!updated && ++deliveries > 8) fail(path, "too many delivered outputs");
     const output = decodeOutputFields(item, itemPath);
+    if (!updated && ++own > maxOutputsPerRun) fail(path, "too many outputs");
     if (ids.has(output.id))
       fail(itemPath, "invalid or repeated output identity");
     ids.add(output.id);
     return updated ? { ...output, updated: true as const } : output;
   });
 }
-const outputFields = ["id", "displayPath", "sizeBytes", "redacted"] as const;
+const outputFields = [
+  "id",
+  "displayPath",
+  "kind",
+  "anchor",
+  "sizeBytes",
+  "redacted",
+] as const;
 function presentOutputFields(raw: unknown, itemPath: string) {
   return Object.hasOwn(record(raw, itemPath), "open")
     ? ([...outputFields, "open"] as const)
     : outputFields;
 }
+/// One output, whatever made it. A kind is missing only beside a size, and a
+/// size only for an image or a video, as the Host records them.
 function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
   const id = stringValue(item.id, `${itemPath}.id`);
   if (!/^[0-9a-f]{32}$/.test(id) || /^0+$/.test(id))
     fail(itemPath, "invalid output identity");
   const { displayPath, redacted, ...open } = decodeOutputPath(item, itemPath);
+  const kind =
+    item.kind === null
+      ? null
+      : enumValue(item.kind, `${itemPath}.kind`, outputKinds);
+  const sizeBytes =
+    item.sizeBytes === null
+      ? null
+      : u64WireInteger(item.sizeBytes, `${itemPath}.sizeBytes`);
+  if (
+    (kind === null && sizeBytes === null) ||
+    (sizeBytes === null && kind === "file")
+  )
+    fail(itemPath, "an output names its kind or its bytes");
   return {
     id,
     displayPath,
-    sizeBytes: u64WireInteger(item.sizeBytes, `${itemPath}.sizeBytes`),
+    kind,
+    anchor:
+      item.anchor === null
+        ? null
+        : decodePresentationAnchor(item.anchor, `${itemPath}.anchor`),
+    sizeBytes,
     redacted,
     ...open,
   };
 }
-/// Where an output is and whether the Host opens it: the same rules for a
-/// delivered and a generated output.
+/// Where an output is and whether the Host opens it.
 function decodeOutputPath(item: Record<string, unknown>, itemPath: string) {
   const displayPath = stringValue(item.displayPath, `${itemPath}.displayPath`);
   const redacted = booleanValue(item.redacted, `${itemPath}.redacted`);
@@ -3762,13 +3747,8 @@ function decodeOutputPath(item: Record<string, unknown>, itemPath: string) {
       : {}),
   };
 }
-const generatedOutputFields = [
-  "generated",
-  "runId",
-  "fileReferenceId",
-  "displayPath",
-  "redacted",
-] as const;
+/// The conversation's outputs: one entry per path, each in a Run this Task
+/// has.
 function decodeConversationOutputs(
   value: unknown,
   path: string,
@@ -3776,46 +3756,21 @@ function decodeConversationOutputs(
 ): ConversationOutputView[] {
   const runIds = new Set(manifest.map((run) => run.id));
   const ids = new Set<string>();
-  const references = new Set<string>();
   const paths = new Set<string>();
   return arrayValue(value, path, (raw, itemPath): ConversationOutputView => {
-    const fields = record(raw, itemPath);
-    const generated = Object.hasOwn(fields, "generated");
-    const item = object(
-      raw,
-      itemPath,
-      generated
-        ? Object.hasOwn(fields, "open")
-          ? [...generatedOutputFields, "open"]
-          : generatedOutputFields
-        : [...presentOutputFields(raw, itemPath), "runId"],
-    );
+    const item = object(raw, itemPath, [
+      ...presentOutputFields(raw, itemPath),
+      "runId",
+    ]);
     const runId = positiveWireId(item.runId, `${itemPath}.runId`);
-    const output = generated
-      ? {
-          generated: enumValue(item.generated, `${itemPath}.generated`, [
-            "image",
-            "video",
-          ] as const),
-          runId,
-          fileReferenceId: stringValue(
-            item.fileReferenceId,
-            `${itemPath}.fileReferenceId`,
-          ),
-          ...decodeOutputPath(item, itemPath),
-        }
-      : { ...decodeOutputFields(item, itemPath), runId };
-    const identity =
-      "generated" in output ? `${runId}/${output.fileReferenceId}` : output.id;
-    const known = "generated" in output ? references : ids;
+    const output = { ...decodeOutputFields(item, itemPath), runId };
     if (
       !runIds.has(runId) ||
-      identity === `${runId}/` ||
-      known.has(identity) ||
+      ids.has(output.id) ||
       (!output.redacted && paths.has(output.displayPath))
     )
       fail(itemPath, "unbound or repeated conversation output");
-    known.add(identity);
+    ids.add(output.id);
     if (!output.redacted) paths.add(output.displayPath);
     return output;
   });

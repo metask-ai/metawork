@@ -1004,9 +1004,11 @@ fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, byte
             _ = owner.options.wake.notify();
         },
         .event => {
-            var empty: [0]u8 = .{};
-            var no_arena = std.heap.FixedBufferAllocator.init(&empty);
-            const value = try payload.decodeExact(rpc.Event, no_arena.allocator(), bytes);
+            // Text borrows the frame; only the receipts are decoded apart,
+            // and buildEvent copies them into the event it owns.
+            var arena = std.heap.ArenaAllocator.init(owner.allocator);
+            defer arena.deinit();
+            const value = try payload.decodeExact(rpc.Event, arena.allocator(), bytes);
             var event = try buildEvent(owner.allocator, value);
             // Never waits: the grant guarantees room. A refusal means the far
             // side sent past its grant, which ends the link.
@@ -1023,15 +1025,12 @@ fn buildEvent(allocator: std.mem.Allocator, value: rpc.Event) !contract.OwnedCor
     if (value.sequence == 0) return error.InvalidEventSequence;
     const json = try allocator.dupe(u8, value.json);
     errdefer allocator.free(json);
-    const image_path = if (value.generated_image_path) |path| try allocator.dupe(u8, path) else null;
-    errdefer if (image_path) |path| allocator.free(path);
-    const video_path = if (value.generated_video_path) |path| try allocator.dupe(u8, path) else null;
-    errdefer if (video_path) |path| allocator.free(path);
+    const receipts = try allocator.dupe(contract.OutputReceipt, value.output_receipts);
+    errdefer allocator.free(receipts);
+    for (receipts) |*receipt| receipt.validate() catch return error.InvalidOutputReceipt;
     return .{
         .sequence = value.sequence,
-        .generated_image_path = image_path,
-        .generated_video_path = video_path,
-        .delivered_file = value.delivered_file,
+        .output_receipts = receipts,
         .session_id = value.session_id,
         .run_id = value.run_id,
         .encoded_bytes = @intCast(value.encoded_bytes),

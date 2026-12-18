@@ -64,16 +64,12 @@ pub const Location = struct {
     workspace_epoch: u64,
     root: []const u8,
     relative: []const u8,
-    /// The Host generated this reference's file as a video. A fact of the
-    /// record, not of the path.
-    generated_video: bool = false,
-    /// Only an output has one.
+    /// Only an output read when it was shown has one.
     delivered: ?Delivered = null,
 
     pub fn eql(self: Location, other: Location) bool {
         return self.workspace_id == other.workspace_id and
             self.workspace_epoch == other.workspace_epoch and
-            self.generated_video == other.generated_video and
             std.meta.eql(self.delivered, other.delivered) and
             std.mem.eql(u8, self.root, other.root) and
             std.mem.eql(u8, self.relative, other.relative);
@@ -131,13 +127,12 @@ test "a file target and its location are copied whole and released on every fail
 }
 
 test "a file location differs when any of its facts differs" {
-    const location: Location = .{ .workspace_id = 2, .workspace_epoch = 1, .root = "/workspace", .relative = "a.mp4", .generated_video = true };
+    const location: Location = .{ .workspace_id = 2, .workspace_epoch = 1, .root = "/workspace", .relative = "a.mp4" };
     inline for (.{
         .{ "workspace_id", @as(u64, 3) },
         .{ "workspace_epoch", @as(u64, 2) },
         .{ "root", @as([]const u8, "/other") },
         .{ "relative", @as([]const u8, "b.mp4") },
-        .{ "generated_video", false },
         .{ "delivered", @as(?Delivered, .{ .size_bytes = 42, .sha256 = @splat(2) }) },
     }) |change| {
         var other = location;

@@ -408,11 +408,9 @@ pub const Event = struct {
     run_id: u64,
     encoded_bytes: u64,
     json: []const u8,
-    /// What a media tool wrote or a delivery verified, which the Agent
+    /// What a file tool's call made outputs of the Run, which the Agent
     /// attaches to the event, never read from the event's JSON.
-    generated_image_path: ?[]const u8,
-    generated_video_path: ?[]const u8,
-    delivered_file: ?contract.FileDeliveryReceipt,
+    output_receipts: []const contract.OutputReceipt,
 };
 
 /// How much the caller has ever made room for, as running totals.
@@ -1064,7 +1062,7 @@ test "a Run's terminal survives the trip with its interruption and lost events" 
         .termination_signal = .{ .interrupted = .session_close },
         .file_changes_lost = false,
         .event_delivery_lost = true,
-        .receipts = .{},
+        .receipts = .{ .vision_usage = null, .unsent = &.{}, .shown = &.{} },
         .failure = null,
         .session_disposition_at_completion = .poisoned,
         .durable_budget = null,
@@ -1111,9 +1109,7 @@ test "events and credit round-trip" {
         .run_id = 3,
         .encoded_bytes = 5,
         .json = "{}",
-        .generated_image_path = "images/one.png",
-        .generated_video_path = null,
-        .delivered_file = null,
+        .output_receipts = &.{try contract.OutputReceipt.init(@splat(1), "images/one.png", .{ .size_bytes = 3, .sha256 = @splat(2), .kind = .image, .modified_ns = -5 })},
     };
     const bytes = try payload.encodeAlloc(Event, testing.allocator, event);
     defer testing.allocator.free(bytes);
@@ -1121,7 +1117,8 @@ test "events and credit round-trip" {
     try testing.expectEqual(event.sequence, back.sequence);
     try testing.expectEqual(event.session_id, back.session_id);
     try testing.expectEqualStrings("{}", back.json);
-    try testing.expectEqualStrings("images/one.png", back.generated_image_path.?);
+    try testing.expectEqual(@as(usize, 1), back.output_receipts.len);
+    try testing.expectEqualDeep(event.output_receipts[0], back.output_receipts[0]);
 
     const credit: Credit = .{ .count = 448, .bytes = 30 << 20 };
     const credit_bytes = try payload.encodeAlloc(Credit, testing.allocator, credit);

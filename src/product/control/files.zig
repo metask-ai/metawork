@@ -90,7 +90,6 @@ pub fn requireFileLocation(self: *const Runtime, location: file_target.Location)
 
 pub fn referenceLocation(self: *const Runtime, target: FileTarget.Reference, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
     const reference = self.task_runtime.fileReference(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
-    if (reference.generated_video and reference.locator_kind != .workspace_path) return error.UnsupportedFile;
     const relative = referenceRelativePath(.host, reference.workspace_root, switch (reference.locator_kind) {
         .workspace_path => .{ .relative = reference.locator },
         .absolute_path => .{ .absolute = reference.locator },
@@ -102,22 +101,23 @@ pub fn referenceLocation(self: *const Runtime, target: FileTarget.Reference, scr
         .workspace_epoch = reference.workspace_epoch,
         .root = reference.workspace_root,
         .relative = relative,
-        .generated_video = reference.generated_video,
     };
 }
 
 pub fn outputLocation(self: *const Runtime, target: FileTarget.Output) file_target.Error!file_target.Location {
     const reference = self.task_runtime.outputFileReference(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
     if (reference.redacted) return error.RestrictedFile;
-    // Persisted/projection bytes must still be a valid delivery locator.
-    _ = lifecycle.FileDeliveryReceipt.init(reference.id, reference.locator, reference.size_bytes, reference.sha256) catch
-        return error.RestrictedFile;
+    // Persisted/projection bytes must still be a valid output locator.
+    lifecycle.validateOutputPath(reference.locator) catch return error.RestrictedFile;
     return .{
         .workspace_id = reference.workspace_id,
         .workspace_epoch = reference.workspace_epoch,
         .root = reference.workspace_root,
         .relative = reference.locator,
-        .delivered = .{ .size_bytes = reference.size_bytes, .sha256 = reference.sha256 },
+        .delivered = if (reference.size_bytes) |size_bytes|
+            (if (reference.sha256) |sha256| .{ .size_bytes = size_bytes, .sha256 = sha256 } else null)
+        else
+            null,
     };
 }
 
@@ -194,7 +194,7 @@ fn inputOperation(input: *const file_action.Input) FileOperation {
 fn fileActionFailureLevel(state: FileActionState, failure: ?file_action.Failure) ?product_log.Level {
     const err = if (failure) |value| value.err else null;
     return switch (state) {
-        .ready, .revealed, .saved, .registered, .opened, .path_copied => null,
+        .ready, .revealed, .saved, .registered, .outputs_full, .opened, .path_copied => null,
         .cancelled, .target_changed, .busy, .stale_security, .changed, .missing, .too_large, .open_unsupported => null,
         .restricted => if (err != null and refusedBySystem(err.?)) .@"error" else null,
         // Shutting down ends whatever is still running.
@@ -478,7 +478,7 @@ pub fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.In
 
 /// Records an inspected file as one of the Run's outputs. A failure also
 /// says where it stopped, for the caller's one record of the operation.
-pub fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, inspected: file_target.Delivered, failure: *?file_action.Failure) FileActionState {
+pub fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, inspected: file_action.Inspected, failure: *?file_action.Failure) FileActionState {
     if (self.history_writer.requiredBlocked()) return .busy;
     revalidateFileAction(self, input) catch |err| {
         failure.* = .{ .stage = .authority, .err = err };
@@ -491,15 +491,22 @@ pub fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, 
         return .failed;
     };
     // A locator no receipt can hold is refused by rule, not by the system.
-    const receipt = lifecycle.FileDeliveryReceipt.init(id, input.location.relative, inspected.size_bytes, inspected.sha256) catch return .restricted;
+    const receipt = lifecycle.OutputReceipt.init(id, input.location.relative, .{
+        .size_bytes = inspected.bytes.size_bytes,
+        .sha256 = inspected.bytes.sha256,
+        .kind = inspected.kind,
+        .modified_ns = inspected.modified_ns,
+    }) catch return .restricted;
     const added = self.task_runtime.addUserOutput(target.task_id, target.run_id, &receipt, self.taskEventEffects()) catch |err| {
+        // A turn holding as many files as it may show takes no more.
+        if (err == error.OutputCapacity) return .outputs_full;
         failure.* = .{ .stage = .register, .err = err };
         return if (err == error.ToolCapacity) .busy else .failed;
     };
     if (!added and self.history_writer.health == .ready) return .registered;
     self.history_writer.commitIfConfigured(.required) catch |err| {
         if (added and err != error.TaskPersistenceOutcomeUnknown) {
-            self.task_runtime.discardUserOutput(target.task_id, target.run_id, id);
+            self.task_runtime.discardUserOutput(target.task_id, target.run_id, id, self.taskEventEffects());
         }
         self.bumpRevision();
         _ = self.change_notifier.notify();

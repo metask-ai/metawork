@@ -51,6 +51,8 @@ const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const output = {
   id: "03".repeat(16),
   displayPath: "results/年度报告.docx",
+  kind: "file",
+  anchor: null,
   sizeBytes: "42",
   redacted: false,
 };
@@ -187,66 +189,52 @@ test("an updated file keeps its extension and a compact status alongside its nam
   assert.equal(trigger().title, description);
   assert.ok(screen.getByRole("group", { name, description }));
 });
-const generatedClip = {
-  generated: "video",
-  fileReferenceId: "file-3-1-4-1",
+// A video generated before every output was read: no bytes to check.
+const unreadClip = {
+  ...output,
+  id: "04".repeat(16),
   displayPath: "generated-videos/clip.mp4",
-  redacted: false,
+  kind: "video",
+  sizeBytes: null,
   open: "default_app",
 };
-test("a generated output is the Run's file reference, with no size or delivery check", async () => {
-  const opened = [],
-    requests = [];
+test("an output with no recorded bytes shows no size and offers no check", async () => {
+  const requests = [];
   render(
     view({
-      outputs: [generatedClip],
+      outputs: [unreadClip],
       loadPreview: () => new Promise(() => {}),
-      onOpenGenerated: (...args) => opened.push(args),
       onAction: async (...args) => {
         requests.push(args);
         return "revealed";
       },
     }),
   );
-  assert.equal(row().dataset.kind, "video");
   assert.equal(
     trigger().querySelector(".run-output-name").textContent,
     "clip.mp4",
   );
   assert.ok(!row().querySelector(".run-output-meta"));
   assert.equal(trigger().title, "generated-videos/clip.mp4");
-  fireEvent.click(trigger());
-  assert.deepEqual(opened, [
-    ["3", { ...generatedClip, runId: "7" }, trigger()],
-  ]);
   await openActions();
   assert.ok(screen.getByRole("menuitem", { name: "Open in default app" }));
   assert.equal(screen.queryByRole("menuitem", { name: "Check file" }), null);
   await chooseFileAction("Open folder");
   await waitFor(() => assert.equal(requests.length, 1));
+  // Addressed as an output like every other.
   assert.deepEqual(requests[0].slice(0, 2), [
-    {
-      kind: "reference",
-      taskId: "3",
-      runId: "7",
-      fileReferenceId: generatedClip.fileReferenceId,
-    },
+    { kind: "output", taskId: "3", runId: "7", outputId: unreadClip.id },
     "reveal",
   ]);
 });
-test("a hidden or unreachable generated output offers nothing to open or act on", async () => {
-  const opened = [];
-  const props = {
-    outputs: [generatedClip],
-    onOpenGenerated: (...args) => opened.push(args),
-  };
+test("a hidden or unreachable output offers nothing to open or act on", async () => {
+  const props = { outputs: [unreadClip] };
   const mounted = render(view(props));
   for (const change of [
     { disabled: true },
-    { onOpenGenerated: undefined },
     {
       outputs: [
-        { ...generatedClip, displayPath: "", redacted: true, open: undefined },
+        { ...unreadClip, displayPath: "", redacted: true, open: undefined },
       ],
     },
   ]) {
@@ -254,7 +242,6 @@ test("a hidden or unreachable generated output offers nothing to open or act on"
     assert.equal(trigger().tagName, "SPAN");
     fireEvent.click(trigger());
   }
-  assert.deepEqual(opened, []);
   assert.equal(
     trigger().querySelector(".run-output-name").textContent,
     "File path hidden",
@@ -543,13 +530,13 @@ test("file categories expand to show only available types and toggle back to del
   assert.equal(visibleCategories().length, 4);
 });
 
-test("generated outputs join the one list in Host order, under the kind the Host gave", () => {
+test("every output is in the one list in Host order, an image or a video under the kind the Host gave", () => {
   const [report, photo] = deliveries("Report.docx", "photo.png");
   const generated = (kind, displayPath) => ({
-    generated: kind,
-    fileReferenceId: `reference-${displayPath}`,
+    ...output,
+    id: (kind === "image" ? "0a" : "0b").repeat(16),
+    kind,
     displayPath,
-    redacted: false,
   });
   render(
     view({

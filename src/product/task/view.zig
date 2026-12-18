@@ -746,7 +746,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"context\":") catch return error.SnapshotTooLarge;
     try writeConversationContext(writer, task.conversation_observation);
-    try writeConversationOutputs(writer, input.text, task, input.file_open, input.scratch);
+    try writeConversationOutputs(writer, input.text, task, input.file_open);
     writer.writeAll(",\"runs\":[") catch return error.SnapshotTooLarge;
     var run_count: usize = 0;
     for (task.durable.runs, 0..) |*entry, run_index| {
@@ -1339,93 +1339,95 @@ pub fn writeRun(
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
+/// A Run's outputs, each under the identity the conversation knows its path
+/// by, with this Run's own kind, place and size. An earlier output the Run
+/// updated follows, at the end of the reply.
 fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, run: *const task_state.RunRecord, file_open: ?FileOpen) Error!void {
     writer.writeByte('[') catch return error.SnapshotTooLarge;
-    var visible_ids: [agent.max_file_deliveries_per_run][16]u8 = undefined;
     var output_count: usize = 0;
-    for (&run.outputs) |*entry| {
-        const delivered = &(entry.* orelse continue);
-        const output = task_policy.conversationOutput(task, delivered);
-        for (visible_ids[0..output_count]) |id| {
-            if (std.mem.eql(u8, &id, &output.id)) break;
-        } else {
-            if (output_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            const hex = std.fmt.bytesToHex(output.id, .lower);
-            const updated = for (run.updated_output_ids) |id| {
-                if (std.mem.eql(u8, &id, &hex)) break true;
-            } else false;
-            try writeDeliveredOutput(writer, text, output, null, updated, file_open);
-            visible_ids[output_count] = output.id;
-            output_count += 1;
-        }
+    for (run.outputs.items, 0..) |*output, index| {
+        const canonical = task_policy.conversationOutput(task, output);
+        // History from before one record per path can hold a path twice.
+        const repeated = for (run.outputs.items[0..index]) |*earlier| {
+            if (std.mem.eql(u8, &task_policy.conversationOutput(task, earlier).id, &canonical.id)) break true;
+        } else false;
+        if (repeated) continue;
+        if (output_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        const hex = std.fmt.bytesToHex(canonical.id, .lower);
+        const updated = for (run.updated_output_ids) |id| {
+            if (std.mem.eql(u8, &id, &hex)) break true;
+        } else false;
+        try writeOutputRecord(writer, text, canonical.id, output, .{ .updated = updated }, file_open);
+        output_count += 1;
     }
     var first_observation = output_count == 0;
     for (run.updated_output_ids, 0..) |hex, index| {
         var id: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&id, &hex) catch continue;
-        for (visible_ids[0..output_count]) |visible_id| {
-            if (std.mem.eql(u8, &id, &visible_id)) break;
+        const shown_here = for (run.outputs.items) |*output| {
+            if (std.mem.eql(u8, &task_policy.conversationOutput(task, output).id, &id)) break true;
+        } else false;
+        if (shown_here) continue;
+        for (run.updated_output_ids[0..index]) |previous| {
+            if (std.mem.eql(u8, &previous, &hex)) break;
         } else {
-            for (run.updated_output_ids[0..index]) |previous| {
-                if (std.mem.eql(u8, &previous, &hex)) break;
-            } else {
-                const output = task_policy.outputByIdentity(task, id) orelse continue;
-                if (!first_observation) writer.writeByte(',') catch return error.SnapshotTooLarge;
-                try writeDeliveredOutput(writer, text, output, null, true, file_open);
-                first_observation = false;
-            }
+            const output = task_policy.outputByIdentity(task, id) orelse continue;
+            if (!first_observation) writer.writeByte(',') catch return error.SnapshotTooLarge;
+            try writeOutputRecord(writer, text, output.id, output, .{ .updated = true, .elsewhere = true }, file_open);
+            first_observation = false;
         }
     }
     writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
 
-/// Every visible Run's outputs, loaded page or not: within a Run, the media
-/// the Host generated, then what the Run registered.
-fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen, scratch: std.mem.Allocator) Error!void {
-    const generated = try task_policy.generatedOutputs(task, scratch);
-    defer scratch.free(generated);
-    var next_generated: usize = 0;
+/// Every visible Run's outputs, loaded page or not, once per path: under the
+/// first visible showing of the path, in Run order.
+fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen) Error!void {
     var started = false;
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!task_policy.runProjected(task, run)) continue;
-        while (next_generated < generated.len and generated[next_generated].run == run) : (next_generated += 1) {
-            writer.writeAll(if (started) "," else ",\"conversationOutputs\":[") catch return error.SnapshotTooLarge;
-            started = true;
-            try writeGeneratedOutput(writer, text, generated[next_generated], file_open);
-        }
-        for (&run.outputs) |*slot| if (slot.*) |*output| {
+        for (run.outputs.items) |*output| {
             if (task_policy.conversationOutput(task, output) != output) continue;
             writer.writeAll(if (started) "," else ",\"conversationOutputs\":[") catch return error.SnapshotTooLarge;
             started = true;
-            try writeDeliveredOutput(writer, text, output, run.id, false, file_open);
-        };
+            try writeOutputRecord(writer, text, output.id, output, .{ .run_id = run.id }, file_open);
+        }
     };
     if (started) writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
 
-fn writeDeliveredOutput(writer: *std.Io.Writer, text: TextProjection, output: *const task_state.OutputRecord, run_id: ?u64, updated: bool, file_open: ?FileOpen) Error!void {
-    const hidden = output.redacted or text.containsSensitive(output.locator);
-    writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(output.id, .lower)}) catch return error.SnapshotTooLarge;
-    if (run_id) |id| writer.print(",\"runId\":\"{d}\"", .{id}) catch return error.SnapshotTooLarge;
-    if (updated) writer.writeAll(",\"updated\":true") catch return error.SnapshotTooLarge;
+const OutputPlacement = struct {
+    /// Present in the conversation's list, where outputs of every Run meet.
+    run_id: ?u64 = null,
+    updated: bool = false,
+    /// An earlier Run's output listed with this Run: it has no place here.
+    elsewhere: bool = false,
+};
+
+/// One output, whatever made it: its kind and place say how it shows. The
+/// Renderer never learns how a file became an output.
+fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, output: *const task_state.OutputRecord, placement: OutputPlacement, file_open: ?FileOpen) Error!void {
+    const hidden = output.redacted or output.locator.len == 0 or text.containsSensitive(output.locator);
+    writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(id, .lower)}) catch return error.SnapshotTooLarge;
+    if (placement.run_id) |run_id| writer.print(",\"runId\":\"{d}\"", .{run_id}) catch return error.SnapshotTooLarge;
+    if (placement.updated) writer.writeAll(",\"updated\":true") catch return error.SnapshotTooLarge;
     if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, output.locator)) |kind|
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);
-    writer.print(",\"sizeBytes\":\"{d}\",\"redacted\":{}}}", .{ output.size_bytes, hidden }) catch return error.SnapshotTooLarge;
-}
-
-/// A generated output is addressed as the Run's file reference: it has no
-/// delivery identity, size or digest.
-fn writeGeneratedOutput(writer: *std.Io.Writer, text: TextProjection, output: task_policy.GeneratedOutput, file_open: ?FileOpen) Error!void {
-    const reference = output.reference;
-    const hidden = output.redacted or !std.mem.eql(u8, reference.display_path, reference.locator) or text.containsSensitive(reference.locator);
-    writer.print("{{\"generated\":\"{s}\",\"runId\":\"{d}\",\"fileReferenceId\":", .{ if (reference.generated_video) "video" else "image", output.run.id }) catch return error.SnapshotTooLarge;
-    try text.writeJson(writer, reference.id);
-    if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, reference.locator)) |kind|
-        writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
-    writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
-    try text.writeJson(writer, if (hidden) "" else reference.locator);
+    if (output.kind) |kind|
+        writer.print(",\"kind\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll(",\"kind\":null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"anchor\":") catch return error.SnapshotTooLarge;
+    if (output.anchor != null and !placement.elsewhere) {
+        const anchor = output.anchor.?;
+        writer.print("{{\"afterOutputCount\":{d},\"presentationOrder\":\"{d}\"}}", .{ anchor.after_output_count, anchor.presentation_order }) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (output.digest) |digest|
+        writer.print(",\"sizeBytes\":\"{d}\"", .{digest.size_bytes}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll(",\"sizeBytes\":null") catch return error.SnapshotTooLarge;
     writer.print(",\"redacted\":{}}}", .{hidden}) catch return error.SnapshotTooLarge;
 }
 
@@ -1447,17 +1449,10 @@ fn writeFileReferenceEntry(writer: *std.Io.Writer, text: TextProjection, referen
     try text.writeJson(writer, reference.title);
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, reference.display_path);
-    if (reference.generated()) {
-        writer.writeAll(if (reference.generated_video) ",\"generatedVideo\":true,\"presentationAnchor\":" else ",\"generatedImage\":true,\"presentationAnchor\":") catch return error.SnapshotTooLarge;
-        if (reference.presentation_anchor) |anchor| {
-            writer.print("{{\"afterOutputCount\":{d},\"presentationOrder\":\"{d}\"}}", .{ anchor.after_output_count, anchor.presentation_order }) catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    }
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// Source bytes of the distinct file links one Run carries in a range page.
-/// Generated media are written in full beside them and never cut.
 pub const run_file_link_source_bytes: usize = 256 * 1024;
 /// Charged per link for its keys and markers on top of its text.
 const file_link_entry_bytes: usize = 64;
@@ -1484,11 +1479,10 @@ pub const ProcessEntry = union(enum) {
         errdefer items.deinit(scratch);
         for (run.tools) |*slot| if (slot.*) |*tool| {
             try items.append(scratch, .{ .tool = tool });
-            if (task != null) if (tool.file_refs) |refs| for (refs) |ref| {
-                if (ref != null and ref.?.generated()) if (ref.?.presentation_anchor) |a|
-                    try items.append(scratch, .{ .boundary = a.presentation_order });
-            };
         };
+        // An output shown in the reply divides the process around it.
+        if (task != null) for (run.outputs.items) |output| if (output.anchor) |anchor|
+            try items.append(scratch, .{ .boundary = anchor.presentation_order });
         for (run.thinking.items) |*block| try items.append(scratch, .{ .thinking = block });
         if (task) |owner| {
             for (owner.input_submissions.items) |message| try addSubmissionBoundary(&items, scratch, run.id, message.submission);
@@ -1528,6 +1522,10 @@ fn toolKind(name: []const u8) ToolKind {
         .{ "ViewImage", .view_image },
         .{ "GenerateImage", .generate_image },
         .{ "GenerateVideo", .generate_video },
+        .{ "PresentFiles", .deliver_file },
+        // Long-term transition item 「历史中的旧工具名 DeliverFile」
+        // (docs/transition-compatibility.md): the tool's name before
+        // PresentFiles, in older history, shows as the same kind of step.
         .{ "DeliverFile", .deliver_file },
         .{ "Skill", .skill },
         .{ "ManageMcp", .manage_mcp },
@@ -1553,7 +1551,14 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         },
         .read => parse(ReadInput, "file_path", allocator, tool),
         .write, .edit => parse(FileMutationInput, "file_path", allocator, tool),
-        .view_image, .deliver_file => parse(struct { path: []const u8 }, "path", allocator, tool),
+        .view_image => parse(struct { path: []const u8 }, "path", allocator, tool),
+        // One path names its target; several name none. Older history names
+        // the one path it delivered.
+        .deliver_file => parse(struct { path: []const u8 }, "path", allocator, tool) orelse
+            if (std.json.parseFromSliceLeaky(struct { paths: []const []const u8 }, allocator, tool.input, .{ .ignore_unknown_fields = true })) |args|
+                (if (args.paths.len == 1) args.paths[0] else null)
+            else |_|
+                null,
         .glob => parse(GlobInput, "pattern", allocator, tool),
         .grep => parse(GrepInput, "pattern", allocator, tool),
         .bash_output, .kill_shell => parse(BackgroundJobInput, "job_id", allocator, tool),
@@ -1711,25 +1716,11 @@ pub fn writeThinking(w: *std.Io.Writer, text: TextProjection, block: *const task
     w.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
-/// The reading flow anchors every generated image and video, so `media`
-/// carries all of them. `links` lets body text open the files the Run
-/// referenced: one reference per display path, the newest kept, newest first,
-/// until the source budget is spent; `linksComplete` says whether any were left.
+/// `links` lets body text open the files the Run referenced: one reference per
+/// display path, the newest kept, newest first, until the source budget is
+/// spent; `linksComplete` says whether any were left.
 fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, scratch: std.mem.Allocator) Error!void {
-    writer.writeAll(",\"fileReferences\":{\"media\":[") catch return error.SnapshotTooLarge;
-    var media_count: usize = 0;
-    for (run.tools) |*entry| {
-        const tool = &(entry.* orelse continue);
-        const refs = tool.file_refs orelse continue;
-        for (refs) |*reference_entry| {
-            const reference = &(reference_entry.* orelse continue);
-            if (!reference.generated()) continue;
-            if (media_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            media_count += 1;
-            try writeFileReferenceEntry(writer, text, reference);
-        }
-    }
-    writer.writeAll("],\"links\":[") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"fileReferences\":{\"links\":[") catch return error.SnapshotTooLarge;
     const Candidate = struct { order: u64, index: usize, reference: *const task_state.FileReferenceView };
     var candidates: std.ArrayList(Candidate) = .empty;
     defer candidates.deinit(scratch);
@@ -1738,7 +1729,7 @@ fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *co
         const refs = tool.file_refs orelse continue;
         for (refs, 0..) |*reference_entry, index| {
             const reference = &(reference_entry.* orelse continue);
-            if (reference.generated_video or reference.display_path.len == 0) continue;
+            if (reference.display_path.len == 0) continue;
             try candidates.append(scratch, .{ .order = tool.order, .index = index, .reference = reference });
         }
     }
@@ -3022,9 +3013,60 @@ test "file links leave out paths holding a known credential, so no two read the 
     var writer = std.Io.Writer.fixed(&storage);
     try writeRunFileReferences(&writer, text.projection(), &run, std.testing.allocator);
     try std.testing.expectEqualStrings(
-        ",\"fileReferences\":{\"media\":[],\"links\":[{\"id\":\"src/plain.txt\",\"title\":\"file\",\"displayPath\":\"src/plain.txt\"}],\"linksComplete\":true}",
+        ",\"fileReferences\":{\"links\":[{\"id\":\"src/plain.txt\",\"title\":\"file\",\"displayPath\":\"src/plain.txt\"}],\"linksComplete\":true}",
         writer.buffered(),
     );
+}
+
+test "an output is written by its kind and place alone, under the identity of its path's first showing" {
+    const text: ExcerptTestText = .{ .secret = "sk-known-secret" };
+    var first = [_]task_state.OutputRecord{
+        .{ .id = @splat(1), .locator = @constCast("images/a.png"), .kind = .image, .anchor = .{ .after_output_count = 1, .presentation_order = 7 }, .digest = .{ .size_bytes = 3, .sha256 = @splat(3) } },
+        // A delivery recorded before outputs had kinds or places.
+        .{ .id = @splat(2), .locator = @constCast("old.docx"), .kind = null, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(4) } },
+        // Media generated before every output was read.
+        .{ .id = @splat(3), .locator = @constCast("clip.mp4"), .kind = .video, .anchor = null, .digest = null },
+        .{ .id = @splat(4), .locator = @constCast("sk-known-secret/x.pdf"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 5, .sha256 = @splat(5) } },
+    };
+    var second = [_]task_state.OutputRecord{
+        .{ .id = @splat(9), .locator = @constCast("images/a.png"), .kind = .image, .anchor = .{ .after_output_count = 0, .presentation_order = 20 }, .digest = .{ .size_bytes = 6, .sha256 = @splat(6) } },
+    };
+    var runs = [_]?task_state.RunRecord{ testOutputRun(1, &first), testOutputRun(2, &second) };
+    var task: task_state.Task = undefined;
+    task.durable.runs = &runs;
+    task.deletion = .idle;
+    var storage: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writeRunOutputs(&writer, text.projection(), &task, &runs[1].?, null);
+    // The later Run's own place and size, under the path's first identity.
+    try std.testing.expectEqualStrings("[{\"id\":\"" ++ "01" ** 16 ++ "\",\"displayPath\":\"images/a.png\",\"kind\":\"image\",\"anchor\":{\"afterOutputCount\":0,\"presentationOrder\":\"20\"},\"sizeBytes\":\"6\",\"redacted\":false}]", writer.buffered());
+    writer = std.Io.Writer.fixed(&storage);
+    try writeConversationOutputs(&writer, text.projection(), &task, null);
+    const listed = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"kind\":null,\"anchor\":null,\"sizeBytes\":\"4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"kind\":\"video\",\"anchor\":null,\"sizeBytes\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"displayPath\":\"\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"5\",\"redacted\":true") != null);
+    // Once per path: the later showing is not listed again.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, listed, "\"runId\""));
+    // No output says how it became one.
+    try std.testing.expect(std.mem.indexOf(u8, listed, "generated") == null);
+}
+
+fn testOutputRun(id: u64, outputs: []task_state.OutputRecord) ?task_state.RunRecord {
+    return .{
+        .id = id,
+        .generation = id,
+        .execution_generation = 1,
+        .execution_protocol = .anthropic_messages,
+        .execution_model = @constCast("model"),
+        .permission_profile = .approval_required,
+        .permission_interaction = .interactive,
+        .input = .{ .text = .{ .value = @constCast("input") } },
+        .commentary_ends = @constCast(&[_]u64{}),
+        .tools = &.{},
+        .terminal_diagnostic = @constCast(""),
+        .outputs = .fromOwnedSlice(outputs),
+    };
 }
 
 test "a manifest excerpt is the readable input with whitespace folded" {
@@ -3101,4 +3143,18 @@ test "a manifest excerpt is withheld for a redacted input or a known credential 
         .display_name = @constCast("Review"),
         .argument_values = &arguments,
     } }));
+}
+
+test "a PresentFiles call and an older DeliverFile call are the same kind of step" {
+    try std.testing.expectEqual(ToolKind.deliver_file, toolKind("PresentFiles"));
+    try std.testing.expectEqual(ToolKind.deliver_file, toolKind("DeliverFile"));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tool: ToolProjection = .{ .route_digest = @splat(0), .id = @constCast("t"), .order = 1, .name = @constCast("PresentFiles"), .input = @constCast("{\"paths\":[\"report.docx\"]}"), .progress = &.{}, .content = &.{}, .state = .running, .file_refs = null };
+    try std.testing.expectEqualStrings("report.docx", runningTarget(&tool, arena.allocator()).?);
+    tool.input = @constCast("{\"paths\":[\"report.docx\",\"chart.png\"]}");
+    try std.testing.expectEqual(@as(?[]const u8, null), runningTarget(&tool, arena.allocator()));
+    tool.name = @constCast("DeliverFile");
+    tool.input = @constCast("{\"path\":\"report.docx\"}");
+    try std.testing.expectEqualStrings("report.docx", runningTarget(&tool, arena.allocator()).?);
 }

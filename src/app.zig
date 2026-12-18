@@ -4,6 +4,7 @@ const native_sdk = @import("native_sdk");
 const bridge_api = @import("metawork_bridge");
 const agent = @import("metawork_agent");
 const output_file = @import("app_output_file");
+const file_preview = @import("product_control_file_preview");
 const product_task = @import("metawork_product_task");
 const product_workspace = @import("metawork_product_workspace");
 const product_control = @import("metawork_product_control");
@@ -187,7 +188,17 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp };
+    }
+
+    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) ?product_task.OwnedFileDelivery.OutputStamp {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        const proof = output_file.locate(self.io, .{
+            .workspace_root = self.root,
+            .relative_path = path,
+            .main_thread_id = self.main_thread_id,
+        }, cancelled) catch return null;
+        return .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds };
     }
 
     fn lastError(context: *anyopaque) ?anyerror {
@@ -213,7 +224,16 @@ const FrozenFileDelivery = struct {
                 else => .read_failed,
             };
         } };
-        return .{ .verified = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 } };
+        return .{ .verified = .{
+            .size_bytes = value.size_bytes,
+            .sha256 = value.sha256,
+            .kind = switch (file_preview.outputKind(value.headerView(), value.size_bytes)) {
+                .image => .image,
+                .video => .video,
+                .file => .file,
+            },
+            .modified_ns = value.modified.nanoseconds,
+        } };
     }
 
     fn release(context: *anyopaque) void {

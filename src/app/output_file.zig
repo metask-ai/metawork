@@ -28,7 +28,20 @@ pub const max_path_bytes = 512;
 /// What a file action may name: the Workspace path limits the Bridge accepts.
 pub const max_target_path_bytes = 4096;
 const max_target_segments = 64;
-pub const Inspection = struct { size_bytes: u64, sha256: [32]u8 };
+/// What one stable read of a file found: its first bytes, which say what it
+/// is, and its modification time while it was read.
+pub const Inspection = struct {
+    pub const header_bytes = 32;
+    size_bytes: u64,
+    sha256: [32]u8,
+    header: [header_bytes]u8 = @splat(0),
+    header_len: u8 = 0,
+    modified: std.Io.Timestamp,
+
+    pub fn headerView(self: *const Inspection) []const u8 {
+        return self.header[0..self.header_len];
+    }
+};
 
 pub const Request = struct {
     workspace_root: []const u8,
@@ -651,11 +664,17 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
     var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
+    var header: [Inspection.header_bytes]u8 = @splat(0);
+    var header_len: u8 = 0;
     while (offset < before.size) {
         if (cancelled.load(.acquire)) return error.Cancelled;
         const amount: usize = @intCast(@min(before.size - offset, buffer.len));
         const count = try file.readPositionalAll(io, buffer[0..amount], offset);
         if (count != amount) return error.OutputChanged;
+        if (offset == 0) {
+            header_len = @intCast(@min(count, header.len));
+            @memcpy(header[0..header_len], buffer[0..header_len]);
+        }
         hash.update(buffer[0..count]);
         if (copy) |destination| try destination.writePositionalAll(io, buffer[0..count], offset);
         offset += count;
@@ -673,7 +692,7 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
     defer named_file.close(io);
     if (!stable(after, try named_file.stat(io))) return error.OutputChanged;
     if (cancelled.load(.acquire)) return error.Cancelled;
-    const result: Inspection = .{ .size_bytes = offset, .sha256 = hash.finalResult() };
+    const result: Inspection = .{ .size_bytes = offset, .sha256 = hash.finalResult(), .header = header, .header_len = header_len, .modified = before.mtime };
     if (copy) |destination| {
         try destination.sync(io);
         const actual = try destination.stat(io);
@@ -1035,9 +1054,12 @@ test "output inspection rejects the main thread and computes complete worker-onl
     const result = try work.execute();
     try std.testing.expectEqual(@as(u64, 3), result.size_bytes);
     try std.testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &std.fmt.bytesToHex(result.sha256, .lower));
+    // The first bytes say what the file is.
+    try std.testing.expectEqualStrings("abc", result.headerView());
     work.request.relative_path = "empty.txt";
     const empty = try work.execute();
     try std.testing.expectEqual(@as(u64, 0), empty.size_bytes);
+    try std.testing.expectEqual(@as(usize, 0), empty.headerView().len);
     try std.testing.expectEqualStrings("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", &std.fmt.bytesToHex(empty.sha256, .lower));
     work.request.relative_path = "成果/最终报告.docx";
     const nested = try work.execute();
@@ -1051,6 +1073,7 @@ test "output inspection rejects the main thread and computes complete worker-onl
     const second = try work.execute();
     try std.testing.expectEqual(@as(u64, long_bytes.len), first.size_bytes);
     try std.testing.expect(!std.mem.eql(u8, &first.sha256, &second.sha256));
+    try std.testing.expectEqualSlices(u8, long_bytes[0..Inspection.header_bytes], first.headerView());
     work.request.relative_path = "missing.txt";
     try std.testing.expectError(error.FileNotFound, work.execute());
     work.cancelled.store(true, .release);

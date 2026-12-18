@@ -77,7 +77,15 @@ pub const Input = struct {
     }
 };
 
-pub const State = enum { ready, revealed, saved, registered, opened, open_unsupported, open_failed, path_copied, copy_failed, save_failed, target_changed, cleanup_failed, busy, missing, restricted, changed, too_large, cancelled, timed_out, stale_security, unavailable, failed };
+pub const State = enum { ready, revealed, saved, registered, outputs_full, opened, open_unsupported, open_failed, path_copied, copy_failed, save_failed, target_changed, cleanup_failed, busy, missing, restricted, changed, too_large, cancelled, timed_out, stale_security, unavailable, failed };
+
+/// What one check of a file found: its bytes, what it is and when it was last
+/// modified as it was read.
+pub const Inspected = struct {
+    bytes: file_target.Delivered,
+    kind: task.OutputKind,
+    modified_ns: i96,
+};
 
 /// Where an operation stopped: admitting it, the Save As dialog, preparing or
 /// inspecting the file, writing the copy, waiting for the main loop's
@@ -126,7 +134,7 @@ const Job = struct {
     decided: std.Io.Event = .unset,
     state: State = .failed,
     failure: ?Failure = null,
-    inspected: ?file_target.Delivered = null,
+    inspected: ?Inspected = null,
     expired: bool = false,
     taken: bool = false,
 
@@ -149,9 +157,9 @@ const Job = struct {
         if (self.cancelled.load(.acquire)) return .cancelled;
         return switch (delivery.input.inspect_fn(delivery.input.context, self.input.location.relative, &self.cancelled)) {
             .verified => |value| verified: {
-                self.inspected = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 };
+                self.inspected = .{ .bytes = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 }, .kind = value.kind, .modified_ns = value.modified_ns };
                 const delivered = self.input.location.delivered orelse break :verified .ready;
-                break :verified if (std.meta.eql(delivered, self.inspected.?)) .ready else .changed;
+                break :verified if (std.meta.eql(delivered, self.inspected.?.bytes)) .ready else .changed;
             },
             .failed => |reason| failed: {
                 self.failure = .{ .stage = .inspect, .err = delivery.lastError() };

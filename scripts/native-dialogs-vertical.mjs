@@ -332,8 +332,8 @@ export async function runNativeDialogsVertical({
         file_path: "dialog-output.txt",
         content: "Native Save As test\n",
       }),
-      toolSse("dialog-deliver", "dialog-deliver", "DeliverFile", {
-        path: "dialog-output.txt",
+      toolSse("dialog-deliver", "dialog-deliver", "PresentFiles", {
+        paths: ["dialog-output.txt"],
       }),
       textSse("dialog-output-done", "Delivered"),
     );

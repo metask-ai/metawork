@@ -3397,38 +3397,37 @@ test("inline reply files precede the lightweight all-outputs link and reply meta
   assert.equal(metadata.querySelector(".message-info-copy"), null);
 });
 
-test("a reply whose only outputs are generated media links the Host's list, and one the list does not name does not", () => {
+test("a reply whose only outputs are images links the Host's list, and one the list does not name does not", () => {
   const picture = (id, presentationOrder) => ({
-    id,
-    title: "",
+    id: Buffer.from(id).toString("hex").padEnd(32, "0"),
     displayPath: `generated-images/${id}.png`,
-    generatedImage: true,
-    presentationAnchor: { afterOutputCount: 1, presentationOrder },
+    kind: "image",
+    anchor: { afterOutputCount: 1, presentationOrder },
+    sizeBytes: "16",
+    redacted: false,
   });
-  const media = (reference) => ({
-    outputs: [],
-    tools: [technicalTool({ name: "GenerateImage", fileRefs: [reference] })],
+  const media = (output) => ({
+    outputs: [output],
+    tools: [
+      technicalTool({
+        name: "GenerateImage",
+        fileRefs: [
+          { id: output.id, title: "", displayPath: output.displayPath },
+        ],
+      }),
+    ],
   });
   const sky = picture("sky", "1");
   const sea = picture("sea", "2");
   const first = run({ id: "1", ...media(sky) });
   const second = run({ id: "2", ...media(sea) });
-  const generated = (runId, reference) => ({
-    generated: "image",
-    runId,
-    fileReferenceId: reference.id,
-    displayPath: reference.displayPath,
-    redacted: false,
-  });
+  const listed = (runId, output) => ({ ...output, runId });
   const options = { outputsEnabled: true, onShowOutputs() {} };
   const view = render(
     taskContentElement(
       task({
         runs: [first, second],
-        conversationOutputs: [
-          generated(first.id, sky),
-          generated(second.id, sea),
-        ],
+        conversationOutputs: [listed(first.id, sky), listed(second.id, sea)],
       }),
       "1",
       options,
@@ -3444,21 +3443,12 @@ test("a reply whose only outputs are generated media links the Host's list, and 
     view.container.querySelector(".run-outputs-link").textContent,
     "View all outputs (2)",
   );
-  // A later delivery of the same path stands for it in the Host's list.
-  const delivered = {
-    id: "0b".repeat(16),
-    displayPath: sky.displayPath,
-    sizeBytes: "16",
-    redacted: false,
-  };
+  // A reply with no output of its own links nothing.
   view.rerender(
     taskContentElement(
       task({
-        runs: [first, { ...second, outputs: [delivered] }],
-        conversationOutputs: [
-          generated(second.id, sea),
-          { ...delivered, runId: second.id },
-        ],
+        runs: [{ ...first, outputs: [] }, second],
+        conversationOutputs: [listed(second.id, sea)],
       }),
       "2",
       options,
@@ -13004,14 +12994,53 @@ test("a generated MP4 loads on approach and pauses and releases offscreen or on 
   }
 });
 
+// The output identity of a fixture video, and its name back for blob names.
+function videoOutputId(name) {
+  return Buffer.from(name).toString("hex").padEnd(32, "0").slice(0, 32);
+}
+function videoTarget(name) {
+  return {
+    kind: "output",
+    taskId: "3",
+    runId: "7",
+    outputId: videoOutputId(name),
+  };
+}
+
 async function renderVideoReply(ctx, names, outputs = []) {
   const playback = mockVideoPlayback(ctx);
   const requests = [];
+  // Each saved video is an output of the Run, placed where it was saved; a
+  // presentation of the same path is that one record.
+  const videoNames = new Map();
+  const runOutputs = names.map((name, index) => {
+    const displayPath = `generated-videos/${name}.mp4`;
+    const anchor = {
+      afterOutputCount: 0,
+      presentationOrder: String(index + 1),
+    };
+    const presented = outputs.find(
+      (output) => output.displayPath === displayPath,
+    );
+    if (presented) return { ...presented, kind: "video", anchor };
+    videoNames.set(videoOutputId(name), `video-${name}`);
+    return {
+      id: videoOutputId(name),
+      displayPath,
+      kind: "video",
+      anchor,
+      sizeBytes: "1546",
+      redacted: false,
+    };
+  });
+  for (const output of outputs)
+    if (!runOutputs.some((item) => item.id === output.id))
+      runOutputs.push(output);
   const fixture = await renderAppFixture(
     ctx,
     1440,
     {
-      outputs,
+      outputs: runOutputs,
       tools: names.map((name, index) =>
         technicalTool({
           id: `video-tool-${name}`,
@@ -13022,11 +13051,6 @@ async function renderVideoReply(ctx, names, outputs = []) {
               id: `video-${name}`,
               title: "",
               displayPath: `generated-videos/${name}.mp4`,
-              generatedVideo: true,
-              presentationAnchor: {
-                afterOutputCount: 0,
-                presentationOrder: String(index + 1),
-              },
             },
           ],
         }),
@@ -13034,7 +13058,10 @@ async function renderVideoReply(ctx, names, outputs = []) {
     },
     {
       "files.preview": async (target, options) => {
-        const id = target.fileReferenceId ?? target.outputId;
+        const id =
+          target.fileReferenceId ??
+          videoNames.get(target.outputId) ??
+          target.outputId;
         const result = videoPreviewResult(
           ctx,
           options.priority === "prefetch" ? `cover-${id}` : id,
@@ -13048,22 +13075,13 @@ async function renderVideoReply(ctx, names, outputs = []) {
       }),
     },
   );
-  // The Host lists each generated video once, as the delivery when there is one.
+  // The Host lists each output once.
   const task = fixture.snapshot.tasks[0];
   const runId = task.runs[0].id;
-  const delivered = new Set(outputs.map((output) => output.displayPath));
-  task.conversationOutputs = [
-    ...names
-      .filter((name) => !delivered.has(`generated-videos/${name}.mp4`))
-      .map((name) => ({
-        generated: "video",
-        runId,
-        fileReferenceId: `video-${name}`,
-        displayPath: `generated-videos/${name}.mp4`,
-        redacted: false,
-      })),
-    ...outputs.map((output) => ({ ...output, runId })),
-  ];
+  task.conversationOutputs = runOutputs.map((output) => ({
+    ...output,
+    runId,
+  }));
   await publishAppFixture(fixture);
   await selectRecentTask(/First task/);
   const panel = document.querySelector(".app-window");
@@ -13084,7 +13102,7 @@ async function renderVideoReply(ctx, names, outputs = []) {
     const request = requests.find(
       ({ result }) => result.video.src === video.src,
     );
-    assert.deepEqual(request.target, referenceTarget(`video-${name}`));
+    assert.deepEqual(request.target, videoTarget(name));
     assert.equal(request.options.priority, "prefetch");
     loadVideoFrame(video, width, height);
     await waitFor(() =>
@@ -13145,7 +13163,7 @@ test("consecutive generated videos release their covers and play only the select
       return video;
     });
     const request = requests.at(-1);
-    assert.deepEqual(request.target, referenceTarget(`video-${name}`));
+    assert.deepEqual(request.target, videoTarget(name));
     assert.equal(request.options.priority, "interactive");
     assert.equal(request.result.release.mock.callCount(), 0);
     assert.equal(panel.dataset.rightPanelOpen, "false");
@@ -13213,7 +13231,7 @@ test("a generated video row fits the first four and lets the keyboard open the f
     ),
   );
   assert.equal(requests.length, 6);
-  assert.deepEqual(requests[5].target, referenceTarget("video-sea"));
+  assert.deepEqual(requests[5].target, videoTarget("sea"));
   assert.equal(requests[5].options.priority, "interactive");
   assert.ok(
     play.mock.calls.some(
@@ -13252,7 +13270,7 @@ test("a generated video can play while earlier covers are still loading", async 
   loadVideoFrame(player, 720, 1280);
   await waitFor(() => assert.ok(buttons[4].querySelector("canvas")));
   assert.equal(
-    requests.filter((r) => r.target.fileReferenceId === "video-sea").length,
+    requests.filter((r) => r.target.outputId === videoOutputId("sea")).length,
     1,
   );
   await user.keyboard("{Escape}");
@@ -13291,7 +13309,7 @@ test("the side panel lists the Host's generated videos as outputs and keeps its 
   );
   assert.ok(!sidebar.queryByRole("button", { name: "wave.mp4" }));
   await user.click(sidebar.getByRole("button", { name: "lake.mp4" }));
-  assert.deepEqual(requests.at(-1).target, referenceTarget("video-lake"));
+  assert.deepEqual(requests.at(-1).target, videoTarget("lake"));
   const tab = sidebar.getByRole("tab", { name: /lake\.mp4/, selected: true });
   const player = await waitFor(() => {
     const video = document.querySelector("#task-panel video[controls]");
@@ -13323,6 +13341,8 @@ for (const entry of ["thumbnail", "filename"]) {
     const output = {
       id: "01".repeat(16),
       displayPath: "generated-videos/wave.mp4",
+      kind: "video",
+      anchor: null,
       sizeBytes: "1546",
       redacted: false,
       open: "default_app",
@@ -13360,18 +13380,41 @@ test("a reply shows each of its files once, before what supplements it, and repe
     id: "video-ref",
     title: "",
     displayPath: "generated-videos/clip.mp4",
-    generatedVideo: true,
-    presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
   };
+  const place = (presentationOrder) => ({
+    afterOutputCount: 0,
+    presentationOrder,
+  });
+  // Saved and then presented: one record for the path.
   const duplicate = {
     id: "a".repeat(32),
     displayPath: reference.displayPath,
+    kind: "video",
+    anchor: place("1"),
+    sizeBytes: "1546",
+    redacted: false,
+  };
+  const frame = {
+    id: "c".repeat(32),
+    displayPath: "generated-images/frame.png",
+    kind: "image",
+    anchor: place("2"),
+    sizeBytes: "9",
+    redacted: false,
+  };
+  const next = {
+    id: "d".repeat(32),
+    displayPath: "generated-videos/next.mp4",
+    kind: "video",
+    anchor: place("3"),
     sizeBytes: "1546",
     redacted: false,
   };
   const other = {
     id: "b".repeat(32),
     displayPath: "report.md",
+    kind: "file",
+    anchor: null,
     sizeBytes: "7",
     redacted: false,
   };
@@ -13392,8 +13435,6 @@ test("a reply shows each of its files once, before what supplements it, and repe
             id: "image-ref",
             title: "",
             displayPath: "generated-images/frame.png",
-            generatedImage: true,
-            presentationAnchor: { afterOutputCount: 0, presentationOrder: "2" },
           },
         ],
       }),
@@ -13406,20 +13447,19 @@ test("a reply shows each of its files once, before what supplements it, and repe
             ...reference,
             id: "next-video",
             displayPath: "generated-videos/next.mp4",
-            presentationAnchor: { afterOutputCount: 0, presentationOrder: "3" },
           },
         ],
       }),
     ],
-    outputs: [duplicate, other],
+    outputs: [duplicate, frame, next, other],
   });
   const html = renderTaskContent(task({ runs: [completed] }), "en-US", props);
   const content = document.createElement("div");
   content.innerHTML = html;
   // The intervening picture separates the two videos into distinct previews.
   const [player, nextPlayer] = content.querySelectorAll(".reply-video");
-  assert.ok(player?.closest('[data-reading-id="9:video:video-ref"]'));
-  assert.ok(nextPlayer?.closest('[data-reading-id="9:video:next-video"]'));
+  assert.ok(player?.closest(`[data-reading-id="9:video:${duplicate.id}"]`));
+  assert.ok(nextPlayer?.closest(`[data-reading-id="9:video:${next.id}"]`));
   const response = content.querySelector('[data-output-disposition="final"]');
   const picture = content.querySelector(".reply-image");
   const footers = content.querySelectorAll(
@@ -13463,7 +13503,7 @@ test("a reply shows each of its files once, before what supplements it, and repe
       runs: [
         {
           ...completed,
-          outputs: [],
+          outputs: [duplicate, frame, next],
           output: { ...completed.output, response: "", responseKind: null },
         },
       ],
@@ -13535,33 +13575,52 @@ function imagePreviewResult(ctx) {
   };
 }
 
+// The output identity of a fixture image, and its reply target.
+function imageOutputId(name) {
+  return Buffer.from(`img-${name}`)
+    .toString("hex")
+    .padEnd(32, "0")
+    .slice(0, 32);
+}
+function imageOutputTarget(name) {
+  return {
+    kind: "output",
+    taskId: "3",
+    runId: "7",
+    outputId: imageOutputId(name),
+  };
+}
+
 async function replyImageGesture(ctx, names = ["scene"]) {
+  const outputs = names.map((name, index) => ({
+    id: imageOutputId(name),
+    displayPath: `generated-images/${name}.png`,
+    kind: "image",
+    anchor: {
+      afterOutputCount: 0,
+      presentationOrder: String(index + 1),
+    },
+    sizeBytes: "64",
+    redacted: false,
+  }));
   const fixture = await renderAppFixture(ctx, 1440, {
-    outputs: [],
+    outputs,
     tools: [
       technicalTool({
         name: "GenerateImage",
-        fileRefs: names.map((name, index) => ({
+        fileRefs: names.map((name) => ({
           id: `generated-${name}`,
           title: "",
           displayPath: `generated-images/${name}.png`,
-          generatedImage: true,
-          presentationAnchor: {
-            afterOutputCount: 0,
-            presentationOrder: String(index + 1),
-          },
         })),
       }),
     ],
   });
   const { previews } = fixture;
   const task = fixture.snapshot.tasks[0];
-  task.conversationOutputs = names.map((name) => ({
-    generated: "image",
+  task.conversationOutputs = outputs.map((output) => ({
+    ...output,
     runId: task.runs[0].id,
-    fileReferenceId: `generated-${name}`,
-    displayPath: `generated-images/${name}.png`,
-    redacted: false,
   }));
   await publishAppFixture(fixture);
   await selectRecentTask(/First task/);
@@ -13596,7 +13655,7 @@ for (const initiallyOpen of [false, true]) {
     assert.ok(within(dialog).getByText("Loading preview…"));
     assert.equal(requests().length, 1);
     const original = requests()[0];
-    assert.deepEqual(original.target, referenceTarget("generated-scene"));
+    assert.deepEqual(original.target, imageOutputTarget("scene"));
     // The old single-click delay must not open a tab after the viewer appears.
     act(() => ctx.mock.timers.tick(350));
     ctx.mock.timers.reset();
@@ -13681,7 +13740,7 @@ for (const [key, input] of [
     assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
     assert.equal(panel.dataset.rightPanelOpen, "false");
     assert.equal(requests().length, 1);
-    assert.deepEqual(requests()[0].target, referenceTarget("generated-scene"));
+    assert.deepEqual(requests()[0].target, imageOutputTarget("scene"));
   });
 }
 
@@ -13771,9 +13830,9 @@ test("each generated image opens its own original and only the lightbox shows th
     previews.filter((request) => request.options.priority === "prefetch");
   assert.deepEqual(
     thumbnails()
-      .map((request) => request.target.fileReferenceId)
+      .map((request) => request.target.outputId)
       .sort(),
-    ["generated-lake", "generated-scene"],
+    [imageOutputId("lake"), imageOutputId("scene")].sort(),
   );
   await act(async () => {
     for (const request of thumbnails())
@@ -13797,12 +13856,12 @@ test("each generated image opens its own original and only the lightbox shows th
   assert.equal(panel.dataset.rightPanelOpen, "false");
   checkChoices(dialog, 1);
   assert.equal(requests().length, 1);
-  assert.deepEqual(requests()[0].target, referenceTarget("generated-lake"));
+  assert.deepEqual(requests()[0].target, imageOutputTarget("lake"));
   await user.click(choices(dialog)[0]);
   checkChoices(dialog, 0);
   assert.equal(requests().length, 2);
   assert.equal(requests()[0].options.signal.aborted, true);
-  assert.deepEqual(requests()[1].target, referenceTarget("generated-scene"));
+  assert.deepEqual(requests()[1].target, imageOutputTarget("scene"));
   assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
 
   const scene = imagePreviewResult(ctx);
@@ -13861,7 +13920,7 @@ test("a generated image row fits the first four and keeps later pictures keyboar
   assert.equal(requests().length, 0);
   await user.keyboard("{End}{Enter}");
   assert.ok(screen.getByRole("dialog", { name: "forest.png" }));
-  assert.deepEqual(requests()[0].target, referenceTarget("generated-forest"));
+  assert.deepEqual(requests()[0].target, imageOutputTarget("forest"));
   assert.equal(panel.dataset.rightPanelOpen, "false");
   await user.keyboard("{Escape}");
   await waitFor(() => assert.ok(document.activeElement === pictures[4]));
@@ -13887,13 +13946,25 @@ test("opening the side panel lists the Host's generated images as outputs and op
   assert.ok(await sidebar.findByRole("button", { name: "scene.png" }));
   await user.click(await sidebar.findByRole("button", { name: "lake.png" }));
   assert.ok(sidebar.getByRole("tab", { name: /lake\.png/, selected: true }));
-  assert.deepEqual(requests().at(-1).target, referenceTarget("generated-lake"));
+  // The list opens an image as any output: its Workspace file.
+  assert.deepEqual(
+    requests().at(-1).target,
+    workspaceTarget("generated-images/lake.png"),
+  );
   assert.equal(screen.queryByRole("dialog"), null);
 });
 
-test("the Host lists an image generated in a Run outside the loaded history, and its tab opens by reference", async (ctx) => {
+test("the Host lists an image of a Run outside the loaded history, and its row opens the file", async (ctx) => {
+  const earlyOutput = {
+    id: imageOutputId("early"),
+    displayPath: "generated-images/early.png",
+    kind: "image",
+    anchor: { afterOutputCount: 0, presentationOrder: "1" },
+    sizeBytes: "64",
+    redacted: false,
+  };
   const fixture = await renderAppFixture(ctx, 1440, {
-    outputs: [],
+    outputs: [earlyOutput],
     tools: [
       technicalTool({
         name: "GenerateImage",
@@ -13902,8 +13973,6 @@ test("the Host lists an image generated in a Run outside the loaded history, and
             id: "generated-early",
             title: "",
             displayPath: "generated-images/early.png",
-            generatedImage: true,
-            presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
           },
         ],
       }),
@@ -13920,6 +13989,7 @@ test("the Host lists an image generated in a Run outside the loaded history, and
       ...structuredClone(early),
       id: String(Number(early.id) + index + 1),
       tools: [],
+      outputs: [],
       fileChanges: { observation: "complete", changes: [] },
     })),
   ];
@@ -13927,15 +13997,7 @@ test("the Host lists an image generated in a Run outside the loaded history, and
   source.currentRunPhase = null;
   source.activeOperation = null;
   source.pendingUi = null;
-  source.conversationOutputs = [
-    {
-      generated: "image",
-      runId: early.id,
-      fileReferenceId: "generated-early",
-      displayPath: "generated-images/early.png",
-      redacted: false,
-    },
-  ];
+  source.conversationOutputs = [{ ...earlyOutput, runId: early.id }];
   await publishAppFixture(fixture);
   await selectRecentTask(/First task/);
   await waitFor(() =>
@@ -13951,21 +14013,14 @@ test("the Host lists an image generated in a Run outside the loaded history, and
   const interactive = fixture.previews.filter(
     (request) => request.options.priority === "interactive",
   );
-  assert.deepEqual(interactive.at(-1).target, {
-    kind: "reference",
-    taskId: source.id,
-    runId: early.id,
-    fileReferenceId: "generated-early",
-  });
+  assert.deepEqual(
+    interactive.at(-1).target,
+    workspaceTarget("generated-images/early.png"),
+  );
   assert.ok(
     await sidebar.findByRole("tab", { name: /early\.png/, selected: true }),
   );
-  // The tab keeps that Run's history read, as any preview tab does.
-  await waitFor(() =>
-    assert.ok(document.querySelector(`[data-run-id="${early.id}"]`)),
-  );
 });
-
 test("a panel thumbnail loads only its reference and opens the existing preview", async () => {
   const calls = [];
   const opened = [];
@@ -14472,8 +14527,14 @@ test("Assistant image stays mounted before a pending interjection through later 
     id: "stable-picture",
     title: "",
     displayPath: "ocean.png",
-    generatedImage: true,
-    presentationAnchor: { afterOutputCount: 1, presentationOrder: "1" },
+  };
+  const picture = {
+    id: "5e".repeat(16),
+    displayPath: "ocean.png",
+    kind: "image",
+    anchor: { afterOutputCount: 1, presentationOrder: "1" },
+    sizeBytes: "64",
+    redacted: false,
   };
   const input = {
     id: "1",
@@ -14509,6 +14570,7 @@ test("Assistant image stays mounted before a pending interjection through later 
     terminal: null,
     activity: { kind: "writing_response" },
     tools: [technicalTool({ fileRefs: [reference] })],
+    outputs: [picture],
     additionalInputs: [input],
     output: {
       commentary: ["Original image"],
@@ -14770,16 +14832,12 @@ test("a completed run folds visible commentary while keeping private thinking hi
 });
 
 test("a completed image turn shows elapsed time and keeps both tool groups in one fold", () => {
-  const picture = {
-    id: "west-lake",
-    title: "",
-    displayPath: "generated-images/west-lake.png",
-    generatedImage: true,
-    presentationAnchor: { afterOutputCount: 1, presentationOrder: "4" },
-  };
+  // Saved by GenerateImage and presented: one record for the path.
   const output = {
     id: "a".repeat(32),
-    displayPath: picture.displayPath,
+    displayPath: "generated-images/west-lake.png",
+    kind: "image",
+    anchor: { afterOutputCount: 1, presentationOrder: "4" },
     sizeBytes: "1024",
     redacted: false,
   };
@@ -14811,7 +14869,7 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
         response: "西湖图片已生成。",
       },
       elapsedMs: "126000",
-      fileReferences: { media: [picture], links: [], linksComplete: true },
+      fileReferences: { links: [], linksComplete: true },
       outputs: [output],
     },
   );

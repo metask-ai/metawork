@@ -227,7 +227,7 @@ test "recording gaps continue execution while later retention or Host failures r
             },
             .receipt => {
                 var envelope = try fixture.pumpEnvelope(route, run.id, "{\"tool_progress\":{\"id\":\"retained-0\",\"text\":\"not a delivery\"}}");
-                envelope.delivered_file = std.mem.zeroes(lifecycle.FileDeliveryReceipt);
+                envelope.output_receipts = try envelope.allocator.dupe(lifecycle.OutputReceipt, &.{std.mem.zeroes(lifecycle.OutputReceipt)});
                 try scenario.runtime.events.enqueue(envelope);
                 try std.testing.expectError(error.InvalidDeliveryReceipt, control.drainAgentEvents());
                 try std.testing.expectEqual(error.InvalidDeliveryReceipt, run.first_event_rejection.?.failure);
@@ -2673,7 +2673,7 @@ test "a routine read is answered at adoption with no card and no record" {
 }
 
 test "MetaWork's routine tools are answered at adoption in manual and automatic review: no card, no record, no review" {
-    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "DeliverFile", "LoadPythonRuntime", "GenerateImage" }) |name| {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage" }) |name| {
         var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
         var transport: ReviewerTransport = .{};
         var configuration = productControlConfiguration();
@@ -2682,7 +2682,7 @@ test "MetaWork's routine tools are answered at adoption in manual and automatic 
         sink.include_debug = true;
         configuration.log_sink = sink;
         configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
-        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, mode, "\"currentRunPhase\"", .{ .tool_name = name, .tool_namespace = "host", .arguments_json = "{\"path\":\"report.pdf\"}" });
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, mode, "\"currentRunPhase\"", .{ .tool_name = name, .tool_namespace = "host", .arguments_json = "{\"paths\":[\"report.pdf\"]}" });
         defer scenario.deinit();
         const task = scenario.control.testTask(scenario.task_id).?;
         try waitPermissionAnswers(&scenario.control, 1);
@@ -2699,7 +2699,7 @@ test "GenerateVideo, and a same-named tool outside the Host, still go to a perso
     for ([_]struct { namespace: []const u8, name: []const u8 }{
         .{ .namespace = "host", .name = "GenerateVideo" },
         .{ .namespace = "mcp", .name = "GenerateImage" },
-        .{ .namespace = "builtin", .name = "DeliverFile" },
+        .{ .namespace = "builtin", .name = "PresentFiles" },
     }) |case| {
         const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .tool_name = case.name, .tool_namespace = case.namespace });
         defer scenario.deinit();

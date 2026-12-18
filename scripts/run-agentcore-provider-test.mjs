@@ -328,14 +328,14 @@ function assertHostDownloadGuidance(prompt) {
 
 // The result guidance is a host section on every platform. As with the
 // download constraints, only its arrival in the system content is observable
-// here, not which files a model then delivers.
+// here, not which files a model then presents.
 function assertHostOutputsGuidance(prompt) {
   const expected = [
     "Process updates may be folded. Only the final reply stays visible. Make it self-contained and include the conclusion and important findings. Do not reply with just 'Done'.",
-    "Results for the user: hand over with DeliverFile every file the user has to open to use this turn's result",
-    "Do not deliver process files, even ones created in this turn",
+    "Results for the user: present with PresentFiles every file the user has to open to use this turn's result",
+    "Do not present process files, even ones created in this turn",
     "it neither requires nor implies a quality check",
-    "When several files make up the result, deliver all of them once they are final.",
+    "When several files make up the result, present all of them, in one call when they are ready together.",
   ];
   for (const fragment of expected)
     assert.ok(

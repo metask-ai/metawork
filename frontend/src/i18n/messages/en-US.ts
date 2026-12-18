@@ -1780,6 +1780,7 @@ export const enUS = {
     "The original is too large to copy. Save it or open it in its default app.",
   "outputs.register": "Add to outputs",
   "outputs.state.registered": "Added to outputs",
+  "outputs.state.outputs_full": "This turn's outputs are full",
   "outputs.state.edit_prepared": "File reference added to the input.",
   "outputs.state.edit_unavailable":
     "Cannot reference this file now. Check it again.",

@@ -75,9 +75,9 @@ pub const Subject = union(enum) {
     /// Only an identity the reply plays in place is read as a video. A path
     /// in the file tree or a plain link shows one the way it shows any file it
     /// cannot show.
-    fn video(self: Subject, location: file_target.Location) VideoRule {
+    fn video(self: Subject, _: file_target.Location) VideoRule {
         return switch (self) {
-            .file => |target| if (location.generated_video) .generated else if (target == .output) .recognized else .none,
+            .file => |target| if (target == .output) .recognized else .none,
             .directory, .draft_attachment, .task_attachment => .none,
         };
     }
@@ -250,9 +250,8 @@ pub const Executor = struct {
     }
 };
 
-/// How an MP4 is recognized for a subject. `generated` is the Host's own
-/// record that it wrote one; it is the only subject that has no other reading.
-const VideoRule = enum { none, recognized, generated };
+/// How an MP4 is recognized for a subject: by its content, for an output.
+const VideoRule = enum { none, recognized };
 
 /// The major brands of an MP4 a video element plays. HEIC, AVIF, QuickTime and
 /// M4A open with the same box, so the box alone says nothing.
@@ -266,7 +265,6 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
     const boxed = header.len >= min_video_bytes and size <= max_video_bytes and std.mem.eql(u8, header[4..8], "ftyp");
     switch (video) {
         .none => {},
-        .generated => return if (boxed) .video else .unsupported,
         .recognized => if (boxed) for (video_brands) |brand| {
             if (std.mem.eql(u8, header[8..12], brand)) return .video;
         },
@@ -275,6 +273,32 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
         return .animated_image;
     if (isImage(header)) return if (size > max_derive_source_bytes) .image_limit else .image;
     return .text;
+}
+
+/// What an output is, from its first bytes and its size: the same reading a
+/// reply's output gets when it is shown. The one rule; the file check and the
+/// preview both ask it. An animated image is a file.
+pub const OutputKind = enum { image, video, file };
+
+pub fn outputKind(header: []const u8, size: u64) OutputKind {
+    return switch (classifyHeader(header, size, .recognized)) {
+        .image, .image_limit => .image,
+        .video => .video,
+        .animated_image, .unsupported, .text => .file,
+    };
+}
+
+test "an output's kind follows its content, never its name" {
+    try std.testing.expectEqual(OutputKind.image, outputKind("\x89PNG\r\n\x1a\n", 8));
+    try std.testing.expectEqual(OutputKind.image, outputKind("\xff\xd8\xff\xe0", max_image_source_bytes + 1));
+    try std.testing.expectEqual(OutputKind.image, outputKind("RIFF\x00\x00\x00\x00WEBPVP8 ", 16));
+    try std.testing.expectEqual(OutputKind.file, outputKind("RIFF\x00\x00\x00\x00WEBPVP8X\x00\x00\x00\x00\x02", 32));
+    const mp4 = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+    try std.testing.expectEqual(OutputKind.video, outputKind(mp4, 1024));
+    try std.testing.expectEqual(OutputKind.file, outputKind(mp4, max_video_bytes + 1));
+    try std.testing.expectEqual(OutputKind.file, outputKind("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00", 1024));
+    try std.testing.expectEqual(OutputKind.file, outputKind("PK\x03\x04", 4096));
+    try std.testing.expectEqual(OutputKind.file, outputKind("", 0));
 }
 
 fn isImage(bytes: []const u8) bool {

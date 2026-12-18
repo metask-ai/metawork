@@ -1244,72 +1244,38 @@ pub fn conversationOutput(task: *const task_state.Task, delivered: *const task_s
 pub fn outputAtLocator(task: *const task_state.Task, locator: []const u8) ?*const task_state.OutputRecord {
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!runProjected(task, run)) continue;
-        for (&run.outputs) |*slot| if (slot.*) |*output| {
+        for (run.outputs.items) |*output| {
             if (!output.redacted and std.mem.eql(u8, output.locator, locator)) return output;
-        };
+        }
     };
     return null;
-}
-
-pub const GeneratedOutput = struct {
-    run: *const task_state.RunRecord,
-    reference: *const task_state.FileReferenceView,
-    /// A learned credential was scrubbed from the Tool's record, its
-    /// references included: the path left may not name the file.
-    redacted: bool,
-    order: u64,
-    index: usize,
-
-    fn before(_: void, a: GeneratedOutput, b: GeneratedOutput) bool {
-        return a.order < b.order or (a.order == b.order and a.index < b.index);
-    }
-};
-
-/// An image or video the Host saved for a Run is an output of that Run: the
-/// Agent verified the save, so nothing has to deliver it. A path a visible
-/// registration holds is listed once, under that registration; a path two
-/// generated references name is listed under the earlier one. The list runs
-/// in Run order and, within a Run, in the order its Tools ran. Stated here so
-/// every projection asks the same question; one pass over the Task.
-pub fn generatedOutputs(task: *const task_state.Task, scratch: std.mem.Allocator) std.mem.Allocator.Error![]GeneratedOutput {
-    var list: std.ArrayList(GeneratedOutput) = .empty;
-    errdefer list.deinit(scratch);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(scratch);
-    for (task.durable.runs) |*entry| if (entry.*) |*run| {
-        if (!runProjected(task, run)) continue;
-        const start = list.items.len;
-        for (run.tools) |*slot| if (slot.*) |*tool| {
-            const refs = tool.file_refs orelse continue;
-            for (refs, 0..) |*item, index| if (item.*) |*reference| {
-                if (!reference.generated() or reference.locator_kind != .workspace_path or reference.locator.len == 0) continue;
-                try list.append(scratch, .{ .run = run, .reference = reference, .redacted = tool.redacted, .order = tool.order, .index = index });
-            };
-        };
-        std.mem.sort(GeneratedOutput, list.items[start..], {}, GeneratedOutput.before);
-        var kept = start;
-        for (start..list.items.len) |position| {
-            const item = list.items[position];
-            if (outputAtLocator(task, item.reference.locator) != null) continue;
-            if ((try seen.getOrPut(scratch, item.reference.locator)).found_existing) continue;
-            list.items[kept] = item;
-            kept += 1;
-        }
-        list.shrinkRetainingCapacity(kept);
-    };
-    return list.toOwnedSlice(scratch);
 }
 
 pub fn outputByIdentity(task: *const task_state.Task, id: [16]u8) ?*const task_state.OutputRecord {
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!runProjected(task, run)) continue;
-        for (&run.outputs) |*slot| if (slot.*) |*output| {
+        for (run.outputs.items) |*output| {
             if (!std.mem.eql(u8, &output.id, &id)) continue;
             const canonical = conversationOutput(task, output);
             return if (canonical == output) output else null;
-        };
+        }
     };
     return null;
+}
+
+/// The latest showing of an output's path among the visible Runs: what the
+/// user was last given, and so what "check file" compares the file against.
+/// An output with no path left is its own latest showing.
+pub fn latestOutput(task: *const task_state.Task, output: *const task_state.OutputRecord) *const task_state.OutputRecord {
+    if (output.redacted or output.locator.len == 0) return output;
+    var latest = output;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (!runProjected(task, run)) continue;
+        for (run.outputs.items) |*candidate| {
+            if (!candidate.redacted and std.mem.eql(u8, candidate.locator, output.locator)) latest = candidate;
+        }
+    };
+    return latest;
 }
 
 pub fn outputRegistrationCandidate(task: *const task_state.Task, run: *const task_state.RunRecord, change: *const task_state.FileChangeView) bool {
@@ -1969,72 +1935,26 @@ test "a rewind leaves its turns in history and out of the Conversation" {
     );
 }
 
-test "conversation output identity survives different delivery bytes and follows Run visibility" {
+fn testOutput(id: u8, locator: []const u8, size: u64) task_state.OutputRecord {
+    return .{ .id = @splat(id), .locator = @constCast(locator), .kind = .file, .anchor = null, .digest = .{ .size_bytes = size, .sha256 = @splat(id) } };
+}
+
+test "conversation output identity survives different bytes, follows Run visibility, and the latest showing is the baseline" {
+    var first = [_]task_state.OutputRecord{testOutput(1, "report.xlsx", 11)};
+    var second = [_]task_state.OutputRecord{testOutput(2, "report.xlsx", 22)};
     var runs = [_]?task_state.RunRecord{ terminalRun(1, .covered), terminalRun(2, .covered) };
-    runs[0].?.outputs[0] = .{ .id = @splat(1), .locator = @constCast("report.xlsx"), .size_bytes = 11, .sha256 = @splat(11) };
-    runs[1].?.outputs[0] = .{ .id = @splat(2), .locator = @constCast("report.xlsx"), .size_bytes = 22, .sha256 = @splat(22) };
+    runs[0].?.outputs = .fromOwnedSlice(&first);
+    runs[1].?.outputs = .fromOwnedSlice(&second);
     var task: task_state.Task = undefined;
     task.durable.runs = &runs;
 
-    try std.testing.expectEqual(@as([16]u8, @splat(1)), conversationOutput(&task, &runs[1].?.outputs[0].?).id);
+    try std.testing.expectEqual(@as([16]u8, @splat(1)), conversationOutput(&task, &second[0]).id);
+    try std.testing.expectEqual(@as(u64, 22), latestOutput(&task, &first[0]).digest.?.size_bytes);
     runs[0].?.superseded_by_run_id = 2;
-    try std.testing.expectEqual(@as([16]u8, @splat(2)), conversationOutput(&task, &runs[1].?.outputs[0].?).id);
-}
-
-fn testReference(locator: []const u8, media: ?task_state.GeneratedMedia) ?task_state.FileReferenceView {
-    return .{
-        .generated_image = media == .image,
-        .generated_video = media == .video,
-        .id = @constCast(locator),
-        .title = @constCast(""),
-        .display_path = @constCast(locator),
-        .kind = @constCast("image"),
-        .locator_kind = .workspace_path,
-        .locator = @constCast(locator),
-    };
-}
-
-fn testTool(order: u64, refs: []?task_state.FileReferenceView) ?task_state.ToolView {
-    return .{ .route_digest = @splat(@intCast(order)), .id = @constCast("tool"), .order = order, .name = @constCast("GenerateImage"), .input = @constCast(""), .progress = @constCast(""), .content = @constCast(""), .state = .completed, .file_refs = refs };
-}
-
-test "generated media are outputs of their Run, once per path, after what a Run registered" {
-    var later = [_]?task_state.FileReferenceView{ testReference("generated-images/a.png", .image), testReference("notes.txt", null) };
-    var earlier = [_]?task_state.FileReferenceView{testReference("generated-images/b.png", .image)};
-    var video = [_]?task_state.FileReferenceView{testReference("generated-videos/v.mp4", .video)};
-    var again = [_]?task_state.FileReferenceView{testReference("generated-images/b.png", .image)};
-    var first_tools = [_]?task_state.ToolView{ testTool(5, &later), testTool(2, &earlier), testTool(7, &video) };
-    var second_tools = [_]?task_state.ToolView{testTool(3, &again)};
-    var runs = [_]?task_state.RunRecord{ terminalRun(1, .covered), terminalRun(2, .covered) };
-    runs[0].?.tools = &first_tools;
-    runs[1].?.tools = &second_tools;
-    var task: task_state.Task = undefined;
-    task.durable.runs = &runs;
-
-    const Expect = struct {
-        fn list(owner: *const task_state.Task, expected: []const struct { u64, []const u8 }) !void {
-            const listed = try generatedOutputs(owner, std.testing.allocator);
-            defer std.testing.allocator.free(listed);
-            try std.testing.expectEqual(expected.len, listed.len);
-            for (expected, listed) |want, item| {
-                try std.testing.expectEqual(want[0], item.run.id);
-                try std.testing.expectEqualStrings(want[1], item.reference.locator);
-            }
-        }
-    };
-    // The Tool that ran first comes first; a plain reference is no output.
-    try Expect.list(&task, &.{ .{ 1, "generated-images/b.png" }, .{ 1, "generated-images/a.png" }, .{ 1, "generated-videos/v.mp4" } });
-    // A delivery of the same path, in any Run, stands for it.
-    runs[1].?.outputs[0] = .{ .id = @splat(1), .locator = @constCast("generated-images/a.png"), .size_bytes = 1, .sha256 = @splat(1) };
-    try Expect.list(&task, &.{ .{ 1, "generated-images/b.png" }, .{ 1, "generated-videos/v.mp4" } });
-    // A redacted registration has no path left to stand for.
-    runs[1].?.outputs[0].?.redacted = true;
-    runs[1].?.outputs[0].?.locator = @constCast("");
-    try Expect.list(&task, &.{ .{ 1, "generated-images/b.png" }, .{ 1, "generated-images/a.png" }, .{ 1, "generated-videos/v.mp4" } });
-    runs[1].?.outputs[0] = null;
-    // A Run a rewind replaced lists nothing, and the path is the next Run's.
-    runs[0].?.superseded_by_run_id = 2;
-    try Expect.list(&task, &.{.{ 2, "generated-images/b.png" }});
+    try std.testing.expectEqual(@as([16]u8, @splat(2)), conversationOutput(&task, &second[0]).id);
+    runs[0].?.superseded_by_run_id = null;
+    runs[1].?.superseded_by_run_id = 3;
+    try std.testing.expectEqual(@as(u64, 11), latestOutput(&task, &first[0]).digest.?.size_bytes);
 }
 
 test "approval checkpoint survives a later Task model change but keeps revision and frontier exact" {

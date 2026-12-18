@@ -8,11 +8,7 @@ export function findRunFileReference(
   run: RunView,
   referenceId: string,
 ): FileReferenceView | undefined {
-  const references = run.fileReferences;
-  for (const reference of [
-    ...(references?.media ?? []),
-    ...(references?.links ?? []),
-  ])
+  for (const reference of run.fileReferences?.links ?? [])
     if (reference.id === referenceId) return reference;
 }
 
@@ -24,8 +20,7 @@ export function runFileReferenceLinks(
 ): Map<string, FileReferenceView> {
   const paths = new Map<string, FileReferenceView>();
   for (const reference of run.fileReferences?.links ?? []) {
-    if (reference.displayPath && !reference.generatedVideo)
-      paths.set(reference.displayPath, reference);
+    if (reference.displayPath) paths.set(reference.displayPath, reference);
   }
   const candidates = new Map<string, FileReferenceView | null>();
   function add(alias: string, reference: FileReferenceView) {

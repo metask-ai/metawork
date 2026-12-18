@@ -7453,7 +7453,6 @@ pub const Runtime = struct {
             .allocator = self.allocator,
             .limits = self.taskPersistenceLimits(),
             .copy_fn = copyRestoredTaskText,
-            .copy_receipt_fn = copyRestoredReceiptText,
             .alloc_fn = allocRestoredTaskText,
             .append_text_fn = appendRestoredTaskText,
             .free_fn = freeRestoredTaskText,
@@ -7470,11 +7469,6 @@ pub const Runtime = struct {
     ) task_persistence.ProjectionError![]u8 {
         const self: *Runtime = @ptrCast(@alignCast(context));
         return self.copyBounded(value, max) catch |err| return @errorCast(err);
-    }
-
-    fn copyRestoredReceiptText(context: *anyopaque, value: []const u8, max: usize) task_persistence.ProjectionError![]u8 {
-        const projected = try projectTaskReceiptText(context, value, max, &.{});
-        return projected.value;
     }
 
     fn allocRestoredTaskText(
@@ -7763,12 +7757,6 @@ pub const Runtime = struct {
         };
     }
 
-    fn projectTaskReceiptText(context: *anyopaque, value: []const u8, max: usize, sensitive: []const []const u8) (std.mem.Allocator.Error || error{ProjectionCapacity})!task_runtime.ProjectedText {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const projected = self.copySanitizedText(value, max, sensitive, .receipt) catch |err| return @errorCast(err);
-        return .{ .value = projected.value, .truncated = projected.truncated, .redacted = projected.redacted };
-    }
-
     fn freeTaskRuntimeText(context: *anyopaque, value: []u8) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.freeTracked(value);
@@ -7812,7 +7800,6 @@ pub const Runtime = struct {
         return .{
             .context = self,
             .project_fn = projectTaskRuntimeText,
-            .project_receipt_fn = projectTaskReceiptText,
             .discard_candidate_fn = freeTaskRuntimeText,
             .discard_previous_fn = discardPreviousTaskRuntimeText,
             .restore_previous_fn = restorePreviousTaskRuntimeText,
@@ -8922,11 +8909,10 @@ pub const Runtime = struct {
         max: usize,
         credentials: []const []const u8,
     ) Error!ProjectedCopy {
-        return self.copySanitizedText(value, max, credentials, .display);
+        return self.copySanitizedText(value, max, credentials);
     }
 
-    const TextRetention = enum { display, receipt };
-    fn copySanitizedText(self: *Runtime, value: []const u8, max: usize, credentials: []const []const u8, retention: TextRetention) Error!ProjectedCopy {
+    fn copySanitizedText(self: *Runtime, value: []const u8, max: usize, credentials: []const []const u8) Error!ProjectedCopy {
         // Synchronous main-thread preparation may borrow these values. Include
         // every live owner, so another Task's old token is sanitized before it
         // becomes product history, including matches across the truncation edge.
@@ -8955,10 +8941,7 @@ pub const Runtime = struct {
             known.values.items,
         );
         return .{
-            .value = switch (retention) {
-                .display => try self.copyBounded(scratch[0..result.len], max),
-                .receipt => try self.allocator.dupe(u8, scratch[0..result.len]),
-            },
+            .value = try self.copyBounded(scratch[0..result.len], max),
             .truncated = result.truncated,
             .redacted = result.redacted,
         };
@@ -11185,6 +11168,17 @@ fn detachTaskForTest(control: *Runtime, task: *TestTask) void {
     }
 }
 
+fn testOutputReceipt(id: u8, path: []const u8, size: u64, kind: lifecycle.OutputKind) !lifecycle.OutputReceipt {
+    return lifecycle.OutputReceipt.init(@splat(id), path, .{ .size_bytes = size, .sha256 = @splat(id), .kind = kind, .modified_ns = 0 });
+}
+
+/// The receipts an Agent attaches to a file tool's successful result.
+fn attachTestReceipts(envelope: *lifecycle.OwnedCoreEvent, receipts: []const lifecycle.OutputReceipt) !void {
+    envelope.allocator.free(envelope.output_receipts);
+    envelope.output_receipts = &.{};
+    envelope.output_receipts = try envelope.allocator.dupe(lifecycle.OutputReceipt, receipts);
+}
+
 fn testEnvelope(session_id: u64, run_id: u64, encoded: []const u8) !lifecycle.OwnedCoreEvent {
     const allocator = std.testing.allocator;
     return .{
@@ -11434,7 +11428,7 @@ const TestEventQueue = struct {
     /// Rejected by Task as a pipeline failure, not a capacity loss.
     fn pushRejected(self: *TestEventQueue) !void {
         try self.push("{\"text_chunk\":\"x\"}");
-        self.events.items[self.events.items.len - 1].delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "out.docx", 1, @splat(2));
+        try attachTestReceipts(&self.events.items[self.events.items.len - 1], &.{try testOutputReceipt(1, "out.docx", 1, .file)});
     }
 
     fn take(context: ?*anyopaque) ?lifecycle.OwnedCoreEvent {
@@ -20483,7 +20477,7 @@ test "task page carries the Tool summary and file references, never the records"
     }
     var image = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"image\",\"name\":\"GenerateImage\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
     defer image.deinit();
-    image.generated_image_path = try std.testing.allocator.dupe(u8, "generated-images/one.png");
+    try attachTestReceipts(&image, &.{try testOutputReceipt(9, "generated-images/one.png", 3, .image)});
     try control.applyEvent(&image);
     var running = try testEnvelope(3, 7, "{\"tool_start\":{\"id\":\"live\",\"name\":\"Bash\",\"input\":\"{}\"}}");
     defer running.deinit();
@@ -20500,9 +20494,9 @@ test "task page carries the Tool summary and file references, never the records"
     try std.testing.expectEqualStrings("4", log.get("count").?.string);
     try std.testing.expect(log.get("runningName") == null);
     const references = run.get("fileReferences").?.object;
-    const media = references.get("media").?.array.items;
-    try std.testing.expectEqual(@as(usize, 1), media.len);
-    try std.testing.expect(media[0].object.get("generatedImage").?.bool);
+    // A generated image is an output of the Run, not a reference set apart.
+    try std.testing.expect(references.get("media") == null);
+    try std.testing.expectEqualStrings("image", run.get("outputs").?.array.items[0].object.get("kind").?.string);
     // One link per display path, the newest kept, newest first.
     const links = references.get("links").?.array.items;
     try std.testing.expect(references.get("linksComplete").?.bool);
@@ -21802,7 +21796,7 @@ const PreviewTestCapture = struct {
     }
 };
 
-test "file preview opens the trusted generated MP4 reference and rejects malformed files and foreign Runs" {
+test "file preview plays a generated MP4 output by its content and rejects malformed files and foreign Runs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -21820,17 +21814,12 @@ test "file preview opens the trusted generated MP4 reference and rejects malform
     defer control.deinit();
     var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"generated-video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
-    envelope.generated_video_path = try std.testing.allocator.dupe(u8, path);
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(5, path, bytes.len, .video)});
     try control.applyEvent(&envelope);
-    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-    const id = found: for (run.tools) |entry| {
-        if (entry) |tool| if (tool.file_refs) |refs| {
-            for (refs) |ref| if (ref) |value| if (value.generated_video) break :found value.id;
-        };
-    } else return error.MissingGeneratedVideo;
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginFilePreview(1, testReference(8, id)));
+    const id: [16]u8 = @splat(5);
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginFilePreview(1, .{ .output = .{ .task_id = 3, .run_id = 8, .id = id } }));
 
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(2, testReference(7, id)));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(2, testOutput(id)));
     var capture: PreviewTestCapture = .{};
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.ready, capture.state);
@@ -21844,13 +21833,13 @@ test "file preview opens the trusted generated MP4 reference and rejects malform
     bytes[4] = 'b';
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
     capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(3, testReference(7, id)));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(3, testOutput(id)));
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.unsupported, capture.state);
     try std.testing.expect(capture.image == null);
     try tmp.dir.deleteFile(io, path);
     capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(4, testReference(7, id)));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(4, testOutput(id)));
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.missing, capture.state);
     try std.testing.expect(!control.hasFilePreviews());
@@ -23242,12 +23231,14 @@ test "generated media receipts take their own slots after many ordinary records"
         defer std.testing.allocator.free(encoded);
         var image = try testEnvelope(3, 7, encoded);
         defer image.deinit();
-        image.generated_image_path = try std.fmt.allocPrint(std.testing.allocator, "generated-images/{s}.png", .{name});
+        const path = try std.fmt.allocPrint(std.testing.allocator, "generated-images/{s}.png", .{name});
+        defer std.testing.allocator.free(path);
+        try attachTestReceipts(&image, &.{try testOutputReceipt(name[1], path, 3, .image)});
         try control.applyEvent(&image);
     }
     var video = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer video.deinit();
-    video.generated_video_path = try std.testing.allocator.dupe(u8, "generated-videos/clip.mp4");
+    try attachTestReceipts(&video, &.{try testOutputReceipt(1, "generated-videos/clip.mp4", 9, .video)});
     try control.applyEvent(&video);
 
     var records = try readTestToolRecords(&control, 3, 7);
@@ -23260,30 +23251,32 @@ test "generated media receipts take their own slots after many ordinary records"
     try std.testing.expectEqual(@as(usize, 100), ordinary);
     try std.testing.expect(control.testTask(3).?.durable.runs[0].?.event_projection_failure == null);
 
-    // Every receipt keeps its reading anchor in the task page.
+    // Every output keeps its place in the task page.
     const view_storage = try std.testing.allocator.alloc(u8, 512 * 1024);
     defer std.testing.allocator.free(view_storage);
     const view = try control.writeViewFixture(view_storage, .{ .task_id = 3 });
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
     defer parsed.deinit();
     const run = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object;
-    const media = run.get("fileReferences").?.object.get("media").?.array.items;
-    try std.testing.expectEqual(@as(usize, 4), media.len);
+    const outputs = run.get("outputs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), outputs.len);
     var videos: usize = 0;
-    for (media) |reference| {
-        try std.testing.expect(reference.object.get("presentationAnchor").? != .null);
-        if (reference.object.get("generatedVideo") != null) videos += 1;
+    for (outputs) |output| {
+        try std.testing.expect(output.object.get("anchor").? != .null);
+        if (std.mem.eql(u8, output.object.get("kind").?.string, "video")) videos += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), videos);
 }
 
-fn applyTestGeneratedMedia(control: *Runtime, name: []const u8, media: task_test_state.GeneratedMedia) !void {
-    const encoded = try std.fmt.allocPrint(std.testing.allocator, "{{\"tool_result\":{{\"id\":\"{s}\",\"name\":\"{s}\",\"input\":\"{{}}\",\"content\":\"{{}}\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{ name, if (media == .image) "GenerateImage" else "GenerateVideo" });
+/// A Host generation tool's result carrying the receipt of what it saved.
+fn applyTestGeneratedMedia(control: *Runtime, id: u8, name: []const u8, kind: lifecycle.OutputKind) !void {
+    const encoded = try std.fmt.allocPrint(std.testing.allocator, "{{\"tool_result\":{{\"id\":\"{s}\",\"name\":\"{s}\",\"input\":\"{{}}\",\"content\":\"{{}}\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{ name, if (kind == .image) "GenerateImage" else "GenerateVideo" });
     defer std.testing.allocator.free(encoded);
     var envelope = try testEnvelope(3, 7, encoded);
     defer envelope.deinit();
-    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ if (media == .image) "generated-images" else "generated-videos", name });
-    if (media == .image) envelope.generated_image_path = path else envelope.generated_video_path = path;
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ if (kind == .image) "generated-images" else "generated-videos", name });
+    defer std.testing.allocator.free(path);
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(id, path, 3, kind)});
     try control.applyEvent(&envelope);
 }
 
@@ -23302,62 +23295,64 @@ fn testConversationOutputs(parsed: *const std.json.Parsed(std.json.Value)) []std
     return parsed.value.object.get("taskPage").?.object.get("task").?.object.get("conversationOutputs").?.array.items;
 }
 
-test "generated media are conversation outputs of their Run until a delivery of the path stands for them" {
+test "every output of a Run is one conversation output per path, whatever made it" {
     var control = try testRuntime();
     defer control.deinit();
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
     harness.bind(&control);
-    try applyTestGeneratedMedia(&control, "one.jpg", .image);
-    try applyTestGeneratedMedia(&control, "two.png", .image);
-    try applyTestGeneratedMedia(&control, "clip.mp4", .video);
+    try applyTestGeneratedMedia(&control, 1, "one.jpg", .image);
+    try applyTestGeneratedMedia(&control, 2, "two.png", .image);
+    try applyTestGeneratedMedia(&control, 3, "clip.mp4", .video);
 
     {
         var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
         defer parsed.deinit();
         const outputs = testConversationOutputs(&parsed);
         try std.testing.expectEqual(@as(usize, 3), outputs.len);
-        for (outputs, [_][]const u8{ "generated-images/one.jpg", "generated-images/two.png", "generated-videos/clip.mp4" }, [_][]const u8{ "image", "image", "video" }) |output, path, media| {
+        for (outputs, [_][]const u8{ "generated-images/one.jpg", "generated-images/two.png", "generated-videos/clip.mp4" }, [_][]const u8{ "image", "image", "video" }) |output, path, kind| {
             const fields = output.object;
-            try std.testing.expectEqual(@as(usize, if (fields.get("open") != null) 6 else 5), fields.count());
-            try std.testing.expectEqualStrings(media, fields.get("generated").?.string);
+            try std.testing.expectEqual(@as(usize, if (fields.get("open") != null) 8 else 7), fields.count());
+            try std.testing.expectEqualStrings(kind, fields.get("kind").?.string);
             try std.testing.expectEqualStrings("7", fields.get("runId").?.string);
             try std.testing.expectEqualStrings(path, fields.get("displayPath").?.string);
+            try std.testing.expectEqualStrings("3", fields.get("sizeBytes").?.string);
+            try std.testing.expect(fields.get("anchor").? == .object);
             try std.testing.expect(!fields.get("redacted").?.bool);
-            try std.testing.expect(fields.get("id") == null and fields.get("sizeBytes") == null);
+            // Nothing says how it became an output.
+            try std.testing.expect(fields.get("generated") == null and fields.get("fileReferenceId") == null);
         }
-        // `open` is the Host's one answer, as for a delivery.
+        // `open` is the Host's one answer, whatever made the output.
         try std.testing.expectEqualStrings("default_app", outputs[0].object.get("open").?.string);
         try std.testing.expect(outputs[1].object.get("open") == null);
-        const reference_id = outputs[0].object.get("fileReferenceId").?.string;
-        // The entry names the Run's own reference, which the Host resolves
-        // whether or not the Renderer holds that Run.
+        // The entry is an output identity the Host resolves whether or not
+        // the Renderer holds that Run.
         var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = try control.resolveFileTarget(.{ .reference = .{ .task_id = 3, .run_id = 7, .id = reference_id } }, &scratch);
+        const location = try control.resolveFileTarget(testOutput(@splat(1)), &scratch);
         try std.testing.expectEqualStrings("generated-images/one.jpg", location.relative);
+        try std.testing.expectEqual(@as(u64, 3), location.delivered.?.size_bytes);
     }
 
-    // A delivery of the same path stands for it: one entry, the delivery's.
+    // Presenting the same path in the same Run updates its one record in place.
     try recordTestOutput(&control, @splat(4), "generated-images/two.png");
     {
         var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
         defer parsed.deinit();
         const outputs = testConversationOutputs(&parsed);
         try std.testing.expectEqual(@as(usize, 3), outputs.len);
-        try std.testing.expectEqualStrings("generated-images/one.jpg", outputs[0].object.get("displayPath").?.string);
-        try std.testing.expectEqualStrings("generated-videos/clip.mp4", outputs[1].object.get("displayPath").?.string);
-        try std.testing.expectEqualStrings("04040404040404040404040404040404", outputs[2].object.get("id").?.string);
-        try std.testing.expectEqualStrings("generated-images/two.png", outputs[2].object.get("displayPath").?.string);
+        try std.testing.expectEqualStrings("02020202020202020202020202020202", outputs[1].object.get("id").?.string);
+        try std.testing.expectEqualStrings("generated-images/two.png", outputs[1].object.get("displayPath").?.string);
+        try std.testing.expectEqualStrings("42", outputs[1].object.get("sizeBytes").?.string);
     }
 
     // A path that turns out to hold a credential is listed with nothing to act on.
-    try applyTestGeneratedMedia(&control, "SECRET-KEY.jpg", .image);
+    try applyTestGeneratedMedia(&control, 5, "SECRET-KEY.jpg", .image);
     control.learnProjectionCredential("SECRET-KEY");
     {
         var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
         defer parsed.deinit();
         const outputs = testConversationOutputs(&parsed);
         try std.testing.expectEqual(@as(usize, 4), outputs.len);
-        const hidden = outputs[2].object;
+        const hidden = outputs[3].object;
         try std.testing.expect(hidden.get("redacted").?.bool);
         try std.testing.expectEqualStrings("", hidden.get("displayPath").?.string);
         try std.testing.expect(hidden.get("open") == null);
@@ -26260,60 +26255,73 @@ test "Product view partial encoded cache fill is discarded on cancellation inval
     }
 }
 
-test "Outputs require trusted delivery sideband and reject conflicting or excessive receipts" {
+test "Outputs come only from receipts on a file tool's successful result, one record per path" {
     var control = try testRuntime();
     defer control.deinit();
-    const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}";
+    const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}";
     var envelope = try testEnvelope(3, 7, encoded);
     defer envelope.deinit();
     try control.applyEvent(&envelope);
     const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-    try std.testing.expect(run.outputs[0] == null);
+    try std.testing.expectEqual(@as(usize, 0), run.outputs.items.len);
     const baseline_bytes = control.projection_bytes;
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "成果/final.docx", 42, @splat(2));
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(1, "成果/final.docx", 42, .file)});
     try control.applyEvent(&envelope);
-    try std.testing.expectEqualStrings("成果/final.docx", run.outputs[0].?.locator);
-    try std.testing.expectEqual(@as(u64, 42), run.outputs[0].?.size_bytes);
+    try std.testing.expectEqualStrings("成果/final.docx", run.outputs.items[0].locator);
+    try std.testing.expectEqual(@as(u64, 42), run.outputs.items[0].digest.?.size_bytes);
+    try std.testing.expectEqual(lifecycle.OutputKind.file, run.outputs.items[0].kind.?);
+    try std.testing.expect(run.outputs.items[0].anchor != null);
+    // The path is projected text, inside the bounded projection.
     const admitted_bytes = control.projection_bytes;
-    try std.testing.expectEqual(baseline_bytes, admitted_bytes);
+    try std.testing.expect(admitted_bytes > baseline_bytes);
+    // The same receipt again names no new showing.
     try control.applyEvent(&envelope);
     try std.testing.expectEqual(admitted_bytes, control.projection_bytes);
-    try std.testing.expect(run.outputs[1] == null);
-    envelope.delivered_file.?.size_bytes += 1;
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    // One identity never names two facts, and an invalid receipt is refused.
+    envelope.output_receipts[0].size_bytes += 1;
     try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&envelope));
-    envelope.delivered_file.?.size_bytes -= 1;
-    envelope.delivered_file.?.path_len = 513;
+    envelope.output_receipts[0].size_bytes -= 1;
+    envelope.output_receipts[0].path_len = 513;
     try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&envelope));
-    for (1..lifecycle.max_file_deliveries_per_run) |index| {
-        envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(@intCast(index + 1)), "next.xlsx", index, @splat(3));
-        try control.applyEvent(&envelope);
-    }
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(99), "overflow.pptx", 1, @splat(4));
-    try std.testing.expectError(error.ToolCapacity, control.applyEvent(&envelope));
+    // The path shown again in the Run updates its one record in place.
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(2, "成果/final.docx", 50, .file)});
+    try control.applyEvent(&envelope);
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(1))), &run.outputs.items[0].id);
+    try std.testing.expectEqual(@as(u64, 50), run.outputs.items[0].digest.?.size_bytes);
+    // Receipts ride only on a file tool's successful result.
     var wrong_tool = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"read-1\",\"name\":\"Read\",\"input\":\"{}\",\"content\":\"file\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer wrong_tool.deinit();
-    wrong_tool.delivered_file = envelope.delivered_file;
+    try attachTestReceipts(&wrong_tool, &.{try testOutputReceipt(3, "other.docx", 1, .file)});
     try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&wrong_tool));
+    var failed = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-2\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"missing\",\"is_error\":true,\"elapsed_ms\":1}}");
+    defer failed.deinit();
+    try attachTestReceipts(&failed, &.{try testOutputReceipt(4, "other.docx", 1, .file)});
+    try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&failed));
 }
 
-test "terminal receipt tail is adopted before completion and deduplicates queued delivery" {
+test "terminal receipt tail is adopted at the end of the reply before completion" {
     var control = try testRuntime();
     defer control.deinit();
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
-    const receipt = try lifecycle.FileDeliveryReceipt.init(@splat(7), "outputs/tail.docx", 17, @splat(8));
-    var queued = try testEnvelope(task.runtime.routeId(), run.id, "{\"tool_result\":{\"id\":\"queued-delivery\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
+    const receipt = try testOutputReceipt(7, "outputs/tail.docx", 17, .file);
+    var queued = try testEnvelope(task.runtime.routeId(), run.id, "{\"tool_result\":{\"id\":\"queued-delivery\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
     defer queued.deinit();
-    queued.delivered_file = receipt;
+    try attachTestReceipts(&queued, &.{receipt});
     try control.applyEvent(&queued);
     try std.testing.expect(run.execution != null);
-    run.execution.?.terminal_receipts.delivered_files[0] = receipt;
-    run.execution.?.terminal_receipts.generated_images[0] = .{
-        .tool_route_digest = lifecycle.toolRouteDigest("tail-generated"),
-        .receipt = try lifecycle.ImageGenerationReceipt.init("generated-images/tail.png", 32, .png),
-    };
+    const execution = run.execution.?;
+    // The queued receipt again, and an image whose event never came.
+    try execution.terminal_receipts.unsent.appendSlice(execution.allocator, &.{ receipt, try testOutputReceipt(8, "generated-images/tail.png", 32, .image) });
+    // The document as the worker read it again once the Run ended.
+    var refreshed = receipt;
+    refreshed.size_bytes = 19;
+    refreshed.sha256 = @splat(9);
+    try execution.terminal_receipts.shown.append(execution.allocator, refreshed);
+    const placed = run.outputs.items[0].anchor.?;
     _ = task_test_state.recordEventProjectionFailure(run);
-    control.limits.max_projection_bytes = control.projection_bytes;
     try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
     control.markTerminalRunsBeforeEventDrain();
     try std.testing.expect(!task_test_state.finalizeMarkedTerminalRunAfterEventDrain(task, run, null, null));
@@ -26322,19 +26330,25 @@ test "terminal receipt tail is adopted before completion and deduplicates queued
     try std.testing.expect(run.execution.?.terminal_receipts.isEmpty());
     try std.testing.expect(run.event_stream_finalized);
     try std.testing.expectEqual(.completed, productTerminalFacts(run).?.outcome);
-    try std.testing.expectEqualStrings(receipt.pathView(), run.outputs[0].?.locator);
-    try std.testing.expect(run.outputs[1] == null);
-    const image_tool = for (run.tools) |entry| {
-        if (entry) |tool| if (tool.receipt_metadata) break tool;
-    } else return error.MissingGeneratedImage;
-    try std.testing.expectEqualStrings("generated-images/tail.png", image_tool.file_refs.?[0].?.locator);
+    try std.testing.expectEqual(@as(usize, 2), run.outputs.items.len);
+    try std.testing.expectEqualStrings(receipt.pathView(), run.outputs.items[0].locator);
+    // It holds what the file was when the turn ended, where it was shown.
+    try std.testing.expectEqual(@as(u64, 19), run.outputs.items[0].digest.?.size_bytes);
+    try std.testing.expectEqualSlices(u8, &refreshed.sha256, &run.outputs.items[0].digest.?.sha256);
+    try std.testing.expectEqual(placed, run.outputs.items[0].anchor.?);
+    const tail = run.outputs.items[1];
+    try std.testing.expectEqualStrings("generated-images/tail.png", tail.locator);
+    try std.testing.expectEqual(lifecycle.OutputKind.image, tail.kind.?);
+    // At the end of the reply: after every part, after every other place.
+    try std.testing.expectEqual(run.outputPartCount(), tail.anchor.?.after_output_count);
+    try std.testing.expect(tail.anchor.?.presentation_order > run.outputs.items[0].anchor.?.presentation_order);
     const order = task.durable.next_presentation_order;
     finalizeTestTerminalDrain(&control);
     try std.testing.expectEqual(order, task.durable.next_presentation_order);
     try std.testing.expect(control.projection_bytes <= control.limits.max_projection_bytes);
 }
 
-test "trusted delivery and image metadata survive full display capacity beside every record" {
+test "an output keeps its receipt when the Tool record's optional details hit the display capacity" {
     for ([_]bool{ false, true }) |generated| {
         var storage: [256 * 1024]u8 = undefined;
         var history = TestTaskPersistence{ .storage = &storage };
@@ -26357,33 +26371,18 @@ test "trusted delivery and image metadata survive full display capacity beside e
         try std.testing.expect(control.encoded_views.get(key) != null);
         const commits = history.commits;
         const revision = control.revision;
-        control.limits.max_projection_bytes = control.projection_bytes;
+        // Room for the output's path, and nothing more.
+        const path = if (generated) "generated-images/kept.png" else "outputs/kept.docx";
+        control.limits.max_projection_bytes = control.projection_bytes + path.len;
         var result = try testEnvelope(task.runtime.routeId(), run.id, if (generated)
             "{\"tool_result\":{\"id\":\"image\",\"name\":\"GenerateImage\",\"input\":\"optional generation parameters exceed remaining display capacity\",\"content\":\"\",\"is_error\":false}}"
         else
-            "{\"tool_result\":{\"id\":\"delivery\",\"name\":\"DeliverFile\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
+            "{\"tool_result\":{\"id\":\"delivery\",\"name\":\"PresentFiles\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
         defer result.deinit();
-        if (generated) {
-            result.generated_image_path = try std.testing.allocator.dupe(u8, "generated-images/kept.png");
-            try control.applyEvent(&result);
-            const protected = for (run.tools) |entry| {
-                if (entry) |tool| if (tool.receipt_metadata) break tool;
-            } else return error.MissingGeneratedImage;
-            try std.testing.expectEqualStrings("generated-images/kept.png", protected.file_refs.?[0].?.locator);
-            try std.testing.expect(protected.file_refs.?[0].?.generated_image);
-            try std.testing.expectEqual(@as(usize, 0), protected.input.len);
-            try std.testing.expectEqual(.consumer_rejected, run.event_projection_failure.?);
-            // The receipt takes a slot of its own; no ordinary record leaves.
-            var kept: usize = 0;
-            for (run.tools) |entry| if (entry != null) {
-                kept += 1;
-            };
-            try std.testing.expectEqual(@as(usize, 3), kept);
-        } else {
-            result.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(3), "outputs/kept.docx", 12, @splat(4));
-            try control.applyEvent(&result);
-            try std.testing.expectEqualStrings("outputs/kept.docx", run.outputs[0].?.locator);
-        }
+        try attachTestReceipts(&result, &.{try testOutputReceipt(3, path, 12, if (generated) .image else .file)});
+        try control.applyEvent(&result);
+        try std.testing.expectEqualStrings(path, run.outputs.items[0].locator);
+        try std.testing.expectEqual(.consumer_rejected, run.event_projection_failure.?);
         try std.testing.expectEqual(commits + 1, history.commits);
         try std.testing.expectEqual(revision + 1, control.revision);
         try std.testing.expect(control.encoded_views.get(key) == null);
@@ -26392,18 +26391,8 @@ test "trusted delivery and image metadata survive full display capacity beside e
         var saved = try task_persistence.decode(std.testing.allocator, storage[0..history.len], testTaskPersistenceLimits());
         defer saved.deinit();
         const wire_run = saved.value.tasks[0].runs[0];
-        if (generated) {
-            const reference = found: {
-                for (wire_run.tools) |tool| if (tool.file_refs) |refs| {
-                    for (refs) |ref| if (ref.generated_image) break :found ref;
-                };
-                return error.MissingSavedGeneratedImage;
-            };
-            try std.testing.expectEqualStrings("generated-images/kept.png", reference.locator);
-        } else {
-            try std.testing.expectEqual(@as(usize, 1), wire_run.outputs.len);
-            try std.testing.expectEqualStrings("outputs/kept.docx", wire_run.outputs[0].locator);
-        }
+        try std.testing.expectEqual(@as(usize, 1), wire_run.outputs.len);
+        try std.testing.expectEqualStrings(path, wire_run.outputs[0].locator);
         try std.testing.expect(control.projection_bytes <= control.limits.max_projection_bytes);
     }
 }
@@ -26414,17 +26403,17 @@ test "Outputs persist through real history restore and sanitized locators lose f
     {
         var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
         defer control.deinit();
-        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
         defer envelope.deinit();
-        envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "成果/final.docx", 42, @splat(2));
+        try attachTestReceipts(&envelope, &.{try testOutputReceipt(1, "成果/final.docx", 42, .file)});
         try control.applyEvent(&envelope);
-        envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(3), "SECRET-KEY/final.xlsx", 100, @splat(4));
+        try attachTestReceipts(&envelope, &.{try testOutputReceipt(3, "SECRET-KEY/final.xlsx", 100, .file)});
         try control.applyEvent(&envelope);
         const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-        try std.testing.expect(run.outputs[1].?.redacted);
+        try std.testing.expect(run.outputs.items[1].redacted);
         var image = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"image-receipt\",\"name\":\"GenerateImage\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
         defer image.deinit();
-        image.generated_image_path = try std.testing.allocator.dupe(u8, "generated-images/restored.png");
+        try attachTestReceipts(&image, &.{try testOutputReceipt(5, "generated-images/restored.png", 7, .image)});
         try control.applyEvent(&image);
         try TestSupport.commitTaskHistory(&control);
         try std.testing.expect(history.len > 0);
@@ -26438,16 +26427,20 @@ test "Outputs persist through real history restore and sanitized locators lose f
     });
     defer restored.deinit();
     const run = &restored.testTask(3).?.durable.runs[0].?;
-    try std.testing.expectEqualStrings("成果/final.docx", run.outputs[0].?.locator);
-    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(2))), &run.outputs[0].?.sha256);
-    try std.testing.expect(run.outputs[1].?.redacted);
-    try std.testing.expectEqualStrings("", run.outputs[1].?.locator);
-    try std.testing.expect(run.outputs[2] == null);
-    const image = for (run.tools) |entry| {
-        if (entry) |tool| if (tool.receipt_metadata) break tool;
-    } else return error.MissingGeneratedImage;
-    try std.testing.expect(image.file_refs.?[0].?.generated_image);
-    try std.testing.expectEqualStrings("generated-images/restored.png", image.file_refs.?[0].?.locator);
+    try std.testing.expectEqual(@as(usize, 3), run.outputs.items.len);
+    try std.testing.expectEqualStrings("成果/final.docx", run.outputs.items[0].locator);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(1))), &run.outputs.items[0].digest.?.sha256);
+    try std.testing.expect(run.outputs.items[1].redacted);
+    try std.testing.expectEqualStrings("", run.outputs.items[1].locator);
+    const image = run.outputs.items[2];
+    try std.testing.expectEqualStrings("generated-images/restored.png", image.locator);
+    try std.testing.expectEqual(lifecycle.OutputKind.image, image.kind.?);
+    try std.testing.expect(image.anchor != null);
+    // The generation Tool keeps an ordinary reference to what it saved.
+    const tool = for (run.tools) |entry| {
+        if (entry) |value| if (std.mem.eql(u8, value.name, "GenerateImage")) break value;
+    } else return error.MissingGenerationTool;
+    try std.testing.expectEqualStrings("generated-images/restored.png", tool.file_refs.?[0].?.locator);
 }
 
 test "late credential discovery revokes Output locators in current and durable projections" {
@@ -26455,34 +26448,34 @@ test "late credential discovery revokes Output locators in current and durable p
     var history = TestTaskPersistence{ .storage = &storage };
     var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
     defer control.deinit();
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "late-secret/report.docx", 42, @splat(2));
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(1, "late-secret/report.docx", 42, .file)});
     try control.applyEvent(&envelope);
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
-    try std.testing.expect(!run.outputs[0].?.redacted);
+    try std.testing.expect(!run.outputs.items[0].redacted);
     _ = control.redactAllProductProjectionsNoFail("late-secret");
-    try std.testing.expect(run.outputs[0].?.redacted);
+    try std.testing.expect(run.outputs.items[0].redacted);
     try TestSupport.commitTaskHistory(&control);
     var decoded = try task_persistence.decode(std.testing.allocator, storage[0..history.len], testTaskPersistenceLimits());
     defer decoded.deinit();
     try std.testing.expectEqualStrings("", decoded.value.tasks[0].runs[0].outputs[0].locator);
 }
 
-test "delivered Output projection matches the strict Renderer fixture without exposing file authority" {
+test "Output projection matches the strict Renderer fixture without exposing file authority" {
     var control = try testRuntime();
     defer control.deinit();
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
     harness.bind(&control);
-    var expected = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, contract_fixture.delivered_output, .{});
+    var expected = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, contract_fixture.run_output, .{});
     defer expected.deinit();
     const row = expected.value.object;
     var id: [16]u8 = undefined;
     _ = try std.fmt.hexToBytes(&id, row.get("id").?.string);
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(id, row.get("displayPath").?.string, 42, @splat(2));
+    try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(id, row.get("displayPath").?.string, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
     try control.applyEvent(&envelope);
     var storage: [96 * 1024]u8 = undefined;
     const raw = try control.writeViewFixture(&storage, .{ .task_id = 3 });
@@ -26491,12 +26484,12 @@ test "delivered Output projection matches the strict Renderer fixture without ex
     const output = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("outputs").?.array.items[0];
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, output, .{});
     defer std.testing.allocator.free(encoded);
-    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.delivered_output, " \r\n\t"), encoded);
-    try std.testing.expectEqual(@as(usize, 5), output.object.count());
+    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.run_output, " \r\n\t"), encoded);
+    try std.testing.expectEqual(@as(usize, 7), output.object.count());
     try std.testing.expect(output.object.get("locator") == null);
     try std.testing.expect(output.object.get("sha256") == null);
     // Even an inconsistent stale flag must not expose a newly known credential.
-    const record = &control.testTaskSlots()[0].?.durable.runs[0].?.outputs[0].?;
+    const record = &control.testTaskSlots()[0].?.durable.runs[0].?.outputs.items[0];
     @memcpy(record.locator[0.."SECRET-KEY/".len], "SECRET-KEY/");
     try std.testing.expect(!record.redacted);
     const safe = try control.writeAggregateFixture(&storage);
@@ -26509,9 +26502,9 @@ test "delivered Output projection matches the strict Renderer fixture without ex
 }
 
 fn recordTestOutput(control: *Runtime, id: [16]u8, path: []const u8) !void {
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-authority\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-authority\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(id, path, 42, @splat(2));
+    try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(id, path, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
     try control.applyEvent(&envelope);
 }
 
@@ -26544,7 +26537,7 @@ test "Output file target requires an explicit receipt in the exact owning Task a
     try std.testing.expectError(error.UnknownFile, testFileInput(&control, testOutput(@splat(4))));
 
     const task = control.testTaskSlots()[0].?;
-    const record = &task.durable.runs[0].?.outputs[0].?;
+    const record = &task.durable.runs[0].?.outputs.items[0];
     try std.testing.expect(target.location.relative.ptr != record.locator.ptr);
     try std.testing.expect(target.location.root.ptr != task.durable.workspace_root.ptr);
     // The worker keeps stable input, while completion must reject changed facts.
@@ -26552,12 +26545,12 @@ test "Output file target requires an explicit receipt in the exact owning Task a
     try std.testing.expectEqualStrings("results/年度报告.docx", target.location.relative);
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
     record.locator[0] = 'r';
-    record.sha256[0] ^= 1;
+    record.digest.?.sha256[0] ^= 1;
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
-    record.sha256[0] ^= 1;
-    record.size_bytes += 1;
+    record.digest.?.sha256[0] ^= 1;
+    record.digest.?.size_bytes += 1;
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
-    record.size_bytes -= 1;
+    record.digest.?.size_bytes -= 1;
     task.durable.workspace_epoch += 1;
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
     task.durable.workspace_epoch -= 1;
@@ -26571,7 +26564,7 @@ test "Output file target rechecks revocation deletion redaction and security bef
     var target = try testFileInput(&control, testOutput(@splat(3)));
     defer target.deinit();
     const task = control.testTaskSlots()[0].?;
-    const record = &task.durable.runs[0].?.outputs[0].?;
+    const record = &task.durable.runs[0].?.outputs.items[0];
     product_workspace.testing.setAuthorization(&control.workspace, 1, .removing);
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
     try std.testing.expectError(error.RestrictedFile, testFileInput(&control, testOutput(@splat(3))));
@@ -26627,7 +26620,7 @@ const FileActionHarness = struct {
     main_thread_id: std.Thread.Id,
     workspace_id: u64 = 1,
     relative: []const u8 = "results/年度报告.docx",
-    outcome: lifecycle.FileDeliveryInspection = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2) } },
+    outcome: lifecycle.FileDeliveryInspection = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } },
     locate_error: ?anyerror = null,
     entered: std.atomic.Value(bool) = .init(false),
     blocked: std.atomic.Value(bool) = .init(false),
@@ -26771,9 +26764,9 @@ test "Output check worker distinguishes current bytes from changed or unavailabl
     harness.bind(&control);
     const Case = struct { outcome: lifecycle.FileDeliveryInspection, expected: FileActionState };
     const cases = [_]Case{
-        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2) } }, .expected = .ready },
-        .{ .outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(2) } }, .expected = .changed },
-        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(4) } }, .expected = .changed },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } }, .expected = .ready },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } }, .expected = .changed },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(4), .kind = .file, .modified_ns = 0 } }, .expected = .changed },
         .{ .outcome = .{ .failed = .missing }, .expected = .missing },
         .{ .outcome = .{ .failed = .restricted }, .expected = .restricted },
         .{ .outcome = .{ .failed = .too_large }, .expected = .too_large },
@@ -26789,7 +26782,7 @@ test "Output check worker distinguishes current bytes from changed or unavailabl
     }
     try std.testing.expectEqual(cases.len, harness.inspections.load(.acquire));
     // Only `check` compares with the delivery, and only it reads the content.
-    harness.outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(4) } };
+    harness.outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(4), .kind = .file, .modified_ns = 0 } };
     try std.testing.expect(control.beginFileAction(cases.len + 1, testOutput(@splat(3)), .check_current) == .queued);
     try harness.drainAll(&control);
     try std.testing.expectEqual(FileActionState.ready, harness.results[cases.len].?.state);
@@ -26802,7 +26795,7 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
             if (!std.mem.eql(u8, path, "results/年度报告.docx")) return error.InvalidOutputPath;
         }
     };
-    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .outcome = .{ .verified = .{ .size_bytes = 51, .sha256 = @splat(9) } } };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .outcome = .{ .verified = .{ .size_bytes = 51, .sha256 = @splat(9), .kind = .file, .modified_ns = 0 } } };
     var storage: [256 * 1024]u8 = undefined;
     var history = TestTaskPersistence{ .storage = &storage };
     var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
@@ -26825,16 +26818,19 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
         try harness.drainAll(&control);
         try std.testing.expectEqual(FileActionState.registered, harness.results[index].?.state);
     }
-    try std.testing.expect(run.outputs[0] != null and run.outputs[1] == null);
-    const id = run.outputs[0].?.id;
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    const id = run.outputs.items[0].id;
+    // The user's addition takes the kind the check read and the end of the reply.
+    try std.testing.expectEqual(lifecycle.OutputKind.file, run.outputs.items[0].kind.?);
+    try std.testing.expectEqual(run.outputPartCount(), run.outputs.items[0].anchor.?.after_output_count);
     var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
         .task_persistence = history.capability(storage[0..history.len]),
     });
     defer restored.deinit();
     const output = restored.task_runtime.outputFileReference(3, 7, id).?;
     try std.testing.expectEqualStrings("results/年度报告.docx", output.locator);
-    try std.testing.expectEqual(@as(u64, 51), output.size_bytes);
-    try std.testing.expectEqual(@as([32]u8, @splat(9)), output.sha256);
+    try std.testing.expectEqual(@as(u64, 51), output.size_bytes.?);
+    try std.testing.expectEqual(@as([32]u8, @splat(9)), output.sha256.?);
 }
 
 test "Output check cancellation bounds active and queued work without retaining effects" {
@@ -27013,9 +27009,9 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     };
     for (delivered, 1..) |entry, index| {
         var buffer: [256]u8 = undefined;
-        var envelope = try testEnvelope(3, 7, try std.fmt.bufPrint(&buffer, "{{\"tool_result\":{{\"id\":\"deliver-{d}\",\"name\":\"DeliverFile\",\"input\":\"{{}}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{index}));
+        var envelope = try testEnvelope(3, 7, try std.fmt.bufPrint(&buffer, "{{\"tool_result\":{{\"id\":\"deliver-{d}\",\"name\":\"PresentFiles\",\"input\":\"{{}}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{index}));
         defer envelope.deinit();
-        envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(@intCast(index)), entry.path, 42, @splat(2));
+        try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(@splat(@intCast(index)), entry.path, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
         try control.applyEvent(&envelope);
     }
     const task = control.testTaskSlots()[0].?;
@@ -27052,7 +27048,7 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     task.durable.workspace_epoch += 1;
     inline for (.{ .run, .conversation }) |list| for (try Projected.opens(&control, list)) |open| try std.testing.expect(open == null);
     task.durable.workspace_epoch -= 1;
-    const record = &task.durable.runs[0].?.outputs[0].?;
+    const record = &task.durable.runs[0].?.outputs.items[0];
     record.redacted = true;
     try std.testing.expect((try Projected.opens(&control, .run))[0] == null);
     try std.testing.expect((try Projected.opens(&control, .run))[1] != null);

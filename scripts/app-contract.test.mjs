@@ -5259,7 +5259,7 @@ test("disabled MCP management rejects a nonbaseline redaction state", () => {
   );
 });
 
-test("presentation anchors are strict and lossless for both messages and generated images", () => {
+test("presentation anchors are strict and lossless for both messages and outputs", () => {
   const value = clone(fixture);
   const run = value.tasks[0].runs[0];
   run.submission = {
@@ -5269,61 +5269,122 @@ test("presentation anchors are strict and lossless for both messages and generat
     afterOutputCount: 1,
     presentationOrder: "18446744073709551614",
   };
-  const tool = {
-    afterOutputCount: null,
-    id: "tool-1",
-    order: "1",
-    name: "Read",
-    bash: null,
-    presentation: null,
-    errorDetail: null,
-    input: "{}",
-    progress: "",
-    content: "ok",
-    state: "completed",
-    isError: false,
-    elapsedMs: "1",
-    inputTruncated: false,
-    progressTruncated: false,
-    contentTruncated: false,
-    redacted: false,
-  };
-  tool.fileRefs = [
+  run.outputs = [
     {
-      id: "image",
-      title: "",
+      id: "0a".repeat(16),
       displayPath: "image.png",
-      generatedImage: true,
-      presentationAnchor: {
+      kind: "image",
+      anchor: {
         afterOutputCount: 1,
         presentationOrder: "18446744073709551613",
       },
+      sizeBytes: "3",
+      redacted: false,
     },
   ];
-  run.tools = [tool];
   assert.deepEqual(decodeAppSnapshot(value), value);
-  const video = clone(value);
-  const videoReference = video.tasks[0].runs[0].tools[0].fileRefs[0];
-  delete videoReference.generatedImage;
-  videoReference.generatedVideo = true;
-  videoReference.displayPath = "generated-videos/clip.mp4";
-  assert.deepEqual(decodeAppSnapshot(video), video);
-  const conflicting = clone(video);
-  conflicting.tasks[0].runs[0].tools[0].fileRefs[0].generatedImage = true;
-  assert.throws(() => decodeAppSnapshot(conflicting), /generated media/);
-  videoReference.presentationAnchor = null;
-  assert.throws(() => decodeAppSnapshot(video), /generated media/);
   for (const order of ["0", "18446744073709551616", 1, "01"]) {
     const candidate = clone(value);
-    candidate.tasks[0].runs[0].tools[0].fileRefs[0].presentationAnchor.presentationOrder =
-      order;
+    candidate.tasks[0].runs[0].outputs[0].anchor.presentationOrder = order;
     assert.throws(() => decodeAppSnapshot(candidate));
   }
   const missing = clone(value);
   delete missing.tasks[0].runs[0].submission.presentationOrder;
   assert.throws(() => decodeAppSnapshot(missing), /presentationOrder/);
-  delete value.tasks[0].runs[0].tools[0].fileRefs[0].presentationAnchor;
-  assert.throws(() => decodeAppSnapshot(value), /presentationAnchor/);
+  // An output always says whether it has a place.
+  const unplaced = clone(value);
+  delete unplaced.tasks[0].runs[0].outputs[0].anchor;
+  assert.throws(() => decodeAppSnapshot(unplaced));
+});
+
+test("an output is read by its kind and place, never by how it was made", () => {
+  const value = clone(fixture);
+  const run = value.tasks[0].runs[0];
+  const row = (values) => ({
+    id: "0a".repeat(16),
+    displayPath: "results/clip.mp4",
+    kind: "video",
+    anchor: null,
+    sizeBytes: "3",
+    redacted: false,
+    ...values,
+  });
+  for (const output of [
+    row({}),
+    // From older history: a delivery with no kind or place, and media
+    // generated before outputs were read, with no bytes.
+    row({ kind: null }),
+    row({ sizeBytes: null }),
+  ]) {
+    run.outputs = [output];
+    assert.deepEqual(decodeAppSnapshot(value).tasks[0].runs[0].outputs, [
+      output,
+    ]);
+  }
+  for (const output of [
+    row({ kind: null, sizeBytes: null }),
+    row({ kind: "file", sizeBytes: null }),
+    row({ kind: "document" }),
+    row({ generated: "video" }),
+    row({ fileReferenceId: "file-3-5-2-1" }),
+  ]) {
+    run.outputs = [output];
+    assert.throws(() => decodeAppSnapshot(value), JSON.stringify(output));
+  }
+  // A reference is only a reference.
+  run.outputs = [];
+  run.tools = [];
+  const reference = clone(value);
+  reference.tasks[0].runs[0].tools = [
+    {
+      afterOutputCount: null,
+      id: "tool-1",
+      order: "1",
+      name: "GenerateImage",
+      bash: null,
+      presentation: null,
+      errorDetail: null,
+      input: "{}",
+      progress: "",
+      content: "ok",
+      state: "completed",
+      isError: false,
+      elapsedMs: "1",
+      inputTruncated: false,
+      progressTruncated: false,
+      contentTruncated: false,
+      redacted: false,
+      fileRefs: [
+        {
+          id: "image",
+          title: "",
+          displayPath: "image.png",
+          generatedImage: true,
+        },
+      ],
+    },
+  ];
+  assert.throws(() => decodeAppSnapshot(reference));
+});
+
+// Outputs are shown by kind and place alone: no output contract carries how
+// a file became one.
+test("no output contract names how an output was made", () => {
+  const source = readFileSync(
+    new URL("../frontend/src/contracts/contracts.ts", import.meta.url),
+    "utf8",
+  );
+  for (const name of [
+    "OutputView",
+    "ConversationOutputView",
+    "FileReferenceView",
+    "RunFileReferences",
+  ]) {
+    const start = source.indexOf(`export type ${name} =`);
+    assert.notEqual(start, -1, name);
+    const end = source.indexOf("\nexport ", start + 1);
+    assert.doesNotMatch(source.slice(start, end), /generated/i, name);
+  }
 });
 
 test("handoff history keeps model advice separate from user and cancellation attribution", () => {
