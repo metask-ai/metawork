@@ -1136,6 +1136,77 @@ summary::-webkit-details-marker {
   color: var(--ui-content-error);
 }
 
+.settings-memory-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--settings-ink);
+}
+
+.settings-memory-scope {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.settings-memory-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-memory-entry {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+}
+
+.settings-memory-entry-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-memory-description {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--settings-ink);
+  overflow-wrap: anywhere;
+}
+
+.settings-memory-meta {
+  font-size: var(--text-label);
+}
+
+.settings-memory-file {
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  overflow-wrap: anywhere;
+}
+
+.settings-memory-text {
+  margin: 0;
+  color: var(--settings-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.settings-memory-editor {
+  display: grid;
+  gap: 8px;
+}
+
+.settings-memory-editor label {
+  display: grid;
+  gap: 4px;
+}
+
 .settings-row p.settings-automatic-root-health,
 .settings-row p.settings-automatic-root-error {
   color: var(--ui-content-warning);

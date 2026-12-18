@@ -3,7 +3,7 @@ const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
 pub const Origin = enum { internal, external_service, environment, user, unknown };
-pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox, settings, drafts };
+pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox, settings, drafts, memory };
 pub const Process = enum { ui, execution, renderer, launch };
 pub const Session = [16]u8;
 pub const max_line = 4096;
@@ -90,6 +90,7 @@ pub const Event = enum {
     @"task.rewind_position_rejected",
     @"task.instructions_update_failed",
     @"instructions.operation_failed",
+    @"memory.operation_failed",
     @"task.reasoning_effort_update_failed",
     @"task.event_rejection",
     @"control.late_terminal_event",

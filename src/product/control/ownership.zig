@@ -119,6 +119,7 @@ const control_fields = [_]Field{
     .{ .name = "file_readers", .type_name = "?file_readers.Effects", .category = .component },
     .{ .name = "data_root_relocations", .type_name = "file_readers.Relocations", .category = .cross_aggregate },
     .{ .name = "office_cursor_secret", .type_name = "[32]u8", .category = .component },
+    .{ .name = "memory_store", .type_name = "?memory.store.Store", .category = .facade },
     .{ .name = "completion_factory", .type_name = "runtime.CompletionFactory", .category = .component },
     .{ .name = "image_run_preparation", .type_name = "?ports.ImageRunPreparation", .category = .component },
     .{ .name = "video_run_preparation", .type_name = "?ports.VideoRunPreparation", .category = .component },

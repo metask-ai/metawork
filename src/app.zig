@@ -87,6 +87,7 @@ const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
 const product_drafts = @import("metawork_product_drafts");
+const product_memory = @import("metawork_product_memory");
 const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
@@ -314,6 +315,8 @@ const App = struct {
     /// Control has read the history; set by run().
     drafts_files: ?fs_contract.Files = null,
     drafts_data_root: ?[]const u8 = null,
+    memory_files: ?fs_contract.Files = null,
+    memory_data_root: ?[]const u8 = null,
     drafts: ?drafts_coordinator.Coordinator = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
@@ -602,6 +605,7 @@ const App = struct {
         if (comptime legacy_credentials_enabled)
             self.dispatcher.?.setLegacyCredentialsHost(.{ .context = self, .run_fn = runLegacyCredentials });
         self.startDrafts(control_storage);
+        self.startMemory(control_storage);
 
         if (app_identity.artifact_kind != .automation) {
             const host = self.platform.dispatcherPlatform();
@@ -694,6 +698,20 @@ const App = struct {
             .write_fn = writeDraft,
             .import_legacy_fn = importLegacyDrafts,
         });
+    }
+
+    /// Hands Product Control the memory store's place in the data
+    /// directory, before Bridge ingress opens. Control reads it on the main
+    /// thread; an unusable directory leaves memory unavailable.
+    fn startMemory(self: *App, control: *product_control.Runtime) void {
+        const files = self.memory_files orelse return;
+        const data_root_path = self.memory_data_root orelse return;
+        const data_root = std.Io.Dir.openDirAbsolute(self.io, data_root_path, .{ .follow_symlinks = false }) catch |err| {
+            log.storageOpenFailed(self.control_configuration.log_sink, .memory, err);
+            return;
+        };
+        defer data_root.close(self.io);
+        control.openMemory(files, data_root);
     }
 
     fn draftsIdentity(context: *anyopaque) ?[32]u8 {
@@ -1838,6 +1856,8 @@ pub fn run(init: std.process.Init) !void {
     app.settings = &settings_state;
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
     app.drafts_data_root = paths_state.dataDir();
+    app.memory_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.memory));
+    app.memory_data_root = paths_state.dataDir();
     app.inbox_directory = paths_state.dataDir();
     app.component_data_root = paths_state.dataDir();
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
@@ -2387,7 +2407,7 @@ test "every Host store kept in the data directory is closed to built-in Write an
     // The SDK keeps its single-instance lock for a data-root scope in this
     // folder of the root (macOS and Linux).
     const sdk_instance_lock = native_sdk.app_dirs.app_data.layout.data;
-    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name, office_component.directory_name, sdk_instance_lock }) |name| {
+    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name, product_memory.store.directory_name, office_component.directory_name, sdk_instance_lock }) |name| {
         var found = false;
         for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
         try std.testing.expect(found);
