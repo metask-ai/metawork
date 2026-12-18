@@ -199,8 +199,9 @@ pub const Side = struct {
             },
             .open => |open_request| {
                 const selection = try self.selection.select_fn(self.selection.context, open_request.model);
-                // The product default: approvals are asked of the user, whom
-                // the evaluation answers by refusing.
+                // Manual approval, answered by refusing: nothing a model asks
+                // to run runs on this machine. (A new Task's default is the
+                // automatic review, whose reviewer model is not composed here.)
                 const permission: product_control.TaskPermissionRequest = .{ .interactive = .manual };
                 const task = switch (open_request.place) {
                     .project_p, .project_q => |place| project: {

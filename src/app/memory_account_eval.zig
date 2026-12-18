@@ -208,6 +208,9 @@ const Host = struct {
         control.setAccountUnauthorizedReport(self.coordinator.unauthorizedReport());
         self.coordinator.setCredentialRenewal(control.metaskCredentialRenewal());
         self.models.setUnauthorizedReport(self.coordinator.unauthorizedReport());
+        // The catalog request wakes this loop when it ends; without a way to
+        // wake, Models refuses to start it.
+        self.models.setProbeNotifier(.{ .context = self, .notify_fn = wake });
         self.models.start(self.run_root.models, self.models_vault.port());
         self.models_started = true;
         {
@@ -283,7 +286,12 @@ const Host = struct {
                 switch (evaluation.catalogStep(state, elapsed_s)) {
                     .wait => {},
                     .unavailable => {
-                        try line(self.init.io, .{ .kind = "memory_catalog_unavailable", .state = if (provider) |found| @tagName(found.catalog_state) else "absent" });
+                        try line(self.init.io, .{
+                            .kind = "memory_catalog_unavailable",
+                            .state = if (provider) |found| @tagName(found.catalog_state) else "absent",
+                            .error_code = if (provider) |found| @tagName(found.error_code) else null,
+                            .diagnostic = if (provider) |found| found.safe_diagnostic else null,
+                        });
                         self.quit(error.CatalogUnavailable);
                     },
                     .ready => self.beginEvaluation(provider.?) catch |failure| {
