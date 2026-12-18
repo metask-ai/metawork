@@ -346,8 +346,9 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 测试自定义模型失败、结果已落到模型上时，记一次 warn（`operation=test_model`，`stage=probe`）：探测的原因、服务商的 `http_status` 和拒绝类别 `category`、传输失败的阶段 `transport`、没能开始时 Host 的 `error`。密钥、地址、模型名被拒归为 `user`，限流和服务商故障归为 `external_service`，传输失败归为 `environment`。关闭时取消的探测和已过期的结果不记；界面仍只看到成功或失败。
   - 测试没能开始、原因是读不到密钥或请求配置不出来时，记 `stage=start`，原因是界面得到的 `test_unavailable`：凭据库读不了归为 `environment`，存的密钥不能用、配置不出来、内存不足归为 `internal`。Provider 或模型已不在、代次已变、Provider 已停用或密钥未就绪、凭据库里没有这把密钥，都是用户看得到的状态，不记。
 - Account 记 `account.operation_failed`，补两类没有用户尝试记录的失败：
-  - 系统打不开充值页：error，`operation=open_recharge`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
+  - 系统打不开充值页或账户页：error，`operation=open_recharge` 或 `open_account_page`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
   - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。
+  - 头像下载失败：warn，`operation=load_avatar`，字段同上；头像的地址、版本和字节都不记。404（头像已换）、取消和 401 不记。
 - 反馈暂存对话记录的一段失败时，暂存返回有类型的错误（键不对、偏移不对、会话过大、内存不足），由 `bridge.command_failed` 记录，`origin=internal`；会话过大是用户自己的内容，不记。
 - Task 的命令（运行、切换审批模式、切换模型、手动压缩、恢复会话）被拒、原因是真失败时，Product Control 记一次 `task.command_rejected`：`command`、界面得到的 `reason`、`error`、`origin`、`task_id`。
   - 记：运行的 `binding_unavailable`、`mcp_update_failed`、`capacity_reached`；审批模式的 `unavailable`、`revision_exhausted`、`review_exhausted`；切换模型的 `persistence_failed`、`capacity_reached`；压缩的 `capacity_reached` 和执行不可用造成的 `binding_unavailable`；恢复会话的 `capacity_reached`。

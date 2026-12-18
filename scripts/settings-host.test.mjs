@@ -148,6 +148,7 @@ const accountRequests = [
   "retryRefresh",
   "refreshSummary",
   "openRecharge",
+  "openAccountPage",
   "logout",
 ];
 

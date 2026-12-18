@@ -43,7 +43,7 @@ if (!HTMLElement.prototype.setPointerCapture)
 if (!HTMLElement.prototype.releasePointerCapture)
   HTMLElement.prototype.releasePointerCapture = () => undefined;
 
-const { act, cleanup, render, screen, waitFor, within } =
+const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 const { default: userEvent } = await import("@testing-library/user-event");
 
@@ -55,6 +55,18 @@ const vite = await createServer({
 });
 const { AccountIdentity } = await vite.ssrLoadModule(
   "/src/features/account/AccountIdentity.tsx",
+);
+const { AccountAvatar } = await vite.ssrLoadModule(
+  "/src/features/account/AccountAvatar.tsx",
+);
+const { HostProvider } = await vite.ssrLoadModule(
+  "/src/services/react/host.tsx",
+);
+const { AppConnection } = await vite.ssrLoadModule(
+  "/src/services/connection.ts",
+);
+const { AccountSettingsContent } = await vite.ssrLoadModule(
+  "/src/features/account/AccountSettingsContent.tsx",
 );
 const SettingsPage = await loadSettingsPage(vite);
 const { AboutSettingsContent } = await vite.ssrLoadModule(
@@ -1167,4 +1179,255 @@ test("the website and contact links hand off once per click and can retry a fail
     screen.queryByRole("dialog", { name: "Check for updates" }),
     null,
   );
+});
+
+/** The Host's side of the picture: each thumbnail request waits for a reply. */
+function avatarHost(ctx) {
+  // No connection is made: the test answers the requests itself.
+  ctx.mock.method(AppConnection.prototype, "start", () => Promise.resolve());
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const requests = [];
+  const thumbnail = ctx.mock.fn((target, options) => {
+    const reply = Promise.withResolvers();
+    requests.push({ target, options, reply });
+    return reply.promise;
+  });
+  return { client: { media: { thumbnail } }, requests };
+}
+
+/** A delivered picture, which a newer security epoch may revoke. */
+function deliveredAvatar(ctx, id) {
+  let valid = true;
+  const listeners = new Set();
+  const release = ctx.mock.fn();
+  return {
+    release,
+    revoke() {
+      valid = false;
+      for (const listener of listeners) listener();
+    },
+    result: {
+      state: "ready",
+      source: null,
+      release,
+      image: {
+        id,
+        width: 192,
+        height: 192,
+        original: null,
+        src: `data:image/webp;base64,${id}`,
+        valid: () => valid,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        beginDecode: async () => () => {},
+      },
+    },
+  };
+}
+
+function avatarView(overrides = {}) {
+  return {
+    ...snapshot.account,
+    ...account,
+    state: "authenticated",
+    accountId: "user-1",
+    avatarRevision: "3",
+    summary: { ...snapshot.account.summary, usageEligibility: "disabled" },
+    ...overrides,
+  };
+}
+
+function avatarTree(
+  host,
+  {
+    view = avatarView(),
+    generation = "1",
+    securityEpoch = "1",
+    onOpenAccountPage = () => {},
+  } = {},
+) {
+  return createElement(
+    HostProvider,
+    { client: host.client },
+    createElement(
+      AccountAvatar,
+      { account: view, generation, securityEpoch },
+      identityElement({}, view),
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale: "en-US",
+            setLocale() {},
+            t: (id, values) => translate("en-US", id, values),
+          },
+        },
+        createElement(AccountSettingsContent, {
+          account: view,
+          metaskStopTargets: 0,
+          disabled: false,
+          accountDisabled: false,
+          cancelDisabled: false,
+          onCancel() {},
+          onBeginLogin() {},
+          onRetryRefresh() {},
+          onRefreshAccountSummary() {},
+          onOpenRecharge() {},
+          onOpenAccountPage,
+          onLogout() {},
+        }),
+      ),
+    ),
+  );
+}
+
+const avatarSources = (container) =>
+  [...container.querySelectorAll(".account-avatar-image")].map((image) =>
+    image.getAttribute("src"),
+  );
+
+test("the pencil opens the Metask account page, and the Host's picture shows in Settings and the account entry", async (ctx) => {
+  const host = avatarHost(ctx);
+  const opened = ctx.mock.fn();
+  const { container, rerender } = render(
+    avatarTree(host, { onOpenAccountPage: opened }),
+  );
+  const edit = await screen.findByRole("button", {
+    name: "Change avatar on the Metask website",
+  });
+  // Nothing is picked or decoded here: the picture is the Host's.
+  assert.ok(
+    container.querySelector('input[type="file"]') === null,
+    "no file input is offered",
+  );
+  await waitFor(() => assert.equal(host.requests.length, 1));
+  assert.deepEqual(host.requests[0].target, {
+    kind: "accountAvatar",
+    revision: "3",
+  });
+  // Until it arrives, the neutral picture shows.
+  assert.deepEqual(avatarSources(container), []);
+  const picture = deliveredAvatar(ctx, "first");
+  await act(async () => host.requests[0].reply.resolve(picture.result));
+  const src = "data:image/webp;base64,first";
+  assert.deepEqual(avatarSources(container), [src, src]);
+  fireEvent.click(edit);
+  assert.equal(opened.mock.callCount(), 1);
+  // The same picture is not asked for again.
+  rerender(avatarTree(host, { onOpenAccountPage: opened }));
+  assert.equal(host.requests.length, 1);
+  assert.deepEqual(avatarSources(container), [src, src]);
+  // A revoked picture shows the neutral one.
+  act(() => picture.revoke());
+  assert.deepEqual(avatarSources(container), []);
+  cleanup();
+  assert.equal(picture.release.mock.callCount(), 1);
+});
+
+test("no picture, signing out and every boundary of what was delivered show the neutral picture", async (ctx) => {
+  const host = avatarHost(ctx);
+  const { container, rerender } = render(
+    avatarTree(host, { view: avatarView({ avatarRevision: null }) }),
+  );
+  await screen.findByRole("button", {
+    name: "Change avatar on the Metask website",
+  });
+  assert.equal(host.requests.length, 0);
+  assert.deepEqual(avatarSources(container), []);
+
+  // Each boundary releases what the last one delivered and asks again.
+  let current = deliveredAvatar(ctx, "r3");
+  rerender(avatarTree(host));
+  await waitFor(() => assert.equal(host.requests.length, 1));
+  await act(async () => host.requests[0].reply.resolve(current.result));
+  assert.equal(avatarSources(container).length, 2);
+  for (const [boundary, revision] of [
+    [{ view: avatarView({ avatarRevision: "4" }) }, "4"],
+    [{ view: avatarView({ avatarRevision: "4", accountId: "user-2" }) }, "4"],
+    [
+      {
+        view: avatarView({ avatarRevision: "4", accountId: "user-2" }),
+        securityEpoch: "2",
+      },
+      "4",
+    ],
+    [
+      {
+        view: avatarView({ avatarRevision: "4", accountId: "user-2" }),
+        securityEpoch: "2",
+        generation: "2",
+      },
+      "4",
+    ],
+  ]) {
+    const asked = host.requests.length;
+    rerender(avatarTree(host, boundary));
+    assert.equal(current.release.mock.callCount(), 1);
+    assert.deepEqual(avatarSources(container), []);
+    await waitFor(() => assert.equal(host.requests.length, asked + 1));
+    assert.equal(host.requests.at(-1).target.revision, revision);
+    current = deliveredAvatar(ctx, `after-${asked}`);
+    await act(async () => host.requests.at(-1).reply.resolve(current.result));
+    assert.equal(avatarSources(container).length, 2);
+  }
+
+  // A picture the Host no longer has, or a late answer, shows nothing.
+  const late = deliveredAvatar(ctx, "late");
+  const asked = host.requests.length;
+  rerender(
+    avatarTree(host, {
+      view: avatarView({ avatarRevision: "5", accountId: "user-2" }),
+      securityEpoch: "2",
+      generation: "2",
+    }),
+  );
+  await waitFor(() => assert.equal(host.requests.length, asked + 1));
+  await act(async () =>
+    host.requests.at(-1).reply.resolve({ state: "missing" }),
+  );
+  assert.deepEqual(avatarSources(container), []);
+  rerender(
+    avatarTree(host, {
+      view: avatarView({ avatarRevision: "6", accountId: "user-2" }),
+      securityEpoch: "2",
+      generation: "2",
+    }),
+  );
+  await waitFor(() => assert.equal(host.requests.length, asked + 2));
+  const stale = host.requests.at(-1);
+  // No connection: nothing is asked, and an answer that comes anyway is
+  // released rather than shown.
+  rerender(
+    avatarTree(host, {
+      view: avatarView({ avatarRevision: "6", accountId: "user-2" }),
+      securityEpoch: "2",
+      generation: null,
+    }),
+  );
+  await act(async () => stale.reply.resolve(late.result));
+  assert.equal(late.release.mock.callCount(), 1);
+  assert.deepEqual(avatarSources(container), []);
+  assert.equal(host.requests.length, asked + 2);
+
+  // Signed out: no picture, no pencil, nothing asked.
+  rerender(
+    avatarTree(host, {
+      view: {
+        ...snapshot.account,
+        state: "signed_out",
+        actions: actions({ login: true }),
+      },
+    }),
+  );
+  await screen.findByRole("button", { name: /Account and application menu/ });
+  assert.ok(
+    screen.queryByRole("button", {
+      name: "Change avatar on the Metask website",
+    }) === null,
+    "a signed-out account offers no avatar edit",
+  );
+  assert.deepEqual(avatarSources(container), []);
+  assert.equal(host.requests.length, asked + 2);
 });

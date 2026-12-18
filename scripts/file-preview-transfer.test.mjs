@@ -559,8 +559,15 @@ test("thumbnail descriptors stay inside the published derived-item limits", asyn
     { state: "missing", thumbnail: thumbnailResponse().thumbnail },
   ])
     assert.throws(() => decodeMediaThumbnail(invalid));
+  // The account picture arrives as Metask encodes it.
+  assert.equal(
+    decodeMediaThumbnail(thumbnailResponse({ mediaType: "image/webp" }))
+      .thumbnail.mediaType,
+    "image/webp",
+  );
   for (const overrides of [
-    { mediaType: "image/webp" },
+    { mediaType: "image/gif" },
+    { mediaType: "image/svg+xml" },
     { sizeBytes: String(384 * 1024 + 1) },
     { width: 1025 },
     { height: 1100 },

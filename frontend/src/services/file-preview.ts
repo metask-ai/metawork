@@ -57,6 +57,8 @@ function mediaKey(target: ThumbnailTarget): string {
   switch (target.kind) {
     case "draftAttachment":
       return `draft:${target.token}`;
+    case "accountAvatar":
+      return `avatar:${target.revision}`;
     case "messageAttachment": {
       const { message } = target;
       const id =

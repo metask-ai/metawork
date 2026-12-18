@@ -705,6 +705,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.account_retry_refresh, .function = accountRetryRefresh },
             .{ .name = commands.account_refresh_summary, .function = accountRefreshSummary },
             .{ .name = commands.account_open_recharge, .function = accountOpenRecharge },
+            .{ .name = commands.account_open_account_page, .function = accountOpenAccountPage },
             .{ .name = commands.models_refresh_catalog, .function = modelsRefreshCatalog },
             .{ .name = commands.models_reset_store, .function = modelsResetStore },
             .{ .name = commands.models_set_reasoning_effort, .function = modelsSetReasoningEffort },
@@ -2291,6 +2292,9 @@ pub const Dispatcher = struct {
             // its message persisted. Product decides the latter, so a target
             // that names nothing is an ordinary `missing` from there.
             .message_attachment => return .{ .target = target.product().? },
+            // The picture the Account projection named: Product asks Account
+            // whether that revision is still the one shown.
+            .account_avatar => return .{ .target = target.product().? },
         }
     }
 
@@ -2408,6 +2412,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.MediaPreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
+        // The viewer tier takes the two attachment targets only.
+        if (parsed.value.target == .account_avatar) return error.InvalidBridgePayload;
         // A preview released or replaced before its open arrived.
         if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
@@ -3691,6 +3697,19 @@ pub const Dispatcher = struct {
             invocation,
             output,
             .open_recharge,
+        );
+    }
+
+    fn accountOpenAccountPage(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        return submitEmptyAccountCommand(
+            context,
+            invocation,
+            output,
+            .open_account_page,
         );
     }
 
@@ -9513,6 +9532,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
                 .retry_refresh,
                 .refresh_summary,
                 .open_recharge,
+                .open_account_page,
                 .logout,
                 => {},
             }

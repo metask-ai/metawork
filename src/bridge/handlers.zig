@@ -742,6 +742,8 @@ fn fileTargetId(object: std.json.ObjectMap, name: []const u8) !u64 {
 pub const MediaTarget = union(product_control.MediaKind) {
     draft_attachment: struct { token: []const u8 },
     message_attachment: product_control.MessageAttachment,
+    /// The `avatarRevision` the Account projection named.
+    account_avatar: u64,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return fromValue(try std.json.innerParse(std.json.Value, allocator, source, options));
@@ -769,6 +771,10 @@ pub const MediaTarget = union(product_control.MediaKind) {
                     .index = try mediaTargetIndex(object),
                 } };
             },
+            .account_avatar => {
+                if (object.count() != 2) return error.UnexpectedToken;
+                return .{ .account_avatar = try fileTargetId(object, "revision") };
+            },
         }
     }
 
@@ -779,6 +785,7 @@ pub const MediaTarget = union(product_control.MediaKind) {
         return switch (self) {
             .draft_attachment => null,
             .message_attachment => |value| .{ .message_attachment = value },
+            .account_avatar => |revision| .{ .account_avatar = revision },
         };
     }
 };
@@ -1674,6 +1681,19 @@ test "a thumbnail target is a Workspace file or a registered attachment, each in
     var message = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"9\"},\"index\":1}}");
     defer message.deinit();
     try std.testing.expectEqual(@as(u32, 1), message.value.target.media.message_attachment.index);
+    var avatar = try parsePayload(MediaThumbnailRequest, prefix ++ "{\"kind\":\"accountAvatar\",\"revision\":\"7\"}}");
+    defer avatar.deinit();
+    try std.testing.expectEqual(@as(u64, 7), avatar.value.target.media.account_avatar);
+    try std.testing.expectEqual(@as(u64, 7), avatar.value.target.media.product().?.account_avatar);
+    // The account picture is named by its revision alone, never by an address.
+    inline for (.{
+        "{\"kind\":\"accountAvatar\"}}",
+        "{\"kind\":\"accountAvatar\",\"revision\":\"0\"}}",
+        "{\"kind\":\"accountAvatar\",\"revision\":\"07\"}}",
+        "{\"kind\":\"accountAvatar\",\"revision\":7}}",
+        "{\"kind\":\"accountAvatar\",\"revision\":\"7\",\"url\":\"https://www.metask-ai.com/api/oauth/avatar/v1\"}}",
+        "{\"kind\":\"account_avatar\",\"revision\":\"7\"}}",
+    }) |rest| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(MediaThumbnailRequest, prefix ++ rest));
     // A file kind takes a file's fields only, and an unknown kind is neither.
     inline for (.{
         "{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"4\",\"outputId\":\"" ++ "0a" ** 16 ++ "\",\"token\":\"aa\"}}",

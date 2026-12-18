@@ -59,6 +59,7 @@ import { FeedbackNotice } from "../components/ui/FeedbackNotice.tsx";
 import { DiagnosticDisclosure } from "../components/ui/DiagnosticDisclosure.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
+import { AccountAvatar } from "../features/account/AccountAvatar.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
 import { useFeedbackReports } from "../features/feedback/FeedbackReports.tsx";
@@ -1673,7 +1674,15 @@ function AppContent() {
     <NavigationProvider value={navigation.actions}>
       <TaskListProvider value={taskList}>
         <FileMenuProvider value={fileMenuHandler}>
-          {shell}
+          <AccountAvatar
+            account={snapshot.account}
+            generation={
+              bridgeReady && !bridgeUnavailable ? bridgeGeneration : null
+            }
+            securityEpoch={snapshot.securityEpoch}
+          >
+            {shell}
+          </AccountAvatar>
           {feedbackDialog}
         </FileMenuProvider>
       </TaskListProvider>

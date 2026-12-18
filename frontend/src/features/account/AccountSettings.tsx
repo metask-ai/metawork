@@ -83,6 +83,7 @@ export function AccountSettings({
       onRetryRefresh={commands.retryRefresh}
       onRefreshAccountSummary={commands.refreshSummary}
       onOpenRecharge={commands.openRecharge}
+      onOpenAccountPage={commands.openAccountPage}
       onLogout={commands.logout}
     />
   );

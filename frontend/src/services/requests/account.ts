@@ -42,6 +42,11 @@ export class AccountRequests {
       await this.#invoke(commands.accountOpenRecharge, {}),
     );
   }
+  async openAccountPage() {
+    return decodeAccountCommandResult(
+      await this.#invoke(commands.accountOpenAccountPage, {}),
+    );
+  }
   async logout() {
     return decodeAccountCommandResult(
       await this.#invoke(commands.accountLogout, {}),

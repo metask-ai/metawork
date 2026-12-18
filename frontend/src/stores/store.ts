@@ -162,6 +162,7 @@ export const initialAppState: AppState = {
           safeDiagnostic: "",
         },
       },
+      avatarRevision: null,
     },
     models: {
       availability: "needs_authentication",

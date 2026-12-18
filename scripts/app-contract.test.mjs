@@ -1585,6 +1585,7 @@ test("durable Metask intent remains decodable when the current catalog is unavai
     errorCode: "none",
     safeDiagnostic: "",
     summary: emptyAccountSummary,
+    avatarRevision: null,
   };
   catalogUnavailable.newTaskAdmission = {
     available: true,
@@ -3329,6 +3330,7 @@ test("Custom Provider readiness survives an isolated failed retest", () => {
     errorCode: "none",
     safeDiagnostic: "",
     summary: emptyAccountSummary,
+    avatarRevision: null,
   };
   const customMetadata = clone(snapshot.models.providers[0].models[0].metadata);
   snapshot.models = {
@@ -3927,6 +3929,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     errorCode: "none",
     safeDiagnostic: "",
     summary: emptyAccountSummary,
+    avatarRevision: null,
   };
   signedOut.models.availability = "needs_authentication";
   signedOut.models.providers[0].catalogState = "needs_authentication";

@@ -683,6 +683,8 @@ export const enUS = {
     "MetaWork could not complete that account action. Use the recovery action shown here.",
   "account.recharge_open_failed":
     "MetaWork could not open the Metask recharge page. Try again shortly.",
+  "account.account_page_open_failed":
+    "MetaWork could not open the Metask account page. Try again shortly.",
   "execution.command_rejected":
     "The model settings were not updated. Refresh and try again.",
   "execution.command_failed": "Model configuration result not yet confirmed",
@@ -2261,6 +2263,7 @@ export const enUS = {
     "The location could not be saved. New automatic workspaces are paused until you choose a folder or restore the system default.",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
+  "account.avatar.edit": "Change avatar on the Metask website",
   "settings.account_profile": "Account information",
   "settings.account_usage": "Account usage",
   "settings.account_usage_scope":

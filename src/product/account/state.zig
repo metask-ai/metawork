@@ -17,6 +17,8 @@ const AccountId = BoundedString(contract.Limits.account_id_bytes);
 const DisplayName = BoundedString(contract.Limits.display_name_bytes);
 const EmailHint = BoundedString(contract.Limits.email_hint_bytes);
 const PhoneHint = BoundedString(contract.Limits.phone_hint_bytes);
+/// Userinfo's avatar version (see `oauth.avatarVersion`), never shown.
+const AvatarVersion = BoundedString(contract.Limits.avatar_version_bytes);
 const SafeDiagnostic = BoundedString(contract.Limits.safe_diagnostic_bytes);
 
 fn BoundedString(comptime capacity: usize) type {
@@ -323,7 +325,7 @@ pub const Account = struct {
             // Summary effects are coordinated by Account Runtime and never
             // enter the identity transaction state machine.
             .refresh_summary => .{ .rejected = .invalid_state },
-            .open_recharge => .{ .rejected = .invalid_state },
+            .open_recharge, .open_account_page => .{ .rejected = .invalid_state },
             // Account Runtime deletes what is stored before this state ends.
             .logout => .{ .rejected = .invalid_state },
         };
@@ -746,6 +748,9 @@ pub const AccountIdentity = struct {
     display_name: DisplayName,
     email_hint: EmailHint,
     phone_hint: PhoneHint,
+    /// A profile field like the three above: empty when the account has no
+    /// picture. Each Userinfo replaces it with the rest of the identity.
+    avatar_version: AvatarVersion = .{},
 
     pub fn init(
         account_id: []const u8,
@@ -776,6 +781,14 @@ pub const AccountIdentity = struct {
 
     pub fn phoneHint(self: *const AccountIdentity) []const u8 {
         return self.phone_hint.view();
+    }
+
+    pub fn avatarVersion(self: *const AccountIdentity) []const u8 {
+        return self.avatar_version.view();
+    }
+
+    pub fn setAvatarVersion(self: *AccountIdentity, version: []const u8) contract.ValidationError!void {
+        try self.avatar_version.set(version);
     }
 };
 

@@ -88,6 +88,11 @@ pub const Coordinator = struct {
         return .{ .context = self, .take_fn = takeCredential };
     }
 
+    /// The signed-in account's picture, for the thumbnail tier to answer from.
+    pub fn avatarSource(self: *Coordinator) account_contract.AvatarSource {
+        return self.runtime.avatarSource();
+    }
+
     fn currentAuthorization(context: *anyopaque) account_contract.Authorization {
         const self: *Coordinator = @ptrCast(@alignCast(context));
         self.assertMainThread();
@@ -109,12 +114,14 @@ pub const Coordinator = struct {
         if (self.stopping) return .rejected(.invalid_state);
         if (command == .open_recharge)
             return self.runtime.openRechargePage();
+        if (command == .open_account_page)
+            return self.runtime.openAccountPage();
         const previous = self.runtime.attemptBefore();
         if (command == .refresh_summary) {
             const receipt = self.runtime.beginAttempt(command);
             const refreshed = self.runtime.refreshSummary();
             if (!refreshed.result.accepted) self.runtime.restoreAttempt(previous);
-            if (refreshed.changed) self.commitSummaryNoFail();
+            if (refreshed.changed) self.commitViewNoFail();
             return if (refreshed.result.accepted) .acceptedAttempt(receipt) else refreshed.result;
         }
         return switch (self.runtime.prepareCommand(command)) {
@@ -159,11 +166,14 @@ pub const Coordinator = struct {
         return account_api.Runtime.ownsTimer(timer_id);
     }
 
-    /// The window came to the front.
+    /// The window came to the front: a login waiting to be confirmed is tried
+    /// sooner, and a verified one may be asked who it is again, so a profile
+    /// changed on the website shows on return.
     pub fn activate(self: *Coordinator) void {
         self.assertMainThread();
         if (self.stopping) return;
         self.runtime.expedite();
+        self.runtime.refreshProfileOnActivation();
         _ = self.tick();
     }
 
@@ -216,11 +226,16 @@ pub const Coordinator = struct {
                 .rejected, .ignored_stale => {},
             }
         }
+        // Ahead of the clocks: a picture that was gone asks Userinfo, and a
+        // 401 is handed over, in this same turn.
+        var changed = self.runtime.drainAvatar();
         _ = self.tick();
         if (self.runtime.drainSummary()) {
             _ = self.runtime.reconcileSummary();
-            self.commitSummaryNoFail();
+            changed = true;
         }
+        if (self.runtime.reconcileAvatar()) changed = true;
+        if (changed) self.commitViewNoFail();
         self.renewDeferredCredential();
     }
 
@@ -306,8 +321,11 @@ pub const Coordinator = struct {
             .logged_out = prepared.logged_out,
         });
         self.publish();
-        if (!self.stopping and self.runtime.reconcileSummary())
-            self.commitSummaryNoFail();
+        if (!self.stopping) {
+            const summary_changed = self.runtime.reconcileSummary();
+            const avatar_changed = self.runtime.reconcileAvatar();
+            if (summary_changed or avatar_changed) self.commitViewNoFail();
+        }
 
         // A continuation effect can fail admission only after its preceding
         // external step has completed. Commit that observed step first, then
@@ -364,7 +382,9 @@ pub const Coordinator = struct {
         self.report_lock.unlock(self.io);
     }
 
-    fn commitSummaryNoFail(self: *Coordinator) void {
+    /// Publishes what changed outside an Account transaction: the usage
+    /// summary or the picture.
+    fn commitViewNoFail(self: *Coordinator) void {
         self.control.commitNoFail(.{
             .fact = self.runtime.summaryFact(),
         });
