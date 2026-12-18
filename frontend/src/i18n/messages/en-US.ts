@@ -2199,6 +2199,72 @@ export const enUS = {
   "settings.general": "General",
   "settings.account": "Account",
   "settings.models": "Models",
+  "settings.memory": "Memory",
+  "settings.memory.help":
+    "With memory on, MetaWork notes your preferences, your corrections and facts about your projects during tasks, and later tasks use them. Every note it saves shows in the conversation.",
+  "settings.memory.where":
+    "Memory is kept in MetaWork on this computer, not in your Metask account: switching accounts keeps the same memory. Memory is sent with each task to the model it uses, custom models included.",
+  "settings.memory.enabled": "Use memory",
+  "settings.memory.settings_unreadable":
+    "The memory setting could not be read, so memory is on. Choosing again saves your choice.",
+  "settings.memory.switch_failed": "The setting could not be saved. Try again.",
+  "settings.memory.loading": "Loading…",
+  "settings.memory.load_failed": "Memory could not be loaded.",
+  "settings.memory.reload": "Reload",
+  "settings.memory.unavailable":
+    "Memory is unavailable: its folder in MetaWork's data could not be opened.",
+  "settings.memory.global": "Global (every task)",
+  "settings.memory.project_unnamed": "Project (name unknown)",
+  "settings.memory.empty": "No memories yet.",
+  "settings.memory.type.user": "About you",
+  "settings.memory.type.feedback": "How you work",
+  "settings.memory.type.project": "About the project",
+  "settings.memory.type.reference": "Reference",
+  "settings.memory.open": "Show",
+  "settings.memory.collapse": "Hide",
+  "settings.memory.edit": "Edit",
+  "settings.memory.delete": "Delete",
+  "settings.memory.cancel": "Cancel",
+  "settings.memory.save": "Save",
+  "settings.memory.saving": "Saving…",
+  "settings.memory.saved":
+    "Saved. Turns that start from now on use this version.",
+  "settings.memory.delete_confirm":
+    "Delete this memory? This can't be undone. From the next turn on, no task uses it, open ones included; conversations that already mention it keep their text.",
+  "settings.memory.delete_conflict":
+    "This memory changed since the list was loaded, so it was not deleted. The list now shows its current version.",
+  "settings.memory.conflict":
+    "This memory changed after you opened it, so your edit was not saved. Reload to see the current version.",
+  "settings.memory.gone": "This memory no longer exists.",
+  "settings.memory.unknown":
+    "It is not known whether the change was saved. The list now shows what is on disk.",
+  "settings.memory.failed": "The change could not be saved. Try again.",
+  "settings.memory.contains_credential":
+    "Holds a credential, so it is not shown or used. You can only delete it.",
+  "settings.memory.save_contains_credential":
+    "The text contains a password, key or token, so it was not saved. Remove the secret and save again.",
+  "settings.memory.unreadable.invalid_name":
+    "The file name is not a valid memory name. You can only delete it.",
+  "settings.memory.unreadable.invalid_format":
+    "The file is not in the memory format. You can only delete it.",
+  "settings.memory.unreadable.too_large":
+    "The file is larger than a memory can be. You can only delete it.",
+  "settings.memory.unreadable.read_failed":
+    "The file could not be read. You can only delete it.",
+  "settings.memory.field.type": "Kind",
+  "settings.memory.field.description": "Summary",
+  "settings.memory.field.text": "Text",
+  "settings.memory.size": "{bytes} / {limit} bytes",
+  "settings.memory.field.description_empty": "Enter a summary.",
+  "settings.memory.field.description_too_long":
+    "The summary is too long. Keep it to one line of about 100 characters.",
+  "settings.memory.field.description_not_one_line":
+    "The summary must be one line.",
+  "settings.memory.field.text_empty": "Enter the text.",
+  "settings.memory.field.text_too_long":
+    "The text is too long. Keep it to about 2,000 characters.",
+  "settings.memory.field.invalid_utf8":
+    "The text contains characters that cannot be saved.",
   "settings.instructions": "Global instructions",
   "settings.instructions.global": "Instructions for every task",
   "settings.instructions.help":

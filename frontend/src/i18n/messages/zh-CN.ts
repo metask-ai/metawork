@@ -1950,6 +1950,66 @@ export const zhCN: Record<MessageId, string> = {
   "settings.general": "通用",
   "settings.account": "账户",
   "settings.models": "模型",
+  "settings.memory": "记忆",
+  "settings.memory.help":
+    "开启后，MetaWork 会在任务中记下你的偏好、纠正和项目里的事实，并在之后的任务里用上。每次记下什么，对话里都看得到。",
+  "settings.memory.where":
+    "记忆保存在这台电脑的 MetaWork 里，不跟 Metask 账号走，切换账号后仍是同一份。记忆会随任务发给所用的模型，包括自定义模型。",
+  "settings.memory.enabled": "使用记忆",
+  "settings.memory.settings_unreadable":
+    "记忆设置读不出，已按默认开启。重新选一次就会保存你的选择。",
+  "settings.memory.switch_failed": "设置没有保存成功，请重试。",
+  "settings.memory.loading": "正在加载…",
+  "settings.memory.load_failed": "记忆没有加载出来。",
+  "settings.memory.reload": "重新加载",
+  "settings.memory.unavailable":
+    "记忆不可用：打不开它在 MetaWork 数据目录里的文件夹。",
+  "settings.memory.global": "全局（所有任务）",
+  "settings.memory.project_unnamed": "项目（名称未知）",
+  "settings.memory.empty": "还没有记忆。",
+  "settings.memory.type.user": "关于你",
+  "settings.memory.type.feedback": "工作方式",
+  "settings.memory.type.project": "项目情况",
+  "settings.memory.type.reference": "参考资料",
+  "settings.memory.open": "展开",
+  "settings.memory.collapse": "收起",
+  "settings.memory.edit": "编辑",
+  "settings.memory.delete": "删除",
+  "settings.memory.cancel": "取消",
+  "settings.memory.save": "保存",
+  "settings.memory.saving": "正在保存…",
+  "settings.memory.saved": "已保存。之后开始的一轮会用这个版本。",
+  "settings.memory.delete_confirm":
+    "删除这条记忆？删除后不能恢复。从下一轮起，所有任务都不再用它，已打开的任务也一样；已有对话里出现过的内容不会被改写。",
+  "settings.memory.delete_conflict":
+    "这条记忆在列表加载后被改过，所以没有删除。列表已显示它现在的版本。",
+  "settings.memory.conflict":
+    "这条记忆在你打开后被改过，所以你的修改没有保存。重新加载可以看到现在的版本。",
+  "settings.memory.gone": "这条记忆已经不在了。",
+  "settings.memory.unknown":
+    "不确定改动是否已保存。列表已按磁盘上的实际内容刷新。",
+  "settings.memory.failed": "改动没有保存成功，请重试。",
+  "settings.memory.contains_credential":
+    "含有凭据，所以不显示也不使用，只能删除。",
+  "settings.memory.save_contains_credential":
+    "文字里含有密码、密钥或令牌，所以没有保存。去掉这部分后再保存。",
+  "settings.memory.unreadable.invalid_name":
+    "文件名不是有效的记忆名，只能删除。",
+  "settings.memory.unreadable.invalid_format": "文件不是记忆的格式，只能删除。",
+  "settings.memory.unreadable.too_large":
+    "文件超过了记忆的大小上限，只能删除。",
+  "settings.memory.unreadable.read_failed": "文件读不出，只能删除。",
+  "settings.memory.field.type": "类别",
+  "settings.memory.field.description": "概要",
+  "settings.memory.field.text": "正文",
+  "settings.memory.size": "{bytes} / {limit} 字节",
+  "settings.memory.field.description_empty": "请填写概要。",
+  "settings.memory.field.description_too_long":
+    "概要太长，请控制在一行、约 100 字以内。",
+  "settings.memory.field.description_not_one_line": "概要只能有一行。",
+  "settings.memory.field.text_empty": "请填写正文。",
+  "settings.memory.field.text_too_long": "正文太长，请控制在约 2,000 字以内。",
+  "settings.memory.field.invalid_utf8": "文字里有无法保存的字符。",
   "settings.instructions": "全局指令",
   "settings.instructions.global": "所有任务的指令",
   "settings.instructions.help":

@@ -89,6 +89,7 @@ import { AttachmentRequests } from "./requests/attachments.ts";
 import { FileRequests } from "./requests/files.ts";
 import { OutputRequests } from "./requests/outputs.ts";
 import { InstructionRequests } from "./requests/instructions.ts";
+import { MemoryRequests } from "./requests/memory.ts";
 import { McpRequests } from "./requests/mcp.ts";
 import { MediaRequests } from "./requests/media.ts";
 import { ModelRequests } from "./requests/models.ts";
@@ -227,6 +228,10 @@ export class BridgeClient {
   );
   /** The `metawork.instructions` requests. */
   readonly instructions = new InstructionRequests((command, payload) =>
+    this.invoke(command, payload),
+  );
+  /** The `metawork.memory` requests. */
+  readonly memory = new MemoryRequests((command, payload) =>
     this.invoke(command, payload),
   );
   /**
