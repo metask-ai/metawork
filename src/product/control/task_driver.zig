@@ -51,6 +51,8 @@ pub const RunSlot = struct {
     video: ?product_task.OwnedVideoExecution = null,
     delivery: ?product_task.OwnedFileDelivery = null,
     instructions: ?product_instructions.Preparation = null,
+    /// The memory the Run is to carry, owned until the Run is prepared.
+    memory: ?control.memory_requests.OwnedPreparation = null,
     /// The Workspace root a Run's file readers read under. The driver
     /// attaches Control's reader to it when it lends Task its leaves: the
     /// table's state holds no Control.

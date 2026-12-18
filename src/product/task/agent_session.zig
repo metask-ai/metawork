@@ -293,12 +293,17 @@ pub const Access = struct {
         vision: ?agent.view_image.Input,
         office: ?agent.read_office.Input,
         scheduled: ?agent.ScheduledTasksInput,
+        memory: ?agent.ManageMemoryInput,
     ) !u64 {
-        return self.get().prepareRunWithSchedule(input, image, delivery, mcp, video, vision, office, scheduled);
+        return self.get().prepareRunWithSchedule(input, image, delivery, mcp, video, vision, office, scheduled, memory);
     }
 
     pub fn answerScheduledTasks(self: *Access, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) !void {
         return self.get().answerScheduledTasks(run_id, request_id, succeeded, bytes);
+    }
+
+    pub fn answerMemory(self: *Access, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) !void {
+        return self.get().answerMemory(run_id, request_id, succeeded, bytes);
     }
 
     pub fn beginRunOutcome(self: *Access, run_id: u64) agent.BeginRunOutcome {

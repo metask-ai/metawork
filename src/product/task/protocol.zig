@@ -405,6 +405,8 @@ pub const RunResources = struct {
     video: *?task_state.OwnedVideoExecution,
     delivery: *?task_state.OwnedFileDelivery,
     instructions: *const product_instructions.Preparation,
+    /// The memory the Run is to carry; null for none.
+    memory: ?*const task_state.MemoryPreparation = null,
     reasoning_effort: ?models_contract.ReasoningEffort,
     /// The command's input, when the need asked for it.
     command_input: ?task_state.RunInput = null,

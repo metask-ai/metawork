@@ -316,7 +316,7 @@ pub const CallbackSignal = struct {
 // its tail and its digest are kept with the head, so equality never misses a
 // change and a test can read both ends of a long section.
 pub const FakePromptProfile = struct {
-    pub const max_sections = 9;
+    pub const max_sections = 12;
     pub const kept_head_bytes = 2048;
     pub const kept_tail_bytes = 512;
 
@@ -1229,10 +1229,10 @@ pub fn runtimeCreate(
             return wire.STATUS_INVALID_ARGUMENT;
     } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 8) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 8) config.?.host_tools.?[1] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[1] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 8 and
+        config.?.host_tool_count == 9 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1414,9 +1414,10 @@ pub fn sessionCreate(
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 18 and
+                host.allowed_tool_count == 19 and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadPythonRuntime") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[17]) catch "", "ManageScheduledTasks") and
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[18]) catch "", "ManageMemory") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[11]) catch "", "PresentFiles") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[12]) catch "", "ManageMcp") and

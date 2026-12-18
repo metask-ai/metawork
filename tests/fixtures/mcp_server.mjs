@@ -232,6 +232,85 @@ function startHttp() {
             providerCalls += 1;
             return;
           }
+          // The memory cases: like `install-model` below, the request file
+          // lists the Host tool calls a Run makes, `{tool, input}` each, and
+          // each result is traced as `manage-result`. Every request is also
+          // traced as `memory-request`: the tools it offered and the system
+          // prompt's memory section, from its heading to the next top-level
+          // heading, or null without one.
+          if (payload.model === "memory-model") {
+            const system =
+              typeof payload.system === "string"
+                ? payload.system
+                : (payload.system ?? []).map((part) => part.text ?? "").join("\n");
+            const start = system.indexOf("# Memory\n");
+            let memory = null;
+            if (start >= 0) {
+              const rest = system.slice(start + 1);
+              const next = rest.search(/\n# /);
+              memory = next < 0 ? system.slice(start) : system.slice(start, start + 1 + next);
+            }
+            const messages = payload.messages ?? [];
+            let userIndex = -1;
+            for (let index = messages.length - 1; index >= 0; index -= 1)
+              if (
+                messages[index].role === "user" &&
+                !(
+                  Array.isArray(messages[index].content)
+                    ? messages[index].content
+                    : []
+                ).some((part) => part.type === "tool_result")
+              ) {
+                userIndex = index;
+                break;
+              }
+            const user = messages[userIndex]?.content;
+            trace({
+              transport: "provider",
+              direction: "memory-request",
+              user:
+                typeof user === "string"
+                  ? user
+                  : (user ?? []).map((part) => part.text ?? "").join("\n"),
+              tools: (payload.tools ?? []).map((tool) => tool.name),
+              memory,
+            });
+            let calls = 0;
+            for (const message of messages.slice(userIndex + 1))
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : []) {
+                if (part.type === "tool_use") calls += 1;
+                // Each result once: only those this request adds.
+                if (part.type === "tool_result" && message === messages.at(-1))
+                  trace({
+                    transport: "provider",
+                    direction: "manage-result",
+                    isError: part.is_error === true,
+                    content:
+                      typeof part.content === "string"
+                        ? part.content
+                        : JSON.stringify(part.content),
+                  });
+              }
+            const requested = JSON.parse(
+              readFileSync(options.installRequestFile, "utf8"),
+            );
+            const sequence = Array.isArray(requested) ? requested : [requested];
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            const next = sequence[calls];
+            response.end(
+              calls >= sequence.length
+                ? protocolTextSse("anthropic", "Memory step done.")
+                : protocolToolSse(
+                    "anthropic",
+                    messages.length,
+                    next.tool,
+                    next.input,
+                  ),
+            );
+            return;
+          }
           // The install request file holds one ManageMcp call, or an array
           // of calls the Run makes in turn; each result it reads back is
           // traced as `manage-result`. An entry `{tool, input}` calls that

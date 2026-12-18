@@ -18,7 +18,7 @@ const test_binding_epoch: u64 = 1;
 // ReadOffice declaration.
 /// The Host tools this release registers; a checkpoint with fewer is from
 /// an earlier one.
-const current_host_tools = 8;
+const current_host_tools = 9;
 
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
@@ -49,6 +49,7 @@ const CoreProbe = struct {
         self.session_api.create = createSession;
         self.control_api.restore = restore;
         self.control_api.describe = describe;
+        self.session_api.run_input_constrained = runInputConstrained;
         self.api.runtime = &self.runtime_api;
         self.api.session = &self.session_api;
         self.api.session_control = &self.control_api;
@@ -136,14 +137,38 @@ const CoreProbe = struct {
             host.permission_rules = switch (active.legacy_host_count) {
                 5 => &previous_rules,
                 6 => &six_tool_rules,
-                // The release before ManageScheduledTasks: the same rules.
-                7 => host.permission_rules,
+                // The releases before ManageScheduledTasks and before
+                // ManageMemory: the same rules.
+                7, 8 => host.permission_rules,
                 else => null,
             };
             host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
             copy.host = &host;
         }
         return active.original.session().create()(runtime, &copy, callbacks, output, diagnostic);
+    }
+    /// A Run's tool constraints name tools as the Session's allowlist does:
+    /// renamed the same way.
+    fn runInputConstrained(session: ?*sdk.types.SessionHandle, run_id: u64, input: ?*const sdk.types.RunInputV1, run_options: ?*const sdk.types.RunOptionsV1, constraints: ?*const sdk.types.RunConstraintsV1, result: ?*sdk.types.RunResultV1, diagnostic: ?*sdk.types.OwnedBytesV1) callconv(.c) u32 {
+        const original = active.original.session().runInputConstrained().?;
+        const current: []const u8, const legacy: []const u8 = if (active.legacy_delivery)
+            .{ "PresentFiles", legacy_delivery_name }
+        else if (active.legacy_manage_name) |name|
+            .{ "ManageMcp", name }
+        else
+            return original(session, run_id, input, run_options, constraints, result, diagnostic);
+        const policy = sdk.borrowedBytes(constraints.?.policy_json) catch
+            return original(session, run_id, input, run_options, constraints, result, diagnostic);
+        var quoted_storage: [64]u8 = undefined;
+        const quoted = std.fmt.bufPrint(&quoted_storage, "\"{s}\"", .{current}) catch unreachable;
+        const at = std.mem.indexOf(u8, policy, quoted) orelse
+            return original(session, run_id, input, run_options, constraints, result, diagnostic);
+        var storage: [16 * 1024]u8 = undefined;
+        const renamed = std.fmt.bufPrint(&storage, "{s}\"{s}\"{s}", .{ policy[0..at], legacy, policy[at + quoted.len ..] }) catch
+            return original(session, run_id, input, run_options, constraints, result, diagnostic);
+        var copy = constraints.?.*;
+        copy.policy_json = sdk.bytesView(renamed);
+        return original(session, run_id, input, run_options, &copy, result, diagnostic);
     }
     fn restore(runtime: ?*sdk.types.RuntimeHandle, config: ?*const sdk.types.SessionRestoreConfigV1, callbacks: ?*const sdk.types.SessionCallbacksV1, output: ?*?*sdk.types.SessionHandle, report: ?*sdk.types.OwnedBytesV1, diagnostic: ?*sdk.types.OwnedBytesV1) callconv(.c) u32 {
         const status = active.original.sessionControl().restore()(runtime, config, callbacks, output, report, diagnostic);
@@ -1704,6 +1729,13 @@ test "ManageScheduledTasks first restore invalidates a seven-Host-tool Write gra
     // rules; the allowed tool list alone changes the Session's policy.
     try checkpointTools(7, true, .current);
     try checkpointTools(7, false, .current);
+}
+
+test "ManageMemory first restore invalidates an eight-Host-tool Write grant once" {
+    // The release before it registered eight Host tools under the same
+    // rules; the allowed tool list alone changes the Session's policy.
+    try checkpointTools(8, true, .current);
+    try checkpointTools(8, false, .current);
 }
 
 test "ReadOffice reads three staged attachments offline with one item per page" {

@@ -236,6 +236,58 @@ pub const RunActivity = union(enum) {
 
 const ModelActivity = enum { none, thinking, writing };
 
+/// What memory a Run carried (docs/product-architecture.md, 记忆存储). Only
+/// what was put in the Run's system prompt is known, not what the model used.
+pub const MemoryUse = union(enum) {
+    /// Memory is off, or the Run is a scheduled one.
+    off,
+    applied: struct {
+        /// Index lines the section listed for each scope.
+        global: u32,
+        project: u32,
+        /// Notes the budget left out of the section.
+        omitted: u32,
+        /// The Session's profile was installed for this Run.
+        reinstalled: bool,
+    },
+    unavailable: MemoryUnavailable,
+};
+
+pub const MemoryUnavailable = enum {
+    /// The memory directory could not be read.
+    store,
+    /// Core would not take the section; the Run carries none.
+    not_installed,
+};
+
+/// What memory a Run is to carry, as Control prepared it from the Memory
+/// store at the turn's start. Task never reads memory files: it installs
+/// the section, gives the tool and reports what the Run carried.
+pub const MemoryPreparation = union(enum) {
+    /// The user turned memory off.
+    off,
+    /// The memory directory could not be read: the Run carries none.
+    unavailable,
+    ready: struct {
+        /// The whole `host:memory` section.
+        section: []const u8,
+        /// SHA-256 of `section`: what the Session's profile is compared by.
+        key: [32]u8,
+        global: u32,
+        project: u32,
+        omitted: u32,
+        /// The project scope the Run's calls mean; null without a project.
+        project_scope: ?MemoryProject,
+    },
+};
+
+/// A Run's project scope: the Workspace it was filed under and the key of
+/// that Workspace's canonical identity when the Run was prepared.
+pub const MemoryProject = struct {
+    workspace_id: u64,
+    key: [16]u8,
+};
+
 /// First local processing failure with bounded, payload-free event details.
 pub const EventRejection = struct {
     event: ?agent.CoreEventKind,
@@ -1290,6 +1342,12 @@ pub const RunRecord = struct {
     /// that preparation opened, read or not. Null with no project source, or
     /// for a path longer than the Agent accepts, which is never shown cut.
     instructions_project_path: ?[]u8 = null,
+    /// Runtime-only: what memory this Run carried when it was prepared.
+    /// Never persisted, so restored history reports null.
+    memory: ?MemoryUse = null,
+    /// Runtime-only: the project scope this Run's ManageMemory calls mean,
+    /// fixed when the Run was prepared. Null without memory or a project.
+    memory_project: ?MemoryProject = null,
     id: u64,
     coverage: ConversationCoverage = .pending,
     /// The 1-based position Core's Conversation gave this Run's input, read

@@ -387,6 +387,13 @@ pub fn build(b: *std.Build) void {
     });
     const scheduled_tasks_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-scheduled-tasks-tool", .root_module = scheduled_tasks_unit }));
     b.step("test-scheduled-tasks-tool", "Run ManageScheduledTasks model-facing contract tests").dependOn(&scheduled_tasks_tests.step);
+    const manage_memory_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/manage_memory.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const manage_memory_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-manage-memory-tool", .root_module = manage_memory_unit }));
+    memory_step.dependOn(&manage_memory_tests.step);
     const read_office_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/read_office.zig"),
         .target = test_modules.agent.resolved_target,
@@ -618,6 +625,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-instructions", "Run the user instruction file reading and editing tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.agent_link)
             b.step("test-agent-link", "Run the execution link frame, registry and channel tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.agent_session)
+            b.step("test-agent-session", "Run the Agent Session unit tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_skill_runtime or spec.root_module == test_modules.product_skill_view)
             skill_runtime_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_skill_policy)
@@ -1390,6 +1399,9 @@ fn addLifecycleTests(
             .link_libc = link_libc,
         });
         cases.addImport("lifecycle_fixture", fixture);
+        // Control's memory cases open the store over the engine Application
+        // composes.
+        cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
         cases.addOptions("review_audit_fixture", review_audit_fixture);
         const artifact = b.addTest(.{
             .root_module = cases,
@@ -1970,6 +1982,8 @@ fn addMcpInteropTests(
     mcp_coordinator.addImport("lifecycle_fixture", existingImport(cases, "lifecycle_fixture"));
     cases.addImport("mcp_management_coordinator", mcp_coordinator);
     cases.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
+    // The memory cases open the store over the engine Application composes.
+    cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
     b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls").dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
     cases.addOptions("mcp_interop_options", fixture_options);
     const interop_filter = b.option([]const u8, "interop-filter", "MCP interop test name filter");

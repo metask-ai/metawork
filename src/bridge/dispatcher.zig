@@ -4568,7 +4568,8 @@ pub const Dispatcher = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         var writer = std.Io.Writer.fixed(output);
-        try writeMemoryListing(&writer, try control.readMemory(arena_state.allocator()));
+        const arena = arena_state.allocator();
+        try writeMemoryListing(&writer, try control.readMemory(arena), try control.memoryProjectKeys(arena));
         return writer.buffered();
     }
 
@@ -12595,7 +12596,9 @@ test "add debt stock exceeds a message and saturation preserves existing associa
 
 /// The memory listing Settings reads: every scope and its files, never a
 /// note's text. `null` is a store that is not open.
-fn writeMemoryListing(writer: *std.Io.Writer, maybe_listing: ?memory.store.Listing) std.Io.Writer.Error!void {
+/// `projects`: the keys of the project entries the user still has; any
+/// other project scope is shown as removed.
+fn writeMemoryListing(writer: *std.Io.Writer, maybe_listing: ?memory.store.Listing, projects: []const memory.format.ProjectKey) std.Io.Writer.Error!void {
     const listing = maybe_listing orelse return writer.writeAll("{\"state\":\"unavailable\"}");
     try writer.print("{{\"state\":\"ready\",\"enabled\":{},\"settings\":\"{s}\",\"limits\":{{\"descriptionBytes\":{d},\"textBytes\":{d}}},\"scopes\":[", .{
         listing.enabled,
@@ -12606,8 +12609,13 @@ fn writeMemoryListing(writer: *std.Io.Writer, maybe_listing: ?memory.store.Listi
     for (listing.scopes, 0..) |scope, scope_index| {
         if (scope_index != 0) try writer.writeByte(',');
         switch (scope.scope) {
-            .global => try writer.writeAll("{\"scope\":\"global\",\"projectKey\":null"),
-            .project => |key| try writer.print("{{\"scope\":\"project\",\"projectKey\":\"{s}\"", .{&key.text()}),
+            .global => try writer.writeAll("{\"scope\":\"global\",\"projectKey\":null,\"projectRemoved\":false"),
+            .project => |key| {
+                const present = for (projects) |entry| {
+                    if (entry.eql(key)) break true;
+                } else false;
+                try writer.print("{{\"scope\":\"project\",\"projectKey\":\"{s}\",\"projectRemoved\":{}", .{ &key.text(), !present });
+            },
         }
         try writer.writeAll(",\"name\":");
         try std.json.Stringify.value(scope.name, .{}, writer);
@@ -12671,7 +12679,7 @@ fn writeMemoryDelete(writer: *std.Io.Writer, outcome: memory.store.DeleteOutcome
 test "memory replies carry no note text in the listing and refuse malformed scopes" {
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try writeMemoryListing(&writer, null);
+    try writeMemoryListing(&writer, null, &.{});
     try std.testing.expectEqualStrings("{\"state\":\"unavailable\"}", writer.buffered());
 
     const key = memory.format.ProjectKey.of("C:\\Work");
@@ -12686,18 +12694,23 @@ test "memory replies carry no note text in the listing and refuse malformed scop
         .{ .scope = .{ .project = key }, .root = "C:\\Work", .name = "年度报告", .entries = &.{} },
     };
     writer = std.Io.Writer.fixed(&buffer);
-    try writeMemoryListing(&writer, .{ .enabled = true, .settings = .unreadable, .scopes = &scopes });
+    try writeMemoryListing(&writer, .{ .enabled = true, .settings = .unreadable, .scopes = &scopes }, &.{});
     const listing = writer.buffered();
-    try std.testing.expect(std.mem.startsWith(u8, listing, "{\"state\":\"ready\",\"enabled\":true,\"settings\":\"unreadable\",\"limits\":{\"descriptionBytes\":300,\"textBytes\":8192},\"scopes\":[{\"scope\":\"global\",\"projectKey\":null,\"name\":null,\"root\":null,"));
+    try std.testing.expect(std.mem.startsWith(u8, listing, "{\"state\":\"ready\",\"enabled\":true,\"settings\":\"unreadable\",\"limits\":{\"descriptionBytes\":300,\"textBytes\":8192},\"scopes\":[{\"scope\":\"global\",\"projectKey\":null,\"projectRemoved\":false,\"name\":null,\"root\":null,"));
     try std.testing.expect(std.mem.indexOf(u8, listing, "\"state\":\"ready\",\"id\":\"table-format\",\"type\":\"user\",\"description\":\"表格给 \\\"xlsx\\\"\",\"updated\":\"2026-12-18T04:00:00Z\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, listing, "{\"file\":\"broken.md\",\"version\":\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, listing, "\"state\":\"unreadable\",\"reason\":\"invalid_format\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, listing, "\"state\":\"contains_credential\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, listing, "\"text\"") == null);
     var key_text = key.text();
-    const project = try std.fmt.allocPrint(std.testing.allocator, "{{\"scope\":\"project\",\"projectKey\":\"{s}\",\"name\":\"年度报告\",\"root\":\"C:\\\\Work\",\"entries\":[]}}", .{&key_text});
+    // No project entry has this key any more: the scope's entry was removed.
+    const project = try std.fmt.allocPrint(std.testing.allocator, "{{\"scope\":\"project\",\"projectKey\":\"{s}\",\"projectRemoved\":true,\"name\":\"年度报告\",\"root\":\"C:\\\\Work\",\"entries\":[]}}", .{&key_text});
     defer std.testing.allocator.free(project);
     try std.testing.expect(std.mem.indexOf(u8, listing, project) != null);
+    // Still listed: the same scope is the project's.
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeMemoryListing(&writer, .{ .enabled = true, .settings = .saved, .scopes = &scopes }, &.{key});
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"projectRemoved\":true") == null);
 
     writer = std.Io.Writer.fixed(&buffer);
     try writeMemoryView(&writer, .contains_credential);

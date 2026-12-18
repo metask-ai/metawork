@@ -39,6 +39,10 @@ pub const LiveAttachment = struct {
     /// carries. A fresh or restored Session carries none, so this starts
     /// empty and the next Run installs the current files.
     instructions: ?instructions.Installed = null,
+    /// Process-local proof of the memory section this Session's profile
+    /// carries: the SHA-256 of its text, null for none. A fresh or restored
+    /// Session carries none.
+    memory_key: ?[32]u8 = null,
 };
 
 pub const ClosingAttachment = struct {

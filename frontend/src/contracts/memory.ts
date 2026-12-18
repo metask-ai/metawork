@@ -50,6 +50,8 @@ export type MemoryEntry = { file: string; version: string } & (
 );
 
 export type MemoryScopeView = MemoryScopeRef & {
+  /** The user no longer has an entry for this project. */
+  projectRemoved: boolean;
   /** A project's name and folder from its `scope.json`, when readable. */
   name: string | null;
   root: string | null;
@@ -190,10 +192,15 @@ function decodeScope(value: unknown, path: string): MemoryScopeView {
   const item = object(value, path, [
     "scope",
     "projectKey",
+    "projectRemoved",
     "name",
     "root",
     "entries",
   ]);
+  const projectRemoved = booleanValue(
+    item.projectRemoved,
+    `${path}.projectRemoved`,
+  );
   const scope = enumValue(item.scope, `${path}.scope`, [
     "global",
     "project",
@@ -202,15 +209,21 @@ function decodeScope(value: unknown, path: string): MemoryScopeView {
   const root = nullableString(item.root, `${path}.root`);
   const entries = arrayValue(item.entries, `${path}.entries`, decodeEntry);
   if (scope === "global") {
-    if (item.projectKey !== null || name !== null || root !== null)
+    if (
+      item.projectKey !== null ||
+      name !== null ||
+      root !== null ||
+      projectRemoved
+    )
       fail(path, "the global scope has no project");
-    return { scope, projectKey: null, name, root, entries };
+    return { scope, projectKey: null, projectRemoved, name, root, entries };
   }
   if ((name === null) !== (root === null))
     fail(path, "a project's name and folder come together");
   return {
     scope,
     projectKey: projectKey(item.projectKey, `${path}.projectKey`),
+    projectRemoved,
     name,
     root,
     entries,

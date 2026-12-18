@@ -175,7 +175,14 @@ function MemoryScope({
       : (scope.name ?? t("settings.memory.project_unnamed"));
   return (
     <div className="settings-memory-scope">
-      <h3 className="settings-group-label">{title}</h3>
+      <h3 className="settings-group-label">
+        {title}
+        {scope.projectRemoved ? (
+          <span className="settings-memory-removed">
+            {t("settings.memory.project_removed")}
+          </span>
+        ) : null}
+      </h3>
       {scope.root !== null ? (
         <code className="settings-instructions-path" title={scope.root}>
           {scope.root}

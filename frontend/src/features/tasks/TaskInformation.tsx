@@ -8,6 +8,29 @@ import { DiagnosticDisclosure } from "../../components/ui/DiagnosticDisclosure.t
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
+import type { RunMemory } from "../../contracts/memory-tool.ts";
+
+/** What memory the Run carried, as the Host said: only how many notes the
+ * Run's system prompt listed, not whether the model used them. */
+function memoryStatus(
+  memory: RunMemory,
+  t: (id: MessageId, values?: Record<string, string>) => string,
+) {
+  switch (memory.state) {
+    case "off":
+      return t("task.memory.off");
+    case "unavailable":
+      return t(`task.memory.unavailable.${memory.reason}`);
+    case "applied": {
+      const carried = t("task.memory.applied", {
+        n: String(memory.global + memory.project),
+      });
+      return memory.omitted === 0
+        ? carried
+        : `${carried} · ${t("task.memory.omitted", { n: String(memory.omitted) })}`;
+    }
+  }
+}
 
 /** What one instruction file contributed to the Run, as the Host said. */
 function instructionStatus(
@@ -177,6 +200,18 @@ export function TaskInformation({
                     </div>
                   )}
                 </>
+              )}
+              {executionRun?.memory && (
+                <div>
+                  <dt>
+                    {t(
+                      activeRun
+                        ? "task.current_run_memory"
+                        : "task.last_run_memory",
+                    )}
+                  </dt>
+                  <dd>{memoryStatus(executionRun.memory, t)}</dd>
+                </div>
               )}
               {task.mcpAuthority && (
                 <div>

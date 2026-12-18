@@ -10,7 +10,13 @@ import { useI18n } from "../../i18n/context.ts";
 import type { SettingsFocusTarget } from "../../stores/navigation.ts";
 
 export type SettingsSection =
-  "general" | "account" | "models" | "instructions" | "archived" | "about";
+  | "general"
+  | "account"
+  | "models"
+  | "instructions"
+  | "memory"
+  | "archived"
+  | "about";
 
 /**
  * The Settings page of the app layer (plan D8): its layout, its navigation,
@@ -26,6 +32,7 @@ export function SettingsPage({
   account,
   models,
   instructions,
+  memory,
   archived,
   about,
 }: {
@@ -45,6 +52,11 @@ export function SettingsPage({
   instructions?: (
     headingRef: RefObject<HTMLHeadingElement | null>,
   ) => ReactNode;
+  /**
+   * The Memory section, when there is one. Like Instructions, it shows its
+   * own heading, with the ref the page focuses when the section opens.
+   */
+  memory?: (headingRef: RefObject<HTMLHeadingElement | null>) => ReactNode;
   /** The archived tasks section, which shows and focuses its own heading. */
   archived?: ReactNode;
   /** What the About section shows under its heading. */
@@ -60,6 +72,8 @@ export function SettingsPage({
   const accountHeading = useRef<HTMLHeadingElement>(null);
   const modelsHeading = useRef<HTMLHeadingElement>(null);
   const instructionsHeading = useRef<HTMLHeadingElement>(null);
+  const memoryHeading = useRef<HTMLHeadingElement>(null);
+  const hasMemory = memory !== undefined;
   const aboutHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (focusTarget === "archived") {
@@ -68,8 +82,10 @@ export function SettingsPage({
       setActiveSection("models");
     } else if (focusTarget === "account") {
       setActiveSection("account");
+    } else if (focusTarget === "memory" && hasMemory) {
+      setActiveSection("memory");
     }
-  }, [focusTarget]);
+  }, [focusTarget, hasMemory]);
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       if (activeSection === "general" && focusTarget === "title") {
@@ -80,6 +96,8 @@ export function SettingsPage({
         modelsHeading.current?.focus();
       } else if (activeSection === "instructions") {
         instructionsHeading.current?.focus();
+      } else if (activeSection === "memory") {
+        memoryHeading.current?.focus();
       } else if (activeSection === "about") {
         aboutHeading.current?.focus();
       }
@@ -177,6 +195,22 @@ export function SettingsPage({
               <span>{t("settings.instructions")}</span>
             </a>
           )}
+          {memory && (
+            <a
+              className="focus-ring"
+              href="#settings-memory"
+              aria-current={activeSection === "memory" ? "location" : undefined}
+              onClick={(event) => {
+                event.preventDefault();
+                setActiveSection("memory");
+              }}
+            >
+              <span className="settings-nav-icon" aria-hidden="true">
+                <Icon name="history" />
+              </span>
+              <span>{t("settings.memory")}</span>
+            </a>
+          )}
           <a
             className="focus-ring"
             href="#settings-archived"
@@ -218,6 +252,7 @@ export function SettingsPage({
           </h1>
           {activeSection === "instructions" &&
             instructions?.(instructionsHeading)}
+          {activeSection === "memory" && memory?.(memoryHeading)}
           {activeSection === "archived" && archived}
           {activeSection === "about" && (
             <section

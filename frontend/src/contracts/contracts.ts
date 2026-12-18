@@ -2,6 +2,7 @@ import type {
   ScheduledTasksPermissionPresentation,
   ScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
+import type { MemoryToolPresentation, RunMemory } from "./memory-tool.ts";
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
@@ -620,7 +621,8 @@ export type ToolPresentation =
         content: string;
       } | null;
     }
-  | ScheduledTasksToolPresentation;
+  | ScheduledTasksToolPresentation
+  | MemoryToolPresentation;
 export type ToolView = {
   afterOutputCount: number | null;
   bash: {
@@ -676,6 +678,7 @@ export const processToolKinds = [
   "skill",
   "manage_mcp",
   "scheduled_tasks",
+  "memory",
   "mcp",
   "other",
 ] as const;
@@ -1264,6 +1267,8 @@ export type RunView = {
   submittedAtUnixMs: string | null;
   finishedAtUnixMs: string | null;
   instructions: RunInstructions | null;
+  /** What memory the Run carried; null for history from before this Host. */
+  memory: RunMemory | null;
   id: string;
   conversationCoverage: ConversationCoverage;
   /** Whether this run's own message can still be edited and rerun from. */

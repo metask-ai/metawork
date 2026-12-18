@@ -456,6 +456,24 @@ pub const Store = struct {
         return state.revision;
     }
 
+    /// A note the model may read: one that decodes and holds no credential.
+    pub const CleanNote = struct { note: format.Note, version: format.Version };
+
+    /// A scope's notes that may be shown and indexed, newest first, each
+    /// with its version; none for a scope that has no directory yet. Points
+    /// into the store: valid until its next change.
+    pub fn cleanEntries(self: *Store, arena: std.mem.Allocator, scope: Scope) std.mem.Allocator.Error![]CleanNote {
+        const state = self.scopeState(scope) orelse return &.{};
+        const clean = try self.cleanNotes(arena, state);
+        const out = try arena.alloc(CleanNote, clean.len);
+        for (clean, out) |note, *slot| {
+            var storage: [format.max_id_bytes + format.note_suffix.len]u8 = undefined;
+            const index = state.find(format.fileName(note.id, &storage)).?;
+            slot.* = .{ .note = note, .version = state.entries.items[index].version };
+        }
+        return out;
+    }
+
     pub fn list(self: *Store, arena: std.mem.Allocator) std.mem.Allocator.Error!Listing {
         var scopes: std.ArrayList(ScopeListing) = .empty;
         if (self.global) |*state| try scopes.append(arena, try self.listScope(arena, state));

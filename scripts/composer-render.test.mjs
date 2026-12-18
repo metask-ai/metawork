@@ -281,6 +281,7 @@ function renderCompletedSurface(
         submittedAtUnixMs: null,
         finishedAtUnixMs: null,
         instructions: null,
+        memory: null,
         terminal: pendingUi
           ? null
           : {

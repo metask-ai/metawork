@@ -7,6 +7,7 @@ const office_component = @import("metawork_product_office_component");
 const office_handoff = @import("office_handoff.zig");
 const office_requests = @import("office_requests.zig");
 const scheduled_task_requests = @import("scheduled_task_requests.zig");
+pub const memory_requests = @import("memory_requests.zig");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
@@ -1906,6 +1907,9 @@ pub const Runtime = struct {
     /// Runs' ManageScheduledTasks calls, from their callbacks' threads to
     /// the main thread (scheduled_task_requests.zig).
     scheduled_task_requests: scheduled_task_requests.Mailbox,
+    /// Runs' ManageMemory calls, from their callbacks' threads to the main
+    /// thread (memory_requests.zig).
+    memory_requests: memory_requests.Mailbox,
     inbox: inbox.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
@@ -2269,6 +2273,7 @@ pub const Runtime = struct {
             .skill = skill,
             .change_notifier = configuration.change_notifier,
             .scheduled_task_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
+            .memory_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
             .system_time_zone = configuration.system_time_zone,
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
@@ -3686,13 +3691,25 @@ pub const Runtime = struct {
         /// A scheduled occurrence's Run, which nobody may be watching.
         unattended: bool,
     ) std.mem.Allocator.Error!product_instructions.Preparation {
+        return self.prepareRunInstructionsFor(task_id, workspace, unattended, false);
+    }
+
+    /// `reread`: read the files whatever the Session carries, so a changed
+    /// memory section is installed with them.
+    pub fn prepareRunInstructionsFor(
+        self: *Runtime,
+        task_id: u64,
+        workspace: product_workspace.TaskAuthority,
+        unattended: bool,
+        reread: bool,
+    ) std.mem.Allocator.Error!product_instructions.Preparation {
         var paths = try product_instructions.resolveTaskPaths(self.allocator, self.canonical_user_home, .{
             .root = workspace.canonical_root,
             .manual = workspace.kind == .manual,
             .explicitly_trusted = workspace.trust == .explicitly_trusted,
         });
         defer paths.deinit(self.allocator);
-        const installed = if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
+        const installed = if (reread) null else if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
         return product_instructions.prepare(self.io, self.allocator, paths, installed, unattended);
     }
 
@@ -3813,6 +3830,24 @@ pub const Runtime = struct {
         return try store.list(arena);
     }
 
+    /// What memory a Task's next Run is to carry (memory_requests.zig).
+    pub fn prepareRunMemory(self: *Runtime, task_id: u64) std.mem.Allocator.Error!memory_requests.OwnedPreparation {
+        return memory_requests.prepare(self, task_id);
+    }
+
+    /// The keys of the projects the user still has entries for: a project
+    /// scope with any other key belongs to a removed entry. Points into
+    /// `arena`.
+    pub fn memoryProjectKeys(self: *const Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error![]memory.format.ProjectKey {
+        var keys: std.ArrayList(memory.format.ProjectKey) = .empty;
+        for (0..self.workspace.slotCount()) |index| {
+            const facts = self.workspace.factsAt(index) orelse continue;
+            if (!facts.projectAvailable()) continue;
+            try keys.append(arena, memory.format.ProjectKey.of(facts.canonical_root));
+        }
+        return keys.items;
+    }
+
     pub fn viewMemory(self: *Runtime, arena: std.mem.Allocator, scope: memory.Scope, file: []const u8) std.mem.Allocator.Error!memory.store.View {
         const store = if (self.memory_store) |*value| value else return .unavailable;
         return store.view(arena, scope, file);
@@ -3840,7 +3875,7 @@ pub const Runtime = struct {
         return store.setEnabled(enabled);
     }
 
-    fn memoryNow(self: *const Runtime) memory.format.Timestamp {
+    pub fn memoryNow(self: *const Runtime) memory.format.Timestamp {
         const nanoseconds = std.Io.Timestamp.now(self.io, .real).nanoseconds;
         return .{ .seconds = @intCast(@max(0, @divFloor(nanoseconds, std.time.ns_per_s))) };
     }
@@ -5133,6 +5168,7 @@ pub const Runtime = struct {
         if (self.mcp) |*runtime| runtime.closeInstallation(self.io);
         self.office_handoff.close(self.io);
         self.scheduled_task_requests.close(self.io);
+        self.memory_requests.close(self.io);
         self.inbox.stop();
         self.file_actions.stopAdmission();
         self.cancelSnapshot();
@@ -6030,6 +6066,8 @@ pub const Runtime = struct {
         // Runs' ManageScheduledTasks calls, answered through the entries the
         // Scheduled Tasks page uses; their callbacks never wait for this.
         scheduled_task_requests.serve(self);
+        // Runs' ManageMemory calls, answered through the Memory store.
+        memory_requests.serve(self);
         // Agent readiness is a Product lifecycle wake, not a Renderer wake.
         // Reconcile even when no Renderer is connected so background Runs can
         // request termination and Schedules can consume their terminal facts.
@@ -7031,6 +7069,7 @@ pub const Runtime = struct {
         self.inbox.deinit();
         if (self.memory_store) |*store| store.deinit();
         self.scheduled_task_requests.deinit();
+        self.memory_requests.deinit();
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
@@ -8034,7 +8073,15 @@ pub const Runtime = struct {
         };
         slot.delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(workspace) else null;
         slot.file_readers_root = workspace.canonical_root;
-        slot.instructions = try self.prepareRunInstructions(task_id, workspace, false);
+        // Memory first: a section other than the one the Session carries
+        // has the instruction files read again, so the profile is
+        // installed whole (docs/product-architecture.md, 记忆存储).
+        slot.memory = try self.prepareRunMemory(task_id);
+        const memory_key: ?[32]u8 = switch (slot.memory.?.value) {
+            .ready => |ready| ready.key,
+            .off, .unavailable => null,
+        };
+        slot.instructions = try self.prepareRunInstructionsFor(task_id, workspace, false, !std.meta.eql(memory_key, self.task_runtime.installedMemoryKey(task_id)));
         if (slot.staged.borrow != null) {
             slot.acceptance = .{
                 .borrow = &slot.staged.borrow.?,
@@ -8058,6 +8105,7 @@ pub const Runtime = struct {
             .video = &slot.video,
             .delivery = &slot.delivery,
             .instructions = &slot.instructions.?,
+            .memory = &slot.memory.?.value,
             .reasoning_effort = self.taskReasoningEffort(task_id),
             .command_input = command,
         };
@@ -8080,6 +8128,8 @@ pub const Runtime = struct {
         slot.delivery = null;
         if (slot.instructions) |*value| value.deinit();
         slot.instructions = null;
+        if (slot.memory) |*value| value.deinit();
+        slot.memory = null;
         if (slot.staged.borrow) |*borrow| borrow.rollback();
         slot.staged.borrow = null;
         slot.file_readers_root = null;
@@ -8099,6 +8149,7 @@ pub const Runtime = struct {
         return .{
             .mcp_manage = if (self.mcp) |*runtime| runtime.manageInput(self.io) else null,
             .schedule_tool = self.scheduled_task_requests.input(self.io),
+            .memory_tool = self.memory_requests.input(self.io),
             .run_clock = self.run_clock,
             .text = self.taskRuntimeTextProjection(),
             .release = self.taskRuntimeReleaseEffects(),

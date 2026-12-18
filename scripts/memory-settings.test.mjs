@@ -81,6 +81,7 @@ function listing(overrides = {}) {
       {
         scope: "global",
         projectKey: null,
+        projectRemoved: false,
         name: null,
         root: null,
         entries: [
@@ -105,6 +106,7 @@ function listing(overrides = {}) {
       {
         scope: "project",
         projectKey,
+        projectRemoved: true,
         name: "Annual report",
         root: "C:\\Work\\Report",
         entries: [],
@@ -189,6 +191,8 @@ test("the section lists each scope, and files that are not notes only as such", 
   );
   await screen.findByText("Global (every task)");
   await screen.findByText("Annual report");
+  // The person no longer has this project's entry.
+  await screen.findByText("Project removed");
   await screen.findByText("No memories yet.");
   await screen.findByText(
     "The file is not in the memory format. You can only delete it.",
@@ -342,6 +346,15 @@ test("the decoders refuse replies that break the contract", () => {
             { file: "a.md", version: "short", state: "contains_credential" },
           ],
         },
+      ],
+    }),
+  );
+  assert.throws(() =>
+    decodeMemoryListing({
+      ...listing(),
+      scopes: [
+        { ...listing().scopes[0], projectRemoved: true },
+        listing().scopes[1],
       ],
     }),
   );

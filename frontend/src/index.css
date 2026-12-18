@@ -1149,6 +1149,12 @@ summary::-webkit-details-marker {
   min-width: 0;
 }
 
+.settings-memory-removed {
+  margin-left: 8px;
+  font-size: var(--text-label);
+  font-weight: 400;
+}
+
 .settings-memory-list {
   display: grid;
   gap: 8px;
@@ -10901,6 +10907,17 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   display: grid;
   gap: 6px;
   margin-bottom: 12px;
+}
+
+.memory-tool-value {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.memory-tool-heading,
+.memory-tool-hint {
+  margin: 0;
+  font-size: var(--text-label);
 }
 
 .tool-detail-fact {
