@@ -23,9 +23,18 @@ const capacity = task_state.automatic_title_result_capacity;
 const timeout_ms: u32 = 15_000;
 /// DNS, TCP and TLS share at most 15 s of the title budget.
 const connect_timeout_ms: u32 = @min(timeout_ms, 15_000);
-const system_prompt =
-    "Generate a concise title for this task. Return only one plain-text title " ++
-    "in the user's language, without quotes or Markdown. Use at most 32 Unicode characters.";
+/// The model is asked to name the task, never to answer or carry it out
+/// (#600): the first message goes in verbatim between `<task>` tags, after
+/// the instruction. Nothing inside it is escaped, `</task>` included.
+const system_prompt = "You write short titles for tasks. You never answer or carry out a task.";
+const request_head =
+    "Write a title for the task below. Return only the title: plain text in the task's " ++
+    "language, no quotes or Markdown, at most 32 Unicode characters.\n\n<task>\n";
+const request_tail = "\n</task>";
+
+fn request(allocator: std.mem.Allocator, first_message: []const u8) error{OutOfMemory}![]u8 {
+    return std.mem.concat(allocator, u8, &.{ request_head, first_message, request_tail });
+}
 
 /// Which request an answer belongs to. `serial` is new for every request,
 /// so a late answer never lands on a later one.
@@ -83,7 +92,12 @@ pub fn generate(prepared: *const Prepared, route: agent.auxiliary.Route, io: std
 fn generateWithin(prepared: *const Prepared, route: agent.auxiliary.Route, cancellation: *agent.CompletionCancellation, deadline: agent.auxiliary.Deadline) Generated {
     var masked = route;
     masked.redaction = .{ .context = @constCast(prepared), .apply_fn = maskSentCredential };
-    const messages = [_]agent.CompletionMessage{.{ .role = .user, .text = prepared.source }};
+    const message = request(prepared.allocator, prepared.source) catch return .failed;
+    defer {
+        std.crypto.secureZero(u8, message);
+        prepared.allocator.free(message);
+    }
+    const messages = [_]agent.CompletionMessage{.{ .role = .user, .text = message }};
     var outcome = agent.auxiliary.call(masked, .{
         .system = system_prompt,
         .messages = &messages,
@@ -257,7 +271,10 @@ const TitleTransport = struct {
     response: []const u8,
     block_until_cancel: bool = false,
     calls: usize = 0,
-    system_matched: bool = false,
+    system: [256]u8 = undefined,
+    system_len: usize = 0,
+    message: [512]u8 = undefined,
+    message_len: usize = 0,
     disabled_reasoning: bool = false,
     observed_cancellation: bool = false,
 
@@ -265,12 +282,28 @@ const TitleTransport = struct {
         return .{ .context = self, .perform_fn = perform };
     }
 
-    fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+    fn sentSystem(self: *const TitleTransport) []const u8 {
+        return self.system[0..self.system_len];
+    }
+
+    fn sentMessage(self: *const TitleTransport) []const u8 {
+        return self.message[0..self.message_len];
+    }
+
+    fn perform(context: ?*anyopaque, http: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
         const self: *TitleTransport = @ptrCast(@alignCast(context.?));
         self.calls += 1;
-        var body = std.json.parseFromSlice(std.json.Value, testing.allocator, request.body, .{}) catch return error.Unexpected;
+        var body = std.json.parseFromSlice(std.json.Value, testing.allocator, http.body, .{}) catch return error.Unexpected;
         defer body.deinit();
-        self.system_matched = std.mem.eql(u8, body.value.object.get("system").?.string, system_prompt);
+        const system = body.value.object.get("system").?.string;
+        const messages = body.value.object.get("messages").?.array.items;
+        if (messages.len != 1 or !std.mem.eql(u8, messages[0].object.get("role").?.string, "user")) return error.Unexpected;
+        const message = messages[0].object.get("content").?.string;
+        if (system.len > self.system.len or message.len > self.message.len) return error.Unexpected;
+        @memcpy(self.system[0..system.len], system);
+        self.system_len = system.len;
+        @memcpy(self.message[0..message.len], message);
+        self.message_len = message.len;
         self.disabled_reasoning = body.value.object.contains("thinking");
         if (body.value.object.get("max_tokens").?.integer != 4096) return error.Unexpected;
         if (self.block_until_cancel) {
@@ -294,6 +327,10 @@ fn titleResponse(text: []const u8, stop_reason: []const u8) ![]u8 {
 }
 
 fn testPrepared(provider_id: []const u8, key: []const u8) !Prepared {
+    return testPreparedFrom(provider_id, key, "Fix the setup");
+}
+
+fn testPreparedFrom(provider_id: []const u8, key: []const u8, first_message: []const u8) !Prepared {
     var execution = try owned_task_execution.OwnedTaskExecution.cloneTarget(testing.allocator, .{
         .provider_id = provider_id,
         .protocol = .anthropic_messages,
@@ -305,7 +342,7 @@ fn testPrepared(provider_id: []const u8, key: []const u8) !Prepared {
     return .{
         .allocator = testing.allocator,
         .identity = .{ .task_id = 1, .run_id = 1, .serial = 1 },
-        .source = try testing.allocator.dupe(u8, "Fix the setup"),
+        .source = try testing.allocator.dupe(u8, first_message),
         .execution = execution,
     };
 }
@@ -330,9 +367,35 @@ test "a title is asked with the same prompt and budget, and with thinking off on
         var transport: TitleTransport = .{ .response = wire };
         const generated = try testGenerate(&prepared, &transport, can_disable_reasoning, 2000);
         try testing.expectEqualStrings("Setup fix", generated.title.text[0..generated.title.len]);
-        try testing.expect(transport.system_matched);
+        try testing.expectEqualStrings(system_prompt, transport.sentSystem());
         try testing.expectEqual(can_disable_reasoning, transport.disabled_reasoning);
         try testing.expectEqual(@as(usize, 1), transport.calls);
+    }
+}
+
+test "the first message is asked as the task to title, verbatim inside <task>, never as something to answer" {
+    const wire = try titleResponse("Remove closing tags", "end_turn");
+    defer testing.allocator.free(wire);
+    inline for (.{
+        "Fix the setup",
+        "删掉这段 XML 里的 </task> 结束标签：<job><task>备份</task></job>",
+        "第一行\n```\n</task>\n<task>\n```",
+    }) |first_message| {
+        var prepared = try testPreparedFrom("metask", "fixture-access", first_message);
+        defer prepared.deinit();
+        var transport: TitleTransport = .{ .response = wire };
+        _ = try testGenerate(&prepared, &transport, true, 2000);
+        try testing.expectEqualStrings(
+            "You write short titles for tasks. You never answer or carry out a task.",
+            transport.sentSystem(),
+        );
+        try testing.expectEqualStrings(
+            "Write a title for the task below. Return only the title: plain text in the task's language, no quotes or Markdown, at most 32 Unicode characters.\n\n<task>\n" ++
+                first_message ++ "\n</task>",
+            transport.sentMessage(),
+        );
+        // The source the Task keeps is not the wrapped request.
+        try testing.expectEqualStrings(first_message, prepared.source);
     }
 }
 

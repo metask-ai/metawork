@@ -277,7 +277,7 @@ PermissionProfile 的最小充分证据必须跨越实际 owner：Core probe 固
 
 自动评审新增的验证责任按 owner 分层：permission leaf 固定策略正文提取、输入边界、精确 JSON string 决定、未知字段与不完整结果拒绝、取消/超时静默和分配失败；Task lifecycle 固定身份令牌、人工/自动先提交者生效、原 request choice、durable candidate commit 与旧审计恢复；Control lifecycle 固定独立 owned job、有界容量包含取消中资源、脱敏、Host/MCP 统一审核接线、Task 删除不持有 lease、迟到丢弃和 shutdown join 顺序。History SQL 与 framing codec 覆盖全局默认模式和旧 Task 原配置的独立重启恢复。Bridge/Renderer 覆盖严格字段、模式与 profile 一致性、即时评审状态、审批卡仅在需要人工决定时出现及转人工后按钮和键盘决定可用、已处理审批只保留审计事实、人工拒绝后的本次操作未执行提示、缺少权限终止时的结果说明，以及审核来源/理由、费用和非安全保证说明。正式 Native graph 与跨语言 fixture 是接入完成门槛；真实 WebView 视觉与模型误判、转人工率、延迟和费用评测是独立证据，不得以 fake Completion 回归宣称已经验证模型安全或桌面体验。
 
-自动标题的验证责任：Task 单测固定提示词与预算不变、模型声明可关闭思考时关闭、回复未完成（触顶、拒答等）、超长或超时保留临时标题，以及只遮掉作为密钥的已发送凭据；Control lifecycle 固定首个 Run 被接纳即发出请求、这一轮仍在运行时标题即可落地、停止这一轮后标题照常落地、删除 Task 取消请求、改名后不覆盖；Metask 凭据回归固定请求带接纳时的凭据并在标题中遮掉。真实模型下标题出现得多快不由 fake Completion 证明。
+自动标题的验证责任：Task 单测固定请求原文与预算不变（系统提示词，以及把第一条消息原样放进 `<task>` 的用户消息，正文里的 `</task>` 不转义）、模型声明可关闭思考时关闭、回复未完成（触顶、拒答等）、超长或超时保留临时标题，以及只遮掉作为密钥的已发送凭据；Control lifecycle 固定首个 Run 被接纳即发出请求、这一轮仍在运行时标题即可落地、停止这一轮后标题照常落地、删除 Task 取消请求、改名后不覆盖；Metask 凭据回归固定请求带接纳时的凭据并在标题中遮掉。真实模型下标题出现得多快不由 fake Completion 证明。
 
 ### 自动审批质量与可读性
 
