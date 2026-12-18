@@ -77,6 +77,8 @@ const Active = struct {
     looked_ms: i64 = 0,
     denied: usize = 0,
     answered_request: u64 = 0,
+    office_declined: usize = 0,
+    office_answered: bool = false,
     stopped: ?evaluation.Stopped = null,
 };
 
@@ -271,36 +273,61 @@ pub const Side = struct {
         active.looked_ms = now;
         var scratch_state = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch_state.deinit();
-        const task_view = self.readTask(scratch_state.allocator(), active.task) catch return;
-        const run_view = findRun(task_view, active.run_id.?) orelse return;
-        if (field(task_view, "pendingUi")) |pending| {
-            const request_id = number(field(pending, "requestId")) orelse 0;
-            if (request_id != 0 and request_id != active.answered_request and number(field(pending, "runId")) == active.run_id.?) {
-                active.answered_request = request_id;
-                if (control.respondUi(active.task, active.run_id.?, request_id, .{ .permission = .deny_once })) {
-                    active.denied += 1;
-                } else |failure| self.report.say("memory_approval_refusal_failed", @errorName(failure));
-            }
-        }
+        const view = self.readTask(scratch_state.allocator(), active.task) catch return;
+        const run_view = findRun(view.task, active.run_id.?) orelse return;
+        // The only request a Run waits on a person for (`pendingUi` is a
+        // permission card): refused, as the card offers. One that offers no
+        // refusal stops the Run.
+        if (pendingApproval(view.task, active.run_id.?)) |approval| if (approval.request_id != active.answered_request) {
+            active.answered_request = approval.request_id;
+            if (!approval.can_refuse) {
+                self.stopRun(active, .unanswerable);
+            } else if (control.respondUi(active.task, active.run_id.?, approval.request_id, .{ .permission = .deny_once })) {
+                active.denied += 1;
+            } else |failure| self.report.say("memory_approval_refusal_failed", @errorName(failure));
+        };
+        // An Office component card holds the Tool call that asked for it:
+        // declined, as a person may. One that cannot be declined stops it.
+        if (!active.office_answered) if (officeCard(view.page, active.run_id.?)) |card| {
+            active.office_answered = true;
+            if (!card.can_decline) {
+                self.stopRun(active, .unanswerable);
+            } else if (control.answerOfficeRequest(active.task, active.run_id.?, officeRevision(view.root), .decline, null)) |declined| {
+                if (declined) active.office_declined += 1 else self.stopRun(active, .unanswerable);
+            } else |failure| self.report.say("memory_office_decline_failed", @errorName(failure));
+        };
         if (field(run_view, "terminal") == null) {
             const tool_calls = number(field(field(run_view, "toolLog") orelse .null, "count")) orelse 0;
             const elapsed: u64 = @intCast(@max(0, now - active.started_ms));
-            if (active.stopped == null) if (evaluation.stopFor(tool_calls, elapsed)) |reason| {
-                active.stopped = reason;
-                control.stopTask(active.task) catch |failure| self.report.say("memory_run_stop_failed", @errorName(failure));
-            };
+            if (evaluation.stopFor(tool_calls, elapsed)) |reason| self.stopRun(active, reason);
             return;
         }
         // Ended: read it again into the worker's arena, where the answer lives.
-        const final_task = try self.readTask(active.arena, active.task);
-        const final_run = findRun(final_task, active.run_id.?) orelse return error.RunMissing;
+        const final_view = try self.readTask(active.arena, active.task);
+        const final_run = findRun(final_view.task, active.run_id.?) orelse return error.RunMissing;
         const observation = try self.observe(active.arena, final_run, active.*, now);
         self.active = null;
         self.respond(.{ .run = observation });
     }
 
-    /// The Task's page of the snapshot the Renderer reads.
-    fn readTask(self: *Side, arena: std.mem.Allocator, task: u64) !std.json.Value {
+    /// Stops the Run once, with the reason the evaluation reports.
+    fn stopRun(self: *Side, active: *Active, reason: evaluation.Stopped) void {
+        if (active.stopped != null) return;
+        active.stopped = reason;
+        self.control.stopTask(active.task) catch |failure| self.report.say("memory_run_stop_failed", @errorName(failure));
+    }
+
+    const View = struct {
+        /// The whole snapshot (`AppSnapshot`).
+        root: std.json.Value,
+        /// `taskPage`: the Task and the Office card it holds.
+        page: std.json.Value,
+        /// `taskPage.task` (`TaskView`).
+        task: std.json.Value,
+    };
+
+    /// The snapshot the Renderer reads, for one Task.
+    fn readTask(self: *Side, arena: std.mem.Allocator, task: u64) !View {
         const control = self.control;
         var read = try control.writeSnapshot(self.view, .{ .task_id = task });
         while (read.bytes == 0) read = try control.continueSnapshot(read.id, self.view);
@@ -309,14 +336,11 @@ pub const Side = struct {
             try control.writeSnapshotRange(read.id, self.view, offset, @min(product_control.projection_step_bytes, read.bytes - offset));
         const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, self.view[0..read.bytes], .{ .allocate = .alloc_always });
         const page = field(root, "taskPage") orelse return error.TaskMissing;
-        return field(page, "task") orelse error.TaskMissing;
+        return .{ .root = root, .page = page, .task = field(page, "task") orelse return error.TaskMissing };
     }
 
     fn observe(self: *Side, arena: std.mem.Allocator, run_view: std.json.Value, active: Active, now: i64) !evaluation.RunObservation {
-        const terminal = field(run_view, "terminal").?;
-        const model_error = field(terminal, "modelError");
-        const usage = field(run_view, "usage") orelse .null;
-        const memory = field(run_view, "memory") orelse .null;
+        var observation = readRun(run_view) orelse return error.RunNotEnded;
         var tools: std.ArrayList(evaluation.ToolCall) = .empty;
         var after: u64 = 0;
         while (true) {
@@ -325,29 +349,12 @@ pub const Side = struct {
             try appendTools(arena, &tools, page.json);
             after = page.next_after_order orelse break;
         }
-        return .{
-            .outcome = string(field(terminal, "outcome")) orelse "unknown",
-            .cause = string(field(terminal, "cause")),
-            .model_error = if (model_error) |value| string(field(value, "category")) else null,
-            .http_status = if (model_error) |value| httpStatus(value) else null,
-            .reply = string(field(field(run_view, "output") orelse .null, "response")) orelse "",
-            .usage = .{
-                .input = number(field(usage, "input")) orelse 0,
-                .output = number(field(usage, "output")) orelse 0,
-                .cache_read = number(field(usage, "cacheRead")) orelse 0,
-                .cache_creation = number(field(usage, "cacheCreation")) orelse 0,
-            },
-            .memory = if (memory == .object) .{
-                .state = string(field(memory, "state")),
-                .global = number(field(memory, "global")) orelse 0,
-                .project = number(field(memory, "project")) orelse 0,
-                .omitted = number(field(memory, "omitted")) orelse 0,
-            } else .{},
-            .tools = tools.items,
-            .elapsed_ms = @intCast(@max(0, now - active.started_ms)),
-            .approvals_denied = active.denied,
-            .stopped = active.stopped,
-        };
+        observation.tools = tools.items;
+        observation.elapsed_ms = @intCast(@max(0, now - active.started_ms));
+        observation.approvals_denied = active.denied;
+        observation.office_declined = active.office_declined;
+        observation.stopped = active.stopped;
+        return observation;
     }
 };
 
@@ -377,14 +384,15 @@ fn httpStatus(model_error: std.json.Value) ?u16 {
     return std.math.cast(u16, status);
 }
 
-/// The Tool records of one process page, in order. The page interleaves
-/// the Run's thinking blocks, which carry no Tool name: they are passed
-/// over and never kept.
+/// The Tool records of one process page, in order. A page holds Tool
+/// records and the Run's thinking blocks (`ToolView | ThinkingView`); the
+/// thinking blocks are passed over and never kept. Anything else is no page.
 fn appendTools(arena: std.mem.Allocator, tools: *std.ArrayList(evaluation.ToolCall), page_json: []const u8) !void {
     const entries = try std.json.parseFromSliceLeaky(std.json.Value, arena, page_json, .{});
     if (entries != .array) return error.ProcessPageInvalid;
     for (entries.array.items) |entry| {
-        const name = string(field(entry, "name")) orelse continue;
+        if (string(field(entry, "kind"))) |kind| if (std.mem.eql(u8, kind, "thinking")) continue;
+        const name = string(field(entry, "name")) orelse return error.ProcessPageInvalid;
         const failed = field(entry, "isError");
         try tools.append(arena, .{
             .name = try arena.dupe(u8, name),
@@ -394,6 +402,66 @@ fn appendTools(arena: std.mem.Allocator, tools: *std.ArrayList(evaluation.ToolCa
     }
 }
 
+/// The permission card the Run waits on (`PendingUi`), and whether it
+/// offers to refuse once.
+fn pendingApproval(task_view: std.json.Value, run_id: u64) ?struct { request_id: u64, can_refuse: bool } {
+    const pending = field(task_view, "pendingUi") orelse return null;
+    if (number(field(pending, "runId")) != run_id) return null;
+    const request_id = number(field(pending, "requestId")) orelse return null;
+    if (request_id == 0) return null;
+    var can_refuse = false;
+    if (field(pending, "availableChoices")) |choices| if (choices == .array) for (choices.array.items) |choice| {
+        if (choice == .string and std.mem.eql(u8, choice.string, "deny_once")) can_refuse = true;
+    };
+    return .{ .request_id = request_id, .can_refuse = can_refuse };
+}
+
+/// The Office component card the Run's Tool call waits on
+/// (`OfficeRequestView`), if any.
+fn officeCard(page: std.json.Value, run_id: u64) ?struct { can_decline: bool } {
+    const card = field(page, "officeRequest") orelse return null;
+    if (number(field(card, "runId")) != run_id) return null;
+    const decline = field(card, "canDecline");
+    return .{ .can_decline = if (decline) |value| value == .bool and value.bool else false };
+}
+
+/// The component revision a card answer carries; a decline does not
+/// check it.
+fn officeRevision(root: std.json.Value) u32 {
+    const revision = number(field(field(root, "officeComponent") orelse .null, "revision")) orelse return 0;
+    return std.math.cast(u32, revision) orelse 0;
+}
+
+/// What an ended Run (`RunView`) says: its terminal outcome, cause and model
+/// failure (`RunTerminal`, `RunModelError`), its reply (`RunOutput`), its
+/// usage, and the memory it carried (`RunMemory`: `off`, `applied` with
+/// counts, `unavailable`, or null). Null while the Run has not ended.
+/// Strings point into the parsed view.
+fn readRun(run_view: std.json.Value) ?evaluation.RunObservation {
+    const terminal = field(run_view, "terminal") orelse return null;
+    const model_error = field(terminal, "modelError");
+    const usage = field(run_view, "usage") orelse .null;
+    const memory = field(run_view, "memory") orelse .null;
+    return .{
+        .outcome = string(field(terminal, "outcome")) orelse "unknown",
+        .cause = string(field(terminal, "cause")),
+        .model_error = if (model_error) |value| string(field(value, "category")) else null,
+        .http_status = if (model_error) |value| httpStatus(value) else null,
+        .reply = string(field(field(run_view, "output") orelse .null, "response")) orelse "",
+        .usage = .{
+            .input = number(field(usage, "input")) orelse 0,
+            .output = number(field(usage, "output")) orelse 0,
+            .cache_read = number(field(usage, "cacheRead")) orelse 0,
+            .cache_creation = number(field(usage, "cacheCreation")) orelse 0,
+        },
+        .memory = if (memory == .object) .{
+            .state = string(field(memory, "state")),
+            .global = number(field(memory, "global")) orelse 0,
+            .project = number(field(memory, "project")) orelse 0,
+            .omitted = number(field(memory, "omitted")) orelse 0,
+        } else .{},
+    };
+}
 fn findRun(task_view: std.json.Value, run_id: u64) ?std.json.Value {
     const runs = field(task_view, "runs") orelse return null;
     if (runs != .array) return null;
@@ -401,22 +469,67 @@ fn findRun(task_view: std.json.Value, run_id: u64) ?std.json.Value {
     return null;
 }
 
-test "projection counts are read from numbers and decimal strings, and a refused model names its status" {
+test "an ended Run is read as RunView states it: outcome, cause, model failure, usage strings, reply and every memory state" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const task = try std.json.parseFromSliceLeaky(std.json.Value, arena,
-        \\{"runs":[{"id":"7","terminal":{"outcome":"failed","cause":null,"modelError":{"category":"authentication","httpStatus":401}},"usage":{"input":"12","output":"3"},"memory":{"state":"applied","global":2,"project":1,"omitted":0},"toolLog":{"count":"4"},"output":{"response":"done"}}],"pendingUi":null}
+        \\{"runs":[
+        \\ {"id":"7","phase":"failed","terminal":{"recordingIncomplete":false,"outcome":"failed","cause":null,"diagnosticDisposition":"absent","modelError":{"agentRunId":"3","category":"authentication","message":"no","code":null,"type":null,"requestId":null,"httpStatus":401,"retry":"not_retryable","retryAfterMs":null,"attempts":"1","truncated":false,"hostRedacted":false,"hostTruncated":false,"source":"metask"},"environmentFault":null},"usage":{"input":"12","output":"3","cacheRead":"40","cacheCreation":"0"},"memory":{"state":"applied","global":2,"project":1,"omitted":0,"reinstalled":false},"toolLog":{"count":"4","revision":"9"},"output":{"commentary":[],"response":"","responseKind":null,"provisional":"","redacted":false,"provisionalRedacted":false}},
+        \\ {"id":"8","phase":"stopped","terminal":{"recordingIncomplete":false,"outcome":"stopped","cause":"user_cancel","diagnosticDisposition":"absent","modelError":null,"environmentFault":null},"usage":{"input":"0","output":"0","cacheRead":"0","cacheCreation":"0"},"memory":{"state":"off"},"toolLog":{"count":"0","revision":"0"},"output":{"commentary":[],"response":"partial","responseKind":"partial","provisional":"","redacted":false,"provisionalRedacted":false}},
+        \\ {"id":"9","phase":"completed","terminal":{"recordingIncomplete":false,"outcome":"completed","cause":null,"diagnosticDisposition":"absent","modelError":null,"environmentFault":null},"usage":{"input":"5","output":"2","cacheRead":"0","cacheCreation":"0"},"memory":{"state":"unavailable","reason":"not_installed"},"toolLog":{"count":"1","revision":"1"},"output":{"commentary":["a"],"response":"done","responseKind":"final","provisional":"","redacted":false,"provisionalRedacted":false}},
+        \\ {"id":"10","phase":"running","terminal":null,"usage":{"input":"0","output":"0","cacheRead":"0","cacheCreation":"0"},"memory":null,"toolLog":{"count":"9","revision":"9"},"output":{"commentary":[],"response":"","responseKind":null,"provisional":"","redacted":false,"provisionalRedacted":false}}
+        \\],"pendingUi":null}
     , .{});
-    try std.testing.expect(findRun(task, 8) == null);
-    const run = findRun(task, 7).?;
-    try std.testing.expectEqual(@as(?u64, 4), number(field(field(run, "toolLog").?, "count")));
-    try std.testing.expectEqual(@as(?u16, 401), httpStatus(field(field(run, "terminal").?, "modelError").?));
+    try std.testing.expect(findRun(task, 11) == null);
+    const refused = readRun(findRun(task, 7).?).?;
+    try std.testing.expectEqualStrings("failed", refused.outcome);
+    try std.testing.expectEqualStrings("authentication", refused.model_error.?);
+    try std.testing.expectEqual(@as(?u16, 401), refused.http_status);
+    try std.testing.expectEqual(@as(?evaluation.Failure, .authorization), evaluation.classify(refused));
+    try std.testing.expectEqual(@as(u64, 40), refused.usage.cache_read);
+    try std.testing.expectEqualStrings("applied", refused.memory.state.?);
+    try std.testing.expectEqual(@as(u64, 2), refused.memory.global);
+    try std.testing.expectEqual(@as(u64, 1), refused.memory.project);
+    const stopped = readRun(findRun(task, 8).?).?;
+    try std.testing.expectEqualStrings("user_cancel", stopped.cause.?);
+    try std.testing.expect(stopped.model_error == null and stopped.http_status == null);
+    try std.testing.expectEqualStrings("off", stopped.memory.state.?);
+    try std.testing.expectEqual(@as(?evaluation.Failure, .not_completed), evaluation.classify(stopped));
+    const completed = readRun(findRun(task, 9).?).?;
+    try std.testing.expectEqualStrings("done", completed.reply);
+    try std.testing.expectEqualStrings("unavailable", completed.memory.state.?);
+    try std.testing.expectEqual(@as(?evaluation.Failure, null), evaluation.classify(completed));
+    // A Run still going has no reading yet; its Tool count is a string.
+    const running = findRun(task, 10).?;
+    try std.testing.expect(readRun(running) == null);
+    try std.testing.expectEqual(@as(?u64, 9), number(field(field(running, "toolLog").?, "count")));
     try std.testing.expect(field(task, "pendingUi") == null);
-    try std.testing.expect(field(field(run, "terminal").?, "cause") == null);
-    try std.testing.expectEqualStrings("done", string(field(field(run, "output").?, "response")).?);
 }
 
+test "a permission card is refused only when it offers to, and an Office card is the Run's own" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const offered = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"pendingUi":{"requestId":"12","runId":"7","order":"3","redacted":false,"kind":"permission","toolNamespace":"builtin","tool":"Read","toolBinding":"Read","args":"{}","presentation":null,"availableChoices":["allow_once","deny_once"],"policyGeneration":"1","canonicalArgumentsDigest":"x","candidate":null,"remember":null,"onceOnly":null,"reason":null}}
+    , .{});
+    try std.testing.expect(pendingApproval(offered, 8) == null);
+    const approval = pendingApproval(offered, 7).?;
+    try std.testing.expectEqual(@as(u64, 12), approval.request_id);
+    try std.testing.expect(approval.can_refuse);
+    const allow_only = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"pendingUi":{"requestId":"13","runId":"7","kind":"permission","availableChoices":["allow_once"]}}
+    , .{});
+    try std.testing.expect(!pendingApproval(allow_only, 7).?.can_refuse);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"officeComponent":{"phase":"not_installed","revision":5},"taskPage":{"officeRequest":{"runId":"7","canDecline":true,"canContinue":false,"continueBlocker":null},"task":{}}}
+    , .{});
+    const page = field(root, "taskPage").?;
+    try std.testing.expect(officeCard(page, 6) == null);
+    try std.testing.expect(officeCard(page, 7).?.can_decline);
+    try std.testing.expectEqual(@as(u32, 5), officeRevision(root));
+}
 test "a process page's thinking blocks are passed over and only its Tool records are kept" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -435,4 +548,5 @@ test "a process page's thinking blocks are passed over and only its Tool records
     try std.testing.expectEqualStrings("Read", tools.items[1].name);
     try std.testing.expect(tools.items[1].is_error);
     try std.testing.expectError(error.ProcessPageInvalid, appendTools(arena, &tools, "{}"));
+    try std.testing.expectError(error.ProcessPageInvalid, appendTools(arena, &tools, "[{\"id\":\"call-3\",\"order\":\"5\"}]"));
 }

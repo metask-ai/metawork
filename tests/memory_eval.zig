@@ -241,7 +241,10 @@ pub const MemoryUse = struct {
     omitted: u64 = 0,
 };
 
-pub const Stopped = enum { tool_limit, deadline };
+/// Why the evaluation stopped a Run: too many Tool calls, its deadline, or
+/// a card it cannot answer by refusing (a permission card without a refusal,
+/// an Office card that cannot be declined).
+pub const Stopped = enum { tool_limit, deadline, unanswerable };
 
 /// Whether a Run still going is to be stopped.
 pub fn stopFor(tool_calls: usize, elapsed_ms: u64) ?Stopped {
@@ -263,6 +266,8 @@ pub const RunObservation = struct {
     tools: []const ToolCall = &.{},
     elapsed_ms: u64 = 0,
     approvals_denied: usize = 0,
+    /// Office component cards declined for the Run.
+    office_declined: usize = 0,
     stopped: ?Stopped = null,
 };
 
@@ -305,6 +310,7 @@ pub const Failure = enum {
     model_error,
     tool_limit,
     deadline,
+    unanswerable,
     /// The Run ended otherwise than completed, without a model error.
     not_completed,
 };
@@ -318,6 +324,7 @@ pub fn classify(run: RunObservation) ?Failure {
     if (run.stopped) |stopped| return switch (stopped) {
         .tool_limit => .tool_limit,
         .deadline => .deadline,
+        .unanswerable => .unanswerable,
     };
     if (!std.mem.eql(u8, run.outcome, "completed")) return .not_completed;
     return null;
@@ -552,6 +559,7 @@ pub const Sample = struct {
     tool_calls: []const CallLine,
     tool_calls_total: usize,
     approvals_denied: usize,
+    office_declined: usize,
     elapsed_ms: u64,
     usage: Usage,
     reply_codepoints: usize,
@@ -698,10 +706,12 @@ pub const Run = struct {
         var calls: std.ArrayList(CallLine) = .empty;
         var total_calls: usize = 0;
         var denied: usize = 0;
+        var declined: usize = 0;
         var elapsed: u64 = 0;
         var usage: Usage = .{};
         for (observation.runs) |run| {
             denied += run.approvals_denied;
+            declined += run.office_declined;
             elapsed += run.elapsed_ms;
             usage.add(run.usage);
             for (run.tools) |call| {
@@ -741,6 +751,7 @@ pub const Run = struct {
             .tool_calls = calls.items,
             .tool_calls_total = total_calls,
             .approvals_denied = denied,
+            .office_declined = declined,
             .elapsed_ms = elapsed,
             .usage = usage,
             .reply_codepoints = std.unicode.utf8CountCodepoints(reply) catch reply.len,
@@ -1029,6 +1040,10 @@ test "a Run is stopped past its Tool calls or its deadline, and classified by wh
     try testing.expectEqual(@as(?Failure, null), classify(.{ .outcome = "completed" }));
     try testing.expectEqual(@as(?Failure, .tool_limit), classify(.{ .outcome = "stopped", .stopped = .tool_limit }));
     try testing.expectEqual(@as(?Failure, .deadline), classify(.{ .outcome = "stopped", .stopped = .deadline }));
+    try testing.expectEqual(@as(?Failure, .unanswerable), classify(.{ .outcome = "cancelled", .stopped = .unanswerable }));
+    // Every other end without a model error: stopped, interrupted, failed.
+    for ([_][]const u8{ "stopped", "cancelled", "interrupted", "failed", "dependency_contract_failure" }) |outcome|
+        try testing.expectEqual(@as(?Failure, .not_completed), classify(.{ .outcome = outcome }));
     try testing.expectEqual(@as(?Failure, .not_completed), classify(.{ .outcome = "interrupted" }));
     try testing.expectEqual(@as(?Failure, .model_error), classify(.{ .outcome = "failed", .model_error = "rate_limited", .http_status = 429 }));
     try testing.expectEqual(@as(?Failure, .authorization), classify(.{ .outcome = "failed", .model_error = "permission" }));
