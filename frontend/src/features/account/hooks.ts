@@ -81,6 +81,8 @@ export type AccountCommands = {
   logout(): void;
   cancel(): void;
   openRecharge(): void;
+  /** Opens the Metask account page, where the picture and profile change. */
+  openAccountPage(): void;
   /** Dismisses the account's feedback entry `key` in the cycle shown. */
   dismissFeedback(key: string, cycle: number): void;
 };
@@ -298,12 +300,17 @@ export function useAccountCommands(
     runAccountCommand(() => client.account.cancelOperation(), "account.cancel");
   }
 
-  function openAccountRecharge() {
+  /// A fixed Metask page the Host opens in the system browser. Nothing
+  /// changes in the account; only a page that did not open says so.
+  function openMetaskPage(
+    page: "recharge" | "account_page",
+    invoke: () => Promise<AccountCommandResult>,
+  ) {
     void command.run(
       async () => {
         const begun = beginFeedback(
           feedbackStore.get(),
-          "account:recharge",
+          `account:${page}`,
           quietStatus("account.feedback.sending", { scope: "account" }),
         );
         write.current(() => begun.state);
@@ -313,14 +320,17 @@ export function useAccountCommands(
               state,
               begun.token,
               failed
-                ? attentionStatus("account.recharge_open_failed", {
-                    scope: "account",
-                  })
+                ? attentionStatus(
+                    page === "recharge"
+                      ? "account.recharge_open_failed"
+                      : "account.account_page_open_failed",
+                    { scope: "account" },
+                  )
                 : null,
             ),
           );
         try {
-          const result = await client.account.openRecharge();
+          const result = await invoke();
           finish(!result.accepted);
         } catch {
           finish(true);
@@ -337,7 +347,10 @@ export function useAccountCommands(
       runAccountCommand(() => client.account.refreshSummary()),
     logout: () => runAccountCommand(() => client.account.logout()),
     cancel: cancelAccountOperation,
-    openRecharge: openAccountRecharge,
+    openRecharge: () =>
+      openMetaskPage("recharge", () => client.account.openRecharge()),
+    openAccountPage: () =>
+      openMetaskPage("account_page", () => client.account.openAccountPage()),
     dismissFeedback: (key, cycle) =>
       write.current((state) => dismissFeedback(state, key, cycle)),
   };

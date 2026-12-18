@@ -606,6 +606,7 @@ export const zhCN: Record<MessageId, string> = {
   "account.command_failed":
     "MetaWork 无法完成该账号操作，请使用此处显示的恢复操作。",
   "account.recharge_open_failed": "无法打开 Metask 充值页面，请稍后重试。",
+  "account.account_page_open_failed": "无法打开 Metask 账户页面，请稍后重试。",
   "execution.command_rejected": "模型配置未更新，请刷新后重试。",
   "execution.command_failed": "模型配置结果尚未确认",
   "account.cancel_rejected": "该账号操作已经结束，MetaWork 已检查最新状态。",
@@ -2005,10 +2006,7 @@ export const zhCN: Record<MessageId, string> = {
     "无法保存位置。选择文件夹或恢复系统默认位置前，新自动工作区将暂停创建。",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork 无法确认位置是否已保存。新自动工作区已暂停；请选择文件夹或恢复系统默认位置。",
-  "account.avatar.choose": "更换头像（仅本次会话）",
-  "account.avatar.session": "头像仅在本次会话中显示。",
-  "account.avatar.invalid": "请选择不超过 2 MB 的 JPG、PNG 或 WebP 图片。",
-  "account.avatar.unreadable": "无法读取这张图片，请换一张重试。",
+  "account.avatar.edit": "在 Metask 官网修改头像",
   "settings.account_profile": "账户信息",
   "settings.account_usage": "账户用量",
   "settings.account_usage_scope":

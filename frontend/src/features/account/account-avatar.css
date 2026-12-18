@@ -1,4 +1,4 @@
-.session-avatar-image {
+.account-avatar-image {
   display: block;
   width: 100%;
   height: 100%;
@@ -8,17 +8,17 @@
   object-fit: cover;
 }
 
-.session-avatar-edit {
+.account-avatar-edit {
   position: relative;
   padding: 0;
   cursor: pointer;
 }
 
-.session-avatar-edit:disabled {
+.account-avatar-edit:disabled {
   cursor: default;
 }
 
-.session-avatar-pencil {
+.account-avatar-pencil {
   position: absolute;
   top: -2px;
   right: -3px;
@@ -32,24 +32,12 @@
   color: var(--ui-content-muted);
 }
 
-.session-avatar-edit:is(:hover, :focus-visible):enabled .session-avatar-pencil {
+.account-avatar-edit:is(:hover, :focus-visible):enabled .account-avatar-pencil {
   color: var(--ui-action-primary);
   border-color: var(--ui-action-primary-border);
 }
 
-.session-avatar-edit .session-avatar-pencil svg {
+.account-avatar-edit .account-avatar-pencil svg {
   width: 10px;
   height: 10px;
-}
-
-.session-avatar-message {
-  grid-column: 1 / -1;
-  grid-row: 2;
-  margin: 0;
-  color: var(--ui-content-muted);
-  font-size: 12px;
-}
-
-.session-avatar-message[role="alert"] {
-  color: var(--ui-content-error);
 }

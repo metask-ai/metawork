@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { AccountView } from "../../contracts/contracts.ts";
-import { SettingsAvatar } from "./AccountAvatarSession.tsx";
+import { SettingsAvatar } from "./AccountAvatar.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -32,6 +32,7 @@ export function AccountSettingsContent({
   onRetryRefresh,
   onRefreshAccountSummary,
   onOpenRecharge,
+  onOpenAccountPage,
   onLogout,
 }: {
   account: AccountView;
@@ -46,6 +47,7 @@ export function AccountSettingsContent({
   onRetryRefresh: () => void;
   onRefreshAccountSummary: () => void;
   onOpenRecharge: () => void;
+  onOpenAccountPage: () => void;
   onLogout: () => void;
 }) {
   const { t } = useI18n();
@@ -74,7 +76,11 @@ export function AccountSettingsContent({
           className="settings-identity-row"
           data-session-state={account.state}
         >
-          <SettingsAvatar disabled={disabled || accountDisabled} />
+          <SettingsAvatar
+            authenticated={authenticated}
+            disabled={disabled || accountDisabled}
+            onEdit={onOpenAccountPage}
+          />
           <div className="settings-identity-copy">
             <strong title={accountIdentityTitle}>{accountIdentityTitle}</strong>
             {authenticated ? (

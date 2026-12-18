@@ -95,6 +95,7 @@ function snapshotWith(account = {}) {
 
 const operation = () => feedbackStore.get().entries["account:operation"];
 const recharge = () => feedbackStore.get().entries["account:recharge"];
+const accountPage = () => feedbackStore.get().entries["account:account_page"];
 
 /**
  * useAccountCommands under a HostProvider whose AppConnection never talks to
@@ -126,6 +127,7 @@ async function renderAccount(ctx) {
       "logout",
       "cancelOperation",
       "openRecharge",
+      "openAccountPage",
     ],
   })) {
     client[namespace] = {};
@@ -428,5 +430,34 @@ test("the recharge page reports only a failure to open, and awaits no committed 
     }),
   );
   assert.equal(recharge(), undefined);
+  assert.equal(app.refreshes.length, 0);
+});
+
+test("the account page opens through the Host and reports only a failure to open", async (ctx) => {
+  const app = await renderAccount(ctx);
+  await app.accept(snapshotWith());
+  await act(async () => app.view.result.current.account.openAccountPage());
+  assert.equal(app.sent[0].name, "account.openAccountPage");
+  assert.deepEqual(app.sent[0].values, []);
+  assert.equal(accountPage()?.id, "account.feedback.sending");
+  await act(async () =>
+    app.sent[0].reply.resolve({
+      accepted: false,
+      errorCode: "account_operation_failed",
+      attemptId: null,
+    }),
+  );
+  assert.equal(accountPage()?.id, "account.account_page_open_failed");
+  assert.equal(recharge(), undefined);
+  await act(async () => app.view.result.current.account.openAccountPage());
+  await act(async () =>
+    app.sent[1].reply.resolve({
+      accepted: true,
+      errorCode: "none",
+      attemptId: null,
+    }),
+  );
+  assert.equal(accountPage(), undefined);
+  // Opening a page changes nothing in the account: no view is awaited.
   assert.equal(app.refreshes.length, 0);
 });
