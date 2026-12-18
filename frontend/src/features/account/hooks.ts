@@ -5,9 +5,12 @@ import {
   useRef,
   useState,
 } from "react";
+import type { PreviewImageResource } from "../../components/PreviewImageView.tsx";
 import type {
   AccountCommandResult,
+  AccountView,
   AppSnapshot,
+  MediaThumbnailResult,
 } from "../../contracts/contracts.ts";
 import type { UpdateStatus } from "../../contracts/update-status.ts";
 import type { BridgeClient } from "../../services/client.ts";
@@ -36,6 +39,61 @@ import type { UpdateAction, Updates } from "./update-model.ts";
 
 /** The Host requests of the account: the narrow port this feature uses. */
 type AccountHost = Pick<BridgeClient, "account">;
+/** The account picture's one Host request: the thumbnail tier. */
+type AvatarHost = Pick<BridgeClient, "media">;
+
+/**
+ * The picture the Host holds for the signed-in account, asked of the
+ * thumbnail tier by the revision the Account view names; null for the
+ * neutral one. What was delivered belongs to this connection, security
+ * epoch, account and revision: when any of them changes it is released, and
+ * null is returned until the Host has delivered the next. Another revision
+ * names another picture, so nothing is asked again for this one, and a
+ * failure leaves null.
+ */
+export function useAccountAvatarImage(
+  account: AccountView,
+  /// The connection the picture is delivered on; null while there is none.
+  generation: string | null,
+  securityEpoch: string,
+): PreviewImageResource | null {
+  const client: AvatarHost = useHostClient();
+  const revision =
+    account.state === "authenticated" ? account.avatarRevision : null;
+  const key =
+    revision !== null && generation !== null
+      ? JSON.stringify([generation, securityEpoch, account.accountId, revision])
+      : null;
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    image: PreviewImageResource;
+  } | null>(null);
+  useEffect(() => {
+    if (key === null || revision === null) return;
+    const controller = new AbortController();
+    let release: (() => void) | undefined;
+    const settle = (result: MediaThumbnailResult) => {
+      if (result.state !== "ready") return;
+      if (controller.signal.aborted) {
+        result.release();
+        return;
+      }
+      release = result.release;
+      setLoaded({ key, image: result.image });
+    };
+    void client.media
+      .thumbnail(
+        { kind: "accountAvatar", revision },
+        { signal: controller.signal, priority: "interactive" },
+      )
+      .then(settle, () => undefined);
+    return () => {
+      controller.abort();
+      release?.();
+    };
+  }, [client, key, revision]);
+  return loaded !== null && loaded.key === key ? loaded.image : null;
+}
 
 /**
  * Writes the command bar's feedback. The account's entries are the
