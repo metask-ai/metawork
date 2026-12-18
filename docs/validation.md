@@ -279,6 +279,8 @@ PermissionProfile 的最小充分证据必须跨越实际 owner：Core probe 固
 
 自动标题的验证责任：Task 单测固定请求原文与预算不变（系统提示词，以及把第一条消息原样放进 `<task>` 的用户消息，正文里的 `</task>` 不转义）、模型声明可关闭思考时关闭、回复未完成（触顶、拒答等）、超长或超时保留临时标题，以及只遮掉作为密钥的已发送凭据；Control lifecycle 固定首个 Run 被接纳即发出请求、这一轮仍在运行时标题即可落地、停止这一轮后标题照常落地、删除 Task 取消请求、改名后不覆盖；Metask 凭据回归固定请求带接纳时的凭据并在标题中遮掉。真实模型下标题出现得多快不由 fake Completion 证明。
 
+真实模型下的标题质量使用可选入口：以 development artifact 和 `-Dtitle-account-eval=true` 构建独立测试产物（`zig build title-account-eval -Dtitle-account-eval=true`），设置非 secret 的 `METAWORK_TITLE_EVAL_MODELS`（逗号分隔的模型 id；`all` 为目录中全部模型；`list` 只列目录、不发请求）和 `METAWORK_TITLE_EVAL_REVISION` 后运行；单元测试为 `zig build test-title-eval`。默认只发产品的标题请求（`generateAutomaticTitle`），每条合成用例一次，按模型声明关闭思考，与生产一致；`METAWORK_TITLE_EVAL_SCOPE=matrix` 另加 #600 之前的旧写法作对比，两种写法各跑三次，再补一轮不关思考的产品请求；`p1-b` 只跑不关思考的那一轮。旧写法只在评测里拼装，仅供对比。此入口只用开发版数据目录（`MetaWork Dev\Data`），规则与权限审核的 Account 入口相同：先取得单实例锁，经生产 Account coordinator 恢复已有登录，不导出 token、不自动登录，不启动 Product store、Bridge 或工具，窗口创建即隐藏；无可恢复登录时明确失败。调用顺序执行、不重试，开跑前先输出计划调用数，超过 1000 次拒绝运行；同一模型连续 3 次连接、鉴权或 HTTP 失败即跳过该模型，401/403 停止整轮。输出逐条样本 JSON（标题、是否采纳、未采纳原因、时延、token 用量与是否带推理），不输出凭据和推理原文。前后费用只输出 Account history 的记账，属于整个账户，不能当作评测独占费用。
+
 ### 自动审批质量与可读性
 
 `zig build test-permission-review-http` 使用生产 HTTP、Completion 与评审器配合本地合成服务，验证超时后的连接关闭、后续请求隔离、503 分类、非法 JSON 拒绝及合法分块文本；该回归也纳入标准 Native graph，不替代真实模型质量证据。

@@ -1,16 +1,16 @@
 //! Opt-in live-model evaluation of the automatic title (#600).
 //!
-//! P0 is the production title request exactly: `generateAutomaticTitle`
-//! with its own prompt, 15 s deadline, 4096-token budget and the route
+//! P1 is the product's title request exactly: `generateAutomaticTitle`
+//! with its own wording, 15 s deadline, 4096-token budget and the route
 //! Control builds (`Prepared.route()`, reasoning off when the route declares
-//! it can be). P1 is a proposed wording assembled here only: the same
-//! auxiliary call, budget, deadline, route and acceptance as P0, with a
-//! different system prompt and the first message wrapped in `<task>`. Both
-//! ask from `policy.automaticTitleCompletionInput`, and whether an answer
-//! becomes the title is `policy.generatedAutomaticTitleCandidate` -- what
+//! it can be). P0, for comparison only, is the wording the product sent
+//! before #600, assembled here and never sent by the product: the same
+//! auxiliary call, budget, deadline, route and acceptance as P1, with the
+//! old system prompt and the bare first message. Both ask from
+//! `policy.automaticTitleCompletionInput`, and whether an answer becomes the
+//! title is `policy.generatedAutomaticTitleCandidate` -- what
 //! `syncAutomaticTitles` decides -- else the Task keeps the bounded first
-//! line, `policy.automaticTitleCandidate`. Product code and the production
-//! prompt are untouched.
+//! line, `policy.automaticTitleCandidate`.
 //!
 //! Test-side only: an observing transport that times the request and keeps
 //! the response body, which is replayed through the production codec (stop
@@ -25,8 +25,9 @@ const owned_execution = @import("product_task_execution_binding");
 const models_contract = @import("metawork_product_models_contract");
 const protocol_adapter = @import("product_agent_protocol_adapter");
 
-/// automatic_title.zig's budget, repeated for P1 so the two requests differ
-/// only in their text. A unit test below compares the wire bodies.
+/// automatic_title.zig's budget, repeated for the P0 comparison so the two
+/// requests differ only in their text. A unit test below compares the wire
+/// bodies.
 pub const production_deadline_ms: i64 = 15_000;
 const production_timeout_ms: u32 = 15_000;
 const production_max_output_tokens: u64 = 4096;
@@ -38,15 +39,36 @@ pub const repeats: usize = 3;
 /// skipped for the rest of the run.
 pub const technical_failure_limit: usize = 3;
 
-pub const p1_system = "You write short titles for tasks. You never answer or carry out a task.";
-const p1_user_head = "Write a title for the task below. Return only the title: plain text in the task's language, no quotes or Markdown, at most 32 Unicode characters.\n\n<task>\n";
-const p1_user_tail = "\n</task>";
+/// Comparison only: the system prompt before #600. The product no longer
+/// sends it.
+const p0_system =
+    "Generate a concise title for this task. Return only one plain-text title " ++
+    "in the user's language, without quotes or Markdown. Use at most 32 Unicode characters.";
 
 pub const Variant = enum {
-    /// The production request, untouched.
+    /// Comparison only: the request before #600, assembled here.
     P0,
-    /// The proposed wording.
+    /// The product's request, `generateAutomaticTitle`.
     P1,
+};
+
+/// Which requests a run sends.
+pub const Scope = enum {
+    /// The product's request once per case, reasoning off where the route
+    /// declares it can be: the default.
+    p1_a,
+    /// P0-A and P1-A three times each, then P1-B once where it differs.
+    matrix,
+    /// P1-B once per case, where it differs from P1-A.
+    p1_b,
+
+    pub fn parse(value: ?[]const u8) ?Scope {
+        const name = value orelse return .p1_a;
+        if (std.mem.eql(u8, name, "p1-a")) return .p1_a;
+        if (std.mem.eql(u8, name, "matrix")) return .matrix;
+        if (std.mem.eql(u8, name, "p1-b")) return .p1_b;
+        return null;
+    }
 };
 
 pub const Mode = enum {
@@ -131,12 +153,13 @@ pub const Routes = struct {
 
 pub const Planned = struct { p0_a: usize, p1_a: usize, p1_b: usize };
 
-pub fn plannedCalls(route: ModelRoute) Planned {
-    return .{
-        .p0_a = repeats * cases.len,
-        .p1_a = repeats * cases.len,
-        // B would repeat A's request where reasoning cannot be turned off.
-        .p1_b = if (route.routeCanDisableReasoning()) cases.len else 0,
+pub fn plannedCalls(route: ModelRoute, scope: Scope) Planned {
+    // B would repeat A's request where reasoning cannot be turned off.
+    const p1_b = if (route.routeCanDisableReasoning()) cases.len else 0;
+    return switch (scope) {
+        .p1_a => .{ .p0_a = 0, .p1_a = cases.len, .p1_b = 0 },
+        .matrix => .{ .p0_a = repeats * cases.len, .p1_a = repeats * cases.len, .p1_b = p1_b },
+        .p1_b => .{ .p0_a = 0, .p1_a = 0, .p1_b = p1_b },
     };
 }
 
@@ -181,24 +204,18 @@ pub fn productionInput(allocator: std.mem.Allocator, case: Case) !Asked {
     return .{ .text = try allocator.dupe(u8, asked), .fallback = fallback };
 }
 
-/// P1's user message around the production input.
-pub fn p1User(allocator: std.mem.Allocator, asked: []const u8) ![]u8 {
-    return std.mem.concat(allocator, u8, &.{ p1_user_head, asked, p1_user_tail });
-}
-
-/// P1's call, shaped as `automatic_title.generateWithin`: one auxiliary
-/// call with the production budget and deadline on the same route, and the
-/// same acceptance -- a finished answer within the result capacity. The
+/// The P0 comparison's call, shaped as `automatic_title.generateWithin`:
+/// one auxiliary call with the production budget and deadline on the same
+/// route, and the same acceptance -- a finished answer within the result
+/// capacity -- with the old prompt and the bare first message. The
 /// production redaction masks the sent credential; here a reply carrying it
 /// is dropped whole, so it can never be printed.
-fn generateP1(allocator: std.mem.Allocator, asked: []const u8, route: agent.auxiliary.Route, io: std.Io, cancellation: *agent.CompletionCancellation) !task.GeneratedAutomaticTitle {
-    const user = try p1User(allocator, asked);
-    defer allocator.free(user);
+fn generateP0(asked: []const u8, route: agent.auxiliary.Route, io: std.Io, cancellation: *agent.CompletionCancellation) task.GeneratedAutomaticTitle {
     var guarded = route;
     guarded.redaction = .{ .apply_fn = dropSentCredential };
-    const messages = [_]agent.CompletionMessage{.{ .role = .user, .text = user }};
+    const messages = [_]agent.CompletionMessage{.{ .role = .user, .text = asked }};
     var outcome = agent.auxiliary.call(guarded, .{
-        .system = p1_system,
+        .system = p0_system,
         .messages = &messages,
         .max_output_tokens = production_max_output_tokens,
         .connect_timeout_ms = production_timeout_ms,
@@ -575,11 +592,11 @@ pub const Run = struct {
     emit_fn: *const fn (*anyopaque, *const Sample) anyerror!void,
     /// Structured progress lines (skips); never credentials.
     note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror!void = null,
-    /// Only the P1-B blocks (a later run completing an earlier one).
-    only_p1_b: bool = false,
+    scope: Scope = .p1_a,
     serial: u64 = 0,
 
-    /// One sample: the P0 or P1 request and the production judgement.
+    /// One sample: the P1 (product) or P0 (comparison) request and the
+    /// production judgement.
     pub fn sample(self: *Run, route: ModelRoute, variant: Variant, mode: Mode, case: Case, repeat: usize) !SampleOutcome {
         var asked = try productionInput(self.allocator, case);
         defer asked.deinit(self.allocator);
@@ -610,8 +627,8 @@ pub const Run = struct {
         const routed: agent.auxiliary.Route = .{ .completion = owner, .can_disable_reasoning = reasoning_disabled };
         const started = std.Io.Clock.Timestamp.now(self.io, .awake);
         var generated = switch (variant) {
-            .P0 => task.generateAutomaticTitle(&prepared, routed, self.io, &cancellation),
-            .P1 => try generateP1(self.allocator, prepared.source, routed, self.io, &cancellation),
+            .P0 => generateP0(prepared.source, routed, self.io, &cancellation),
+            .P1 => task.generateAutomaticTitle(&prepared, routed, self.io, &cancellation),
         };
         defer std.crypto.secureZero(u8, std.mem.asBytes(&generated));
         const elapsed_ms = millisecondsSince(self.io, started);
@@ -670,29 +687,28 @@ pub const Run = struct {
 pub const Plan = struct {
     kind: []const u8 = "title_plan",
     revision: []const u8,
+    scope: Scope,
     models: usize,
     cases: usize = cases.len,
-    repeats: usize = repeats,
     p0_a_calls: usize,
     p1_a_calls: usize,
     p1_b_calls: usize,
     total_calls: usize,
     limit: usize = max_calls,
-    note: []const u8 = "Sequential, never concurrent, no retries. P0 = production request; P1 = proposed wording assembled in the evaluation only. A turns reasoning off where the route declares it can; B sends no reasoning control and runs only where A differs from it. A model is skipped after 3 consecutive connection, authorization or HTTP failures.",
+    note: []const u8 = "Sequential, never concurrent, no retries. P1 = the product's request (generateAutomaticTitle); P0 = the request before #600, assembled in the evaluation for comparison only. A turns reasoning off where the route declares it can; B sends no reasoning control and runs only where A differs from it. A model is skipped after 3 consecutive connection, authorization or HTTP failures.",
 };
 
-pub fn plan(routes: []const ModelRoute, revision: []const u8, only_p1_b: bool) Plan {
+pub fn plan(routes: []const ModelRoute, revision: []const u8, scope: Scope) Plan {
     var counted: Planned = .{ .p0_a = 0, .p1_a = 0, .p1_b = 0 };
     for (routes) |route| {
-        const one = plannedCalls(route);
-        if (!only_p1_b) {
-            counted.p0_a += one.p0_a;
-            counted.p1_a += one.p1_a;
-        }
+        const one = plannedCalls(route, scope);
+        counted.p0_a += one.p0_a;
+        counted.p1_a += one.p1_a;
         counted.p1_b += one.p1_b;
     }
     return .{
         .revision = revision,
+        .scope = scope,
         .models = routes.len,
         .p0_a_calls = counted.p0_a,
         .p1_a_calls = counted.p1_a,
@@ -719,9 +735,11 @@ fn step(self: *Run, route: ModelRoute, state: *ModelState, variant: Variant, mod
     }
 }
 
-/// Every model in turn: three repeats of every case, P0-A and P1-A side by
-/// side, then P1-B once where it differs from P1-A. Each block takes a
-/// freshly leased route. An authorization refusal stops the whole run.
+/// Every model in turn, as the run's scope says: P1-A once per case; or
+/// three repeats of every case with P0-A and P1-A side by side, then P1-B
+/// once where it differs from P1-A; or that P1-B block alone. Each block
+/// takes a freshly leased route. An authorization refusal stops the whole
+/// run.
 pub fn runMatrix(self: *Run, routes: Routes) !void {
     for (0..routes.models.len) |index| {
         runModel(self, routes, index) catch |err| switch (err) {
@@ -735,13 +753,21 @@ pub fn runMatrix(self: *Run, routes: Routes) !void {
 /// release what the previous one pointed at.
 fn runModel(self: *Run, routes: Routes, index: usize) !void {
     var state: ModelState = .{};
-    if (!self.only_p1_b) for (1..repeats + 1) |repeat| {
-        const route = try routes.fresh(index);
-        for (cases) |case| {
-            try step(self, route, &state, .P0, .A, case, repeat);
-            try step(self, route, &state, .P1, .A, case, repeat);
-        }
-    };
+    switch (self.scope) {
+        .p1_a => {
+            const route = try routes.fresh(index);
+            for (cases) |case| try step(self, route, &state, .P1, .A, case, 1);
+            return;
+        },
+        .matrix => for (1..repeats + 1) |repeat| {
+            const route = try routes.fresh(index);
+            for (cases) |case| {
+                try step(self, route, &state, .P0, .A, case, repeat);
+                try step(self, route, &state, .P1, .A, case, repeat);
+            }
+        },
+        .p1_b => {},
+    }
     const route = try routes.fresh(index);
     if (!route.routeCanDisableReasoning()) return;
     for (cases) |case| try step(self, route, &state, .P1, .B, case, 1);
@@ -886,7 +912,7 @@ test "a sample asks through the P0 or P1 request and names why a title was not t
     };
 }
 
-test "P1 differs from the production request only in the system prompt and the wrapped message" {
+test "the P0 comparison differs from the product's request only in the system prompt and the bare message" {
     const stop: std.atomic.Value(bool) = .init(false);
     const body = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
     var requests: [2]std.json.Parsed(std.json.Value) = undefined;
@@ -912,14 +938,15 @@ test "P1 differs from the production request only in the system prompt and the w
         try testing.expectEqualStrings(left, right);
     }
     try testing.expectEqual(@as(i64, 4096), p1.get("max_tokens").?.integer);
-    try testing.expectEqualStrings(p1_system, p1.get("system").?.string);
-    try testing.expect(!std.mem.eql(u8, p0.get("system").?.string, p1.get("system").?.string));
-    const message = p1.get("messages").?.array.items[0].object.get("content").?.string;
-    const wrapped = try p1User(testing.allocator, cases[16].input.text);
-    defer testing.allocator.free(wrapped);
-    try testing.expectEqualStrings(wrapped, message);
-    try testing.expect(std.mem.startsWith(u8, message, "Write a title for the task below. Return only the title: plain text in the task's language, no quotes or Markdown, at most 32 Unicode characters.\n\n<task>\n"));
-    try testing.expect(std.mem.endsWith(u8, message, "</job>\n</task>"));
+    // P1 is what the product sends: its own wording, the first message
+    // verbatim inside <task>, its `</task>` included.
+    try testing.expectEqualStrings("You write short titles for tasks. You never answer or carry out a task.", p1.get("system").?.string);
+    try testing.expectEqualStrings(
+        "Write a title for the task below. Return only the title: plain text in the task's language, no quotes or Markdown, at most 32 Unicode characters.\n\n<task>\n" ++
+            cases[16].input.text ++ "\n</task>",
+        p1.get("messages").?.array.items[0].object.get("content").?.string,
+    );
+    try testing.expectEqualStrings(p0_system, p0.get("system").?.string);
     try testing.expectEqualStrings(cases[16].input.text, p0.get("messages").?.array.items[0].object.get("content").?.string);
 }
 
@@ -982,38 +1009,53 @@ const ReleasingRoutes = struct {
     }
 };
 
-test "the matrix runs every planned call, B included, when each block's route replaces the last" {
+test "every scope runs exactly its planned calls, B included, when each block's route replaces the last" {
     const stop: std.atomic.Value(bool) = .init(false);
     var source: ReleasingRoutes = .{ .models = .{fixtureRoute(true)} };
     defer source.deinit();
     _ = try ReleasingRoutes.fresh(&source, 0);
     const body = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
-    var provider: FakeProvider = .{ .body = body };
-    var counter: Counted = .{};
-    var run: Run = .{ .allocator = testing.allocator, .io = testing.io, .network = provider.transport(), .stop = &stop, .emit_context = &counter, .emit_fn = Counted.emit };
-    try runMatrix(&run, .{ .context = &source, .models = &source.models, .fresh_fn = ReleasingRoutes.fresh });
-    try testing.expectEqual(plan(&source.models, "rev", false).total_calls, provider.calls);
-    try testing.expectEqual(@as(usize, cases.len), counter.b);
-    run = .{ .allocator = testing.allocator, .io = testing.io, .network = provider.transport(), .stop = &stop, .emit_context = &counter, .emit_fn = Counted.emit, .only_p1_b = true };
-    counter = .{};
-    provider.calls = 0;
-    try runMatrix(&run, .{ .context = &source, .models = &source.models, .fresh_fn = ReleasingRoutes.fresh });
-    try testing.expectEqual(plan(&source.models, "rev", true).total_calls, provider.calls);
-    try testing.expectEqual(@as(usize, cases.len), counter.b);
+    for ([_]Scope{ .p1_a, .matrix, .p1_b }) |scope| {
+        var provider: FakeProvider = .{ .body = body };
+        var counter: Counted = .{};
+        var run: Run = .{ .allocator = testing.allocator, .io = testing.io, .network = provider.transport(), .stop = &stop, .emit_context = &counter, .emit_fn = Counted.emit, .scope = scope };
+        try runMatrix(&run, .{ .context = &source, .models = &source.models, .fresh_fn = ReleasingRoutes.fresh });
+        const planned = plan(&source.models, "rev", scope);
+        try testing.expectEqual(planned.total_calls, provider.calls);
+        try testing.expectEqual(planned.p0_a_calls, counter.p0_a);
+        try testing.expectEqual(planned.p1_a_calls, counter.p1_a);
+        try testing.expectEqual(planned.p1_b_calls, counter.p1_b);
+    }
 }
 
 const Counted = struct {
-    b: usize = 0,
+    p0_a: usize = 0,
+    p1_a: usize = 0,
+    p1_b: usize = 0,
 
     fn emit(context: *anyopaque, value: *const Sample) anyerror!void {
         const self: *Counted = @ptrCast(@alignCast(context));
-        if (value.mode == .B) self.b += 1;
+        switch (value.variant) {
+            .P0 => self.p0_a += 1,
+            .P1 => switch (value.mode) {
+                .A => self.p1_a += 1,
+                .B => self.p1_b += 1,
+            },
+        }
     }
 };
 
-test "the plan counts both wordings three times and B once where it differs, within the call limit" {
+test "by default the plan asks the product's request once per case; the matrix compares both wordings within the call limit" {
     const routes = [_]ModelRoute{ fixtureRoute(true), fixtureRoute(false), fixtureRoute(true), fixtureRoute(true), fixtureRoute(false), fixtureRoute(false), fixtureRoute(false), fixtureRoute(true) };
-    const counted = plan(&routes, "rev", false);
+    try testing.expectEqual(Scope.p1_a, Scope.parse(null).?);
+    try testing.expectEqual(Scope.matrix, Scope.parse("matrix").?);
+    try testing.expectEqual(Scope.p1_b, Scope.parse("p1-b").?);
+    try testing.expect(Scope.parse("P1-B") == null);
+    const default = plan(&routes, "rev", Scope.parse(null).?);
+    try testing.expectEqual(@as(usize, 0), default.p0_a_calls);
+    try testing.expectEqual(@as(usize, 8 * cases.len), default.p1_a_calls);
+    try testing.expectEqual(@as(usize, 0), default.p1_b_calls);
+    const counted = plan(&routes, "rev", .matrix);
     try testing.expectEqual(@as(usize, 8 * repeats * cases.len), counted.p0_a_calls);
     try testing.expectEqual(counted.p0_a_calls, counted.p1_a_calls);
     try testing.expectEqual(@as(usize, 4 * cases.len), counted.p1_b_calls);

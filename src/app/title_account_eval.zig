@@ -51,6 +51,9 @@ const Host = struct {
     /// protocol, or `list` for the catalog alone.
     models: []const u8,
     revision: []const u8,
+    /// `p1-a` (default): the product's request; `matrix` and `p1-b` add
+    /// the comparisons.
+    scope: evaluation.Scope,
     worker: ?std.Thread = null,
     lease: ?Lease = null,
     /// The worker asks the main thread, which alone may read Account, for
@@ -299,8 +302,7 @@ const Host = struct {
         }
         const count = models.count;
         if (count == 0) return error.InvalidEvaluationConfiguration;
-        const only_p1_b = std.mem.eql(u8, self.init.environ_map.get("METAWORK_TITLE_EVAL_ONLY") orelse "", "P1-B");
-        const planned = evaluation.plan(models.routes[0..count], self.revision, only_p1_b);
+        const planned = evaluation.plan(models.routes[0..count], self.revision, self.scope);
         try line(self.init.io, planned);
         if (planned.total_calls > evaluation.max_calls) return error.PlannedCallsOverLimit;
 
@@ -316,7 +318,7 @@ const Host = struct {
             .emit_context = self,
             .emit_fn = emit,
             .note_fn = note,
-            .only_p1_b = only_p1_b,
+            .scope = self.scope,
         };
         try evaluation.runMatrix(&samples, .{ .context = &models, .models = models.routes[0..count], .fresh_fn = Models.fresh });
         try line(self.init.io, .{ .kind = "title_evaluation_complete", .samples = samples.serial });
@@ -347,7 +349,8 @@ pub fn run(init: std.process.Init) !void {
     const models = init.environ_map.get("METAWORK_TITLE_EVAL_MODELS") orelse return error.MissingEvaluationModels;
     const revision = init.environ_map.get("METAWORK_TITLE_EVAL_REVISION") orelse return error.MissingEvaluationRevision;
     if (models.len == 0 or revision.len == 0) return error.InvalidEvaluationConfiguration;
-    try line(init.io, .{ .kind = "title_evaluation_stage", .stage = "starting", .revision = revision });
+    const scope = evaluation.Scope.parse(init.environ_map.get("METAWORK_TITLE_EVAL_SCOPE")) orelse return error.InvalidEvaluationConfiguration;
+    try line(init.io, .{ .kind = "title_evaluation_stage", .stage = "starting", .revision = revision, .scope = scope });
     var paths: Paths = undefined;
     try paths.init(init.io, init.gpa, init.environ_map, null);
     defer paths.deinit();
@@ -367,7 +370,7 @@ pub fn run(init: std.process.Init) !void {
     defer loopback.deinit();
     var account_runtime: account.Runtime = undefined;
     var coordinator: Coordinator = undefined;
-    var host = Host{ .init = init, .account_runtime = &account_runtime, .coordinator = &coordinator, .http = &http, .models = models, .revision = revision, .phase_start = std.Io.Clock.Timestamp.now(init.io, .awake) };
+    var host = Host{ .init = init, .account_runtime = &account_runtime, .coordinator = &coordinator, .http = &http, .models = models, .revision = revision, .scope = scope, .phase_start = std.Io.Clock.Timestamp.now(init.io, .awake) };
     account_runtime = account.Runtime.init(init.gpa, init.io, std.Thread.getCurrentId(), http.accountTransport(), loopback.endpoint(), .{ .context = &host, .notify_fn = Host.wake });
     defer account_runtime.deinit();
     coordinator = Coordinator.init(&account_runtime, .{ .context = &host, .commit_fn = Host.commit, .settle_fn = Host.settle }, std.Thread.getCurrentId());
