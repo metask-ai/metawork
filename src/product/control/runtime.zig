@@ -42,6 +42,7 @@ const product_attachment = @import("metawork_product_attachment");
 const product_workspace = @import("metawork_product_workspace");
 const product_instructions = @import("metawork_product_instructions").source;
 pub const instructions_file = @import("metawork_product_instructions").global_file;
+pub const memory = @import("metawork_product_memory");
 const product_schedule = @import("metawork_product_schedule");
 const skill_ports = @import("metawork_product_skill").ports;
 const skill_runtime = @import("metawork_product_skill").runtime;
@@ -1990,6 +1991,9 @@ pub const Runtime = struct {
     /// readers resolve old paths through it.
     data_root_relocations: @import("file_readers.zig").Relocations = .{},
     office_cursor_secret: [32]u8,
+    /// Cross-task memory, once Application hands over the data directory.
+    /// Control is the store's only caller, on this thread.
+    memory_store: ?memory.Store = null,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
     video_run_preparation: ?control_ports.VideoRunPreparation = null,
@@ -3789,6 +3793,56 @@ pub const Runtime = struct {
     fn containsKnownCredentialText(context: *anyopaque, text: []const u8) bool {
         const self: *const Runtime = @ptrCast(@alignCast(context));
         return self.containsKnownCredential(text);
+    }
+
+    /// Opens the memory store under the data directory. The store reports
+    /// an unusable directory itself and stays unavailable.
+    pub fn openMemory(self: *Runtime, files: memory.store.Files, data_root: std.Io.Dir) void {
+        std.debug.assert(self.memory_store == null);
+        self.memory_store = memory.Store.open(self.allocator, self.io, files, data_root, .{
+            .context = self,
+            .contains_fn = containsKnownCredentialText,
+        }, self.log_sink);
+    }
+
+    /// Every scope and its files, for Settings. Null before the store is
+    /// open. Points into `arena`.
+    pub fn readMemory(self: *Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error!?memory.store.Listing {
+        const store = if (self.memory_store) |*value| value else return null;
+        if (!store.available()) return null;
+        return try store.list(arena);
+    }
+
+    pub fn viewMemory(self: *Runtime, arena: std.mem.Allocator, scope: memory.Scope, file: []const u8) std.mem.Allocator.Error!memory.store.View {
+        const store = if (self.memory_store) |*value| value else return .unavailable;
+        return store.view(arena, scope, file);
+    }
+
+    /// The user's edit of a note in Settings.
+    pub fn updateMemory(
+        self: *Runtime,
+        scope: memory.Scope,
+        file: []const u8,
+        expected: memory.format.Version,
+        fields: memory.format.Fields,
+    ) std.mem.Allocator.Error!memory.store.UpdateOutcome {
+        const store = if (self.memory_store) |*value| value else return .unavailable;
+        return store.update(scope, file, expected, fields, self.memoryNow());
+    }
+
+    pub fn deleteMemory(self: *Runtime, scope: memory.Scope, file: []const u8, expected: memory.format.Version) std.mem.Allocator.Error!memory.store.DeleteOutcome {
+        const store = if (self.memory_store) |*value| value else return .unavailable;
+        return store.delete(scope, file, expected);
+    }
+
+    pub fn setMemoryEnabled(self: *Runtime, enabled: bool) std.mem.Allocator.Error!memory.store.SettingsOutcome {
+        const store = if (self.memory_store) |*value| value else return .unavailable;
+        return store.setEnabled(enabled);
+    }
+
+    fn memoryNow(self: *const Runtime) memory.format.Timestamp {
+        const nanoseconds = std.Io.Timestamp.now(self.io, .real).nanoseconds;
+        return .{ .seconds = @intCast(@max(0, @divFloor(nanoseconds, std.time.ns_per_s))) };
     }
 
     pub fn workspaceEpoch(self: *const Runtime, workspace_id: u64) Error!u64 {
@@ -6982,6 +7036,7 @@ pub const Runtime = struct {
         if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.history_writer.cancelTimer();
         self.inbox.deinit();
+        if (self.memory_store) |*store| store.deinit();
         self.scheduled_task_requests.deinit();
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
