@@ -289,9 +289,26 @@ pub fn validFailureDescription(value: []const u8) bool {
     return true;
 }
 
-pub const McpConnectionTestOutcome = enum {
-    connected,
-    failed,
+/// What a finished connection test established, in the Host's facts. Product
+/// words none of it: the view derives a failure's reason code with the same
+/// mapping a server row uses.
+pub const McpConnectionTestResult = union(enum) {
+    /// The test reached the server and listed its catalog: the tools it
+    /// admitted and the catalog issues, each a tool it rejected.
+    connected: struct { tool_count: u32, issue_count: u32 },
+    /// The test ran and could not use the server.
+    failed: McpConnectionTestFailure,
+    /// The test itself could not run: its worker, its preparation, or the
+    /// isolated Runtime it makes.
+    unavailable,
+};
+
+/// The facts the Host observed about a server a test could not use. Each is
+/// present only when it was observed: the last fact about a STDIO process the
+/// test started, and the status of a failing HTTP response.
+pub const McpConnectionTestFailure = struct {
+    process: ?mcp_configuration.ProcessFact = null,
+    http_status: ?u16 = null,
 };
 
 pub const McpConfigurationApplyState = enum {
@@ -303,13 +320,12 @@ pub const McpConfigurationApplyState = enum {
 pub const McpConnectionTest = struct {
     server_id_storage: [64]u8 = undefined,
     server_id_len: usize = 0,
-    state: enum { testing, connected, failed },
-    tool_count: u32 = 0,
-    issue_count: u32 = 0,
+    /// Null while the test runs.
+    result: ?McpConnectionTestResult = null,
 
     pub fn init(server_id: []const u8) ?McpConnectionTest {
         if (server_id.len == 0 or server_id.len > 64) return null;
-        var result: McpConnectionTest = .{ .state = .testing };
+        var result: McpConnectionTest = .{};
         @memcpy(result.server_id_storage[0..server_id.len], server_id);
         result.server_id_len = server_id.len;
         return result;

@@ -12,7 +12,7 @@ const models_ports = @import("product_models_ports");
 const product_mcp = @import("metawork_product_mcp");
 const mcp_configuration = product_mcp.contract;
 const lifecycle = @import("metawork_agent_contract");
-const McpConnectionTestOutcome = control.McpConnectionTestOutcome;
+const McpConnectionTestResult = control.McpConnectionTestResult;
 const McpAuthorizationOperationView = control.McpAuthorizationOperationView;
 const McpAuthorizationStart = control.McpAuthorizationStart;
 const McpAuthorizationPhase = control.McpAuthorizationPhase;
@@ -240,8 +240,8 @@ fn controlMcpWriteDesired(context: *anyopaque, generation: u64, output: []u8) co
 fn controlMcpBeginConnectionTest(context: *anyopaque, server_id: []const u8) control_ports.McpManagementError!void {
     return controlOwner(context).beginMcpConnectionTest(server_id);
 }
-fn controlMcpCompleteConnectionTest(context: *anyopaque, server_id: []const u8, outcome: McpConnectionTestOutcome, tools: u32, issues: u32) void {
-    controlOwner(context).completeMcpConnectionTest(server_id, outcome, tools, issues);
+fn controlMcpCompleteConnectionTest(context: *anyopaque, server_id: []const u8, result: McpConnectionTestResult) void {
+    controlOwner(context).completeMcpConnectionTest(server_id, result);
 }
 fn controlMcpBeginApply(context: *anyopaque, generation: u64) control_ports.McpManagementError!void {
     return controlOwner(context).beginMcpConfigurationApply(generation);

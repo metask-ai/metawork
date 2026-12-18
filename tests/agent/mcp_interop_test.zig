@@ -6322,6 +6322,211 @@ test "real Coordinator settles eligibility loss and edit without self waking" {
     try std.testing.expectEqual(@as(usize, 0), state.management.?.runtime_manifest.?.entries.len);
 }
 
+/// A saved server's Test connection, over the real Coordinator, its isolated
+/// probe Runtime and a real fixture server.
+const SavedConnectionTest = enum {
+    /// Loaded and ready, then the server stops listening.
+    http_not_listening,
+    /// Up, and every MCP request is answered 503.
+    http_unavailable,
+    /// Up, and every MCP request without its bearer is answered 401.
+    http_unauthorized,
+    /// Up, listing echo and one tool a client must reject.
+    http_rejected_tool,
+    /// Loaded and ready over STDIO, then its script is gone from its path.
+    stdio_script_moved,
+};
+
+/// The snapshot's one MCP row, its strings owned by the result.
+fn projectedMcpRow(control_value: *product_control.Runtime) !std.json.Parsed(std.json.Value) {
+    const output = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(output);
+    const snapshot = try control_value.writeAggregateFixture(output);
+    return std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{ .allocate = .alloc_always });
+}
+
+fn mcpRow(parsed: std.json.Parsed(std.json.Value)) std.json.ObjectMap {
+    const rows = parsed.value.object.get("mcp").?.object.get("servers").?.array.items;
+    std.debug.assert(rows.len == 1);
+    return rows[0].object;
+}
+
+fn expectSameJson(expected: std.json.Value, actual: std.json.Value) !void {
+    switch (expected) {
+        .null => try std.testing.expect(actual == .null),
+        .string => |text| try std.testing.expectEqualStrings(text, actual.string),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+fn expectSavedConnectionTest(case: SavedConnectionTest) !void {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const trace = try std.fmt.allocPrint(a, "{s}/connection-test.jsonl", .{root});
+    defer a.free(trace);
+    // The STDIO server runs its own copy of the fixture, which the test can
+    // take away while the formal Runtime's process keeps running.
+    const script = try std.fmt.allocPrint(a, "{s}/mcp_server.mjs", .{root});
+    defer a.free(script);
+    if (case == .stdio_script_moved) {
+        const fixture_dir = std.fs.path.dirname(options.fixture_path).?;
+        for ([_][]const u8{ "mcp_server.mjs", "provider_protocol.mjs" }) |name| {
+            const source = try std.fs.path.join(a, &.{ fixture_dir, name });
+            defer a.free(source);
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, source, a, .limited(4 * 1024 * 1024));
+            defer a.free(bytes);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bytes });
+        }
+    }
+    const http_arguments = [_][]const u8{ options.node_path, options.fixture_path, "--transport", "http", "--protocol", "2026-07-28", "--framing", "json", "--trace", trace };
+    var server: ?HttpFixture = switch (case) {
+        .stdio_script_moved => null,
+        .http_not_listening => try HttpFixture.spawn(&http_arguments),
+        .http_unavailable => try HttpFixture.spawn(&(http_arguments ++ [_][]const u8{ "--http-status", "503" })),
+        .http_unauthorized => try HttpFixture.spawn(&(http_arguments ++ [_][]const u8{ "--expected-bearer", "connection-test-bearer" })),
+        .http_rejected_tool => try HttpFixture.spawn(&(http_arguments ++ [_][]const u8{"--rejected-tool"})),
+    };
+    defer if (server) |*value| value.deinit();
+
+    var preparation = try mcp_configuration.prepare(a, null, true, false, .{}, product_mcp_limits);
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    var manifest = (try mcp_configuration.RuntimeManifest.candidate(a, &preparation)).?;
+    var manifest_owned = true;
+    defer if (manifest_owned) manifest.deinit();
+    const storage = try a.alloc(u8, mcp_configuration.max_store_bytes);
+    defer a.free(storage);
+    var durable: DurableRegistry = .{ .storage = storage };
+    const runtime = try agent.Runtime.init(std.testing.io, a, .{ .max_sessions = 1 });
+    var runtime_owned = true;
+    defer if (runtime_owned) {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    };
+    const budget = try mcp_platform.CatalogBudget.init(a, std.testing.io, runtime.runtimePort());
+    defer budget.release();
+    var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4 }, .{ .mcp = .{ .preparation = &preparation, .management = managementConfiguration(&durable, &manifest) } });
+    runtime_owned = false;
+    preparation_owned = false;
+    manifest_owned = false;
+    defer shutdownProduct(&control, runtime);
+    // No secrets: only the native credential-availability observation.
+    const NativeRuntime = @typeInfo(@FieldType(mcp_platform.CredentialStore, "runtime")).pointer.child;
+    const native_runtime = try a.create(NativeRuntime);
+    defer a.destroy(native_runtime);
+    native_runtime.options.platform.services = .{};
+    var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = native_runtime, .main_thread_id = std.Thread.getCurrentId() };
+    var authorizations: mcp_platform.HttpAuthorizations = .{ .allocator = a };
+    defer authorizations.deinit();
+    var host: CoordinatorHost = .{};
+    var coordinator = management_coordinator.Coordinator.init(a, std.testing.io, control.mcpManagementPort(), runtime.runtimePort(), &credentials, &authorizations, host.host(), .{ .http_engine = &http_engine, .catalog_budget = budget, .executable_search_path = std.fs.path.dirname(options.node_path), .windows_system_root = options.windows_system_root });
+    defer coordinator.deinit();
+
+    try std.testing.expectEqual(.saved, if (case == .stdio_script_moved) (try control.createMcpStdioServer(0, .{
+        .display_name = "Local fixture",
+        .negotiation = "automatic",
+        .timeout_ms = untimed_stdio_handshake_ms,
+        .command = options.node_path,
+        .arguments = &.{ script, "--protocol", "2026-07-28", "--trace", trace },
+        .auth_mode = .none,
+        .environment_names = &.{},
+    })).outcome else (try control.createMcpHttpServer(0, .{
+        .display_name = "Remote fixture",
+        .url = server.?.endpoint,
+        .timeout_ms = 2000,
+        .negotiation = "modern_only",
+    })).outcome);
+    try settleCoordinator(&coordinator);
+    const state = mcp_types.testing.state(&control.mcp.?);
+    const id = try a.dupe(u8, state.management.?.desiredRegistry().?.servers[0].id);
+    defer a.free(id);
+
+    switch (case) {
+        // The server goes away after it was loaded: the row still says what
+        // the formal Runtime last observed.
+        .http_not_listening => {
+            server.?.deinit();
+            server = null;
+        },
+        .stdio_script_moved => try tmp.dir.deleteFile(std.testing.io, "mcp_server.mjs"),
+        else => {},
+    }
+    const before = try projectedMcpRow(&control);
+    defer before.deinit();
+    if (case == .http_not_listening or case == .stdio_script_moved)
+        try std.testing.expectEqualStrings("ready", mcpRow(before).get("runtimeStatus").?.string);
+
+    try std.testing.expectEqual(.started, try coordinator.testConnection(control.inspectMcpDesiredConfiguration().?.desired_generation.?, id));
+    const deadline = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds + 60 * std.time.ns_per_s;
+    while (coordinator.connection_test_job != null) {
+        if (std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds > deadline) return error.ConnectionTestDidNotFinish;
+        _ = coordinator.drain();
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
+    }
+
+    const expected: mcp_types.McpConnectionTestResult = switch (case) {
+        .http_not_listening => .{ .failed = .{} },
+        .http_unavailable => .{ .failed = .{ .http_status = 503 } },
+        .http_unauthorized => .{ .failed = .{ .http_status = 401 } },
+        .http_rejected_tool => .{ .connected = .{ .tool_count = 1, .issue_count = 1 } },
+        .stdio_script_moved => .{ .failed = .{ .process = .stdio_closed } },
+    };
+    try std.testing.expectEqualDeep(expected, state.connection_test.?.result.?);
+
+    const after = try projectedMcpRow(&control);
+    defer after.deinit();
+    const tested = mcpRow(after).get("connectionTest").?.object;
+    const diagnostic: ?[]const u8 = switch (case) {
+        .http_not_listening, .http_unavailable => "server_unavailable",
+        .http_unauthorized => "server_access_denied",
+        .http_rejected_tool => null,
+        .stdio_script_moved => "process_stdio_closed",
+    };
+    if (diagnostic) |code|
+        try std.testing.expectEqualStrings(code, tested.get("diagnostic").?.string)
+    else
+        try std.testing.expect(tested.get("diagnostic").? == .null);
+    switch (case) {
+        .http_unavailable => try std.testing.expectEqual(@as(i64, 503), tested.get("httpStatus").?.integer),
+        .http_unauthorized => try std.testing.expectEqual(@as(i64, 401), tested.get("httpStatus").?.integer),
+        else => try std.testing.expect(tested.get("httpStatus").? == .null),
+    }
+
+    // The test is a fact of its own: the row keeps the status and reason
+    // code the formal Runtime gave it, and the test's process facts never
+    // join the formal Runtime's process observations.
+    try expectSameJson(mcpRow(before).get("runtimeStatus").?, mcpRow(after).get("runtimeStatus").?);
+    try expectSameJson(mcpRow(before).get("diagnostic").?, mcpRow(after).get("diagnostic").?);
+    for (state.process_observations.items) |observation|
+        try std.testing.expect(observation.fact != .stdio_closed);
+}
+
+test "a saved HTTP server that stopped listening fails its test as unavailable, and its row keeps its state" {
+    try expectSavedConnectionTest(.http_not_listening);
+}
+
+test "a saved HTTP server answering 503 fails its test as unavailable with the status" {
+    try expectSavedConnectionTest(.http_unavailable);
+}
+
+test "a saved HTTP server answering 401 fails its test as access denied with the status" {
+    try expectSavedConnectionTest(.http_unauthorized);
+}
+
+test "a saved HTTP server with a rejected tool passes its test and counts the rejected tool" {
+    try expectSavedConnectionTest(.http_rejected_tool);
+}
+
+test "a saved STDIO server whose script was moved fails its test on the closed process, and its row keeps its state" {
+    try expectSavedConnectionTest(.stdio_script_moved);
+}
+
 test "production candidate budget admits a slow healthy source beside four existing members" {
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);

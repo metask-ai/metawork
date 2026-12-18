@@ -103,6 +103,16 @@ function startHttp() {
             return;
           }
         }
+        // --http-status: a server that is up and answers every MCP request
+        // with this status and no MCP message, as a 503 during an outage.
+        if (options.httpStatus !== null && request.url.startsWith("/mcp")) {
+          response
+            .writeHead(options.httpStatus, {
+              "Content-Type": "application/json",
+            })
+            .end('{"error":"fixture status"}');
+          return;
+        }
         if (
           options.framing === "ping" &&
           request.method === "DELETE" &&
@@ -1071,6 +1081,22 @@ async function handle(message, send) {
                   },
                 ]
               : []),
+            // --rejected-tool: one more tool a client must reject while the
+            // listing stays valid: it requires a field its schema never
+            // declares.
+            ...(options.rejectedTool
+              ? [
+                  {
+                    name: "rejected_echo",
+                    description: "Requires an undeclared field",
+                    inputSchema: {
+                      type: "object",
+                      properties: {},
+                      required: ["text"],
+                    },
+                  },
+                ]
+              : []),
           ],
         }),
       );
@@ -1234,6 +1260,8 @@ function parseOptions(args) {
   let requireEnv = false;
   let dropFirstToolCall = false;
   let brokenToolCalls = 0;
+  let httpStatus = null;
+  let rejectedTool = false;
   for (let index = 0; index < args.length; index += 1) {
     switch (args[index]) {
       case "--protocol":
@@ -1293,6 +1321,12 @@ function parseOptions(args) {
       case "--expected-bearer":
         expectedBearer = args[(index += 1)] ?? null;
         break;
+      case "--http-status":
+        httpStatus = Number(args[(index += 1)] ?? "");
+        break;
+      case "--rejected-tool":
+        rejectedTool = true;
+        break;
       default:
         throw new Error(`unknown MCP fixture option: ${args[index]}`);
     }
@@ -1312,7 +1346,11 @@ function parseOptions(args) {
     brokenToolCalls < 0 ||
     !Number.isSafeInteger(ttlMs) ||
     ttlMs < 1 ||
-    ttlMs > 60_000
+    ttlMs > 60_000 ||
+    (httpStatus !== null &&
+      (!Number.isSafeInteger(httpStatus) ||
+        httpStatus < 100 ||
+        httpStatus > 599))
   )
     throw new Error("invalid MCP fixture configuration");
   return {
@@ -1335,5 +1373,7 @@ function parseOptions(args) {
     requireEnv,
     dropFirstToolCall,
     brokenToolCalls,
+    httpStatus,
+    rejectedTool,
   };
 }

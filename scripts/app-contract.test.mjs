@@ -2642,7 +2642,13 @@ test("MCP management is capability-gated and identity checked", () => {
         connectionRecovery: null,
         newTaskAccess: "available",
         diagnostic: null,
-        connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+        connectionTest: {
+          status: "untested",
+          toolCount: 0,
+          issueCount: 0,
+          diagnostic: null,
+          httpStatus: null,
+        },
         authorizationFailure: null,
         tools: [
           {
@@ -2680,7 +2686,13 @@ test("MCP management is capability-gated and identity checked", () => {
         connectionRecovery: null,
         newTaskAccess: "unavailable",
         diagnostic: "credential_unavailable",
-        connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+        connectionTest: {
+          status: "untested",
+          toolCount: 0,
+          issueCount: 0,
+          diagnostic: null,
+          httpStatus: null,
+        },
         authorizationFailure: null,
         tools: [],
       },
@@ -2708,6 +2720,61 @@ test("MCP management is capability-gated and identity checked", () => {
   const sentence = clone(withMcp);
   sentence.mcp.servers[1].diagnostic = "Server is unavailable";
   assert.throws(() => decodeAppSnapshot(sentence), /diagnostic/);
+
+  // A connection test's result: a failure names its cause with a row's
+  // reason code, and the failing HTTP status when one was observed; no
+  // other result carries either.
+  for (const connectionTest of [
+    {
+      status: "failed",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: "server_unavailable",
+      httpStatus: 503,
+    },
+    {
+      status: "failed",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: "process_stdio_closed",
+      httpStatus: null,
+    },
+    {
+      status: "connected",
+      toolCount: 1,
+      issueCount: 1,
+      diagnostic: null,
+      httpStatus: null,
+    },
+    {
+      status: "unavailable",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: null,
+      httpStatus: null,
+    },
+  ]) {
+    const tested = clone(withMcp);
+    tested.mcp.servers[0].connectionTest = connectionTest;
+    assert.deepEqual(decodeAppSnapshot(tested), tested);
+  }
+  for (const [connectionTest, field] of [
+    [{ status: "failed", diagnostic: null, httpStatus: null }, /diagnostic/],
+    [{ status: "connected", diagnostic: "server_unavailable" }, /diagnostic/],
+    [{ status: "unavailable", httpStatus: 503 }, /httpStatus/],
+    [
+      { status: "failed", diagnostic: "server_unavailable", httpStatus: 700 },
+      /httpStatus/,
+    ],
+    [{ status: "failed", diagnostic: "Server is unavailable" }, /diagnostic/],
+  ]) {
+    const invalid = clone(withMcp);
+    Object.assign(invalid.mcp.servers[0].connectionTest, connectionTest);
+    assert.throws(() => decodeAppSnapshot(invalid), field);
+  }
+  const countOnly = clone(withMcp);
+  delete countOnly.mcp.servers[0].connectionTest.diagnostic;
+  assert.throws(() => decodeAppSnapshot(countOnly), /connectionTest/);
 
   for (const limit of [
     undefined,

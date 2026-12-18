@@ -485,9 +485,29 @@ const ConnectionTestResult = struct {
     reason: ProbeResult = .preparation_failed,
     tool_count: u32 = 0,
     issue_count: u32 = 0,
+    /// The last fact of the STDIO process this test started, if it started
+    /// one. It belongs to this test alone: the formal Runtime's process
+    /// observations never see it.
+    process: ?mcp_configuration.ProcessFact = null,
 
-    fn outcome(self: ConnectionTestResult) mcp_types.McpConnectionTestOutcome {
+    fn outcome(self: ConnectionTestResult) enum { connected, failed } {
         return if (self.reason == .connected) .connected else .failed;
+    }
+
+    /// The result Product words. A test that reached the server reports what
+    /// the Host observed of it; one whose own machinery failed says only that
+    /// it could not run. `http_status` is the observed failing status, or 0.
+    fn product(self: ConnectionTestResult, http_status: u16) mcp_types.McpConnectionTestResult {
+        const failed: mcp_types.McpConnectionTestResult = .{ .failed = .{
+            .process = self.process,
+            .http_status = if (http_status != 0) http_status else null,
+        } };
+        return switch (self.reason) {
+            .connected => .{ .connected = .{ .tool_count = self.tool_count, .issue_count = self.issue_count } },
+            .server_unavailable => failed,
+            .activation => |reason| if (reason == .refresh_failed) failed else .unavailable,
+            .empty, .unexpected_server_count, .preparation_failed, .worker_unavailable, .probe_error => .unavailable,
+        };
     }
 };
 
@@ -531,6 +551,8 @@ const ConnectionTestJob = struct {
     /// Taken by the probe; the job deinits what is left of it.
     input: ?agent.McpRuntimeInput,
     authorizations: mcp_platform.HttpAuthorizations,
+    /// This test's own STDIO process observations, read once the probe ends.
+    processes: ?mcp_platform.StdioObservations = null,
     result: ConnectionTestResult = .{},
     finished: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -557,6 +579,8 @@ const ConnectionTestJob = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
+    fn ignoreProcessFact(_: *anyopaque) void {}
+
     fn run(self: *ConnectionTestJob) void {
         // The probe's Runtime is its own and ends inside the call; a failure
         // to end it is a failed test, as is any other.
@@ -580,6 +604,10 @@ const ConnectionTestJob = struct {
             .empty => self.result.reason = .empty,
             .unavailable => |reason| self.result.reason = .{ .activation = reason },
         } else |err| self.result.reason = .{ .probe_error = err };
+        // The probe's Runtime has ended, and with it every process it started.
+        if (self.processes) |processes| if (processes.slots.len == 1) {
+            self.result.process = processes.slots[0].snapshot().fact;
+        };
         self.input.?.deinit();
         self.input = null;
         self.authorizations.deinit();
@@ -644,6 +672,7 @@ const ConnectionTestJob = struct {
 
     fn deinit(self: *ConnectionTestJob) void {
         std.debug.assert(self.thread == null and self.input == null);
+        if (self.processes) |*processes| processes.deinit();
         switch (self.target) {
             .saved => |id| self.allocator.free(id),
             .draft => |draft| {
@@ -1057,21 +1086,29 @@ pub const Coordinator = struct {
         test_environment.catalog_budget = null;
         job.draft_http_observation.detect_draft = target == .draft;
         test_environment.draft_http_observation = &job.draft_http_observation;
+        // The test's STDIO process reports to the test alone, which reads the
+        // last fact when its probe ends: nothing to wake, and nothing reaches
+        // the formal Runtime's observations.
+        test_environment.process_notifier = .{ .context = job, .notify_fn = ConnectionTestJob.ignoreProcessFact };
         defer if (!started) job.recordResult(self.log_sink);
         var runtime_build = mcp_platform.buildRuntime(self.io, self.allocator, preparation, test_environment) catch return .unavailable;
         defer runtime_build.deinit();
         job.input = runtime_build.input orelse return .unavailable;
         runtime_build.input = null;
         job.authorizations = runtime_build.takeAuthorizations();
+        job.processes = runtime_build.processes;
+        runtime_build.processes = null;
         defer if (!started) {
             job.input.?.deinit();
             job.input = null;
             job.authorizations.deinit();
+            if (job.processes) |*processes| processes.deinit();
+            job.processes = null;
         };
         if (job.target == .saved) try self.control.beginMcpConnectionTest(job.target.saved);
         job.start() catch {
             job.result.reason = .worker_unavailable;
-            if (job.target == .saved) self.control.completeMcpConnectionTest(job.target.saved, .failed, 0, 0);
+            if (job.target == .saved) self.control.completeMcpConnectionTest(job.target.saved, .unavailable);
             return .unavailable;
         };
         started = true;
@@ -1395,7 +1432,7 @@ pub const Coordinator = struct {
                 self.connection_test_job = null;
                 test_job.recordResult(self.log_sink);
                 switch (test_job.target) {
-                    .saved => |id| self.control.completeMcpConnectionTest(id, test_job.result.outcome(), test_job.result.tool_count, test_job.result.issue_count),
+                    .saved => |id| self.control.completeMcpConnectionTest(id, test_job.result.product(test_job.draft_http_observation.response_status.load(.monotonic))),
                     .draft => |draft| draft.complete(draft.context, if (self.stopping) .failed else test_job.detection),
                     .verified => |*draft| {
                         if (!self.stopping and draft.active(draft.context)) {
