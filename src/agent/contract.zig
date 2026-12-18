@@ -29,6 +29,7 @@ pub const view_image = @import("view_image.zig");
 pub const generate_video = @import("generate_video.zig");
 pub const mcp_manage = @import("mcp_manage.zig");
 pub const scheduled_tasks = @import("scheduled_tasks.zig");
+pub const manage_memory = @import("manage_memory.zig");
 
 // Namespaces the implementation keeps naming as its own files.
 const catalog = @import("agent_catalog");
@@ -145,6 +146,7 @@ pub const McpManageSubmission = mcp_manage.Submission;
 pub const McpManageAnswer = mcp_manage.Answer;
 pub const McpManageRunIdentity = mcp_manage.RunIdentity;
 pub const ScheduledTasksInput = scheduled_tasks.Input;
+pub const ManageMemoryInput = manage_memory.Input;
 pub const McpRuntimeInput = mcp_runtime.Input;
 pub const McpSelection = mcp_catalog.Selection;
 pub const McpServerAllowlist = mcp_catalog.ServerAllowlist;
@@ -227,6 +229,7 @@ test {
     _ = generate_video;
     _ = mcp_manage;
     _ = scheduled_tasks;
+    _ = manage_memory;
     _ = read_office;
     _ = load_python_runtime;
 }

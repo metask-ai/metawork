@@ -203,7 +203,7 @@ pub fn prepareRun(
     };
     var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
-    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks);
+    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, null);
     var prepared = true;
     errdefer if (prepared)
         task_execution.cancelPreparedRunOrPanic(&access, run_id);

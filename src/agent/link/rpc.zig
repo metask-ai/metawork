@@ -100,6 +100,9 @@ pub const Method = enum(u16) {
     /// The Host's result for a Run's ManageScheduledTasks call, which waits
     /// in the execution half until it comes. Since revision 19.
     answer_scheduled_tasks = 48,
+    /// The Host's result for a Run's ManageMemory call, which waits in the
+    /// execution half until it comes. Since revision 21.
+    answer_memory = 49,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -165,6 +168,10 @@ pub const Callback = enum(u16) {
     /// answer with `answer_scheduled_tasks`. Names the Session and carries
     /// the Run. Since revision 19.
     scheduled_tasks = 17,
+    /// A Run's ManageMemory call, for the Host's main thread to answer with
+    /// `answer_memory`. Names the Session and carries the Run. Since
+    /// revision 21.
+    memory = 18,
 };
 
 pub const MediaTool = enum { image, video, vision };
@@ -249,6 +256,21 @@ pub const McpManage = struct {
 /// with the UI half.
 pub const ScheduledTasks = struct {
     task_id: u64,
+};
+
+/// That a Run may use memory, for this Task: an interactive Run with memory
+/// on. The capability itself stays with the UI half.
+pub const Memory = struct {
+    task_id: u64,
+};
+
+/// One ManageMemory call as it crosses to the UI half.
+pub const MemoryCall = struct {
+    task_id: u64,
+    run_id: u64,
+    generation: u64,
+    request_id: u64,
+    arguments: []const u8,
 };
 
 /// One ManageScheduledTasks call as it crosses to the UI half.
@@ -456,6 +478,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .mcp_close, .mcp_release, .mcp_manage_wake, .mcp_connection_lost => Empty,
         .mcp_manage => McpManageCall,
         .scheduled_tasks => ScheduledTasksCall,
+        .memory => MemoryCall,
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
         .python_runtime => struct { run_id: u64 },
         .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
@@ -474,6 +497,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .mcp_close, .mcp_release, .mcp_manage_wake, .mcp_connection_lost => void,
         .mcp_manage => McpManageReply,
         .scheduled_tasks => contract.scheduled_tasks.Submitted,
+        .memory => contract.manage_memory.Submitted,
         .office_read => contract.read_office.Outcome,
         .python_runtime => ?contract.load_python_runtime.Outcome,
         .vision_read => contract.view_image.Read,
@@ -512,6 +536,7 @@ fn MethodRequest(comptime method: Method) type {
             input: surface.RunInput,
             mcp_manage: ?McpManage,
             scheduled_tasks: ?ScheduledTasks = null,
+            memory: ?Memory = null,
             image: ?ImageRun,
             video: ?VideoRun,
             delivery: bool,
@@ -523,7 +548,7 @@ fn MethodRequest(comptime method: Method) type {
         .request_compact_cancellation => struct { operation_id: u64, interruption: control.ExternalInterruption },
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
         .release_ui_unanswered => struct { run_id: u64, request_id: u64 },
-        .answer_scheduled_tasks => struct { run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8 },
+        .answer_scheduled_tasks, .answer_memory => struct { run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8 },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
         .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
@@ -560,6 +585,7 @@ fn MethodResponse(comptime method: Method) type {
         .respond_permission,
         .release_ui_unanswered,
         .answer_scheduled_tasks,
+        .answer_memory,
         .fail_ui_request_identity_contract,
         => void,
         .restore_admission => port.RuntimePort.RestoreAdmission,

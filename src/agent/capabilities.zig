@@ -11,6 +11,7 @@ const generate_video = @import("generate_video.zig");
 const present_files = @import("agent_present_files");
 const mcp_manage = @import("mcp_manage.zig");
 const scheduled_tasks = @import("scheduled_tasks.zig");
+const manage_memory = @import("manage_memory.zig");
 
 /// Trusted effects for the fixed Host tool, independent of model arguments.
 /// A same-named MCP or built-in tool does not inherit this description.
@@ -25,7 +26,34 @@ pub fn hostToolPermissionContext(namespace: sdk.protocol.PermissionToolNamespace
     if (std.mem.eql(u8, name, present_files.name)) return present_files.description;
     if (std.mem.eql(u8, name, mcp_manage.name)) return mcp_manage.description;
     if (std.mem.eql(u8, name, scheduled_tasks.name)) return scheduled_tasks.description;
+    if (std.mem.eql(u8, name, manage_memory.name)) return manage_memory.description;
     return null;
+}
+
+/// The tools Core adds to a Session's own when it can: naming one a
+/// Session lacks adds nothing, since run constraints only narrow.
+pub const core_added_tools = [_][]const u8{ "ReadArtifact", "Skill", "ToolSearch", "CallTool" };
+
+/// The run constraints of a Run without memory, as Core reads them:
+/// `{"allowed_tools":[...]}`, a complete list naming every tool the Session
+/// can offer but ManageMemory. That is the built-ins, `host_tools` (the
+/// Host tools every Session selects), the tools Core adds itself and
+/// `mcp_tools`, the MCP tools the Session's describe reports.
+pub fn writeWithoutMemory(writer: *std.Io.Writer, host_tools: []const []const u8, mcp_tools: []const sdk.protocol.SessionMcpTool) std.Io.Writer.Error!void {
+    try writer.writeAll("{\"allowed_tools\":[");
+    var first = true;
+    for (builtins) |tool| try writeAllowed(writer, wireName(tool), &first);
+    for (host_tools) |name| try writeAllowed(writer, name, &first);
+    for (core_added_tools) |name| try writeAllowed(writer, name, &first);
+    for (mcp_tools) |tool| try writeAllowed(writer, tool.model_name, &first);
+    try writer.writeAll("]}");
+}
+
+fn writeAllowed(writer: *std.Io.Writer, name: []const u8, first: *bool) std.Io.Writer.Error!void {
+    if (std.mem.eql(u8, name, manage_memory.name)) return;
+    if (!first.*) try writer.writeByte(',');
+    first.* = false;
+    try std.json.Stringify.value(name, .{}, writer);
 }
 
 pub const Builtin = enum {

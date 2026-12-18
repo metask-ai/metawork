@@ -126,6 +126,8 @@ pub const RewindOutcome = union(enum) {
 /// checks the result.
 pub const max_instruction_text_bytes: usize = 32 * 1024;
 pub const max_instruction_path_bytes: usize = 4096;
+/// The longest memory section a caller may supply (`Instructions.memory`).
+pub const max_memory_section_bytes: usize = 24 * 1024;
 
 /// A file of the user's own instructions, as the caller read it. The Agent
 /// decides how it becomes a prompt section; the caller never names one.
@@ -151,6 +153,10 @@ pub const Instructions = struct {
     /// scheduled occurrence's Run. The profile then says so (Host text, not
     /// a document), so the model reports what it could not do.
     unattended: bool = false,
+    /// The `host:memory` section the next Run carries, as the caller
+    /// rendered it: non-empty UTF-8 with no NUL, at most
+    /// `max_memory_section_bytes`. Null carries none.
+    memory: ?[]const u8 = null,
 };
 
 /// Which supplied documents Core accepted. Core refuses a profile as a whole;
@@ -158,6 +164,7 @@ pub const Instructions = struct {
 pub const InstructionsApplied = struct {
     global: bool = false,
     project: bool = false,
+    memory: bool = false,
 };
 
 /// Whether `path` can be a document's source line: non-empty UTF-8 with no
@@ -172,6 +179,11 @@ pub fn validInstructionPath(path: []const u8) bool {
 }
 
 pub fn validateInstructions(value: Instructions) error{InvalidInstructions}!void {
+    if (value.memory) |text| {
+        if (text.len == 0 or text.len > max_memory_section_bytes or
+            !std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null)
+            return error.InvalidInstructions;
+    }
     for ([_]?InstructionDocument{ value.global, value.project }) |entry| {
         const document = entry orelse continue;
         if (!validInstructionPath(document.path)) return error.InvalidInstructions;
