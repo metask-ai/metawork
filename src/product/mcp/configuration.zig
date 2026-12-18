@@ -509,6 +509,11 @@ pub const MutationPersistence = struct {
 pub const CredentialPresence = enum {
     missing,
     present,
+    /// The store is locked and may not ask to be unlocked now.
+    locked,
+    /// The store, or the person in its prompt, refused MetaWork.
+    access_denied,
+    /// The store did not answer, for any other reason.
     unavailable,
 };
 
@@ -629,6 +634,14 @@ pub const TransactionCoordinator = struct {
             },
             .unavailable => {
                 CommitFailure.note(failure, .{ .stage = .credential_probe, .origin = .environment });
+                return .not_saved;
+            },
+            .locked => {
+                CommitFailure.note(failure, .{ .stage = .credential_probe, .err = error.CredentialStoreLocked, .origin = .environment });
+                return .not_saved;
+            },
+            .access_denied => {
+                CommitFailure.note(failure, .{ .stage = .credential_probe, .err = error.CredentialStoreAccessDenied, .origin = .environment });
                 return .not_saved;
             },
         };
@@ -7716,6 +7729,72 @@ test "transaction coordinator commits journal credentials registry cleanup and c
         fake.events[0..fake.event_count],
     );
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &secret);
+}
+
+test "transaction coordinator says why the store refused the probe of a new locator" {
+    const Fake = struct {
+        presence: CredentialPresence,
+        created: bool = false,
+        fn commit(_: ?*anyopaque, _: []const u8) PersistenceEffect {
+            return .committed;
+        }
+        fn clear(_: ?*anyopaque) PersistenceEffect {
+            return .committed;
+        }
+        fn probe(context: ?*anyopaque, _: []const u8) CredentialPresence {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            return self.presence;
+        }
+        fn create(context: ?*anyopaque, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.created = true;
+            return true;
+        }
+        fn delete(_: ?*anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    var base = try decode(
+        std.testing.allocator,
+        "{\"schema_version\":1,\"generation\":3,\"servers\":[]}",
+        test_limits,
+    );
+    defer base.deinit();
+    var target = try decode(
+        std.testing.allocator,
+        "{\"schema_version\":1,\"generation\":4,\"servers\":[{\"id\":\"remote\",\"namespace\":\"remote\",\"display_name\":\"Remote\",\"enabled\":true,\"negotiation\":\"automatic\",\"timeout_ms\":1000,\"transport\":{\"kind\":\"streamable_http\",\"url\":\"https://mcp.example.test/rpc\",\"headers\":[{\"name\":\"Authorization\",\"value\":{\"credential_ref\":\"v1/new\"}}]},\"tools\":[]}]}",
+        test_limits,
+    );
+    defer target.deinit();
+    const Case = struct { presence: CredentialPresence, err: ?anyerror };
+    for ([_]Case{
+        .{ .presence = .locked, .err = error.CredentialStoreLocked },
+        .{ .presence = .access_denied, .err = error.CredentialStoreAccessDenied },
+        .{ .presence = .unavailable, .err = null },
+    }) |case| {
+        var plan = (try planMutation(std.testing.allocator, base.value, target.value, 3, &.{"v1/new"}, test_limits)).?;
+        defer plan.deinit();
+        var secret = [_]u8{ 1, 2, 3, 4 };
+        var candidates = [_]CandidateCredential{.{ .locator = "v1/new", .secret = &secret }};
+        var fake: Fake = .{ .presence = case.presence };
+        var coordinator: TransactionCoordinator = .{};
+        var failure: ?CommitFailure = null;
+        try std.testing.expectEqual(MutationCommit.not_saved, try coordinator.commit(
+            std.testing.allocator,
+            .{ .context = &fake, .available = true, .commit_journal_fn = Fake.commit, .commit_registry_fn = Fake.commit, .clear_journal_fn = Fake.clear },
+            .{ .context = &fake, .available = true, .probe_fn = Fake.probe, .create_fn = Fake.create, .delete_fn = Fake.delete },
+            &plan,
+            &candidates,
+            test_limits,
+            &failure,
+        ));
+        try std.testing.expect(!fake.created);
+        try std.testing.expectEqual(StoreHealth.ready, coordinator.health);
+        try std.testing.expect(failure.?.stage == .credential_probe);
+        try std.testing.expectEqual(case.err, failure.?.err);
+        try std.testing.expectEqual(log.Origin.environment, failure.?.origin);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &secret);
+    }
 }
 
 test "transaction coordinator freezes the store at every uncertain boundary" {

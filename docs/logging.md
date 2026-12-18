@@ -336,7 +336,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 目录查询在发现来源、内置来源、附加来源、查询或编译时失败，记一次 warn：Skill 仍按上次的目录运行。
 - 用户要求的 MCP 配置变更（新建、安装、修改、改名、启停、允许的工具、删除、保存密钥、批准连接）没有保存时，MCP 记一次 `mcp.operation_failed`。
   - 字段：`operation`、`stage`（编码、检查凭据位置、写事务日志、写凭据、写注册表）、`error`、`origin`。
-  - 存储和凭据的写入只回报环境是否拒绝，所以这几步的 `error` 为空，`origin` 是 `environment` 或 `unknown`；编码出错时记 Zig 错误名，`origin=internal`。
+  - 事务日志、凭据和注册表的写入只回报环境是否拒绝，所以这几步的 `error` 为空，`origin` 是 `environment` 或 `unknown`；检查凭据位置时凭据库锁定或拒绝访问，`error` 记 `CredentialStoreLocked` 或 `CredentialStoreAccessDenied`，其他情况为空，`origin` 都是 `environment`；编码出错时记 Zig 错误名，`origin=internal`。
   - 不记：用户输入没通过校验、存储在请求前就已阻塞（变为阻塞时已由 `storage.health_changed` 记过），以及授权、刷新这类 MCP 自己发起的变更（它们有自己的结果记录）。
   - HTTP 草稿探测的应答编码失败、验证后添加的结果编码失败，由 Bridge 记 `bridge.command_failed`。
 - 用户要求的 Models 变更失败时，Models 记一次 `models.operation_failed`。
@@ -345,6 +345,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 不记：输入校验、Provider 或模型已不在、代次已变、容量、正在进行，以及存储在请求前就已不可用。Models 自己发起的账目写入（清理凭据、标记凭据缺失）不记。
   - 测试自定义模型失败、结果已落到模型上时，记一次 warn（`operation=test_model`，`stage=probe`）：探测的原因、服务商的 `http_status` 和拒绝类别 `category`、传输失败的阶段 `transport`、没能开始时 Host 的 `error`。密钥、地址、模型名被拒归为 `user`，限流和服务商故障归为 `external_service`，传输失败归为 `environment`。关闭时取消的探测和已过期的结果不记；界面仍只看到成功或失败。
   - 测试没能开始、原因是读不到密钥或请求配置不出来时，记 `stage=start`，原因是界面得到的 `test_unavailable`：凭据库读不了归为 `environment`，存的密钥不能用、配置不出来、内存不足归为 `internal`。Provider 或模型已不在、代次已变、Provider 已停用或密钥未就绪、凭据库里没有这把密钥，都是用户看得到的状态，不记。
+- 系统凭据库的失败按原因记：锁定（此刻不能请求解锁）、拒绝访问、其他。Account 的 `account.state_changed` 与 `account.attempt_finished` 以错误码 `credential_store_{read,write,delete}_{locked,denied,failed}` 记，锁定与拒绝访问的 `origin` 为 `environment`，其他仍为 `internal`；Models 的 `models.operation_failed` 与 `app.identity_migration` 的 `error` 记 `CredentialStoreLocked` 或 `CredentialStoreAccessDenied`，归为 `environment`。不记服务名、条目名或凭据内容。
 - Account 记 `account.operation_failed`，补两类没有用户尝试记录的失败：
   - 系统打不开充值页或账户页：error，`operation=open_recharge` 或 `open_account_page`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
   - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。

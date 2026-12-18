@@ -46,6 +46,8 @@ const FakeStore = struct {
     /// Deletes under this service fail, as macOS refuses a program not at
     /// the path that created the entry.
     undeletable_service: ?[]const u8 = null,
+    /// What those deletes say.
+    undeletable_error: credentials.StoreError = error.StoreFailed,
     reads: usize = 0,
     /// Reads of a value under an old service; on macOS each asks the user.
     old_reads: usize = 0,
@@ -131,7 +133,7 @@ const FakeStore = struct {
 
     fn delete(context: *anyopaque, key: credentials.Key) credentials.StoreError!bool {
         const self: *FakeStore = @ptrCast(@alignCast(context));
-        if (self.undeletable_service) |service| if (std.mem.eql(u8, service, key.service)) return error.StoreFailed;
+        if (self.undeletable_service) |service| if (std.mem.eql(u8, service, key.service)) return self.undeletable_error;
         return self.remove(key.service, key.account);
     }
 
@@ -742,6 +744,24 @@ test "identity migration moves every item on its own, past one that fails" {
     try testing.expect(store.value(services.new, "first") == null);
     try testing.expectEqualStrings("two", store.value(services.new, "second").?);
     try testing.expect(store.value(services.old, "second") == null);
+}
+
+test "identity migration notes why the store refused an item it tries again" {
+    for ([_]credentials.StoreError{ error.CredentialStoreLocked, error.CredentialStoreAccessDenied, error.StoreFailed }) |refusal| {
+        var store: FakeStore = .{};
+        defer store.deinit();
+        const services = test_services.models;
+        try store.put(services.old, "first", "one");
+        try store.put(services.old, "second", "two");
+        store.undeletable_service = services.old;
+        store.undeletable_error = refusal;
+        const report = try credentials.move(&.{ .{ .move = "first" }, .{ .move = "second" } }, services, store.store(), store.reader(), .delete, null, null);
+        try testing.expectEqual(credentials.Result.retry, report.result);
+        try testing.expectEqual(@as(?credentials.StoreError, refusal), report.store_failure);
+        // The copies stand; the old entries wait for the next launch.
+        try testing.expectEqualStrings("one", store.value(services.new, "first").?);
+        try testing.expectEqualStrings("two", store.value(services.old, "second").?);
+    }
 }
 
 test "identity migration leaves each item on its own and reads no old value" {
