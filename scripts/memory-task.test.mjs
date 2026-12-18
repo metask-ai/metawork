@@ -74,6 +74,14 @@ const saved = {
   text: "The client list lives on the second sheet.",
 };
 
+const listedNote = {
+  id: "tone",
+  type: "feedback",
+  description: "Answer briefly",
+  updated_at: "2026-12-18",
+  version: "0123456789abcdef",
+};
+
 test("a write's card names what the store wrote and where", () => {
   const card = presentation("save", saved);
   assert.equal(card.result.status, "saved");
@@ -97,8 +105,8 @@ test("a write's card names what the store wrote and where", () => {
     memoryToolSummary(
       presentation("list", {
         scope: "global",
-        notes: [],
-        count: 0,
+        notes: [listedNote],
+        count: 1,
         limit: 100,
       }),
       t,
@@ -155,11 +163,7 @@ test("an update's card shows the note before and after, and opens Settings", asy
 test("a card that is not a write shows no detail", async () => {
   const card = presentation("view", {
     scope: "global",
-    id: "tone",
-    type: "feedback",
-    description: "Answer briefly",
-    updated: "2026-12-18",
-    version: "0123456789abcdef",
+    ...listedNote,
     text: "Keep answers short.",
   });
   assert.equal(memoryToolSummary(card, t), "Read memory: Answer briefly");
@@ -206,6 +210,20 @@ test("the decoder refuses results that break the tool's shapes", () => {
       { kind: "memory", action: "forget", result: null },
       "$",
     ),
+  );
+  // A listed note's date is `updated_at`; `updated` names an update.
+  const { updated_at, ...undated } = listedNote;
+  const misdated = { ...undated, updated: updated_at };
+  assert.throws(() =>
+    presentation("list", {
+      scope: "global",
+      notes: [misdated],
+      count: 1,
+      limit: 100,
+    }),
+  );
+  assert.throws(() =>
+    presentation("view", { scope: "global", ...misdated, text: "t" }),
   );
   // A result the tool never writes leaves the card without one.
   assert.equal(presentation("save", { unknown: true }).result, null);

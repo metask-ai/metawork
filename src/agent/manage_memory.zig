@@ -268,13 +268,13 @@ pub const Input = struct {
 // ---------------------------------------------------------------------------
 // Results.
 
-/// A note as `list` and `view` show it. `updated` is `YYYY-MM-DD`; the
+/// A note as `list` and `view` show it. `updated_at` is `YYYY-MM-DD`; the
 /// version is the store's, which `update` and `delete` must name.
 pub const Listed = struct {
     id: []const u8,
     type: Type,
     description: []const u8,
-    updated: []const u8,
+    updated_at: []const u8,
     version: []const u8,
 };
 
@@ -384,7 +384,7 @@ fn writeListed(writer: *std.Io.Writer, note: Listed) std.Io.Writer.Error!void {
     try std.json.Stringify.value(note.id, .{}, writer);
     try writer.print(",\"type\":\"{s}\",\"description\":", .{@tagName(note.type)});
     try std.json.Stringify.value(note.description, .{}, writer);
-    try writer.print(",\"updated\":\"{s}\",\"version\":\"{s}\"", .{ note.updated, note.version });
+    try writer.print(",\"updated_at\":\"{s}\",\"version\":\"{s}\"", .{ note.updated_at, note.version });
 }
 
 const testing = std.testing;
@@ -428,17 +428,17 @@ test "results name what the store did, for the model and the card" {
     try testing.expectEqualStrings("old", updated.value.object.get("previous").?.object.get("text").?.string);
     writer = std.Io.Writer.fixed(&buffer);
     const notes = [_]Listed{
-        .{ .id = "a", .type = .user, .description = "d", .updated = "2026-12-18", .version = "0123456789abcdef" },
-        .{ .id = "b", .type = .project, .description = "e", .updated = "2026-12-17", .version = "fedcba9876543210" },
+        .{ .id = "a", .type = .user, .description = "d", .updated_at = "2026-12-18", .version = "0123456789abcdef" },
+        .{ .id = "b", .type = .project, .description = "e", .updated_at = "2026-12-17", .version = "fedcba9876543210" },
     };
     try writeResult(&writer, .{ .listed = .{ .scope = .global, .notes = &notes, .count = 2, .limit = 100 } });
     try testing.expectEqualStrings("{\"scope\":\"global\",\"notes\":[" ++
-        "{\"id\":\"a\",\"type\":\"user\",\"description\":\"d\",\"updated\":\"2026-12-18\",\"version\":\"0123456789abcdef\"}," ++
-        "{\"id\":\"b\",\"type\":\"project\",\"description\":\"e\",\"updated\":\"2026-12-17\",\"version\":\"fedcba9876543210\"}" ++
+        "{\"id\":\"a\",\"type\":\"user\",\"description\":\"d\",\"updated_at\":\"2026-12-18\",\"version\":\"0123456789abcdef\"}," ++
+        "{\"id\":\"b\",\"type\":\"project\",\"description\":\"e\",\"updated_at\":\"2026-12-17\",\"version\":\"fedcba9876543210\"}" ++
         "],\"count\":2,\"limit\":100}", writer.buffered());
     writer = std.Io.Writer.fixed(&buffer);
     try writeResult(&writer, .{ .viewed = .{ .scope = .global, .note = notes[0], .text = "body" } });
-    try testing.expectEqualStrings("{\"scope\":\"global\",\"id\":\"a\",\"type\":\"user\",\"description\":\"d\",\"updated\":\"2026-12-18\",\"version\":\"0123456789abcdef\",\"text\":\"body\"}", writer.buffered());
+    try testing.expectEqualStrings("{\"scope\":\"global\",\"id\":\"a\",\"type\":\"user\",\"description\":\"d\",\"updated_at\":\"2026-12-18\",\"version\":\"0123456789abcdef\",\"text\":\"body\"}", writer.buffered());
     writer = std.Io.Writer.fixed(&buffer);
     try writeResult(&writer, .{ .refused = .changed });
     try testing.expectEqualStrings("{\"status\":\"refused\",\"reason\":\"changed\",\"message\":\"This note changed since you read it. View it again, then retry with its current version.\"}", writer.buffered());

@@ -351,7 +351,7 @@ fn listedOf(a: std.mem.Allocator, note: format.Note, version: format.Version) st
         .type = toolType(note.fields.type),
         .description = note.fields.description,
         // The date alone: when a note changed matters to the day.
-        .updated = try a.dupe(u8, updated[0..10]),
+        .updated_at = try a.dupe(u8, updated[0..10]),
         .version = try versionText(a, version),
     };
 }
