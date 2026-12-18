@@ -2514,6 +2514,17 @@ pub fn runTitleEvaluation(init: std.process.Init) !void {
     return @import("app/title_account_eval.zig").run(init);
 }
 
+pub fn runMemoryEvaluation(init: std.process.Init) !void {
+    // The execution process this evaluation starts is this executable too,
+    // and must fork before the runner is entered, as in run().
+    if (execution_host.requested(init.minimal.args, init.gpa)) runExecutionHalf(init);
+    return @import("app/memory_account_eval.zig").run(init, .{
+        .identity = link_identity,
+        .message_limits = link_message_limits,
+        .queue_limits = link_queue_limits,
+    });
+}
+
 test {
     _ = app_stores;
     _ = sensitive_places;

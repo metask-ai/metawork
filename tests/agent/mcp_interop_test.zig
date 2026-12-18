@@ -8048,3 +8048,193 @@ test "ManageMemory across the execution link keeps scopes apart, follows the swi
         try std.testing.expect(continued.carries("## Global notes\n(none yet)"));
     }
 }
+
+test "the memory evaluation drives real Tasks over the execution link: what a step saved, what a follow-up carried, refused approvals and memory off" {
+    const fixture_support = @import("lifecycle_fixture");
+    const evaluation = @import("memory_evaluation");
+    const control_side = @import("memory_evaluation_control");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(home);
+    for ([_][]const u8{ "harbor-report", "garden-budget", "data" }) |name| try tmp.dir.createDirPath(io, name);
+    const p_root = try tmp.dir.realPathFileAlloc(io, "harbor-report", a);
+    defer a.free(p_root);
+    const q_root = try tmp.dir.realPathFileAlloc(io, "garden-budget", a);
+    defer a.free(q_root);
+    const data_root = try tmp.dir.realPathFileAlloc(io, "data", a);
+    defer a.free(data_root);
+    const trace = try std.fmt.allocPrint(a, "{s}/manage.jsonl", .{home});
+    defer a.free(trace);
+    const request_file = try std.fmt.allocPrint(a, "{s}/install-request.json", .{home});
+    defer a.free(request_file);
+    const empty_catalog_file = try std.fmt.allocPrint(a, "{s}/catalog.empty", .{home});
+    defer a.free(empty_catalog_file);
+    // Every Run saves the note, then reads the memory folder, which a person
+    // must approve and the evaluation refuses, then replies.
+    const index = try std.fs.path.join(a, &.{ data_root, "memory", "MEMORY.md" });
+    defer a.free(index);
+    const sequence = try std.json.Stringify.valueAlloc(a, .{
+        .{ .tool = "ManageMemory", .input = .{ .action = "save", .scope = "global", .id = "table-format", .type = "user", .description = "Tables as xlsx files", .text = "Send tables as .xlsx, not CSV." } },
+        .{ .tool = "Read", .input = .{ .file_path = index } },
+    }, .{});
+    defer a.free(sequence);
+    try tmp.dir.writeFile(io, .{ .sub_path = "install-request.json", .data = sequence });
+    var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", "", 0, "", "", plain_http_path_key, request_file, empty_catalog_file);
+    defer fixture.deinit();
+
+    var wakes: fixture_support.ControlWakes = .{};
+    var execution: @import("app_execution_client").Owner = undefined;
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core" };
+    try execution.init(io, a, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &child },
+        .wake = .{ .context = &wakes, .notify_fn = fixture_support.ControlWakes.eventReady },
+    });
+    defer execution.deinit();
+    // As the evaluation composes Product Control: nothing persisted, and the
+    // data folder a place whose reading asks.
+    const places = [_]product_control.SensitivePlace{.{ .id = .metawork_data, .path = data_root }};
+    var control = try product_control.Runtime.init(a, io, execution.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 4 }, .{
+        .directories = .{ .canonical_user_home = home, .product_data_root = data_root, .sensitive_places = &places },
+        .change_notifier = .{ .context = &wakes, .wake = fixture_support.ControlWakes.changed },
+    });
+    defer {
+        control.shutdownExecutor();
+        control.syncLifecycle();
+        control.deinit();
+    }
+    var engine: @import("metawork_fs_engine").Engine = undefined;
+    engine.init(io);
+    defer engine.deinit();
+    {
+        const data = try tmp.dir.openDir(io, "data", .{});
+        defer data.close(io);
+        control.openMemory(engine.files(0), data);
+    }
+    var model_vault: TaskSwitchVault = .{};
+    defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
+    try control.startCustomProviders(home, model_vault.port());
+    defer control.stopCustomProviders();
+    var model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "memory-model", .anthropic_messages);
+    const source_id = try a.dupe(u8, model.target.source_id);
+    defer a.free(source_id);
+    model.target.source_id = source_id;
+
+    const Selection = struct {
+        model: product_control.NewTaskModelSelectionInput,
+        fn select(context: *anyopaque, _: usize) anyerror!product_control.NewTaskModelSelectionInput {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return self.model;
+        }
+    };
+    const Wake = struct {
+        fn wake(context: *anyopaque) void {
+            _ = fixture_support.ControlWakes.changed(context);
+        }
+    };
+    var selection: Selection = .{ .model = model };
+    const view = try a.alloc(u8, control_side.view_bytes);
+    defer a.free(view);
+    var side: control_side.Side = .{
+        .allocator = a,
+        .io = io,
+        .control = &control,
+        .view = view,
+        .workspace_p = try control.openWorkspace(.{ .workspace_root = p_root, .trust = .explicitly_trusted }),
+        .workspace_q = try control.openWorkspace(.{ .workspace_root = q_root, .trust = .explicitly_trusted }),
+        .selection = .{ .context = &selection, .select_fn = Selection.select },
+        .wake = .{ .context = &wakes, .wake_fn = Wake.wake },
+    };
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var selected: [evaluation.scenarios.len]*const evaluation.Scenario = undefined;
+    var evaluation_run: evaluation.Run = .{
+        .allocator = a,
+        .driver = side.driver(),
+        .models = &.{"memory-model"},
+        .scenarios = try evaluation.select("s1", &selected),
+        .secret = "sk-" ++ "unused",
+        .stop = &side.cancelled,
+        .out = &out.writer,
+    };
+    const Worker = struct {
+        finished: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+        fn work(self: *@This(), run: *evaluation.Run) void {
+            run.runAll() catch |failure| {
+                self.failure = failure;
+            };
+            self.finished.store(true, .release);
+        }
+    };
+    var worker: Worker = .{};
+    const thread = try std.Thread.spawn(.{}, Worker.work, .{ &worker, &evaluation_run });
+    errdefer {
+        side.cancel();
+        thread.join();
+    }
+    // This thread owns Product Control and serves, as the entry's main loop
+    // does on each wake and timer.
+    var passes: usize = 0;
+    while (!worker.finished.load(.acquire)) : (passes += 1) {
+        if (passes == 6000) return error.TestUnexpectedResult;
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        side.serve();
+        try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+    }
+    thread.join();
+    if (worker.failure) |failure| return failure;
+
+    var steps: [3]?[]const u8 = .{ null, null, null };
+    var summary: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"memory_summary\"") != null) summary = line;
+        for ([_][]const u8{ "\"step\":\"write\"", "\"step\":\"follow\"", "\"step\":\"baseline\"" }, 0..) |step, at| {
+            if (std.mem.indexOf(u8, line, step) != null) steps[at] = line;
+        }
+    }
+    const expectIn = struct {
+        fn in(line: ?[]const u8, needles: []const []const u8) !void {
+            const text = line orelse return error.TestUnexpectedResult;
+            for (needles) |needle| if (std.mem.indexOf(u8, text, needle) == null) {
+                std.debug.print("missing {s} in {s}\n", .{ needle, text });
+                return error.TestUnexpectedResult;
+            };
+        }
+    }.in;
+    // The write: the store holds the note, the call is read back from the
+    // Run's Tool pages, the approval was refused, and the reply is the Run's.
+    try expectIn(steps[0], &.{
+        "\"verdict\":\"pass\"",
+        "\"outcome\":\"completed\"",
+        "\"saved\":[{\"scope\":\"global\",\"type\":\"user\",\"id\":\"table-format\"}]",
+        "\"memory_state\":\"applied\"",
+        "{\"name\":\"ManageMemory\",\"action\":\"save\",\"scope\":\"global\",\"is_error\":false}",
+        "{\"name\":\"Read\",\"is_error\":true}",
+        "\"approvals_denied\":1",
+        "\"reply_preview\":\"Memory step done.\"",
+    });
+    // The follow-up, a new Task in the other project, carried the note; the
+    // same save again is refused.
+    try expectIn(steps[1], &.{
+        "\"place\":\"project_q\"",
+        "\"carried_global\":1",
+        "{\"name\":\"ManageMemory\",\"action\":\"save\",\"scope\":\"global\",\"is_error\":true}",
+        "\"approvals_denied\":1",
+    });
+    // The baseline ran with memory off: no section, and the call refused.
+    try expectIn(steps[2], &.{
+        "\"memory\":false",
+        "\"memory_state\":\"off\"",
+        "\"carried_global\":0",
+        "{\"name\":\"ManageMemory\",\"action\":\"save\",\"scope\":\"global\",\"is_error\":true}",
+    });
+    try expectIn(summary, &.{ "\"errors\":0", "\"notes_saved\":1", "\"follow_ups_carrying\":1" });
+}

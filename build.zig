@@ -929,6 +929,35 @@ pub fn build(b: *std.Build) void {
         b.step("title-account-eval", "Install only the title evaluation executable")
             .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
     }
+    // Opt-in memory evaluation (docs/plans/memory-v1.md §10.2) on the
+    // existing development login: real Tasks on catalog models, with memory
+    // and work folders made for each run, and a hidden window.
+    const memory_eval_module = b.createModule(.{
+        .root_source_file = b.path("tests/memory_eval.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+    });
+    modules.app.addImport("memory_evaluation", memory_eval_module);
+    const memory_eval_control = createMemoryEvaluationControl(b, modules.product_control, memory_eval_module);
+    modules.app.addImport("memory_evaluation_control", memory_eval_control);
+    const memory_eval_tests = b.addRunArtifact(b.addTest(.{ .root_module = memory_eval_module }));
+    const memory_eval_control_tests = b.addRunArtifact(b.addTest(.{ .root_module = memory_eval_control }));
+    const memory_eval_step = b.step("test-memory-eval", "Verify the opt-in memory evaluation's plan, limits, judgement and lines");
+    memory_eval_step.dependOn(&memory_eval_tests.step);
+    memory_eval_step.dependOn(&memory_eval_control_tests.step);
+    artifacts.tests.step.dependOn(&memory_eval_tests.step);
+    artifacts.tests.step.dependOn(&memory_eval_control_tests.step);
+    const memory_account_eval = b.option(bool, "memory-account-eval", "Build the opt-in Account-owned live memory evaluation instead of the desktop entry") orelse false;
+    if (memory_account_eval) {
+        if (artifact != .development) @panic("Memory evaluation requires the development credential owner");
+        if (account_review_eval or title_account_eval) @panic("Build one evaluation entry at a time");
+        artifacts.exe.root_module.root_source_file = b.path("tests/memory_account_main.zig");
+        // Created hidden: the evaluation shows no window at all.
+        const manifest = b.addWriteFiles().add("app.zon", withHiddenMainWindow(b, withoutUpdates(b, @embedFile("app.zon"))));
+        existingImport(artifacts.exe.root_module, "runner").addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+        b.step("memory-account-eval", "Install only the memory evaluation executable")
+            .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
+    }
     const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = b.createModule(review_eval_options) });
     const review_eval_failure_check = b.addSystemCommand(&.{ b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for evaluation regression"), b.pathFromRoot("tests/permission_review_eval_failfast.mjs") });
     var failfast_options = review_eval_options;
@@ -1975,6 +2004,11 @@ fn addMcpInteropTests(
     cases.addImport("metawork_product_skill", modules.product_skill);
     cases.addImport("product_models_ports", modules.models_ports);
     cases.addImport("app_execution_client", modules.app_execution_client);
+    // The memory evaluation's hold on Product Control, driven over the
+    // fixture model as the evaluation entry drives it over a real one.
+    const memory_evaluation = b.createModule(.{ .root_source_file = b.path("tests/memory_eval.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
+    cases.addImport("memory_evaluation", memory_evaluation);
+    cases.addImport("memory_evaluation_control", createMemoryEvaluationControl(b, modules.product_control, memory_evaluation));
     // Exercise the production coordinator against the canonical Runtime and
     // real fixture transports, sharing the Application's dependency identities.
     const mcp_coordinator = b.createModule(.{ .root_source_file = b.path("src/app/mcp_management_coordinator.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
@@ -2013,6 +2047,20 @@ fn withoutUpdates(b: *std.Build, manifest: []const u8) []const u8 {
         @panic("app.zon .updates has no closing line");
     const line_end = std.mem.indexOfScalarPos(u8, manifest, close + 1, '\n') orelse manifest.len - 1;
     return b.fmt("{s}{s}", .{ manifest[0 .. start + 1], manifest[line_end + 1 ..] });
+}
+
+/// The memory evaluation's hold on Product Control, shared by the
+/// evaluation entry and the cross-process test that drives it over a
+/// fixture model.
+fn createMemoryEvaluationControl(b: *std.Build, product_control: *std.Build.Module, evaluation: *std.Build.Module) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/app/memory_eval_control.zig"),
+        .target = product_control.resolved_target,
+        .optimize = product_control.optimize,
+    });
+    module.addImport("metawork_product_control", product_control);
+    module.addImport("memory_evaluation", evaluation);
+    return module;
 }
 
 /// app.zon with the main window created hidden, for an evaluation entry
