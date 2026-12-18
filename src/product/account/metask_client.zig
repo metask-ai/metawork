@@ -14,6 +14,7 @@ pub const RequestKind = enum {
     exchange_code,
     refresh_token,
     userinfo,
+    avatar,
     usage_stats,
     revoke,
 };
@@ -28,6 +29,8 @@ pub const Request = struct {
     bearer: ?[]const u8 = null,
     control: ?RequestControl = null,
     usage_stats_range: ?UsageStatsRange = null,
+    /// An `avatar` request's version, as Userinfo named it.
+    avatar_version: ?[]const u8 = null,
 };
 
 pub const UsageStatsRange = struct {
@@ -36,6 +39,7 @@ pub const UsageStatsRange = struct {
 };
 
 pub const Response = transport_api.Response;
+pub const MediaType = transport_api.MediaType;
 pub const TransportError = transport_api.TransportError;
 pub const Cancellation = transport_api.Cancellation;
 pub const Observation = transport_api.Observation;
@@ -205,12 +209,57 @@ pub fn fetchIdentity(
         return classifyIdentityFailure(response);
     const userinfo = oauth.parseCurrentUser(response.body) catch
         return error.ProtocolInvalid;
-    return state.AccountIdentity.init(
+    var identity = state.AccountIdentity.init(
         userinfo.accountId(),
         userinfo.usernameView(),
         userinfo.emailHintView(),
         userinfo.phoneHintView(),
     ) catch return error.ProtocolInvalid;
+    identity.setAvatarVersion(userinfo.avatarVersionView()) catch return error.ProtocolInvalid;
+    return identity;
+}
+
+pub const AvatarResponse = union(enum) {
+    /// 200 declared as `image/webp`: the body, in the caller's buffer. What
+    /// it holds is checked by the caller.
+    image: []const u8,
+    /// 404: the version is no longer the account's picture.
+    missing,
+    /// 401, by the gateway's error code.
+    unauthorized: contract.Unauthorized,
+    failed: ClientError,
+};
+
+/// Downloads the picture `version` names with the access token that read
+/// it. The buffer bounds the body: one larger fails as a protocol error.
+pub fn fetchAvatar(
+    transport: Transport,
+    bearer: []const u8,
+    principal: []const u8,
+    version: []const u8,
+    buffer: []u8,
+    control: ?RequestControl,
+) AvatarResponse {
+    const response = transport.perform(
+        .{
+            .kind = .avatar,
+            .principal = principal,
+            .bearer = bearer,
+            .control = control,
+            .avatar_version = version,
+        },
+        buffer,
+    ) catch |err| return .{ .failed = transportFailure(err) };
+    return switch (response.status) {
+        200 => blk: {
+            // Checked here as well as by its bytes: nothing else is a picture.
+            const media = response.media_type orelse break :blk .{ .failed = error.ProtocolInvalid };
+            break :blk if (media.is("image/webp")) .{ .image = response.body } else .{ .failed = error.ProtocolInvalid };
+        },
+        404 => .missing,
+        401 => .{ .unauthorized = .fromCode(oauthError(response)) },
+        else => .{ .failed = nonCredentialFailure(response.status) },
+    };
 }
 
 pub fn fetchUsageHistory(
@@ -413,6 +462,75 @@ test "userinfo failure never infers a principal from the token" {
             null,
         ),
     );
+}
+
+test "Userinfo's picture becomes the identity's avatar version, its absence none" {
+    const Userinfo = struct {
+        body: []const u8,
+        fn perform(context: *anyopaque, request: Request, output: []u8) TransportError!Response {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (request.kind != .userinfo) return error.ProtocolFailed;
+            @memcpy(output[0..self.body.len], self.body);
+            return .{ .status = 200, .body = output[0..self.body.len] };
+        }
+    };
+    var with_picture: Userinfo = .{ .body =
+        \\{"sub":"1","client_id":"metawork","authorization_id":"auth-1","picture":"https://www.metask-ai.com/api/oauth/avatar/0123456789abcdef0123456789abcdef"}
+    };
+    const identity = try fetchIdentity(.{ .context = &with_picture, .perform_fn = Userinfo.perform, .retire_fn = retireNothing }, "access", null);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", identity.avatarVersion());
+    var elsewhere: Userinfo = .{ .body =
+        \\{"sub":"1","client_id":"metawork","authorization_id":"auth-1","picture":"https://cdn.example.com/api/oauth/avatar/0123456789abcdef0123456789abcdef"}
+    };
+    const other = try fetchIdentity(.{ .context = &elsewhere, .perform_fn = Userinfo.perform, .retire_fn = retireNothing }, "access", null);
+    try std.testing.expectEqualStrings("1", other.accountId());
+    try std.testing.expectEqualStrings("", other.avatarVersion());
+}
+
+test "an avatar is a 200 declared as WebP; 404 and 401 say what they mean" {
+    const Avatar = struct {
+        status: u16,
+        media_type: ?[]const u8 = "image/webp",
+        body: []const u8 = "RIFF",
+        fn perform(context: *anyopaque, request: Request, output: []u8) TransportError!Response {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (request.kind != .avatar or
+                !std.mem.eql(u8, request.avatar_version orelse "", "v1") or
+                !std.mem.eql(u8, request.bearer orelse "", "access") or
+                !std.mem.eql(u8, request.principal orelse "", "account-1"))
+                return error.ProtocolFailed;
+            if (self.body.len > output.len) return error.ResponseTooLarge;
+            @memcpy(output[0..self.body.len], self.body);
+            return .{
+                .status = self.status,
+                .body = output[0..self.body.len],
+                .media_type = if (self.media_type) |value| transport_api.MediaType.init(value) else null,
+            };
+        }
+        fn fetch(self: *@This(), buffer: []u8) AvatarResponse {
+            return fetchAvatar(.{ .context = self, .perform_fn = perform, .retire_fn = retireNothing }, "access", "account-1", "v1", buffer, null);
+        }
+    };
+    var buffer: [8]u8 = undefined;
+    var ok: Avatar = .{ .status = 200, .media_type = "image/webp; q=1" };
+    try std.testing.expectEqualStrings("RIFF", ok.fetch(&buffer).image);
+    for ([_]?[]const u8{ null, "image/png", "application/json", "image/webp-x" }) |media_type| {
+        var wrong: Avatar = .{ .status = 200, .media_type = media_type };
+        try std.testing.expectEqual(error.ProtocolInvalid, wrong.fetch(&buffer).failed);
+    }
+    var large: Avatar = .{ .status = 200, .body = "RIFF0000WEBP" };
+    try std.testing.expectEqual(error.ProtocolInvalid, large.fetch(&buffer).failed);
+    var missing: Avatar = .{ .status = 404, .media_type = null, .body = "" };
+    try std.testing.expect(missing.fetch(&buffer) == .missing);
+    var expired: Avatar = .{ .status = 401, .media_type = "application/json", .body = "{\"error\":\"invalid_token\"}" };
+    var big_buffer: [64]u8 = undefined;
+    try std.testing.expectEqual(contract.Unauthorized.token, expired.fetch(&big_buffer).unauthorized);
+    var revoked: Avatar = .{ .status = 401, .media_type = "application/json", .body = "{\"error\":\"authorization_revoked\"}" };
+    try std.testing.expectEqual(contract.Unauthorized.other, revoked.fetch(&big_buffer).unauthorized);
+    var unavailable: Avatar = .{ .status = 502, .media_type = null, .body = "" };
+    try std.testing.expectEqual(error.ServiceUnavailable, unavailable.fetch(&buffer).failed);
+    var refused: Avatar = .{ .status = 403, .media_type = null, .body = "" };
+    try std.testing.expectEqual(error.ProtocolInvalid, refused.fetch(&buffer).failed);
 }
 
 test "refresh requires and installs the rotated refresh token" {

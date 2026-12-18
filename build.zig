@@ -478,6 +478,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-agent-protocol-adapter", .root_module = test_modules.product_agent_protocol_adapter },
         .{ .name = "metawork-account-contract", .root_module = test_modules.account_contract },
         .{ .name = "metawork-account-summary", .root_module = test_modules.account_summary },
+        .{ .name = "metawork-account-avatar", .root_module = test_modules.account_avatar },
         .{ .name = "metawork-account-oauth", .root_module = test_modules.account_oauth },
         .{ .name = "metawork-metask-client", .root_module = test_modules.metask_client },
         .{ .name = "metawork-account-credential-store", .root_module = test_modules.account_credential_store },
@@ -898,6 +899,7 @@ pub fn build(b: *std.Build) void {
     }{
         .{ .name = "metawork-account-contract-focused", .root_module = test_modules.account_contract },
         .{ .name = "metawork-account-summary-focused", .root_module = test_modules.account_summary },
+        .{ .name = "metawork-account-avatar-focused", .root_module = test_modules.account_avatar },
         .{ .name = "metawork-account-oauth-focused", .root_module = test_modules.account_oauth },
         .{ .name = "metawork-metask-client-focused", .root_module = test_modules.metask_client },
         .{ .name = "metawork-account-credential-store-focused", .root_module = test_modules.account_credential_store },
@@ -1378,6 +1380,7 @@ const WiredModules = struct {
     models: *std.Build.Module,
     account_contract: *std.Build.Module,
     account_summary: *std.Build.Module,
+    account_avatar: *std.Build.Module,
     account_credential_store: *std.Build.Module,
     account_loopback: *std.Build.Module,
     metawork_oauth_loopback_transport: *std.Build.Module,
@@ -2530,6 +2533,13 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     account_summary.addImport("metawork_account_contract", account_contract);
+    const account_avatar = b.createModule(.{
+        .root_source_file = b.path("src/product/account/avatar.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    account_avatar.addImport("metawork_account_contract", account_contract);
+    account_avatar.addImport("metawork_image_metadata", metawork_image_metadata);
     const metask_client = b.createModule(.{
         .root_source_file = b.path("src/product/account/metask_client.zig"),
         .target = target,
@@ -2665,6 +2675,7 @@ fn wireAgentCore(
     account_runtime.addImport("account_credentials_runtime", account_credentials_runtime);
     account_runtime.addImport("account_network_attempt", account_network_attempt);
     account_runtime.addImport("account_summary", account_summary);
+    account_runtime.addImport("account_avatar", account_avatar);
     const account = b.createModule(.{
         .root_source_file = b.path("src/product/account.zig"),
         .target = target,
@@ -2681,6 +2692,7 @@ fn wireAgentCore(
     account.addImport("account_network_attempt", account_network_attempt);
     account.addImport("account_runtime", account_runtime);
     account.addImport("account_summary", account_summary);
+    account.addImport("account_avatar", account_avatar);
     const executor = b.createModule(.{
         .root_source_file = b.path("src/product/control/executor.zig"),
         .target = target,
@@ -3686,6 +3698,7 @@ fn wireAgentCore(
         .models = models,
         .account_contract = account_contract,
         .account_summary = account_summary,
+        .account_avatar = account_avatar,
         .account_credential_store = account_credential_store,
         .account_loopback = account_loopback,
         .metawork_oauth_loopback_transport = metawork_oauth_loopback_transport,

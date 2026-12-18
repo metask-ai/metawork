@@ -9,6 +9,10 @@ pub const authorize_url = authority ++ "/oauth/authorize";
 pub const token_url = authority ++ "/api/oauth/token";
 pub const userinfo_url = authority ++ "/api/oauth/userinfo";
 pub const revoke_url = authority ++ "/api/oauth/revoke";
+/// Userinfo names the current picture under this path, by a version that
+/// changes whenever the picture does. Only the version is kept: requests are
+/// made to this fixed path and never to an address a response supplied.
+pub const avatar_url_prefix = authority ++ "/api/oauth/avatar/";
 pub const client_id = "metawork";
 pub const scope = "read model:invoke";
 pub const callback_path = "/auth/metask/callback";
@@ -25,6 +29,7 @@ pub const Limits = struct {
     pub const token_body_bytes: usize = 16 * 1024;
     pub const current_user_body_bytes: usize = 16 * 1024;
     pub const authorization_id_bytes: usize = 256;
+    pub const avatar_version_bytes: usize = contract.Limits.avatar_version_bytes;
 };
 
 pub const ProtocolError = error{
@@ -257,6 +262,8 @@ pub const CurrentUser = struct {
     email_hint_len: usize = 0,
     phone_hint: [contract.Limits.phone_hint_bytes]u8 = undefined,
     phone_hint_len: usize = 0,
+    avatar_version: [Limits.avatar_version_bytes]u8 = undefined,
+    avatar_version_len: usize = 0,
 
     pub fn accountId(self: *const CurrentUser) []const u8 {
         return self.account_id[0..self.account_id_len];
@@ -273,6 +280,12 @@ pub const CurrentUser = struct {
     pub fn phoneHintView(self: *const CurrentUser) []const u8 {
         return self.phone_hint[0..self.phone_hint_len];
     }
+
+    /// Empty when the account has no picture, or Userinfo named one that is
+    /// not an avatar of this authority.
+    pub fn avatarVersionView(self: *const CurrentUser) []const u8 {
+        return self.avatar_version[0..self.avatar_version_len];
+    }
 };
 
 const CurrentUserResponse = struct {
@@ -285,6 +298,7 @@ const CurrentUserResponse = struct {
     email: std.json.Value = .null,
     email_verified: std.json.Value = .null,
     phone_number: std.json.Value = .null,
+    picture: std.json.Value = .null,
 };
 
 /// Metask gives a person who signed up by phone an address of this domain
@@ -362,6 +376,25 @@ fn maskPhone(output: []u8, phone: []const u8) ProtocolError![]const u8 {
     return writer.buffered();
 }
 
+/// The version of an avatar address: exactly `avatar_url_prefix` followed by
+/// one path segment of letters, digits, `-` and `_`. That holds the scheme to
+/// https and the origin to the OAuth authority, and leaves no room for a
+/// query, a fragment, an escape or a dot segment. Anything else is no avatar.
+pub fn avatarVersion(picture: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, picture, avatar_url_prefix)) return null;
+    const version = picture[avatar_url_prefix.len..];
+    return if (validAvatarVersion(version)) version else null;
+}
+
+pub fn validAvatarVersion(version: []const u8) bool {
+    if (version.len == 0 or version.len > Limits.avatar_version_bytes) return false;
+    for (version) |byte| switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
+        else => return false,
+    };
+    return true;
+}
+
 pub fn parseCurrentUser(
     body: []const u8,
 ) ProtocolError!CurrentUser {
@@ -409,6 +442,15 @@ pub fn parseCurrentUser(
         else => result.phone_hint[0..0],
     };
     result.phone_hint_len = phone_hint.len;
+    // A picture is a profile field like the others: one that is absent,
+    // null or not an avatar of this authority is no picture, never a reason
+    // to refuse the identity.
+    const avatar = switch (raw.picture) {
+        .string => |picture| avatarVersion(picture) orelse "",
+        else => "",
+    };
+    @memcpy(result.avatar_version[0..avatar.len], avatar);
+    result.avatar_version_len = avatar.len;
     return result;
 }
 
@@ -726,6 +768,51 @@ test "current user decoder ignores unusable optional profile values" {
     defer std.testing.allocator.free(payload);
     const oversized = try parseCurrentUser(payload);
     try std.testing.expectEqualStrings("", oversized.usernameView());
+}
+
+test "current user decoder keeps only a picture of the OAuth authority's avatar path" {
+    const format =
+        \\{{"sub":"user-42","name":"Meta User","client_id":"metawork","authorization_id":"auth-1","picture":{s}}}
+    ;
+    var storage: [1024]u8 = undefined;
+    const version = "0123456789abcdef0123456789abcdef";
+    const accepted = try parseCurrentUser(try std.fmt.bufPrint(&storage, format, .{"\"https://www.metask-ai.com/api/oauth/avatar/" ++ version ++ "\""}));
+    try std.testing.expectEqualStrings(version, accepted.avatarVersionView());
+    try std.testing.expectEqualStrings("user-42", accepted.accountId());
+
+    const longest = "v" ** Limits.avatar_version_bytes;
+    try std.testing.expectEqualStrings(longest, (try parseCurrentUser(try std.fmt.bufPrint(&storage, format, .{"\"" ++ avatar_url_prefix ++ longest ++ "\""}))).avatarVersionView());
+
+    // Each of these signs in with the same identity and no picture.
+    for ([_][]const u8{
+        "null",
+        "42",
+        "{\"url\":\"https://www.metask-ai.com/api/oauth/avatar/" ++ version ++ "\"}",
+        "\"\"",
+        "\"http://www.metask-ai.com/api/oauth/avatar/" ++ version ++ "\"",
+        "\"https://metask-ai.com/api/oauth/avatar/" ++ version ++ "\"",
+        "\"https://www.metask-ai.com.example.com/api/oauth/avatar/" ++ version ++ "\"",
+        "\"https://www.metask-ai.com:8443/api/oauth/avatar/" ++ version ++ "\"",
+        "\"https://user@www.metask-ai.com/api/oauth/avatar/" ++ version ++ "\"",
+        "\"https://WWW.METASK-AI.COM/api/oauth/avatar/" ++ version ++ "\"",
+        "\"https://www.metask-ai.com/api/me/avatar/" ++ version ++ "\"",
+        "\"https://www.metask-ai.com/api/oauth/avatar/\"",
+        "\"https://www.metask-ai.com/api/oauth/avatar/" ++ version ++ "/more\"",
+        "\"https://www.metask-ai.com/api/oauth/avatar/" ++ version ++ "?size=2\"",
+        "\"https://www.metask-ai.com/api/oauth/avatar/" ++ version ++ "#x\"",
+        "\"https://www.metask-ai.com/api/oauth/avatar/..\"",
+        "\"https://www.metask-ai.com/api/oauth/avatar/%2e%2e\"",
+        "\"https://www.metask-ai.com/api/oauth/avatar/" ++ longest ++ "v\"",
+    }) |picture| {
+        const info = try parseCurrentUser(try std.fmt.bufPrint(&storage, format, .{picture}));
+        try std.testing.expectEqualStrings("user-42", info.accountId());
+        try std.testing.expectEqualStrings("Meta User", info.usernameView());
+        try std.testing.expectEqualStrings("", info.avatarVersionView());
+    }
+    const absent = try parseCurrentUser(
+        \\{"sub":"user-42","client_id":"metawork","authorization_id":"auth-1"}
+    );
+    try std.testing.expectEqualStrings("", absent.avatarVersionView());
 }
 
 test "optional account summary fields never become identity gates" {

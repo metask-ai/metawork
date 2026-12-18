@@ -17,6 +17,7 @@ const login_attempt = @import("account_login_attempt");
 const credentials_impl = @import("account_credentials_runtime");
 const network_attempt = @import("account_network_attempt");
 const summary_impl = @import("account_summary");
+const avatar_impl = @import("account_avatar");
 
 /// One repeating timer while a renewal is ahead. It only wakes Account; the
 /// clocks decide what is due, and every event-loop turn asks them too.
@@ -35,6 +36,11 @@ const masked_margin_seconds: i64 = 60;
 const confirm_delays_seconds = [_]i64{ 30, 60, 120, 300 };
 /// A 401 renews or verifies at most once in this interval, whichever it is.
 const unauthorized_interval_seconds: i64 = 60;
+/// The window coming to the front asks Userinfo again only once this long
+/// has passed since an identity was last loaded: a profile changed on the
+/// website shows on return, and switching windows back and forth costs at
+/// most one request a minute.
+const profile_refresh_seconds: i64 = 60;
 
 fn failureOrigin(code: contract.ErrorCode) ?log.Origin {
     return switch (code) {
@@ -54,6 +60,7 @@ const AttemptAction = enum {
     retry_refresh,
     refresh_summary,
     open_recharge,
+    open_account_page,
     logout,
     refresh_token,
     load_identity,
@@ -202,6 +209,112 @@ const SummaryJob = struct {
     fn deinit(self: *SummaryJob) void {
         std.debug.assert(self.thread == null);
         if (self.lease_active) self.lease.deinit();
+        const allocator = self.allocator;
+        self.* = undefined;
+        allocator.destroy(self);
+    }
+};
+
+/// One download of the signed-in account's picture, with the access token
+/// that read its version. Its bytes reach the main thread in `outcome`.
+const AvatarJob = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    transport: metask_client.Transport,
+    wake: WakeSink,
+    /// The avatar State's download it is.
+    id: u64,
+    version: [contract.Limits.avatar_version_bytes]u8 = undefined,
+    version_len: usize,
+    lease: contract.OwnedAuthorizationLease,
+    lease_active: bool = true,
+    /// The credential generation it asked with.
+    generation: u64,
+    http: metask_client.Observation = .{},
+    cancellation: metask_client.Cancellation,
+    outcome: ?avatar_impl.Outcome = null,
+    finished: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    next: ?*AvatarJob = null,
+
+    fn create(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        transport: metask_client.Transport,
+        wake: WakeSink,
+        id: u64,
+        version: []const u8,
+        lease: *contract.OwnedAuthorizationLease,
+    ) std.mem.Allocator.Error!*AvatarJob {
+        const self = try allocator.create(AvatarJob);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .transport = transport,
+            .wake = wake,
+            .id = id,
+            .version_len = version.len,
+            .generation = lease.authorization_generation,
+            .lease = lease.take(),
+            .cancellation = metask_client.Cancellation.init(io),
+        };
+        @memcpy(self.version[0..version.len], version);
+        return self;
+    }
+
+    fn start(self: *AvatarJob) std.Thread.SpawnError!void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *AvatarJob) void {
+        defer {
+            self.lease.deinit();
+            self.lease_active = false;
+            self.finished.store(true, .release);
+            self.wake.notify();
+        }
+        const control: metask_client.RequestControl = .{
+            .cancellation = &self.cancellation,
+            .deadline = std.Io.Clock.Timestamp.fromNow(self.io, .{ .raw = .fromSeconds(30), .clock = .boot }),
+            .observation = &self.http,
+        };
+        // One byte past the limit tells a picture at the limit from a larger one.
+        var storage: [contract.Limits.avatar_bytes + 1]u8 = undefined;
+        self.outcome = switch (metask_client.fetchAvatar(
+            self.transport,
+            self.lease.access_token,
+            self.lease.principal_ref,
+            self.version[0..self.version_len],
+            &storage,
+            control,
+        )) {
+            .image => |body| if (avatar_impl.check(body)) |image| ready: {
+                const bytes = self.allocator.dupe(u8, body) catch break :ready .{ .failed = .local_resource_exhausted };
+                break :ready .{ .ready = .{ .bytes = bytes, .image = image } };
+            } else .{ .failed = .metask_protocol_invalid },
+            .missing => .missing,
+            .unauthorized => |kind| .{ .unauthorized = kind },
+            .failed => |err| .{ .failed = metask_client.errorCode(err) },
+        };
+    }
+
+    fn cancel(self: *AvatarJob) void {
+        self.cancellation.cancel();
+    }
+
+    fn join(self: *AvatarJob) void {
+        const thread = self.thread orelse return;
+        thread.join();
+        self.thread = null;
+    }
+
+    fn deinit(self: *AvatarJob) void {
+        std.debug.assert(self.thread == null);
+        if (self.lease_active) self.lease.deinit();
+        if (self.outcome) |outcome| switch (outcome) {
+            .ready => |value| self.allocator.free(value.bytes),
+            .missing, .unauthorized, .failed => {},
+        };
         const allocator = self.allocator;
         self.* = undefined;
         allocator.destroy(self);
@@ -730,6 +843,8 @@ pub const Prepared = struct {
     revoke: ?oauth.Secret = null,
     /// The person signed out, whatever the store answered.
     logged_out: bool = false,
+    /// Userinfo answered for the login this commit verifies.
+    identity_loaded: bool = false,
 
     pub fn attemptId(self: *const Prepared) ?u64 {
         return self.transition.attempt_id;
@@ -789,6 +904,24 @@ pub const Runtime = struct {
     /// Summary jobs told to cancel and not waited for; each is joined once it
     /// has finished.
     retired_summaries: ?*SummaryJob = null,
+    /// The signed-in account's picture, in memory only.
+    avatar: avatar_impl.State,
+    avatar_job: ?*AvatarJob = null,
+    /// Avatar downloads told to cancel and not waited for.
+    retired_avatars: ?*AvatarJob = null,
+    /// A picture Metask no longer had asked Userinfo again once already: a
+    /// second one shows the neutral picture rather than ask again.
+    avatar_refetched: bool = false,
+    /// Identities Userinfo answered so far.
+    identity_loads: u64 = 0,
+    /// When Userinfo last answered, in boot seconds.
+    identity_loaded_at: ?i64 = null,
+    /// A verified login is to be asked who it is once Account is idle: the
+    /// window came to the front, or its picture was gone.
+    profile_refresh: bool = false,
+    /// The account page was opened from here: the next time the window comes
+    /// to the front, Userinfo is asked whatever the interval.
+    profile_page_opened: bool = false,
     /// Revocations, newest first. Only the newest is still wanted; each is
     /// joined once it has finished.
     revokes: ?*RevokeJob = null,
@@ -851,6 +984,7 @@ pub const Runtime = struct {
             .io = io,
             .main_thread_id = main_thread_id,
             .effects = .init(allocator, io, transport, loopback_endpoint, wake),
+            .avatar = .init(allocator),
         };
     }
 
@@ -863,6 +997,13 @@ pub const Runtime = struct {
             job.join();
             job.deinit();
         }
+        self.cancelAvatarJob();
+        while (self.retired_avatars) |job| {
+            self.retired_avatars = job.next;
+            job.join();
+            job.deinit();
+        }
+        self.avatar.deinit();
         while (self.revokes) |job| {
             self.revokes = job.next;
             job.cancellation.cancel();
@@ -923,13 +1064,19 @@ pub const Runtime = struct {
     /// A background summary refresh that failed. The balance on screen is
     /// then stale or unavailable, and nothing else says why.
     fn recordBackgroundRefreshFailure(self: *const Runtime, code: contract.ErrorCode, http: metask_client.Observation) void {
+        self.recordBackgroundFailure(.refresh_summary, code, http);
+    }
+
+    /// Background work no one asked for that failed: the summary's refresh
+    /// and the picture's download. Nothing on screen says why.
+    fn recordBackgroundFailure(self: *const Runtime, operation: Operation, code: contract.ErrorCode, http: metask_client.Observation) void {
         switch (attemptOutcome(code)) {
             .succeeded, .cancelled => return,
             .failed => if (code == .metask_unauthorized) return,
         }
         const sink = self.log_sink orelse return;
         sink.record(.warn, .@"account.operation_failed", .{
-            .operation = Operation.refresh_summary,
+            .operation = operation,
             .reason = code,
             .origin = failureOrigin(code),
             .http_request = http.http_request,
@@ -939,7 +1086,7 @@ pub const Runtime = struct {
     }
 
     /// What Account names in a failure record that has no attempt of its own.
-    const Operation = enum { open_recharge, refresh_summary };
+    const Operation = enum { open_recharge, open_account_page, refresh_summary, load_avatar };
 
     fn attemptOutcome(error_code: contract.ErrorCode) contract.AccountAttempt.Outcome {
         return switch (error_code) {
@@ -1020,8 +1167,43 @@ pub const Runtime = struct {
         if (beating and reported) return preparedFromState(self.account.prepareRetryRefresh());
         // An ended token is due whatever the clocks say now, unless a failure
         // is waited out first.
-        if (!reached(renew_at, platform) and (self.retrying or !self.tokenEnded(platform))) return null;
+        if (!reached(renew_at, platform) and (self.retrying or !self.tokenEnded(platform))) return self.prepareProfileRefresh();
         return preparedFromState(self.account.prepareTokenRefresh());
+    }
+
+    /// The window came to the front: the person may have changed their
+    /// picture or name on Metask meanwhile. A verified login is asked who it
+    /// is again, once Account is idle, unless Userinfo answered less than
+    /// `profile_refresh_seconds` ago and the account page was not opened from
+    /// here since. One request at a time, and none again after a failure
+    /// until the window comes back.
+    pub fn refreshProfileOnActivation(self: *Runtime) void {
+        self.assertMainThread();
+        if (self.stopping or self.account.currentIdentity() == null or self.account.identityInFlight()) return;
+        const platform = self.platform orelse return;
+        if (!self.profile_page_opened) if (self.identity_loaded_at) |at|
+            if (platform.boot_clock.nowSeconds() -| at < profile_refresh_seconds) return;
+        self.profile_page_opened = false;
+        self.profile_refresh = true;
+    }
+
+    /// Asks Userinfo about the verified login, as after a 401: what it finds
+    /// replaces the profile, or ends the login if it is gone; a failure shows
+    /// nothing and is not tried again.
+    fn prepareProfileRefresh(self: *Runtime) ?Prepared {
+        if (!self.profile_refresh) return null;
+        if (self.account.currentIdentity() == null) {
+            self.profile_refresh = false;
+            return null;
+        }
+        return switch (self.account.prepareVerification()) {
+            .transition => |transition| blk: {
+                self.profile_refresh = false;
+                break :blk .{ .transition = transition };
+            },
+            // Something else is underway: asked again once it has ended.
+            .rejected, .ignored_stale => null,
+        };
     }
 
     /// Someone is there for the result: the next confirmation comes as early
@@ -1170,6 +1352,8 @@ pub const Runtime = struct {
         self.stopping = true;
         self.clearRenewal();
         _ = self.clearSummary();
+        _ = self.clearAvatar();
+        self.profile_refresh = false;
         // Nothing but a renewal is worth waiting for when closing; told to
         // stop now, the rest has usually finished by the time Account closes.
         if (self.effects.network) |attempt| if (!attempt.refreshing()) self.effects.abandon(attempt.attempt_id);
@@ -1249,7 +1433,11 @@ pub const Runtime = struct {
     pub fn view(self: *Runtime) contract.AccountView {
         self.assertMainThread();
         var result = self.account.view();
-        if (result.state == .authenticated) result.summary = self.summary.view();
+        if (result.state == .authenticated) {
+            result.summary = self.summary.view();
+            // Only the account the picture belongs to shows it.
+            if (self.avatar.belongsTo(result.account_id)) result.avatar_revision = self.avatar.revision();
+        }
         result.cannot_reach = self.retrying and (result.state == .checking or result.state == .authenticated);
         if (self.attempt) |*attempt| result.attempt = .{
             .id = attempt.id,
@@ -1281,16 +1469,31 @@ pub const Runtime = struct {
     }
 
     pub fn openRechargePage(self: *Runtime) contract.AccountCommandResult {
+        return self.openMetaskPage(.recharge);
+    }
+
+    /// The account page is where the picture is changed: once it opened, the
+    /// window's next return asks Userinfo whatever the interval.
+    pub fn openAccountPage(self: *Runtime) contract.AccountCommandResult {
+        const result = self.openMetaskPage(.account);
+        if (result.accepted) self.profile_page_opened = true;
+        return result;
+    }
+
+    fn openMetaskPage(self: *Runtime, page: contract.MetaskPage) contract.AccountCommandResult {
         self.assertMainThread();
         if (self.account.view().state != .authenticated)
             return .rejected(.invalid_state);
         const platform = self.platform orelse
             return .rejected(.metask_platform_unsupported);
-        platform.recharge_page.open() catch |err| {
+        platform.metask_page.open(page) catch |err| {
             // The system would not open the page; the person sees only that
             // it failed.
             if (self.log_sink) |sink| sink.record(.@"error", .@"account.operation_failed", .{
-                .operation = Operation.open_recharge,
+                .operation = switch (page) {
+                    .recharge => Operation.open_recharge,
+                    .account => Operation.open_account_page,
+                },
                 .reason = contract.ErrorCode.account_operation_failed,
                 .@"error" = err,
                 .origin = if (err == error.WrongThread) log.Origin.internal else log.Origin.environment,
@@ -1359,6 +1562,124 @@ pub const Runtime = struct {
     fn clearSummary(self: *Runtime) bool {
         self.cancelSummaryJob();
         return self.summary.clear();
+    }
+
+    /// The picture follows the verified identity: each version Userinfo names
+    /// is downloaded once, with the current credential, and kept across
+    /// renewals of the same account; it is dropped when the login ends, the
+    /// account changes or the account has no picture. A version that failed
+    /// is asked for again only after a later identity names it again. True
+    /// when what is shown changed.
+    pub fn reconcileAvatar(self: *Runtime) bool {
+        self.assertMainThread();
+        if (self.stopping) return false;
+        const identity = self.account.currentIdentity() orelse return self.clearAvatar();
+        const account_id = identity.accountId();
+        const version = identity.avatarVersion();
+        switch (self.avatar.decide(account_id, version, self.identity_loads)) {
+            .keep => return false,
+            .clear => return self.clearAvatar(),
+            .start => {},
+        }
+        // A login whose token ended waits for its renewal; the commit that
+        // installs it comes back here.
+        var lease = (self.credential() catch return false) orelse return false;
+        defer lease.deinit();
+        self.cancelAvatarJob();
+        const begun = self.avatar.begin(account_id, version);
+        const job = AvatarJob.create(
+            self.allocator,
+            self.io,
+            self.effects.transport,
+            self.effects.workerWake(),
+            begun.job,
+            version,
+            &lease,
+        ) catch return self.avatar.fail(begun.job, self.identity_loads) or begun.changed;
+        job.start() catch {
+            job.deinit();
+            return self.avatar.fail(begun.job, self.identity_loads) or begun.changed;
+        };
+        self.avatar_job = job;
+        return begun.changed;
+    }
+
+    /// True when what is shown changed. A picture Metask no longer has asks
+    /// Userinfo for the current one, once; a 401 is Account's to judge like
+    /// any other; any other failure shows the neutral picture and is not
+    /// tried again.
+    pub fn drainAvatar(self: *Runtime) bool {
+        self.assertMainThread();
+        self.reapRetiredAvatars();
+        const job = self.avatar_job orelse return false;
+        if (!job.finished.load(.acquire)) return false;
+        job.join();
+        self.avatar_job = null;
+        defer job.deinit();
+        const outcome = job.outcome orelse avatar_impl.Outcome{ .failed = .account_operation_failed };
+        switch (outcome) {
+            .ready => |value| {
+                // The State takes the bytes, whatever it makes of them.
+                job.outcome = null;
+                self.avatar_refetched = false;
+                return self.avatar.complete(job.id, value.bytes, value.image);
+            },
+            .missing => {
+                if (!self.avatar_refetched and self.avatar.loading()) {
+                    self.avatar_refetched = true;
+                    self.profile_refresh = true;
+                }
+            },
+            .unauthorized => |kind| {
+                self.recordCredentialRejection(kind, .avatar);
+                self.reportUnauthorized(job.generation, kind);
+            },
+            .failed => |code| self.recordBackgroundFailure(.load_avatar, code, job.http),
+        }
+        return self.avatar.fail(job.id, self.identity_loads);
+    }
+
+    /// The picture for revision `revision`, lent for one main-thread call.
+    pub fn avatarSource(self: *Runtime) contract.AvatarSource {
+        return .{ .context = self, .lend_fn = lendAvatar };
+    }
+
+    fn lendAvatar(context: *anyopaque, revision: u64) ?contract.Avatar {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        self.assertMainThread();
+        if (self.stopping) return null;
+        // The view decides what is shown; only that is lent.
+        if (self.view().avatar_revision != revision) return null;
+        return self.avatar.lend(revision);
+    }
+
+    fn clearAvatar(self: *Runtime) bool {
+        self.cancelAvatarJob();
+        self.avatar_refetched = false;
+        return self.avatar.clear();
+    }
+
+    /// Tells the download to cancel without waiting for it, as a summary's.
+    fn cancelAvatarJob(self: *Runtime) void {
+        const job = self.avatar_job orelse return;
+        self.avatar_job = null;
+        job.cancel();
+        job.next = self.retired_avatars;
+        self.retired_avatars = job;
+        self.reapRetiredAvatars();
+    }
+
+    fn reapRetiredAvatars(self: *Runtime) void {
+        var link = &self.retired_avatars;
+        while (link.*) |job| {
+            if (!job.finished.load(.acquire)) {
+                link = &job.next;
+                continue;
+            }
+            link.* = job.next;
+            job.join();
+            job.deinit();
+        }
     }
 
     pub fn accessTokenProjection(self: *Runtime) contract.AccessTokenProjection {
@@ -1508,6 +1829,7 @@ pub const Runtime = struct {
         self.assertMainThread();
         _ = self.effects.reapAbandoned();
         self.reapRetiredSummaries();
+        self.reapRetiredAvatars();
         var link = &self.revokes;
         while (link.*) |job| {
             if (!job.finished.load(.acquire)) {
@@ -1618,6 +1940,17 @@ pub const Runtime = struct {
         std.debug.assert(self.account.view().state != .authenticated or self.credentials.available());
         if (terminal) self.request = .{};
         if (renewal_finished) self.renewal_epoch +%= 1;
+        // Userinfo answered: a refresh the window asked for is served, and
+        // the interval to the next one starts now.
+        if (prepared.identity_loaded) {
+            self.identity_loads +%= 1;
+            self.profile_refresh = false;
+            if (self.platform) |platform| self.identity_loaded_at = platform.boot_clock.nowSeconds();
+        }
+        if (self.account.currentIdentity() == null) {
+            self.profile_refresh = false;
+            self.profile_page_opened = false;
+        }
         switch (prepared.renewal) {
             .keep => {},
             // A new login's tokens: whatever its predecessor was waiting for
@@ -1838,6 +2171,7 @@ pub const Runtime = struct {
                     else
                         .keep,
                     .revoke = revoke,
+                    .identity_loaded = loaded_identity and transition.view().state == .authenticated,
                 },
             },
             .rejected => |error_code| blk: {
@@ -2262,11 +2596,12 @@ pub const TestSupport = if (builtin.is_test) struct {
         credential_write_count: usize = 0,
         credential_delete_fails: bool = false,
         authorization_open_fails: bool = false,
-        recharge_open_fails: bool = false,
+        page_open_fails: bool = false,
         timer_start_fails: bool = false,
         timer_cancel_fails: bool = false,
         authorization_open_count: usize = 0,
         recharge_open_count: usize = 0,
+        account_page_open_count: usize = 0,
         timer_start_count: usize = 0,
         timer_cancel_count: usize = 0,
         last_timer_id: ?u64 = null,
@@ -2289,9 +2624,9 @@ pub const TestSupport = if (builtin.is_test) struct {
                     .context = self,
                     .open_fn = openAuthorizationUrl,
                 },
-                .recharge_page = .{
+                .metask_page = .{
                     .context = self,
-                    .open_fn = openRechargePage,
+                    .open_fn = openMetaskPage,
                 },
                 .timer = .{
                     .context = self,
@@ -2372,12 +2707,14 @@ pub const TestSupport = if (builtin.is_test) struct {
             if (self.authorization_open_fails) return error.OpenFailed;
         }
 
-        fn openRechargePage(context: *anyopaque, url: []const u8) !void {
+        fn openMetaskPage(context: *anyopaque, url: []const u8) !void {
             const self: *Platform = @ptrCast(@alignCast(context));
-            if (!std.mem.eql(u8, url, contract.recharge_page_url))
-                return error.InvalidUrl;
-            self.recharge_open_count += 1;
-            if (self.recharge_open_fails) return error.OpenFailed;
+            if (std.mem.eql(u8, url, contract.recharge_page_url)) {
+                self.recharge_open_count += 1;
+            } else if (std.mem.eql(u8, url, contract.account_page_url)) {
+                self.account_page_open_count += 1;
+            } else return error.InvalidUrl;
+            if (self.page_open_fails) return error.OpenFailed;
         }
 
         fn startTimer(
@@ -2885,7 +3222,7 @@ test "recharge page opens only for an authenticated Account" {
     var records: log.testing.Records = .{ .only = .@"account.operation_failed" };
     runtime.log_sink = records.sink();
     defer runtime.log_sink = null;
-    platform.recharge_open_fails = true;
+    platform.page_open_fails = true;
     const failed = runtime.openRechargePage();
     try std.testing.expect(!failed.accepted);
     try std.testing.expectEqual(
@@ -5225,4 +5562,326 @@ test "a store that cannot be read is read again, and one that holds no valid rec
     try std.testing.expectEqual(contract.ErrorCode.recovery_state_invalid, other.view().error_code);
     try std.testing.expect(!other.account.readsStoreAgain());
     try std.testing.expect(other.prepareCommand(.retry_refresh) == .rejected);
+}
+
+/// Metask as the picture sees it: Userinfo names a version, and the avatar
+/// path answers for it as `avatar` says.
+const AvatarTransport = struct {
+    picture: []const u8 = "\"https://www.metask-ai.com/api/oauth/avatar/v1\"",
+    identity: enum { answered, unavailable } = .answered,
+    avatar: enum { webp, png_type, damaged, oversized, missing, token_refused, revoked, unavailable } = .webp,
+    refreshes: usize = 0,
+    identities: usize = 0,
+    avatars: usize = 0,
+    /// The last avatar request, as the worker sent it.
+    version: [16]u8 = undefined,
+    version_len: usize = 0,
+    bearer: [16]u8 = undefined,
+    bearer_len: usize = 0,
+    principal: [16]u8 = undefined,
+    principal_len: usize = 0,
+
+    fn runtimeFor(self: *@This()) Runtime {
+        return Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), .{ .context = self, .perform_fn = perform, .retire_fn = metask_client.retireNothing }, TestSupport.loopbackEndpoint(), .{ .context = self, .notify_fn = runtimeTestWake });
+    }
+
+    fn lastVersion(self: *const @This()) []const u8 {
+        return self.version[0..self.version_len];
+    }
+
+    fn perform(context: *anyopaque, request: metask_client.Request, output: []u8) metask_client.TransportError!metask_client.Response {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        var storage: [512]u8 = undefined;
+        var media_type: ?[]const u8 = "application/json";
+        var status: u16 = 200;
+        const body: []const u8 = switch (request.kind) {
+            .refresh_token => blk: {
+                self.refreshes += 1;
+                break :blk if (self.refreshes % 2 == 1)
+                    "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+                else
+                    "{\"access_token\":\"next-access\",\"refresh_token\":\"next-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600}";
+            },
+            .userinfo => blk: {
+                self.identities += 1;
+                if (self.identity == .unavailable) return .{ .status = 503, .body = output[0..0] };
+                break :blk std.fmt.bufPrint(&storage, "{{\"sub\":\"account-1\",\"name\":\"Metask\",\"client_id\":\"metawork\",\"authorization_id\":\"authorization-1\",\"picture\":{s}}}", .{self.picture}) catch return error.ProtocolFailed;
+            },
+            .avatar => blk: {
+                self.avatars += 1;
+                const version = request.avatar_version orelse return error.ProtocolFailed;
+                const bearer = request.bearer orelse return error.ProtocolFailed;
+                const principal = request.principal orelse return error.ProtocolFailed;
+                @memcpy(self.version[0..version.len], version);
+                self.version_len = version.len;
+                @memcpy(self.bearer[0..bearer.len], bearer);
+                self.bearer_len = bearer.len;
+                @memcpy(self.principal[0..principal.len], principal);
+                self.principal_len = principal.len;
+                media_type = "image/webp";
+                break :blk switch (self.avatar) {
+                    .webp => avatar_impl.test_webp,
+                    .png_type => png: {
+                        media_type = "image/png";
+                        break :png avatar_impl.test_webp;
+                    },
+                    .damaged => "RIFF\x12\x00\x00\x00WEBXVP8L",
+                    // Larger than any buffer Account offers.
+                    .oversized => return error.ResponseTooLarge,
+                    .missing => missing: {
+                        status = 404;
+                        media_type = null;
+                        break :missing "";
+                    },
+                    .token_refused => refused: {
+                        status = 401;
+                        media_type = "application/json";
+                        break :refused "{\"error\":\"invalid_token\"}";
+                    },
+                    .revoked => revoked: {
+                        status = 401;
+                        media_type = "application/json";
+                        break :revoked "{\"error\":\"authorization_revoked\"}";
+                    },
+                    .unavailable => unavailable: {
+                        status = 502;
+                        media_type = null;
+                        break :unavailable "";
+                    },
+                };
+            },
+            .revoke => return .{ .status = 200, .body = output[0..0] },
+            else => return error.ProtocolFailed,
+        };
+        if (body.len > output.len) return error.ResponseTooLarge;
+        @memcpy(output[0..body.len], body);
+        return .{
+            .status = status,
+            .body = output[0..body.len],
+            .media_type = if (media_type) |value| metask_client.MediaType.init(value) else null,
+        };
+    }
+};
+
+/// Lets the picture's download end and takes its result; true when what is
+/// shown changed.
+fn finishAvatar(runtime: *Runtime) !bool {
+    const job = runtime.avatar_job orelse return error.TestUnexpectedResult;
+    while (!job.finished.load(.acquire)) try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    return runtime.drainAvatar();
+}
+
+test "a picture Userinfo names is downloaded with the same token, kept in memory and lent by revision alone" {
+    var transport: AvatarTransport = .{};
+    var runtime = transport.runtimeFor();
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 100 };
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+    try startStoredLogin(&runtime, &platform);
+    try std.testing.expectEqualStrings("v1", runtime.account.currentIdentity().?.avatarVersion());
+    // Nothing is shown until the picture is here.
+    try std.testing.expect(!runtime.reconcileAvatar());
+    try std.testing.expect(runtime.view().avatar_revision == null);
+    try std.testing.expect(try finishAvatar(&runtime));
+    try std.testing.expectEqualStrings("v1", transport.lastVersion());
+    try std.testing.expectEqualStrings("new-access", transport.bearer[0..transport.bearer_len]);
+    try std.testing.expectEqualStrings("account-1", transport.principal[0..transport.principal_len]);
+    const revision = runtime.view().avatar_revision.?;
+    const source = runtime.avatarSource();
+    const lent = source.lend(revision).?;
+    try std.testing.expectEqualStrings(avatar_impl.test_webp, lent.bytes);
+    try std.testing.expectEqual(@as(u32, 2), lent.width);
+    try std.testing.expect(source.lend(revision + 1) == null);
+    // A renewal of the same account keeps the picture and asks for nothing.
+    runtime.reportUnauthorized(runtime.credentials.current.?.generation, .token);
+    try startDueRenewal(&runtime);
+    try std.testing.expect(runtime.account.refreshInFlight());
+    try settleAttempt(&runtime);
+    try std.testing.expectEqual(@as(usize, 2), transport.refreshes);
+    try std.testing.expect(!runtime.reconcileAvatar());
+    try std.testing.expect(runtime.avatar_job == null);
+    try std.testing.expectEqual(revision, runtime.view().avatar_revision.?);
+    try std.testing.expectEqual(@as(usize, 1), transport.avatars);
+    // Signing out drops it: nothing is shown or lent any more.
+    try logOut(&runtime);
+    try std.testing.expect(runtime.reconcileAvatar());
+    try std.testing.expect(runtime.view().avatar_revision == null);
+    try std.testing.expect(source.lend(revision) == null);
+}
+
+test "a picture that is absent or not one of Metask's avatars signs in all the same and shows the neutral picture" {
+    const Case = struct { picture: []const u8 = "\"https://www.metask-ai.com/api/oauth/avatar/v1\"", avatar: @FieldType(AvatarTransport, "avatar") = .webp, downloads: usize };
+    for ([_]Case{
+        .{ .picture = "null", .downloads = 0 },
+        .{ .picture = "\"https://cdn.example.com/api/oauth/avatar/v1\"", .downloads = 0 },
+        .{ .picture = "\"https://www.metask-ai.com/api/me/avatar/v1\"", .downloads = 0 },
+        .{ .picture = "\"https://www.metask-ai.com/api/oauth/avatar/" ++ "v" ** 129 ++ "\"", .downloads = 0 },
+        .{ .avatar = .png_type, .downloads = 1 },
+        .{ .avatar = .damaged, .downloads = 1 },
+        .{ .avatar = .oversized, .downloads = 1 },
+        .{ .avatar = .unavailable, .downloads = 1 },
+    }) |case| {
+        var transport: AvatarTransport = .{ .picture = case.picture, .avatar = case.avatar };
+        var runtime = transport.runtimeFor();
+        var platform: TestSupport.Platform = .{ .now_unix_seconds = 100 };
+        defer {
+            TestSupport.detachPlatform(&runtime);
+            runtime.deinit();
+        }
+        var records: log.testing.Records = .{ .only = .@"account.operation_failed" };
+        runtime.log_sink = records.sink();
+        defer runtime.log_sink = null;
+        try startStoredLogin(&runtime, &platform);
+        try std.testing.expectEqual(contract.AccountState.authenticated, runtime.view().state);
+        try std.testing.expect(runtime.authorization() == .available);
+        _ = runtime.reconcileAvatar();
+        if (case.downloads != 0) _ = try finishAvatar(&runtime);
+        try std.testing.expectEqual(case.downloads, transport.avatars);
+        try std.testing.expect(runtime.view().avatar_revision == null);
+        // Not tried again until another identity names it.
+        try std.testing.expect(!runtime.reconcileAvatar());
+        try std.testing.expect(runtime.avatar_job == null);
+        try std.testing.expect(!runtime.profile_refresh);
+        // A failed download is recorded, without the picture.
+        try std.testing.expectEqual(case.downloads, records.count);
+    }
+}
+
+test "a picture Metask no longer has asks Userinfo once, and its successor is shown" {
+    for ([_]bool{ true, false }) |replaced| {
+        var transport: AvatarTransport = .{ .avatar = .missing };
+        var runtime = transport.runtimeFor();
+        var platform: TestSupport.Platform = .{ .now_unix_seconds = 100 };
+        defer {
+            TestSupport.detachPlatform(&runtime);
+            runtime.deinit();
+        }
+        try startStoredLogin(&runtime, &platform);
+        _ = runtime.reconcileAvatar();
+        try std.testing.expect(!try finishAvatar(&runtime));
+        try std.testing.expect(runtime.profile_refresh);
+        // Userinfo is asked again, as after a 401, by the next due check.
+        if (replaced) {
+            transport.picture = "\"https://www.metask-ai.com/api/oauth/avatar/v2\"";
+            transport.avatar = .webp;
+        }
+        try startDueRenewal(&runtime);
+        try std.testing.expect(runtime.account.verifying());
+        try settleAttempt(&runtime);
+        try std.testing.expectEqual(@as(usize, 2), transport.identities);
+        try std.testing.expect(!runtime.profile_refresh);
+        _ = runtime.reconcileAvatar();
+        const shown = try finishAvatar(&runtime);
+        try std.testing.expectEqual(@as(usize, 2), transport.avatars);
+        if (replaced) {
+            try std.testing.expect(shown);
+            try std.testing.expectEqualStrings("v2", transport.lastVersion());
+            try std.testing.expect(runtime.view().avatar_revision != null);
+        } else {
+            // Gone again: the neutral picture, and Userinfo is not asked a
+            // second time.
+            try std.testing.expect(!shown);
+            try std.testing.expect(!runtime.profile_refresh);
+            try std.testing.expect(runtime.prepareDue() == null);
+            try std.testing.expect(runtime.view().avatar_revision == null);
+        }
+    }
+}
+
+test "a 401 on the picture is Account's to judge like any other" {
+    for ([_]@FieldType(AvatarTransport, "avatar"){ .token_refused, .revoked }) |answer| {
+        var transport: AvatarTransport = .{ .avatar = answer };
+        var runtime = transport.runtimeFor();
+        var platform: TestSupport.Platform = .{ .now_unix_seconds = 100 };
+        defer {
+            TestSupport.detachPlatform(&runtime);
+            runtime.deinit();
+        }
+        var records: log.testing.Records = .{ .only = .@"account.credential_rejected" };
+        runtime.log_sink = records.sink();
+        defer runtime.log_sink = null;
+        try startStoredLogin(&runtime, &platform);
+        _ = runtime.reconcileAvatar();
+        _ = try finishAvatar(&runtime);
+        const reported = runtime.unauthorized.?;
+        try std.testing.expectEqual(runtime.credentials.current.?.generation, reported.generation);
+        try std.testing.expectEqual(if (answer == .token_refused) contract.Unauthorized.token else contract.Unauthorized.other, reported.kind);
+        try records.expect(0, .@"account.credential_rejected", .warn, .{ .kind = @tagName(reported.kind), .consumer = "avatar", .origin = "external_service" });
+        // The token is renewed, or Userinfo asked, as for any consumer.
+        try startDueRenewal(&runtime);
+        try std.testing.expect(if (answer == .token_refused) runtime.account.refreshInFlight() else runtime.account.verifying());
+        try settleAttempt(&runtime);
+        try std.testing.expectEqual(contract.AccountState.authenticated, runtime.view().state);
+        try std.testing.expect(runtime.view().avatar_revision == null);
+    }
+}
+
+test "the window coming to the front asks who the login is once a minute, at once after the account page opened" {
+    var transport: AvatarTransport = .{};
+    var runtime = transport.runtimeFor();
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 100 };
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+    try startStoredLogin(&runtime, &platform);
+    _ = runtime.reconcileAvatar();
+    _ = try finishAvatar(&runtime);
+    const first = runtime.view().avatar_revision.?;
+    try std.testing.expectEqual(@as(usize, 1), transport.identities);
+    // Within the minute: nothing.
+    platform.now_unix_seconds = 159;
+    runtime.refreshProfileOnActivation();
+    try std.testing.expect(!runtime.profile_refresh);
+    try std.testing.expect(runtime.prepareDue() == null);
+    // After it: one request, and no second while it is underway.
+    platform.now_unix_seconds = 160;
+    runtime.refreshProfileOnActivation();
+    try startDueRenewal(&runtime);
+    try std.testing.expect(runtime.account.verifying());
+    runtime.refreshProfileOnActivation();
+    try std.testing.expect(!runtime.profile_refresh);
+    // The picture changed on the website meanwhile.
+    transport.picture = "\"https://www.metask-ai.com/api/oauth/avatar/v2\"";
+    try settleAttempt(&runtime);
+    try std.testing.expectEqual(@as(usize, 2), transport.identities);
+    try std.testing.expectEqualStrings("v2", runtime.account.currentIdentity().?.avatarVersion());
+    // The old picture stays until the new one is here.
+    try std.testing.expect(!runtime.reconcileAvatar());
+    try std.testing.expectEqual(first, runtime.view().avatar_revision.?);
+    try std.testing.expect(try finishAvatar(&runtime));
+    try std.testing.expect(runtime.view().avatar_revision.? != first);
+    // Opening the account page from here asks on the next return, however
+    // soon, and only once.
+    try std.testing.expect(runtime.openAccountPage().accepted);
+    try std.testing.expectEqual(@as(usize, 1), platform.account_page_open_count);
+    platform.now_unix_seconds = 170;
+    runtime.refreshProfileOnActivation();
+    try startDueRenewal(&runtime);
+    try settleAttempt(&runtime);
+    try std.testing.expectEqual(@as(usize, 3), transport.identities);
+    platform.now_unix_seconds = 175;
+    runtime.refreshProfileOnActivation();
+    try std.testing.expect(!runtime.profile_refresh);
+    // A refresh that fails keeps the identity and the picture, shows nothing
+    // and is not tried again by itself.
+    const shown = runtime.view().avatar_revision.?;
+    transport.identity = .unavailable;
+    platform.now_unix_seconds = 240;
+    runtime.refreshProfileOnActivation();
+    try startDueRenewal(&runtime);
+    try settleAttempt(&runtime);
+    try std.testing.expectEqual(@as(usize, 4), transport.identities);
+    try std.testing.expectEqual(contract.AccountState.authenticated, runtime.view().state);
+    try std.testing.expectEqual(contract.ErrorCode.none, runtime.view().error_code);
+    try std.testing.expect(runtime.authorization() == .available);
+    try std.testing.expectEqual(shown, runtime.view().avatar_revision.?);
+    try std.testing.expect(runtime.prepareDue() == null);
+    // Signed out, the window coming back asks nothing.
+    try logOut(&runtime);
+    platform.now_unix_seconds = 400;
+    runtime.refreshProfileOnActivation();
+    try std.testing.expect(!runtime.profile_refresh);
 }

@@ -9513,6 +9513,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
                 .retry_refresh,
                 .refresh_summary,
                 .open_recharge,
+                .open_account_page,
                 .logout,
                 => {},
             }

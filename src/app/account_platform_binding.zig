@@ -56,9 +56,9 @@ pub const Adapter = struct {
                 .context = self,
                 .open_fn = openAuthorizationUrl,
             },
-            .recharge_page = .{
+            .metask_page = .{
                 .context = self,
-                .open_fn = openRechargePage,
+                .open_fn = openMetaskPage,
             },
             .timer = .{
                 .context = self,
@@ -87,7 +87,7 @@ pub const Adapter = struct {
         try self.runtime.options.platform.services.openExternalUrl(url);
     }
 
-    fn openRechargePage(context: *anyopaque, url: []const u8) !void {
+    fn openMetaskPage(context: *anyopaque, url: []const u8) !void {
         const self: *Adapter = @ptrCast(@alignCast(context));
         try self.assertMainThread();
         try self.runtime.options.platform.services.openExternalUrl(url);
@@ -219,15 +219,18 @@ test "SDK consumption Account URLs keep their Host intent with navigation denied
     try std.testing.expectEqual(@as(usize, 0), Spy.calls);
     try port.authorization_url.open(url);
     try std.testing.expectEqualStrings(url, Spy.last);
-    try port.recharge_page.open();
+    try port.metask_page.open(.recharge);
     try std.testing.expectEqualStrings(@import("metawork_account_contract").recharge_page_url, Spy.last);
-    try std.testing.expectEqual(@as(usize, 2), Spy.calls);
-    Spy.fail = true;
-    try std.testing.expectError(error.InjectedHandlerFailure, port.recharge_page.open());
+    try port.metask_page.open(.account);
+    try std.testing.expectEqualStrings("https://www.metask-ai.com/app/account", Spy.last);
     try std.testing.expectEqual(@as(usize, 3), Spy.calls);
+    Spy.fail = true;
+    try std.testing.expectError(error.InjectedHandlerFailure, port.metask_page.open(.recharge));
+    try std.testing.expectEqual(@as(usize, 4), Spy.calls);
     binding.main_thread_id +%= 1;
     try std.testing.expectError(error.WrongThread, port.authorization_url.open(url));
-    try std.testing.expectEqual(@as(usize, 3), Spy.calls);
+    try std.testing.expectError(error.WrongThread, port.metask_page.open(.account));
+    try std.testing.expectEqual(@as(usize, 4), Spy.calls);
     binding.main_thread_id -%= 1;
 }
 

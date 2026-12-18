@@ -19,7 +19,7 @@ pub const Adapter = struct {
     const renewal_connect_timeout: std.Io.Duration = .fromSeconds(15);
     const renewal_response_timeout: std.Io.Duration = .fromSeconds(15);
 
-    const FetchResult = http.Error!struct { status: u16, body_len: usize, request_id: ?metask_transport.RequestId = null };
+    const FetchResult = http.Error!struct { status: u16, body_len: usize, request_id: ?metask_transport.RequestId = null, media_type: ?metask_transport.MediaType = null };
 
     pub fn accountTransport(self: *Adapter) account_metask.Transport {
         return .{
@@ -58,6 +58,7 @@ pub const Adapter = struct {
                     .exchange_code => .exchange_code,
                     .refresh_token => .refresh_token,
                     .userinfo => .userinfo,
+                    .avatar => .avatar,
                     .usage_stats => .usage_stats,
                     .revoke => .revoke,
                 },
@@ -69,6 +70,7 @@ pub const Adapter = struct {
                     .since = range.since,
                     .before = range.before,
                 } else null,
+                .avatar_version = request.avatar_version,
             },
             response_buffer,
         );
@@ -132,7 +134,7 @@ pub const Adapter = struct {
         if (request.kind != .refresh_token) if (request.control) |control| {
             if (control.cancellation.isCancelled()) return mapError(error.Cancelled, send_started);
         };
-        return .{ .request_id = completed.request_id, .status = completed.status, .body = response_buffer[0..completed.body_len] };
+        return .{ .request_id = completed.request_id, .status = completed.status, .body = response_buffer[0..completed.body_len], .media_type = completed.media_type };
     }
 
     fn fetch(operation: *http.Operation, request: metask_transport.Request, response_buffer: []u8) FetchResult {
@@ -159,6 +161,7 @@ pub const Adapter = struct {
             .exchange_code, .refresh_token => .{ oauth.token_url, .POST },
             .revoke => .{ oauth.revoke_url, .POST },
             .userinfo => .{ account_metask.userinfo_url, .GET },
+            .avatar => .{ avatarEndpoint(&endpoint_storage, request.avatar_version) orelse return operation.fail(error.InvalidRequest), .GET },
             .usage_stats => blk: {
                 const range = request.usage_stats_range orelse
                     return operation.fail(error.InvalidRequest);
@@ -179,7 +182,7 @@ pub const Adapter = struct {
         var header_count: usize = 0;
         headers[header_count] = .{
             .name = "Accept",
-            .value = "application/json",
+            .value = if (request.kind == .avatar) "image/webp" else "application/json",
         };
         header_count += 1;
         if (method == .POST) {
@@ -200,6 +203,13 @@ pub const Adapter = struct {
             return operation.fail(error.InvalidRequest);
         }
         return fetchHttp(operation, endpoint, method, headers[0..header_count], request.body, response_buffer, if (request.control) |c| c.observation else null);
+    }
+
+    /// Only a version Userinfo named, under the one fixed avatar path.
+    fn avatarEndpoint(storage: []u8, version: ?[]const u8) ?[]const u8 {
+        const value = version orelse return null;
+        if (!oauth.validAvatarVersion(value)) return null;
+        return std.fmt.bufPrint(storage, "{s}{s}", .{ oauth.avatar_url_prefix, value }) catch null;
     }
 
     fn fetchHttp(operation: *http.Operation, endpoint: []const u8, method: std.http.Method, headers: []const std.http.Header, body: []const u8, output: []u8, observation: ?*metask_transport.Observation) FetchResult {
@@ -224,10 +234,11 @@ pub const Adapter = struct {
                 break;
             }
         }
+        const media_type = if (response.head.content_type) |value| metask_transport.MediaType.init(value) else null;
         const status = @intFromEnum(response.head.status);
         if (observation) |value| value.received(status, id);
         const bytes = try request.readAll(&response, output);
-        return .{ .request_id = id, .status = status, .body_len = bytes.len };
+        return .{ .request_id = id, .status = status, .body_len = bytes.len, .media_type = media_type };
     }
 };
 
@@ -443,7 +454,7 @@ test "Account renewal goes out over a connection of its own, bounded in phases" 
         }
     };
     // Only a renewal is bounded in phases.
-    for ([_]metask_transport.RequestKind{ .exchange_code, .userinfo, .usage_stats, .models }) |kind|
+    for ([_]metask_transport.RequestKind{ .exchange_code, .userinfo, .avatar, .usage_stats, .models }) |kind|
         try std.testing.expect(Adapter.budgetFor(std.testing.io, .{ .kind = kind, .principal = null }) == .deadline);
     const budget = Adapter.budgetFor(std.testing.io, .{ .kind = .refresh_token, .principal = null });
     try std.testing.expect(budget == .phased);
@@ -526,4 +537,61 @@ test "Account retire closes the principal's pooled connection only" {
         pooled += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), pooled);
+}
+
+test "an avatar is asked for at the fixed avatar path and its declared type is kept" {
+    var storage: [384]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "https://www.metask-ai.com/api/oauth/avatar/0123456789abcdef0123456789abcdef",
+        Adapter.avatarEndpoint(&storage, "0123456789abcdef0123456789abcdef").?,
+    );
+    for ([_]?[]const u8{ null, "", "../userinfo", "v1?x=1", "v1/../../token", "%2e", "a" ** 129 }) |version|
+        try std.testing.expect(Adapter.avatarEndpoint(&storage, version) == null);
+
+    const Server = struct {
+        listener: *std.Io.net.Server,
+        accept: []const u8 = "",
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+        fn serve(self: *@This()) !void {
+            var connection = try self.listener.accept(std.testing.io);
+            defer connection.close(std.testing.io);
+            var reads: [4096]u8 = undefined;
+            var writes: [4096]u8 = undefined;
+            var reader = connection.reader(std.testing.io, &reads);
+            var writer = connection.writer(std.testing.io, &writes);
+            var server: std.http.Server = .init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
+            var headers = request.iterateHeaders();
+            while (headers.next()) |header| if (std.ascii.eqlIgnoreCase(header.name, "accept")) {
+                self.accept = if (std.mem.eql(u8, header.value, "image/webp")) "image/webp" else "other";
+            };
+            try request.respond("RIFF", .{ .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = "image/webp" }} });
+        }
+    };
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(std.testing.io, .{ .kernel_backlog = 1 });
+    defer listener.deinit(std.testing.io);
+    var server: Server = .{ .listener = &listener };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    const endpoint = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/api/oauth/avatar/v1", .{listener.socket.address.getPort()});
+    defer std.testing.allocator.free(endpoint);
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, std.testing.io);
+    defer engine.deinit();
+    var buffer: [16]u8 = undefined;
+    const headers = [_]std.http.Header{.{ .name = "Accept", .value = "image/webp" }};
+    const execution = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, Adapter.fetchHttp, .{ endpoint, std.http.Method.GET, &headers, "", &buffer, null });
+    const result = execution.outcome.completed;
+    thread.join();
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+    try std.testing.expectEqualStrings("image/webp", server.accept);
+    const response = try Adapter.selectedFetch(.{ .kind = .avatar, .principal = "account-1" }, result, &buffer, execution.send == .may_have_been_sent);
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("RIFF", response.body);
+    try std.testing.expect(response.media_type.?.is("image/webp"));
 }

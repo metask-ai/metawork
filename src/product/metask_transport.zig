@@ -9,6 +9,8 @@ pub const RequestKind = enum {
     exchange_code,
     refresh_token,
     userinfo,
+    /// The signed-in account's picture, by the version Userinfo named.
+    avatar,
     usage_stats,
     models,
     revoke,
@@ -24,6 +26,9 @@ pub const Request = struct {
     bearer: ?[]const u8 = null,
     control: ?RequestControl = null,
     usage_stats_range: ?UsageStatsRange = null,
+    /// The picture version an `avatar` request asks for; the transport puts it
+    /// under the one fixed avatar path and nowhere else.
+    avatar_version: ?[]const u8 = null,
 };
 
 pub const UsageStatsRange = struct {
@@ -48,7 +53,41 @@ pub const Response = struct {
     request_id: ?RequestId = null,
     status: u16,
     body: []const u8,
+    /// What the response's Content-Type declared, without parameters.
+    media_type: ?MediaType = null,
 };
+
+/// A response's declared media type: the essence of its Content-Type, the
+/// part before any parameter, kept only when short enough to be one.
+pub const MediaType = struct {
+    bytes: [max_bytes]u8 = undefined,
+    len: u8 = 0,
+
+    pub const max_bytes = 64;
+
+    pub fn init(header_value: []const u8) ?MediaType {
+        const end = std.mem.indexOfScalar(u8, header_value, ';') orelse header_value.len;
+        const essence = std.mem.trim(u8, header_value[0..end], " \t");
+        if (essence.len == 0 or essence.len > max_bytes) return null;
+        var result: MediaType = .{ .len = @intCast(essence.len) };
+        _ = std.ascii.lowerString(result.bytes[0..essence.len], essence);
+        return result;
+    }
+
+    /// Media types compare without regard to case.
+    pub fn is(self: *const MediaType, expected: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(self.bytes[0..self.len], expected);
+    }
+};
+
+test "a declared media type is compared by its essence alone" {
+    const webp = MediaType.init(" Image/WebP ; charset=binary").?;
+    try std.testing.expect(webp.is("image/webp"));
+    try std.testing.expect(!webp.is("image/png"));
+    try std.testing.expect(MediaType.init("") == null);
+    try std.testing.expect(MediaType.init(";q=1") == null);
+    try std.testing.expect(MediaType.init("x" ** (MediaType.max_bytes + 1)) == null);
+}
 
 pub const TransportError = error{
     NetworkFailed,
