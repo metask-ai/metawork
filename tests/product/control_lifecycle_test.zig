@@ -11310,6 +11310,66 @@ test "Workspace removal interrupts live Runs without deleting Task history" {
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"workspaceId\":") != null);
 }
 
+test "Workspace removal interrupts a Run whose stop reaches Core before its admission" {
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    // Product calls the Run running before Core admits it: hold it there.
+    var hold = fixture.CallbackSignal{};
+    hold.arm();
+    fake_core.lock();
+    fake_core.admission_hold = &hold;
+    fake_core.unlock();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"run.stop_requested" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    // A Run the stop never reaches waits for ever: end it, so a failure here
+    // is reported instead of holding the clean-up.
+    defer fake_core.releaseControlled();
+    defer {
+        fake_core.lock();
+        fake_core.admission_hold = null;
+        fake_core.unlock();
+        hold.markFinished();
+    }
+    try installControlExecution(&control);
+
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const workspace_id = try control.taskWorkspaceId(task_id);
+    const run_id = try runPreparedTask(&control, task_id, .{ .text = "stop before Core admits the Run" });
+    hold.waitUntilEntered();
+
+    try control.removeWorkspace(workspace_id);
+    // Core has nothing running yet, so it refuses the stop.
+    fake_core.waitAbortRefusedBeforeAdmission();
+    hold.markFinished();
+    // Admission answers with `starting`; the Agent stops the Run there.
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"interrupted\"");
+    fake_core.lock();
+    const abort_calls = fake_core.abort_calls;
+    fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 2), abort_calls);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = task_id, .run_id = run_id, .reason = "session_close" });
+    try waitControlSnapshot(&control, "\"lifecycle\":\"open\"");
+
+    var snapshot_storage: [128 * 1024]u8 = undefined;
+    const snapshot = try control.writeAggregateFixture(&snapshot_storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"tasks\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"workspaces\":[]") != null);
+}
+
 test "Workspace removal failure remains a retryable Workspace fact" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
