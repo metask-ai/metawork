@@ -1468,6 +1468,7 @@ function decodeAccount(value: unknown, path: string): AccountView {
     "errorCode",
     "safeDiagnostic",
     "summary",
+    "avatarRevision",
   ]);
   const state = enumValue(item.state, `${path}.state`, accountStates);
   const actionsPath = `${path}.actions`;
@@ -1663,6 +1664,12 @@ function decodeAccount(value: unknown, path: string): AccountView {
       history.errorCode !== "none")
   )
     fail(summaryPath, "a non-authenticated Account must hide its summary");
+  const avatarRevision =
+    item.avatarRevision === null
+      ? null
+      : positiveU64WireId(item.avatarRevision, `${path}.avatarRevision`);
+  if (state !== "authenticated" && avatarRevision !== null)
+    fail(path, "only a signed-in Account has a picture");
   return {
     state,
     actions,
@@ -1675,6 +1682,7 @@ function decodeAccount(value: unknown, path: string): AccountView {
     errorCode,
     safeDiagnostic,
     summary: { operation, usageEligibility, history },
+    avatarRevision,
   };
 }
 function decodeModelRef(value: unknown, path: string) {
@@ -2395,9 +2403,12 @@ export function decodeMediaThumbnail(value: unknown): MediaThumbnailResponse {
     "securityEpoch",
     "dataBase64",
   ]);
+  // WebP is the account picture as Metask encodes it; derived pixels are PNG
+  // or JPEG.
   const mediaType = enumValue(entry.mediaType, "$.thumbnail.mediaType", [
     "image/png",
     "image/jpeg",
+    "image/webp",
   ] as const);
   const sizeBytes = Number(
     positiveU64WireId(entry.sizeBytes, "$.thumbnail.sizeBytes"),

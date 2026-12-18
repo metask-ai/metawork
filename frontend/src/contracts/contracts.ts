@@ -256,6 +256,12 @@ export type AccountView = {
       safeDiagnostic: string;
     };
   };
+  /**
+   * Names the picture the Host holds for the signed-in account, asked of the
+   * thumbnail tier as an `accountAvatar` target; null shows the neutral one.
+   * A new picture, or another account's, is a new value.
+   */
+  avatarRevision: string | null;
 };
 export type ModelsErrorCode =
   | "none"
@@ -481,9 +487,12 @@ export type MediaTarget =
       message: MessageIdentity;
       index: number;
     };
+/// The signed-in account's picture, by the revision the Account view named.
+/// It has a thumbnail and no viewer.
+export type AccountAvatarTarget = { kind: "accountAvatar"; revision: string };
 /// What a thumbnail may be asked of: a Workspace file by any of its
-/// identities, or a registered attachment.
-export type ThumbnailTarget = FileTarget | MediaTarget;
+/// identities, a registered attachment, or the account's picture.
+export type ThumbnailTarget = FileTarget | MediaTarget | AccountAvatarTarget;
 /// One answer per thumbnail: the derived image arrives whole, so this tier has
 /// no grant, no chunk reader and nothing held between calls. A Workspace
 /// image's is derived from its current content; an attachment chip's was
@@ -492,7 +501,7 @@ export type MediaThumbnailResponse =
   | {
       state: "ready";
       thumbnail: {
-        mediaType: "image/png" | "image/jpeg";
+        mediaType: "image/png" | "image/jpeg" | "image/webp";
         sizeBytes: number;
         width: number;
         height: number;

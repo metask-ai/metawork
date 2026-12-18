@@ -123,6 +123,7 @@ const control_fields = [_]Field{
     .{ .name = "image_run_preparation", .type_name = "?ports.ImageRunPreparation", .category = .component },
     .{ .name = "video_run_preparation", .type_name = "?ports.VideoRunPreparation", .category = .component },
     .{ .name = "account_authorization", .type_name = "?contract.AuthorizationQuery", .category = .component },
+    .{ .name = "account_avatar", .type_name = "?contract.AvatarSource", .category = .component },
     .{ .name = "account_unauthorized", .type_name = "?contract.UnauthorizedReport", .category = .component },
     .{ .name = "file_delivery_preparation", .type_name = "?ports.FileDeliveryPreparation", .category = .component },
     .{ .name = "file_actions", .type_name = "file_action.Lane", .category = .lane },

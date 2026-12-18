@@ -17,6 +17,7 @@ const credential_match = @import("product_credential_match");
 const history_writer = @import("history_writer.zig");
 const lifecycle = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
+const account_contract = @import("metawork_account_contract");
 const file_preview = @import("product_control_file_preview");
 const file_change_io = @import("product_control_file_change_io");
 const file_target = @import("product_control_file_target");
@@ -973,6 +974,7 @@ pub fn mediaThumbnail(self: *Runtime, target: MediaTarget, scratch: []u8) MediaT
             .staging = &self.attachments,
             .accepted = acceptedAttachmentMedia(self, target),
             .thumbnail_buffer = scratch,
+            .account_avatar = accountAvatar(self, target),
         },
         &relative,
     );
@@ -1016,14 +1018,28 @@ pub fn beginMediaPreview(self: *Runtime, completion_id: u64, target: MediaTarget
     return queueFilePreview(self, completion_id, .deliver, switch (target) {
         .draft_attachment => |attachment_id| .{ .draft_attachment = attachment_id },
         .message_attachment => |value| .{ .task_attachment = value.task_id },
+        // Resolved above as having no viewer.
+        .account_avatar => unreachable,
     }, .{ .workspace_id = 0, .workspace_epoch = 0, .root = stored.directory, .relative = stored.relative });
+}
+
+/// The picture Account lends for the revision an avatar target named: only
+/// the one the Account projection shows now.
+fn accountAvatar(self: *Runtime, target: MediaTarget) ?media_source.Derived {
+    const revision = switch (target) {
+        .account_avatar => |value| value,
+        .draft_attachment, .message_attachment => return null,
+    };
+    const source = self.account_avatar orelse return null;
+    const avatar = source.lend(revision) orelse return null;
+    return .{ .bytes = avatar.bytes, .width = avatar.width, .height = avatar.height, .media_type = account_contract.Avatar.media_type };
 }
 
 /// The record a Task-owned target names, asked of the Task that owns it.
 /// A draft target has no Task record by construction.
 pub fn acceptedAttachmentMedia(self: *const Runtime, target: MediaTarget) ?media_source.Accepted {
     const sent = switch (target) {
-        .draft_attachment => return null,
+        .draft_attachment, .account_avatar => return null,
         .message_attachment => |value| value,
     };
     if (sent.index > media_source.max_index) return null;

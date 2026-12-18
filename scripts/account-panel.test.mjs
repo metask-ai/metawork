@@ -89,6 +89,7 @@ const signedOut = {
   errorCode: "none",
   safeDiagnostic: "",
   summary: emptyAccountSummary,
+  avatarRevision: null,
 };
 
 const unavailableModels = {

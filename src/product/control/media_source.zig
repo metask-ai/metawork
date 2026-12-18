@@ -29,10 +29,17 @@ pub const Kind = enum {
     /// when the message was sent. The address names the message and never what
     /// has become of it, so it holds from waiting through its Run.
     message_attachment,
+    /// The signed-in account's picture, by the revision the Account
+    /// projection named. Authority is that the revision is still the one
+    /// shown: Account lends the bytes it holds for that revision alone, and a
+    /// revision is never used for another picture or another account. It has
+    /// a thumbnail and no viewer.
+    account_avatar,
 
     pub fn fromWire(text: []const u8) ?Kind {
         if (std.mem.eql(u8, text, "draftAttachment")) return .draft_attachment;
         if (std.mem.eql(u8, text, "messageAttachment")) return .message_attachment;
+        if (std.mem.eql(u8, text, "accountAvatar")) return .account_avatar;
         return null;
     }
 };
@@ -48,6 +55,8 @@ pub const MessageAttachment = struct { task_id: u64, message: MessageIdentity, i
 pub const Target = union(Kind) {
     draft_attachment: u64,
     message_attachment: MessageAttachment,
+    /// The revision `AccountView.avatar_revision` named.
+    account_avatar: u64,
 };
 
 /// What a Task-owned target resolved to: the identity history persisted for an
@@ -72,6 +81,9 @@ pub const Sources = struct {
     /// Scratch for one bounded derivative read. A Task-owned thumbnail needs
     /// `attachment.max_image_thumbnail_bytes` of it.
     thumbnail_buffer: []u8 = &.{},
+    /// What Account lent for the revision an avatar target named, or null
+    /// when that revision is not the picture shown.
+    account_avatar: ?Derived = null,
 };
 
 pub const Tier = enum {
@@ -211,13 +223,22 @@ pub fn resolve(
                 } } else .{ .unavailable = .missing },
             };
         },
+        // Account downloaded the picture and keeps it in memory: there is no
+        // original on disk to view, only the bytes it lends for the call.
+        .account_avatar => |revision| {
+            if (tier == .viewer) return .{ .unavailable = .unsupported };
+            if (revision == 0) return .{ .unavailable = .missing };
+            const avatar = sources.account_avatar orelse return .{ .unavailable = .missing };
+            return .{ .derived = avatar };
+        },
     }
 }
 
 test "only registered wire kinds resolve to a target" {
     try std.testing.expectEqual(Kind.draft_attachment, Kind.fromWire("draftAttachment").?);
     try std.testing.expectEqual(Kind.message_attachment, Kind.fromWire("messageAttachment").?);
-    for ([_][]const u8{ "", "draft_attachment", "draftattachment", "message_attachment", "inputAttachment", "fileReference", "workspacePath" }) |text|
+    try std.testing.expectEqual(Kind.account_avatar, Kind.fromWire("accountAvatar").?);
+    for ([_][]const u8{ "", "draft_attachment", "draftattachment", "message_attachment", "inputAttachment", "fileReference", "workspacePath", "account_avatar", "avatar" }) |text|
         try std.testing.expect(Kind.fromWire(text) == null);
 }
 
@@ -278,4 +299,25 @@ test "a Task-owned target with no record resolves to missing in both tiers" {
         for ([_]Tier{ .thumbnail, .viewer }) |tier|
             try std.testing.expectEqual(Availability.missing, resolve(target, tier, sources, &relative).unavailable);
     }
+}
+
+test "an account avatar has a thumbnail only while its revision is the one shown" {
+    var staging = try attachment.Runtime.init(std.testing.allocator, .{
+        .max_files = 2,
+        .max_records = 2,
+        .max_display_name_bytes = 32,
+        .max_file_bytes = 1024,
+        .max_staged_bytes = 2048,
+    }, null, .{}, null);
+    defer staging.deinit();
+    var relative: [attachment.max_original_relative_bytes]u8 = undefined;
+    const lent: Derived = .{ .bytes = "RIFF", .width = 192, .height = 192, .media_type = "image/webp" };
+    const shown = resolve(.{ .account_avatar = 4 }, .thumbnail, .{ .staging = &staging, .account_avatar = lent }, &relative);
+    try std.testing.expectEqualStrings("image/webp", shown.derived.media_type);
+    try std.testing.expectEqual(@as(u32, 192), shown.derived.width);
+    // Not lent: another revision, or none at all.
+    try std.testing.expectEqual(Availability.missing, resolve(.{ .account_avatar = 4 }, .thumbnail, .{ .staging = &staging }, &relative).unavailable);
+    try std.testing.expectEqual(Availability.missing, resolve(.{ .account_avatar = 0 }, .thumbnail, .{ .staging = &staging, .account_avatar = lent }, &relative).unavailable);
+    // There is no original to view.
+    try std.testing.expectEqual(Availability.unsupported, resolve(.{ .account_avatar = 4 }, .viewer, .{ .staging = &staging, .account_avatar = lent }, &relative).unavailable);
 }

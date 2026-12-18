@@ -520,6 +520,9 @@ const App = struct {
         control_storage.setMetaskCredentials(models_management.metaskCredentials());
         control_storage.setVideoRunPreparation(models_management.videoRunPreparation());
         control_storage.setAccountAuthorization(account.authorizationQuery());
+        // The thumbnail tier shows the picture Account holds; its bytes are
+        // lent for each answer and never leave Account otherwise.
+        control_storage.setAccountAvatarSource(account.avatarSource());
         account.setCredentialRenewal(control_storage.metaskCredentialRenewal());
         // Every Metask 401 on the Account token is Account's to judge.
         control_storage.setAccountUnauthorizedReport(account.unauthorizedReport());

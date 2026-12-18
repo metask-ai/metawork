@@ -1994,6 +1994,8 @@ pub const Runtime = struct {
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
     video_run_preparation: ?control_ports.VideoRunPreparation = null,
     account_authorization: ?account_contract.AuthorizationQuery = null,
+    /// Lends the signed-in account's picture to the thumbnail tier.
+    account_avatar: ?account_contract.AvatarSource = null,
     account_unauthorized: ?account_contract.UnauthorizedReport = null,
     file_delivery_preparation: ?control_ports.FileDeliveryPreparation = null,
     file_actions: file_action.Lane = .{},
@@ -9279,6 +9281,10 @@ pub const Runtime = struct {
         self.account_authorization = query;
     }
 
+    pub fn setAccountAvatarSource(self: *Runtime, source: account_contract.AvatarSource) void {
+        self.account_avatar = source;
+    }
+
     /// A Run's Metask 401 goes to Account, which alone may judge it.
     pub fn setAccountUnauthorizedReport(self: *Runtime, report: account_contract.UnauthorizedReport) void {
         self.account_unauthorized = report;
@@ -12686,12 +12692,15 @@ test "Product Control snapshot serializer preserves complete Account summary his
                     .synced_at_unix_ms = "1720000000000",
                 },
             },
+            .avatar_revision = 7,
         },
     });
     var storage: [16 * 1024]u8 = undefined;
     const snapshot = try control.writeAggregateFixture(&storage);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
     defer parsed.deinit();
+    // The picture crosses by its revision alone.
+    try std.testing.expectEqualStrings("7", parsed.value.object.get("account").?.object.get("avatarRevision").?.string);
     const summary = parsed.value.object.get("account").?.object.get("summary").?.object;
     try std.testing.expect(summary.get("wallet") == null and summary.get("usage") == null);
     const history = summary.get("history").?.object;
@@ -22172,6 +22181,48 @@ test "attachment chip thumbnails deliver derived pixels without a file preview s
     try std.testing.expect(after != before);
     try std.testing.expectEqual(control.projectionSecurityEpoch(), after);
     try std.testing.expect(control.releaseAttachment(staged[0].id));
+}
+
+test "account avatar thumbnails share the attachment registry and answer only the revision Account lends" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
+    defer store.deinit();
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try testAttachmentMediaRuntime(control, &store);
+    defer control.deinit();
+    // Every picture Account keeps fits this tier whole, in one response.
+    try std.testing.expect(account_contract.Limits.avatar_bytes <= media_source.policy(.thumbnail).max_delivered_bytes.?);
+    // Before Account is wired there is nothing to lend.
+    try std.testing.expectEqual(FilePreviewState.missing, control.mediaThumbnail(.{ .account_avatar = 4 }, &thumbnail_scratch).unavailable);
+    const Account = struct {
+        shown: u64 = 4,
+        lent: usize = 0,
+        fn lend(context: *anyopaque, revision: u64) ?account_contract.Avatar {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.lent += 1;
+            if (revision != self.shown) return null;
+            return .{ .bytes = "RIFF\x12\x00\x00\x00WEBPVP8L", .width = 192, .height = 192 };
+        }
+    };
+    var account: Account = .{};
+    control.setAccountAvatarSource(.{ .context = &account, .lend_fn = Account.lend });
+    const ready = control.mediaThumbnail(.{ .account_avatar = 4 }, &thumbnail_scratch).ready;
+    try std.testing.expectEqualStrings("image/webp", ready.media_type);
+    try std.testing.expectEqualStrings("RIFF\x12\x00\x00\x00WEBPVP8L", ready.bytes);
+    try std.testing.expectEqual(@as(u32, 192), ready.width);
+    try std.testing.expect(ready.source == null);
+    try std.testing.expectEqual(control.projectionSecurityEpoch(), ready.security_epoch);
+    try std.testing.expect(!control.hasFilePreviews());
+    // Another revision is another picture, or none: not lent.
+    try std.testing.expectEqual(FilePreviewState.missing, control.mediaThumbnail(.{ .account_avatar = 5 }, &thumbnail_scratch).unavailable);
+    account.shown = 5;
+    try std.testing.expectEqual(FilePreviewState.missing, control.mediaThumbnail(.{ .account_avatar = 4 }, &thumbnail_scratch).unavailable);
+    // There is no original to view.
+    try std.testing.expectEqual(FilePreviewState.unsupported, control.beginMediaPreview(1, .{ .account_avatar = 5 }).immediate);
 }
 
 test "attachment chip thumbnails are refused when the derived pixels carry a known credential" {

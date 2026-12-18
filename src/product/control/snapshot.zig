@@ -284,7 +284,11 @@ pub fn writeAccount(
     writer.print(",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{@tagName(summary.history.error_code)}) catch
         return error.SnapshotTooLarge;
     try text.writeJson(writer, summary.history.safe_diagnostic);
-    writer.writeAll("}}}") catch return error.SnapshotTooLarge;
+    writer.writeAll("}}") catch return error.SnapshotTooLarge;
+    if (view.avatar_revision) |revision|
+        writer.print(",\"avatarRevision\":\"{d}\"}}", .{revision}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll(",\"avatarRevision\":null}") catch return error.SnapshotTooLarge;
 }
 
 pub fn writeNullableProjectedJsonValue(

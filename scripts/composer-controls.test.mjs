@@ -487,6 +487,7 @@ const readySettingsAccount = {
       safeDiagnostic: "",
     },
   },
+  avatarRevision: null,
 };
 
 const readySettingsModels = {
