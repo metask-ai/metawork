@@ -104,10 +104,7 @@ const writtenKeys = {
   delete: "deleted",
 } as const;
 
-/**
- * The Host's result for a call of `action`. The action decides the shape:
- * `updated` is both an update's key and a listed note's date.
- */
+/** The Host's result for a call of `action`, which decides its shape. */
 export function decodeMemoryToolResult(
   text: string,
   path: string,
@@ -140,7 +137,14 @@ export function decodeMemoryToolResult(
     case "list": {
       if (!Object.hasOwn(item, "notes")) return null;
       exactKeys(item, path, ["scope", "notes", "count", "limit"]);
-      arrayValue(item.notes, `${path}.notes`, (entry, at) => record(entry, at));
+      arrayValue(item.notes, `${path}.notes`, (entry, at) =>
+        fields(
+          entry,
+          at,
+          ["id", "type", "description", "updated_at", "version"],
+          [],
+        ),
+      );
       return {
         status: "listed",
         scope: enumValue(item.scope, `${path}.scope`, memoryScopes),
@@ -154,7 +158,7 @@ export function decodeMemoryToolResult(
         "id",
         "type",
         "description",
-        "updated",
+        "updated_at",
         "version",
         "text",
       ]);

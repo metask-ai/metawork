@@ -420,7 +420,10 @@ pub const FakeSession = struct {
     allow_finish: bool = false,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
-    description_buffer: [8192]u8 = [_]u8{0} ** 8192,
+    /// Holds a describe answer, which carries every kept section head of the
+    /// prompt profile: the memory section and both instruction documents
+    /// can each fill theirs.
+    description_buffer: [32 * 1024]u8 = [_]u8{0} ** (32 * 1024),
     permission_session_granted: bool = false,
     permission_mode_code: u32 = wire.PERMISSION_DEFAULT,
     policy_generation: u64 = 1,
