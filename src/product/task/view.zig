@@ -845,22 +845,43 @@ fn writeFileChanges(
     writer.writeAll("]}") catch return error.SnapshotTooLarge;
 }
 
+/// Whether a card may offer to remember an allow (the Task runtime's
+/// `judgeRememberAllow`), and when not, why. A card that would otherwise
+/// offer it states the reason as `onceOnly`.
+pub const RememberAllow = enum {
+    available,
+    /// The reviewer judged the request a deny before handing it to a person.
+    reviewer_denied,
+    /// The card hides part of the request: a credential MetaWork knows, or
+    /// text deeper than the reviewer reads.
+    hidden_content,
+    /// A command that runs code from a file or from its own text.
+    runs_code,
+    /// Refused with no reason the card states: arguments that do not
+    /// decode, or no judgement made.
+    unstated,
+};
+
 /// Product's facts about one pending request's choices.
 pub const PendingUiChoices = struct {
     /// Raised under the approval policy the Task has since left.
     previous_policy: bool = false,
+    /// A presentation Product wrote for the card, as JSON, already projected:
+    /// a ManageScheduledTasks request's plan. Written as it is.
+    host_presentation: ?[]const u8 = null,
     /// Product may remember the answer for the Task with Core's candidate:
     /// the Task runtime's `rememberAvailable`. Core must still offer its
     /// Session choice.
     remember: bool = true,
     /// MetaWork's own scope a remembered answer covers (a read's path in a
-    /// sensitive place, a fetch's host). Both Session choices are offered,
+    /// sensitive place, a fetch's host). The remembered allow is offered,
     /// whatever Core offered; Core is answered once.
     scope: ?permission_decision.Remember = null,
-    /// A remembered allow may be offered: the Task runtime's
-    /// `rememberAllowAvailable`, judged with this same projection. False,
-    /// the default, keeps only the remembered denial.
-    remember_allow: bool = false,
+    /// Whether a remembered allow may be offered: the Task runtime's
+    /// `judgeRememberAllow`, judged with this same projection. Anything but
+    /// `.available`, the default `.unstated` included, offers nothing to
+    /// remember.
+    remember_allow: RememberAllow = .unstated,
     /// The path a `sensitive_read` scope covers, as the OS names it.
     scope_target: ?[]const u8 = null,
     /// Why MetaWork left the request to a person, when it knows.
@@ -897,8 +918,8 @@ pub fn writePendingUi(
         null;
     const redacted = text.containsSensitive(permission.tool.name) or
         text.containsSensitive(permission.arguments_json) or target_sensitive or presentation_redacted;
-    // Whatever the card hides, `rememberAllowAvailable` already counted.
-    const allow_remembered = choices.remember_allow;
+    // Whatever the card hides, `judgeRememberAllow` already counted.
+    const allow_remembered = choices.remember_allow == .available;
     writer.print("{{\"requestId\":\"{d}\",\"runId\":\"{d}\",\"order\":\"{d}\",\"redacted\":{},", .{
         request_id,
         run_id,
@@ -915,27 +936,47 @@ pub fn writePendingUi(
     writer.writeAll(",\"args\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (presentation_redacted) "***" else permission.arguments_json);
     writer.writeAll(",\"presentation\":") catch return error.SnapshotTooLarge;
-    try writePermissionPresentation(writer, text, presentation);
+    if (choices.host_presentation) |written|
+        writer.writeAll(written) catch return error.SnapshotTooLarge
+    else
+        try writePermissionPresentation(writer, text, presentation);
     if (previous_policy) writer.writeAll(",\"previousPolicy\":true") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"availableChoices\":[") catch return error.SnapshotTooLarge;
     var wrote_choice = false;
     const own_scope = choices.scope != null and !previous_policy;
-    for (permission.responses) |choice| {
-        if (choice == .deny_tool or choice == .allow_tool) continue;
-        if (choice == .allow_session or choice == .deny_session) {
-            if (own_scope or visible_candidate == null or previous_policy or !choices.remember) continue;
-            if (choice == .allow_session and !allow_remembered) continue;
+    // The only answer a card offers to remember is an allow. A remembered
+    // denial is never offered, whatever Core offers: a person who wants the
+    // model to stop says so in the conversation. Product still accepts one
+    // (`prepareUiRecord`), and keeps the denials already remembered.
+    const offer_own_scope = own_scope and allow_remembered;
+    // A card that would offer to remember an allow but for the judgement says
+    // why it allows only once, when it does allow once. Core's candidate
+    // counts here even when the card hides its target: that is the
+    // judgement's `hidden_content`.
+    const offers = struct {
+        fn choice(responses: []const agent.PermissionChoice, wanted: agent.PermissionChoice) bool {
+            return std.mem.indexOfScalar(agent.PermissionChoice, responses, wanted) != null;
         }
+    }.choice;
+    const allow_rememberable = offers(permission.responses, .allow_once) and (own_scope or
+        (!previous_policy and choices.remember and permission.candidate != null and offers(permission.responses, .allow_session)));
+    const once_only: ?RememberAllow = if (allow_rememberable) switch (choices.remember_allow) {
+        .reviewer_denied, .hidden_content, .runs_code => choices.remember_allow,
+        .available, .unstated => null,
+    } else null;
+    for (permission.responses) |choice| {
+        if (choice == .deny_tool or choice == .allow_tool or choice == .deny_session) continue;
+        if (choice == .allow_session and
+            (own_scope or visible_candidate == null or previous_policy or !choices.remember or !allow_remembered)) continue;
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
         jsonValue(writer, @tagName(choice)) catch return error.SnapshotTooLarge;
         wrote_choice = true;
     }
-    if (own_scope) for ([_][]const u8{ "allow_session", "deny_session" }) |choice| {
-        if (std.mem.eql(u8, choice, "allow_session") and !allow_remembered) continue;
+    if (offer_own_scope) {
         if (wrote_choice) writer.writeByte(',') catch return error.SnapshotTooLarge;
-        jsonValue(writer, choice) catch return error.SnapshotTooLarge;
+        jsonValue(writer, "allow_session") catch return error.SnapshotTooLarge;
         wrote_choice = true;
-    };
+    }
     writer.print("],\"policyGeneration\":\"{d}\",\"canonicalArgumentsDigest\":", .{
         permission.policy_generation,
     }) catch return error.SnapshotTooLarge;
@@ -952,8 +993,10 @@ pub fn writePendingUi(
         }
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    // The scope the card names is the one its remembered allow covers: none
+    // when it offers nothing to remember.
     writer.writeAll(",\"remember\":") catch return error.SnapshotTooLarge;
-    if (if (own_scope) choices.scope else null) |scope| switch (scope) {
+    if (if (offer_own_scope) choices.scope else null) |scope| switch (scope) {
         .sensitive_read => |read| {
             writer.print("{{\"kind\":\"sensitive_read\",\"place\":\"{s}\",\"access\":\"{s}\",\"target\":", .{ @tagName(read.place), @tagName(read.access) }) catch return error.SnapshotTooLarge;
             const target = choices.scope_target orelse "";
@@ -969,6 +1012,11 @@ pub fn writePendingUi(
             writer.writeByte('}') catch return error.SnapshotTooLarge;
         },
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"onceOnly\":") catch return error.SnapshotTooLarge;
+    if (once_only) |value|
+        writer.print("\"{s}\"", .{@tagName(value)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
     if (choices.reason) |reason| switch (reason) {
         .sensitive_location => |place| writer.print("{{\"kind\":\"sensitive_location\",\"place\":\"{s}\"}}", .{@tagName(place)}) catch return error.SnapshotTooLarge,
@@ -1291,70 +1339,96 @@ pub fn writeRun(
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
+/// A Run's outputs, each under the identity the conversation knows its path
+/// by, with this Run's own kind, place and size. An earlier output the Run
+/// updated follows, at the end of the reply.
 fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, run: *const task_state.RunRecord, file_open: ?FileOpen) Error!void {
     writer.writeByte('[') catch return error.SnapshotTooLarge;
-    var visible_ids: [agent.max_file_deliveries_per_run][16]u8 = undefined;
     var output_count: usize = 0;
-    for (&run.outputs) |*entry| {
-        const delivered = &(entry.* orelse continue);
-        const output = task_policy.conversationOutput(task, delivered);
-        for (visible_ids[0..output_count]) |id| {
-            if (std.mem.eql(u8, &id, &output.id)) break;
-        } else {
-            if (output_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            const hex = std.fmt.bytesToHex(output.id, .lower);
-            const updated = for (run.updated_output_ids) |id| {
-                if (std.mem.eql(u8, &id, &hex)) break true;
-            } else false;
-            try writeDeliveredOutput(writer, text, output, null, updated, file_open);
-            visible_ids[output_count] = output.id;
-            output_count += 1;
-        }
+    for (run.outputs.items, 0..) |*output, index| {
+        const canonical = task_policy.conversationOutput(task, output);
+        // History from before one record per path can hold a path twice.
+        const repeated = for (run.outputs.items[0..index]) |*earlier| {
+            if (std.mem.eql(u8, &task_policy.conversationOutput(task, earlier).id, &canonical.id)) break true;
+        } else false;
+        if (repeated) continue;
+        if (output_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        const hex = std.fmt.bytesToHex(canonical.id, .lower);
+        const updated = for (run.updated_output_ids) |id| {
+            if (std.mem.eql(u8, &id, &hex)) break true;
+        } else false;
+        try writeOutputRecord(writer, text, canonical.id, output, .{ .updated = updated }, file_open);
+        output_count += 1;
     }
     var first_observation = output_count == 0;
     for (run.updated_output_ids, 0..) |hex, index| {
         var id: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&id, &hex) catch continue;
-        for (visible_ids[0..output_count]) |visible_id| {
-            if (std.mem.eql(u8, &id, &visible_id)) break;
+        const shown_here = for (run.outputs.items) |*output| {
+            if (std.mem.eql(u8, &task_policy.conversationOutput(task, output).id, &id)) break true;
+        } else false;
+        if (shown_here) continue;
+        for (run.updated_output_ids[0..index]) |previous| {
+            if (std.mem.eql(u8, &previous, &hex)) break;
         } else {
-            for (run.updated_output_ids[0..index]) |previous| {
-                if (std.mem.eql(u8, &previous, &hex)) break;
-            } else {
-                const output = task_policy.outputByIdentity(task, id) orelse continue;
-                if (!first_observation) writer.writeByte(',') catch return error.SnapshotTooLarge;
-                try writeDeliveredOutput(writer, text, output, null, true, file_open);
-                first_observation = false;
-            }
+            const output = task_policy.outputByIdentity(task, id) orelse continue;
+            if (!first_observation) writer.writeByte(',') catch return error.SnapshotTooLarge;
+            try writeOutputRecord(writer, text, output.id, output, .{ .updated = true, .elsewhere = true }, file_open);
+            first_observation = false;
         }
     }
     writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
 
+/// Every visible Run's outputs, loaded page or not, once per path: under the
+/// first visible showing of the path, in Run order.
 fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen) Error!void {
     var started = false;
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!task_policy.runProjected(task, run)) continue;
-        for (&run.outputs) |*slot| if (slot.*) |*output| {
+        for (run.outputs.items) |*output| {
             if (task_policy.conversationOutput(task, output) != output) continue;
             writer.writeAll(if (started) "," else ",\"conversationOutputs\":[") catch return error.SnapshotTooLarge;
             started = true;
-            try writeDeliveredOutput(writer, text, output, run.id, false, file_open);
-        };
+            try writeOutputRecord(writer, text, output.id, output, .{ .run_id = run.id }, file_open);
+        }
     };
     if (started) writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
 
-fn writeDeliveredOutput(writer: *std.Io.Writer, text: TextProjection, output: *const task_state.OutputRecord, run_id: ?u64, updated: bool, file_open: ?FileOpen) Error!void {
-    const hidden = output.redacted or text.containsSensitive(output.locator);
-    writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(output.id, .lower)}) catch return error.SnapshotTooLarge;
-    if (run_id) |id| writer.print(",\"runId\":\"{d}\"", .{id}) catch return error.SnapshotTooLarge;
-    if (updated) writer.writeAll(",\"updated\":true") catch return error.SnapshotTooLarge;
+const OutputPlacement = struct {
+    /// Present in the conversation's list, where outputs of every Run meet.
+    run_id: ?u64 = null,
+    updated: bool = false,
+    /// An earlier Run's output listed with this Run: it has no place here.
+    elsewhere: bool = false,
+};
+
+/// One output, whatever made it: its kind and place say how it shows. The
+/// Renderer never learns how a file became an output.
+fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, output: *const task_state.OutputRecord, placement: OutputPlacement, file_open: ?FileOpen) Error!void {
+    const hidden = output.redacted or output.locator.len == 0 or text.containsSensitive(output.locator);
+    writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(id, .lower)}) catch return error.SnapshotTooLarge;
+    if (placement.run_id) |run_id| writer.print(",\"runId\":\"{d}\"", .{run_id}) catch return error.SnapshotTooLarge;
+    if (placement.updated) writer.writeAll(",\"updated\":true") catch return error.SnapshotTooLarge;
     if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, output.locator)) |kind|
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);
-    writer.print(",\"sizeBytes\":\"{d}\",\"redacted\":{}}}", .{ output.size_bytes, hidden }) catch return error.SnapshotTooLarge;
+    if (output.kind) |kind|
+        writer.print(",\"kind\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll(",\"kind\":null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"anchor\":") catch return error.SnapshotTooLarge;
+    if (output.anchor != null and !placement.elsewhere) {
+        const anchor = output.anchor.?;
+        writer.print("{{\"afterOutputCount\":{d},\"presentationOrder\":\"{d}\"}}", .{ anchor.after_output_count, anchor.presentation_order }) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (output.digest) |digest|
+        writer.print(",\"sizeBytes\":\"{d}\"", .{digest.size_bytes}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll(",\"sizeBytes\":null") catch return error.SnapshotTooLarge;
+    writer.print(",\"redacted\":{}}}", .{hidden}) catch return error.SnapshotTooLarge;
 }
 
 /// Callback-scoped immutable Tool facts; no Session or execution capability.
@@ -1375,17 +1449,10 @@ fn writeFileReferenceEntry(writer: *std.Io.Writer, text: TextProjection, referen
     try text.writeJson(writer, reference.title);
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, reference.display_path);
-    if (reference.generated()) {
-        writer.writeAll(if (reference.generated_video) ",\"generatedVideo\":true,\"presentationAnchor\":" else ",\"generatedImage\":true,\"presentationAnchor\":") catch return error.SnapshotTooLarge;
-        if (reference.presentation_anchor) |anchor| {
-            writer.print("{{\"afterOutputCount\":{d},\"presentationOrder\":\"{d}\"}}", .{ anchor.after_output_count, anchor.presentation_order }) catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    }
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// Source bytes of the distinct file links one Run carries in a range page.
-/// Generated media are written in full beside them and never cut.
 pub const run_file_link_source_bytes: usize = 256 * 1024;
 /// Charged per link for its keys and markers on top of its text.
 const file_link_entry_bytes: usize = 64;
@@ -1412,11 +1479,10 @@ pub const ProcessEntry = union(enum) {
         errdefer items.deinit(scratch);
         for (run.tools) |*slot| if (slot.*) |*tool| {
             try items.append(scratch, .{ .tool = tool });
-            if (task != null) if (tool.file_refs) |refs| for (refs) |ref| {
-                if (ref != null and ref.?.generated()) if (ref.?.presentation_anchor) |a|
-                    try items.append(scratch, .{ .boundary = a.presentation_order });
-            };
         };
+        // An output shown in the reply divides the process around it.
+        if (task != null) for (run.outputs.items) |output| if (output.anchor) |anchor|
+            try items.append(scratch, .{ .boundary = anchor.presentation_order });
         for (run.thinking.items) |*block| try items.append(scratch, .{ .thinking = block });
         if (task) |owner| {
             for (owner.input_submissions.items) |message| try addSubmissionBoundary(&items, scratch, run.id, message.submission);
@@ -1439,7 +1505,7 @@ pub const ProcessEntry = union(enum) {
     }
 };
 
-const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, mcp, other };
+const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, manage_mcp, scheduled_tasks, mcp, other };
 
 fn toolKind(name: []const u8) ToolKind {
     const builtins = std.StaticStringMap(ToolKind).initComptime(.{
@@ -1456,8 +1522,14 @@ fn toolKind(name: []const u8) ToolKind {
         .{ "ViewImage", .view_image },
         .{ "GenerateImage", .generate_image },
         .{ "GenerateVideo", .generate_video },
+        .{ "PresentFiles", .deliver_file },
+        // Long-term transition item 「历史中的旧工具名 DeliverFile」
+        // (docs/transition-compatibility.md): the tool's name before
+        // PresentFiles, in older history, shows as the same kind of step.
         .{ "DeliverFile", .deliver_file },
         .{ "Skill", .skill },
+        .{ "ManageMcp", .manage_mcp },
+        .{ "ManageScheduledTasks", .scheduled_tasks },
     });
     if (builtins.get(name)) |kind| return kind;
     return if (std.mem.startsWith(u8, name, "mcp__")) .mcp else .other;
@@ -1479,13 +1551,23 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         },
         .read => parse(ReadInput, "file_path", allocator, tool),
         .write, .edit => parse(FileMutationInput, "file_path", allocator, tool),
-        .view_image, .deliver_file => parse(struct { path: []const u8 }, "path", allocator, tool),
+        .view_image => parse(struct { path: []const u8 }, "path", allocator, tool),
+        // One path names its target; several name none. Older history names
+        // the one path it delivered.
+        .deliver_file => parse(struct { path: []const u8 }, "path", allocator, tool) orelse
+            if (std.json.parseFromSliceLeaky(struct { paths: []const []const u8 }, allocator, tool.input, .{ .ignore_unknown_fields = true })) |args|
+                (if (args.paths.len == 1) args.paths[0] else null)
+            else |_|
+                null,
         .glob => parse(GlobInput, "pattern", allocator, tool),
         .grep => parse(GrepInput, "pattern", allocator, tool),
         .bash_output, .kill_shell => parse(BackgroundJobInput, "job_id", allocator, tool),
         .web_search => parse(WebSearchInput, "query", allocator, tool),
         .web_fetch => parse(WebFetchInput, "url", allocator, tool),
         .skill => parse(struct { skill: []const u8 }, "skill", allocator, tool),
+        // The server an add or a remove names; a list names none.
+        .manage_mcp => parse(struct { name: ?[]const u8 = null }, "name", allocator, tool),
+        .scheduled_tasks => parse(struct { title: ?[]const u8 = null }, "title", allocator, tool),
         .other, .mcp => tool.name,
         .generate_image, .generate_video => null,
     };
@@ -1634,25 +1716,11 @@ pub fn writeThinking(w: *std.Io.Writer, text: TextProjection, block: *const task
     w.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
-/// The reading flow anchors every generated image and video, so `media`
-/// carries all of them. `links` lets body text open the files the Run
-/// referenced: one reference per display path, the newest kept, newest first,
-/// until the source budget is spent; `linksComplete` says whether any were left.
+/// `links` lets body text open the files the Run referenced: one reference per
+/// display path, the newest kept, newest first, until the source budget is
+/// spent; `linksComplete` says whether any were left.
 fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, scratch: std.mem.Allocator) Error!void {
-    writer.writeAll(",\"fileReferences\":{\"media\":[") catch return error.SnapshotTooLarge;
-    var media_count: usize = 0;
-    for (run.tools) |*entry| {
-        const tool = &(entry.* orelse continue);
-        const refs = tool.file_refs orelse continue;
-        for (refs) |*reference_entry| {
-            const reference = &(reference_entry.* orelse continue);
-            if (!reference.generated()) continue;
-            if (media_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            media_count += 1;
-            try writeFileReferenceEntry(writer, text, reference);
-        }
-    }
-    writer.writeAll("],\"links\":[") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"fileReferences\":{\"links\":[") catch return error.SnapshotTooLarge;
     const Candidate = struct { order: u64, index: usize, reference: *const task_state.FileReferenceView };
     var candidates: std.ArrayList(Candidate) = .empty;
     defer candidates.deinit(scratch);
@@ -1661,7 +1729,7 @@ fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *co
         const refs = tool.file_refs orelse continue;
         for (refs, 0..) |*reference_entry, index| {
             const reference = &(reference_entry.* orelse continue);
-            if (reference.generated_video or reference.display_path.len == 0) continue;
+            if (reference.display_path.len == 0) continue;
             try candidates.append(scratch, .{ .order = tool.order, .index = index, .reference = reference });
         }
     }
@@ -1878,6 +1946,11 @@ const WebFetchResult = struct {
     bytes: ?u64 = null,
 };
 
+const ScheduledTasksInput = struct {
+    action: []const u8,
+    paused: ?bool = null,
+};
+
 const ToolErrorEnvelope = struct {
     @"error": struct {
         detail: []const u8,
@@ -1984,7 +2057,7 @@ fn writeToolPresentation(
 
     // Bash has its own presentation; unsupported tools must not initialize
     // the generic parser scratch merely to return a null presentation.
-    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch }, tool.name) orelse {
+    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, ManageScheduledTasks }, tool.name) orelse {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return false;
     };
@@ -2110,6 +2183,23 @@ fn writeToolPresentation(
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }
+    if (kind == .ManageScheduledTasks) {
+        // The card reads the Host's result; the call's own fields say only
+        // what it asked for.
+        const parsed = std.json.parseFromSliceLeaky(ScheduledTasksInput, allocator.allocator(), tool.input, options) catch {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        const action = std.meta.stringToEnum(agent.scheduled_tasks.Action, parsed.action) orelse {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        writer.print("{{\"kind\":\"scheduled_tasks\",\"action\":\"{s}\",\"paused\":", .{@tagName(action)}) catch return error.SnapshotTooLarge;
+        if (parsed.paused) |paused| writer.print("{}", .{paused}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"result\":") catch return error.SnapshotTooLarge;
+        pending_result.* = true;
+        return false;
+    }
     if (kind == .WebFetch) {
         const parsed = std.json.parseFromSliceLeaky(WebFetchInput, allocator.allocator(), tool.input, options) catch {
             writer.writeAll("null") catch return error.SnapshotTooLarge;
@@ -2157,6 +2247,21 @@ fn writeToolPresentationResult(writer: *std.Io.Writer, text: TextProjection, too
                     result_value.stderr_truncated,
                 }) catch return error.SnapshotTooLarge;
             } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        return redacted;
+    }
+    if (std.mem.eql(u8, tool.name, agent.scheduled_tasks.name)) {
+        // The Host's result text, as the model read it: inside AgentCore's
+        // error envelope when the call failed.
+        const usable = tool.state != .running and !tool.content_truncated and tool.content.len != 0 and tool.content.len <= scratch.len;
+        const result: ?[]const u8 = if (!usable) null else if (tool.state == .failed)
+            (if (std.json.parseFromSliceLeaky(ToolErrorEnvelope, allocator.allocator(), tool.content, options)) |envelope| envelope.@"error".detail else |_| null)
+        else
+            tool.content;
+        if (result) |value| {
+            redacted = text.containsSensitive(value);
+            try text.writeJson(writer, value);
         } else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
@@ -2394,77 +2499,88 @@ fn writeUiHistory(
     for (0..task.durable.ui_history_count) |offset| {
         if (offset != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         const index = (start + offset) % history.len;
-        const record = &(history[index] orelse unreachable);
-        writer.print("{{\"requestId\":\"{d}\",\"runId\":\"{d}\",\"order\":\"{d}\",\"kind\":\"{s}\",\"state\":\"{s}\",\"detail\":", .{
-            record.request_id,
-            record.run_id,
-            record.order,
-            @tagName(record.kind),
-            @tagName(record.state),
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, record.detailSlice());
-        if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
-        if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        if (record.review_authority) |authority| writer.print(",\"reviewAuthority\":{{\"approvalRevision\":\"{d}\",\"policyGeneration\":\"{d}\"}}", .{ authority.approval_revision, authority.policy_generation }) catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;
-        if (record.review_reason_len != 0) try text.writeJson(writer, record.review_reason[0..record.review_reason_len]) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"review\":") catch return error.SnapshotTooLarge;
-        if (record.review) |*review| {
-            writer.print("{{\"outcome\":\"{s}\",\"cause\":", .{@tagName(review.outcome)}) catch return error.SnapshotTooLarge;
-            if (review.cause) |cause| jsonValue(writer, @tagName(cause)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
-            if (review.reasonText()) |reason| try text.writeJson(writer, reason) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"durationMs\":") catch return error.SnapshotTooLarge;
-            if (review.duration_ms) |duration| writer.print("\"{d}\"", .{duration}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"usage\":") catch return error.SnapshotTooLarge;
-            if (review.usage) |usage| writer.print("{{\"input\":\"{d}\",\"output\":\"{d}\",\"cacheRead\":\"{d}\",\"cacheCreation\":\"{d}\"}}", .{
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_input_tokens,
-                usage.cache_creation_input_tokens,
-            }) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"itemCount\":{d},\"detailTruncated\":{},\"redacted\":{},\"agentRequestId\":", .{
-            record.item_count,
-            record.detail_truncated,
-            record.redacted,
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(
-            writer,
-            record.agent_request_id[0..record.agent_request_id_len],
-        );
-        writer.writeAll(",\"permission\":") catch return error.SnapshotTooLarge;
-        if (record.permission) |permission| {
-            writer.writeAll("{\"requestId\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.requestId()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"matchedRuleId\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.matchedRuleId()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"toolNamespace\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, @tagName(permission.tool_namespace)) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"toolName\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.toolName()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"toolBinding\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.toolBinding()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"canonicalArgumentsDigest\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, permission.canonicalArgumentsDigest()) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"decision\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, @tagName(permission.decision)) catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"source\":") catch return error.SnapshotTooLarge;
-            jsonValue(writer, @tagName(permission.source)) catch return error.SnapshotTooLarge;
-            writer.print(",\"policyGeneration\":\"{d}\",\"usedSessionRule\":{},\"callbackOutcome\":", .{
-                permission.policy_generation,
-                permission.used_session_rule,
-            }) catch return error.SnapshotTooLarge;
-            if (permission.callback_outcome) |outcome|
-                jsonValue(writer, @tagName(outcome)) catch return error.SnapshotTooLarge
-            else
-                writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        try writeUiRecord(writer, text, &(history[index] orelse unreachable));
     }
+}
+
+/// One permission record as the Renderer reads it (`renderer-bridge-contract.md`).
+fn writeUiRecord(
+    writer: *std.Io.Writer,
+    text: TextProjection,
+    record: *const task_state.UiRecord,
+) Error!void {
+    writer.print("{{\"requestId\":\"{d}\",\"runId\":\"{d}\",\"order\":\"{d}\",\"kind\":\"{s}\",\"state\":\"{s}\",\"detail\":", .{
+        record.request_id,
+        record.run_id,
+        record.order,
+        @tagName(record.kind),
+        @tagName(record.state),
+    }) catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, record.detailSlice());
+    if (record.after_output_count) |count| writer.print(",\"afterOutputCount\":{d}", .{count}) catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"answeredBy\":") catch return error.SnapshotTooLarge;
+    if (record.answered_by) |source| jsonValue(writer, @tagName(source)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    // Why MetaWork's own rules answered: present exactly on a policy answer.
+    writer.writeAll(",\"policyBasis\":") catch return error.SnapshotTooLarge;
+    if (record.policy_basis) |basis| jsonValue(writer, @tagName(basis)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (record.review_authority) |authority| writer.print(",\"reviewAuthority\":{{\"approvalRevision\":\"{d}\",\"policyGeneration\":\"{d}\"}}", .{ authority.approval_revision, authority.policy_generation }) catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"reviewReason\":") catch return error.SnapshotTooLarge;
+    if (record.review_reason_len != 0) try text.writeJson(writer, record.review_reason[0..record.review_reason_len]) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"review\":") catch return error.SnapshotTooLarge;
+    if (record.review) |*review| {
+        writer.print("{{\"outcome\":\"{s}\",\"cause\":", .{@tagName(review.outcome)}) catch return error.SnapshotTooLarge;
+        if (review.cause) |cause| jsonValue(writer, @tagName(cause)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"reason\":") catch return error.SnapshotTooLarge;
+        if (review.reasonText()) |reason| try text.writeJson(writer, reason) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"durationMs\":") catch return error.SnapshotTooLarge;
+        if (review.duration_ms) |duration| writer.print("\"{d}\"", .{duration}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"usage\":") catch return error.SnapshotTooLarge;
+        if (review.usage) |usage| writer.print("{{\"input\":\"{d}\",\"output\":\"{d}\",\"cacheRead\":\"{d}\",\"cacheCreation\":\"{d}\"}}", .{
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_input_tokens,
+            usage.cache_creation_input_tokens,
+        }) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"itemCount\":{d},\"detailTruncated\":{},\"redacted\":{},\"agentRequestId\":", .{
+        record.item_count,
+        record.detail_truncated,
+        record.redacted,
+    }) catch return error.SnapshotTooLarge;
+    try text.writeJson(
+        writer,
+        record.agent_request_id[0..record.agent_request_id_len],
+    );
+    writer.writeAll(",\"permission\":") catch return error.SnapshotTooLarge;
+    if (record.permission) |permission| {
+        writer.writeAll("{\"requestId\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.requestId()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"matchedRuleId\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.matchedRuleId()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"toolNamespace\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, @tagName(permission.tool_namespace)) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"toolName\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.toolName()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"toolBinding\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.toolBinding()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"canonicalArgumentsDigest\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, permission.canonicalArgumentsDigest()) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"decision\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, @tagName(permission.decision)) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"source\":") catch return error.SnapshotTooLarge;
+        jsonValue(writer, @tagName(permission.source)) catch return error.SnapshotTooLarge;
+        writer.print(",\"policyGeneration\":\"{d}\",\"usedSessionRule\":{},\"callbackOutcome\":", .{
+            permission.policy_generation,
+            permission.used_session_rule,
+        }) catch return error.SnapshotTooLarge;
+        if (permission.callback_outcome) |outcome|
+            jsonValue(writer, @tagName(outcome)) catch return error.SnapshotTooLarge
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 pub fn catalogProjection(task: *const task_state.Task) product_skill.catalog.CatalogProjection {
@@ -2525,6 +2641,51 @@ test "interrupted Compact serializer matches the independent Renderer fixture" {
     try std.testing.expectError(error.SnapshotTooLarge, writeCompact(&writer, &compact));
 }
 
+test "a policy answer names its basis and no other answer does, as the Renderer fixture reads them" {
+    const Text = struct {
+        fn contains(_: *const anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
+            std.json.Stringify.encodeJsonString(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) Error!bool {
+            unreachable;
+        }
+        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) Error!bool {
+            unreachable;
+        }
+    };
+    const text: TextProjection = .{
+        .context = undefined,
+        .contains_sensitive_fn = Text.contains,
+        .write_json_fn = Text.write,
+        .write_json_output_fn = Text.output,
+        .write_json_parts_fn = Text.parts,
+    };
+    var records = [_]task_state.UiRecord{
+        // Each basis MetaWork's own rules answer for.
+        .{ .request_id = 1, .run_id = 7, .order = 1, .kind = .permission, .state = .allowed_once, .answered_by = .policy, .grant_id = 3, .policy_basis = .grant },
+        .{ .request_id = 2, .run_id = 7, .order = 2, .kind = .permission, .state = .denied, .answered_by = .policy, .policy_basis = .hard_limit },
+        .{ .request_id = 3, .run_id = 7, .order = 3, .kind = .permission, .state = .allowed_once, .answered_by = .policy, .policy_basis = .user_named_host },
+        // The reviewer and a person name none.
+        .{ .request_id = 4, .run_id = 7, .order = 4, .kind = .permission, .state = .allowed_once, .answered_by = .reviewer },
+        .{ .request_id = 5, .run_id = 7, .order = 5, .kind = .permission, .state = .denied, .answered_by = .user },
+    };
+    const reason = "Within the task.";
+    @memcpy(records[3].review_reason[0..reason.len], reason);
+    records[3].review_reason_len = reason.len;
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writer.writeByte('[');
+    for (&records, 0..) |*record, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writeUiRecord(&writer, text, record);
+    }
+    try writer.writeByte(']');
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_policy_records, "\r\n"), writer.buffered());
+}
+
 test "a sensitive read MetaWork leaves to a person matches the independent Renderer fixture" {
     const Text = struct {
         fn contains(_: *const anyopaque, _: []const u8) bool {
@@ -2565,27 +2726,39 @@ test "a sensitive read MetaWork leaves to a person matches the independent Rende
     var storage: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
     try writePendingUi(&writer, text, 4, 7, 3, request, .{
-        .remember_allow = true,
+        .remember_allow = .available,
         .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
         .scope_target = "C:/Users/me/.ssh/config",
         .reason = .{ .sensitive_location = .ssh },
     });
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_sensitive_read, "\r\n"), writer.buffered());
 
-    // Unless the Task runtime judged it statable, only the remembered
-    // denial is offered.
+    // Unless the Task runtime judged it statable, nothing is offered to
+    // remember, and the card names no scope. A remembered denial never is,
+    // though Core offers one.
     writer = std.Io.Writer.fixed(&storage);
     try writePendingUi(&writer, text, 4, 7, 3, request, .{
         .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
         .scope_target = "C:/Users/me/.ssh/config",
     });
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\",\"deny_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"onceOnly\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "deny_session") == null);
+    // A scope of its own the judgement refused says why.
+    writer = std.Io.Writer.fixed(&storage);
+    try writePendingUi(&writer, text, 4, 7, 3, request, .{
+        .remember_allow = .reviewer_denied,
+        .scope = .{ .sensitive_read = .{ .place = .ssh, .key = "c:/users/me/.ssh/config", .access = .read } },
+        .scope_target = "C:/Users/me/.ssh/config",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"onceOnly\":\"reviewer_denied\"") != null);
 
     // Without a scope of its own, Core's choices stand and nothing is remembered.
     writer = std.Io.Writer.fixed(&storage);
     try writePendingUi(&writer, text, 4, 7, 3, request, .{ .remember = false, .reason = .unverifiable_path });
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"reason\":{\"kind\":\"unverifiable_path\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"onceOnly\":null,\"reason\":{\"kind\":\"unverifiable_path\"}") != null);
 }
 
 test "a multimodal input with a selected Skill matches the independent Renderer fixture" {
@@ -2740,6 +2913,62 @@ const ExcerptTestText = struct {
     }
 };
 
+test "Product view process tool kinds and an in-flight ManageMcp group match the Renderer fixture" {
+    const allocator = std.testing.allocator;
+    const fixture = try std.json.parseFromSlice(struct { kinds: std.json.Value, segment: std.json.Value }, allocator, @import("task_view_fixture").process_tools, .{});
+    defer fixture.deinit();
+    var covered = std.EnumSet(ToolKind).initEmpty();
+    var cases = fixture.value.kinds.object.iterator();
+    while (cases.next()) |entry| {
+        const kind = toolKind(entry.key_ptr.*);
+        try std.testing.expectEqualStrings(entry.value_ptr.string, @tagName(kind));
+        covered.insert(kind);
+    }
+    try std.testing.expectEqual(std.meta.fields(ToolKind).len, covered.count());
+
+    // A list has no target. The next call names the server being added.
+    const list: ToolProjection = .{
+        .route_digest = agent.toolRouteDigest("list"),
+        .id = @constCast("list"),
+        .name = @constCast("ManageMcp"),
+        .order = 5,
+        .after_output_count = 2,
+        .input = @constCast("{\"action\":\"list\"}"),
+        .progress = &.{},
+        .content = &.{},
+        .state = .completed,
+    };
+    var add = list;
+    add.id = @constCast("add");
+    add.route_digest = agent.toolRouteDigest("add");
+    add.order = 6;
+    add.input = @constCast("{\"action\":\"add\",\"name\":\"demo\",\"url\":\"https://example.org/mcp\"}");
+    add.state = .running;
+    var run: task_state.RunRecord = .{
+        .id = 7,
+        .generation = 1,
+        .execution_generation = 1,
+        .execution_protocol = .anthropic_messages,
+        .execution_model = @constCast("model"),
+        .permission_profile = .approval_required,
+        .permission_interaction = .interactive,
+        .input = .{ .text = .{ .value = @constCast("input") } },
+        .commentary_ends = &.{},
+        .tools = &.{},
+        .terminal_diagnostic = &.{},
+    };
+    defer run.in_flight.deinit(allocator);
+    try run.in_flight.append(allocator, add.route_digest);
+    const text: ExcerptTestText = .{ .secret = "fixture-secret" };
+    var storage: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    const count = try writeProcessSegments(&writer, text.projection(), &run, true, &.{ .{ .tool = &list }, .{ .tool = &add } });
+    try std.testing.expectEqual(2, count);
+    const expected = try std.json.Stringify.valueAlloc(allocator, fixture.value.segment, .{});
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, writer.buffered());
+}
+
 test "file links leave out paths holding a known credential, so no two read the same" {
     // Stored paths can still hold a credential the projection knows; once it
     // is hidden, two different paths would reach the Renderer as one.
@@ -2784,9 +3013,60 @@ test "file links leave out paths holding a known credential, so no two read the 
     var writer = std.Io.Writer.fixed(&storage);
     try writeRunFileReferences(&writer, text.projection(), &run, std.testing.allocator);
     try std.testing.expectEqualStrings(
-        ",\"fileReferences\":{\"media\":[],\"links\":[{\"id\":\"src/plain.txt\",\"title\":\"file\",\"displayPath\":\"src/plain.txt\"}],\"linksComplete\":true}",
+        ",\"fileReferences\":{\"links\":[{\"id\":\"src/plain.txt\",\"title\":\"file\",\"displayPath\":\"src/plain.txt\"}],\"linksComplete\":true}",
         writer.buffered(),
     );
+}
+
+test "an output is written by its kind and place alone, under the identity of its path's first showing" {
+    const text: ExcerptTestText = .{ .secret = "sk-known-secret" };
+    var first = [_]task_state.OutputRecord{
+        .{ .id = @splat(1), .locator = @constCast("images/a.png"), .kind = .image, .anchor = .{ .after_output_count = 1, .presentation_order = 7 }, .digest = .{ .size_bytes = 3, .sha256 = @splat(3) } },
+        // A delivery recorded before outputs had kinds or places.
+        .{ .id = @splat(2), .locator = @constCast("old.docx"), .kind = null, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(4) } },
+        // Media generated before every output was read.
+        .{ .id = @splat(3), .locator = @constCast("clip.mp4"), .kind = .video, .anchor = null, .digest = null },
+        .{ .id = @splat(4), .locator = @constCast("sk-known-secret/x.pdf"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 5, .sha256 = @splat(5) } },
+    };
+    var second = [_]task_state.OutputRecord{
+        .{ .id = @splat(9), .locator = @constCast("images/a.png"), .kind = .image, .anchor = .{ .after_output_count = 0, .presentation_order = 20 }, .digest = .{ .size_bytes = 6, .sha256 = @splat(6) } },
+    };
+    var runs = [_]?task_state.RunRecord{ testOutputRun(1, &first), testOutputRun(2, &second) };
+    var task: task_state.Task = undefined;
+    task.durable.runs = &runs;
+    task.deletion = .idle;
+    var storage: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writeRunOutputs(&writer, text.projection(), &task, &runs[1].?, null);
+    // The later Run's own place and size, under the path's first identity.
+    try std.testing.expectEqualStrings("[{\"id\":\"" ++ "01" ** 16 ++ "\",\"displayPath\":\"images/a.png\",\"kind\":\"image\",\"anchor\":{\"afterOutputCount\":0,\"presentationOrder\":\"20\"},\"sizeBytes\":\"6\",\"redacted\":false}]", writer.buffered());
+    writer = std.Io.Writer.fixed(&storage);
+    try writeConversationOutputs(&writer, text.projection(), &task, null);
+    const listed = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"kind\":null,\"anchor\":null,\"sizeBytes\":\"4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"kind\":\"video\",\"anchor\":null,\"sizeBytes\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"displayPath\":\"\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"5\",\"redacted\":true") != null);
+    // Once per path: the later showing is not listed again.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, listed, "\"runId\""));
+    // No output says how it became one.
+    try std.testing.expect(std.mem.indexOf(u8, listed, "generated") == null);
+}
+
+fn testOutputRun(id: u64, outputs: []task_state.OutputRecord) ?task_state.RunRecord {
+    return .{
+        .id = id,
+        .generation = id,
+        .execution_generation = 1,
+        .execution_protocol = .anthropic_messages,
+        .execution_model = @constCast("model"),
+        .permission_profile = .approval_required,
+        .permission_interaction = .interactive,
+        .input = .{ .text = .{ .value = @constCast("input") } },
+        .commentary_ends = @constCast(&[_]u64{}),
+        .tools = &.{},
+        .terminal_diagnostic = @constCast(""),
+        .outputs = .fromOwnedSlice(outputs),
+    };
 }
 
 test "a manifest excerpt is the readable input with whitespace folded" {
@@ -2863,4 +3143,18 @@ test "a manifest excerpt is withheld for a redacted input or a known credential 
         .display_name = @constCast("Review"),
         .argument_values = &arguments,
     } }));
+}
+
+test "a PresentFiles call and an older DeliverFile call are the same kind of step" {
+    try std.testing.expectEqual(ToolKind.deliver_file, toolKind("PresentFiles"));
+    try std.testing.expectEqual(ToolKind.deliver_file, toolKind("DeliverFile"));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tool: ToolProjection = .{ .route_digest = @splat(0), .id = @constCast("t"), .order = 1, .name = @constCast("PresentFiles"), .input = @constCast("{\"paths\":[\"report.docx\"]}"), .progress = &.{}, .content = &.{}, .state = .running, .file_refs = null };
+    try std.testing.expectEqualStrings("report.docx", runningTarget(&tool, arena.allocator()).?);
+    tool.input = @constCast("{\"paths\":[\"report.docx\",\"chart.png\"]}");
+    try std.testing.expectEqual(@as(?[]const u8, null), runningTarget(&tool, arena.allocator()));
+    tool.name = @constCast("DeliverFile");
+    tool.input = @constCast("{\"path\":\"report.docx\"}");
+    try std.testing.expectEqualStrings("report.docx", runningTarget(&tool, arena.allocator()).?);
 }

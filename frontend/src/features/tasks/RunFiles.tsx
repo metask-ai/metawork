@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
-  DeliveredOutputView,
+  OutputView,
   FileDescriptionResult,
   FileTarget,
 } from "../../contracts/contracts.ts";
@@ -9,13 +9,14 @@ import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { formatFileSize } from "../../i18n/formatters.ts";
 import { FileCard, fileName } from "./FileCard.tsx";
-import { ReplyImage } from "./ReplyImage.tsx";
-import { ReplyVideo } from "./ReplyVideo.tsx";
+import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
+import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
 import {
   descriptionFailure,
   menuFile,
   type FileDescriber,
   type FilePreviewLoader,
+  type FileThumbnailLoader,
 } from "./reply-files.ts";
 
 type Descriptions = ReadonlyMap<string, FileDescriptionResult>;
@@ -33,14 +34,16 @@ export function RunFiles({
   enabled,
   describe,
   load,
+  loadThumbnail,
   onOpen,
 }: {
   taskId: string;
   runId: string;
-  outputs: readonly DeliveredOutputView[];
+  outputs: readonly OutputView[];
   enabled: boolean;
   describe?: FileDescriber;
   load?: FilePreviewLoader;
+  loadThumbnail?: FileThumbnailLoader;
   /** Absent while the Workspace cannot be browsed. */
   onOpen?: (displayPath: string, opener: HTMLButtonElement) => void;
 }) {
@@ -60,7 +63,7 @@ export function RunFiles({
       output.updated,
     ]),
   ]);
-  const targetOf = (output: DeliveredOutputView): FileTarget => ({
+  const targetOf = (output: OutputView): FileTarget => ({
     kind: "output",
     taskId,
     runId,
@@ -132,8 +135,8 @@ export function RunFiles({
       card.focus({ preventScroll: true });
   }, [described]);
 
-  const images: React.ReactNode[] = [];
-  const videos: React.ReactNode[] = [];
+  const images: ReplyImageItem[] = [];
+  const videos: ReplyVideoItem[] = [];
   const files: React.ReactNode[] = [];
   for (const output of outputs) {
     if (output.redacted) {
@@ -161,19 +164,12 @@ export function RunFiles({
     const openable = output.open !== undefined;
     if (result.state === "ready" && result.file.kind === "image") {
       const { width, height } = result.file;
-      images.push(
-        <ReplyImage
-          key={output.id}
-          target={target}
-          displayPath={output.displayPath}
-          size={{ width, height }}
-          openable={openable}
-          enabled={enabled}
-          load={load}
-          describe={describe}
-          onOpen={onOpen && ((opener) => onOpen(output.displayPath, opener))}
-        />,
-      );
+      images.push({
+        target,
+        displayPath: output.displayPath,
+        size: { width, height },
+        openable,
+      });
       continue;
     }
     if (
@@ -182,16 +178,7 @@ export function RunFiles({
       load &&
       enabled
     ) {
-      videos.push(
-        <ReplyVideo
-          key={output.id}
-          target={target}
-          displayPath={output.displayPath}
-          openable={openable}
-          load={load}
-          describe={describe}
-        />,
-      );
+      videos.push({ target, displayPath: output.displayPath, openable });
       continue;
     }
     files.push(
@@ -201,15 +188,23 @@ export function RunFiles({
           target={target}
           openable={openable}
           result={result}
-          onOpen={onOpen}
+          onOpen={enabled ? onOpen : undefined}
         />
       </li>,
     );
   }
   return (
     <div ref={root} className="run-files">
-      {images}
-      {videos}
+      <ReplyImageGroup
+        items={images}
+        enabled={enabled}
+        load={load}
+        loadThumbnail={loadThumbnail}
+        describe={describe}
+      />
+      {load && enabled && (
+        <ReplyVideoGroup items={videos} load={load} describe={describe} />
+      )}
       {files.length > 0 && <ul className="run-files-list">{files}</ul>}
     </div>
   );
@@ -222,7 +217,7 @@ function OutputCard({
   result,
   onOpen,
 }: {
-  output: DeliveredOutputView;
+  output: OutputView;
   target: FileTarget;
   openable: boolean;
   result: FileDescriptionResult;
@@ -230,8 +225,6 @@ function OutputCard({
 }) {
   const { locale, t } = useI18n();
   const ready = result.state === "ready";
-  const previewable =
-    ready && result.file.kind === "file" && result.file.previewable;
   return (
     <FileMenuScope resetKey={JSON.stringify(target)}>
       <FileCard
@@ -247,7 +240,7 @@ function OutputCard({
           available: ready,
         })}
         onOpen={
-          previewable && onOpen
+          ready && result.file.kind === "file" && onOpen
             ? (opener) => onOpen(output.displayPath, opener)
             : undefined
         }

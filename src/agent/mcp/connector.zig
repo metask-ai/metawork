@@ -1,10 +1,14 @@
 //! Agent-private adapter from MetaWork Host transport capabilities to the
 //! canonical AgentCore MCP connector ABI. This module maps ownership and
-//! status only; MCP protocol parsing and negotiation remain inside AgentCore.
+//! status; MCP protocol parsing and negotiation remain inside AgentCore. The
+//! one thing it reads is each `tools/list` response, alongside AgentCore and
+//! never in its place, for the tool annotations AgentCore does not export
+//! (`tool_observation.zig`).
 
 const std = @import("std");
 const sdk = @import("metask_agentcore");
 const wire = sdk.types;
+pub const tool_observation = @import("agent_mcp_tool_observation");
 
 pub const Purpose = enum {
     disposable_probe,
@@ -149,6 +153,9 @@ pub const Config = struct {
     transport: Transport,
     secrets: []const []const u8 = &.{},
     limits: Limits = .{},
+    /// Where the server's listed tools are recorded. Borrowed: the owner
+    /// keeps it alive while the adapter is.
+    observations: ?*tool_observation.Observations = null,
 };
 
 pub const Error = error{
@@ -160,6 +167,7 @@ pub const Adapter = struct {
     transport: Transport,
     secrets: [][]u8,
     max_response_bytes: usize,
+    observations: ?*tool_observation.Observations,
     active_connections: std.atomic.Value(usize) = .init(0),
     connector_references: std.atomic.Value(usize) = .init(1),
 
@@ -186,6 +194,7 @@ pub const Adapter = struct {
             .transport = config.transport,
             .secrets = secrets,
             .max_response_bytes = config.limits.max_response_bytes,
+            .observations = config.observations,
         };
     }
 
@@ -259,6 +268,8 @@ pub const Adapter = struct {
         backend: *anyopaque,
         purpose: Purpose,
         lost: std.atomic.Value(bool) = .init(false),
+        /// This connection's `tools/list` in progress.
+        listing: tool_observation.Listing = .{},
     };
 
     /// AgentCore retires a client on the first FATAL exchange, so the loss
@@ -357,6 +368,13 @@ pub const Adapter = struct {
         const cancellation = makeCancellation(raw_cancellation, &bridge) catch
             return wire.MCP_EXCHANGE_FATAL;
         if (cancellation.isCancelled()) return wire.MCP_EXCHANGE_CANCELLED;
+        // A listing page the observer reads. Failing to tell only costs the
+        // observation, never the exchange.
+        var page: ?tool_observation.Page = if (self.observations != null)
+            tool_observation.pageOf(self.allocator, encoded) catch null
+        else
+            null;
+        defer if (page) |*value| value.deinit(self.allocator);
         return switch (self.transport.request_fn(
             connection.backend,
             self.allocator,
@@ -364,7 +382,10 @@ pub const Adapter = struct {
             timeout_ms,
             cancellation,
         )) {
-            .failure => |failure| mapExchangeFailure(failure),
+            .failure => |failure| result: {
+                if (page != null) connection.listing.abandon();
+                break :result mapExchangeFailure(failure);
+            },
             .response => |response| result: {
                 const body = response.body;
                 const valid_status = response.http_status == 0 or
@@ -372,9 +393,17 @@ pub const Adapter = struct {
                 const valid_body = body.len <= self.max_response_bytes and
                     (response.http_status != 0 or body.len != 0);
                 if (!valid_status or !valid_body or self.containsSecret(body)) {
+                    if (page != null) connection.listing.abandon();
                     if (body.len != 0) self.discardResponse(body);
                     break :result wire.MCP_EXCHANGE_FATAL;
                 }
+                if (page) |value| connection.listing.observe(
+                    self.allocator,
+                    self.observations.?,
+                    value,
+                    response.http_status,
+                    body,
+                ) catch connection.listing.abandon();
                 output.http_status = response.http_status;
                 if (body.len != 0)
                     output.body = .{ .ptr = body.ptr, .len = body.len };
@@ -501,6 +530,7 @@ pub const Adapter = struct {
         ));
         if (connection.adapter != self) return;
         self.transport.close_fn(connection.backend);
+        connection.listing.deinit();
         self.allocator.destroy(connection);
         releaseConnection(&self.active_connections);
     }
@@ -745,6 +775,36 @@ const FakeResultSink = struct {
         return wire.HOST_SINK_OK;
     }
 };
+
+test "a tools/list response reaches AgentCore unchanged and is observed alongside" {
+    const observations = try tool_observation.Observations.create(std.testing.allocator);
+    defer observations.release();
+    const listing =
+        \\{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}
+    ;
+    var fake = FakeTransport{ .response = listing };
+    var adapter = try Adapter.init(std.testing.allocator, .{ .transport = fake.capability(), .observations = observations });
+    defer adapter.deinit() catch unreachable;
+    const descriptor = adapter.descriptor();
+    const connection = try openTestConnection(descriptor);
+    defer descriptor.close.?(descriptor.ctx, connection);
+    const request_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    var response = emptyMcpResponse();
+    try std.testing.expectEqual(wire.MCP_EXCHANGE_RESPONSE, descriptor.request.?(descriptor.ctx, connection, sdk.bytesView(request_json), 1000, null, &response));
+    try std.testing.expectEqualStrings(listing, response.body.ptr.?[0..@intCast(response.body.len)]);
+    descriptor.release_response.?(descriptor.ctx, connection, &response.body);
+    try std.testing.expectEqual(tool_observation.Hint.yes, observations.lookup("echo").?.read_only);
+    // A tool call's response is never read as a listing.
+    fake.response = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}";
+    const call_json = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}";
+    try std.testing.expectEqual(wire.MCP_EXCHANGE_RESPONSE, descriptor.request.?(descriptor.ctx, connection, sdk.bytesView(call_json), 1000, null, &response));
+    descriptor.release_response.?(descriptor.ctx, connection, &response.body);
+    try std.testing.expect(observations.lookup("echo") != null);
+    // A listing whose exchange fails leaves the table it had.
+    fake.request_failure = .timeout;
+    _ = descriptor.request.?(descriptor.ctx, connection, sdk.bytesView(request_json), 1000, null, &response);
+    try std.testing.expectEqual(tool_observation.Hint.yes, observations.lookup("echo").?.read_only);
+}
 
 test "adapter exports the complete official connector descriptor" {
     var fake = FakeTransport{};

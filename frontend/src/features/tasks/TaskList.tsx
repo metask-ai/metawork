@@ -67,6 +67,8 @@ function SidebarGroup({
   );
 }
 
+const noTaskHeld = () => false;
+
 export function TaskList({
   tasks,
   workspaces,
@@ -78,9 +80,11 @@ export function TaskList({
   onSetTaskPinned,
   renderProjectFeedback,
   onAddProject,
+  addProjectDisabled = false,
   addProjectNotice,
   renderWorkspaceHeading,
   taskMutationDisabled,
+  taskHeld = noTaskHeld,
   synchronized = true,
   retainedTaskCount = 0,
 }: {
@@ -94,12 +98,22 @@ export function TaskList({
   onSetTaskPinned?: (task: TaskSummary, pinned: boolean) => void;
   renderProjectFeedback?: (task: TaskSummary) => ReactNode;
   onAddProject?: () => void;
+  /**
+   * Add project would do nothing now: a directory choice, the draft's or
+   * another Add project, is in flight.
+   */
+  addProjectDisabled?: boolean;
   addProjectNotice?: ReactNode;
   renderWorkspaceHeading?: (
     workspace: WorkspaceView,
     heading: ReactNode,
   ) => ReactNode;
   taskMutationDisabled: boolean;
+  /**
+   * Another operation on the Task is in flight: its rename, archive and
+   * deletion would do nothing until it ends.
+   */
+  taskHeld?: (taskId: string) => boolean;
   synchronized?: boolean;
   retainedTaskCount?: number;
 }) {
@@ -168,7 +182,9 @@ export function TaskList({
   }
 
   function archiveDisabled(task: TaskSummary) {
-    return taskMutationDisabled || task.archiveBlocker !== null;
+    return (
+      taskMutationDisabled || task.archiveBlocker !== null || taskHeld(task.id)
+    );
   }
 
   function openTaskMenu(
@@ -429,7 +445,7 @@ export function TaskList({
                 className="icon-button focus-ring"
                 aria-label={t("task.add_project")}
                 title={t("task.add_project")}
-                disabled={taskMutationDisabled}
+                disabled={taskMutationDisabled || addProjectDisabled}
                 onClick={onAddProject}
               >
                 <Icon name="plus" />
@@ -651,7 +667,8 @@ export function TaskList({
                     disabled={
                       taskMutationDisabled ||
                       menuTaskReadOnly ||
-                      menuTask.deletionStatus === "deleting"
+                      menuTask.deletionStatus === "deleting" ||
+                      taskHeld(menuTask.id)
                     }
                     onClick={() => {
                       openingDialog.current = true;
@@ -717,7 +734,9 @@ export function TaskList({
                   <Menu.Item
                     variant="danger"
                     disabled={
-                      taskMutationDisabled || menuTask.deleteBlocker !== null
+                      taskMutationDisabled ||
+                      menuTask.deleteBlocker !== null ||
+                      taskHeld(menuTask.id)
                     }
                     title={
                       menuTask.deleteBlocker

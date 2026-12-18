@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { processToolKinds } from "../frontend/src/contracts/contracts.ts";
+import { TaskDetailContractError } from "../frontend/src/contracts/contract-error.ts";
+import {
+  processToolsFixture,
+  withToolSummary,
+} from "./test-support/run-tools-fixture.mjs";
 import {
   decodeViewScope,
   decodeAppSnapshot,
@@ -24,6 +30,31 @@ test("Product view decodes the exact Host fixture without reconstructing missing
   assert.equal(view.skillManagement.availability, "unavailable");
   assert.equal(view.mcp, null);
   assert.equal(view.scheduledTasks, null);
+});
+
+test("process groups accept every Host tool kind, including ManageMcp in flight", () => {
+  const { kinds, segment } = processToolsFixture;
+  const view = structuredClone(fixture);
+  const process = view.taskPage.task.runs[0].process;
+  process.segments = [segment];
+  assert.deepEqual(
+    decodeAppSnapshot(view).taskPage.task.runs[0].process.segments,
+    [segment],
+  );
+  assert.deepEqual(new Set(processToolKinds), new Set(Object.values(kinds)));
+  for (const [name, kind] of Object.entries(kinds)) {
+    const { process: summary } = withToolSummary({
+      tools: [{ name, state: "running", fileRefs: [] }],
+    });
+    process.segments = summary.segments;
+    const [group] =
+      decodeAppSnapshot(view).taskPage.task.runs[0].process.segments;
+    assert.deepEqual(group.tools, { [kind]: 1 });
+    assert.equal(group.firstTool.kind, kind);
+    assert.equal(group.running.kind, kind);
+  }
+  process.segments = [{ ...segment, tools: { future_tool: 2 } }];
+  assert.throws(() => decodeAppSnapshot(view), /unexpected value for enum/);
 });
 
 test("archived reply time decodes from the Host summary and requires an archived task", () => {
@@ -187,7 +218,7 @@ test("Run manifest carries the Run's own submission time and a bounded folded ex
   }
 });
 
-test("a history page Run must carry its manifest submission time", () => {
+test("a history page Run keeps completed MCP groups and must carry its manifest submission time", () => {
   const view = structuredClone(fixture);
   const older = {
     ...structuredClone(view.taskPage.task.runs[0]),
@@ -209,6 +240,9 @@ test("a history page Run must carry its manifest submission time", () => {
       modelError: null,
     },
   };
+  older.process.segments = [
+    { ...processToolsFixture.segment, runningCount: 0, running: null },
+  ];
   view.taskPage.runManifest.unshift({
     ...structuredClone(view.taskPage.runManifest[0]),
     id: "6",
@@ -222,12 +256,34 @@ test("a history page Run must carry its manifest submission time", () => {
   view.scope.beforeRunId = "7";
   view.taskPage.nextBeforeRunId = "7";
   view.historyPage = { beforeRunId: "7", nextBeforeRunId: null, runs: [older] };
-  assert.equal(
-    decodeAppSnapshot(view).historyPage.runs[0].submittedAtUnixMs,
-    "1700000000000",
+  const decoded = decodeAppSnapshot(view).historyPage.runs[0];
+  assert.equal(decoded.submittedAtUnixMs, "1700000000000");
+  assert.deepEqual(decoded.process.segments, older.process.segments);
+  const corrupt = structuredClone(view);
+  corrupt.historyPage.runs[0].process.segments[0].tools = { future_tool: 2 };
+  assert.throws(
+    () => decodeAppSnapshot(corrupt, view.scope),
+    TaskDetailContractError,
   );
-  view.taskPage.runManifest[0].submittedAtUnixMs = "1700000000009";
-  assert.throws(() => decodeAppSnapshot(view), /history Run manifest mismatch/);
+  const badManifest = structuredClone(view);
+  badManifest.taskPage.runManifest[0].excerpt = "two\nlines";
+  assert.throws(() => decodeAppSnapshot(badManifest), TaskDetailContractError);
+  for (const candidate of [view, corrupt, badManifest]) {
+    candidate.taskPage.runManifest[0].submittedAtUnixMs = "1700000000009";
+    assert.throws(
+      () => decodeAppSnapshot(candidate),
+      (error) =>
+        !(error instanceof TaskDetailContractError) &&
+        /history Run manifest mismatch/.test(error.message),
+    );
+  }
+  corrupt.historyPage.runs[0].id = "5";
+  assert.throws(
+    () => decodeAppSnapshot(corrupt),
+    (error) =>
+      !(error instanceof TaskDetailContractError) &&
+      /missing or unexpected Run page/.test(error.message),
+  );
 });
 
 test("Product consumer scope is closed and bounded", () => {
@@ -278,21 +334,21 @@ test("Product view rejects invalid safety epochs and missing or misassociated hi
   assert.deepEqual(decoded.historyPage.runs, []);
 });
 
-const deliveredOutput = JSON.parse(
+const runOutput = JSON.parse(
   readFileSync(
     new URL(
-      "../frontend/src/contracts/__fixtures__/delivered-output.fixture",
+      "../frontend/src/contracts/__fixtures__/run-output.fixture",
       import.meta.url,
     ),
     "utf8",
   ),
 );
 
-test("delivered Output wire consumes only bounded trusted metadata and rejects path authority", () => {
+test("Output wire consumes only bounded trusted metadata and rejects path authority", () => {
   const value = structuredClone(fixture);
-  value.taskPage.task.runs[0].outputs = [structuredClone(deliveredOutput)];
+  value.taskPage.task.runs[0].outputs = [structuredClone(runOutput)];
   const decoded = decodeAppSnapshot(value).taskPage.task.runs[0].outputs;
-  assert.deepEqual(decoded, [deliveredOutput]);
+  assert.deepEqual(decoded, [runOutput]);
   for (const mutate of [
     (row) => {
       row.id = "0".repeat(32);
@@ -342,13 +398,11 @@ test("delivered Output wire consumes only bounded trusted metadata and rejects p
     assert.throws(() => decodeAppSnapshot(bad));
   }
   const duplicate = structuredClone(value);
-  duplicate.taskPage.task.runs[0].outputs.push(
-    structuredClone(deliveredOutput),
-  );
+  duplicate.taskPage.task.runs[0].outputs.push(structuredClone(runOutput));
   assert.throws(() => decodeAppSnapshot(duplicate));
   const over = structuredClone(value);
-  over.taskPage.task.runs[0].outputs = Array.from({ length: 9 }, (_, i) => ({
-    ...deliveredOutput,
+  over.taskPage.task.runs[0].outputs = Array.from({ length: 70 }, (_, i) => ({
+    ...runOutput,
     id: (i + 1).toString(16).padStart(32, "0"),
   }));
   assert.throws(() => decodeAppSnapshot(over));
@@ -373,7 +427,7 @@ test("an output says where the Host opens it, for a Run and for the conversation
   const task = value.taskPage.task;
   const runId = task.runs[0].id;
   const set = (open) => {
-    const row = structuredClone(deliveredOutput);
+    const row = structuredClone(runOutput);
     delete row.open;
     if (open !== undefined) row.open = open;
     task.runs[0].outputs = [row];
@@ -409,6 +463,55 @@ test("an output says where the Host opens it, for a Run and for the conversation
   }
 });
 
+test("the conversation lists each output once per path, whatever made it", () => {
+  const value = structuredClone(fixture);
+  const task = value.taskPage.task;
+  const runId = task.runs[0].id;
+  const generated = {
+    ...structuredClone(runOutput),
+    id: "02".repeat(16),
+    runId,
+    displayPath: "generated-images/sky.png",
+    kind: "image",
+  };
+  const delivered = { ...structuredClone(runOutput), runId };
+  const list = (...rows) => {
+    const copy = structuredClone(value);
+    copy.taskPage.task.conversationOutputs = rows;
+    return copy;
+  };
+  const decoded = decodeAppSnapshot(list(generated, delivered)).taskPage.task;
+  assert.deepEqual(decoded.conversationOutputs[0], generated);
+  assert.deepEqual(decoded.conversationOutputs[1], delivered);
+  // Media generated before every output was read: no bytes to check.
+  const video = { ...generated, kind: "video", sizeBytes: null };
+  delete video.open;
+  assert.deepEqual(
+    decodeAppSnapshot(list(video)).taskPage.task.conversationOutputs,
+    [video],
+  );
+  const hidden = { ...video, displayPath: "", redacted: true };
+  assert.deepEqual(
+    decodeAppSnapshot(list(hidden, { ...hidden, id: "03".repeat(16) })).taskPage
+      .task.conversationOutputs.length,
+    2,
+  );
+  for (const rows of [
+    // Not the Host's kinds or fields, or not a Run of this Task.
+    [{ ...generated, kind: "audio" }],
+    [{ ...generated, generated: "image" }],
+    [{ ...generated, fileReferenceId: "file-3-1-4-1" }],
+    [{ ...generated, kind: "file", sizeBytes: null }],
+    [{ ...generated, runId: "999" }],
+    [{ ...generated, displayPath: "../sky.png" }],
+    [{ ...hidden, open: "default_app" }],
+    [{ ...hidden, displayPath: "generated-images/sky.png" }],
+    // One path, one entry; one identity, one entry.
+    [generated, { ...generated, displayPath: "generated-images/other.png" }],
+    [generated, { ...delivered, displayPath: generated.displayPath }],
+  ])
+    assert.throws(() => decodeAppSnapshot(list(...rows)), JSON.stringify(rows));
+});
 test("Product bounded Host search shares Native wire and rejects oversized or stale pages", () => {
   const page = JSON.parse(
     readFileSync(

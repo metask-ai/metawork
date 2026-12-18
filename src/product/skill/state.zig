@@ -2,7 +2,7 @@
 //! Executor jobs, Agent Runtime effects, Workspace ownership, and publication
 //! remain outside this module.
 
-const log = @import("metawork_log_contract");
+pub const log = @import("metawork_log_contract");
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
@@ -141,6 +141,157 @@ pub fn importReason(err: anyerror) ImportReason {
         error.ExecutorShuttingDown => .shutting_down,
         error.PersistenceOutcomeUnknown => .outcome_unknown,
         else => .local_storage_failed,
+    };
+}
+
+/// The reason a refused change to an installed Skill, its enablement or its
+/// detail gives the user. Null leaves the error to the caller.
+pub const MutationReason = enum {
+    source_changed,
+    asset_unavailable,
+    state_changed,
+    target_exists,
+    busy,
+    catalog_loading,
+    workspace_changed,
+    workspace_unavailable,
+    capacity_reached,
+    shutting_down,
+    local_storage_failed,
+    detail_unavailable,
+};
+
+pub fn mutationReason(err: anyerror) ?MutationReason {
+    return switch (err) {
+        error.InvalidAsset,
+        error.InvalidDefinition,
+        error.SkillDefinitionMissing,
+        error.SourceUnavailable,
+        error.ArchiveCorrupt,
+        error.InvalidSkillId,
+        => .source_changed,
+        error.AssetNotFound, error.SkillNotFound => .asset_unavailable,
+        error.TransactionAlreadyActive,
+        error.TransactionMissing,
+        error.InvalidTransaction,
+        error.RevisionMismatch,
+        error.StaleCatalog,
+        error.CatalogUnavailable,
+        => .state_changed,
+        error.TargetAlreadyExists, error.DuplicateTarget => .target_exists,
+        error.TaskBusy => .busy,
+        error.CatalogLoading => .catalog_loading,
+        error.WorkspaceEpochMismatch => .workspace_changed,
+        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => .workspace_unavailable,
+        error.ProjectionCapacity,
+        error.QueueFull,
+        error.WorkspaceCapacity,
+        error.RevisionExhausted,
+        error.StoreTooLarge,
+        error.StoreEncodeFailed,
+        => .capacity_reached,
+        error.ExecutorShuttingDown => .shutting_down,
+        error.PersistenceFailed,
+        error.PersistenceOutcomeUnknown,
+        error.WriteFailed,
+        error.FileTransactionFailed,
+        error.CandidateUnavailable,
+        error.TargetUnavailable,
+        error.RootUnavailable,
+        error.RecoveryUnavailable,
+        => .local_storage_failed,
+        else => null,
+    };
+}
+
+/// A Skill detail always answers; an error no other reason names is
+/// detail_unavailable.
+pub fn detailReason(err: anyerror) MutationReason {
+    return mutationReason(err) orelse .detail_unavailable;
+}
+
+/// Whether a refused change may still have written files or inventory, so
+/// observers must look again.
+pub fn mutationMayHaveCommitted(err: anyerror) bool {
+    return switch (err) {
+        error.PersistenceFailed,
+        error.PersistenceOutcomeUnknown,
+        error.FileTransactionFailed,
+        error.CandidateUnavailable,
+        error.TargetUnavailable,
+        => true,
+        else => false,
+    };
+}
+
+/// The Skill operations whose refusal reaches the user, as the log names them.
+pub const Operation = enum {
+    prepare_import,
+    retarget_import,
+    install,
+    reimport,
+    @"export",
+    detail,
+    uninstall,
+    uninstall_external,
+    retry,
+    set_enabled,
+    catalog_query,
+};
+
+/// Whether an import, install or export the user sees refused with this
+/// reason failed, rather than answering the request. `gated` says the store
+/// was already unusable before the request: that was recorded when it
+/// became so.
+pub fn importFailed(reason: ImportReason, err: anyerror, gated: bool) bool {
+    return switch (reason) {
+        // The package itself, the user's choices, or state that moved on.
+        .definition_missing,
+        .multiple_definitions,
+        .invalid_layout,
+        .invalid_definition,
+        .invalid_path,
+        .unsupported_entry,
+        .archive_corrupt,
+        .too_large,
+        .source_changed,
+        .target_changed,
+        .invalid_preview,
+        .invalid_scope,
+        .asset_unavailable,
+        .state_changed,
+        .busy,
+        .catalog_loading,
+        .workspace_changed,
+        .workspace_unavailable,
+        .shutting_down,
+        => false,
+        // The user's own source could not be opened or read.
+        .source_unavailable => true,
+        .capacity_reached => err == error.OutOfMemory,
+        // A destination that already holds the file is the user's choice.
+        .local_storage_failed => err != error.TargetAlreadyExists and !(gated and err == error.PersistenceFailed),
+        .outcome_unknown => true,
+    };
+}
+
+/// The same judgement for a change to an installed Skill, its enablement,
+/// or its detail.
+pub fn mutationFailed(reason: MutationReason, err: anyerror, gated: bool) bool {
+    return switch (reason) {
+        .source_changed,
+        .asset_unavailable,
+        .state_changed,
+        .target_exists,
+        .busy,
+        .catalog_loading,
+        .workspace_changed,
+        .workspace_unavailable,
+        .shutting_down,
+        => false,
+        .capacity_reached => err == error.OutOfMemory or err == error.StoreEncodeFailed,
+        .local_storage_failed => !(gated and (err == error.PersistenceFailed or err == error.RecoveryUnavailable)),
+        .detail_unavailable => true,
     };
 }
 
@@ -295,6 +446,9 @@ pub const InitError = management.Error || enablement.Error;
 
 pub const State = struct {
     log_sink: ?log.Sink = null,
+    /// Whether the current built-in root has been logged as unavailable; a
+    /// new root is logged again.
+    builtin_unavailable_noted: bool = false,
     inventory: ?management.Inventory,
     transactions: ?management.Transactions,
     management_health: ManagementHealth,
@@ -319,6 +473,17 @@ pub const State = struct {
         }
         log.storageHealthChanged(self.log_sink, .skills, self.management_health, health, log.storageFailureOrigin(cause));
         self.management_health = health;
+    }
+
+    /// Logs, once per built-in root, a catalog query that had to leave it out.
+    pub fn noteBuiltinRoot(self: *State, check: sources.RootCheck) void {
+        const failure = switch (check) {
+            .blocked => |reason| reason,
+            else => return,
+        };
+        if (self.builtin_unavailable_noted) return;
+        self.builtin_unavailable_noted = true;
+        if (self.log_sink) |sink| sink.record(.warn, .@"skill.builtin_unavailable", .{ .reason = failure, .origin = log.Origin.environment });
     }
 
     pub fn setEnablementHealth(self: *State, health: EnablementHealth, err: ?anyerror) void {
@@ -544,6 +709,91 @@ test "undecodable persisted Skill records are abandoned without recovery" {
     try std.testing.expectEqual(@as(usize, 0), restored_enablement.items().len);
 }
 
+test "a built-in root left out of a query is logged once until the root changes" {
+    const Fixture = struct {
+        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
+    };
+    var records: log.testing.Records = .{ .only = .@"skill.builtin_unavailable" };
+    var value = try State.init(std.testing.io, std.testing.allocator, .{ .log_sink = records.sink() }, .{
+        .max_assets = 4,
+        .max_policy_key_bytes = 64,
+    });
+    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+    value.noteBuiltinRoot(.checked);
+    value.noteBuiltinRoot(.disabled);
+    try std.testing.expectEqual(0, records.count);
+    value.noteBuiltinRoot(.{ .blocked = .unreadable });
+    value.noteBuiltinRoot(.{ .blocked = .changed });
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"skill.builtin_unavailable", .warn, .{ .reason = "unreadable", .origin = "environment" });
+    // The Skill runtime clears this when the built-in root changes.
+    value.builtin_unavailable_noted = false;
+    value.noteBuiltinRoot(.{ .blocked = .unsupported_entry });
+    try std.testing.expectEqual(2, records.count);
+}
+
+test "an enablement store 0.3.8 wrote is read as it is, with office enabled by default" {
+    const Fixture = struct {
+        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
+    };
+    var storage = std.testing.tmpDir(.{});
+    defer storage.cleanup();
+    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+    // The user turned off docx and review; one Workspace turned review back
+    // on and pptx off.
+    const written = "{\"schema\":1,\"last_revision\":5,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"docx\",\"review\"]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":5,\"enabled_override_skill_policy_keys\":[\"review\"],\"disabled_override_skill_policy_keys\":[\"pptx\"]}]}";
+    try file_store.commit(written);
+    var records: log.testing.Records = .{};
+    var value = try State.init(std.testing.io, std.testing.allocator, .{
+        .log_sink = records.sink(),
+        .enablement = .{ .file_store = &file_store, .restored_bytes = written },
+    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
+    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+    try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
+    try std.testing.expectEqual(0, records.count);
+    const store = &value.enablement_store;
+    const workspace: enablement.WorkspaceIdentity = .{ .workspace_id = 7, .workspace_epoch = 1 };
+    const other: enablement.WorkspaceIdentity = .{ .workspace_id = 8, .workspace_epoch = 1 };
+    try std.testing.expect(!store.isUserEnabled("review"));
+    try std.testing.expectEqual(enablement.OverrideState.enabled, store.workspaceOverride(workspace, "review"));
+    try std.testing.expectEqual(@as(u64, 5), store.revision(workspace));
+    for ([_]enablement.WorkspaceIdentity{ workspace, other }) |identity|
+        try std.testing.expect(store.isEnabled(identity, "office"));
+    try std.testing.expect(store.isUserEnabled("office"));
+    const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings(written, bytes);
+}
+
+test "an enablement store in schema 2 is abandoned without blocking startup" {
+    const Fixture = struct {
+        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
+    };
+    var storage = std.testing.tmpDir(.{});
+    defer storage.cleanup();
+    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+    // Development builds of main wrote schema 2 for a day.
+    const development = "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"office\",\"review\"]},\"workspaces\":[]}";
+    try file_store.commit(development);
+    var records: log.testing.Records = .{ .only = .@"storage.quarantined" };
+    var value = try State.init(std.testing.io, std.testing.allocator, .{
+        .log_sink = records.sink(),
+        .enablement = .{ .file_store = &file_store, .restored_bytes = development },
+    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
+    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = "enablement", .origin = "unknown" });
+    try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
+    try std.testing.expect(value.enablement_store.isUserEnabled("office"));
+    try std.testing.expect(value.enablement_store.isUserEnabled("review"));
+    const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings(
+        "{\"schema\":1,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[]}",
+        bytes,
+    );
+}
+
 test "failed abandoned management replacement remains corrupt" {
     const Fixture = struct {
         fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
@@ -628,4 +878,39 @@ test "catalog slot keeps product availability separate from release effect" {
         catalog.CatalogAvailability.ready,
         committed.availability(true),
     );
+}
+
+test "a refused change to an installed Skill answers the reasons the Bridge always answered" {
+    const cases = .{
+        .{ error.ArchiveCorrupt, "source_changed" },
+        .{ error.SkillNotFound, "asset_unavailable" },
+        .{ error.StaleCatalog, "state_changed" },
+        .{ error.DuplicateTarget, "target_exists" },
+        .{ error.TaskBusy, "busy" },
+        .{ error.CatalogLoading, "catalog_loading" },
+        .{ error.WorkspaceEpochMismatch, "workspace_changed" },
+        .{ error.WorkspaceIdentityUntrusted, "workspace_unavailable" },
+        .{ error.StoreEncodeFailed, "capacity_reached" },
+        .{ error.ExecutorShuttingDown, "shutting_down" },
+        .{ error.RecoveryUnavailable, "local_storage_failed" },
+    };
+    inline for (cases) |case| try std.testing.expectEqualStrings(case[1], @tagName(mutationReason(case[0]).?));
+    try std.testing.expectEqual(@as(?MutationReason, null), mutationReason(error.OutOfMemory));
+    try std.testing.expectEqualStrings("detail_unavailable", @tagName(detailReason(error.OutOfMemory)));
+    try std.testing.expect(mutationMayHaveCommitted(error.CandidateUnavailable));
+    try std.testing.expect(!mutationMayHaveCommitted(error.RootUnavailable));
+}
+
+test "a refusal that answers the request is not a failure, and a store already unusable is not one again" {
+    try std.testing.expect(!importFailed(.archive_corrupt, error.ArchiveCorrupt, false));
+    try std.testing.expect(importFailed(.source_unavailable, error.SourceUnavailable, false));
+    try std.testing.expect(!importFailed(.local_storage_failed, error.TargetAlreadyExists, false));
+    try std.testing.expect(importFailed(.local_storage_failed, error.PersistenceFailed, false));
+    try std.testing.expect(!importFailed(.local_storage_failed, error.PersistenceFailed, true));
+    try std.testing.expect(!importFailed(.capacity_reached, error.QueueFull, false));
+    try std.testing.expect(importFailed(.capacity_reached, error.OutOfMemory, false));
+    try std.testing.expect(!mutationFailed(.target_exists, error.TargetAlreadyExists, false));
+    try std.testing.expect(mutationFailed(.local_storage_failed, error.FileTransactionFailed, true));
+    try std.testing.expect(!mutationFailed(.local_storage_failed, error.RecoveryUnavailable, true));
+    try std.testing.expect(mutationFailed(.detail_unavailable, error.OutOfMemory, false));
 }

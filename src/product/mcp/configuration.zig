@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 const mcp_http_protocol = @import("agent_mcp_http_protocol");
 const grant_schedule = @import("grant_schedule.zig");
 
-pub const schema_version: u8 = 3;
+pub const schema_version: u8 = 4;
 pub const transaction_schema_version: u8 = 1;
 pub const file_name = "registry.json";
 pub const transaction_file_name = "transaction.json";
@@ -105,8 +105,6 @@ pub const installation_active_budget_ms = 300_000;
 
 pub const InstallationPhase = enum {
     preparing,
-    acquiring_credentials,
-    needs_authorization,
     needs_credentials,
     needs_oauth,
     connecting,
@@ -118,10 +116,8 @@ pub const InstallationPhase = enum {
         if (!self.active()) return false;
         if (next == .failed or next == .cancelled or next == self) return true;
         return switch (self) {
-            .preparing => next == .needs_authorization or next == .acquiring_credentials or next == .needs_credentials or next == .needs_oauth or next == .connecting,
-            .needs_authorization => next == .preparing,
-            .acquiring_credentials => next == .preparing or next == .needs_credentials or next == .needs_oauth or next == .connecting,
-            .needs_credentials => next == .preparing or next == .needs_oauth or next == .connecting,
+            .preparing => next == .needs_credentials or next == .needs_oauth or next == .connecting,
+            .needs_credentials => next == .needs_oauth or next == .connecting,
             .needs_oauth => next == .connecting,
             .connecting => next == .ready or next == .no_tools,
             else => false,
@@ -134,40 +130,40 @@ pub const InstallationPhase = enum {
         };
     }
 };
-pub const InstallationCredentialWire = struct {
+/// The fixed text an installation puts before a header value the user
+/// enters on its card, such as `Bearer `. Public; never part of a secret.
+pub const InstallationPrefixWire = struct {
     name: []const u8,
-    manual: bool,
-    credential_ref: ?[]const u8 = null,
+    prefix: []const u8,
 };
-pub const InstallationFailure = enum { invalid_request, credential_request_failed, credential_request_interrupted, configuration_changed, connection_failed, authorization_failed, storage_failed, timeout };
+pub const max_installation_prefix_bytes = 256;
+pub const InstallationFailure = enum { invalid_request, configuration_changed, connection_failed, authorization_failed, storage_failed, timeout };
 pub const InstallationWire = struct {
     task_id: u64,
     run_id: u64,
-    /// Holds the id of the Run that submitted the installation, not a message
-    /// id; renaming it would change the persisted registry format.
-    source_message_id: u64,
     revision: u64,
-    source_origin: []const u8,
-    request_refs: []const []const u8,
-    credentials: []const InstallationCredentialWire = &.{},
     phase: InstallationPhase,
     failure: ?InstallationFailure = null,
+    header_prefixes: []const InstallationPrefixWire = &.{},
     initial_grant_pending: bool = true,
     initial_grant_completed: bool = false,
-    cross_origin_authorized: bool = false,
     active_elapsed_ms: u32 = 0,
     stop_pending: bool = false,
+};
+/// A static secret value an installation request carried, for the named
+/// environment variable or header slot of the server it saves.
+pub const InstallationSecret = struct {
+    name: []const u8,
+    value: []const u8,
 };
 pub const InstallationStart = struct {
     task_id: u64,
     run_id: u64,
-    /// The submitting Run id, stored under the persisted field name; see `InstallationWire`.
-    source_message_id: u64,
-    source_origin: []const u8,
     phase: InstallationPhase = .preparing,
-    request: []const u8,
     existing_server_id: ?[]const u8 = null,
-    credentials: []const InstallationCredentialWire = &.{},
+    header_prefixes: []const InstallationPrefixWire = &.{},
+    /// Values saved in the server's own slots in the same transaction.
+    secrets: []const InstallationSecret = &.{},
 };
 pub const InstallationConnection = union(enum) {
     http: CreateHttpServerInput,
@@ -180,7 +176,6 @@ pub const InstallationUpdate = struct {
     phase: InstallationPhase,
     failure: ?InstallationFailure = null,
     active_elapsed_ms: u32,
-    cross_origin_authorized: bool = false,
     /// Supplied only from a validated current catalog by Product Runtime.
     initial_tools: ?[]const []const u8 = null,
 };
@@ -315,6 +310,12 @@ pub const EndpointPartInput = struct {
 pub fn endpointDisplay(transport: TransportWire) []const u8 {
     if (transport.sensitive_endpoint) |endpoint| return endpoint.origin;
     return transport.url orelse "";
+}
+
+/// An HTTP server's origin, never its path or query; null when it has none.
+pub fn transportOrigin(transport: TransportWire, max_bytes: usize) ?[]const u8 {
+    if (transport.sensitive_endpoint) |endpoint| return endpoint.origin;
+    return endpointOrigin(transport.url orelse return null, max_bytes);
 }
 
 pub fn endpointOrigin(value: []const u8, max_bytes: usize) ?[]const u8 {
@@ -558,6 +559,24 @@ pub const MutationCommit = enum {
     blocked,
 };
 
+/// Where a configuration change that was not saved stopped, for the one
+/// record of the operation that asked for it. The store and credential
+/// effects say only whether the environment refused, so `err` is the error
+/// of a step that returned one.
+pub const CommitFailure = struct {
+    stage: enum { encode, credential_probe, journal, credential, registry },
+    err: ?anyerror = null,
+    origin: log.Origin,
+
+    fn note(out: ?*?CommitFailure, value: CommitFailure) void {
+        if (out) |failure| failure.* = value;
+    }
+
+    fn effectOrigin(effect: PersistenceEffect) log.Origin {
+        return if (effect == .environment_failed) .environment else .unknown;
+    }
+};
+
 /// Serial owner for the single durable MCP credential transaction. The plan
 /// owns the registry bytes; callers retain candidate secret storage, which is
 /// securely zeroed on every return path.
@@ -570,6 +589,8 @@ pub const TransactionCoordinator = struct {
         self.health = health;
     }
 
+    /// `failure`, when given, learns where a change that was not saved
+    /// stopped. A store already blocked is not a new failure.
     pub fn commit(
         self: *TransactionCoordinator,
         allocator: std.mem.Allocator,
@@ -578,6 +599,7 @@ pub const TransactionCoordinator = struct {
         plan: *const MutationPlan,
         candidates: []CandidateCredential,
         limits: Limits,
+        failure: ?*?CommitFailure,
     ) (Error || std.mem.Allocator.Error)!MutationCommit {
         defer for (candidates) |candidate| std.crypto.secureZero(u8, candidate.secret);
         if (self.health != .ready) return .blocked;
@@ -600,33 +622,52 @@ pub const TransactionCoordinator = struct {
 
         for (plan.transaction.candidate_locators) |locator| switch (credentials.probe(locator)) {
             .missing => {},
-            .present, .unavailable => return .not_saved,
+            // A fresh locator that already holds a secret is MetaWork's own.
+            .present => {
+                CommitFailure.note(failure, .{ .stage = .credential_probe, .origin = .internal });
+                return .not_saved;
+            },
+            .unavailable => {
+                CommitFailure.note(failure, .{ .stage = .credential_probe, .origin = .environment });
+                return .not_saved;
+            },
         };
 
-        switch (persistence.commitJournal(journal_bytes)) {
+        const journal = persistence.commitJournal(journal_bytes);
+        switch (journal) {
             .committed => {},
-            .failed, .environment_failed => return .not_saved,
+            .failed, .environment_failed => {
+                CommitFailure.note(failure, .{ .stage = .journal, .origin = CommitFailure.effectOrigin(journal) });
+                return .not_saved;
+            },
             .outcome_unknown => {
+                CommitFailure.note(failure, .{ .stage = .journal, .origin = .unknown });
                 self.setHealth(.outcome_unknown, .unknown);
                 return .not_saved_recovery_required;
             },
         }
         for (plan.transaction.candidate_locators) |locator| {
             const candidate = candidateForLocator(candidates, locator) orelse unreachable;
-            if (!credentials.create(locator, candidate.secret))
+            if (!credentials.create(locator, candidate.secret)) {
+                CommitFailure.note(failure, .{ .stage = .credential, .origin = .unknown });
                 return self.recoverBase(
                     persistence,
                     credentials,
                     plan.transaction.candidate_locators,
                 );
+            }
         }
-        switch (persistence.commitRegistry(registry_bytes)) {
+        const registry = persistence.commitRegistry(registry_bytes);
+        switch (registry) {
             .committed => {},
-            .failed, .environment_failed => return self.recoverBase(
-                persistence,
-                credentials,
-                plan.transaction.candidate_locators,
-            ),
+            .failed, .environment_failed => {
+                CommitFailure.note(failure, .{ .stage = .registry, .origin = CommitFailure.effectOrigin(registry) });
+                return self.recoverBase(
+                    persistence,
+                    credentials,
+                    plan.transaction.candidate_locators,
+                );
+            },
             .outcome_unknown => {
                 self.setHealth(.outcome_unknown, .unknown);
                 return .registry_outcome_unknown;
@@ -1813,11 +1854,11 @@ pub const ManagementPort = struct {
         });
     }
 
-    /// Prepare one disabled durable target before any credential fetch or spawn.
-    /// Request bytes are encrypted in bounded system-store chunks, never metadata.
+    /// Prepare one disabled durable target before any spawn or connection,
+    /// with the static values the request carried in the server's own slots.
     pub fn prepareInstallationStart(self: *ManagementPort, expected_generation: u64, connection: InstallationConnection, input: InstallationStart) std.mem.Allocator.Error!MutationPreparation {
-        if (!self.mutationReady(expected_generation) or input.request.len == 0 or input.request.len > 32 * 1024 or
-            input.task_id == 0 or input.run_id == 0 or input.source_message_id == 0 or !input.phase.active()) return .rejected;
+        if (!self.mutationReady(expected_generation) or
+            input.task_id == 0 or input.run_id == 0 or !input.phase.active()) return .rejected;
         var preparation = switch (connection) {
             .http => |value| if (input.existing_server_id) |id| try self.prepareUpdateHttpConnection(expected_generation, .{
                 .server_id = id,
@@ -1886,47 +1927,44 @@ pub const ManagementPort = struct {
         defer self.allocator.free(target.servers);
         const index = if (input.existing_server_id) |id| findServerIndex(target.servers, id) orelse return .rejected else target.servers.len - 1;
         const server = &target.servers[index];
+        // A repair takes over a settled installation from any Task; the
+        // permission decision of the call that asked for it authorizes it.
         if (server.installation) |old| {
-            if (old.task_id != input.task_id or old.phase.active()) return .rejected;
+            if (old.phase.active() or old.phase == .ready) return .rejected;
         } else if (input.existing_server_id != null) return .rejected;
         const old = server.installation;
         // An explicit retry of an empty initial discovery can grant its first
         // tools. A still-nonempty allowlist keeps its existing ceiling.
         const completed = if (old) |value| value.initial_grant_completed and !(value.phase == .no_tools and server.tools.len == 0) else false;
-        const chunk_bytes = self.limits.max_credential_secret_bytes;
-        if (chunk_bytes == 0) return .rejected;
-        const chunk_count = std.math.divCeil(usize, input.request.len, chunk_bytes) catch return .rejected;
-        if (chunk_count > self.limits.max_credential_locators) return .rejected;
-        const storage = try self.allocator.alloc([35]u8, chunk_count);
-        defer self.allocator.free(storage);
-        const refs = try self.allocator.alloc([]const u8, chunk_count);
-        defer self.allocator.free(refs);
         server.enabled = false;
         server.installation = .{
             .task_id = input.task_id,
             .run_id = input.run_id,
-            .source_message_id = input.source_message_id,
             .revision = if (old) |value| value.revision + 1 else 1,
-            .source_origin = input.source_origin,
-            .request_refs = &.{},
-            .credentials = input.credentials,
+            .header_prefixes = input.header_prefixes,
             .phase = input.phase,
             .initial_grant_pending = !completed,
             .initial_grant_completed = completed,
         };
-        for (refs, 0..) |*reference, i| {
-            server.installation.?.request_refs = refs[0..i];
-            reference.* = self.freshCredentialLocator(target, &storage[i]) orelse return .rejected;
-        }
-        server.installation.?.request_refs = refs;
+        const stdio = std.mem.eql(u8, server.transport.kind, "stdio");
+        const slots = try self.allocator.dupe(SecretSlotWire, if (stdio) server.transport.environment else server.transport.headers);
+        defer self.allocator.free(slots);
+        if (stdio) server.transport.environment = slots else server.transport.headers = slots;
+        const storage = try self.allocator.alloc([35]u8, input.secrets.len);
+        defer self.allocator.free(storage);
         var sources: std.array_list.Managed(SecretCandidateSource) = .init(self.allocator);
         defer sources.deinit();
         if (preparation == .prepared) for (preparation.prepared.candidates) |candidate| {
             try sources.append(.{ .locator = candidate.locator, .secret = candidate.secret });
         };
-        for (refs, 0..) |locator, i| {
-            const start = i * chunk_bytes;
-            try sources.append(.{ .locator = locator, .secret = input.request[start..@min(input.request.len, start + chunk_bytes)] });
+        for (input.secrets, 0..) |secret, i| {
+            if (secret.value.len == 0 or secret.value.len > self.limits.max_credential_secret_bytes) return .rejected;
+            if (!stdio and !validHttpHeaderCredential(secret.value)) return .rejected;
+            const slot_index = findSecretSlot(slots, secret.name) orelse return .rejected;
+            const locator = self.freshCredentialLocator(target, &storage[i]) orelse return .rejected;
+            for (sources.items) |source| if (std.mem.eql(u8, source.locator, locator)) return .rejected;
+            slots[slot_index].credential_ref = locator;
+            try sources.append(.{ .locator = locator, .secret = secret.value });
         }
         return self.prepareTargetWithSecrets(target, sources.items);
     }
@@ -1959,7 +1997,6 @@ pub const ManagementPort = struct {
         const index = findServerIndex(base.servers, input.server_id) orelse return .rejected;
         const old = base.servers[index].installation orelse return .rejected;
         if (old.revision != input.expected_revision or !old.phase.allows(input.phase) or input.active_elapsed_ms < old.active_elapsed_ms or input.active_elapsed_ms > installation_active_budget_ms) return .rejected;
-        if (input.cross_origin_authorized and (old.phase != .needs_authorization or input.phase != .preparing)) return .rejected;
         if (input.phase == .ready and input.initial_tools == null and (!old.initial_grant_completed or base.servers[index].tools.len == 0)) return .rejected;
         if (input.phase == .no_tools and old.initial_grant_pending and input.initial_tools == null) return .rejected;
         if (input.initial_tools != null and input.phase != .connecting and input.phase != .no_tools) return .rejected;
@@ -1971,7 +2008,6 @@ pub const ManagementPort = struct {
         operation.failure = input.failure;
         operation.revision += 1;
         operation.active_elapsed_ms = input.active_elapsed_ms;
-        operation.cross_origin_authorized = old.cross_origin_authorized or input.cross_origin_authorized;
         if (!input.phase.active()) operation.initial_grant_pending = false;
         if (input.initial_tools) |tools| {
             if (!old.initial_grant_pending or old.initial_grant_completed or (input.phase == .ready and tools.len == 0) or (input.phase == .no_tools and tools.len != 0)) return .rejected;
@@ -1983,29 +2019,43 @@ pub const ManagementPort = struct {
         return self.prepareTarget(expected_generation, .{ .schema_version = schema_version, .generation = expected_generation + 1, .oauth_operation = base.oauth_operation, .servers = servers });
     }
 
-    pub fn prepareCaptureInstallationCredential(self: *ManagementPort, expected_generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) std.mem.Allocator.Error!MutationPreparation {
+    /// Saves a value the user typed on an installation's card into the
+    /// server's own empty static slot `name`. A header's value is trimmed of
+    /// outer spaces and tabs and follows the prefix the request gave it.
+    pub fn prepareCaptureInstallationCredential(self: *ManagementPort, expected_generation: u64, server_id: []const u8, name: []const u8, secret: []u8) std.mem.Allocator.Error!MutationPreparation {
         defer std.crypto.secureZero(u8, secret);
-        if (!self.mutationReady(expected_generation) or secret.len == 0 or secret.len > self.limits.max_credential_secret_bytes) return .rejected;
+        if (!self.mutationReady(expected_generation) or secret.len == 0) return .rejected;
         const base = if (self.desired) |value| value.value else return .rejected;
         const index = findServerIndex(base.servers, server_id) orelse return .rejected;
-        const operation = base.servers[index].installation orelse return .rejected;
-        if (!operation.phase.active() or operation.phase == .needs_authorization or operation.phase == .connecting) return .rejected;
-        const slot_index = for (operation.credentials, 0..) |slot, i| {
-            if (std.mem.eql(u8, slot.name, name) and slot.manual == manual) break i;
-        } else return .rejected;
+        const existing = base.servers[index];
+        const operation = existing.installation orelse return .rejected;
+        if (operation.phase != .preparing and operation.phase != .needs_credentials) return .rejected;
+        if (!std.mem.eql(u8, existing.auth.kind, "static")) return .rejected;
+        const stdio = std.mem.eql(u8, existing.transport.kind, "stdio");
+        const slots = try self.allocator.dupe(SecretSlotWire, if (stdio) existing.transport.environment else existing.transport.headers);
+        defer self.allocator.free(slots);
+        const slot_index = findSecretSlot(slots, name) orelse return .rejected;
+        if (slots[slot_index].credential_ref != null) return .rejected;
+        const part = if (stdio) secret else std.mem.trim(u8, secret, " \t");
+        const prefix = if (stdio) "" else installationHeaderPrefix(operation, slots[slot_index].name);
+        if (part.len == 0 or prefix.len + part.len > self.limits.max_credential_secret_bytes) return .rejected;
+        const value = try std.mem.concat(self.allocator, u8, &.{ prefix, part });
+        defer {
+            std.crypto.secureZero(u8, value);
+            self.allocator.free(value);
+        }
+        if (!stdio and !validHttpHeaderCredential(value)) return .rejected;
         const servers = try self.allocator.dupe(ServerWire, base.servers);
         defer self.allocator.free(servers);
-        const slots = try self.allocator.dupe(InstallationCredentialWire, operation.credentials);
-        defer self.allocator.free(slots);
         var target = base;
         target.generation += 1;
         target.servers = servers;
         var storage: [35]u8 = undefined;
         const locator = self.freshCredentialLocator(target, &storage) orelse return .rejected;
         slots[slot_index].credential_ref = locator;
-        servers[index].installation.?.credentials = slots;
+        if (stdio) servers[index].transport.environment = slots else servers[index].transport.headers = slots;
         servers[index].installation.?.revision += 1;
-        return self.prepareTargetWithSecrets(target, &.{.{ .locator = locator, .secret = secret }});
+        return self.prepareTargetWithSecrets(target, &.{.{ .locator = locator, .secret = value }});
     }
 
     /// Persist Stop even while an uninterruptible Core apply is in flight.
@@ -3017,9 +3067,12 @@ pub const ManagementPort = struct {
         });
     }
 
+    /// `failure`, when given, learns where a change that was not saved
+    /// stopped.
     pub fn commitPreparedMutation(
         self: *ManagementPort,
         mutation: *PreparedMutation,
+        failure: ?*?CommitFailure,
     ) std.mem.Allocator.Error!ManagementOutcome {
         if (!self.mutationReady(mutation.plan.transaction.base_generation))
             return .rejected;
@@ -3030,9 +3083,13 @@ pub const ManagementPort = struct {
             &mutation.plan,
             mutation.candidates,
             self.limits,
+            failure,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return .rejected,
+            else => {
+                CommitFailure.note(failure, .{ .stage = .encode, .err = err, .origin = .internal });
+                return .rejected;
+            },
         };
         return switch (commit) {
             .saved => saved: {
@@ -3325,6 +3382,12 @@ fn oauthAuth(client: OauthClientPlan) AuthWire {
         .consent = null,
         .grant = null,
     } };
+}
+
+/// The prefix an installation gave header `name`, or "".
+pub fn installationHeaderPrefix(operation: InstallationWire, name: []const u8) []const u8 {
+    for (operation.header_prefixes) |entry| if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry.prefix;
+    return "";
 }
 
 fn findSecretSlot(slots: []const SecretSlotWire, name: []const u8) ?usize {
@@ -3849,7 +3912,7 @@ fn authenticationFingerprint(server: ServerWire) DescriptorFingerprint {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashField(&hash, "metawork.mcp.authentication-absence/v1");
     hashField(&hash, server.auth.kind);
-    hashInteger(&hash, credentialReferenceCount(server) - if (server.installation) |operation| installationCredentialRefCount(operation) else @as(usize, 0));
+    hashInteger(&hash, credentialReferenceCount(server));
     if (server.transport.sensitive_endpoint) |endpoint|
         for (endpoint.credential_refs) |locator| hashField(&hash, locator);
     for (server.transport.arguments) |argument| {
@@ -4066,12 +4129,6 @@ fn pruneUnusedCredentials(
 }
 
 fn serverReferencesCredential(server: ServerWire, locator: []const u8) bool {
-    if (server.installation) |operation| for (operation.request_refs) |reference| {
-        if (std.mem.eql(u8, reference, locator)) return true;
-    };
-    if (server.installation) |operation| for (operation.credentials) |slot| {
-        if (slot.credential_ref) |reference| if (std.mem.eql(u8, reference, locator)) return true;
-    };
     if (server.transport.sensitive_endpoint) |endpoint|
         for (endpoint.credential_refs) |candidate|
             if (std.mem.eql(u8, candidate, locator)) return true;
@@ -4109,9 +4166,6 @@ fn resolveServerCredentials(
     credentials: *std.ArrayList(ResolvedCredential),
 ) ResolveError!bool {
     var ready = true;
-    if (server.installation) |operation| for (operation.credentials) |slot| if (slot.credential_ref) |locator| {
-        ready = (try resolveCredential(allocator, locator, resolver, limits, credentials)) and ready;
-    };
     for (oauthPrivateResources(server)) |resource| if (resource) |endpoint|
         for (endpoint.credential_refs) |locator| {
             ready = (try resolveCredential(allocator, locator, resolver, limits, credentials)) and ready;
@@ -4331,10 +4385,158 @@ pub fn decode(
 ) (Error || std.mem.Allocator.Error)!std.json.Parsed(RegistryWire) {
     return switch (try registrySourceSchemaVersion(allocator, input)) {
         schema_version => decodeCurrent(allocator, input, limits),
+        3 => migrateSchemaThree(allocator, input, limits, null),
         2 => migrateSchemaTwo(allocator, input, limits),
         1 => migrateLegacyRegistry(allocator, input, limits),
         else => error.RegistryCorrupt,
     };
+}
+
+// Transition: schema 3 -> 4 (docs/transition-compatibility.md, "MCP 配置
+// schema 3 迁移"). Schema 3 kept each Agent installation's request, the
+// origin it came from and intermediate credential slots; schema 4 keeps none
+// of them. The migration drops every installation record and keeps every
+// server as it was. The credentials only those records referenced are
+// retired by `planSchemaThreeRetirement`.
+const InstallationPhaseV3 = enum { preparing, acquiring_credentials, needs_authorization, needs_credentials, needs_oauth, connecting, ready, no_tools, failed, cancelled };
+const InstallationFailureV3 = enum { invalid_request, credential_request_failed, credential_request_interrupted, configuration_changed, connection_failed, authorization_failed, storage_failed, timeout };
+const InstallationCredentialWireV3 = struct {
+    name: []const u8,
+    manual: bool,
+    credential_ref: ?[]const u8 = null,
+};
+const InstallationWireV3 = struct {
+    task_id: u64,
+    run_id: u64,
+    source_message_id: u64,
+    revision: u64,
+    source_origin: []const u8,
+    request_refs: []const []const u8,
+    credentials: []const InstallationCredentialWireV3 = &.{},
+    phase: InstallationPhaseV3,
+    failure: ?InstallationFailureV3 = null,
+    initial_grant_pending: bool = true,
+    initial_grant_completed: bool = false,
+    cross_origin_authorized: bool = false,
+    active_elapsed_ms: u32 = 0,
+    stop_pending: bool = false,
+};
+const ServerWireV3 = struct {
+    id: []const u8,
+    namespace: []const u8,
+    display_name: []const u8,
+    enabled: bool,
+    negotiation: []const u8,
+    timeout_ms: u32,
+    transport: TransportWire,
+    auth: AuthWire,
+    connection_approval: ?ConnectionApprovalWire,
+    tools: []const []const u8,
+    installation: ?InstallationWireV3 = null,
+};
+const RegistryWireV3 = struct {
+    schema_version: u8,
+    generation: u64,
+    oauth_operation: ?OauthOperationWire,
+    servers: []ServerWireV3,
+};
+
+/// The credentials only schema 3's installation records referenced: the
+/// request copies and intermediate slots. Owned by `arena`.
+pub fn schemaThreeRetiredLocators(arena: std.mem.Allocator, input: []const u8, limits: Limits) (Error || std.mem.Allocator.Error)![]const []const u8 {
+    var retired: std.ArrayList([]const u8) = .empty;
+    _ = try migrateSchemaThree(arena, input, limits, &retired);
+    return retired.items;
+}
+
+fn migrateSchemaThree(allocator: std.mem.Allocator, input: []const u8, limits: Limits, retired: ?*std.ArrayList([]const u8)) (Error || std.mem.Allocator.Error)!std.json.Parsed(RegistryWire) {
+    var legacy = std.json.parseFromSlice(RegistryWireV3, allocator, input, .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.RegistryCorrupt,
+    };
+    defer legacy.deinit();
+    if (legacy.value.schema_version != 3) return error.RegistryCorrupt;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const servers = try arena.allocator().alloc(ServerWire, legacy.value.servers.len);
+    for (legacy.value.servers, servers) |old, *server| {
+        server.* = .{
+            .id = old.id,
+            .namespace = old.namespace,
+            .display_name = old.display_name,
+            .enabled = old.enabled,
+            .negotiation = old.negotiation,
+            .timeout_ms = old.timeout_ms,
+            .transport = old.transport,
+            .auth = old.auth,
+            .connection_approval = old.connection_approval,
+            .tools = old.tools,
+            .installation = null,
+        };
+        const operation = old.installation orelse continue;
+        // A Stop that had not yet disabled the server still does.
+        if (operation.stop_pending) server.enabled = false;
+        const list = retired orelse continue;
+        const max = limits.max_credential_locator_bytes;
+        for (operation.request_refs) |locator| if (validCredentialLocator(locator, max))
+            try appendUniqueText(allocator, list, try allocator.dupe(u8, locator));
+        for (operation.credentials) |slot| if (slot.credential_ref) |locator| if (validCredentialLocator(locator, max))
+            try appendUniqueText(allocator, list, try allocator.dupe(u8, locator));
+    }
+    const migrated: RegistryWire = .{
+        .schema_version = schema_version,
+        .generation = legacy.value.generation,
+        .oauth_operation = legacy.value.oauth_operation,
+        .servers = servers,
+    };
+    if (retired) |list| {
+        // A locator the migrated servers still reference stays.
+        var kept: std.ArrayList([]const u8) = .empty;
+        defer kept.deinit(allocator);
+        try collectCredentialReferences(allocator, migrated, &kept, limits);
+        var write: usize = 0;
+        for (list.items) |locator| {
+            if (containsText(kept.items, locator)) continue;
+            list.items[write] = locator;
+            write += 1;
+        }
+        list.shrinkRetainingCapacity(write);
+    }
+    return cloneRegistry(allocator, migrated, limits) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.RegistryCorrupt,
+    };
+}
+
+/// The startup transaction that writes a migrated schema 3 registry as
+/// schema 4 and retires `retired`, through the same journal as every
+/// mutation: a crash before the registry commit leaves the journal for the
+/// normal recovery.
+pub fn planSchemaThreeRetirement(
+    allocator: std.mem.Allocator,
+    migrated: RegistryWire,
+    retired: []const []const u8,
+    limits: Limits,
+) (Error || std.mem.Allocator.Error)!MutationPlan {
+    if (migrated.generation == std.math.maxInt(u64)) return error.GenerationExhausted;
+    var target = migrated;
+    target.generation += 1;
+    var owned_target = try cloneRegistry(allocator, target, limits);
+    errdefer owned_target.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const owned = arena.allocator();
+    const owned_retired = try owned.alloc([]const u8, retired.len);
+    for (retired, owned_retired) |locator, *copy| copy.* = try owned.dupe(u8, locator);
+    const transaction: TransactionWire = .{
+        .schema_version = transaction_schema_version,
+        .base_generation = migrated.generation,
+        .target_generation = target.generation,
+        .candidate_locators = &.{},
+        .retired_locators = owned_retired,
+    };
+    validateTransaction(&transaction, limits) catch return error.InvalidMutation;
+    return .{ .arena = arena, .target = owned_target, .transaction = transaction };
 }
 
 fn migrateSchemaTwo(allocator: std.mem.Allocator, input: []const u8, limits: Limits) (Error || std.mem.Allocator.Error)!std.json.Parsed(RegistryWire) {
@@ -4541,12 +4743,6 @@ fn enteredSecretLocators(arena: std.mem.Allocator, registry: RegistryWire, limit
     var found: std.ArrayList([]const u8) = .empty;
     const max = limits.max_credential_locator_bytes;
     for (registry.servers) |server| {
-        if (server.installation) |operation| {
-            for (operation.request_refs) |locator|
-                if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
-            for (operation.credentials) |slot| if (slot.credential_ref) |locator|
-                if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
-        }
         if (server.transport.sensitive_endpoint) |endpoint| for (endpoint.credential_refs) |locator|
             if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
         for (server.transport.arguments) |value| if (value.credential_ref) |locator|
@@ -4922,14 +5118,6 @@ fn collectCredentialReferences(
     limits: Limits,
 ) std.mem.Allocator.Error!void {
     for (registry.servers) |server| {
-        if (server.installation) |operation| for (operation.request_refs) |locator| {
-            if (validCredentialLocator(locator, limits.max_credential_locator_bytes)) try appendUniqueText(allocator, references, locator);
-        };
-        if (server.installation) |operation| for (operation.credentials) |slot| {
-            if (slot.credential_ref) |locator| {
-                if (validCredentialLocator(locator, limits.max_credential_locator_bytes)) try appendUniqueText(allocator, references, locator);
-            }
-        };
         for (oauthPrivateResources(server)) |resource| if (resource) |endpoint|
             for (endpoint.credential_refs) |locator|
                 if (validCredentialLocator(locator, limits.max_credential_locator_bytes))
@@ -5020,13 +5208,12 @@ fn installationEqual(left: ?InstallationWire, right: ?InstallationWire) bool {
     if (left == null or right == null) return left == null and right == null;
     const a = left.?;
     const b = right.?;
-    if (a.credentials.len != b.credentials.len) return false;
-    for (a.credentials, b.credentials) |x, y| if (!std.mem.eql(u8, x.name, y.name) or x.manual != y.manual or !optionalTextEqual(x.credential_ref, y.credential_ref)) return false;
-    return a.task_id == b.task_id and a.run_id == b.run_id and a.source_message_id == b.source_message_id and
-        a.revision == b.revision and a.failure == b.failure and std.mem.eql(u8, a.source_origin, b.source_origin) and
-        stringSlicesEqual(a.request_refs, b.request_refs) and a.phase == b.phase and
+    if (a.header_prefixes.len != b.header_prefixes.len) return false;
+    for (a.header_prefixes, b.header_prefixes) |x, y| if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.prefix, y.prefix)) return false;
+    return a.task_id == b.task_id and a.run_id == b.run_id and
+        a.revision == b.revision and a.failure == b.failure and a.phase == b.phase and
         a.initial_grant_pending == b.initial_grant_pending and a.initial_grant_completed == b.initial_grant_completed and
-        a.cross_origin_authorized == b.cross_origin_authorized and a.active_elapsed_ms == b.active_elapsed_ms and a.stop_pending == b.stop_pending;
+        a.active_elapsed_ms == b.active_elapsed_ms and a.stop_pending == b.stop_pending;
 }
 
 fn optionalConnectionApprovalEqual(
@@ -5260,23 +5447,18 @@ pub fn serverProblem(server: ServerWire, limits: Limits) ?ServerProblem {
             if (std.mem.eql(u8, previous, tool)) return .invalid_allowlist;
     }
     if (server.installation) |operation| {
-        if (operation.task_id == 0 or operation.run_id == 0 or operation.source_message_id == 0 or operation.revision == 0 or operation.revision == std.math.maxInt(u64) or
-            operation.active_elapsed_ms > installation_active_budget_ms or operation.request_refs.len == 0 or operation.request_refs.len > limits.max_credential_locators or
+        if (operation.task_id == 0 or operation.run_id == 0 or operation.revision == 0 or operation.revision == std.math.maxInt(u64) or
+            operation.active_elapsed_ms > installation_active_budget_ms or
             (operation.initial_grant_pending and operation.initial_grant_completed) or
             (operation.stop_pending and operation.phase != .cancelled) or
             (!operation.phase.active() and operation.initial_grant_pending) or
             (operation.phase == .ready and !operation.initial_grant_completed)) return .invalid_transport;
-        if (operation.credentials.len > 16) return .invalid_transport;
-        for (operation.credentials, 0..) |slot, i| {
-            if (!validText(slot.name, 64, false)) return .invalid_transport;
-            for (operation.credentials[0..i]) |previous| if (std.mem.eql(u8, previous.name, slot.name)) return .invalid_transport;
-            if (slot.credential_ref) |locator| if (!validCredentialLocator(locator, limits.max_credential_locator_bytes)) return .invalid_transport;
-        }
-        const origin = endpointOrigin(operation.source_origin, limits.max_url_bytes) orelse return .invalid_transport;
-        if (!std.mem.eql(u8, origin, operation.source_origin)) return .invalid_transport;
-        for (operation.request_refs, 0..) |locator, i| {
-            if (!validCredentialLocator(locator, limits.max_credential_locator_bytes)) return .invalid_transport;
-            if (containsText(operation.request_refs[0..i], locator)) return .invalid_transport;
+        // A prefix belongs to one of the server's own header slots, once.
+        if (operation.header_prefixes.len > server.transport.headers.len) return .invalid_transport;
+        for (operation.header_prefixes, 0..) |entry, i| {
+            if (entry.prefix.len == 0 or !validText(entry.prefix, max_installation_prefix_bytes, false)) return .invalid_transport;
+            if (findSecretSlot(server.transport.headers, entry.name) == null) return .invalid_transport;
+            for (operation.header_prefixes[0..i]) |previous| if (std.ascii.eqlIgnoreCase(previous.name, entry.name)) return .invalid_transport;
         }
     }
     if (validateTransport(server.transport, limits)) |problem| return problem;
@@ -5551,19 +5733,8 @@ fn validateOauthOperation(
     }
 }
 
-fn installationCredentialRefCount(operation: InstallationWire) usize {
-    var count = operation.request_refs.len;
-    for (operation.credentials) |slot| if (slot.credential_ref != null) {
-        count += 1;
-    };
-    return count;
-}
-
 fn credentialReferenceCount(server: ServerWire) usize {
     var count = transportCredentialReferenceCount(server.transport);
-    if (server.installation) |operation| {
-        count += installationCredentialRefCount(operation);
-    }
     for (oauthPrivateResources(server)) |resource| if (resource) |endpoint| {
         count += endpoint.credential_refs.len;
     };
@@ -5819,6 +5990,47 @@ fn validEndpointHost(host: []const u8) bool {
 }
 
 /// Product text accepted into the canonical MCP registry and safe projection.
+/// What says whether a text must not be published: the Host's known
+/// credentials, lent for one check.
+pub const SensitiveText = struct {
+    context: *const anyopaque,
+    contains_fn: *const fn (*const anyopaque, []const u8) bool,
+
+    fn contains(self: SensitiveText, value: []const u8) bool {
+        return self.contains_fn(self.context, value);
+    }
+};
+
+/// Whether a server write's public text holds a sensitive one. Which fields
+/// are public is MCP's: the display name and negotiation, a STDIO command,
+/// working directory, arguments and environment names, an endpoint unless
+/// it is marked sensitive, header names, and a pre-registered OAuth client.
+pub fn publicTextContains(input: anytype, sensitive: SensitiveText) bool {
+    const Input = @TypeOf(input);
+    if (sensitive.contains(input.display_name)) return true;
+    if (@hasField(Input, "negotiation")) {
+        if (sensitive.contains(input.negotiation)) return true;
+    }
+    if (@hasField(Input, "command")) {
+        if (sensitive.contains(input.command)) return true;
+        if (input.cwd) |cwd| if (sensitive.contains(cwd)) return true;
+        for (input.arguments) |value| if (sensitive.contains(value)) return true;
+        for (input.environment_names) |value| if (sensitive.contains(value)) return true;
+    }
+    if (@hasField(Input, "url")) {
+        const private_endpoint = if (@hasField(Input, "sensitive_endpoint")) input.sensitive_endpoint else false;
+        if (!private_endpoint and sensitive.contains(input.url)) return true;
+    }
+    if (@hasField(Input, "header_names")) {
+        for (input.header_names) |value| if (sensitive.contains(value)) return true;
+    }
+    if (@hasField(Input, "client")) switch (input.client) {
+        .pre_registered => |client| if (sensitive.contains(client.client_id) or sensitive.contains(client.token_endpoint_auth_method)) return true,
+        .dynamic_registration => {},
+    };
+    return false;
+}
+
 /// Field-specific byte limits are checked by the caller; this predicate owns
 /// the shared UTF-8, control-character, and non-blank semantics.
 pub fn publishableProductText(value: []const u8) bool {
@@ -6409,6 +6621,88 @@ const test_limits: Limits = .{
     .max_runtime_secret_bytes_per_server = 16 * 1024,
 };
 
+test "schema 3 installation records migrate away and only the credentials they alone held retire" {
+    var slots = [_]SecretSlotWire{.{ .name = "TOKEN", .credential_ref = "v1/kept-slot" }};
+    var servers = [_]ServerWire{
+        .{
+            .id = "mcp-00000000000000000001",
+            .namespace = "mcp_00000000000000000001",
+            .display_name = "Files",
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 1000,
+            .transport = .{ .kind = "stdio", .command = "node", .environment = &slots },
+            .auth = .{ .kind = "static", .oauth = null },
+            .connection_approval = null,
+            .tools = &.{},
+        },
+        .{
+            .id = "mcp-00000000000000000002",
+            .namespace = "mcp_00000000000000000002",
+            .display_name = "Stopped",
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 1000,
+            .transport = .{ .kind = "stdio", .command = "node" },
+            .auth = .{ .kind = "none", .oauth = null },
+            .connection_approval = null,
+            .tools = &.{},
+        },
+    };
+    var buffer: [max_store_bytes]u8 = undefined;
+    const current = try encode(&buffer, .{ .schema_version = schema_version, .generation = 5, .oauth_operation = null, .servers = &servers }, test_limits);
+    // Schema 3 carried the request copies and intermediate slots on each
+    // installation record; one of its slots shared the server's locator.
+    const first_record =
+        \\"installation":{"task_id":1,"run_id":2,"source_message_id":2,"revision":3,"source_origin":"https://source.example","request_refs":["v1/request-a","v1/request-b"],"credentials":[{"name":"token","manual":false,"credential_ref":"v1/intermediate"},{"name":"shared","manual":true,"credential_ref":"v1/kept-slot"}],"phase":"ready","initial_grant_pending":false,"initial_grant_completed":true}
+    ;
+    const second_record =
+        \\"installation":{"task_id":1,"run_id":4,"source_message_id":4,"revision":2,"source_origin":"https://source.example","request_refs":["v1/request-c"],"phase":"cancelled","failure":null,"initial_grant_pending":false,"stop_pending":true}
+    ;
+    var legacy: std.ArrayList(u8) = .empty;
+    defer legacy.deinit(std.testing.allocator);
+    var seen: usize = 0;
+    var rest = current;
+    while (std.mem.indexOf(u8, rest, "\"installation\":null")) |at| {
+        try legacy.appendSlice(std.testing.allocator, rest[0..at]);
+        try legacy.appendSlice(std.testing.allocator, if (seen == 0) first_record else second_record);
+        rest = rest[at + "\"installation\":null".len ..];
+        seen += 1;
+    }
+    try legacy.appendSlice(std.testing.allocator, rest);
+    try std.testing.expectEqual(@as(usize, 2), seen);
+    const version_at = std.mem.indexOf(u8, legacy.items, "\"schema_version\":4").?;
+    legacy.items[version_at + "\"schema_version\":".len] = '3';
+
+    var migrated = try decode(std.testing.allocator, legacy.items, test_limits);
+    defer migrated.deinit();
+    try std.testing.expectEqual(schema_version, migrated.value.schema_version);
+    try std.testing.expectEqual(@as(u64, 5), migrated.value.generation);
+    for (migrated.value.servers) |server| try std.testing.expect(server.installation == null);
+    try std.testing.expectEqualStrings("v1/kept-slot", migrated.value.servers[0].transport.environment[0].credential_ref.?);
+    try std.testing.expect(migrated.value.servers[0].enabled);
+    // A Stop that had not yet disabled its server still does.
+    try std.testing.expect(!migrated.value.servers[1].enabled);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const retired = try schemaThreeRetiredLocators(arena.allocator(), legacy.items, test_limits);
+    try std.testing.expectEqual(@as(usize, 4), retired.len);
+    for ([_][]const u8{ "v1/request-a", "v1/request-b", "v1/intermediate", "v1/request-c" }, retired) |expected, actual|
+        try std.testing.expectEqualStrings(expected, actual);
+    var plan = try planSchemaThreeRetirement(std.testing.allocator, migrated.value, retired, test_limits);
+    defer plan.deinit();
+    try std.testing.expectEqual(@as(u64, 5), plan.transaction.base_generation);
+    try std.testing.expectEqual(@as(u64, 6), (try plan.targetRegistry()).generation);
+    try std.testing.expectEqual(@as(usize, 0), plan.transaction.candidate_locators.len);
+    try std.testing.expectEqual(@as(usize, 4), plan.transaction.retired_locators.len);
+
+    // A schema 3 phase or failure outside the schema is still corrupt.
+    const unknown = try std.mem.replaceOwned(u8, std.testing.allocator, legacy.items, "\"phase\":\"ready\"", "\"phase\":\"installing\"");
+    defer std.testing.allocator.free(unknown);
+    try std.testing.expectError(error.RegistryCorrupt, decode(std.testing.allocator, unknown, test_limits));
+}
+
 test "OAuth deadlines freeze per grant and bounded retry does not extend credentials" {
     const server: ServerWire = .{
         .id = "a",
@@ -6857,13 +7151,10 @@ test "installation target persists before effects and grants the initial catalog
         .limits = limits,
     });
     defer management.deinit();
-    const request = "{this is a synthetic private request, not a user secret or an executable payload}";
-    var start = switch (try management.prepareInstallationStart(0, .{ .stdio = .{ .display_name = "Fixture", .command = "node" } }, .{
+    var start = switch (try management.prepareInstallationStart(0, .{ .stdio = .{ .display_name = "Fixture", .command = "node", .auth_mode = .static, .environment_names = &.{"TOKEN"} } }, .{
         .task_id = 1,
         .run_id = 3,
-        .source_message_id = 2,
-        .source_origin = "https://source.example",
-        .request = request,
+        .secrets = &.{.{ .name = "TOKEN", .value = "synthetic private value" }},
     })) {
         .prepared => |value| value,
         else => return error.TestUnexpectedResult,
@@ -6874,8 +7165,8 @@ test "installation target persists before effects and grants the initial catalog
     const id = try std.testing.allocator.dupe(u8, target.servers[0].id);
     defer std.testing.allocator.free(id);
     try std.testing.expect(!target.servers[0].enabled);
-    try std.testing.expect(target.servers[0].installation.?.request_refs.len > 1);
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&start));
+    try std.testing.expect(target.servers[0].transport.environment[0].credential_ref != null);
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&start, null));
     var buffer: [max_store_bytes]u8 = undefined;
     const durable = try encode(&buffer, management.desiredRegistry().?, limits);
     try std.testing.expect(std.mem.indexOf(u8, durable, "synthetic private") == null);
@@ -6889,19 +7180,19 @@ test "installation target persists before effects and grants the initial catalog
         else => return error.TestUnexpectedResult,
     };
     defer connect.deinit();
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&connect));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&connect, null));
     var grant = switch (try management.prepareInstallationUpdate(2, .{ .server_id = id, .expected_revision = 2, .phase = .connecting, .active_elapsed_ms = 2, .initial_tools = &.{"echo"} })) {
         .prepared => |value| value,
         else => return error.TestUnexpectedResult,
     };
     defer grant.deinit();
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&grant));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&grant, null));
     var ready = switch (try management.prepareInstallationUpdate(3, .{ .server_id = id, .expected_revision = 3, .phase = .ready, .active_elapsed_ms = 3 })) {
         .prepared => |value| value,
         else => return error.TestUnexpectedResult,
     };
     defer ready.deinit();
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&ready));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&ready, null));
     const installed = management.desiredRegistry().?.servers[0];
     try std.testing.expectEqual(@as(usize, 1), installed.tools.len);
     try std.testing.expectEqualStrings("echo", installed.tools[0]);
@@ -7415,6 +7706,7 @@ test "transaction coordinator commits journal credentials registry cleanup and c
             &plan,
             &candidates,
             test_limits,
+            null,
         ),
     );
     try std.testing.expectEqual(StoreHealth.ready, coordinator.health);
@@ -7534,6 +7826,7 @@ test "transaction coordinator freezes the store at every uncertain boundary" {
                 &plan,
                 &candidates,
                 test_limits,
+                null,
             ),
         );
         try std.testing.expectEqual(expectation.health, coordinator.health);
@@ -7553,6 +7846,7 @@ test "transaction coordinator freezes the store at every uncertain boundary" {
                     &plan,
                     &blocked_candidates,
                     test_limits,
+                    null,
                 ),
             );
             try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, &blocked_secret);
@@ -7644,10 +7938,10 @@ fn verifyFileStoreMutation(deny_cleanup: bool) !void {
         };
         persistence.clear_journal_fn = Permission.clear;
     }
-    const result = try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits);
+    const result = try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits, null);
     if (deny_cleanup) {
         try std.testing.expectEqual(MutationCommit.saved_recovery_required, result);
-        try std.testing.expectEqual(MutationCommit.blocked, try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits));
+        try std.testing.expectEqual(MutationCommit.blocked, try coordinator.commit(std.testing.allocator, persistence, Credentials.effects(), &plan, &.{}, test_limits, null));
         try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "mcp_configuration", .from = "ready", .to = "recovery_required", .origin = "environment" });
         try std.testing.expectEqual(1, records.count);
     } else {
@@ -7736,7 +8030,7 @@ test "management port owns fresh locators and keeps Runtime replacement pending"
     defer approval.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&approval),
+        try management.commitPreparedMutation(&approval, null),
     );
     var secret = [_]u8{ 'r', 'e', 'p', 'l', 'a', 'c', 'e', 'm', 'e', 'n', 't' };
     var padded = " replacement\t".*;
@@ -7756,7 +8050,7 @@ test "management port owns fresh locators and keeps Runtime replacement pending"
     defer capture.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&capture),
+        try management.commitPreparedMutation(&capture, null),
     );
     try std.testing.expect(fake.created);
     try std.testing.expect(fake.retired);
@@ -7915,7 +8209,7 @@ test "typed management creates approved enabled servers with an empty allowlist"
             try std.testing.expectEqual(@as(usize, 0), target.servers[0].tools.len);
             try std.testing.expectEqual(
                 ManagementOutcome.saved,
-                try management.commitPreparedMutation(mutation),
+                try management.commitPreparedMutation(mutation, null),
             );
         },
         .unchanged, .rejected => return error.TestUnexpectedResult,
@@ -7927,13 +8221,13 @@ test "typed management creates approved enabled servers with an empty allowlist"
     for ([_]bool{ false, true }, 1..) |enabled, generation| {
         var change = try management.prepareSetServerEnabled(generation, .{ .server_id = id, .enabled = enabled });
         defer change.deinit();
-        try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&change.prepared));
+        try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&change.prepared, null));
         try records.expect(generation, if (enabled) .@"mcp.server_enabled" else .@"mcp.server_disabled", .info, .{ .mcp_server_id = id });
         try std.testing.expect((try management.prepareSetServerEnabled(generation + 1, .{ .server_id = id, .enabled = enabled })) == .unchanged);
     }
     var removal = try management.prepareRemoveServer(3, id);
     defer removal.deinit();
-    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&removal.prepared));
+    try std.testing.expectEqual(.saved, try management.commitPreparedMutation(&removal.prepared, null));
     try records.expect(3, .@"mcp.server_removed", .info, .{ .mcp_server_id = id });
     try std.testing.expectEqual(4, records.count);
 }
@@ -8040,7 +8334,7 @@ test "static secret rotation preserves approval and requires Runtime replacement
         else => return error.TestUnexpectedResult,
     };
     defer rotation.deinit();
-    try std.testing.expectEqual(ManagementOutcome.saved, try management.commitPreparedMutation(&rotation));
+    try std.testing.expectEqual(ManagementOutcome.saved, try management.commitPreparedMutation(&rotation, null));
     try std.testing.expect(effects.created);
     try std.testing.expect(effects.retired);
     try std.testing.expectEqualSlices(u8, &([_]u8{0} ** secret.len), &secret);
@@ -8215,7 +8509,7 @@ test "typed management validates field transitions before persistence" {
     defer approval.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&approval),
+        try management.commitPreparedMutation(&approval, null),
     );
     const approved_fingerprint = management.desired.?.value.servers[0]
         .connection_approval.?.fingerprint;
@@ -8237,7 +8531,7 @@ test "typed management validates field transitions before persistence" {
     );
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&timeout_update),
+        try management.commitPreparedMutation(&timeout_update, null),
     );
     var endpoint_update = switch (try management.prepareUpdateHttpConnection(6, .{
         .server_id = "remote",
@@ -8592,7 +8886,7 @@ test "management port repairs multiple invalid servers one transaction at a time
     defer removal.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&removal),
+        try management.commitPreparedMutation(&removal, null),
     );
     try std.testing.expectEqual(@as(?u64, 4), management.inspect().desired_generation);
     try std.testing.expectEqual(
@@ -8613,7 +8907,7 @@ test "management port repairs multiple invalid servers one transaction at a time
     defer repair.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&repair),
+        try management.commitPreparedMutation(&repair, null),
     );
     try std.testing.expectEqual(@as(?u64, 5), management.inspect().desired_generation);
     try std.testing.expect(serverProblem(
@@ -8680,7 +8974,7 @@ test "management port freezes a second mutation after registry outcome uncertain
     defer removal.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.indeterminate,
-        try management.commitPreparedMutation(&removal),
+        try management.commitPreparedMutation(&removal, null),
     );
     try std.testing.expectEqual(StoreHealth.outcome_unknown, management.inspect().health);
     try std.testing.expect((try management.prepareRemoveServer(7, "local")) == .rejected);
@@ -8793,7 +9087,7 @@ test "saved desired registry becomes effective only through cold-start preparati
     defer creation.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&creation),
+        try management.commitPreparedMutation(&creation, null),
     );
     try std.testing.expectEqual(@as(?u64, 1), management.inspect().desired_generation);
     try std.testing.expectEqual(
@@ -8813,7 +9107,7 @@ test "saved desired registry becomes effective only through cold-start preparati
     defer capture.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&capture),
+        try management.commitPreparedMutation(&capture, null),
     );
     const restored = (try store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(restored);
@@ -9853,6 +10147,7 @@ test "OAuth operation recovery retires grant locators and never replays" {
             &recovery,
             &.{},
             test_limits,
+            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 2), effects.deleted);
@@ -10092,7 +10387,7 @@ test "typed OAuth management commits consent marker and fresh token locators" {
     defer consent.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&consent),
+        try management.commitPreparedMutation(&consent, null),
     );
     var begin = switch (try management.prepareBeginCodeExchange(2, .{
         .server_id = "oauth",
@@ -10447,7 +10742,7 @@ test "disabled referenced OAuth refresh rebases unrelated changes and rotates fr
     defer rename.deinit();
     try std.testing.expectEqual(
         ManagementOutcome.saved,
-        try management.commitPreparedMutation(&rename),
+        try management.commitPreparedMutation(&rename, null),
     );
     var access = [_]u8{ 'a', 'c', 'c', 'e', 's', 's', '-', '9' };
     var refresh = [_]u8{ 'r', 'e', 'f', 'r', 'e', 's', 'h', '-', '9' };

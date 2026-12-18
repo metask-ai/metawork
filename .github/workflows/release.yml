@@ -10,16 +10,17 @@ name: Release
 # main's tip away from what was packaged.
 #
 # Pushing the tag is not an announcement: all this produces is an unpublished
-# draft. It builds nothing. The installers are built and signed on a machine
-# that holds the certificate. The manifest is edited in the same step as the
-# publish, because it is the only thing that tells a running MetaWork a new
-# version exists, so a manifest pointing at an unpublished release would hand
-# users a version they cannot download.
+# draft. It builds nothing. The installers and update archives are built and
+# signed on a machine that holds the certificate. From 0.3.9 a running
+# MetaWork learns of a new version from the signed update feeds, uploaded
+# last; the browser manifest still tells 0.3.x clients, so it is edited in the
+# same step as the publish, because a manifest pointing at an unpublished
+# release would hand them a version they cannot download.
 #
-# A MetaWork release carries no files. The client reads its own manifest and
-# downloads from the product's own host, which serves this product's users
-# better than github.com would, so the page records what a version is rather
-# than being the place to get it from.
+# A MetaWork release carries no files. The client reads its own feed or
+# manifest and downloads from the product's own host, which serves this
+# product's users better than github.com would, so the page records what a
+# version is rather than being the place to get it from.
 #
 # The packaging jobs run the distribution path for all four artifacts against
 # the tagged tree, unsigned, because that path only ever runs on one
@@ -30,12 +31,12 @@ name: Release
 #
 # macOS can run here at all only because the packaging entry gained an
 # unsigned mode. Before that it could not reach a single build step without a
-# Developer ID, so none of it had ever run outside the release machine. What
-# the unsigned mode cannot stand in for is the disk image: its Finder icon
-# view has to be written by Finder in a real graphical session, and its last
-# step signs the image. So these jobs end at a verified .app, and the dmg,
-# signature, notarization and stapling remain a hand-run on the certificate
-# machine.
+# Developer ID, so none of it had ever run outside the release machine. The
+# unsigned mode leaves out the disk image and the update archive: the
+# packaging script asks the Native SDK for them only with the Developer ID,
+# which signs and notarizes them. So these jobs end at a verified .app, and
+# the dmg, the update ZIP, signature, notarization and stapling remain a
+# hand-run on the certificate machine.
 #
 # It is one workflow rather than two so that `needs: draft` can exist. Two
 # workflows triggered by the same tag start at the same time, so a tag that is
@@ -81,9 +82,9 @@ jobs:
       - name: Accept only a stable release tag
         shell: bash
         run: |
-          # The shape src/product/update.zig accepts: three numeric parts, no
-          # leading zeros, no pre-release suffix. A tag the running application
-          # could not compare is not a release. This workflow has nothing to
+          # Three numeric parts, no leading zeros, no pre-release suffix: the
+          # shape released clients compare versions by. A tag they could not
+          # compare is not a release. This workflow has nothing to
           # say about a pre-release tag, so it fails rather than guess.
           if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ]]; then
             echo "::error::Expected a stable release tag in the form vMAJOR.MINOR.PATCH, got $TAG."
@@ -248,7 +249,7 @@ jobs:
             else
               printf -- '- Draft ready, **not published**: %s\n\n' "$RELEASE_URL"
             fi
-            printf 'Next, by hand: check out `%s` and package, sign and notarize the four installers from it, upload them to the download host, then publish this draft and point the update manifest at the new version in the same step. Nothing is attached to a MetaWork release.\n\n' "$COMMIT"
+            printf 'Next, by hand: check out `%s` and package, sign and notarize the four installers and four update ZIPs from it, upload them to the download host and read them back, sign the four update feeds with `node scripts/sign-update.mjs release %s` and upload them last, then publish this draft and point the browser manifest for 0.3.x clients at the new version in the same step. Nothing is attached to a MetaWork release.\n\n' "$COMMIT" "$VERSION"
             printf 'If an artifact turns out to be wrong, release the next patch version. This tag stays where it is: moving or deleting a tag that has been drafted leaves anyone who already fetched it on a different tree than the one this release names.\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -330,10 +331,27 @@ jobs:
         run: |
           npm run package:windows -- "$ARCHITECTURE" 2>&1 | tee package.log
 
+      # The archive the SDK updater installs from must pass the SDK's own
+      # signing checks before a release depends on it. A key made for this
+      # check signs it and is thrown away; no release key is ever here.
+      - name: Check the update archive against the SDK signer
+        shell: bash
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: node scripts/ci/check-update-archive.mjs "$ARCHITECTURE"
+
       - name: Verify Windows x64 installation and migration
         if: matrix.architecture == 'x64'
         shell: pwsh
         run: ./scripts/ci/windows-migration.ps1
+
+      # Transition T2 (packaging/windows/identity-retire.nsh): while 0.3.x
+      # installations are retired, the way most users upgrade is checked on
+      # the tag too. Remove with T2.
+      - name: Verify Windows x64 retirement of the 0.3.x installation
+        if: matrix.architecture == 'x64'
+        shell: pwsh
+        run: ./scripts/ci/windows-identity-retire.ps1
 
       # The size delta only reports; it never fails a build. Putting it in the
       # run summary is what makes a drifting main package visible without
@@ -346,9 +364,9 @@ jobs:
         run: |
           {
             printf '### Windows %s\n\n' "$ARCHITECTURE"
-            line=$(grep -E '^built (unsigned|signed) Windows ' package.log 2>/dev/null | tail -1 || true)
-            if [[ -n "$line" ]]; then
-              printf -- '- %s\n' "${line#built }"
+            lines=$(grep -E '^built (unsigned|signed) Windows ' package.log 2>/dev/null || true)
+            if [[ -n "$lines" ]]; then
+              while IFS= read -r line; do printf -- '- %s\n' "${line#built }"; done <<< "$lines"
               printf -- '- Unsigned and unnotarized: a verification artifact, never a release artifact.\n'
             else
               printf -- '- No installer measurement was produced; the packaging run did not reach the end.\n'
@@ -450,7 +468,7 @@ jobs:
         run: |
           {
             printf '### macOS %s\n\n' "$ARCHITECTURE"
-            line=$(grep -E '^built (unsigned|Developer ID signed) ' package.log 2>/dev/null | tail -1 || true)
+            line=$(grep -E '^built unsigned ' package.log 2>/dev/null | tail -1 || true)
             if [[ -n "$line" ]]; then
               printf -- '- %s\n' "${line#built }"
             else

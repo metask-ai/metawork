@@ -10,6 +10,7 @@ import {
 import { BridgeClient } from "./client.ts";
 import {
   RendererBridgeContractError,
+  TaskDetailContractError,
   type RendererBridgeContractErrorCode,
 } from "../contracts/contract-error.ts";
 
@@ -25,8 +26,14 @@ export type AppConnectionCallbacks = {
   onStatus: (status: AppConnectionStatus) => void;
   onReady: (ready: boolean) => void;
   onViewSyncFailed: (failed: boolean) => void;
+  onTaskFailure?: (failure: TaskFailure | null) => void;
   onGeneration?: (generation: string) => void;
   onSecurityInvalidated?: (securityEpoch: string, generation: string) => void;
+};
+
+export type TaskFailure = {
+  taskId: string;
+  phase: "recovering" | "failed" | "retrying";
 };
 
 export type AppConnectionFailure =
@@ -83,6 +90,8 @@ type ConnectionReadState = {
   failures: number;
   fault: unknown;
   confirmed: boolean;
+  taskFailure: TaskFailure | null;
+  isolatedTasks: Set<string>;
   timer: { id: number; retry: boolean } | null;
   waiters: Set<RefreshWaiter>;
 };
@@ -119,6 +128,11 @@ export class AppConnection {
     this.scope = cloneViewScope(scope);
     this.scopeGeneration++;
     if (!this.state) return Promise.resolve();
+    if (
+      this.state.taskFailure &&
+      this.scope.taskId !== this.state.taskFailure.taskId
+    )
+      this.setTaskFailure(this.state, null);
     if (pageChanged) {
       for (const waiter of this.state.waiters) {
         if (!waiter.scopeBound) continue;
@@ -139,6 +153,11 @@ export class AppConnection {
     this.removeApp ??= this.client.onAppRevision(
       (revision, securityEpoch) => this.notify(revision, securityEpoch),
       (error) => this.failContract("revision", error),
+      // Adjunct reads (receipts, history) can see revocation before an event.
+      (epoch) => {
+        if (this.state && this.observeSecurityEpoch(epoch))
+          this.schedule(this.state);
+      },
     );
     this.removeHostSignal ??= this.client.onHostSignal(
       (signal) => {
@@ -162,6 +181,36 @@ export class AppConnection {
 
   retry(options: { replaceConnection?: boolean } = {}) {
     return this.recover(true, options.replaceConnection ?? false);
+  }
+
+  retryTask(taskId: string) {
+    const state = this.state;
+    if (
+      !state ||
+      !this.active(state) ||
+      this.recovery ||
+      state.taskFailure?.taskId !== taskId ||
+      state.taskFailure.phase !== "failed"
+    )
+      return;
+    // Fence a reduced read already in flight, keeping the same consumer scope.
+    this.scopeGeneration++;
+    this.setTaskFailure(state, { taskId, phase: "retrying" });
+    this.schedule(state);
+  }
+
+  /** Leaving a failed page clears its UI, but must not restart background reads. */
+  isTaskIsolated(taskId: string) {
+    return this.state?.isolatedTasks.has(taskId) ?? false;
+  }
+
+  private setTaskFailure(
+    state: ConnectionReadState,
+    failure: TaskFailure | null,
+  ) {
+    if (state.taskFailure === failure) return;
+    state.taskFailure = failure;
+    this.callbacks.onTaskFailure?.(failure);
   }
 
   // Command reconciliation waits for a fresh installed view of the current
@@ -218,21 +267,27 @@ export class AppConnection {
     );
   }
 
+  private observeSecurityEpoch(securityEpoch: string) {
+    if (this.stopped || BigInt(securityEpoch) <= this.securityEpoch)
+      return false;
+    this.securityEpoch = BigInt(securityEpoch);
+    const state = this.state;
+    if (!state) return true;
+    if (state.latest > state.requested) state.requested = state.latest;
+    state.latest = -1n;
+    this.callbacks.onReady(false);
+    state.isolatedTasks.clear();
+    this.setTaskFailure(state, null);
+    this.callbacks.onSecurityInvalidated?.(securityEpoch, state.generation);
+    return true;
+  }
+
   private notify(revision: string, securityEpoch: string) {
-    if (this.stopped || this.contractFault) return;
+    if (this.stopped) return;
     const epoch = BigInt(securityEpoch);
     if (epoch < this.securityEpoch) return;
-    if (epoch > this.securityEpoch) {
-      this.securityEpoch = epoch;
-      if (this.state) {
-        this.state.latest = -1n;
-        this.callbacks.onReady(false);
-        this.callbacks.onSecurityInvalidated?.(
-          String(epoch),
-          this.state.generation,
-        );
-      }
-    }
+    this.observeSecurityEpoch(securityEpoch);
+    if (this.contractFault) return;
     const value = BigInt(revision);
     if (value > this.pendingRevision) this.pendingRevision = value;
     const state = this.state;
@@ -242,7 +297,12 @@ export class AppConnection {
   }
 
   private needsRead(state: ConnectionReadState) {
-    return state.waiters.size > 0 || state.requested > state.latest;
+    return (
+      state.waiters.size > 0 ||
+      state.requested > state.latest ||
+      state.taskFailure?.phase === "recovering" ||
+      state.taskFailure?.phase === "retrying"
+    );
   }
 
   private schedule(state: ConnectionReadState, delay = 0, retry = false) {
@@ -276,35 +336,55 @@ export class AppConnection {
 
   private async read(state: ConnectionReadState) {
     if (!this.active(state)) return;
-    const target = state.requested;
+    const target =
+      state.requested > state.latest ? state.requested : state.latest;
     const scopeGeneration = this.scopeGeneration;
     const securityAtStart = this.securityEpoch;
+    let readEpoch = securityAtStart;
+    // Check the generation before consuming any evidence from this read.
+    // Even a superseded page can revoke content in the current generation.
+    const observeEpoch = (epoch: string) => {
+      if (this.state !== state) return;
+      readEpoch = BigInt(epoch);
+      this.observeSecurityEpoch(epoch);
+    };
     const scope = cloneViewScope(this.scope);
+    const failure = state.taskFailure;
+    if (failure && failure.phase !== "retrying") {
+      scope.taskId = null;
+      scope.beforeRunId = null;
+    }
     const attempt = ++state.attempt;
     try {
-      const next = await this.client.fetchSnapshot(scope);
+      const next = await this.client.fetchSnapshot(scope, observeEpoch);
+      observeEpoch(next.securityEpoch);
       if (!this.active(state) || scopeGeneration !== this.scopeGeneration)
         return;
-      {
-        const epoch = BigInt(next.securityEpoch);
-        if (epoch < this.securityEpoch)
-          throw new Error("Host returned a revoked Product security epoch");
-        if (epoch > this.securityEpoch) {
-          this.securityEpoch = epoch;
-          this.callbacks.onSecurityInvalidated?.(
-            next.securityEpoch,
-            state.generation,
-          );
-        }
+      if (readEpoch < this.securityEpoch) {
+        if (securityAtStart !== this.securityEpoch) return;
+        throw new RendererBridgeContractError(
+          "invalid_response",
+          "Host returned a revoked Product security epoch",
+        );
       }
       const revision = BigInt(next.revision);
-      if (revision < state.latest || revision < target)
+      if (revision < target)
         throw new Error("Host returned a stale App revision");
+      if (failure && failure !== state.taskFailure) return;
       state.latest = revision;
       state.failures = 0;
+      if (scope.taskId !== null) state.isolatedTasks.delete(scope.taskId);
+      if (state.isolatedTasks.size) {
+        const listed = new Set(next.taskIndex.map((task) => task.id));
+        for (const id of state.isolatedTasks)
+          if (!listed.has(id)) state.isolatedTasks.delete(id);
+      }
       this.callbacks.onSnapshot(next, state.generation);
       if (!this.active(state) || scopeGeneration !== this.scopeGeneration)
         return;
+      if (failure?.phase === "recovering")
+        this.setTaskFailure(state, { taskId: failure.taskId, phase: "failed" });
+      else if (failure?.phase === "retrying") this.setTaskFailure(state, null);
       for (const waiter of state.waiters) {
         if (waiter.afterAttempt < attempt) {
           state.waiters.delete(waiter);
@@ -316,18 +396,44 @@ export class AppConnection {
         this.callbacks.onReady(true);
       }
     } catch (error) {
+      if (error instanceof TaskDetailContractError)
+        observeEpoch(error.securityEpoch);
       if (
         !this.active(state) ||
         scopeGeneration !== this.scopeGeneration ||
-        securityAtStart !== this.securityEpoch
+        (securityAtStart !== this.securityEpoch &&
+          readEpoch !== this.securityEpoch)
       )
         return;
       this.callbacks.onReady(false);
+      if (
+        error instanceof TaskDetailContractError &&
+        state.confirmed &&
+        !this.recovery &&
+        scope.taskId === error.taskId &&
+        BigInt(error.securityEpoch) === securityAtStart &&
+        BigInt(error.revision) >= target
+      ) {
+        // No part of this read committed. A fresh global read must stand on
+        // its own and cannot acknowledge waiters for the rejected scope.
+        if (BigInt(error.revision) > state.requested)
+          state.requested = BigInt(error.revision);
+        this.rejectWaiters(state, error);
+        state.isolatedTasks.add(error.taskId);
+        this.setTaskFailure(state, {
+          taskId: error.taskId,
+          phase: "recovering",
+        });
+        return;
+      }
       if (error instanceof RendererBridgeContractError) {
         this.failContract("snapshot", error);
         return;
       }
-      const delay = retryDelays[state.failures++];
+      const delay =
+        failure?.phase === "recovering"
+          ? undefined
+          : retryDelays[state.failures++];
       if (delay === undefined) {
         state.fault = error;
         this.rejectWaiters(state, error);
@@ -409,6 +515,8 @@ export class AppConnection {
         failures: 0,
         fault: null,
         confirmed: false,
+        taskFailure: null,
+        isolatedTasks: new Set(),
         timer: null,
         waiters: new Set(),
       };
@@ -486,6 +594,7 @@ export class AppConnection {
     if (!state) return;
     this.state = null;
     this.pendingRevision = 0n;
+    this.setTaskFailure(state, null);
     this.rejectWaiters(state, error);
     this.callbacks.onGeneration?.("0");
     this.callbacks.onReady(false);

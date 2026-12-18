@@ -101,6 +101,11 @@ export function useApprovals(
   // the feedback, which the Host's change, once observed, replaces.
   // Not `exclusive`: the requests allow one change per Task.
   const command = useHostCommand<ApprovalModeResult>();
+  // The answer to a permission request, in the generation it was sent in.
+  // Without options: an answer's acceptance moves it to waiting for the
+  // snapshot before the committed view is awaited, and a failed wait is the
+  // connection's to report. Not `exclusive`: each request locks itself.
+  const answer = useHostCommand<unknown>();
   const approvalRequestsRef = useRef(new TaskApprovalRequests());
   const [approvalRequests, setApprovalRequests] = useState(
     approvalRequestsRef.current.view(),
@@ -111,6 +116,7 @@ export function useApprovals(
     accepted: acceptUiResponse,
     failed: failUiResponse,
     observeSnapshot: observeUiResponseSnapshot,
+    reset: resetUiResponses,
   } = useUiResponseStates();
   const latest = useRef({ feedback, generationNow });
   useLayoutEffect(() => {
@@ -183,10 +189,14 @@ export function useApprovals(
     [observeUiResponseSnapshot, publishApprovalObservations],
   );
 
-  const startGeneration = useCallback((generation: string) => {
-    approvalRequestsRef.current.reset(generation);
-    setApprovalRequests({});
-  }, []);
+  const startGeneration = useCallback(
+    (generation: string) => {
+      approvalRequestsRef.current.reset(generation);
+      setApprovalRequests({});
+      resetUiResponses();
+    },
+    [resetUiResponses],
+  );
 
   async function setTaskApprovalMode(
     task: TaskView | null,
@@ -265,13 +275,20 @@ export function useApprovals(
     const identity = uiRequestIdentity(task.id, pending);
     if (!beginUiResponse(identity)) return;
     try {
-      await client.tasks.respondUi(
-        task.id,
-        pending.runId,
-        pending.requestId,
-        payload,
+      await settledValue(
+        answer.run(() =>
+          client.tasks.respondUi(
+            task.id,
+            pending.runId,
+            pending.requestId,
+            payload,
+          ),
+        ),
       );
-    } catch {
+    } catch (error) {
+      // An older generation's result: the new one started with no answer
+      // (startGeneration), and the Host's state decides what can be answered.
+      if (isStaleHostCommand(error)) return;
       failUiResponse(identity);
       await refresh().catch(() => undefined);
       return;

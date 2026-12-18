@@ -445,6 +445,43 @@ test("a directory choice waits while Add project is in flight", async (ctx) => {
   assert.equal(app.named(command.choose).length, 0);
 });
 
+// Add project is unavailable while it would do nothing: a directory
+// choice, the draft's or its own, holds `workspace.choose`.
+const addProjectButton = () =>
+  projects().getByRole("button", { name: t("task.add_project") });
+
+test("Add project is unavailable while the draft's directory choice is in flight, until the view it made is read", async (ctx) => {
+  const reply = deferred();
+  const app = await renderApp(ctx, {
+    replies: { [command.choose]: () => reply.promise },
+  });
+  await draftNewTask(app.user);
+  assert.equal(addProjectButton().disabled, false);
+  await chooseLocalFolder(app.user);
+  await waitFor(() => assert.equal(addProjectButton().disabled, true));
+  await act(async () =>
+    reply.resolve({ selected: true, workspaceId: app.workspace.id }),
+  );
+  await app.refreshed(1);
+  // Held through the view the choice made, as the draft is.
+  assert.equal(addProjectButton().disabled, true);
+  await act(async () => app.refreshes[0].resolve());
+  await waitFor(() => assert.equal(addProjectButton().disabled, false));
+  assert.equal(app.named(command.addProject).length, 0);
+});
+
+test("Add project in flight makes its own button unavailable; a new generation frees it at once", async (ctx) => {
+  const app = await renderApp(ctx, {
+    replies: { [command.addProject]: () => new Promise(() => {}) },
+  });
+  await app.user.click(addProjectButton());
+  assert.equal(app.named(command.addProject).length, 1);
+  await waitFor(() => assert.equal(addProjectButton().disabled, true));
+  // The older generation's choice never answers; the button is free now.
+  await app.connect("2");
+  await waitFor(() => assert.equal(addProjectButton().disabled, false));
+});
+
 test("a Task history persistence failure holds neither the draft's directory nor its sending; the session does", async (ctx) => {
   const app = await renderApp(ctx, {
     setup: (snapshot) => {

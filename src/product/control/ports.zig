@@ -13,6 +13,11 @@ const workspace = @import("metawork_product_workspace");
 const mcp = @import("metawork_product_mcp");
 const mcp_contract = mcp.contract;
 
+/// What an MCP management or OAuth operation can fail with, closed: MCP's
+/// own errors and its configuration's. A coordinator branches only on these
+/// names; no other aggregate's error reaches it through these ports.
+pub const McpManagementError = mcp.Error || mcp_contract.Error;
+
 /// One committed Account revision delivered to Product Control. Model
 /// availability is owned and delivered independently by Models.
 pub const AccountCommit = struct {
@@ -64,7 +69,7 @@ pub const ModelsManagement = struct {
     replace_custom_provider_credential_fn: *const fn (*anyopaque, []const u8, models_contract.CustomProviderSelectionCommand) models_contract.CommandResult,
     submit_custom_provider_fn: *const fn (*anyopaque, models_contract.CustomProviderCommand) models_contract.CommandResult,
     begin_custom_provider_probe_fn: *const fn (*anyopaque, models_contract.CustomModelTestCommand) models_contract.Preparation,
-    complete_custom_model_test_fn: *const fn (*anyopaque, models_contract.CustomModelTestCommand, bool) models_contract.CommandResult,
+    complete_custom_model_test_fn: *const fn (*anyopaque, models_contract.CustomModelTestCommand, models_contract.CustomModelTestResult) models_contract.CommandResult,
     follow_metask_principal_fn: *const fn (*anyopaque, ?[]const u8, u64) models_contract.MetaskFollow,
     set_metask_catalog_active_fn: *const fn (*anyopaque, bool) void,
     metask_catalog_next_fn: *const fn (*anyopaque) ?u64,
@@ -106,8 +111,8 @@ pub const ModelsManagement = struct {
     pub fn beginCustomProviderProbe(self: ModelsManagement, command: models_contract.CustomModelTestCommand) models_contract.Preparation {
         return self.begin_custom_provider_probe_fn(self.context, command);
     }
-    pub fn completeCustomModelTest(self: ModelsManagement, command: models_contract.CustomModelTestCommand, succeeded: bool) models_contract.CommandResult {
-        return self.complete_custom_model_test_fn(self.context, command, succeeded);
+    pub fn completeCustomModelTest(self: ModelsManagement, command: models_contract.CustomModelTestCommand, result: models_contract.CustomModelTestResult) models_contract.CommandResult {
+        return self.complete_custom_model_test_fn(self.context, command, result);
     }
     /// The account an Account publication leaves, by its principal; null
     /// when none is signed in.
@@ -221,66 +226,60 @@ pub const McpInstallIngress = struct { id: u64, task_id: u64, run_id: u64, json:
 pub const McpInstallObservation = mcp.InstallationObservation;
 
 pub const McpManagementPort = struct {
-    commit_http_draft_fn: *const fn (*anyopaque, u64, *mcp_contract.MutationPreparation) anyerror!mcp_contract.CreateResult,
+    commit_http_draft_fn: *const fn (*anyopaque, u64, *mcp_contract.MutationPreparation) McpManagementError!mcp_contract.CreateResult,
     context: *anyopaque,
     installation_request_fn: *const fn (*anyopaque) ?McpInstallIngress,
-    start_installation_fn: *const fn (*anyopaque, u64, ?[]const u8) anyerror!mcp_contract.CreateResult,
+    start_installation_fn: *const fn (*anyopaque, u64) McpManagementError!mcp_contract.CreateResult,
     observe_installation_fn: *const fn (*anyopaque, ?[]const u8) ?McpInstallObservation,
-    next_installation_retry_candidate_fn: *const fn (*anyopaque, u64, *usize) anyerror!?mcp.InstallationRetryCandidate,
-    update_installation_fn: *const fn (*anyopaque, u64, mcp_contract.InstallationUpdate) anyerror!mcp_contract.ManagementOutcome,
-    capture_installation_fn: *const fn (*anyopaque, u64, []const u8, []const u8, bool, []u8) anyerror!mcp_contract.ManagementOutcome,
-    replace_installation_fn: *const fn (*anyopaque, u64, []const u8, u64, mcp_contract.InstallationConnection) anyerror!mcp_contract.ManagementOutcome,
-    finish_installation_fn: *const fn (*anyopaque, []const u8, u64, u32) anyerror!mcp_contract.ManagementOutcome,
-    cancel_installation_fn: *const fn (*anyopaque, []const u8, u64) anyerror!mcp_contract.ManagementOutcome,
-    release_installation_fn: *const fn (*anyopaque, u64) void,
-    observe_process_fn: *const fn (*anyopaque, mcp_contract.ProcessObservation) anyerror!bool,
-    observe_connection_loss_fn: *const fn (*anyopaque, []const u8, [32]u8) anyerror!bool,
+    update_installation_fn: *const fn (*anyopaque, u64, mcp_contract.InstallationUpdate) McpManagementError!mcp_contract.ManagementOutcome,
+    capture_installation_fn: *const fn (*anyopaque, u64, []const u8, []const u8, []u8) McpManagementError!mcp_contract.ManagementOutcome,
+    finish_installation_fn: *const fn (*anyopaque, []const u8, u64, u32) McpManagementError!mcp_contract.ManagementOutcome,
+    cancel_installation_fn: *const fn (*anyopaque, []const u8, u64) McpManagementError!mcp_contract.ManagementOutcome,
+    release_installation_fn: *const fn (*anyopaque, u64, bool) void,
+    observe_process_fn: *const fn (*anyopaque, mcp_contract.ProcessObservation) McpManagementError!bool,
+    observe_connection_loss_fn: *const fn (*anyopaque, []const u8, [32]u8) McpManagementError!bool,
     inspect_fn: *const fn (*anyopaque) ?mcp_contract.ManagementInspection,
-    write_desired_fn: *const fn (*anyopaque, u64, []u8) anyerror![]const u8,
-    begin_connection_test_fn: *const fn (*anyopaque, []const u8) anyerror!void,
+    write_desired_fn: *const fn (*anyopaque, u64, []u8) McpManagementError![]const u8,
+    begin_connection_test_fn: *const fn (*anyopaque, []const u8) McpManagementError!void,
     complete_connection_test_fn: *const fn (*anyopaque, []const u8, mcp.McpConnectionTestOutcome, u32, u32) void,
-    begin_apply_fn: *const fn (*anyopaque, u64) anyerror!void,
-    prepare_apply_fn: *const fn (*anyopaque, u64, mcp_contract.RuntimeApplyIntent) anyerror!?mcp_contract.RuntimeApplyStep,
+    begin_apply_fn: *const fn (*anyopaque, u64) McpManagementError!void,
+    prepare_apply_fn: *const fn (*anyopaque, u64, mcp_contract.RuntimeApplyIntent) McpManagementError!?mcp_contract.RuntimeApplyStep,
     complete_apply_fn: *const fn (*anyopaque, u64, *mcp_contract.Preparation, *mcp_contract.RuntimeManifest, ?*agent.McpActivation, ?*agent.McpSelection, bool) bool,
     fail_apply_fn: *const fn (*anyopaque, u64, mcp_contract.RuntimeApplyFailure) void,
     authorization_operation_fn: *const fn (*anyopaque) ?mcp.McpAuthorizationOperationView,
-    begin_authorization_fn: *const fn (*anyopaque, u64, []const u8) anyerror!?mcp.McpAuthorizationStart,
+    begin_authorization_fn: *const fn (*anyopaque, u64, []const u8) McpManagementError!?mcp.McpAuthorizationStart,
     advance_authorization_fn: *const fn (*anyopaque, []const u8, mcp.McpAuthorizationPhase) bool,
     finish_authorization_fn: *const fn (*anyopaque, []const u8, ?mcp.McpAuthorizationFailure) bool,
-    write_approval_fn: *const fn (*anyopaque, u64, []const u8, []u8) anyerror![]const u8,
-    approve_connection_fn: *const fn (*anyopaque, u64, mcp_contract.ApproveConnectionInput) anyerror!mcp_contract.ManagementOutcome,
-    validate_secret_capture_fn: *const fn (*anyopaque, u64, []const u8, mcp.McpSecretCaptureTarget) anyerror!void,
-    capture_static_secret_fn: *const fn (*anyopaque, u64, mcp_contract.CaptureStaticSecretInput) anyerror!mcp_contract.ManagementOutcome,
-    capture_oauth_client_secret_fn: *const fn (*anyopaque, u64, mcp_contract.CaptureOauthClientSecretInput) anyerror!mcp_contract.ManagementOutcome,
-    capture_oauth_resource_fn: *const fn (*anyopaque, u64, mcp_contract.CaptureOauthResourceInput) anyerror!mcp_contract.CaptureOauthResourceResult,
-    begin_dynamic_registration_fn: *const fn (*anyopaque, mcp_contract.OauthConsentInput) anyerror!mcp.McpOauthOperationBeginOutcome,
-    complete_dynamic_registration_fn: *const fn (*anyopaque, mcp_contract.CompleteDynamicRegistrationInput) anyerror!mcp_contract.ManagementOutcome,
-    begin_code_exchange_fn: *const fn (*anyopaque, []const u8) anyerror!mcp.McpOauthCodeExchangeBeginOutcome,
-    complete_code_exchange_fn: *const fn (*anyopaque, mcp_contract.CompleteCodeExchangeInput) anyerror!mcp_contract.ManagementOutcome,
-    authorize_oauth_fn: *const fn (*anyopaque, mcp.McpOauthAuthorizationPlan) anyerror!mcp.McpOauthAuthorizationOutcome,
-    clear_oauth_operation_fn: *const fn (*anyopaque, []const u8) anyerror!mcp_contract.ManagementOutcome,
-    recover_oauth_operation_fn: *const fn (*anyopaque, []const u8) anyerror!mcp_contract.ManagementOutcome,
+    write_approval_fn: *const fn (*anyopaque, u64, []const u8, []u8) McpManagementError![]const u8,
+    approve_connection_fn: *const fn (*anyopaque, u64, mcp_contract.ApproveConnectionInput) McpManagementError!mcp_contract.ManagementOutcome,
+    validate_secret_capture_fn: *const fn (*anyopaque, u64, []const u8, mcp.McpSecretCaptureTarget) McpManagementError!void,
+    capture_static_secret_fn: *const fn (*anyopaque, u64, mcp_contract.CaptureStaticSecretInput) McpManagementError!mcp_contract.ManagementOutcome,
+    capture_oauth_client_secret_fn: *const fn (*anyopaque, u64, mcp_contract.CaptureOauthClientSecretInput) McpManagementError!mcp_contract.ManagementOutcome,
+    capture_oauth_resource_fn: *const fn (*anyopaque, u64, mcp_contract.CaptureOauthResourceInput) McpManagementError!mcp_contract.CaptureOauthResourceResult,
+    begin_dynamic_registration_fn: *const fn (*anyopaque, mcp_contract.OauthConsentInput) McpManagementError!mcp.McpOauthOperationBeginOutcome,
+    complete_dynamic_registration_fn: *const fn (*anyopaque, mcp_contract.CompleteDynamicRegistrationInput) McpManagementError!mcp_contract.ManagementOutcome,
+    begin_code_exchange_fn: *const fn (*anyopaque, []const u8) McpManagementError!mcp.McpOauthCodeExchangeBeginOutcome,
+    complete_code_exchange_fn: *const fn (*anyopaque, mcp_contract.CompleteCodeExchangeInput) McpManagementError!mcp_contract.ManagementOutcome,
+    authorize_oauth_fn: *const fn (*anyopaque, mcp.McpOauthAuthorizationPlan) McpManagementError!mcp.McpOauthAuthorizationOutcome,
+    clear_oauth_operation_fn: *const fn (*anyopaque, []const u8) McpManagementError!mcp_contract.ManagementOutcome,
+    recover_oauth_operation_fn: *const fn (*anyopaque, []const u8) McpManagementError!mcp_contract.ManagementOutcome,
 
     pub fn pendingInstallation(self: @This()) ?McpInstallIngress {
         return self.installation_request_fn(self.context);
     }
-    pub fn startInstallation(self: @This(), id: u64, existing: ?[]const u8) !mcp_contract.CreateResult {
-        return self.start_installation_fn(self.context, id, existing);
+    /// Starts the pending installation `id`: a new server, or the repair of
+    /// the failed server of its name, which Product determines.
+    pub fn startInstallation(self: @This(), id: u64) !mcp_contract.CreateResult {
+        return self.start_installation_fn(self.context, id);
     }
     pub fn installation(self: @This(), server_id: ?[]const u8) ?McpInstallObservation {
         return self.observe_installation_fn(self.context, server_id);
     }
-    pub fn nextInstallationRetryCandidate(self: @This(), task_id: u64, index: *usize) !?mcp.InstallationRetryCandidate {
-        return self.next_installation_retry_candidate_fn(self.context, task_id, index);
-    }
     pub fn updateInstallation(self: @This(), generation: u64, input: mcp_contract.InstallationUpdate) !mcp_contract.ManagementOutcome {
         return self.update_installation_fn(self.context, generation, input);
     }
-    pub fn captureInstallation(self: @This(), generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) !mcp_contract.ManagementOutcome {
-        return self.capture_installation_fn(self.context, generation, server_id, name, manual, secret);
-    }
-    pub fn replaceInstallation(self: @This(), generation: u64, id: []const u8, revision: u64, connection: mcp_contract.InstallationConnection) !mcp_contract.ManagementOutcome {
-        return self.replace_installation_fn(self.context, generation, id, revision, connection);
+    pub fn captureInstallation(self: @This(), generation: u64, server_id: []const u8, name: []const u8, secret: []u8) !mcp_contract.ManagementOutcome {
+        return self.capture_installation_fn(self.context, generation, server_id, name, secret);
     }
     pub fn finishInstallation(self: @This(), server_id: []const u8, revision: u64, elapsed: u32) !mcp_contract.ManagementOutcome {
         return self.finish_installation_fn(self.context, server_id, revision, elapsed);
@@ -288,8 +287,10 @@ pub const McpManagementPort = struct {
     pub fn cancelInstallation(self: @This(), server_id: []const u8, revision: u64) !mcp_contract.ManagementOutcome {
         return self.cancel_installation_fn(self.context, server_id, revision);
     }
-    pub fn releaseInstallation(self: @This(), id: u64) void {
-        self.release_installation_fn(self.context, id);
+    /// Ends the pending installation `id`; `started` says the coordinator
+    /// started it, so its Run is not told it was not carried out.
+    pub fn releaseInstallation(self: @This(), id: u64, started: bool) void {
+        self.release_installation_fn(self.context, id, started);
     }
 
     pub fn observeMcpProcess(self: McpManagementPort, observation: mcp_contract.ProcessObservation) !bool {
@@ -301,19 +302,19 @@ pub const McpManagementPort = struct {
     pub fn inspectMcpDesiredConfiguration(self: McpManagementPort) ?mcp_contract.ManagementInspection {
         return self.inspect_fn(self.context);
     }
-    pub fn writeMcpDesiredConfiguration(self: McpManagementPort, generation: u64, output: []u8) anyerror![]const u8 {
+    pub fn writeMcpDesiredConfiguration(self: McpManagementPort, generation: u64, output: []u8) McpManagementError![]const u8 {
         return self.write_desired_fn(self.context, generation, output);
     }
-    pub fn beginMcpConnectionTest(self: McpManagementPort, server_id: []const u8) anyerror!void {
+    pub fn beginMcpConnectionTest(self: McpManagementPort, server_id: []const u8) McpManagementError!void {
         return self.begin_connection_test_fn(self.context, server_id);
     }
     pub fn completeMcpConnectionTest(self: McpManagementPort, server_id: []const u8, outcome: mcp.McpConnectionTestOutcome, tools: u32, issues: u32) void {
         self.complete_connection_test_fn(self.context, server_id, outcome, tools, issues);
     }
-    pub fn beginMcpConfigurationApply(self: McpManagementPort, generation: u64) anyerror!void {
+    pub fn beginMcpConfigurationApply(self: McpManagementPort, generation: u64) McpManagementError!void {
         return self.begin_apply_fn(self.context, generation);
     }
-    pub fn prepareMcpConfigurationStep(self: McpManagementPort, generation: u64, intent: mcp_contract.RuntimeApplyIntent) anyerror!?mcp_contract.RuntimeApplyStep {
+    pub fn prepareMcpConfigurationStep(self: McpManagementPort, generation: u64, intent: mcp_contract.RuntimeApplyIntent) McpManagementError!?mcp_contract.RuntimeApplyStep {
         return self.prepare_apply_fn(self.context, generation, intent);
     }
     pub fn completeMcpConfigurationApply(self: McpManagementPort, generation: u64, preparation: *mcp_contract.Preparation, manifest: *mcp_contract.RuntimeManifest, activation: ?*agent.McpActivation, selection: ?*agent.McpSelection, activation_failed: bool) bool {
@@ -325,7 +326,7 @@ pub const McpManagementPort = struct {
     pub fn mcpAuthorizationOperation(self: McpManagementPort) ?mcp.McpAuthorizationOperationView {
         return self.authorization_operation_fn(self.context);
     }
-    pub fn beginMcpAuthorization(self: McpManagementPort, generation: u64, server_id: []const u8) anyerror!?mcp.McpAuthorizationStart {
+    pub fn beginMcpAuthorization(self: McpManagementPort, generation: u64, server_id: []const u8) McpManagementError!?mcp.McpAuthorizationStart {
         return self.begin_authorization_fn(self.context, generation, server_id);
     }
     pub fn advanceMcpAuthorization(self: McpManagementPort, operation_id: []const u8, phase: mcp.McpAuthorizationPhase) bool {
@@ -336,43 +337,43 @@ pub const McpManagementPort = struct {
     pub fn finishMcpAuthorization(self: McpManagementPort, operation_id: []const u8, failure: ?mcp.McpAuthorizationFailure) bool {
         return self.finish_authorization_fn(self.context, operation_id, failure);
     }
-    pub fn writeMcpConnectionApprovalDetails(self: McpManagementPort, generation: u64, server_id: []const u8, output: []u8) anyerror![]const u8 {
+    pub fn writeMcpConnectionApprovalDetails(self: McpManagementPort, generation: u64, server_id: []const u8, output: []u8) McpManagementError![]const u8 {
         return self.write_approval_fn(self.context, generation, server_id, output);
     }
-    pub fn approveMcpConnection(self: McpManagementPort, generation: u64, input: mcp_contract.ApproveConnectionInput) anyerror!mcp_contract.ManagementOutcome {
+    pub fn approveMcpConnection(self: McpManagementPort, generation: u64, input: mcp_contract.ApproveConnectionInput) McpManagementError!mcp_contract.ManagementOutcome {
         return self.approve_connection_fn(self.context, generation, input);
     }
-    pub fn validateMcpSecretCapture(self: McpManagementPort, generation: u64, server_id: []const u8, target: mcp.McpSecretCaptureTarget) anyerror!void {
+    pub fn validateMcpSecretCapture(self: McpManagementPort, generation: u64, server_id: []const u8, target: mcp.McpSecretCaptureTarget) McpManagementError!void {
         return self.validate_secret_capture_fn(self.context, generation, server_id, target);
     }
-    pub fn captureMcpStaticSecret(self: McpManagementPort, generation: u64, input: mcp_contract.CaptureStaticSecretInput) anyerror!mcp_contract.ManagementOutcome {
+    pub fn captureMcpStaticSecret(self: McpManagementPort, generation: u64, input: mcp_contract.CaptureStaticSecretInput) McpManagementError!mcp_contract.ManagementOutcome {
         return self.capture_static_secret_fn(self.context, generation, input);
     }
-    pub fn captureMcpOauthClientSecret(self: McpManagementPort, generation: u64, input: mcp_contract.CaptureOauthClientSecretInput) anyerror!mcp_contract.ManagementOutcome {
+    pub fn captureMcpOauthClientSecret(self: McpManagementPort, generation: u64, input: mcp_contract.CaptureOauthClientSecretInput) McpManagementError!mcp_contract.ManagementOutcome {
         return self.capture_oauth_client_secret_fn(self.context, generation, input);
     }
-    pub fn captureMcpOauthResource(self: McpManagementPort, generation: u64, input: mcp_contract.CaptureOauthResourceInput) anyerror!mcp_contract.CaptureOauthResourceResult {
+    pub fn captureMcpOauthResource(self: McpManagementPort, generation: u64, input: mcp_contract.CaptureOauthResourceInput) McpManagementError!mcp_contract.CaptureOauthResourceResult {
         return self.capture_oauth_resource_fn(self.context, generation, input);
     }
-    pub fn beginMcpOauthDynamicRegistration(self: McpManagementPort, input: mcp_contract.OauthConsentInput) anyerror!mcp.McpOauthOperationBeginOutcome {
+    pub fn beginMcpOauthDynamicRegistration(self: McpManagementPort, input: mcp_contract.OauthConsentInput) McpManagementError!mcp.McpOauthOperationBeginOutcome {
         return self.begin_dynamic_registration_fn(self.context, input);
     }
-    pub fn completeMcpOauthDynamicRegistration(self: McpManagementPort, input: mcp_contract.CompleteDynamicRegistrationInput) anyerror!mcp_contract.ManagementOutcome {
+    pub fn completeMcpOauthDynamicRegistration(self: McpManagementPort, input: mcp_contract.CompleteDynamicRegistrationInput) McpManagementError!mcp_contract.ManagementOutcome {
         return self.complete_dynamic_registration_fn(self.context, input);
     }
-    pub fn beginMcpOauthCodeExchange(self: McpManagementPort, server_id: []const u8) anyerror!mcp.McpOauthCodeExchangeBeginOutcome {
+    pub fn beginMcpOauthCodeExchange(self: McpManagementPort, server_id: []const u8) McpManagementError!mcp.McpOauthCodeExchangeBeginOutcome {
         return self.begin_code_exchange_fn(self.context, server_id);
     }
-    pub fn completeMcpOauthCodeExchange(self: McpManagementPort, input: mcp_contract.CompleteCodeExchangeInput) anyerror!mcp_contract.ManagementOutcome {
+    pub fn completeMcpOauthCodeExchange(self: McpManagementPort, input: mcp_contract.CompleteCodeExchangeInput) McpManagementError!mcp_contract.ManagementOutcome {
         return self.complete_code_exchange_fn(self.context, input);
     }
-    pub fn authorizeMcpOauth(self: McpManagementPort, plan: mcp.McpOauthAuthorizationPlan) anyerror!mcp.McpOauthAuthorizationOutcome {
+    pub fn authorizeMcpOauth(self: McpManagementPort, plan: mcp.McpOauthAuthorizationPlan) McpManagementError!mcp.McpOauthAuthorizationOutcome {
         return self.authorize_oauth_fn(self.context, plan);
     }
-    pub fn clearMcpOauthOperation(self: McpManagementPort, operation_id: []const u8) anyerror!mcp_contract.ManagementOutcome {
+    pub fn clearMcpOauthOperation(self: McpManagementPort, operation_id: []const u8) McpManagementError!mcp_contract.ManagementOutcome {
         return self.clear_oauth_operation_fn(self.context, operation_id);
     }
-    pub fn recoverMcpOauthOperation(self: McpManagementPort, operation_id: []const u8) anyerror!mcp_contract.ManagementOutcome {
+    pub fn recoverMcpOauthOperation(self: McpManagementPort, operation_id: []const u8) McpManagementError!mcp_contract.ManagementOutcome {
         return self.recover_oauth_operation_fn(self.context, operation_id);
     }
 };
@@ -380,28 +381,28 @@ pub const McpManagementPort = struct {
 pub const McpOauthPort = struct {
     context: *anyopaque,
     next_expiry_fn: *const fn (*anyopaque) ?mcp.McpOauthExpiry,
-    begin_refresh_fn: *const fn (*anyopaque, []const u8) anyerror!mcp.McpOauthRefreshBeginOutcome,
-    complete_refresh_fn: *const fn (*anyopaque, mcp_contract.CompleteRefreshInput, mcp.McpOauthRuntimeCommit) anyerror!mcp_contract.ManagementOutcome,
-    require_reauthorization_fn: *const fn (*anyopaque, mcp.McpRuntimeAuthorizationFailure) anyerror!mcp.McpRuntimeAuthorizationFailureOutcome,
-    clear_operation_fn: *const fn (*anyopaque, []const u8) anyerror!mcp_contract.ManagementOutcome,
-    recover_operation_fn: *const fn (*anyopaque, []const u8) anyerror!mcp_contract.ManagementOutcome,
+    begin_refresh_fn: *const fn (*anyopaque, []const u8) McpManagementError!mcp.McpOauthRefreshBeginOutcome,
+    complete_refresh_fn: *const fn (*anyopaque, mcp_contract.CompleteRefreshInput, mcp.McpOauthRuntimeCommit) McpManagementError!mcp_contract.ManagementOutcome,
+    require_reauthorization_fn: *const fn (*anyopaque, mcp.McpRuntimeAuthorizationFailure) McpManagementError!mcp.McpRuntimeAuthorizationFailureOutcome,
+    clear_operation_fn: *const fn (*anyopaque, []const u8) McpManagementError!mcp_contract.ManagementOutcome,
+    recover_operation_fn: *const fn (*anyopaque, []const u8) McpManagementError!mcp_contract.ManagementOutcome,
 
     pub fn nextMcpOauthExpiry(self: McpOauthPort) ?mcp.McpOauthExpiry {
         return self.next_expiry_fn(self.context);
     }
-    pub fn beginMcpOauthRefresh(self: McpOauthPort, server_id: []const u8) anyerror!mcp.McpOauthRefreshBeginOutcome {
+    pub fn beginMcpOauthRefresh(self: McpOauthPort, server_id: []const u8) McpManagementError!mcp.McpOauthRefreshBeginOutcome {
         return self.begin_refresh_fn(self.context, server_id);
     }
-    pub fn completeMcpOauthRefresh(self: McpOauthPort, input: mcp_contract.CompleteRefreshInput, commit: mcp.McpOauthRuntimeCommit) anyerror!mcp_contract.ManagementOutcome {
+    pub fn completeMcpOauthRefresh(self: McpOauthPort, input: mcp_contract.CompleteRefreshInput, commit: mcp.McpOauthRuntimeCommit) McpManagementError!mcp_contract.ManagementOutcome {
         return self.complete_refresh_fn(self.context, input, commit);
     }
-    pub fn requireMcpOauthReauthorization(self: McpOauthPort, failure: mcp.McpRuntimeAuthorizationFailure) anyerror!mcp.McpRuntimeAuthorizationFailureOutcome {
+    pub fn requireMcpOauthReauthorization(self: McpOauthPort, failure: mcp.McpRuntimeAuthorizationFailure) McpManagementError!mcp.McpRuntimeAuthorizationFailureOutcome {
         return self.require_reauthorization_fn(self.context, failure);
     }
-    pub fn clearMcpOauthOperation(self: McpOauthPort, operation_id: []const u8) anyerror!mcp_contract.ManagementOutcome {
+    pub fn clearMcpOauthOperation(self: McpOauthPort, operation_id: []const u8) McpManagementError!mcp_contract.ManagementOutcome {
         return self.clear_operation_fn(self.context, operation_id);
     }
-    pub fn recoverMcpOauthOperation(self: McpOauthPort, operation_id: []const u8) anyerror!mcp_contract.ManagementOutcome {
+    pub fn recoverMcpOauthOperation(self: McpOauthPort, operation_id: []const u8) McpManagementError!mcp_contract.ManagementOutcome {
         return self.recover_operation_fn(self.context, operation_id);
     }
 };

@@ -12,6 +12,20 @@ pub const Failure = enum {
     provider_rejected,
     timed_out,
     invalid_result,
+    /// The probe was asked to stop: closing, not a verdict on the Provider.
+    cancelled,
+};
+
+pub const RejectionCategory = @FieldType(@FieldType(completion.Failure, "provider_rejected"), "category");
+pub const TransportFailure = @FieldType(completion.Failure, "transport_failed");
+
+/// A probe that failed, with what the Provider answered or where the
+/// request failed, when the Completion knew.
+pub const Failed = struct {
+    reason: Failure,
+    http_status: ?u16 = null,
+    category: ?RejectionCategory = null,
+    transport: ?TransportFailure = null,
 };
 
 const probe_timeout_ms: u32 = 30_000;
@@ -63,7 +77,7 @@ const Watchdog = struct {
 
 pub const Outcome = union(enum) {
     connected,
-    failed: Failure,
+    failed: Failed,
 };
 
 pub fn run(
@@ -72,17 +86,17 @@ pub fn run(
     binding: ModelBinding,
     cancellation: *const Cancellation,
 ) Outcome {
-    if (!validInput(binding)) return .{ .failed = .invalid_input };
-    if (cancellation.isRequested()) return .{ .failed = .run_failed };
+    if (!validInput(binding)) return .{ .failed = .{ .reason = .invalid_input } };
+    if (cancellation.isRequested()) return .{ .failed = .{ .reason = .cancelled } };
 
     const owner = completion.Completion.init(
         std.heap.c_allocator,
         network,
         binding,
-    ) catch |failure| return .{ .failed = switch (failure) {
+    ) catch |failure| return .{ .failed = .{ .reason = switch (failure) {
         error.InvalidConfig => .invalid_input,
         error.OutOfMemory => .run_failed,
-    } };
+    } } };
     defer owner.deinit();
 
     var request_cancellation = owner.newCancellation();
@@ -92,7 +106,7 @@ pub fn run(
         .external_cancellation = cancellation,
     };
     const watchdog_thread = std.Thread.spawn(.{}, Watchdog.run, .{&watchdog}) catch
-        return .{ .failed = .run_failed };
+        return .{ .failed = .{ .reason = .run_failed } };
     const messages = [_]completion.Message{.{
         .role = .user,
         .text = "Reply with OK.",
@@ -122,26 +136,27 @@ fn classifyOutcome(
 ) Outcome {
     if (externally_cancelled) {
         deinitResult(outcome);
-        return .{ .failed = .run_failed };
+        return .{ .failed = .{ .reason = .cancelled } };
     }
     if (timed_out) {
         deinitResult(outcome);
-        return .{ .failed = .timed_out };
+        return .{ .failed = .{ .reason = .timed_out } };
     }
     return switch (outcome.*) {
         .result => |*result| result_outcome: {
             defer result.deinit();
             if (result.stop_reason != .end_turn)
-                break :result_outcome .{ .failed = .provider_rejected };
+                break :result_outcome .{ .failed = .{ .reason = .provider_rejected } };
             if (result.text.len == 0)
-                break :result_outcome .{ .failed = .invalid_result };
+                break :result_outcome .{ .failed = .{ .reason = .invalid_result } };
             break :result_outcome .connected;
         },
         .failure => |failure| .{ .failed = switch (failure) {
-            .provider_rejected => .provider_rejected,
-            .malformed_response, .unsupported_response => .invalid_result,
-            .invalid_config, .invalid_request => .invalid_input,
-            .cancelled, .transport_failed, .resource_limit, .out_of_memory => .run_failed,
+            .provider_rejected => |rejection| .{ .reason = .provider_rejected, .http_status = rejection.status, .category = rejection.category },
+            .transport_failed => |transport| .{ .reason = .run_failed, .transport = transport },
+            .malformed_response, .unsupported_response => .{ .reason = .invalid_result },
+            .invalid_config, .invalid_request => .{ .reason = .invalid_input },
+            .cancelled, .resource_limit, .out_of_memory => .{ .reason = .run_failed },
         } },
     };
 }
@@ -166,7 +181,7 @@ test "provider probe rejects invalid input before Transport" {
     };
     var cancellation: Cancellation = .{};
     try std.testing.expectEqual(
-        Outcome{ .failed = .invalid_input },
+        Outcome{ .failed = .{ .reason = .invalid_input } },
         run(std.testing.io, .{ .perform_fn = Fixture.perform }, .{
             .target = .{
                 .provider_id = "fixture-provider",
@@ -179,7 +194,7 @@ test "provider probe rejects invalid input before Transport" {
     );
     var oversized_credential = [_]u8{0xff} ** (model_binding.max_credential_bytes + 1);
     try std.testing.expectEqual(
-        Outcome{ .failed = .invalid_input },
+        Outcome{ .failed = .{ .reason = .invalid_input } },
         run(std.testing.io, .{ .perform_fn = Fixture.perform }, .{
             .target = .{
                 .provider_id = "fixture-provider",
@@ -222,7 +237,7 @@ test "provider probe selects the OpenAI protocol and requires a completed result
         .{
             .protocol = .openai_responses,
             .response = "{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[" ++ text_item ++ "]}",
-            .expected = .{ .failed = .provider_rejected },
+            .expected = .{ .failed = .{ .reason = .provider_rejected } },
         },
     };
     for (cases) |case| {
@@ -303,6 +318,15 @@ test "external cancellation wakes a blocked Provider probe" {
     blocked.entered.waitUncancelable(std.testing.io);
     cancellation.request();
     thread.join();
-    try std.testing.expectEqual(Outcome{ .failed = .run_failed }, probe.outcome);
+    try std.testing.expectEqual(Outcome{ .failed = .{ .reason = .cancelled } }, probe.outcome);
     try std.testing.expectEqual(@as(usize, 1), blocked.signals.load(.acquire));
+}
+
+test "a refused or unreachable Provider keeps what it answered or where the request failed" {
+    var rejected: completion.CompleteOutcome = .{ .failure = .{ .provider_rejected = .{ .status = 401, .category = .unauthorized } } };
+    try std.testing.expectEqual(Outcome{ .failed = .{ .reason = .provider_rejected, .http_status = 401, .category = .unauthorized } }, classifyOutcome(false, false, &rejected));
+    var unreachable_provider: completion.CompleteOutcome = .{ .failure = .{ .transport_failed = .connect } };
+    try std.testing.expectEqual(Outcome{ .failed = .{ .reason = .run_failed, .transport = .connect } }, classifyOutcome(false, false, &unreachable_provider));
+    var out_of_memory: completion.CompleteOutcome = .{ .failure = .out_of_memory };
+    try std.testing.expectEqual(Outcome{ .failed = .{ .reason = .run_failed } }, classifyOutcome(false, false, &out_of_memory));
 }

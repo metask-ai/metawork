@@ -20,6 +20,8 @@ test("small Office dependencies in the runtime stage are still rejected", (t) =>
     "soffice.bin",
     "LibreOffice.app",
     "docx",
+    "office-skills.tar.gz",
+    "office_resources",
     "module.pyd",
     "library.whl",
   ]) {

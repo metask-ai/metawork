@@ -26,15 +26,17 @@ import {
   isAppleDevelopmentIdentityName,
   localDevelopmentBundleId,
   localProductIdentity,
-  parseCodeDirectoryIdentifier,
-  parseCodeSigningIdentities,
   parseDesignatedRequirement,
   parseLocalSigningConfig,
   parseNativeProductIdentity,
-  parseTeamIdentifier,
   selectLocalCodeSigningIdentity,
   validateCanonicalDesignatedRequirement,
 } from "./dev.mjs";
+import {
+  parseCodeDirectoryIdentifier,
+  parseCodeSigningIdentities,
+  parseTeamIdentifier,
+} from "./macos-code-signature.mjs";
 import { xcodeContentsForDeveloperDirectory } from "./setup-macos-local-signing.mjs";
 import { runChild } from "./run-child-process.mjs";
 
@@ -342,7 +344,7 @@ for (const detachedDescendant of [false, true])
 
 test("development signing reads the existing Native product identity", () => {
   assert.deepEqual(localProductIdentity, {
-    bundleId: "com.metask.metawork.dev",
+    bundleId: "com.metask.metawork",
     executableName: "metawork",
   });
   assert.deepEqual(
@@ -361,8 +363,11 @@ test("development signing reads the existing Native product identity", () => {
 test("development signs as the development identity the identity table derives", async () => {
   const { parseIdentityTable } = await import("./package-metadata.mjs");
   assert.equal(localDevelopmentBundleId, "com.metask.metawork.dev");
-  // Until the release identity switch, app.zon names the same identity.
-  assert.equal(localDevelopmentBundleId, localProductIdentity.bundleId);
+  // app.zon names the release identity, which development never signs as.
+  assert.equal(
+    `${localProductIdentity.bundleId}.dev`,
+    localDevelopmentBundleId,
+  );
   assert.deepEqual(
     parseIdentityTable(
       'pub const release_bundle_id = "example.product";\npub const development_bundle_id = release_bundle_id ++ ".dev";\n',

@@ -174,10 +174,10 @@ for (const connect of [oldWire.connect, wire.nativePathsConnect])
         },
       });
       await client.connect();
-      await client.createAttachmentAdd(async () => {}).cancel();
-      await client.createAttachmentAdd(async () => {}).cancel();
+      await client.attachments.add(async () => {}).cancel();
+      await client.attachments.add(async () => {}).cancel();
       calls.length = 0;
-      const op = client.createAttachmentAdd(async () => {}, remainingFiles);
+      const op = client.attachments.add(async () => {}, remainingFiles);
       assert.deepEqual(await op.run(byteSource()), ready);
       assert.deepEqual(calls, [
         [
@@ -381,7 +381,7 @@ test("begin and finish can outlive the short command budget without replay", asy
     },
   });
   await client.connect();
-  const op = client.createAttachmentAdd(async () => assert.fail("no recovery"));
+  const op = client.attachments.add(async () => assert.fail("no recovery"));
   await op.run(byteSource());
   assert.equal(
     op.handoff(() => true),
@@ -406,7 +406,7 @@ test("a timed out chunk is cancelled once and its raw late write is never replay
     },
   });
   await client.connect();
-  const op = client.createAttachmentAdd(async () =>
+  const op = client.attachments.add(async () =>
     assert.fail("cleanup was confirmed"),
   );
   await assert.rejects(op.run(byteSource()), BridgeCommandTimeoutError);
@@ -440,7 +440,7 @@ test("cancel timeout recovers immediately without waiting for a late picker resp
     },
   });
   await client.connect();
-  const op = client.createAttachmentAdd(async () => {
+  const op = client.attachments.add(async () => {
     recoveries++;
   });
   const pending = assert.rejects(
@@ -491,7 +491,7 @@ for (const source of [{ kind: "picker" }, byteSource()]) {
       },
     });
     await client.connect();
-    const op = client.createAttachmentAdd(async () =>
+    const op = client.attachments.add(async () =>
       assert.fail("An unrelated batch must not force connection recovery"),
     );
     assert.deepEqual(await op.run(source), {

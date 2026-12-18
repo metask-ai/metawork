@@ -1,5 +1,5 @@
 //! The only place an execution-table handle turns back into Control
-//! (docs/plans/product-owner-architecture.md §1.2, G4).
+//! (docs/product-architecture.md §1.1).
 //!
 //! The driver's execution table (task_driver.zig) holds Control only as an
 //! opaque handle, so it cannot call `step`, `settle`, the driver, lifecycle
@@ -37,6 +37,11 @@ pub fn bindSkillWorkspace(h: Handle, workspace_id: u64) Error!void {
 }
 
 // guard: exec-table
+pub fn beginAutomaticCatalog(h: Handle, scope: product_task.protocol.CatalogScope) Error!void {
+    const self = controlOf(h);
+    return self.beginAutomaticCatalog(scope);
+}
+
 pub fn prepareCatalogInstall(h: Handle, task_id: u64, binding_epoch: u64) Error!Runtime.TaskCatalogOffer {
     const self = controlOf(h);
     return self.prepareTaskCatalogInstall(task_id, binding_epoch);
@@ -79,7 +84,25 @@ pub fn captureRecoveryBinding(h: Handle) protocol.PersistResult {
 }
 
 // guard: exec-table
+pub fn captureApprovalConfirmation(h: Handle) protocol.PersistResult {
+    const self = controlOf(h);
+    return self.history_writer.captureApproval();
+}
+
+// guard: exec-table
 pub fn gatherRestoreInputs(h: Handle, task_id: u64, candidate: models_contract.OwnedSourceCandidate, captured: ?agent.SessionRestoreInputs, scope: Runtime.RestoreScope, slot: *task_driver.RunSlot) Error!protocol.RestoreInputs {
     const self = controlOf(h);
     return self.gatherTaskRestoreInputs(task_id, candidate, captured, scope, slot);
+}
+
+// guard: exec-table
+pub fn commitRemoval(h: Handle, workspace_id: u64) protocol.RemovalResult {
+    const self = controlOf(h);
+    return self.commitTaskRemoval(workspace_id);
+}
+
+// guard: exec-table
+pub fn retireCredentialOutside(h: Handle, credential: []const u8) protocol.RetirementResult {
+    const self = controlOf(h);
+    return self.retireTaskCredentialOutside(credential);
 }

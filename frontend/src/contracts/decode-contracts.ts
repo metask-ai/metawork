@@ -1,4 +1,5 @@
 import type {
+  ConversationOutputView,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -10,11 +11,17 @@ import {
   skillImportPhases,
   fileActionStates,
   fileOpenKinds,
+  outputKinds,
   maxPreviewVideoBytes,
-  maxAttachmentThumbnailBytes,
-  maxAttachmentThumbnailSide,
+  maxPreviewImageBytes,
+  maxDerivedSourceSide,
+  maxFittedImageSide,
+  maxFittedImagePixels,
+  maxReducedImageBytes,
+  maxReducedImageSide,
   runExcerptMaxBytes,
-  type AttachmentThumbnailResponse,
+  type MediaThumbnailResponse,
+  type PreviewSourceSize,
   modelErrorCategories,
   runGuidances,
   runProviderReasons,
@@ -28,7 +35,6 @@ import {
 } from "./contracts.ts";
 import {
   decodeTaskApprovalResultWire,
-  decodeUpdateViewWire,
   decodeInboxViewWire,
   decodeInboxConversationPageWire,
   decodeInboxTaskDetailWire,
@@ -37,6 +43,12 @@ import {
   decodeInboxPeopleWire,
 } from "./generated-wire.ts";
 import {
+  decodeScheduledTasksPermissionPresentation,
+  decodeScheduledTasksToolPresentation,
+} from "./scheduled-tasks-tool.ts";
+import { TaskDetailContractError } from "./contract-error.ts";
+import {
+  WireDecodeError,
   exactKeys,
   fail,
   record,
@@ -55,6 +67,7 @@ import {
 } from "./wire-codec.ts";
 import {
   viewBlockNames,
+  sameViewScope,
   type ViewVersions,
   compactPhases,
 } from "./contracts.ts";
@@ -79,6 +92,7 @@ import {
   type AccountCommandResult,
   type BuiltinProviderId,
   type ExecutionCommandResult,
+  type ProviderCreateResult,
   type AccountView,
   type ModelsView,
   type CatalogModelView,
@@ -97,6 +111,7 @@ import {
   type PendingUi,
   type PermissionHistory,
   type PermissionChoice,
+  type PermissionOnceOnly,
   type CatalogRefreshResult,
   type CompactView,
   type RunInputView,
@@ -142,6 +157,12 @@ import {
   type McpInstallation,
   mcpInstallationPhases,
   mcpInstallationFailures,
+  type OfficeAnswerResult,
+  type OfficeComponentView,
+  type OfficeRequestView,
+  officeComponentActions,
+  officeComponentFailures,
+  officeComponentPhases,
   type McpAuthorizationResult,
   type McpAuthorizationCancelResult,
   type McpRefreshResult,
@@ -156,6 +177,7 @@ import {
   mcpRuntimeAlignmentValues,
   mcpRuntimeStatusValues,
   mcpConnectionRecoveryValues,
+  mcpDiagnosticValues,
   mcpNewTaskAccessValues,
   mcpAuthorizationStatusValues,
   mcpAuthorizationPhaseValues,
@@ -294,10 +316,14 @@ const permissionCallbackOutcomes = [
 ] as const;
 const permissionChoices = [
   "deny_once",
-  "deny_session",
   "allow_once",
   "allow_session",
 ] as const satisfies readonly PermissionChoice[];
+const permissionOnceOnly = [
+  "reviewer_denied",
+  "hidden_content",
+  "runs_code",
+] as const satisfies readonly PermissionOnceOnly[];
 const permissionInteractions = ["interactive", "noninteractive"] as const;
 const maxCommentarySegmentsPerRun = 256;
 const accountStates = [
@@ -2056,41 +2082,8 @@ function decodePresentationAnchor(value: unknown, path: string) {
   };
 }
 function decodeFileReference(value: unknown, path: string): FileReferenceView {
-  const raw = record(value, path);
-  const image = Object.hasOwn(raw, "generatedImage");
-  const video = Object.hasOwn(raw, "generatedVideo");
-  const generated = image || video;
-  const item = object(value, path, [
-    "id",
-    "title",
-    "displayPath",
-    ...(image ? ["generatedImage"] : []),
-    ...(video ? ["generatedVideo"] : []),
-    ...(generated ? ["presentationAnchor"] : []),
-  ]);
-  if (
-    (image && item.generatedImage !== true) ||
-    (video &&
-      (image ||
-        item.generatedVideo !== true ||
-        item.presentationAnchor === null))
-  )
-    fail(path, "invalid generated media attestation");
+  const item = object(value, path, ["id", "title", "displayPath"]);
   return {
-    ...(generated
-      ? {
-          ...(video
-            ? { generatedVideo: true as const }
-            : { generatedImage: true as const }),
-          presentationAnchor:
-            item.presentationAnchor === null
-              ? null
-              : decodePresentationAnchor(
-                  item.presentationAnchor,
-                  `${path}.presentationAnchor`,
-                ),
-        }
-      : {}),
     id: stringValue(item.id, `${path}.id`),
     title: stringValue(item.title, `${path}.title`),
     displayPath: stringValue(item.displayPath, `${path}.displayPath`),
@@ -2174,27 +2167,16 @@ export function decodeFileDescription(
     ...(kind === "file" ? ["previewable"] : []),
   ]);
   const sizeBytes = u64WireInteger(file.sizeBytes, "$.file.sizeBytes");
-  if (kind === "image") {
-    const side = (value: unknown, path: string) => {
-      if (
-        typeof value !== "number" ||
-        !Number.isInteger(value) ||
-        value < 1 ||
-        value > 8192
-      )
-        fail(path, "invalid image dimension");
-      return value;
-    };
+  if (kind === "image")
     return {
       state,
       file: {
         kind,
         sizeBytes,
-        width: side(file.width, "$.file.width"),
-        height: side(file.height, "$.file.height"),
+        width: sourceSide(file.width, "$.file.width"),
+        height: sourceSide(file.height, "$.file.height"),
       },
     };
-  }
   if (kind === "video") return { state, file: { kind, sizeBytes } };
   return {
     state,
@@ -2204,6 +2186,17 @@ export function decodeFileDescription(
       previewable: booleanValue(file.previewable, "$.file.previewable"),
     },
   };
+}
+/// One side of an image the Host derives from: past this it is a file.
+function sourceSide(value: unknown, path: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > maxDerivedSourceSide
+  )
+    fail(path, "invalid image dimension");
+  return value as number;
 }
 export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const raw = record(value, "$");
@@ -2285,6 +2278,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       "sizeBytes",
       "width",
       "height",
+      "original",
       "chunkBytes",
       "securityEpoch",
     ]);
@@ -2306,19 +2300,37 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       entry.securityEpoch,
       "$.image.securityEpoch",
     );
+    let original: PreviewSourceSize | null = null;
+    if (entry.original !== null) {
+      const size = object(entry.original, "$.image.original", [
+        "width",
+        "height",
+      ]);
+      original = {
+        width: sourceSide(size.width, "$.image.original.width"),
+        height: sourceSide(size.height, "$.image.original.height"),
+      };
+    }
+    // An original within the WebView limits, or the Host's fit of one past
+    // them: re-encoded, so never WebP, and no larger than what it fits.
+    const bounded = original
+      ? mediaType !== "image/webp" &&
+        Math.max(width, height) <= maxFittedImageSide &&
+        width * height <= maxFittedImagePixels &&
+        width <= Math.max(original.width, original.height) &&
+        height <= Math.max(original.width, original.height)
+      : width <= 8192 && height <= 8192 && width * height <= 16777216;
     if (
       state !== "ready" ||
       content !== "" ||
       truncated ||
       redacted ||
       !/^[a-f0-9]{48}$/.test(token) ||
-      sizeBytes > 10 * 1024 * 1024 ||
+      sizeBytes > maxPreviewImageBytes ||
       chunkBytes !== 262143 ||
       !Number.isInteger(width) ||
       !Number.isInteger(height) ||
-      width > 8192 ||
-      height > 8192 ||
-      width * height > 16777216
+      !bounded
     )
       fail("$.image", "invalid bounded original-image descriptor");
     image = {
@@ -2327,6 +2339,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       sizeBytes,
       width,
       height,
+      original,
       chunkBytes,
       securityEpoch,
     };
@@ -2346,17 +2359,27 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     ...(reason ? { reason } : {}),
   };
 }
-export function decodeAttachmentThumbnail(
-  value: unknown,
-): AttachmentThumbnailResponse {
+export function decodeMediaThumbnail(value: unknown): MediaThumbnailResponse {
   const raw = record(value, "$");
   const state = enumValue(raw.state, "$.state", [
     "ready",
+    "busy",
     "missing",
     "restricted",
     "unsupported",
+    "changing",
     "error",
   ] as const);
+  if (state === "unsupported" && Object.hasOwn(raw, "reason")) {
+    object(value, "$", ["state", "reason"]);
+    return {
+      state,
+      reason: enumValue(raw.reason, "$.reason", [
+        "image_limit",
+        "animated_image",
+      ] as const),
+    };
+  }
   if (state !== "ready") {
     object(value, "$", ["state"]);
     return { state };
@@ -2367,27 +2390,40 @@ export function decodeAttachmentThumbnail(
     "sizeBytes",
     "width",
     "height",
+    "sourceWidth",
+    "sourceHeight",
     "securityEpoch",
     "dataBase64",
   ]);
   const mediaType = enumValue(entry.mediaType, "$.thumbnail.mediaType", [
     "image/png",
+    "image/jpeg",
   ] as const);
   const sizeBytes = Number(
     positiveU64WireId(entry.sizeBytes, "$.thumbnail.sizeBytes"),
   );
   const width = positiveNumber(entry.width, "$.thumbnail.width");
   const height = positiveNumber(entry.height, "$.thumbnail.height");
+  // Both are known, or neither is: a chip's derivative does not record them.
+  if ((entry.sourceWidth === null) !== (entry.sourceHeight === null))
+    fail("$.thumbnail", "partial source size");
+  const source =
+    entry.sourceWidth === null
+      ? null
+      : {
+          width: sourceSide(entry.sourceWidth, "$.thumbnail.sourceWidth"),
+          height: sourceSide(entry.sourceHeight, "$.thumbnail.sourceHeight"),
+        };
   const securityEpoch = positiveU64WireId(
     entry.securityEpoch,
     "$.thumbnail.securityEpoch",
   );
   const dataBase64 = stringValue(entry.dataBase64, "$.thumbnail.dataBase64");
   if (
-    sizeBytes > maxAttachmentThumbnailBytes ||
+    sizeBytes > maxReducedImageBytes ||
     !Number.isInteger(width) ||
     !Number.isInteger(height) ||
-    Math.max(width, height) > maxAttachmentThumbnailSide ||
+    Math.max(width, height) > maxReducedImageSide ||
     dataBase64.length !== Math.ceil(sizeBytes / 3) * 4 ||
     !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)
   )
@@ -2399,6 +2435,7 @@ export function decodeAttachmentThumbnail(
       sizeBytes,
       width,
       height,
+      source,
       securityEpoch,
       dataBase64,
     },
@@ -2553,7 +2590,8 @@ function decodeToolEntry(
   if (
     presentation !== null &&
     (presentation.kind === "bash_output" ||
-      presentation.kind === "web_fetch") &&
+      presentation.kind === "web_fetch" ||
+      presentation.kind === "scheduled_tasks") &&
     presentation.result !== null &&
     (state === "running" || item.contentTruncated === true)
   )
@@ -2624,6 +2662,8 @@ function toolPresentationKind(name: unknown) {
       return "web_search";
     case "WebFetch":
       return "web_fetch";
+    case "ManageScheduledTasks":
+      return "scheduled_tasks";
     default:
       return null;
   }
@@ -2644,8 +2684,11 @@ function decodeToolPresentation(
     "kill_shell",
     "web_search",
     "web_fetch",
+    "scheduled_tasks",
   ] as const);
   switch (kind) {
+    case "scheduled_tasks":
+      return decodeScheduledTasksToolPresentation(value, path);
     case "read": {
       const item = object(value, path, ["kind", "target", "offset", "limit"]);
       return {
@@ -3286,25 +3329,17 @@ function decodeRunFileReferences(
   value: unknown,
   path: string,
 ): RunFileReferences {
-  const item = object(value, path, ["media", "links", "linksComplete"]);
-  const media = arrayValue(item.media, `${path}.media`, decodeFileReference);
-  if (
-    media.some(
-      (reference) => !reference.generatedImage && !reference.generatedVideo,
-    )
-  )
-    fail(path, "run media must carry a Host generation attestation");
+  const item = object(value, path, ["links", "linksComplete"]);
   const links = arrayValue(item.links, `${path}.links`, decodeFileReference);
   const paths = new Set<string>();
   for (const reference of links) {
-    if (reference.generatedVideo || reference.displayPath === "")
-      fail(path, "run links are non-video references with a display path");
+    if (reference.displayPath === "")
+      fail(path, "run links are references with a display path");
     if (paths.has(reference.displayPath))
       fail(path, "run links carry one reference per display path");
     paths.add(reference.displayPath);
   }
   return {
-    media,
     links,
     linksComplete: booleanValue(item.linksComplete, `${path}.linksComplete`),
   };
@@ -3609,16 +3644,15 @@ function decodeRun(value: unknown, path: string): RunView {
         }
       : {}),
     fileChanges: decodeRunFileChanges(item.fileChanges, `${path}.fileChanges`),
-    outputs: decodeDeliveredOutputs(item.outputs, `${path}.outputs`),
+    outputs: decodeRunOutputs(item.outputs, `${path}.outputs`),
   };
 }
-function decodeDeliveredOutputs(
-  value: unknown,
-  path: string,
-): RunView["outputs"] {
-  if (!Array.isArray(value)) fail(path, "expected delivered outputs");
+/** A Run's own outputs, at most the Host's bound, then any earlier output it updated. */
+const maxOutputsPerRun = 64 + 4 + 1;
+function decodeRunOutputs(value: unknown, path: string): RunView["outputs"] {
+  if (!Array.isArray(value)) fail(path, "expected outputs");
   const ids = new Set<string>();
-  let deliveries = 0;
+  let own = 0;
   return value.map((raw, index) => {
     const itemPath = `${path}[${index}]`;
     const updated = Object.hasOwn(record(raw, itemPath), "updated");
@@ -3631,24 +3665,62 @@ function decodeDeliveredOutputs(
     );
     if (updated && item.updated !== true)
       fail(itemPath, "invalid output update flag");
-    if (!updated && ++deliveries > 8) fail(path, "too many delivered outputs");
     const output = decodeOutputFields(item, itemPath);
+    if (!updated && ++own > maxOutputsPerRun) fail(path, "too many outputs");
     if (ids.has(output.id))
       fail(itemPath, "invalid or repeated output identity");
     ids.add(output.id);
     return updated ? { ...output, updated: true as const } : output;
   });
 }
-const outputFields = ["id", "displayPath", "sizeBytes", "redacted"] as const;
+const outputFields = [
+  "id",
+  "displayPath",
+  "kind",
+  "anchor",
+  "sizeBytes",
+  "redacted",
+] as const;
 function presentOutputFields(raw: unknown, itemPath: string) {
   return Object.hasOwn(record(raw, itemPath), "open")
     ? ([...outputFields, "open"] as const)
     : outputFields;
 }
+/// One output, whatever made it. A kind is missing only beside a size, and a
+/// size only for an image or a video, as the Host records them.
 function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
   const id = stringValue(item.id, `${itemPath}.id`);
   if (!/^[0-9a-f]{32}$/.test(id) || /^0+$/.test(id))
     fail(itemPath, "invalid output identity");
+  const { displayPath, redacted, ...open } = decodeOutputPath(item, itemPath);
+  const kind =
+    item.kind === null
+      ? null
+      : enumValue(item.kind, `${itemPath}.kind`, outputKinds);
+  const sizeBytes =
+    item.sizeBytes === null
+      ? null
+      : u64WireInteger(item.sizeBytes, `${itemPath}.sizeBytes`);
+  if (
+    (kind === null && sizeBytes === null) ||
+    (sizeBytes === null && kind === "file")
+  )
+    fail(itemPath, "an output names its kind or its bytes");
+  return {
+    id,
+    displayPath,
+    kind,
+    anchor:
+      item.anchor === null
+        ? null
+        : decodePresentationAnchor(item.anchor, `${itemPath}.anchor`),
+    sizeBytes,
+    redacted,
+    ...open,
+  };
+}
+/// Where an output is and whether the Host opens it.
+function decodeOutputPath(item: Record<string, unknown>, itemPath: string) {
   const displayPath = stringValue(item.displayPath, `${itemPath}.displayPath`);
   const redacted = booleanValue(item.redacted, `${itemPath}.redacted`);
   if (
@@ -3668,30 +3740,30 @@ function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
   if (redacted && Object.hasOwn(item, "open"))
     fail(itemPath, "a hidden output cannot be opened");
   return {
-    id,
     displayPath,
-    sizeBytes: u64WireInteger(item.sizeBytes, `${itemPath}.sizeBytes`),
     redacted,
     ...(Object.hasOwn(item, "open")
       ? { open: enumValue(item.open, `${itemPath}.open`, fileOpenKinds) }
       : {}),
   };
 }
+/// The conversation's outputs: one entry per path, each in a Run this Task
+/// has.
 function decodeConversationOutputs(
   value: unknown,
   path: string,
   manifest: RunManifest[],
-) {
+): ConversationOutputView[] {
   const runIds = new Set(manifest.map((run) => run.id));
   const ids = new Set<string>();
   const paths = new Set<string>();
-  return arrayValue(value, path, (raw, itemPath) => {
+  return arrayValue(value, path, (raw, itemPath): ConversationOutputView => {
     const item = object(raw, itemPath, [
       ...presentOutputFields(raw, itemPath),
       "runId",
     ]);
-    const output = decodeOutputFields(item, itemPath);
     const runId = positiveWireId(item.runId, `${itemPath}.runId`);
+    const output = { ...decodeOutputFields(item, itemPath), runId };
     if (
       !runIds.has(runId) ||
       ids.has(output.id) ||
@@ -3700,7 +3772,7 @@ function decodeConversationOutputs(
       fail(itemPath, "unbound or repeated conversation output");
     ids.add(output.id);
     if (!output.redacted) paths.add(output.displayPath);
-    return { ...output, runId };
+    return output;
   });
 }
 function decodeRunFileChanges(
@@ -4152,6 +4224,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     "detailTruncated",
     "redacted",
     "answeredBy",
+    "policyBasis",
     "reviewReason",
     "review",
   ]);
@@ -4172,6 +4245,23 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     "reviewer",
     "policy",
   ] as const);
+  const policyBasis = nullableEnum(item.policyBasis, `${path}.policyBasis`, [
+    "grant",
+    "hard_limit",
+    "user_named_host",
+  ] as const);
+  // A policy answer always says why MetaWork's rules answered, and nothing
+  // else names a basis. A hard limit only denies; a host the user wrote
+  // only allows; a remembered choice does either.
+  if (
+    (answeredBy === "policy") !== (policyBasis !== null) ||
+    (policyBasis === "hard_limit" && state !== "denied") ||
+    (policyBasis === "user_named_host" && state !== "allowed_once")
+  )
+    fail(
+      path,
+      "a policy answer names its basis, and only a policy answer does",
+    );
   let reviewAuthority: UiRecord["reviewAuthority"];
   if ("reviewAuthority" in item) {
     const authority = object(item.reviewAuthority, path + ".reviewAuthority", [
@@ -4249,6 +4339,7 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
     kind,
     state,
     answeredBy,
+    policyBasis,
     ...(reviewAuthority ? { reviewAuthority } : {}),
     reviewReason,
     agentRequestId,
@@ -4269,6 +4360,13 @@ function decodePermissionPresentation(
   tool: unknown,
 ): PendingUi["presentation"] {
   if (value === null) return null;
+  if ((value as JsonObject)?.kind === "scheduled_tasks")
+    return decodeScheduledTasksPermissionPresentation(
+      value,
+      path,
+      namespace,
+      tool,
+    );
   const kind = enumValue((value as JsonObject)?.kind, `${path}.kind`, [
     "command",
     "read",
@@ -4327,6 +4425,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       "canonicalArgumentsDigest",
       "candidate",
       "remember",
+      "onceOnly",
       "reason",
       "unattendedDeadlineUnixMs",
     ]);
@@ -4335,12 +4434,10 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       `${path}.availableChoices`,
       (choice, choicePath) => enumValue(choice, choicePath, permissionChoices),
     );
+    const rememberedAllow = availableChoices.includes("allow_session");
     if (
       "previousPolicy" in item &&
-      (item.previousPolicy !== true ||
-        availableChoices.some(
-          (choice) => choice === "allow_session" || choice === "deny_session",
-        ))
+      (item.previousPolicy !== true || rememberedAllow)
     )
       fail(
         path,
@@ -4399,19 +4496,36 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       item.toolNamespace,
       item.tool,
     );
-    const sessionChoices = availableChoices.filter(
-      (choice) => choice === "allow_session" || choice === "deny_session",
-    );
-    if (candidate === null && remember === null && sessionChoices.length > 0)
+    if (candidate === null && remember === null && rememberedAllow)
       fail(
         `${path}.availableChoices`,
         "Session choices require a permission candidate",
       );
-    if (remember !== null && sessionChoices.length !== 2)
+    if (remember !== null && !rememberedAllow)
       fail(
         `${path}.availableChoices`,
-        "a remembered scope offers both Session choices",
+        "a remembered scope offers the Session choice",
       );
+    const onceOnly =
+      item.onceOnly === null
+        ? null
+        : enumValue(item.onceOnly, `${path}.onceOnly`, permissionOnceOnly);
+    if (
+      onceOnly !== null &&
+      (rememberedAllow ||
+        remember !== null ||
+        "previousPolicy" in item ||
+        !availableChoices.includes("allow_once"))
+    )
+      fail(
+        `${path}.onceOnly`,
+        "only a card that allows once and offers nothing to remember says why",
+      );
+    if (
+      onceOnly === "runs_code" &&
+      (item.toolNamespace !== "builtin" || item.tool !== "Bash")
+    )
+      fail(`${path}.onceOnly`, "runs_code belongs to built-in Bash");
     const reason = decodePermissionReason(item.reason, `${path}.reason`);
     return {
       presentation: decodePermissionPresentation(
@@ -4447,6 +4561,7 @@ function decodePendingUi(value: unknown, path: string): PendingUi | null {
       ),
       candidate,
       remember,
+      onceOnly,
       reason,
       unattendedDeadlineUnixMs:
         item.unattendedDeadlineUnixMs === null
@@ -4604,6 +4719,7 @@ function decodeTask(
   value: unknown,
   path: string,
   manifest: RunManifest[],
+  runs: RunView[],
 ): TaskView {
   const item = object(value, path, [
     ...(Object.hasOwn(record(value, path), "conversationOutputs")
@@ -4736,21 +4852,6 @@ function decodeTask(
     item.mcpAuthority === null
       ? null
       : decodeTaskMcpAuthority(item.mcpAuthority, `${path}.mcpAuthority`);
-  const runs = arrayValue(item.runs, `${path}.runs`, decodeRun);
-  if (new Set(runs.map((run) => run.id)).size !== runs.length)
-    fail(path, "duplicate loaded Run");
-  for (const run of runs) {
-    const fact = manifest.find((entry) => entry.id === run.id);
-    if (
-      !fact ||
-      fact.phase !== run.phase ||
-      fact.permissionProfile !== run.permissionProfile ||
-      fact.permissionInteraction !== run.permissionInteraction ||
-      fact.submittedAtUnixMs !== run.submittedAtUnixMs ||
-      JSON.stringify(fact.terminal) !== JSON.stringify(run.terminal)
-    )
-      fail(path, "Run page disagrees with its manifest");
-  }
   for (const run of runs) {
     for (const input of run.additionalInputs) {
       if (
@@ -5870,7 +5971,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
         "runtimeStatus",
         "connectionRecovery",
         "newTaskAccess",
-        "safeDiagnostic",
+        "diagnostic",
         "connectionTest",
         "authorizationFailure",
         "tools",
@@ -6166,9 +6267,10 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
           `${serverPath}.newTaskAccess`,
           mcpNewTaskAccessValues,
         ),
-        safeDiagnostic: stringValue(
-          server.safeDiagnostic,
-          `${serverPath}.safeDiagnostic`,
+        diagnostic: nullableEnum(
+          server.diagnostic,
+          `${serverPath}.diagnostic`,
+          mcpDiagnosticValues,
         ),
         connectionTest,
         authorizationFailure: decodeMcpAuthorizationFailure(
@@ -6407,8 +6509,29 @@ export function decodeViewScope(value: unknown, path = "$scope"): ViewScope {
     ] as const),
   };
 }
-function decodeRunManifest(value: unknown, path: string): RunManifest {
-  const item = object(value, path, [
+
+function manifestIdentity(value: unknown, path: string) {
+  const item = record(value, path);
+  return {
+    id: positiveWireId(item.id, `${path}.id`),
+    contentVersion: positiveU64WireId(
+      item.contentVersion,
+      `${path}.contentVersion`,
+    ),
+    item,
+    path,
+  };
+}
+
+type ManifestEntry = ReturnType<typeof manifestIdentity>;
+
+function decodeRunManifest({
+  item,
+  path,
+  id,
+  contentVersion,
+}: ManifestEntry): RunManifest {
+  exactKeys(item, path, [
     "id",
     "contentVersion",
     "phase",
@@ -6432,11 +6555,8 @@ function decodeRunManifest(value: unknown, path: string): RunManifest {
   )
     fail(`${path}.excerpt`, "expected a folded excerpt within its bound");
   return {
-    contentVersion: positiveU64WireId(
-      item.contentVersion,
-      `${path}.contentVersion`,
-    ),
-    id: positiveWireId(item.id, `${path}.id`),
+    contentVersion,
+    id,
     phase,
     submittedAtUnixMs: decodeSubmittedAtUnixMs(
       item.submittedAtUnixMs,
@@ -6452,7 +6572,7 @@ function decodeRunManifest(value: unknown, path: string): RunManifest {
     permissionInteraction: enumValue(
       item.permissionInteraction,
       `${path}.permissionInteraction`,
-      ["interactive", "noninteractive"] as const,
+      permissionInteractions,
     ),
   };
 }
@@ -6730,40 +6850,8 @@ export function decodeInboxPeople(value: unknown) {
   );
   return result;
 }
-export function decodeUpdateView(value: unknown) {
-  const path = "$.updates";
-  const result = decodeUpdateViewWire(value, path);
-  if (
-    result.latestVersion !== null &&
-    (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(
-      result.latestVersion,
-    ) ||
-      result.latestVersion.length > 32 ||
-      result.latestVersion.split(".").some((part) => Number(part) > 0xffffffff))
-  )
-    fail(path, "invalid release version");
-  if ((result.checkState === "failed") !== (result.checkError !== "none"))
-    fail(path, "inconsistent check outcome");
-  if (result.checkDiagnostic !== null && result.checkState !== "failed")
-    fail(path, "diagnostics without a failed check");
-  if ((result.downloadState === "failed") !== (result.downloadError !== "none"))
-    fail(path, "inconsistent download outcome");
-  if (
-    (result.updateAvailable && result.latestVersion === null) ||
-    (result.downloadAvailable && !result.updateAvailable)
-  )
-    fail(path, "inconsistent release availability");
-  if ((result.installState === "failed") !== (result.installError !== "none"))
-    fail(path, "inconsistent install outcome");
-  if (result.installAvailable && !result.updateAvailable)
-    fail(path, "inconsistent install availability");
-  return result;
-}
 /** `metawork.inbox.retry`, `metawork.inbox.loadEarlier` and `metawork.inbox.markRead` answer alike. */
 export function decodeInboxCommandResult(value: unknown) {
-  return decodeUpdateCommandResult(value);
-}
-export function decodeUpdateCommandResult(value: unknown) {
   const item = object(value, "$", ["outcome"]);
   return {
     outcome: enumValue(item.outcome, "$.outcome", [
@@ -6773,16 +6861,100 @@ export function decodeUpdateCommandResult(value: unknown) {
     ] as const),
   };
 }
-export function decodeUpdateWebsiteResult(value: unknown) {
-  const item = object(value, "$", ["outcome"]);
-  return {
-    outcome: enumValue(item.outcome, "$.outcome", [
-      "opened",
-      "unavailable",
-    ] as const),
+// Bind both pages before decoding either one's content. A malformed field is
+// local, but two valid, conflicting projections invalidate the whole view.
+function bindRunPage(
+  value: unknown,
+  path: string,
+  expected: ManifestEntry[],
+  mismatch: string,
+) {
+  if (!Array.isArray(value) || value.length !== expected.length)
+    fail(path, "missing or unexpected Run page");
+  let malformed: WireDecodeError | undefined;
+  for (const [i, fact] of expected.entries()) {
+    const runPath = `${path}[${i}]`;
+    const run = record(value[i], runPath);
+    if (run.id !== fact.id) fail(path, "missing or unexpected Run page");
+    function differs(
+      key: keyof RunManifest,
+      decode: (raw: unknown, path: string) => unknown,
+    ) {
+      if (run[key] === fact.item[key]) return false;
+      try {
+        const left = decode(run[key], `${runPath}.${key}`);
+        const right = decode(fact.item[key], `${fact.path}.${key}`);
+        return JSON.stringify(left) !== JSON.stringify(right);
+      } catch (error) {
+        if (!(error instanceof WireDecodeError)) throw error;
+        // Continue checking the other shared facts and page associations.
+        malformed ??= error;
+        return false;
+      }
+    }
+    if (
+      differs("phase", (v, p) => enumValue(v, p, runPhases)) ||
+      differs("permissionProfile", (v, p) =>
+        enumValue(v, p, permissionProfiles),
+      ) ||
+      differs("permissionInteraction", (v, p) =>
+        enumValue(v, p, permissionInteractions),
+      ) ||
+      differs("submittedAtUnixMs", decodeSubmittedAtUnixMs) ||
+      differs("terminal", decodeRunTerminal)
+    )
+      fail(runPath, mismatch);
+  }
+  return () => {
+    if (malformed) throw malformed;
+    return arrayValue(value, path, decodeRun);
   };
 }
-export function decodeAppSnapshot(value: unknown): AppSnapshot {
+
+function bindHistoryPage(
+  value: unknown,
+  scope: ViewScope,
+  manifest: ManifestEntry[],
+) {
+  if (value === null) {
+    if (scope.beforeRunId !== null)
+      fail("$.historyPage", "missing requested history page");
+    return null;
+  }
+  if (scope.beforeRunId === null)
+    fail("$.historyPage", "unsolicited history page");
+  const page = object(value, "$.historyPage", [
+    "beforeRunId",
+    "nextBeforeRunId",
+    "runs",
+  ]);
+  const beforeRunId = positiveWireId(
+    page.beforeRunId,
+    "$.historyPage.beforeRunId",
+  );
+  const nextBeforeRunId =
+    page.nextBeforeRunId === null
+      ? null
+      : positiveWireId(page.nextBeforeRunId, "$.historyPage.nextBeforeRunId");
+  const cursor = manifest.findIndex((run) => run.id === beforeRunId);
+  if (beforeRunId !== scope.beforeRunId || cursor === -1)
+    fail("$.historyPage", "history cursor association mismatch");
+  const expected = manifest.slice(Math.max(0, cursor - scope.runLimit), cursor);
+  if (nextBeforeRunId !== (cursor > expected.length ? expected[0]!.id : null))
+    fail("$.historyPage", "invalid history continuation");
+  const decodeRuns = bindRunPage(
+    page.runs,
+    "$.historyPage.runs",
+    expected,
+    "history Run manifest mismatch",
+  );
+  return () => ({ beforeRunId, nextBeforeRunId, runs: decodeRuns() });
+}
+
+export function decodeAppSnapshot(
+  value: unknown,
+  requested?: ViewScope,
+): AppSnapshot {
   const view = object(value, "$", [
     "revision",
     "securityEpoch",
@@ -6805,6 +6977,8 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
   )
     fail("$.reusedBlocks", "blocks must be materialized before decode");
   const scope = decodeViewScope(view.scope, "$.scope");
+  if (requested && !sameViewScope(scope, requested))
+    fail("$.scope", "Product view scope mismatch");
   const revision = wireId(view.revision, "$.revision");
   const securityEpoch = positiveU64WireId(
     view.securityEpoch,
@@ -6815,13 +6989,13 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     "capabilities",
     "permissions",
     "account",
-    "updates",
     "inbox",
     "models",
     "newTaskAdmission",
     "metaskStopTargets",
     "automaticWorkspaceRoot",
     "mcpInstallation",
+    "officeComponent",
   ]);
   const metaskStopTargets = root.metaskStopTargets;
   if (
@@ -7248,111 +7422,6 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     "$.taskIndex",
     decodeTaskSummary,
   );
-  let taskPage: AppSnapshot["taskPage"] = null;
-  if (view.taskPage !== null) {
-    const page = object(view.taskPage, "$.taskPage", [
-      "beforeRunId",
-      "nextBeforeRunId",
-      "runManifest",
-      "task",
-    ]);
-    const beforeRunId =
-      page.beforeRunId === null
-        ? null
-        : positiveWireId(page.beforeRunId, "$.taskPage.beforeRunId");
-    const nextBeforeRunId =
-      page.nextBeforeRunId === null
-        ? null
-        : positiveWireId(page.nextBeforeRunId, "$.taskPage.nextBeforeRunId");
-    const runManifest = arrayValue(
-      page.runManifest,
-      "$.taskPage.runManifest",
-      decodeRunManifest,
-    );
-    if (new Set(runManifest.map((run) => run.id)).size !== runManifest.length)
-      fail("$.taskPage.runManifest", "duplicate Run identity");
-    for (let i = 1; i < runManifest.length; i++)
-      if (BigInt(runManifest[i - 1]!.id) >= BigInt(runManifest[i]!.id))
-        fail("$.taskPage.runManifest", "invalid Run order");
-    const task = decodeTask(page.task, "$.taskPage.task", runManifest);
-    if (task.id !== scope.taskId || beforeRunId !== null)
-      fail("$.taskPage", "page identity mismatch");
-    const expectedRuns = runManifest.slice(-scope.runLimit);
-    if (
-      task.runs.length !== expectedRuns.length ||
-      task.runs.some((run, index) => run.id !== expectedRuns[index]!.id) ||
-      nextBeforeRunId !==
-        (runManifest.length > scope.runLimit ? expectedRuns[0]!.id : null)
-    )
-      fail("$.taskPage", "missing or unexpected current Run page");
-    if (
-      task.runs.length > scope.runLimit ||
-      task.runs.some(
-        (run) => beforeRunId !== null && BigInt(run.id) >= BigInt(beforeRunId),
-      )
-    )
-      fail("$.taskPage", "invalid page bounds");
-    if (
-      nextBeforeRunId !== null &&
-      (task.runs[0]?.id !== nextBeforeRunId ||
-        !runManifest.some((run) => BigInt(run.id) < BigInt(nextBeforeRunId)))
-    )
-      fail("$.taskPage", "invalid next cursor");
-    taskPage = { beforeRunId, nextBeforeRunId, runManifest, task };
-  }
-  if (scope.taskId === null && taskPage !== null)
-    fail("$.taskPage", "unsolicited Task page");
-  let historyPage: AppSnapshot["historyPage"] = null;
-  if (view.historyPage !== null) {
-    if (!taskPage || scope.beforeRunId === null)
-      fail("$.historyPage", "unsolicited history page");
-    const page = object(view.historyPage, "$.historyPage", [
-      "beforeRunId",
-      "nextBeforeRunId",
-      "runs",
-    ]);
-    const beforeRunId = positiveWireId(
-      page.beforeRunId,
-      "$.historyPage.beforeRunId",
-    );
-    const nextBeforeRunId =
-      page.nextBeforeRunId === null
-        ? null
-        : positiveWireId(page.nextBeforeRunId, "$.historyPage.nextBeforeRunId");
-    if (
-      beforeRunId !== scope.beforeRunId ||
-      !taskPage.runManifest.some((run) => run.id === beforeRunId)
-    )
-      fail("$.historyPage", "history cursor association mismatch");
-    const runs = arrayValue(page.runs, "$.historyPage.runs", decodeRun);
-    const eligible = taskPage.runManifest.filter(
-      (run) => BigInt(run.id) < BigInt(beforeRunId),
-    );
-    const expected = eligible.slice(-scope.runLimit);
-    if (
-      runs.length !== expected.length ||
-      runs.some(
-        (run, index) =>
-          run.id !== expected[index]!.id ||
-          run.phase !== expected[index]!.phase ||
-          run.permissionProfile !== expected[index]!.permissionProfile ||
-          run.permissionInteraction !==
-            expected[index]!.permissionInteraction ||
-          run.submittedAtUnixMs !== expected[index]!.submittedAtUnixMs ||
-          JSON.stringify(run.terminal) !==
-            JSON.stringify(expected[index]!.terminal),
-      )
-    )
-      fail("$.historyPage", "history Run manifest mismatch");
-    if (
-      nextBeforeRunId !== (eligible.length > runs.length ? runs[0]!.id : null)
-    )
-      fail("$.historyPage", "invalid history continuation");
-    historyPage = { beforeRunId, nextBeforeRunId, runs };
-  }
-  if (scope.beforeRunId !== null && taskPage !== null && historyPage === null)
-    fail("$.historyPage", "missing requested history page");
-  const tasks = taskPage === null ? [] : [taskPage.task];
   const receipts = arrayValue(view.receipts, "$.receipts", (value, path) => {
     const item = object(value, path, ["taskId", "operationId", "observed"]);
     return {
@@ -7440,28 +7509,6 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
             fail("$.searchIndex", "invalid search page");
           return { stale, results, nextCursor };
         })();
-  const summary = taskIndex.find((task) => task.id === scope.taskId);
-  if ((summary !== undefined) !== (taskPage !== null))
-    fail("$.taskPage", "Task presence disagrees with index");
-  if (summary && taskPage) {
-    for (const key of [
-      "id",
-      "recentOrder",
-      "title",
-      "workspaceId",
-      "projectId",
-      "archived",
-      "lifecycle",
-      "deletionStatus",
-      "signal",
-      "currentRunPhase",
-      "permissionReviewState",
-      "unreadCompletionRunId",
-      "activeOperation",
-    ] as const)
-      if (JSON.stringify(summary[key]) !== JSON.stringify(taskPage.task[key]))
-        fail("$.taskPage", "Task header disagrees with index");
-  }
   const skillManagement =
     scope.management === "skills"
       ? decodeSkillManagementSummary(management.value, "$.management.value")
@@ -7526,24 +7573,6 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
       scheduledTasks.length
   )
     fail("$.scheduledTasks", "scheduled Task identities must be unique");
-  const tasksById = new Map(tasks.map((task) => [task.id, task]));
-  if (scheduledTasks)
-    for (const schedule of scheduledTasks) {
-      for (const occurrence of schedule.occurrences) {
-        if (occurrence.taskId === null) continue;
-        const occurrenceTask = tasksById.get(occurrence.taskId);
-        if (!occurrenceTask) continue;
-        if (
-          occurrenceTask.runs.some(
-            (run) => run.permissionInteraction !== "noninteractive",
-          )
-        )
-          fail(
-            "$.scheduledTasks",
-            "scheduled occurrence Runs must be noninteractive",
-          );
-      }
-    }
   for (const workspace of workspaces) {
     const taskCount = taskIndex.filter(
       (task) => task.workspaceId === workspace.id,
@@ -7554,6 +7583,155 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
         "automatic Workspace must belong to exactly one Task",
       );
   }
+  const context = {
+    account: decodeAccount(root.account, "$.account"),
+    inbox: decodeInboxView(root.inbox),
+    models: decodeModels(root.models, "$.models"),
+    newTaskAdmission: decodeNewTaskAdmission(
+      root.newTaskAdmission,
+      "$.newTaskAdmission",
+    ),
+    metaskStopTargets,
+    mcpInstallation: decodeMcpInstallation(
+      root.mcpInstallation,
+      "$.context.mcpInstallation",
+    ),
+    officeComponent: decodeOfficeComponent(
+      root.officeComponent,
+      "$.context.officeComponent",
+    ),
+  };
+  const summary = taskIndex.find((task) => task.id === scope.taskId);
+  if ((summary !== undefined) !== (view.taskPage !== null))
+    fail("$.taskPage", "Task presence disagrees with index");
+  // Never turn a bad envelope, global block or unbound page into a Task fault.
+  // The caller still rejects the entire candidate, including its receipts.
+  function taskContent<T>(decode: () => T): T {
+    try {
+      return decode();
+    } catch (error) {
+      if (!(error instanceof WireDecodeError) || !summary) throw error;
+      throw new TaskDetailContractError(
+        summary.id,
+        securityEpoch,
+        revision,
+        error.message,
+      );
+    }
+  }
+  let taskPage: AppSnapshot["taskPage"] = null;
+  let historyPage: AppSnapshot["historyPage"] = null;
+  if (summary) {
+    const page = object(view.taskPage, "$.taskPage", [
+      "beforeRunId",
+      "nextBeforeRunId",
+      "runManifest",
+      "task",
+      "officeRequest",
+    ]);
+    const beforeRunId =
+      page.beforeRunId === null
+        ? null
+        : positiveWireId(page.beforeRunId, "$.taskPage.beforeRunId");
+    const nextBeforeRunId =
+      page.nextBeforeRunId === null
+        ? null
+        : positiveWireId(page.nextBeforeRunId, "$.taskPage.nextBeforeRunId");
+    const manifest = arrayValue(
+      page.runManifest,
+      "$.taskPage.runManifest",
+      manifestIdentity,
+    );
+    for (let i = 1; i < manifest.length; i++) {
+      const previous = manifest[i - 1]!.id;
+      const id = manifest[i]!.id;
+      if (previous === id)
+        fail("$.taskPage.runManifest", "duplicate Run identity");
+      if (BigInt(previous) > BigInt(id))
+        fail("$.taskPage.runManifest", "invalid Run order");
+    }
+    const header = record(page.task, "$.taskPage.task");
+    if (header.id !== scope.taskId || beforeRunId !== null)
+      fail("$.taskPage", "page identity mismatch");
+    const expectedRuns = manifest.slice(-scope.runLimit);
+    if (
+      nextBeforeRunId !==
+      (manifest.length > scope.runLimit ? expectedRuns[0]!.id : null)
+    )
+      fail("$.taskPage", "invalid next cursor");
+    const decodeRuns = bindRunPage(
+      header.runs,
+      "$.taskPage.task.runs",
+      expectedRuns,
+      "Run page disagrees with its manifest",
+    );
+    const decodeHistory = bindHistoryPage(view.historyPage, scope, manifest);
+    if (page.officeRequest !== null) {
+      const request = record(page.officeRequest, "$.taskPage.officeRequest");
+      if (
+        positiveU64WireId(request.runId, "$.taskPage.officeRequest.runId") !==
+        manifest.at(-1)?.id
+      )
+        fail("$.taskPage.officeRequest", "not the Task's latest Run");
+    }
+    if (
+      scheduledTasks?.some((schedule) =>
+        schedule.occurrences.some(
+          (occurrence) => occurrence.taskId === summary.id,
+        ),
+      ) &&
+      manifest.some((run) => run.item.permissionInteraction === "interactive")
+    )
+      fail(
+        "$.scheduledTasks",
+        "scheduled occurrence Runs must be noninteractive",
+      );
+    const operation =
+      header.activeOperation === null
+        ? null
+        : record(header.activeOperation, "$.taskPage.task.activeOperation");
+    const headerMatches =
+      (
+        [
+          "recentOrder",
+          "title",
+          "workspaceId",
+          "projectId",
+          "archived",
+          "lifecycle",
+          "deletionStatus",
+          "signal",
+          "currentRunPhase",
+          "permissionReviewState",
+          "unreadCompletionRunId",
+        ] as const
+      ).every((key) => summary[key] === header[key]) &&
+      (summary.activeOperation === null) === (operation === null) &&
+      summary.activeOperation?.id === operation?.id &&
+      summary.activeOperation?.kind === operation?.kind;
+    // Preserve the decoder's specific diagnostic for malformed headers, but
+    // never attribute a disagreement with the index to Task content alone.
+    const decode = () => {
+      const runManifest = manifest.map(decodeRunManifest);
+      const task = decodeTask(
+        page.task,
+        "$.taskPage.task",
+        runManifest,
+        decodeRuns(),
+      );
+      const officeRequest =
+        page.officeRequest === null
+          ? null
+          : decodeOfficeRequest(page.officeRequest, "$.taskPage.officeRequest");
+      return { beforeRunId, nextBeforeRunId, runManifest, task, officeRequest };
+    };
+    taskPage = headerMatches ? taskContent(decode) : decode();
+    if (!headerMatches) fail("$.taskPage", "Task header disagrees with index");
+    if (decodeHistory) historyPage = taskContent(decodeHistory);
+  } else if (view.historyPage !== null) {
+    fail("$.historyPage", "unsolicited history page");
+  }
+  const tasks = taskPage === null ? [] : [taskPage.task];
   return {
     revision,
     blockVersions,
@@ -7568,19 +7746,7 @@ export function decodeAppSnapshot(value: unknown): AppSnapshot {
     automaticWorkspaceRoot,
     capabilities,
     permissions,
-    account: decodeAccount(root.account, "$.account"),
-    updates: decodeUpdateView(root.updates),
-    inbox: decodeInboxView(root.inbox),
-    models: decodeModels(root.models, "$.models"),
-    newTaskAdmission: decodeNewTaskAdmission(
-      root.newTaskAdmission,
-      "$.newTaskAdmission",
-    ),
-    metaskStopTargets,
-    mcpInstallation: decodeMcpInstallation(
-      root.mcpInstallation,
-      "$.context.mcpInstallation",
-    ),
+    ...context,
     skillManagement,
     mcp,
     workspaces,
@@ -7632,6 +7798,59 @@ export function decodeExecutionCommandResult(
   if (accepted !== (errorCode === "none"))
     fail("$", "accepted and errorCode must agree");
   return { accepted, errorCode, attemptId: null };
+}
+export function decodeProviderCreateResult(
+  value: unknown,
+): ProviderCreateResult {
+  const item = object(value, "$", [
+    "accepted",
+    "errorCode",
+    "attemptId",
+    "provider",
+    "securityEpoch",
+  ]);
+  const result = decodeExecutionCommandResult({
+    accepted: item.accepted,
+    errorCode: item.errorCode,
+    attemptId: item.attemptId,
+  });
+  const securityEpoch = positiveU64WireId(
+    item.securityEpoch,
+    "$.securityEpoch",
+  );
+  if (!result.accepted) {
+    if (item.provider !== null)
+      fail("$.provider", "a refused create names no source");
+    return { ...result, provider: null, securityEpoch };
+  }
+  const provider = object(item.provider, "$.provider", [
+    "id",
+    "providerRevision",
+    "sourceGeneration",
+    "catalogGeneration",
+  ]);
+  const id = stringValue(provider.id, "$.provider.id");
+  if (id.length === 0 || new TextEncoder().encode(id).length > 128)
+    fail("$.provider.id", "invalid source identity");
+  return {
+    ...result,
+    provider: {
+      id,
+      providerRevision: positiveU64WireId(
+        provider.providerRevision,
+        "$.provider.providerRevision",
+      ),
+      sourceGeneration: positiveU64WireId(
+        provider.sourceGeneration,
+        "$.provider.sourceGeneration",
+      ),
+      catalogGeneration: positiveU64WireId(
+        provider.catalogGeneration,
+        "$.provider.catalogGeneration",
+      ),
+    },
+    securityEpoch,
+  };
 }
 export function decodeRendererBridgeConnect(value: unknown) {
   const acceptedValue = booleanValue(
@@ -8057,6 +8276,100 @@ function decodeMcpAuthorizationFailure(
     ),
   };
 }
+export function decodeOfficeComponent(
+  value: unknown,
+  path = "$",
+): OfficeComponentView {
+  const item = object(value, path, [
+    "phase",
+    "reason",
+    "revision",
+    "version",
+    "python",
+    "bytes",
+    "installedBytes",
+    "received",
+    "cancelledStage",
+    "actions",
+  ]);
+  const phase = enumValue(item.phase, `${path}.phase`, officeComponentPhases);
+  const cancelledStage =
+    item.cancelledStage === null
+      ? null
+      : enumValue(item.cancelledStage, `${path}.cancelledStage`, [
+          "downloading",
+          "verifying",
+          "installing",
+        ] as const);
+  if (cancelledStage !== null && phase !== "cancelled")
+    fail(`${path}.cancelledStage`, "a stage without a cancellation");
+  const reason =
+    item.reason === null
+      ? null
+      : enumValue(item.reason, `${path}.reason`, officeComponentFailures);
+  if (reason !== null && phase !== "failed" && phase !== "repair_required")
+    fail(`${path}.reason`, "a reason without a failure");
+  const revision = item.revision;
+  if (
+    typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    revision > 0xffffffff
+  )
+    fail(`${path}.revision`, "must be a u32");
+  const actions = arrayValue(item.actions, `${path}.actions`, (entry, at) =>
+    enumValue(entry, at, officeComponentActions),
+  );
+  if (new Set(actions).size !== actions.length)
+    fail(`${path}.actions`, "duplicate action");
+  return {
+    phase,
+    reason,
+    revision,
+    version: stringValue(item.version, `${path}.version`),
+    python: stringValue(item.python, `${path}.python`),
+    bytes: decimalString(item.bytes, `${path}.bytes`),
+    installedBytes: decimalString(
+      item.installedBytes,
+      `${path}.installedBytes`,
+    ),
+    received: decimalString(item.received, `${path}.received`),
+    cancelledStage,
+    actions,
+  };
+}
+
+function decodeOfficeRequest(value: unknown, path: string): OfficeRequestView {
+  const item = object(value, path, [
+    "runId",
+    "canDecline",
+    "canContinue",
+    "continueBlocker",
+  ]);
+  const canContinue = booleanValue(item.canContinue, `${path}.canContinue`);
+  const continueBlocker =
+    item.continueBlocker === null
+      ? null
+      : enumValue(
+          item.continueBlocker,
+          `${path}.continueBlocker`,
+          sendInputReasons,
+        );
+  if (canContinue && continueBlocker !== null)
+    fail(path, "a blocked continuation offered");
+  return {
+    runId: positiveU64WireId(item.runId, `${path}.runId`),
+    canDecline: booleanValue(item.canDecline, `${path}.canDecline`),
+    canContinue,
+    continueBlocker,
+  };
+}
+
+export function decodeOfficeAnswerResult(value: unknown): OfficeAnswerResult {
+  const item = object(value, "$", ["accepted"]);
+  return { accepted: booleanValue(item.accepted, "$.accepted") };
+}
+
 export function decodeMcpInstallation(
   value: unknown,
   path = "$",
@@ -8078,8 +8391,8 @@ export function decodeMcpInstallation(
       "phase",
       "failure",
       "authorizationFailure",
-      "sourceOrigin",
       "targetOrigin",
+      "command",
       "canCancel",
       "missingCredentials",
     ]);
@@ -8109,11 +8422,12 @@ export function decodeMcpInstallation(
       phase,
       failure,
       authorizationFailure,
-      sourceOrigin: stringValue(op.sourceOrigin, `${p}.sourceOrigin`),
       targetOrigin:
         op.targetOrigin === null
           ? null
           : stringValue(op.targetOrigin, `${p}.targetOrigin`),
+      command:
+        op.command === null ? null : stringValue(op.command, `${p}.command`),
       canCancel: booleanValue(op.canCancel, `${p}.canCancel`),
       missingCredentials: arrayValue(
         op.missingCredentials,
@@ -8125,7 +8439,7 @@ export function decodeMcpInstallation(
   const notice =
     item.notice === null
       ? null
-      : object(item.notice, `${path}.notice`, ["taskId", "runId"]);
+      : object(item.notice, `${path}.notice`, ["taskId", "runId", "action"]);
   return {
     operations,
     notice:
@@ -8134,6 +8448,10 @@ export function decodeMcpInstallation(
         : {
             taskId: positiveU64WireId(notice.taskId, `${path}.notice.taskId`),
             runId: positiveU64WireId(notice.runId, `${path}.notice.runId`),
+            action: enumValue(notice.action, `${path}.notice.action`, [
+              "add",
+              "remove",
+            ] as const),
           },
   };
 }

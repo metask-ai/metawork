@@ -99,6 +99,9 @@ const vite = await createServer({
 });
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+const { AttachmentRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/attachments.ts",
+);
 const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
@@ -159,6 +162,7 @@ function permissionRequest(requestId = "11") {
     canonicalArgumentsDigest: "digest",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -191,7 +195,13 @@ async function renderApp(ctx, { task = {}, replies = {}, client = {} } = {}) {
     onFileDrop: () => () => {},
     ...client,
   }))
-    ctx.mock.method(BridgeClient.prototype, name, fn);
+    if (name.startsWith("attachments."))
+      ctx.mock.method(
+        AttachmentRequests.prototype,
+        name.slice("attachments.".length),
+        fn,
+      );
+    else ctx.mock.method(BridgeClient.prototype, name, fn);
   const sent = [];
   const invoke = BridgeClient.prototype.invoke;
   ctx.mock.method(
@@ -690,7 +700,7 @@ const attachment = (letter) => ({
 async function renderDraftWithFiles(ctx, replies) {
   const releases = [];
   const app = await renderIdleTask(ctx, replies, {
-    createAttachmentAdd: () => ({
+    "attachments.add": () => ({
       run: async () => ({
         status: "ready",
         attachments: [attachment("a"), attachment("b")],
@@ -698,7 +708,7 @@ async function renderDraftWithFiles(ctx, replies) {
       handoff: (commit) => commit(),
       cancel: async () => ({ status: "cleaned", released: true }),
     }),
-    releaseAttachment: async (token) => {
+    "attachments.release": async (token) => {
       releases.push(token);
       return { released: true };
     },
@@ -858,6 +868,94 @@ test("a failed answer says so and can be given again", async (ctx) => {
   assert.equal(responseStatus(), "awaiting_snapshot");
 });
 
+// The answer and the connection's generation (D9): the Host's state is
+// what counts. A new generation starts with no answer of an older one, so
+// a request the Host still shows can be answered again, and an older
+// answer's late result changes nothing.
+
+const answered = () => ({
+  taskId: "3",
+  runId: "7",
+  requestId: "11",
+  answered: true,
+});
+
+/**
+ * Lets an older answer's result run its whole course (its outcome, the
+ * stale rejection and the continuation's return, a few microtasks) before
+ * the test says nothing changed: one macrotask comes after all of them.
+ */
+const settled = () =>
+  act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+async function answerThenReconnect(ctx, replies) {
+  let call = 0;
+  const app = await renderRequest(ctx, {
+    [respondCommand]: () => replies[call++].promise,
+  });
+  fireEvent.click(allowOnce());
+  await waitFor(() => assert.equal(responseStatus(), "sending"));
+  await app.connect("2");
+  await app.openTask();
+  await waitFor(() => assert.ok(allowOnce(), "the Host still shows it"));
+  return app;
+}
+
+test("an answer sent in an older generation holds nothing in the new one: the request the Host still shows can be answered again", async (ctx) => {
+  const replies = [deferred(), deferred()];
+  const app = await answerThenReconnect(ctx, replies);
+  assert.equal(responseStatus(), null);
+  assert.equal(allowOnce().disabled, false);
+  // The older answer is accepted late: it reads no committed view and
+  // changes nothing.
+  const waits = app.refreshes.length;
+  await act(async () => replies[0].resolve(answered()));
+  await settled();
+  assert.equal(responseStatus(), null);
+  assert.equal(allowOnce().disabled, false);
+  assert.equal(app.refreshes.length, waits);
+  fireEvent.click(allowOnce());
+  await waitFor(() => assert.equal(responseStatus(), "sending"));
+  assert.equal(
+    app.sent.filter(([command]) => command === respondCommand).length,
+    2,
+  );
+  await act(async () => replies[1].resolve(answered()));
+  await app.refreshed(waits + 1);
+  assert.equal(responseStatus(), "awaiting_snapshot");
+});
+
+test("an answer that fails in an older generation shows no failure in the new one", async (ctx) => {
+  const replies = [deferred()];
+  const app = await answerThenReconnect(ctx, replies);
+  const waits = app.refreshes.length;
+  await act(async () =>
+    replies[0].reject(new Error("the old connection ended")),
+  );
+  await settled();
+  assert.equal(responseStatus(), null);
+  assert.equal(allowOnce().disabled, false);
+  assert.equal(app.refreshes.length, waits);
+});
+
+test("a new security epoch keeps an answer in flight, and its acceptance still counts", async (ctx) => {
+  const reply = deferred();
+  const app = await renderRequest(ctx, {
+    [respondCommand]: () => reply.promise,
+  });
+  fireEvent.click(allowOnce());
+  await waitFor(() => assert.equal(responseStatus(), "sending"));
+  app.snapshot.securityEpoch = "2";
+  await app.raise("onSecurityInvalidated", "2", "1");
+  await app.publish();
+  await waitFor(() => assert.equal(responseStatus(), "sending"));
+  const waits = app.refreshes.length;
+  await act(async () => reply.resolve(answered()));
+  await app.refreshed(waits + 1);
+  assert.equal(responseStatus(), "awaiting_snapshot");
+  assert.equal(allowOnce().disabled, true);
+});
+
 test("an answer to a request the accepted snapshot no longer has is not sent, even before that snapshot renders", async (ctx) => {
   const app = await renderRequest(ctx, {
     [respondCommand]: async () => ({
@@ -887,4 +985,53 @@ test("an answer to a request the accepted snapshot no longer has is not sent, ev
   assert.deepEqual(app.sent, []);
   await waitFor(() => assertNotShown(allowOnce(), "the request"));
   assert.deepEqual(app.sent, []);
+});
+
+test("a ManageScheduledTasks card shows the plan the Host previewed, before and after", async (ctx) => {
+  const plan = {
+    id: "7",
+    title: "AI news",
+    instruction: "Summarize the news.",
+    schedule: { kind: "daily", time: "09:00" },
+    timezone: "Asia/Shanghai",
+    nextRun: "2026-12-17T09:00+08:00",
+    model: "DeepSeek V3",
+    approvalMode: "auto_review",
+  };
+  const request = {
+    ...permissionRequest(),
+    toolNamespace: "host",
+    tool: "ManageScheduledTasks",
+    toolBinding: "host:ManageScheduledTasks",
+    args: '{"action":"update"}',
+    presentation: {
+      kind: "scheduled_tasks",
+      action: "update",
+      task: plan,
+      after: {
+        schedule: { kind: "daily", time: "10:00" },
+        timezone: "Asia/Shanghai",
+        nextRun: "2026-12-17T10:00+08:00",
+      },
+    },
+  };
+  const app = await renderApp(ctx, {
+    task: { currentRunPhase: "waiting_ui", pendingUi: request },
+  });
+  Object.assign(app.source.runs[0], {
+    phase: "waiting_ui",
+    activity: { kind: "waiting_user" },
+  });
+  await app.publish();
+  await screen.findByText("Change a scheduled task");
+  const card = document.querySelector(".scheduled-tool-card");
+  assert.ok(card, "the plan is shown");
+  assert.match(card.textContent, /AI news/);
+  assert.match(card.textContent, /09:00 → .*10:00/);
+  assert.match(card.textContent, /2026-12-17 10:00/);
+  assert.match(card.textContent, /DeepSeek V3/);
+  assert.equal(
+    screen.queryByRole("button", { name: /Always allow|for this task/i }),
+    null,
+  );
 });

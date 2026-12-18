@@ -1,7 +1,10 @@
+import type {
+  ScheduledTasksPermissionPresentation,
+  ScheduledTasksToolPresentation,
+} from "./scheduled-tasks-tool.ts";
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
-  type UpdateViewWire,
   type InboxViewWire,
   type InboxConversationPageWire,
   type InboxTaskDetailWire,
@@ -9,7 +12,6 @@ import {
   type InboxSendResultWire,
   type InboxPeopleWire,
 } from "./generated-wire.ts";
-export type UpdateView = UpdateViewWire;
 /** The MetaTeam inbox: connection state, unread facts and conversations. */
 export type InboxView = InboxViewWire;
 export type InboxConversation = InboxView["conversations"][number];
@@ -330,14 +332,24 @@ export type ExecutionCommandResult = {
   errorCode: ExecutionCommandErrorCode;
   attemptId: null;
 };
+/** The source an accepted provider create committed, as `customProviders[]` publishes it. */
+export type CreatedProvider = Pick<
+  CustomProviderView,
+  "id" | "providerRevision" | "sourceGeneration" | "catalogGeneration"
+>;
+/**
+ * A provider create's receipt: the source an accepted create committed (null
+ * when refused), and the security epoch the Host answered in.
+ */
+export type ProviderCreateResult = ExecutionCommandResult & {
+  provider: CreatedProvider | null;
+  securityEpoch: string;
+};
 export type PresentationAnchor = {
   afterOutputCount: number;
   presentationOrder: string;
 };
 export type FileReferenceView = {
-  presentationAnchor?: PresentationAnchor | null;
-  generatedImage?: true;
-  generatedVideo?: true;
   id: string;
   title: string;
   displayPath: string;
@@ -350,11 +362,16 @@ export type WorkspaceDirectory = {
   redacted: boolean;
 };
 
+/// An original's size as it is shown, upright.
+export type PreviewSourceSize = { width: number; height: number };
 export type FilePreviewImage = {
   readonly id: string;
   readonly mediaType: PreviewMediaType;
   readonly width: number;
   readonly height: number;
+  /// Set when this is the Host's fit of an original past the WebView limits:
+  /// the original's own size. Null when it is the original.
+  readonly original: PreviewSourceSize | null;
   readonly src: string;
   readonly securityEpoch: string;
   valid: () => boolean;
@@ -369,12 +386,19 @@ export type FilePreviewVideo = {
   subscribe: (changed: () => void) => () => void;
 };
 export const maxPreviewVideoBytes = 64 * 1024 * 1024;
-// Host ceilings for the two media tiers. The viewer tier refuses an original
-// above its own limit, so a chip whose original is larger offers no viewer
-// entry at all instead of an entry that is certain to fail.
+// Host ceilings for the two media tiers. The viewer tier delivers an original
+// within the WebView limits as it is, and a fit of one past them; past the
+// derivation limits nothing is derived, so a chip whose original is larger
+// offers no viewer entry at all instead of an entry that is certain to fail.
 export const maxPreviewImageBytes = 10 * 1024 * 1024;
-export const maxAttachmentThumbnailBytes = 160 * 1024;
-export const maxAttachmentThumbnailSide = 256;
+export const maxDerivedSourceBytes = 64 * 1024 * 1024;
+export const maxDerivedSourceSide = 16384;
+export const maxFittedImageSide = 4096;
+export const maxFittedImagePixels = 8294400;
+// The reduced tier: a Workspace image's thumbnail, and an attachment chip's
+// smaller one, both whole in one answer.
+export const maxReducedImageBytes = 384 * 1024;
+export const maxReducedImageSide = 1024;
 export type FilePreview = {
   image?: FilePreviewImage;
   video?: FilePreviewVideo;
@@ -398,6 +422,7 @@ export type FilePreviewResponse = Omit<
     sizeBytes: number;
     width: number;
     height: number;
+    original: PreviewSourceSize | null;
     chunkBytes: number;
     securityEpoch: string;
   };
@@ -456,31 +481,39 @@ export type MediaTarget =
       message: MessageIdentity;
       index: number;
     };
-/// One synchronous answer per chip: the derived PNG arrives inline, so this
-/// tier has no grant, no chunk reader and nothing held between calls.
-export type AttachmentThumbnailResponse =
+/// What a thumbnail may be asked of: a Workspace file by any of its
+/// identities, or a registered attachment.
+export type ThumbnailTarget = FileTarget | MediaTarget;
+/// One answer per thumbnail: the derived image arrives whole, so this tier has
+/// no grant, no chunk reader and nothing held between calls. A Workspace
+/// image's is derived from its current content; an attachment chip's was
+/// derived when it was staged and does not record the original's size.
+export type MediaThumbnailResponse =
   | {
       state: "ready";
       thumbnail: {
-        mediaType: PreviewMediaType;
+        mediaType: "image/png" | "image/jpeg";
         sizeBytes: number;
         width: number;
         height: number;
+        source: PreviewSourceSize | null;
         securityEpoch: string;
         dataBase64: string;
       };
     }
-  | {
-      state: "missing" | "restricted" | "unsupported" | "error";
-    };
-export type AttachmentThumbnailResult =
+  | { state: "unsupported"; reason?: "image_limit" | "animated_image" }
+  | { state: "busy" | "missing" | "restricted" | "changing" | "error" };
+export type MediaThumbnailResult =
   | {
       state: "ready";
       image: FilePreviewImage;
+      /// The original's size, upright, when the Host knows it.
+      source: PreviewSourceSize | null;
       release: () => void;
     }
+  | { state: "unsupported"; reason?: "image_limit" | "animated_image" }
   | {
-      state: "missing" | "restricted" | "unsupported" | "error" | "capacity";
+      state: "missing" | "restricted" | "changing" | "error" | "capacity";
     };
 export type FilePreviewLoadOptions = {
   signal?: AbortSignal;
@@ -571,7 +604,8 @@ export type ToolPresentation =
         bytes: string | null;
         content: string;
       } | null;
-    };
+    }
+  | ScheduledTasksToolPresentation;
 export type ToolView = {
   afterOutputCount: number | null;
   bash: {
@@ -625,6 +659,8 @@ export const processToolKinds = [
   "generate_video",
   "deliver_file",
   "skill",
+  "manage_mcp",
+  "scheduled_tasks",
   "mcp",
   "other",
 ] as const;
@@ -671,7 +707,6 @@ export type ThinkingView = {
  * `linksComplete` is false when some paths were left out.
  */
 export type RunFileReferences = {
-  media: FileReferenceView[];
   links: FileReferenceView[];
   linksComplete: boolean;
 };
@@ -1127,6 +1162,7 @@ export const fileActionStates = [
   "revealed",
   "saved",
   "registered",
+  "outputs_full",
   "opened",
   "open_unsupported",
   "open_failed",
@@ -1156,15 +1192,24 @@ export type FileActionHandler = (
 ) => Promise<FileActionState>;
 export const fileOpenKinds = ["browser", "default_app"] as const;
 export type FileOpenKind = (typeof fileOpenKinds)[number];
-export type DeliveredOutputView = {
+export const outputKinds = ["image", "video", "file"] as const;
+export type OutputKind = (typeof outputKinds)[number];
+/// One output of a Run, whatever made it: what it is and where it shows in
+/// the reply decide how it is shown. `kind`, `anchor` and `sizeBytes` are null
+/// only for records from older history: a delivery with no kind or place, or
+/// generated media with no bytes to check against.
+export type OutputView = {
   updated?: true;
   // Where the Host opens this file; absent when it does not.
   open?: FileOpenKind;
   id: string;
   displayPath: string;
-  sizeBytes: string;
+  kind: OutputKind | null;
+  anchor: PresentationAnchor | null;
+  sizeBytes: string | null;
   redacted: boolean;
 };
+export type ConversationOutputView = OutputView & { runId: string };
 export type InstructionUseState =
   | "applied"
   | "absent"
@@ -1231,7 +1276,7 @@ export type RunView = {
   process: RunProcess;
   fileReferences?: RunFileReferences;
   fileChanges: RunFileChanges | null;
-  outputs: DeliveredOutputView[];
+  outputs: OutputView[];
 };
 export type ConversationContext = {
   pressure: {
@@ -1313,6 +1358,7 @@ export type PendingUi = {
   presentation:
     | { kind: "command"; command: string; description: string | null }
     | { kind: "read" | "write" | "edit" | "web_fetch"; target: string }
+    | ScheduledTasksPermissionPresentation
     | null;
   previousPolicy?: true;
   availableChoices: PermissionChoice[];
@@ -1331,6 +1377,13 @@ export type PendingUi = {
     | null;
   /** What a remembered answer covers when MetaWork offers its own scope. */
   remember: PermissionRemember | null;
+  /**
+   * Why a card that would offer to remember an allow offers only once: the
+   * reviewer judged a deny, the card hides part of the request, or a command
+   * runs code from a file or its own text. Null when the card offers
+   * `allow_session`, or would not offer it anyway.
+   */
+  onceOnly: PermissionOnceOnly | null;
   /** Why MetaWork leaves the request to a person, when it knows. */
   reason: PermissionReason | null;
   /**
@@ -1366,11 +1419,17 @@ export type PermissionRemember =
       target: string | null;
     }
   | { kind: "domain"; host: string };
+export type PermissionOnceOnly =
+  "reviewer_denied" | "hidden_content" | "runs_code";
 export type PermissionReason =
   | { kind: "sensitive_location" | "sensitive_command"; place: SensitivePlace }
   | { kind: "unverifiable_path" | "unverifiable_url" };
-export type PermissionChoice =
-  "deny_once" | "deny_session" | "allow_once" | "allow_session";
+/**
+ * A choice a permission card offers. No card offers a remembered denial
+ * (`deny_session`): the Bridge still accepts one, but the Renderer never
+ * sends it.
+ */
+export type PermissionChoice = "deny_once" | "allow_once" | "allow_session";
 export type PermissionReviewCause =
   | "unavailable"
   | "reviewer_concern"
@@ -1409,6 +1468,12 @@ export type UiRecord = {
   afterOutputCount?: number;
   review: PermissionReview | null;
   answeredBy: "user" | "reviewer" | "policy" | null;
+  /**
+   * Why MetaWork's own rules answered: a remembered choice (`grant`), a hard
+   * limit, or a host the user wrote in the Task. Present exactly when
+   * `answeredBy` is `policy`.
+   */
+  policyBasis: "grant" | "hard_limit" | "user_named_host" | null;
   reviewAuthority?: { approvalRevision: string; policyGeneration: string };
   reviewReason: string | null;
   requestId: string;
@@ -1609,7 +1674,7 @@ export const modelInputBlockers = [
 ] as const;
 
 export type TaskView = {
-  conversationOutputs?: (DeliveredOutputView & { runId: string })[];
+  conversationOutputs?: ConversationOutputView[];
   modelInputBlocker?: (typeof modelInputBlockers)[number];
   sessionCloseRetryAvailable?: true;
   signal: (typeof taskNavigationSignals)[number] | null;
@@ -1830,7 +1895,6 @@ export const emptyViewVersions: ViewVersions = {
   searchIndex: "0",
 };
 export type AppSnapshot = {
-  updates: UpdateView;
   inbox: InboxView;
   revision: string;
   blockVersions: ViewVersions;
@@ -1849,6 +1913,7 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runManifest: RunManifest[];
     task: TaskView;
+    officeRequest: OfficeRequestView | null;
   } | null;
   historyPage: {
     beforeRunId: string;
@@ -1944,6 +2009,7 @@ export type AppSnapshot = {
   skillManagement: SkillManagementSummary | null;
   mcp: McpManagementView | null;
   mcpInstallation: McpInstallation;
+  officeComponent: OfficeComponentView;
   workspaces: WorkspaceView[];
   scheduledTasks: ScheduledTaskView[] | null;
   tasks: TaskView[];
@@ -2177,6 +2243,33 @@ export const mcpRuntimeStatusValues = [
   "disconnected",
 ] as const;
 export const mcpConnectionRecoveryValues = ["reconnecting", "stopped"] as const;
+/**
+ * Why an MCP server's row needs the person, in Product's terms; the
+ * Renderer words each code (`mcp.diagnostic.<code>`). Product writes no
+ * sentence. `__fixtures__/mcp-diagnostics.fixture` lists every code Product
+ * writes; both ends test against it.
+ */
+export const mcpDiagnosticValues = [
+  "runtime_outcome_unknown",
+  "authorization_recovery_pending",
+  "connection_capacity_full",
+  "process_handshake_incomplete",
+  "executable_missing",
+  "executable_access_denied",
+  "executable_invalid",
+  "process_spawn_failed",
+  "host_resources_unavailable",
+  "process_stdio_closed",
+  "refresh_not_scheduled",
+  "refresh_paused",
+  "catalog_expired",
+  "configuration_not_applied",
+  "catalog_unavailable",
+  "catalog_not_observed",
+  "credential_unavailable",
+  "server_unavailable",
+  "configuration_or_catalog_invalid",
+] as const;
 export const mcpNewTaskAccessValues = [
   "available",
   "not_allowed",
@@ -2334,7 +2427,7 @@ export type McpManagementView = {
     /** Automatic reconnection of a `disconnected` server; null otherwise. */
     connectionRecovery: (typeof mcpConnectionRecoveryValues)[number] | null;
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
-    safeDiagnostic: string;
+    diagnostic: (typeof mcpDiagnosticValues)[number] | null;
     connectionTest: {
       status: "untested" | "testing" | "connected" | "failed";
       toolCount: number;
@@ -2363,10 +2456,62 @@ export type McpMutationResult = {
   desiredGeneration: string | null;
 };
 export type McpCreateResult = McpMutationResult & { serverId: string | null };
+export const officeComponentPhases = [
+  "not_installed",
+  "downloading",
+  "verifying",
+  "installing",
+  "ready",
+  "cancelled",
+  "failed",
+  "repair_required",
+] as const;
+export type OfficeComponentPhase = (typeof officeComponentPhases)[number];
+export const officeComponentFailures = [
+  "network",
+  "checksum",
+  "archive",
+  "no_space",
+  "storage",
+  "imports",
+  "blocked",
+  "timeout",
+] as const;
+export type OfficeComponentFailure = (typeof officeComponentFailures)[number];
+export const officeComponentActions = ["install", "repair", "cancel"] as const;
+export type OfficeComponentAction = (typeof officeComponentActions)[number];
+/**
+ * The managed Office Python component, `context.officeComponent`. `actions`
+ * are what the Host offers a Task's card; the card shows nothing else.
+ */
+export type OfficeComponentView = {
+  phase: OfficeComponentPhase;
+  reason: OfficeComponentFailure | null;
+  revision: number;
+  version: string;
+  python: string;
+  bytes: string;
+  installedBytes: string;
+  received: string;
+  /** How far a cancelled job got; null in every other phase. */
+  cancelledStage: "downloading" | "verifying" | "installing" | null;
+  actions: OfficeComponentAction[];
+};
+/**
+ * A Task's Office request, `taskPage.officeRequest`: its card's Run and what
+ * it allows. `continueBlocker` is why the Task would refuse the continuation
+ * as a message now, in the Composer's reasons.
+ */
+export type OfficeRequestView = {
+  runId: string;
+  canDecline: boolean;
+  canContinue: boolean;
+  continueBlocker: SendInputReason | null;
+};
+export type OfficeAnswerAction = OfficeComponentAction | "decline" | "continue";
+export type OfficeAnswerResult = { accepted: boolean };
 export const mcpInstallationPhases = [
   "preparing",
-  "needs_authorization",
-  "acquiring_credentials",
   "needs_credentials",
   "needs_oauth",
   "connecting",
@@ -2378,8 +2523,6 @@ export const mcpInstallationPhases = [
 ] as const;
 export const mcpInstallationFailures = [
   "invalid_request",
-  "credential_request_failed",
-  "credential_request_interrupted",
   "configuration_changed",
   "connection_failed",
   "authorization_failed",
@@ -2397,14 +2540,17 @@ export type McpInstallationOperation = {
   failure: (typeof mcpInstallationFailures)[number] | null;
   /** Present only when `failure` is `authorization_failed`. */
   authorizationFailure: McpAuthorizationFailure | null;
-  sourceOrigin: string;
+  /** An HTTP server's origin; null for STDIO. */
   targetOrigin: string | null;
+  /** A STDIO server's executable; null for HTTP. */
+  command: string | null;
   canCancel: boolean;
   missingCredentials: string[];
 };
 export type McpInstallation = {
   operations: McpInstallationOperation[];
-  notice: { taskId: string; runId: string } | null;
+  /** A ManageMcp request of that Run that MetaWork did not carry out. */
+  notice: { taskId: string; runId: string; action: "add" | "remove" } | null;
 };
 export type McpAuthorizationResult = {
   outcome:

@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  readFileSync,
+  rmSync,
+  mkdirSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readNativePackageManifest } from "./package-metadata.mjs";
+import { updateTestManifestName } from "./update-config.mjs";
 
 import {
   buildDeveloperIdRequirement,
@@ -23,7 +29,6 @@ import {
   parseDeveloperIdCertificateReport,
   parseMacosPackageArguments,
   parseNativePackageMetadata,
-  parseTeamIdentifier,
   requireSingleMacosExecutableArchitecture,
   verifyMacosMinimumSystemVersion,
 } from "./package-macos.mjs";
@@ -43,6 +48,7 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
   assert.deepEqual(macosDistributionForAgentCoreTarget("aarch64-macos"), {
     artifact: "arm64",
     sdkDiskImageName: `${artifactStem}-macos-aarch64-ReleaseSafe.dmg`,
+    sdkUpdateArchiveName: `${artifactStem}-macos-aarch64-ReleaseSafe-update.zip`,
     diskImageName: `${artifactStem}-macos-arm64.dmg`,
     diskImagePath: fileURLToPath(
       new URL(
@@ -58,6 +64,7 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
       ),
     ),
     targetId: "aarch64-macos",
+    updateTestKey: null,
   });
   assert.equal(
     macosDistributionForAgentCoreTarget("x86_64-macos").diskImageName,
@@ -66,6 +73,10 @@ test("distribution DMG metadata comes from the Native product manifest", () => {
   assert.equal(
     macosDistributionForAgentCoreTarget("x86_64-macos").sdkDiskImageName,
     `${artifactStem}-macos-x86_64-ReleaseSafe.dmg`,
+  );
+  assert.equal(
+    macosDistributionForAgentCoreTarget("x86_64-macos").sdkUpdateArchiveName,
+    `${artifactStem}-macos-x86_64-ReleaseSafe-update.zip`,
   );
   assert.throws(
     () => macosDistributionForAgentCoreTarget("x86_64-windows-msvc"),
@@ -104,11 +115,13 @@ test("macOS packaging signs unless asked not to", () => {
   assert.deepEqual(parseMacosPackageArguments([]), {
     architecture: "all",
     signing: "required",
+    updateTestKey: null,
   });
   for (const architecture of ["arm64", "x64", "all"]) {
     assert.deepEqual(parseMacosPackageArguments([architecture]), {
       architecture,
       signing: "required",
+      updateTestKey: null,
     });
   }
   // Unsigned has to be asked for: this entry only ever produces a release
@@ -118,11 +131,13 @@ test("macOS packaging signs unless asked not to", () => {
     assert.deepEqual(parseMacosPackageArguments(args), {
       architecture: "all",
       signing: "none",
+      updateTestKey: null,
     });
   }
   assert.deepEqual(parseMacosPackageArguments(["arm64", "--signing=none"]), {
     architecture: "arm64",
     signing: "none",
+    updateTestKey: null,
   });
   for (const [args, message] of [
     [["--signing"], /--signing must be none or required/u],
@@ -168,6 +183,7 @@ test("the SDK owns distribution signing and credentials-free ad hoc packaging", 
     "--notary-profile",
     "metawork-notary",
     "--archive",
+    "--update-archive",
   ]);
 });
 
@@ -280,12 +296,10 @@ test("macOS package architecture gate rejects mislabeled and universal executabl
   );
 });
 
-test("stage each target from its installed bundle and preserve the trimmed key", async (t) => {
+test("stage each target from its installed bundle", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "macos-stage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const key = path.join(root, "key");
   const stage = path.join(root, "stage");
-  writeFileSync(key, "  public-key\r\n");
   for (const arch of ["arm64", "x64"]) {
     const bundle = {
       root: path.join(root, arch),
@@ -294,18 +308,17 @@ test("stage each target from its installed bundle and preserve the trimmed key",
     mkdirSync(path.join(bundle.root, "bin"), { recursive: true });
     for (const name of ["rg", "ripgrep-LICENSE-MIT"])
       writeFileSync(path.join(bundle.root, "bin", name), arch + name);
-    await stageMacosInputs(bundle, stage, key);
+    await stageMacosInputs(bundle, stage);
     assert.equal(readFileSync(path.join(stage, "rg"), "utf8"), arch + "rg");
     assert.equal(
       readFileSync(path.join(stage, "ripgrep-LICENSE-MIT"), "utf8"),
       arch + "ripgrep-LICENSE-MIT",
     );
-    assert.equal(
-      readFileSync(path.join(stage, "native-update.keys"), "utf8"),
-      "public-key",
-    );
+    // The SDK writes the update keys from app.zon's .updates; nothing
+    // stages a copy of its own any more.
+    assert.equal(existsSync(path.join(stage, "native-update.keys")), false);
     rmSync(path.join(bundle.root, "bin/rg"));
-    await assert.rejects(stageMacosInputs(bundle, stage, key), /ENOENT/);
+    await assert.rejects(stageMacosInputs(bundle, stage), /ENOENT/);
   }
 });
 test("ZIP and DMG comparison rejects different bytes under identical names", async (t) => {
@@ -322,31 +335,29 @@ test("ZIP and DMG comparison rejects different bytes under identical names", asy
   assert.throws(() => compareAppTrees(a, b), /bundle file differs/);
 });
 
-test(
-  "rename the SDK archive per architecture and preserve the app in the update ZIP",
-  { skip: process.platform !== "darwin" },
-  async (t) => {
-    const root = await mkdtemp(path.join(tmpdir(), "macos-dmg-zip-"));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const app = path.join(root, "metawork.app"),
-      sdk = path.join(root, "sdk.dmg");
-    mkdirSync(app);
-    for (const target of macosPackageTargetIds("all")) {
-      const { diskImageName, updateArchivePath } =
-        macosDistributionForAgentCoreTarget(target);
-      const dmg = path.join(root, diskImageName),
-        zip = path.join(root, path.basename(updateArchivePath));
-      writeFileSync(sdk, target);
-      writeFileSync(path.join(app, "payload"), target);
-      prepareArchives(sdk, dmg, app, zip);
-      assert.equal(readFileSync(dmg, "utf8"), target);
-      assert.throws(() => readFileSync(sdk), /ENOENT/);
-      const unpack = path.join(root, target);
-      execFileSync("/usr/bin/ditto", ["-x", "-k", zip, unpack]);
-      compareAppTrees(app, path.join(unpack, "metawork.app"));
-    }
-  },
-);
+test("rename the SDK's DMG and update ZIP per architecture", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "macos-dmg-zip-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const target of macosPackageTargetIds("all")) {
+    const {
+      diskImageName,
+      updateArchivePath,
+      sdkDiskImageName,
+      sdkUpdateArchiveName,
+    } = macosDistributionForAgentCoreTarget(target);
+    const sdkDmg = path.join(root, sdkDiskImageName),
+      sdkZip = path.join(root, sdkUpdateArchiveName),
+      dmg = path.join(root, diskImageName),
+      zip = path.join(root, path.basename(updateArchivePath));
+    writeFileSync(sdkDmg, `${target} dmg`);
+    writeFileSync(sdkZip, `${target} zip`);
+    prepareArchives(sdkDmg, dmg, sdkZip, zip);
+    assert.equal(readFileSync(dmg, "utf8"), `${target} dmg`);
+    assert.equal(readFileSync(zip, "utf8"), `${target} zip`);
+    assert.throws(() => readFileSync(sdkDmg), /ENOENT/);
+    assert.throws(() => readFileSync(sdkZip), /ENOENT/);
+  }
+});
 
 const developerId = `1) ${fingerprint} "${distributionIdentityName}"`;
 const otherIdentity = `2) ${secondFingerprint} "Apple Distribution: Developer Name (${teamId})"`;
@@ -420,18 +431,6 @@ test("Developer ID certificate metadata binds the selected fingerprint and Team 
   );
 });
 
-test("Developer ID signature report requires an Apple-issued TeamIdentifier", () => {
-  assert.equal(parseTeamIdentifier(`TeamIdentifier=${teamId}\n`), teamId);
-  assert.throws(
-    () => parseTeamIdentifier("TeamIdentifier=not set\n"),
-    /no Apple-issued Team Identifier/u,
-  );
-  assert.throws(
-    () => parseTeamIdentifier(`Identifier=${localProductIdentity.bundleId}\n`),
-    /did not contain TeamIdentifier/u,
-  );
-});
-
 test("Developer ID verification policy binds identifier, Apple anchor, Team, and certificate", () => {
   assert.equal(
     buildDeveloperIdRequirement(
@@ -449,5 +448,30 @@ test("Developer ID verification policy binds identifier, Apple anchor, Team, and
         `Apple Distribution: Developer Name (${teamId})`,
       ),
     /invalid identity metadata/u,
+  );
+});
+
+test("an acceptance macOS package names its files *-updatetest and packages from the derived manifest", () => {
+  const key = Buffer.alloc(32, 9).toString("base64");
+  assert.deepEqual(
+    parseMacosPackageArguments(["arm64", "--update-test-key", key]),
+    { architecture: "arm64", signing: "required", updateTestKey: key },
+  );
+  const release = macosDistributionForAgentCoreTarget("aarch64-macos");
+  const acceptance = macosDistributionForAgentCoreTarget("aarch64-macos", {
+    updateTestKey: key,
+  });
+  assert.equal(
+    acceptance.diskImageName,
+    release.diskImageName.replace(/\.dmg$/u, "-updatetest.dmg"),
+  );
+  assert.match(acceptance.updateArchivePath, /-macos-arm64-updatetest\.zip$/u);
+  assert.equal(acceptance.updateTestKey, key);
+  assert.equal(acceptance.sdkDiskImageName, release.sdkDiskImageName);
+  const manifest = (args) => args[args.indexOf("--manifest") + 1];
+  assert.equal(manifest(nativePackageArgs(null)), "app.zon");
+  assert.equal(
+    manifest(nativePackageArgs(null, updateTestManifestName)),
+    ".app-updatetest.zon",
   );
 });

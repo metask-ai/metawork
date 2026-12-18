@@ -28,7 +28,7 @@ pub const metask_default_vision_model = "DeepSeek-V4.1-Flash-1017";
 pub const metask_default_image_model = "qwen-image-3.0-pro";
 pub const metask_images_generations_url =
     "https://www.metask-ai.com/v1/images/generations";
-pub const metask_default_video_model = "wan3.0-video-prime";
+pub const metask_default_video_model = "seedance-2.0-fast";
 pub const metask_videos_url = "https://www.metask-ai.com/v1/videos";
 pub const MediaKind = enum { image, video };
 
@@ -63,6 +63,19 @@ pub const Protocol = enum {
     anthropic_messages,
     openai_chat_completions,
     gemini_native,
+};
+
+/// The route a binding was made on: the source identity and the wire
+/// dialect. Models answers whether a model still serves it.
+pub const Route = struct {
+    source_generation: u64,
+    protocol: Protocol,
+};
+
+/// A model as a binding names it, for Models to answer about.
+pub const BoundModel = struct {
+    target: ModelRef,
+    route: Route,
 };
 
 /// Stable identity for a MetaWork-maintained official Provider recipe. This
@@ -487,6 +500,11 @@ pub const Target = struct {
     protocol: Protocol,
     model: []const u8,
     base_url: []const u8,
+
+    /// What the route states about its own model's execution.
+    pub fn declared(self: Target) ModelFacts {
+        return declaredFacts(self.model_declarations, self.model);
+    }
 };
 
 pub const ConfigInput = struct {
@@ -584,6 +602,29 @@ pub const CustomModelTestStatus = enum {
     testing,
     connected,
     failed,
+};
+
+/// What a custom model's test came to, as Application reports it. The
+/// person sees only whether it connected; the failure's detail is for its
+/// one record.
+pub const CustomModelTestResult = union(enum) {
+    connected,
+    failed: CustomModelTestFailure,
+};
+
+pub const CustomModelTestFailure = struct {
+    reason: Reason,
+    /// What the Provider answered when it refused the request.
+    http_status: ?u16 = null,
+    category: ?Category = null,
+    /// Where a request that got no answer failed.
+    transport: ?Transport = null,
+    /// Why the test could not start on this computer.
+    err: ?anyerror = null,
+
+    pub const Reason = enum { invalid_input, run_failed, provider_rejected, timed_out, invalid_result, cancelled, not_started };
+    pub const Category = enum { invalid_request, unauthorized, forbidden, not_found, rate_limited, provider_failure, other };
+    pub const Transport = enum { dns, connect, tls, write, read, invalid_http, other };
 };
 
 pub const CustomProviderCredentialStatus = enum {
@@ -723,9 +764,41 @@ pub const ManagementError = enum {
     local_resource_exhausted,
 };
 
+/// The source an accepted create committed, as the Models view publishes it.
+/// Held by value: Models generated the identity, so the command holds none.
+pub const CreatedProvider = struct {
+    id_bytes: [Limits.instance_id_bytes]u8,
+    id_len: u8,
+    provider_revision: u64,
+    source_generation: u64,
+    catalog_generation: u64,
+
+    pub fn of(view: CustomProviderView) CreatedProvider {
+        std.debug.assert(view.id.len != 0 and view.id.len <= Limits.instance_id_bytes);
+        var created: CreatedProvider = .{
+            .id_bytes = undefined,
+            .id_len = @intCast(view.id.len),
+            .provider_revision = view.provider_revision,
+            .source_generation = view.source_generation,
+            .catalog_generation = view.catalog_generation,
+        };
+        @memcpy(created.id_bytes[0..view.id.len], view.id);
+        return created;
+    }
+
+    pub fn id(self: *const CreatedProvider) []const u8 {
+        return self.id_bytes[0..self.id_len];
+    }
+};
+
 pub const CommandResult = struct {
     accepted: bool,
     error_code: ?ManagementError = null,
+    /// The source whose identity an accepted command may have changed:
+    /// what was bound to it is judged again. Borrowed from the command.
+    authority_changed: ?[]const u8 = null,
+    /// The source an accepted create committed; null for every other result.
+    created: ?CreatedProvider = null,
 
     pub fn acceptedResult() CommandResult {
         return .{ .accepted = true };

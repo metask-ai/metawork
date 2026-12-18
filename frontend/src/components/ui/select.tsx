@@ -74,7 +74,7 @@ export const Select = {
   }: ComponentProps<typeof BaseSelect.Trigger>) => (
     <BaseSelect.Trigger
       className={cn(
-        "flex h-9 w-full items-center justify-between gap-2 rounded-[7px] px-3 text-sm",
+        "flex h-9 w-full items-center justify-between gap-2 rounded-[7px] px-3 text-[length:var(--text-control)]",
         controlBase,
         controlFocus,
         className,
@@ -104,7 +104,7 @@ export const Select = {
     <BaseSelect.Popup
       className={cn(
         "ui-popup-motion",
-        "max-h-[var(--available-height)] min-w-[var(--anchor-width)] overflow-y-auto rounded-[7px] border border-(--ui-border) bg-(--ui-surface-panel) p-1 text-sm text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
+        "max-h-[var(--available-height)] min-w-[var(--anchor-width)] overflow-y-auto rounded-[7px] border border-(--ui-border) bg-(--ui-surface-panel) p-1 text-[length:var(--text-control)] text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
         className,
       )}
       {...props}
@@ -117,7 +117,10 @@ export const Select = {
     ...props
   }: ComponentProps<typeof BaseSelect.GroupLabel>) => (
     <BaseSelect.GroupLabel
-      className={cn("px-2 py-1 text-xs text-(--ui-content-muted)", className)}
+      className={cn(
+        "px-2 py-1 text-[length:var(--text-label)] text-(--ui-content-muted)",
+        className,
+      )}
       {...props}
     />
   ),

@@ -6,6 +6,7 @@ export type TaskPanelTabViewState = {
   previewMode: FilePreviewMode;
   scrollTop: number;
   expandedFiles: Record<string, boolean>;
+  outputFilter?: { query: string; category: string; expanded: boolean };
 };
 
 const defaultViewState: TaskPanelTabViewState = {
@@ -46,6 +47,16 @@ export function useTaskPanelViewStates(validTabIds: ReadonlySet<string>) {
 
   return {
     stateFor,
+    // Opening a file from a reply asks for its rendered result. Merely
+    // switching between existing tabs still restores the user's last mode.
+    showResult(tabId: string) {
+      if (stateFor(tabId).previewMode !== "source") return;
+      update(tabId, (current) => ({
+        ...current,
+        previewMode: "preview",
+        scrollTop: 0,
+      }));
+    },
     reset(tabId: string) {
       setStates((current) => {
         if (!(tabId in current)) return current;
@@ -59,6 +70,12 @@ export function useTaskPanelViewStates(validTabIds: ReadonlySet<string>) {
     },
     setScrollTop(tabId: string, scrollTop: number) {
       update(tabId, (current) => ({ ...current, scrollTop }));
+    },
+    setOutputFilter(
+      tabId: string,
+      outputFilter: TaskPanelTabViewState["outputFilter"],
+    ) {
+      update(tabId, (current) => ({ ...current, outputFilter }));
     },
     setFileExpanded(tabId: string, displayPath: string, expanded: boolean) {
       update(tabId, (current) => ({

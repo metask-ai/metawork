@@ -19,6 +19,7 @@ export type ModelVendor =
   | "gemini"
   | "mimo"
   | "deepseek"
+  | "doubao"
   | "glm"
   | "kimi"
   | "minimax"
@@ -46,7 +47,6 @@ export type NewTaskModelSelectionState = {
   options: NewTaskModelOption[];
   selectedModelId: string;
   selectedModelLabel: string;
-  selectedMetadata: ModelMetadata | null;
   intent: NewTaskModelSelectionIntent | null;
 };
 
@@ -60,6 +60,7 @@ function catalogModelVendor(modelId: string): ModelVendor {
     case "gemini":
     case "mimo":
     case "deepseek":
+    case "doubao":
     case "glm":
     case "kimi":
     case "minimax":
@@ -127,7 +128,6 @@ export function newTaskModelSelectionState(
       : selected
         ? modelDisplayLabel(models, selected)
         : "",
-    selectedMetadata: selectedOption?.metadata ?? null,
     intent,
   };
 }

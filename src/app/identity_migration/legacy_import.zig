@@ -21,10 +21,12 @@
 //! longer refers to, is retired and leaves the list; one that is gone just
 //! leaves it. An owner is done once nothing of it waits.
 //!
-//! Only the switched release build on macOS can have anything waiting.
-//! Remove when: two public releases (<V+1>, <V+2>) have shipped after <V>,
-//! the release that switches to the release identity.
-//! Upgrading from 0.3.x after removal: install <V+2> and open it once first.
+//! Only the release build on macOS can have anything waiting.
+//! Remove when: 90 days have passed since <V>, the release that switches
+//! to the release identity, and at least two public releases have shipped
+//! after it.
+//! Upgrading from 0.3.x after removal: install the last release before the
+//! removal and open it once first.
 //! Remove together: this file and credentials_macos.zig; their calls in
 //! root.zig and the Bridge host in src/app.zig; the record's `waiting` and
 //! import fields; the command `metawork.identity.legacyCredentials`

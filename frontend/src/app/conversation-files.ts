@@ -154,20 +154,6 @@ export function conversationFiles(
             run.submittedAtUnixMs,
           ),
         );
-    for (const file of run.fileReferences?.media ?? [])
-      if (file.displayPath)
-        add(
-          workspaceConversationFile(
-            {
-              kind: "reference",
-              taskId: task.id,
-              runId: run.id,
-              fileReferenceId: file.id,
-            },
-            file.displayPath,
-            run.submittedAtUnixMs,
-          ),
-        );
     const aliases = runFileReferenceLinks(run);
     for (const [kind, value] of replyMentions(
       task.id,

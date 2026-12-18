@@ -1,6 +1,6 @@
 {
   "name": "@metawork/desktop",
-  "version": "0.3.7",
+  "version": "0.3.9",
   "private": true,
   "license": "MIT",
   "engines": {
@@ -12,7 +12,6 @@
   "scripts": {
     "deps:target": "node scripts/install-target-deps.mjs",
     "dev": "node scripts/dev.mjs",
-    "office:check": "node scripts/build-office-skills.mjs --check",
     "check": "node scripts/agentcore-package.mjs && npm --workspace @metawork/renderer run check && npm run check:sdk",
     "check:sdk": "native check . --strict",
     "test": "node scripts/run-tests.mjs",
@@ -28,8 +27,8 @@
     "archive:check": "node scripts/check-archive-environment.mjs"
   },
   "devDependencies": {
-    "@native-sdk/cli": "npm:@zogien/native-sdk@0.11.1-fork.9",
-    "@zogien/agent-sdk": "0.21.1-fork.2",
+    "@native-sdk/cli": "npm:@zogien/native-sdk@0.11.1-fork.10",
+    "@zogien/agent-sdk": "0.22.0-fork.1",
     "prettier": "3.9.5"
   }
 }

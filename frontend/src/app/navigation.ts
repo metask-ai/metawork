@@ -179,17 +179,22 @@ export function useNavigation(input: NavigationInput) {
     pendingTaskSelection.current = null;
     showPage(destination);
   }
-  function openSettings(target: SettingsFocusTarget = "title") {
+  function openSettings(
+    target: SettingsFocusTarget = "title",
+    returnFocus?: HTMLElement | null,
+  ) {
     if (modelSetup.open) {
       modelSetup.returnFocus.current = null;
       modelSetup.finish();
     }
     if (!settingsOpen) {
-      settingsRestoreFocus.current = modelSetup.open
-        ? composer.current
-        : document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
+      settingsRestoreFocus.current =
+        returnFocus ??
+        (modelSetup.open
+          ? composer.current
+          : document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null);
     }
     navigationWriter.openSettings(target);
   }
@@ -209,7 +214,7 @@ export function useNavigation(input: NavigationInput) {
       dispatch({ type: "task.draft.opened", projectId });
       if (created) {
         pendingTaskSelection.current = created;
-        void refreshSnapshot();
+        void refreshSnapshot().catch(() => undefined);
       }
       window.requestAnimationFrame(() => composer.current?.focus());
     },

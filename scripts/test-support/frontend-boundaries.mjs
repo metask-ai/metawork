@@ -148,8 +148,10 @@ export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
  * R7: the Host access points. Getting the client, whether through
  * `useHostClient` or by importing services/client.ts for a value, is for a
  * feature's hooks (`features/<x>/hooks.ts` or `features/<x>/hooks/`) and
- * app/provider.tsx. services/ itself is the implementation. While app/ files
- * still name client members, R10 caps them and R7 lets them be.
+ * app/provider.tsx. services/ itself is the implementation. The app/ files
+ * R10 lists are registered Host access points too: App.tsx for the shell's
+ * own (native events, notification text, external links, the file menu),
+ * and the provider-level resources; R10 caps the client members each names.
  * The connection handle, `useHostConnection`, installs the snapshot
  * acceptance hub and sets the view scope, and `HostProvider` makes the
  * connection and takes the command bar port: only app/ takes them.
@@ -198,13 +200,16 @@ export const storeProviders = {
 };
 
 /**
- * R10, the migration ratchet: the most distinct `client.<member>` an app/
- * file may name. Each migration PR lowers its number; an app/ file not listed
- * may name none, so calls cannot move into a new app/ file. Counted on the
- * syntax tree: member accesses whose object is `client` (or `….client`).
+ * R10: the most distinct `client.<member>` an app/ file may name, each cap
+ * what the file names now. An app/ file not listed may name none, so a
+ * feature's requests cannot land in app/: they belong in the feature's
+ * hooks (R7). The two legacy imports are registered transition code and
+ * leave the table with their files (docs/transition-compatibility.md).
+ * Counted on the syntax tree: member accesses whose object is `client` (or
+ * `….client`).
  */
 export const clientMemberCaps = {
-  "app/App.tsx": 38,
+  "app/App.tsx": 6,
   "app/host-settings.ts": 2,
   "app/legacy-handoff-drafts-import.ts": 2,
   "app/legacy-preferences-import.ts": 1,
@@ -510,8 +515,8 @@ export function checkBoundaries(files, options = {}) {
       );
 
     // R7 sorts out the layers that may reach services/ at all; R5 keeps the
-    // rest away. app/ files still under R10's caps are left to it until
-    // they migrate.
+    // rest away. The app/ files R10 caps are registered access points, which
+    // it holds to their caps.
     const hostAccessChecked =
       composition.has(from.layer) &&
       !isHostAccessPoint(path) &&
@@ -616,7 +621,7 @@ export function checkBoundaries(files, options = {}) {
           "R10",
           path,
           null,
-          `names ${members.size} distinct client members; the ratchet allows ${cap}`,
+          `names ${members.size} distinct client members; R10 allows ${cap}`,
         );
     }
   }

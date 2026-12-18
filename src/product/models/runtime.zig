@@ -23,6 +23,21 @@ pub const Expect = union(enum) {
     current,
     /// The identity a binding or a submitted choice was made against.
     bound: u64,
+    /// The identity and the wire dialect a binding was made on: a model that
+    /// now serves another dialect is not the bound one (`missing`).
+    route: contract.Route,
+};
+
+/// Every way resolving a model can fail. A refusal of the request itself
+/// (an unknown or stale choice) is `null`, not an error.
+pub const ResolveError = std.mem.Allocator.Error || error{
+    /// The source's provider record cannot make a candidate.
+    InvalidProvider,
+    /// The credential store cannot be read now.
+    CredentialStoreUnavailable,
+    /// The model is there at the bound identity but now serves another
+    /// wire dialect.
+    ProtocolChanged,
 };
 
 /// What Models says about one model now, without a credential.
@@ -124,7 +139,7 @@ pub const TestSupport = if (builtin.is_test) struct {
         defer candidate.deinit();
         if (candidate.defaultSelection() == null) return;
         if (!candidate.clearDefault(try runtime.freshGeneration(candidate.selection_revision))) return error.TestUnexpectedResult;
-        if (!runtime.commitCandidate(&candidate, true, .bookkeeping).accepted) return error.TestUnexpectedResult;
+        if (!runtime.commitCandidate(&candidate, true, .bookkeeping, null).accepted) return error.TestUnexpectedResult;
     }
 
     pub fn refreshMetaskCatalog(
@@ -248,6 +263,27 @@ fn FixedText(comptime capacity: usize) type {
         }
     };
 }
+
+/// The Models changes a person asks for, as their failure record names them.
+pub const Operation = enum {
+    create_provider,
+    update_provider,
+    remove_provider,
+    test_model,
+    add_model,
+    replace_model,
+    remove_model,
+    complete_test,
+    update_base_url,
+    replace_credential,
+    set_reasoning_effort,
+    reset_store,
+};
+
+/// The step of a change that failed: fresh generations, building the
+/// canonical bytes, the credential store, the registry's own bookkeeping,
+/// committing, reading the store back, or replacing it with an empty one.
+const FailureStage = enum { entropy, encode, credential, registry, commit, load, replace };
 
 const CanonicalCommitOutcome = enum {
     committed,
@@ -704,17 +740,8 @@ pub const Runtime = struct {
 
     /// Metask answers by its own catalog alone; only a Custom Provider needs
     /// models.json to be trusted.
-    pub fn selectionCatalogAvailability(models: contract.ModelsView, intent_source: ?[]const u8) enum { available, catalog_loading, catalog_unavailable } {
-        const source_scope = scope: {
-            const source_id = intent_source orelse break :scope null;
-            for (models.providers) |provider|
-                if (std.mem.eql(u8, provider.id, source_id)) break :scope source_id;
-            for (models.custom_providers) |provider|
-                if (std.mem.eql(u8, provider.id, source_id)) break :scope source_id;
-            break :scope null;
-        };
+    pub fn selectionCatalogAvailability(models: contract.ModelsView) enum { available, catalog_loading, catalog_unavailable } {
         if (models.persistence_health == .ready) for (models.custom_providers) |provider| {
-            if (source_scope) |source_id| if (!std.mem.eql(u8, provider.id, source_id)) continue;
             if (provider.state != .ready or !provider.enabled or provider.credential_status != .ready or
                 provider.source_generation == 0 or provider.catalog_generation == 0) continue;
             for (provider.models) |model| {
@@ -723,7 +750,6 @@ pub const Runtime = struct {
         };
         var loading = false;
         for (models.providers) |provider| {
-            if (source_scope) |source_id| if (!std.mem.eql(u8, provider.id, source_id)) continue;
             switch (provider.catalog_state) {
                 .ready => {
                     if (provider.source_generation != 0 and provider.catalog_generation != 0 and provider.models.len != 0) return .available;
@@ -738,17 +764,43 @@ pub const Runtime = struct {
     /// What Models says about one model now, without a credential. It reports
     /// Models facts only; what each answer means is the consumer's to decide.
     pub fn lookup(self: *Runtime, target: contract.ModelRef, expect: Expect) Lookup {
+        const answer = self.lookupSource(target, switch (expect) {
+            .current => null,
+            .bound => |generation| generation,
+            .route => |route| route.source_generation,
+        });
+        return switch (expect) {
+            .route => |route| switch (answer) {
+                .present => |found| if (found.target.protocol == route.protocol) answer else .missing,
+                .source_changed, .not_ready, .missing => answer,
+            },
+            .current, .bound => answer,
+        };
+    }
+
+    /// What Models says about a model as a binding names it.
+    pub fn lookupBound(self: *Runtime, bound: contract.BoundModel) Lookup {
+        return self.lookup(bound.target, .{ .route = bound.route });
+    }
+
+    /// Whether a source that changed identity stays changed: a Custom
+    /// Provider's new key or endpoint never becomes the old one again, while
+    /// the Metask source is one account at a time and another account's
+    /// catalog may give way to the bound one's.
+    pub fn sourceChangeLasts(target: contract.ModelRef) bool {
+        return !std.mem.eql(u8, target.source_id, contract.metask_source_id);
+    }
+
+    /// `bound`: the source identity asked about; null for the current one.
+    fn lookupSource(self: *Runtime, target: contract.ModelRef, bound: ?u64) Lookup {
         self.assertMainThread();
-        if (std.mem.eql(u8, target.source_id, contract.metask_source_id)) return self.lookupMetask(target.model_id, expect);
+        if (std.mem.eql(u8, target.source_id, contract.metask_source_id)) return self.lookupMetask(target.model_id, bound);
         // Before any provider is looked for: a models.json this version
         // cannot read lists none, and that is "not now", never "gone".
         if (!self.store_healthy) return .not_ready;
         const provider = findProviderView(self.registry.views(), target.source_id) orelse return .source_changed;
         if (!provider.enabled) return .source_changed;
-        switch (expect) {
-            .current => {},
-            .bound => |generation| if (provider.source_generation != generation) return .source_changed,
-        }
+        if (bound) |generation| if (provider.source_generation != generation) return .source_changed;
         // A missing credential keeps its generation until a new key brings a
         // new one, so it is not yet an answer about this model.
         if (provider.credential_status != .ready) return .not_ready;
@@ -770,14 +822,11 @@ pub const Runtime = struct {
         } };
     }
 
-    fn lookupMetask(self: *Runtime, model_id: []const u8, expect: Expect) Lookup {
+    fn lookupMetask(self: *Runtime, model_id: []const u8, bound: ?u64) Lookup {
         const catalog = if (self.metask.catalog) |*value| value else return .not_ready;
         // Content always comes with its account's source identity.
         const source = self.metask_source orelse return .not_ready;
-        switch (expect) {
-            .current => {},
-            .bound => |generation| if (source.generation != generation) return .source_changed,
-        }
+        if (bound) |generation| if (source.generation != generation) return .source_changed;
         const protocol = catalog.modelProtocol(model_id) orelse return .missing;
         // Metask declares only routes it has an endpoint for.
         const base_url = contract.metaskEndpoint(protocol) orelse return .missing;
@@ -801,6 +850,18 @@ pub const Runtime = struct {
             .present => |found| if (found.catalog_generation == catalog_generation) found else null,
             .source_changed, .not_ready, .missing => null,
         };
+    }
+
+    /// `exact`, and on the bound wire dialect too.
+    pub fn exactRoute(self: *Runtime, target: contract.ModelRef, route: contract.Route, catalog_generation: u64) ?Present {
+        const found = self.exact(target, route.source_generation, catalog_generation) orelse return null;
+        return if (found.target.protocol == route.protocol) found else null;
+    }
+
+    /// Where Models reads the Metask credential of the moment when it
+    /// resolves.
+    pub fn setMetaskCredentials(self: *Runtime, credentials: ?ports.MetaskCredentials) void {
+        self.metask_credentials = credentials;
     }
 
     /// What the Metask source can do now, for the account it follows: the
@@ -1139,7 +1200,7 @@ pub const Runtime = struct {
         var candidate = self.registry.clone() catch return;
         defer candidate.deinit();
         candidate.configureMetaskSource(source.principal.view(), source.generation) catch return;
-        _ = self.commitCandidate(&candidate, false, .bookkeeping);
+        _ = self.commitCandidate(&candidate, false, .bookkeeping, null);
     }
 
     pub const VisionTarget = struct {
@@ -1242,12 +1303,22 @@ pub const Runtime = struct {
         const public_catalog = self.metask_public_catalog orelse return .unavailable;
         if (!public_catalog.reasoningChoices(target.model_id).offers(effort)) return .unavailable;
         if (contract.rememberedReasoningEffort(self.reasoning_efforts.items, target.model_id) == effort) return .accepted;
-        var next = self.nextReasoningEfforts(public_catalog, target.model_id, effort) catch return .persistence_failed;
+        var next = self.nextReasoningEfforts(public_catalog, target.model_id, effort) catch |err| {
+            self.recordFailure(.set_reasoning_effort, .encode, err, contract.ReasoningEffortResult.persistence_failed);
+            return .persistence_failed;
+        };
         const saved = saved: {
+            // A store that could not be opened at start was not written to.
             const store = if (self.efforts_store) |*value| value else break :saved false;
-            const bytes = encodeReasoningEfforts(self.allocator, next.items) catch break :saved false;
+            const bytes = encodeReasoningEfforts(self.allocator, next.items) catch |err| {
+                self.recordFailure(.set_reasoning_effort, .encode, err, contract.ReasoningEffortResult.persistence_failed);
+                break :saved false;
+            };
             defer self.allocator.free(bytes);
-            store.commit(bytes) catch break :saved false;
+            store.commitWithCause(bytes) catch |err| {
+                self.recordFailure(.set_reasoning_effort, .commit, err, contract.ReasoningEffortResult.persistence_failed);
+                break :saved false;
+            };
             break :saved true;
         };
         if (!saved) {
@@ -1337,18 +1408,27 @@ pub const Runtime = struct {
         contract.validateCustomProviderCommand(command) catch
             return .rejected(.invalid_provider);
         if (!self.store_healthy) return .rejected(.persistence_unavailable);
+        const operation: Operation = switch (command) {
+            .create => .create_provider,
+            .update => .update_provider,
+            .remove => .remove_provider,
+            .test_model => .test_model,
+            .add_custom_model => .add_model,
+            .replace_custom_model => .replace_model,
+            .remove_custom_model => .remove_model,
+        };
         var candidate = self.registry.clone() catch |err| return .rejected(mapRegistryError(err));
         defer candidate.deinit();
         switch (command) {
             .create => |value| {
                 if (value.spec.builtin_provider_id != null)
                     return .rejected(.invalid_provider);
-                const provider_revision = self.freshGeneration(0) catch
-                    return .rejected(.local_resource_exhausted);
-                const source_generation = self.freshGeneration(provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
-                const catalog_generation = self.freshGeneration(source_generation) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(0) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const source_generation = self.freshGeneration(provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const catalog_generation = self.freshGeneration(source_generation) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 candidate.create(value, provider_revision, source_generation, catalog_generation) catch |err|
                     return .rejected(mapRegistryError(err));
             },
@@ -1360,12 +1440,12 @@ pub const Runtime = struct {
                     return .rejected(.invalid_provider);
                 const authority_changed = current.protocol != value.spec.protocol or
                     !std.mem.eql(u8, current.normalized_base_url, value.spec.normalized_base_url);
-                const provider_revision = self.freshGeneration(current.provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 const source_generation = if (authority_changed)
                     self.freshGeneration(candidate.sourceGenerationForProvider(current.id) orelse
-                        return .rejected(.provider_not_found)) catch
-                        return .rejected(.local_resource_exhausted)
+                        return .rejected(.provider_not_found)) catch |err|
+                        return self.refuse(operation, .entropy, err, .local_resource_exhausted)
                 else
                     null;
                 candidate.update(value, provider_revision, source_generation) catch |err|
@@ -1380,20 +1460,20 @@ pub const Runtime = struct {
             .add_custom_model => |value| {
                 const current = findProviderView(candidate.views(), value.source_id) orelse
                     return .rejected(.provider_not_found);
-                const provider_revision = self.freshGeneration(current.provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
-                const catalog_generation = self.freshGeneration(current.catalog_generation) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const catalog_generation = self.freshGeneration(current.catalog_generation) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 candidate.addCustomModel(value, provider_revision, catalog_generation) catch |err|
                     return .rejected(mapRegistryError(err));
             },
             .replace_custom_model => |value| {
                 const current = findProviderView(candidate.views(), value.selection.source_id) orelse
                     return .rejected(.provider_not_found);
-                const provider_revision = self.freshGeneration(current.provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
-                const catalog_generation = self.freshGeneration(current.catalog_generation) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const catalog_generation = self.freshGeneration(current.catalog_generation) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 candidate.replaceCustomModel(
                     value,
                     provider_revision,
@@ -1403,10 +1483,10 @@ pub const Runtime = struct {
             .remove_custom_model => |value| {
                 const current = findProviderView(candidate.views(), value.selection.source_id) orelse
                     return .rejected(.provider_not_found);
-                const provider_revision = self.freshGeneration(current.provider_revision) catch
-                    return .rejected(.local_resource_exhausted);
-                const catalog_generation = self.freshGeneration(current.catalog_generation) catch
-                    return .rejected(.local_resource_exhausted);
+                const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
+                const catalog_generation = self.freshGeneration(current.catalog_generation) catch |err|
+                    return self.refuse(operation, .entropy, err, .local_resource_exhausted);
                 candidate.removeCustomModel(
                     value,
                     provider_revision,
@@ -1414,21 +1494,92 @@ pub const Runtime = struct {
                 ) catch |err| return .rejected(mapRegistryError(err));
             },
         }
-        return self.commitCandidate(&candidate, true, .authority);
+        var result = self.commitCandidate(&candidate, true, .authority, operation);
+        // Only a provider's update or removal can change a source's identity.
+        if (result.accepted) result.authority_changed = switch (command) {
+            .update => |value| value.selection.source_id,
+            .remove => |value| value.source_id,
+            else => null,
+        };
+        return result;
     }
 
     pub fn completeTest(
         self: *Runtime,
         command: contract.CustomModelTestCommand,
-        succeeded: bool,
+        result: contract.CustomModelTestResult,
     ) contract.CommandResult {
         self.assertMainThread();
         if (!self.store_healthy) return .rejected(.persistence_unavailable);
         var candidate = self.registry.clone() catch |err| return .rejected(mapRegistryError(err));
         defer candidate.deinit();
-        candidate.completeTest(command, succeeded) catch |err|
+        candidate.completeTest(command, result == .connected) catch |err|
             return .rejected(mapRegistryError(err));
-        return self.commitCandidate(&candidate, true, .authority);
+        const committed = self.commitCandidate(&candidate, true, .authority, .complete_test);
+        // Only a result the model now shows is recorded; a stale one changed
+        // nothing.
+        if (committed.accepted) switch (result) {
+            .connected => {},
+            .failed => |failure| self.recordTestFailed(failure),
+        };
+        return committed;
+    }
+
+    const TestStage = enum { probe, start };
+
+    /// A custom model's test that failed, once, with what the Provider
+    /// answered or where it failed. The person sees only that it failed. A
+    /// probe cancelled while closing is no verdict and is not recorded.
+    fn recordTestFailed(self: *const Runtime, failure: contract.CustomModelTestFailure) void {
+        const origin: log.Origin = switch (failure.reason) {
+            .cancelled => return,
+            // The key, the address and the model are what the person entered.
+            .provider_rejected => if (failure.category) |category| switch (category) {
+                .unauthorized, .forbidden, .invalid_request, .not_found => log.Origin.user,
+                .rate_limited, .provider_failure => .external_service,
+                .other => .unknown,
+            } else .external_service,
+            .invalid_result => .external_service,
+            .timed_out => .unknown,
+            .run_failed => if (failure.transport != null) log.Origin.environment else .internal,
+            .invalid_input, .not_started => .internal,
+        };
+        const sink = self.log_sink orelse return;
+        sink.record(.warn, .@"models.operation_failed", .{
+            .operation = Operation.test_model,
+            .stage = if (failure.reason == .not_started) TestStage.start else TestStage.probe,
+            .reason = failure.reason,
+            .http_status = failure.http_status,
+            .category = failure.category,
+            .transport = failure.transport,
+            .@"error" = failure.err,
+            .origin = origin,
+        });
+    }
+
+    /// A test that could not start because its key could not be read or its
+    /// request could not be configured.
+    pub fn recordTestStartRefused(self: *const Runtime, err: anyerror) void {
+        const origin: log.Origin = switch (err) {
+            // The vault holds no key for a Provider that says it has one,
+            // which resolveModel takes for a missing credential, or the
+            // model now serves another dialect: state, not a failure.
+            error.CredentialNotFound, error.ProtocolChanged => return,
+            // A key stored empty or unusable as a header, a request that
+            // cannot be configured, or no memory.
+            error.InvalidProvider, error.InvalidExecutionConfig, error.OutOfMemory => .internal,
+            error.CredentialStoreUnavailable => .environment,
+            // Every other refusal is the credential vault's own.
+            else => log.storageFailureOrigin(err),
+        };
+        const sink = self.log_sink orelse return;
+        sink.record(.warn, .@"models.operation_failed", .{
+            .operation = Operation.test_model,
+            .stage = TestStage.start,
+            .reason = contract.ManagementError.test_unavailable,
+            .@"error" = err,
+            .origin = origin,
+        });
     }
 
     /// Recovers the Models canonical store without destroying a valid current
@@ -1439,11 +1590,11 @@ pub const Runtime = struct {
         if (self.store == null or self.store_healthy)
             return .rejected(.persistence_unavailable);
         const store = if (self.store) |*value| value else return .rejected(.persistence_unavailable);
-        const bytes_optional = store.loadAlloc(self.allocator) catch |err| return switch (err) {
+        const bytes_optional = store.loadAllocWithCause(self.allocator) catch |err| return switch (err) {
             // Too large to read here: set aside as it is, unread.
             error.TooLarge => self.installEmpty(store, .too_large),
-            error.OutOfMemory => .rejected(.local_resource_exhausted),
-            else => .rejected(.persistence_unavailable),
+            error.OutOfMemory => self.refuse(.reset_store, .load, err, .local_resource_exhausted),
+            else => self.refuse(.reset_store, .load, err, .persistence_unavailable),
         };
         if (bytes_optional) |bytes| {
             defer self.allocator.free(bytes);
@@ -1457,10 +1608,10 @@ pub const Runtime = struct {
             defer restored.deinit();
             if (restored.reconcileInterruptedTests()) {
                 const reconciled = registry_impl.encodeAlloc(self.allocator, &restored) catch |err|
-                    return .rejected(mapRegistryError(err));
+                    return self.refuse(.reset_store, .encode, err, mapRegistryError(err));
                 defer self.allocator.free(reconciled);
-                if (commitCanonical(self.allocator, store, reconciled) != .committed)
-                    return .rejected(.persistence_unavailable);
+                if (commitCanonical(self.allocator, store, reconciled).failure()) |err|
+                    return self.refuse(.reset_store, .commit, err, .persistence_unavailable);
             }
             self.registry.replace(&restored);
             self.setStoreHealthy(true, .unknown);
@@ -1490,7 +1641,7 @@ pub const Runtime = struct {
     };
 
     fn installEmpty(self: *Runtime, store: *registry_impl.FileStore, source: EmptySource) contract.CommandResult {
-        self.replaceWithEmpty(store, source) catch |err| return .rejected(switch (err) {
+        self.replaceWithEmpty(store, source) catch |err| return self.refuse(.reset_store, .replace, err, switch (err) {
             error.OutOfMemory, error.Capacity, error.InvalidProvider, error.GenerationMismatch, error.ProviderNotFound, error.ModelNotFound, error.InvalidData => mapRegistryError(err),
             else => .persistence_unavailable,
         });
@@ -1591,18 +1742,18 @@ pub const Runtime = struct {
         defer self.allocator.free(endpoint);
         if (std.mem.eql(u8, current.normalized_base_url, endpoint))
             return .acceptedResult();
-        const provider_revision = self.freshGeneration(current.provider_revision) catch
-            return .rejected(.local_resource_exhausted);
+        const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+            return self.refuse(.update_base_url, .entropy, err, .local_resource_exhausted);
         const source_generation = self.freshGeneration(
             candidate.sourceGenerationForProvider(current.id) orelse
                 return .rejected(.provider_not_found),
-        ) catch return .rejected(.local_resource_exhausted);
+        ) catch |err| return self.refuse(.update_base_url, .entropy, err, .local_resource_exhausted);
         candidate.update(.{
             .selection = selection,
             .spec = definition.spec(endpoint),
         }, provider_revision, source_generation) catch |err|
             return .rejected(mapRegistryError(err));
-        return self.commitCandidate(&candidate, true, .authority);
+        return self.commitCandidate(&candidate, true, .authority, .update_base_url);
     }
 
     fn createWithResolvedCredential(
@@ -1617,35 +1768,36 @@ pub const Runtime = struct {
             return .rejected(.invalid_provider);
         const vault = self.credential_vault orelse return .rejected(.capture_unavailable);
         var slot_storage: [ports.credential_slot_bytes]u8 = undefined;
-        const slot_id = vault.generateSlot(&slot_storage) catch
-            return .rejected(.credential_write_failed);
+        const operation: Operation = .create_provider;
+        const slot_id = vault.generateSlot(&slot_storage) catch |err|
+            return self.refuse(operation, .credential, err, .credential_write_failed);
 
         var reserved = self.registry.clone() catch |err| return .rejected(mapRegistryError(err));
         defer reserved.deinit();
         reserved.reserveCredentialDeletion(slot_id) catch |err| return .rejected(mapRegistryError(err));
-        const reserve_result = self.commitCandidate(&reserved, false, .bookkeeping);
+        const reserve_result = self.commitCandidate(&reserved, false, .bookkeeping, operation);
         if (!reserve_result.accepted) return reserve_result;
 
-        vault.store(slot_id, secret) catch {
+        vault.store(slot_id, secret) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.credential_write_failed);
+            return self.refuse(operation, .credential, err, .credential_write_failed);
         };
         var committed = self.registry.clone() catch |err| {
             self.drainCredentialCleanup();
             return .rejected(mapRegistryError(err));
         };
         defer committed.deinit();
-        const provider_revision = self.freshGeneration(0) catch {
+        const provider_revision = self.freshGeneration(0) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.local_resource_exhausted);
+            return self.refuse(operation, .entropy, err, .local_resource_exhausted);
         };
-        const source_generation = self.freshGeneration(provider_revision) catch {
+        const source_generation = self.freshGeneration(provider_revision) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.local_resource_exhausted);
+            return self.refuse(operation, .entropy, err, .local_resource_exhausted);
         };
-        const catalog_generation = self.freshGeneration(source_generation) catch {
+        const catalog_generation = self.freshGeneration(source_generation) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.local_resource_exhausted);
+            return self.refuse(operation, .entropy, err, .local_resource_exhausted);
         };
         committed.create(.{
             .provider_id = slot_id,
@@ -1655,12 +1807,17 @@ pub const Runtime = struct {
             self.drainCredentialCleanup();
             return .rejected(mapRegistryError(err));
         };
-        committed.completeCredentialDeletion(slot_id) catch {
+        committed.completeCredentialDeletion(slot_id) catch |err| {
             self.drainCredentialCleanup();
-            return .rejected(.invalid_provider);
+            return self.refuse(operation, .registry, err, .invalid_provider);
         };
-        const result = self.commitCandidate(&committed, true, .authority);
-        if (!result.accepted and self.store_healthy) self.drainCredentialCleanup();
+        var result = self.commitCandidate(&committed, true, .authority, operation);
+        if (!result.accepted) {
+            if (self.store_healthy) self.drainCredentialCleanup();
+            return result;
+        }
+        // The new source as committed: the view publishes the same values.
+        result.created = .of(findProviderView(self.registry.views(), slot_id).?);
         return result;
     }
 
@@ -1684,24 +1841,24 @@ pub const Runtime = struct {
         defer revoked.deinit();
         revoked.markCredentialMissing(selection) catch |err|
             return .rejected(mapRegistryError(err));
-        const revoke_result = self.commitCandidate(&revoked, false, .authority);
+        const revoke_result = self.commitCandidate(&revoked, false, .authority, .replace_credential);
         if (!revoke_result.accepted) return revoke_result;
 
-        vault.store(selection.source_id, secret) catch
-            return .rejected(.credential_write_failed);
+        vault.store(selection.source_id, secret) catch |err|
+            return self.refuse(.replace_credential, .credential, err, .credential_write_failed);
 
         const current = findProviderView(self.registry.views(), selection.source_id) orelse
             return .rejected(.provider_not_found);
         var restored = self.registry.clone() catch
             return .rejected(.local_resource_exhausted);
         defer restored.deinit();
-        const provider_revision = self.freshGeneration(current.provider_revision) catch
-            return .rejected(.local_resource_exhausted);
-        const source_generation = self.freshGeneration(current.source_generation) catch
-            return .rejected(.local_resource_exhausted);
+        const provider_revision = self.freshGeneration(current.provider_revision) catch |err|
+            return self.refuse(.replace_credential, .entropy, err, .local_resource_exhausted);
+        const source_generation = self.freshGeneration(current.source_generation) catch |err|
+            return self.refuse(.replace_credential, .entropy, err, .local_resource_exhausted);
         restored.restoreCredential(selection, provider_revision, source_generation) catch |err|
             return .rejected(mapRegistryError(err));
-        return self.commitCandidate(&restored, true, .authority);
+        return self.commitCandidate(&restored, true, .authority, .replace_credential);
     }
 
     pub fn nextGeneration(self: *Runtime, current_generation: u64) !u64 {
@@ -1741,9 +1898,14 @@ pub const Runtime = struct {
         command: contract.CustomModelTestCommand,
     ) !contract.OwnedSourceCandidate {
         self.assertMainThread();
-        return self.resolveBindingCandidate(
-            try self.registry.probeBinding(command),
-        );
+        // The Provider, its generations, whether it is enabled and its key
+        // ready, and its model are the state the person sees: a test they
+        // refuse is no failure.
+        const binding = try self.registry.probeBinding(command);
+        return self.resolveBindingCandidate(binding) catch |err| {
+            self.recordTestStartRefused(err);
+            return err;
+        };
     }
 
     /// Produces a complete owned execution candidate for an explicit model.
@@ -1753,7 +1915,7 @@ pub const Runtime = struct {
         target: contract.ModelRef,
         expected_source_generation: u64,
         expected_catalog_generation: u64,
-    ) !?contract.OwnedSourceCandidate {
+    ) ResolveError!?contract.OwnedSourceCandidate {
         const facts = (self.exact(target, expected_source_generation, expected_catalog_generation) orelse return null).target;
         if (std.mem.eql(u8, target.source_id, contract.metask_source_id)) {
             var storage: MetaskCredentialStorage = .{};
@@ -1777,13 +1939,33 @@ pub const Runtime = struct {
             .provider_revision = provider.provider_revision,
             .source_generation = provider.source_generation,
         };
-        return self.resolveBindingCandidate(binding) catch |err| {
-            if (err == error.CredentialNotFound) {
+        return self.resolveBindingCandidate(binding) catch |err| switch (err) {
+            error.CredentialNotFound => {
                 self.markCredentialMissing(binding);
                 return null;
-            }
-            return err;
+            },
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidProvider => error.InvalidProvider,
+            // Every other refusal is the credential vault's own: its store
+            // cannot be read now.
+            else => error.CredentialStoreUnavailable,
         };
+    }
+
+    /// `resolveModel` for a binding's route: the candidate for a model that
+    /// now serves another wire dialect is `error.ProtocolChanged`.
+    pub fn resolveRoute(
+        self: *Runtime,
+        target: contract.ModelRef,
+        route: contract.Route,
+        expected_catalog_generation: u64,
+    ) ResolveError!?contract.OwnedSourceCandidate {
+        var candidate = (try self.resolveModel(target, route.source_generation, expected_catalog_generation)) orelse return null;
+        if (candidate.input().target.protocol != route.protocol) {
+            candidate.deinit();
+            return error.ProtocolChanged;
+        }
+        return candidate;
     }
 
     fn resolveBindingCandidate(
@@ -1823,27 +2005,54 @@ pub const Runtime = struct {
         return result;
     }
 
+    /// `operation` names the change a person asked for, whose failure this
+    /// records; bookkeeping no one asked for passes null.
     fn commitCandidate(
         self: *Runtime,
         candidate: *registry_impl.Registry,
         drain_cleanup: bool,
         class: CommitClass,
+        operation: ?Operation,
     ) contract.CommandResult {
         const encoded = registry_impl.encodeAlloc(self.allocator, candidate) catch |err|
-            return .rejected(mapRegistryError(err));
+            return self.refuse(operation, .encode, err, mapRegistryError(err));
         defer self.allocator.free(encoded);
         const store = if (self.store) |*value| value else return .rejected(.persistence_unavailable);
         switch (commitCanonical(self.allocator, store, encoded)) {
             .committed => {},
-            .not_committed => return .rejected(.persistence_unavailable),
+            .not_committed => |err| return self.refuse(operation, .commit, err, .persistence_unavailable),
             .unresolved => |err| {
                 if (class == .authority) self.setStoreHealthy(false, log.storageFailureOrigin(err));
-                return .rejected(.persistence_unavailable);
+                return self.refuse(operation, .commit, err, .persistence_unavailable);
             },
         }
         self.registry.replace(candidate);
         if (drain_cleanup) self.drainCredentialCleanup();
         return .acceptedResult();
+    }
+
+    /// Answers a change that failed with `code`, and records it once.
+    fn refuse(self: *const Runtime, operation: ?Operation, stage: FailureStage, err: anyerror, code: contract.ManagementError) contract.CommandResult {
+        self.recordFailure(operation, stage, err, code);
+        return .rejected(code);
+    }
+
+    /// One record of a change a person asked for that failed: where, the
+    /// answer they got, and the error behind it.
+    fn recordFailure(self: *const Runtime, operation: ?Operation, stage: FailureStage, err: anyerror, reason: anytype) void {
+        const known = operation orelse return;
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"models.operation_failed", .{
+            .operation = known,
+            .stage = stage,
+            .reason = reason,
+            .@"error" = err,
+            .origin = switch (stage) {
+                // The bytes MetaWork builds and its own registry are its own.
+                .encode, .registry => log.Origin.internal,
+                .entropy, .credential, .commit, .load, .replace => if (err == error.OutOfMemory) log.Origin.internal else log.storageFailureOrigin(err),
+            },
+        });
     }
 
     fn setStoreHealthy(self: *Runtime, healthy: bool, origin: log.Origin) void {
@@ -1942,7 +2151,7 @@ pub const Runtime = struct {
             .source_id = binding.provider_id,
             .expected_provider_revision = binding.provider_revision,
         }) catch return;
-        _ = self.commitCandidate(&candidate, false, .authority);
+        _ = self.commitCandidate(&candidate, false, .authority, null);
     }
 
     fn drainCredentialCleanup(self: *Runtime) void {
@@ -1968,7 +2177,7 @@ pub const Runtime = struct {
             candidate.completeCredentialDeletion(provider_id) catch continue;
             // Either file asks to delete a key that is gone already: a
             // tombstone that stays in memory is only tried once more.
-            _ = self.commitCandidate(&candidate, false, .bookkeeping);
+            _ = self.commitCandidate(&candidate, false, .bookkeeping, null);
         }
     }
 
@@ -1989,7 +2198,6 @@ pub const Runtime = struct {
 
 test "Task model menu availability agrees with the Renderer fixture" {
     const Case = struct {
-        intentSource: ?[]const u8,
         persistenceHealth: contract.PersistenceHealth,
         customState: contract.CustomProviderState,
         customEnabled: bool,
@@ -2033,7 +2241,7 @@ test "Task model menu availability agrees with the Renderer fixture" {
             .providers = &providers,
             .custom_providers = &custom,
         };
-        try std.testing.expectEqualStrings(entry.availability, @tagName(Runtime.selectionCatalogAvailability(models, entry.intentSource)));
+        try std.testing.expectEqualStrings(entry.availability, @tagName(Runtime.selectionCatalogAvailability(models)));
     }
 }
 
@@ -2294,7 +2502,7 @@ test "credential cleanup skips failed tombstones and completes later IDs" {
     try candidate.reserveCredentialDeletion(cleanup_a);
     try candidate.reserveCredentialDeletion(cleanup_b);
     try candidate.reserveCredentialDeletion(cleanup_c);
-    try std.testing.expect(runtime.commitCandidate(&candidate, false, .bookkeeping).accepted);
+    try std.testing.expect(runtime.commitCandidate(&candidate, false, .bookkeeping, null).accepted);
 
     runtime.drainCredentialCleanup();
     try std.testing.expectEqual(@as(usize, 3), vault.call_count);
@@ -2390,6 +2598,62 @@ test "Models Runtime creates a connection and its first model in the same durabl
         try std.testing.expectEqual(@as(usize, 0), restored.views().len);
         try std.testing.expectEqual(@as(usize, 0), restored.registry.credentialDeletions().len);
         try std.testing.expect(!vault.present);
+    }
+}
+
+test "a create names the source it committed, and a refused one names none" {
+    for ([_]bool{ false, true }) |builtin_recipe| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
+        var vault: TestVault = .{};
+        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+        try runtime.start(directory_storage[0..directory_len], vault.port());
+        defer {
+            runtime.stop();
+            runtime.deinit();
+        }
+        const spec: contract.CustomProviderSpec = .{
+            .display_name = "Custom",
+            .protocol = .openai_responses,
+            .normalized_base_url = "https://example.com/responses",
+            .initial_model = .{ .id = "model-a" },
+        };
+        const Create = struct {
+            fn run(owner: *Runtime, recipe: bool, secret: []const u8, value: contract.CustomProviderSpec) contract.CommandResult {
+                return if (recipe)
+                    owner.createBuiltinWithCredential(secret, .deepseek, "https://api.deepseek.com", value.initial_model)
+                else
+                    owner.createWithCredential(secret, value);
+            }
+        };
+        var invalid = spec;
+        invalid.initial_model = .{ .id = "" };
+        const refused = Create.run(&runtime, builtin_recipe, "secret", invalid);
+        try std.testing.expect(!refused.accepted);
+        try std.testing.expect(refused.created == null);
+        vault.fail_store = true;
+        const unstored = Create.run(&runtime, builtin_recipe, "secret", spec);
+        try std.testing.expectEqual(contract.ManagementError.credential_write_failed, unstored.error_code.?);
+        try std.testing.expect(unstored.created == null);
+        vault.fail_store = false;
+
+        const result = Create.run(&runtime, builtin_recipe, "secret", spec);
+        try std.testing.expect(result.accepted);
+        const created = result.created orelse return error.TestExpectedEqual;
+        const source = runtime.views()[0];
+        try std.testing.expectEqualStrings(TestVault.slot, created.id());
+        try std.testing.expectEqualStrings(source.id, created.id());
+        try std.testing.expectEqual(source.provider_revision, created.provider_revision);
+        try std.testing.expectEqual(source.source_generation, created.source_generation);
+        try std.testing.expectEqual(source.catalog_generation, created.catalog_generation);
+
+        // The fixture's vault hands out the same slot again: refused, no source.
+        const collision = Create.run(&runtime, builtin_recipe, "second-secret", spec);
+        try std.testing.expect(!collision.accepted);
+        try std.testing.expect(collision.created == null);
+        try std.testing.expectEqual(@as(usize, 1), runtime.views().len);
     }
 }
 
@@ -2540,7 +2804,7 @@ test "Models Runtime owns durable custom providers and source resolution" {
             .expected_provider_revision = selection.expected_provider_revision,
             .expected_source_generation = view.source_generation,
             .expected_catalog_generation = view.catalog_generation,
-        }, true).accepted);
+        }, .connected).accepted);
         const provider = runtime.views()[0];
         try std.testing.expectEqual(contract.Protocol.openai_responses, runtime.exact(
             .{ .source_id = selection.source_id, .model_id = "gpt-5" },
@@ -2619,6 +2883,101 @@ test "Models Runtime owns durable custom providers and source resolution" {
     }
 }
 
+test "a custom model test that failed is recorded once with what the Provider answered" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(std.testing.io, &path);
+    var vault: TestVault = .{};
+    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+    try runtime.start(path[0..length], vault.port());
+    defer {
+        runtime.stop();
+        runtime.deinit();
+    }
+    try createTestProviderWithModel(&runtime, "custom-secret", .{
+        .display_name = "Other connection",
+        .protocol = .openai_responses,
+        .normalized_base_url = "https://other.example.com/v1/responses",
+    }, .{ .id = "other-model" });
+    var records: log.testing.Records = .{ .only = .@"models.operation_failed" };
+    runtime.log_sink = records.sink();
+    defer runtime.log_sink = null;
+    const target: contract.ModelRef = .{ .source_id = TestVault.slot, .model_id = "other-model" };
+    const results = [_]contract.CustomModelTestResult{
+        // Closing cancelled the probe: no verdict on the Provider.
+        .{ .failed = .{ .reason = .cancelled } },
+        .{ .failed = .{ .reason = .provider_rejected, .http_status = 401, .category = .unauthorized } },
+        .{ .failed = .{ .reason = .run_failed, .transport = .connect } },
+        .connected,
+    };
+    var last: contract.CustomModelTestCommand = undefined;
+    for (results) |result| {
+        const current = runtime.views()[0];
+        last = .{
+            .model = target,
+            .expected_provider_revision = current.provider_revision,
+            .expected_source_generation = current.source_generation,
+            .expected_catalog_generation = current.catalog_generation,
+        };
+        try std.testing.expect(runtime.submitCommand(.{ .test_model = last }).accepted);
+        try std.testing.expect(runtime.completeTest(last, result).accepted);
+    }
+    // A completion for a test already settled changes nothing.
+    try std.testing.expect(!runtime.completeTest(last, .{ .failed = .{ .reason = .timed_out } }).accepted);
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(0, .@"models.operation_failed", .warn, .{
+        .operation = "test_model",
+        .stage = "probe",
+        .reason = "provider_rejected",
+        .http_status = 401,
+        .category = "unauthorized",
+        .origin = "user",
+    });
+    try records.expect(1, .@"models.operation_failed", .warn, .{
+        .operation = "test_model",
+        .stage = "probe",
+        .reason = "run_failed",
+        .transport = "connect",
+        .origin = "environment",
+    });
+    // A test refused before it started. A stale command, a key the vault
+    // no longer holds and a Provider whose key is then marked missing are
+    // the state the person sees; a credential store that cannot be read is
+    // recorded.
+    const Probe = struct {
+        fn command(models: *Runtime, model: contract.ModelRef) contract.CustomModelTestCommand {
+            const now = models.views()[0];
+            return .{
+                .model = model,
+                .expected_provider_revision = now.provider_revision,
+                .expected_source_generation = now.source_generation,
+                .expected_catalog_generation = now.catalog_generation,
+            };
+        }
+    };
+    var stale = Probe.command(&runtime, target);
+    stale.expected_provider_revision +%= 1;
+    try std.testing.expectError(error.GenerationMismatch, runtime.resolveProbeCandidate(stale));
+    const vault_port = runtime.credential_vault;
+    runtime.credential_vault = null;
+    try std.testing.expectError(error.CredentialStoreUnavailable, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
+    runtime.credential_vault = vault_port;
+    vault.present = false;
+    try std.testing.expectError(error.CredentialNotFound, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
+    const now = runtime.views()[0];
+    try std.testing.expect((try runtime.resolveModel(target, now.source_generation, now.catalog_generation)) == null);
+    try std.testing.expectError(error.InvalidProvider, runtime.resolveProbeCandidate(Probe.command(&runtime, target)));
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(2, .@"models.operation_failed", .warn, .{
+        .operation = "test_model",
+        .stage = "start",
+        .reason = "test_unavailable",
+        .@"error" = "CredentialStoreUnavailable",
+        .origin = "environment",
+    });
+}
+
 test "Models explicit resolution preserves the global default across sources" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2649,7 +3008,7 @@ test "Models explicit resolution preserves the global default across sources" {
         .expected_catalog_generation = configuring.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
     const ready = runtime.views()[0];
     try std.testing.expect((try runtime.resolveModel(target, ready.source_generation +% 1, ready.catalog_generation)) == null);
     try std.testing.expect((try runtime.resolveModel(target, ready.source_generation, ready.catalog_generation +% 1)) == null);
@@ -2769,7 +3128,7 @@ test "credential replacement revokes readiness before writing and restores fresh
         .expected_provider_revision = initial.provider_revision,
         .expected_source_generation = initial.source_generation,
         .expected_catalog_generation = initial.catalog_generation,
-    }, true).accepted);
+    }, .connected).accepted);
     try std.testing.expect(runtime.rememberPreference(.{ .source_id = TestVault.slot, .model_id = "model-1" }).accepted);
 
     try std.testing.expect(!runtime.replaceCredential(" new-secret\t", selection).accepted);
@@ -3386,7 +3745,7 @@ test "fixed image model resolves without user configuration alongside a Custom d
         .expected_catalog_generation = provider.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
     try std.testing.expect(runtime.rememberPreference(probe.model).accepted);
     const dialogue_revision = runtime.view().selection_revision;
     const catalog = test_image_catalog;
@@ -4299,7 +4658,7 @@ test "one lookup answers every source state for both identities" {
         .expected_catalog_generation = untested.catalog_generation,
     };
     try std.testing.expect(runtime.submitCommand(.{ .test_model = probe }).accepted);
-    try std.testing.expect(runtime.completeTest(probe, true).accepted);
+    try std.testing.expect(runtime.completeTest(probe, .connected).accepted);
 
     const source = fixture.provider();
     const provider = runtime.views()[0];
@@ -4409,8 +4768,20 @@ test "a model's reasoning effort is remembered for every Task and only where its
     // The same effort again writes nothing.
     fixture.runtime.efforts_store.?.commit_fault = .write_failed;
     try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(kimi, .low));
-    // A write that fails changes nothing remembered.
+    // A write that fails changes nothing remembered, and is recorded once
+    // with the store's error.
+    var records: log.testing.Records = .{ .only = .@"models.operation_failed" };
+    runtime.log_sink = records.sink();
     try std.testing.expectEqual(contract.ReasoningEffortResult.persistence_failed, runtime.setReasoningEffort(kimi, .high));
+    runtime.log_sink = null;
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"models.operation_failed", .@"error", .{
+        .operation = "set_reasoning_effort",
+        .stage = "commit",
+        .reason = "persistence_failed",
+        .@"error" = "WriteFailed",
+        .origin = @tagName(log.storageFailureOrigin(error.WriteFailed)),
+    });
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(kimi));
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testSelectedEffort(runtime, "kimi"));
     fixture.runtime.efforts_store.?.commit_fault = .none;
@@ -4577,6 +4948,10 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
         .protocol = .openai_responses,
         .normalized_base_url = "https://api.openai.com/v1/responses",
     };
+    // Only the changes a person asked for are recorded when they fail.
+    var records: log.testing.Records = .{ .only = .@"models.operation_failed" };
+    runtime.log_sink = records.sink();
+    defer runtime.log_sink = null;
     runtime.store.?.commit_fault = .outcome_unknown;
     // The tombstone a new provider is reserved under.
     try std.testing.expect(!runtime.createWithCredential("provider-secret", spec).accepted);
@@ -4593,7 +4968,7 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
     var reserved = try runtime.registry.clone();
     defer reserved.deinit();
     try reserved.reserveCredentialDeletion("custom-provider-00000000000000000000000000000002");
-    try std.testing.expect(runtime.commitCandidate(&reserved, false, .bookkeeping).accepted);
+    try std.testing.expect(runtime.commitCandidate(&reserved, false, .bookkeeping, null).accepted);
     runtime.store.?.commit_fault = .outcome_unknown;
     runtime.drainCredentialCleanup();
     try std.testing.expect(runtime.store_healthy);
@@ -4614,6 +4989,14 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
         .model = .{ .id = "gpt-6" },
     } }).accepted);
     try std.testing.expect(!runtime.store_healthy);
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    inline for (.{ "create_provider", "add_model" }, 0..) |operation, index| try records.expect(index, .@"models.operation_failed", .@"error", .{
+        .operation = operation,
+        .stage = "commit",
+        .reason = "persistence_unavailable",
+        .@"error" = "PersistenceOutcomeUnknown",
+        .origin = @tagName(log.storageFailureOrigin(error.PersistenceOutcomeUnknown)),
+    });
 }
 
 test "denied canonical readback reports one environmental health transition for an authority command" {
@@ -4648,7 +5031,16 @@ test "denied canonical readback reports one environmental health transition for 
     try std.testing.expect(!runtime.submitCommand(command).accepted);
     try std.testing.expectEqual(contract.PersistenceHealth.recovery_required, runtime.view().persistence_health);
     try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "models", .from = "ready", .to = "recovery_required", .origin = "environment" });
-    try std.testing.expectEqual(1, records.count);
+    // The command whose readback was denied is recorded once. The second
+    // finds the store already unavailable and records nothing.
+    try records.expect(1, .@"models.operation_failed", .@"error", .{
+        .operation = "add_model",
+        .stage = "commit",
+        .reason = "persistence_unavailable",
+        .@"error" = "AccessDenied",
+        .origin = "environment",
+    });
+    try std.testing.expectEqual(2, records.count);
 }
 
 const newer_store = "{\"schema\":4,\"pending_credential_deletions\":[\"custom-provider-cccccccccccccccccccccccccccccccc\"],\"custom_providers\":[{\"id\":\"custom-provider-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"newer\":true},{\"id\":\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}";

@@ -12,20 +12,29 @@
 //!      directory (MetaWork's own data, less the automatic Workspaces kept
 //!      there) is denied, by the path as spelled or as the OS resolves it.
 //!   2. Remembered denials of this Task, in every mode.
-//!   3. Reads (Read, Grep, Glob, ViewImage, ReadOffice), in every mode: a
-//!      target MetaWork cannot verify goes to a person; a target in a
+//!   3. MetaWork's own routine tools (`routine_host_tools`), in every mode:
+//!      allowed. GenerateVideo and ManageMcp's add and remove still ask.
+//!   4. Reads (Read, Grep, Glob, ViewImage, ReadOffice), in every mode: a
+//!      read whose arguments name no path is allowed, and the tool refuses
+//!      it; a target MetaWork cannot verify goes to a person; a target in a
 //!      sensitive place (or a search reaching one) is allowed by a remembered
 //!      allow for that path or goes to a person; any other read is allowed.
-//!   4. Fetches: allowed in full access; a URL MetaWork and curl might read
+//!   5. Fetches: allowed in full access; a URL MetaWork and curl might read
 //!      differently goes to a person; a host the user wrote in this Task, or
 //!      one this Task remembered, is allowed; others go to the reviewer or a
 //!      person, who may remember the host for the Task.
-//!   5. Full access: what still asks is Core's own safety ceiling or a
+//!   6. Full access: what still asks is Core's own safety ceiling or a
 //!      command naming a sensitive place, and both stay a person's call.
-//!   6. Hard to undo, or a write whose file cannot be keyed: never answered
-//!      from a remembered allow.
-//!   7. Remembered allows of this Task.
-//!   8. Otherwise a person (or the reviewer) decides; a command naming a
+//!   7. MCP tools, by what their server's last complete listing declared: a
+//!      tool declared read-only, and declared not destructive or not at all,
+//!      is allowed when AgentCore asked by its own mode and the arguments
+//!      name no sensitive place; one declared destructive is hard to undo.
+//!      Anything else asks as before.
+//!   8. Hard to undo, or a write whose file cannot be keyed: never answered
+//!      from a remembered allow; one a server declared destructive is not
+//!      remembered either.
+//!   9. Remembered allows of this Task.
+//!  10. Otherwise a person (or the reviewer) decides; a command naming a
 //!      sensitive place always goes to a person.
 
 const std = @import("std");
@@ -69,10 +78,14 @@ pub const Grant = struct {
 pub const Read = struct {
     access: ReadAccess = .read,
     /// False when MetaWork cannot verify where the path leads: a network,
-    /// device or stream spelling, a path the OS would not resolve, or no path.
+    /// device or stream spelling, a path the OS would not resolve, or a path
+    /// argument MetaWork cannot read the way the tool would.
     resolved: bool,
     /// AgentCore's own results for this Session: nothing on disk is named.
     artifact: bool = false,
+    /// The arguments have no path field: the tool refuses them before it
+    /// opens anything, so nothing is read.
+    no_path: bool = false,
     /// Key of the path as the tool opens it.
     opened_key: ?[]const u8 = null,
     /// Key of the OS's final name for it.
@@ -87,6 +100,109 @@ pub const Fetch = struct {
     /// Null when the URL is not one MetaWork and curl read alike.
     host: ?[]const u8,
 };
+
+/// One annotation hint as the MCP server declared it.
+pub const Hint = enum { absent, yes, no, invalid };
+
+/// What an MCP server's last complete listing declared of the tool.
+pub const Mcp = struct {
+    /// False when no complete listing described the tool: nothing is known.
+    observed: bool,
+    read_only: Hint = .absent,
+    destructive: Hint = .absent,
+    /// AgentCore offered its Session choice: the ask is its mode's own, not
+    /// its safety ceiling or an explicit rule, which a declaration must not
+    /// answer.
+    asked_by_mode: bool = false,
+    /// What the arguments name (`argumentsPlace`). A person decides a call
+    /// whose arguments name a sensitive place, or cannot be read; the
+    /// reviewer is not asked.
+    arguments: ArgumentsPlace = .none,
+};
+
+/// What MCP arguments name, as `argumentsPlace` reads them.
+pub const ArgumentsPlace = union(enum) {
+    /// No sensitive place, or the arguments were not read.
+    none,
+    place: sensitive.Id,
+    /// The arguments do not decode, or nest deeper than MetaWork reads.
+    unreadable,
+};
+
+/// What MetaWork reads of an MCP request: the Agent's facts, and whether
+/// AgentCore offered its Session choice. A definition digest that is not 64
+/// lower-case hex digits is not one MetaWork keys anything by, so nothing is
+/// observed.
+pub fn mcpRequest(target: ?agent.permission_facts.McpTarget, responses: []const agent.PermissionChoice) Mcp {
+    const asked_by_mode = std.mem.indexOfScalar(agent.PermissionChoice, responses, .allow_session) != null;
+    const facts = target orelse return .{ .observed = false, .asked_by_mode = asked_by_mode };
+    if (!facts.observed or !definitionDigest(facts.digest)) return .{ .observed = false, .asked_by_mode = asked_by_mode };
+    return .{
+        .observed = true,
+        .read_only = hint(facts.read_only),
+        .destructive = hint(facts.destructive),
+        .asked_by_mode = asked_by_mode,
+    };
+}
+
+fn hint(value: agent.permission_facts.McpHint) Hint {
+    return switch (value) {
+        .absent => .absent,
+        .yes => .yes,
+        .no => .no,
+        .invalid => .invalid,
+    };
+}
+
+fn definitionDigest(digest: []const u8) bool {
+    if (digest.len != 64) return false;
+    for (digest) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return false;
+    return true;
+}
+
+/// Deepest nesting of arguments this module reads; deeper is unreadable.
+const max_argument_depth: usize = 64;
+
+/// The first sensitive place a key or string MCP arguments decode to names:
+/// by the words a command naming one contains, or as an absolute path in a
+/// place or above one. Like the command words, it reads text only: a path
+/// built another way is not seen.
+pub fn argumentsPlace(allocator: std.mem.Allocator, arguments_json: []const u8, roots: sensitive.Roots) std.mem.Allocator.Error!ArgumentsPlace {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{
+        .duplicate_field_behavior = .@"error",
+        .parse_numbers = false,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unreadable;
+    defer parsed.deinit();
+    return valuePlace(parsed.value, roots, sensitive.currentPlatform(), 0);
+}
+
+fn valuePlace(value: std.json.Value, roots: sensitive.Roots, platform: ?sensitive.Platform, depth: usize) ArgumentsPlace {
+    if (depth > max_argument_depth) return .unreadable;
+    switch (value) {
+        .string => |text| if (textPlace(text, roots, platform)) |place| return .{ .place = place },
+        .array => |array| for (array.items) |item| {
+            const found = valuePlace(item, roots, platform, depth + 1);
+            if (found != .none) return found;
+        },
+        .object => |object| {
+            var entries = object.iterator();
+            while (entries.next()) |entry| {
+                if (textPlace(entry.key_ptr.*, roots, platform)) |place| return .{ .place = place };
+                const found = valuePlace(entry.value_ptr.*, roots, platform, depth + 1);
+                if (found != .none) return found;
+            }
+        },
+        else => {},
+    }
+    return .none;
+}
+
+fn textPlace(text: []const u8, roots: sensitive.Roots, platform: ?sensitive.Platform) ?sensitive.Id {
+    if (platform) |value| if (sensitive.commandPlace(value, text)) |place| return place;
+    var buffer: [4096]u8 = undefined;
+    const key = pathKey(&buffer, text, null, .{}) orelse return null;
+    return sensitive.reachedBySearch(roots, key);
+}
 
 pub const Request = struct {
     tool_namespace: agent.PermissionToolNamespace,
@@ -109,6 +225,19 @@ pub const Request = struct {
     fetch: ?Fetch = null,
     /// The sensitive place a Bash command names in its text.
     command_place: ?sensitive.Id = null,
+    /// An MCP tool.
+    mcp: ?Mcp = null,
+    /// What a ManageMcp call does, when its arguments decode.
+    manage_mcp: ?agent.mcp_manage.Action = null,
+    /// A ManageScheduledTasks call.
+    scheduled_tasks: ?ScheduledTasksCall = null,
+};
+
+pub const ScheduledTasksCall = struct {
+    /// What the call does, when its arguments decode.
+    action: ?agent.scheduled_tasks.Action,
+    /// Raised in a scheduled run, which nobody may be watching.
+    unattended: bool,
 };
 
 pub const Facts = struct {
@@ -128,11 +257,16 @@ pub const Facts = struct {
 pub const Source = union(enum) {
     hard_limit,
     grant: u64,
-    /// A read that reaches no sensitive place, or a fetch in full access:
-    /// what AgentCore itself would have allowed without MetaWork.
+    /// A read that reaches no sensitive place or names no path, a fetch in
+    /// full access, or ManageMcp's list, which reads only what the MCP page
+    /// shows.
     routine,
+    /// One of MetaWork's own routine tools (`routine_host_tools`).
+    routine_host_tool,
     /// A fetch of a host the user wrote in this Task.
     user_named_host,
+    /// An MCP tool its server declared read-only.
+    read_only_tool,
 };
 
 /// Why a request needs a person, when MetaWork knows a reason to show.
@@ -157,6 +291,9 @@ pub const Ask = struct {
     /// False: a person decides; the reviewer is not asked.
     reviewable: bool = true,
     remember: ?Remember = null,
+    /// False: nothing about this answer is remembered, allow or deny. A tool
+    /// its server declared destructive is asked about every time.
+    rememberable: bool = true,
 };
 
 pub const Outcome = union(enum) {
@@ -166,18 +303,73 @@ pub const Outcome = union(enum) {
     ask: Ask,
 };
 
+/// MetaWork's own tools whose effect is routine, allowed in every mode once
+/// no denial applies, with nobody asked:
+/// - PresentFiles shows the person files the Task already holds;
+/// - LoadPythonRuntime only reports the Office component's state, and
+///   never starts a download;
+/// - GenerateImage writes a new file into the Workspace, which a Task writes
+///   to without asking in manual approval too, and spends the credit the
+///   person asked it to spend.
+/// GenerateVideo costs far more and runs far longer, and still asks; so do
+/// ManageMcp's add and remove. Only the Host namespace's tools are these: a
+/// same-named MCP or built-in tool is not (as in `hostToolPermissionContext`).
+pub const routine_host_tools = [_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage" };
+
+fn routineHostTool(request: Request) bool {
+    if (request.tool_namespace != .host) return false;
+    for (routine_host_tools) |name| if (std.mem.eql(u8, request.tool_name, name)) return true;
+    return false;
+}
+
 pub fn decide(request: Request, facts: Facts) Outcome {
     for ([_]?[]const u8{ request.write_target_key, request.write_final_key }) |candidate| {
         if (candidate) |key| if (protected(key, facts)) return .{ .deny = .hard_limit };
     }
     for (facts.grants) |grant| if (grant.effect == .deny and matches(grant, request)) return .{ .deny = .{ .grant = grant.id } };
+    if (routineHostTool(request)) return .{ .allow = .routine_host_tool };
     if (request.read) |read| return decideRead(read, facts);
+    if (request.scheduled_tasks) |call| {
+        // A scheduled run never makes or changes a scheduled task: that
+        // would let a plan copy itself.
+        if (call.unattended) return .{ .deny = .hard_limit };
+        // A list reads only what the Scheduled Tasks page shows. Every other
+        // call makes, changes or removes a plan that later runs unattended:
+        // asked every time, nothing remembered.
+        if (call.action == .list) return .{ .allow = .routine };
+        return .{ .ask = .{ .rememberable = false } };
+    }
+    if (request.manage_mcp) |action| switch (action) {
+        .list => return .{ .allow = .routine },
+        // A removal retires the server's credentials and grants; it is
+        // asked about every time, like a tool its server declares
+        // destructive.
+        .remove => return .{ .ask = .{ .rememberable = false } },
+        .add => {},
+    };
     if (request.fetch) |fetch| return decideFetch(fetch, facts);
+    // A person decides, in every mode, what a command or an MCP tool's
+    // arguments name.
     const command: Ask = if (request.command_place) |place|
         .{ .reason = .{ .sensitive_command = place }, .reviewable = false }
-    else
-        .{};
+    else if (request.mcp) |mcp| switch (mcp.arguments) {
+        .none => .{},
+        .place => |place| .{ .reason = .{ .sensitive_location = place }, .reviewable = false },
+        .unreadable => .{ .reviewable = false },
+    } else .{};
     if (facts.mode == .full_access) return .{ .ask = command };
+    if (request.mcp) |mcp| if (mcp.observed) {
+        // A tool declared both read-only and destructive says nothing
+        // MetaWork can rely on, and is asked about as declared destructive.
+        if (mcp.destructive == .yes) {
+            var ask = command;
+            ask.rememberable = false;
+            return .{ .ask = ask };
+        }
+        const not_destructive = mcp.destructive == .absent or mcp.destructive == .no;
+        if (mcp.read_only == .yes and not_destructive and mcp.asked_by_mode and mcp.arguments == .none)
+            return .{ .allow = .read_only_tool };
+    };
     if (request.hard_to_undo) return .{ .ask = command };
     // A write whose file cannot be keyed cannot be shown to stay out of the
     // protected directories.
@@ -187,7 +379,7 @@ pub fn decide(request: Request, facts: Facts) Outcome {
 }
 
 fn decideRead(read: Read, facts: Facts) Outcome {
-    if (read.artifact) return .{ .allow = .routine };
+    if (read.artifact or read.no_path) return .{ .allow = .routine };
     if (!read.resolved) return .{ .ask = .{ .reason = .unverifiable_path, .reviewable = false } };
     const place = readPlace(read, facts.places) orelse return .{ .allow = .routine };
     const key = read.key().?;
@@ -407,6 +599,33 @@ fn testGrant(id: u64, effect: Effect, kind: GrantKind, name: []const u8, key: []
     return .{ .id = id, .effect = effect, .kind = kind, .tool_namespace = .builtin, .tool_name = name, .tool_binding = "", .key = key };
 }
 
+test "MetaWork's routine tools run unasked in every mode, after any denial; costlier and same-named tools still ask" {
+    for ([_]Mode{ .approval_required, .full_access }) |mode| for (routine_host_tools) |name| {
+        var request = testRequest(name, "d1");
+        request.tool_namespace = .host;
+        // Even a request Core marks hard to undo: the rule is the tool's.
+        for ([_]bool{ false, true }) |hard_to_undo| {
+            request.hard_to_undo = hard_to_undo;
+            try testing.expectEqual(Outcome{ .allow = .routine_host_tool }, decide(request, .{ .mode = mode }));
+        }
+        request.hard_to_undo = false;
+        // A denial remembered for this call comes first.
+        var grants = [_]Grant{testGrant(3, .deny, .exact_call, name, "d1")};
+        grants[0].tool_namespace = .host;
+        try testing.expectEqual(Outcome{ .deny = .{ .grant = 3 } }, decide(request, .{ .mode = mode, .grants = &grants }));
+        // A same-named built-in or MCP tool is not MetaWork's.
+        for ([_]agent.PermissionToolNamespace{ .builtin, .mcp }) |namespace| {
+            request.tool_namespace = namespace;
+            try testing.expect(decide(request, .{ .mode = mode }) == .ask);
+        }
+    };
+    for ([_][]const u8{ "GenerateVideo", "SomethingElse" }) |name| {
+        var request = testRequest(name, "d1");
+        request.tool_namespace = .host;
+        try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required }));
+    }
+}
+
 test "a remembered allow answers only the same tool with the same arguments" {
     const grants = [_]Grant{testGrant(7, .allow, .exact_call, "Bash", "aa")};
     const facts: Facts = .{ .mode = .approval_required, .grants = &grants };
@@ -420,6 +639,42 @@ test "a remembered allow answers only the same tool with the same arguments" {
     empty.arguments_digest = "";
     const empty_grant = [_]Grant{testGrant(8, .allow, .exact_call, "Bash", "")};
     try testing.expectEqual(asked, decide(empty, .{ .mode = .approval_required, .grants = &empty_grant }));
+}
+
+test "ManageScheduledTasks lists without asking, asks every write and refuses unattended calls" {
+    var list = testRequest(agent.scheduled_tasks.name, "d1");
+    list.tool_namespace = .host;
+    list.scheduled_tasks = .{ .action = .list, .unattended = false };
+    try std.testing.expectEqual(Outcome{ .allow = .routine }, decide(list, .{ .mode = .approval_required }));
+    for ([_]?agent.scheduled_tasks.Action{ .create, .update, .delete, null }) |action| {
+        var write = list;
+        write.scheduled_tasks = .{ .action = action, .unattended = false };
+        const grants = [_]Grant{testGrant(1, .allow, .exact_call, agent.scheduled_tasks.name, "d1")};
+        try std.testing.expectEqual(Outcome{ .ask = .{ .rememberable = false } }, decide(write, .{ .mode = .approval_required, .grants = &grants }));
+    }
+    for ([_]?agent.scheduled_tasks.Action{ .list, .create, .update, .delete, null }) |action| {
+        var unattended = list;
+        unattended.scheduled_tasks = .{ .action = action, .unattended = true };
+        try std.testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(unattended, .{ .mode = .approval_required }));
+    }
+}
+
+test "ManageMcp's list is answered in every mode and a remove is asked every time" {
+    var list = testRequest(agent.mcp_manage.name, "d1");
+    list.tool_namespace = .host;
+    list.manage_mcp = .list;
+    for ([_]Mode{ .approval_required, .full_access }) |mode|
+        try testing.expectEqual(Outcome{ .allow = .routine }, decide(list, .{ .mode = mode }));
+    var remove = list;
+    remove.manage_mcp = .remove;
+    const grants = [_]Grant{testGrant(1, .allow, .exact_call, agent.mcp_manage.name, "d1")};
+    var granted = grants;
+    granted[0].tool_namespace = .host;
+    const removal = decide(remove, .{ .mode = .approval_required, .grants = &granted });
+    try testing.expect(removal == .ask and !removal.ask.rememberable);
+    var add = list;
+    add.manage_mcp = .add;
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(add, .{ .mode = .approval_required, .grants = &granted }));
 }
 
 test "a file grant answers the same tool on the same file, whatever the arguments" {
@@ -558,6 +813,22 @@ test "a read outside every place is allowed in every mode, a place goes to a per
     try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = false, .artifact = true }), facts));
 }
 
+test "a read that names no path is the tool's to refuse in every mode, and a remembered denial still wins" {
+    const grants = [_]Grant{testGrant(6, .deny, .exact_call, "Read", "dd")};
+    for ([_]Mode{ .approval_required, .full_access }) |mode| {
+        var facts: Facts = .{ .mode = mode, .places = .{ .roots = &test_places } };
+        for ([_]ReadAccess{ .read, .list, .search }) |access|
+            try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .access = access, .resolved = false, .no_path = true }), facts));
+        // A path MetaWork cannot verify still goes to a person.
+        const odd = decide(readRequest(.{ .resolved = false }), facts);
+        try testing.expect(odd.ask.reason.? == .unverifiable_path);
+        try testing.expect(!odd.ask.reviewable);
+        try testing.expect(odd.ask.remember == null);
+        facts.grants = &grants;
+        try testing.expectEqual(Outcome{ .deny = .{ .grant = 6 } }, decide(readRequest(.{ .resolved = false, .no_path = true }), facts));
+    }
+}
+
 test "a search reaches the places inside its root, and this Task's attachments are read by design" {
     var facts: Facts = .{ .mode = .approval_required, .places = .{ .roots = &test_places, .exception = "c:/data/workbench/attachments/7" } };
     try testing.expectEqual(sensitive.Id.ssh, decide(readRequest(.{ .access = .search, .resolved = true, .final_key = "c:/users/me" }), facts).ask.reason.?.sensitive_location);
@@ -630,6 +901,121 @@ test "a command naming a place goes to a person, in every mode" {
     // The same command remembered for the Task still answers outside full access.
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .approval_required, .grants = &grants }));
     try testing.expect(!decide(request, .{ .mode = .approval_required }).ask.reviewable);
+}
+
+fn testMcp(mcp: ?Mcp) Request {
+    return .{ .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .arguments_digest = "dd", .hard_to_undo = false, .mcp = mcp };
+}
+
+test "an MCP tool its server declared read-only is allowed; anything else declared or unread asks" {
+    const facts: Facts = .{ .mode = .approval_required };
+    try testing.expectEqual(Outcome{ .allow = .read_only_tool }, decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true }), facts));
+    try testing.expectEqual(Outcome{ .allow = .read_only_tool }, decide(testMcp(.{ .observed = true, .read_only = .yes, .destructive = .no, .asked_by_mode = true }), facts));
+    for ([_]Mcp{
+        .{ .observed = true, .asked_by_mode = true },
+        .{ .observed = true, .read_only = .no, .asked_by_mode = true },
+        .{ .observed = true, .read_only = .invalid, .asked_by_mode = true },
+        .{ .observed = true, .destructive = .invalid, .asked_by_mode = true },
+        // A malformed destructive hint beside a read-only one is not "not destructive".
+        .{ .observed = true, .read_only = .yes, .destructive = .invalid, .asked_by_mode = true },
+        // Hints MetaWork did not read from a complete listing count for nothing.
+        .{ .observed = false, .read_only = .yes, .asked_by_mode = true },
+        // AgentCore's safety ceiling or an explicit rule asked, not its mode.
+        .{ .observed = true, .read_only = .yes, .asked_by_mode = false },
+    }) |mcp| try testing.expectEqual(asked, decide(testMcp(mcp), facts));
+    try testing.expectEqual(asked, decide(testMcp(null), facts));
+}
+
+test "a read-only MCP tool whose arguments name a sensitive place goes to a person, in every mode" {
+    const grants = [_]Grant{.{ .id = 1, .effect = .allow, .kind = .exact_call, .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .key = "dd" }};
+    for ([_]Mode{ .approval_required, .full_access }) |mode| {
+        const named = decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = mode });
+        try testing.expectEqual(sensitive.Id.ssh, named.ask.reason.?.sensitive_location);
+        try testing.expect(!named.ask.reviewable);
+        try testing.expect(named.ask.rememberable);
+        const unreadable = decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true, .arguments = .unreadable }), .{ .mode = mode });
+        try testing.expect(unreadable.ask.reason == null);
+        try testing.expect(!unreadable.ask.reviewable);
+    }
+    // Declared destructive too: still a person's, and never remembered.
+    const destructive = decide(testMcp(.{ .observed = true, .read_only = .yes, .destructive = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = .approval_required });
+    try testing.expect(!destructive.ask.reviewable);
+    try testing.expect(!destructive.ask.rememberable);
+    // The same call remembered for the Task still answers outside full access.
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = .approval_required, .grants = &grants }));
+}
+
+test "an MCP request is observed only with a definition digest MetaWork can key by" {
+    const digest = "0123456789abcdef" ** 4;
+    const mode = [_]agent.PermissionChoice{ .deny_once, .deny_session, .allow_once, .allow_session };
+    const ceiling = [_]agent.PermissionChoice{ .deny_once, .allow_once };
+    const read_only: agent.permission_facts.McpTarget = .{ .server = "mcp-1", .observed = true, .read_only = .yes, .destructive = .no, .digest = digest };
+    const seen = mcpRequest(read_only, &mode);
+    try testing.expect(seen.observed and seen.asked_by_mode);
+    try testing.expectEqual(Hint.yes, seen.read_only);
+    try testing.expectEqual(Hint.no, seen.destructive);
+    try testing.expect(!mcpRequest(read_only, &ceiling).asked_by_mode);
+    for ([_][]const u8{ "", "0123", "0123456789ABCDEF" ** 4, "0123456789abcdeg" ** 4, digest ++ "0" }) |bad| {
+        var facts = read_only;
+        facts.digest = bad;
+        const unseen = mcpRequest(facts, &mode);
+        try testing.expect(!unseen.observed);
+        try testing.expectEqual(Hint.absent, unseen.read_only);
+    }
+    var unobserved = read_only;
+    unobserved.observed = false;
+    try testing.expect(!mcpRequest(unobserved, &mode).observed);
+    try testing.expect(!mcpRequest(null, &mode).observed);
+}
+
+test "MCP arguments name a sensitive place by its words, or by an absolute path in or above it" {
+    const a = testing.allocator;
+    const roots: sensitive.Roots = .{ .roots = &.{
+        .{ .id = .ssh, .key = if (windows_paths) "c:/users/me/.ssh" else "/users/me/.ssh" },
+        .{ .id = .metawork_data, .key = if (windows_paths) "c:/data/workbench" else "/data/workbench" },
+    } };
+    const home = if (windows_paths) "C:/Users/Me" else "/users/me";
+    const data = if (windows_paths) "C:/Data/Workbench/x.sqlite" else "/data/workbench/x.sqlite";
+    const Named = struct { []const u8, sensitive.Id };
+    const named = [_]Named{
+        // Words a command naming the place would contain.
+        .{ "{\"path\":\"~/.ssh/id_rsa\"}", .ssh },
+        .{ "{\"options\":{\"paths\":[\"notes.txt\",\"~/.aws/credentials\"]}}", .aws },
+        .{ "{\"~/.ssh/config\":true}", .ssh },
+        // A path in a place that has no words of its own.
+        .{ "{\"path\":\"" ++ data ++ "\"}", .metawork_data },
+        // A path above a place reaches it.
+        .{ "{\"root\":\"" ++ home ++ "\"}", .ssh },
+    };
+    for (named) |case| try testing.expectEqual(ArgumentsPlace{ .place = case[1] }, try argumentsPlace(a, case[0], roots));
+    // Arguments that do not decode, or nest deeper than MetaWork reads.
+    try testing.expectEqual(ArgumentsPlace.unreadable, try argumentsPlace(a, "{\"path\":", roots));
+    try testing.expectEqual(ArgumentsPlace.unreadable, try argumentsPlace(a, "[" ** 66 ++ "]" ** 66, roots));
+    const plain = [_][]const u8{
+        "{}",
+        "{\"query\":\"weather in Paris\",\"limit\":3}",
+        "{\"path\":\"" ++ home ++ "/project/readme.md\"}",
+        "{\"path\":\"docs/ssh-setup.md\"}",
+    };
+    for (plain) |arguments| try testing.expectEqual(ArgumentsPlace.none, try argumentsPlace(a, arguments, roots));
+}
+
+test "an MCP tool its server declared destructive is asked every time and never remembered" {
+    const grants = [_]Grant{.{ .id = 1, .effect = .allow, .kind = .exact_call, .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .key = "dd" }};
+    const facts: Facts = .{ .mode = .approval_required, .grants = &grants };
+    // Without a declaration the remembered allow answers.
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(testMcp(.{ .observed = true }), facts));
+    const destructive = decide(testMcp(.{ .observed = true, .read_only = .no, .destructive = .yes }), facts);
+    try testing.expect(destructive == .ask);
+    try testing.expect(!destructive.ask.rememberable);
+    // Declared both read-only and destructive: not allowed, asked as destructive.
+    const contradictory = decide(testMcp(.{ .observed = true, .read_only = .yes, .destructive = .yes, .asked_by_mode = true }), facts);
+    try testing.expect(contradictory == .ask);
+    try testing.expect(!contradictory.ask.rememberable);
+    // A remembered denial still holds.
+    const denied = [_]Grant{.{ .id = 2, .effect = .deny, .kind = .exact_call, .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .key = "dd" }};
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true }), .{ .mode = .approval_required, .grants = &denied }));
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(testMcp(.{ .observed = true, .destructive = .yes }), .{ .mode = .approval_required, .grants = &denied }));
 }
 
 test "a write is held to the hard limit by its final path too" {

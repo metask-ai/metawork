@@ -40,6 +40,10 @@ pub const ApprovalMode = enum {
     auto_review,
     full_access,
 
+    /// The mode new Tasks start in on a first install, before anyone chose
+    /// one (requirements §5.5).
+    pub const first_install: ApprovalMode = .auto_review;
+
     pub fn profile(self: ApprovalMode) PermissionProfile {
         return if (self == .full_access) .full_access else .approval_required;
     }
@@ -300,9 +304,6 @@ pub const PresentationAnchor = struct {
 };
 
 pub const FileReferenceView = struct {
-    presentation_anchor: ?PresentationAnchor = null,
-    generated_image: bool = false,
-    generated_video: bool = false,
     id: []u8,
     title: []u8,
     display_path: []u8,
@@ -310,13 +311,7 @@ pub const FileReferenceView = struct {
     locator_kind: FileReferenceLocatorKind,
     locator: []u8,
     range: ?FileReferenceRangeView = null,
-
-    pub fn generated(self: FileReferenceView) bool {
-        return self.generated_image or self.generated_video;
-    }
 };
-
-pub const GeneratedMedia = enum { image, video };
 
 pub const FileChangeObservation = enum {
     collecting,
@@ -402,8 +397,6 @@ pub const ToolView = struct {
     content_truncated: bool = false,
     redacted: bool = false,
     file_refs: ?[]?FileReferenceView = null,
-    /// Runtime accounting; cold restoration derives this from trusted images.
-    receipt_metadata: bool = false,
 };
 
 pub const UsageView = struct {
@@ -960,15 +953,23 @@ pub const CheckpointExportContext = struct {
 
 pub const AutomaticTitleState = enum(u8) {
     none,
+    /// Asked for; not yet handed to Product Control.
     pending,
+    /// Product Control is requesting it.
     running,
+    /// An answer, or none, waits to settle against the Task's title.
     ready,
     settled,
 };
 
 pub const AutomaticTitle = struct {
     state: std.atomic.Value(AutomaticTitleState) = .init(.none),
+    /// The app is shutting down: no answer is wanted any more.
     cancel_requested: std.atomic.Value(bool) = .init(false),
+    /// Which request Product Control runs while `state` is `running`.
+    serial: u64 = 0,
+    /// The Run was submitted: from here its title may be asked for.
+    submitted: bool = false,
     provisional_applied: bool = false,
     user_overrode: bool = false,
     generated: bool = false,
@@ -1129,13 +1130,27 @@ pub const MediaCredentials = struct {
     }
 };
 
+pub const OutputKind = agent.OutputKind;
+
+/// One file that is an output of a Run, however it became one: a model's
+/// presentation, a Host generation or the user's addition. A Run holds one
+/// record per path.
 pub const OutputRecord = struct {
     id: [16]u8,
     /// Owned projection bytes; a redacted locator is never usable or persisted.
     locator: []u8,
-    size_bytes: u64,
-    sha256: [32]u8,
+    /// What the file was, from its content, when it was last read. Null only
+    /// for a delivery recorded before outputs had kinds.
+    kind: ?OutputKind,
+    /// Where it shows in the Run's reply. Null only for history recorded
+    /// before outputs had places, which shows at the end of the reply.
+    anchor: ?PresentationAnchor,
+    /// The bytes as they were last read. Null only for media generated
+    /// before every output was read.
+    digest: ?Digest,
     redacted: bool = false,
+
+    pub const Digest = struct { size_bytes: u64, sha256: [32]u8 };
 };
 
 pub const OwnedFileReaders = struct {
@@ -1151,6 +1166,21 @@ pub const OwnedFileReaders = struct {
 pub const OwnedFileDelivery = struct {
     input: agent.FileDeliveryInput,
     release_fn: *const fn (*anyopaque) void,
+    /// The error behind the last failed inspection, for the owner's log
+    /// record. The inspection result itself crosses the execution link and
+    /// names only the kind of failure.
+    last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
+    /// A file's size and modification time, read without reading the file:
+    /// the check at the end of a Run reads a file shown in it again only when
+    /// these moved since it was shown. Null when the file cannot be located.
+    stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) ?OutputStamp = null,
+
+    pub const OutputStamp = struct { size_bytes: u64, modified_ns: i96 };
+
+    pub fn lastError(self: *const OwnedFileDelivery) ?anyerror {
+        const read = self.last_error_fn orelse return null;
+        return read(self.input.context);
+    }
 
     pub fn deinit(self: *OwnedFileDelivery) void {
         self.release_fn(self.input.context);
@@ -1185,9 +1215,12 @@ pub const OwnedVideoExecution = struct {
     }
 };
 
-/// Worker control and title production exist only while a Run owns execution.
-/// History restoration deliberately never allocates this structure.
+/// Worker control and the automatic title's state exist only while a Run owns
+/// execution. History restoration deliberately never allocates this structure.
 pub const RunExecution = struct {
+    /// The Product runtime's: what the worker copies the Agent's terminal
+    /// receipts with, and what the main loop frees them with.
+    allocator: std.mem.Allocator = std.heap.page_allocator,
     run_control: agent.RunControl = undefined,
     checkpoint_export_context: CheckpointExportContext = undefined,
     automatic_title: AutomaticTitle = .{},
@@ -1282,6 +1315,11 @@ pub const RunRecord = struct {
     /// `noninteractive`: this is a scheduled occurrence's Run, which nobody
     /// may be watching. See `PermissionInteraction`.
     permission_interaction: PermissionInteraction,
+    /// The Task's approval mode when this Run was admitted. Runtime-only: a
+    /// scheduled task the Run makes or changes is bounded by the narrower
+    /// of it and the Task's mode now, so a mode the user widens while the
+    /// Run waits on a card never widens what the card showed.
+    start_approval_mode: ApprovalMode = .manual,
     input: RunInputRecord,
     submission: ?Submission = null,
     /// Actual safe history entries; active admission reserves the input capacity.
@@ -1348,7 +1386,7 @@ pub const RunRecord = struct {
     /// Null is reserved for history written before typed File Changes existed.
     file_change_observation: ?FileChangeObservation = null,
     file_changes: []?FileChangeView = &.{},
-    outputs: [agent.max_file_deliveries_per_run]?OutputRecord = @splat(null),
+    outputs: std.ArrayList(OutputRecord) = .empty,
     file_changes_known_loss: bool = false,
     pending_file_change_artifacts: u32 = 0,
     terminal_publication: std.atomic.Value(TerminalPublication) = .init(.open),
@@ -1821,12 +1859,30 @@ pub const ApprovalChange = struct {
     unknown_history: ?struct { token: [32]u8, mode_commit: bool } = null,
     candidate: ?checkpoint_record.Record = null,
     failure: ?ApprovalFailureReason = null,
+    /// The step and error behind `failure`, kept while recovery runs.
+    failure_cause: ?ApprovalFailureCause = null,
+};
+
+/// The step of an approval change that failed with an error, for its one
+/// record.
+pub const ApprovalFailureCause = struct {
+    stage: enum { store_begin, mode_update, @"export", commit, verify, queue_checkpoint, queue_history, persist, prepare_commit, detach },
+    err: anyerror,
 };
 
 pub const ApprovalResult = struct {
     revision: u64,
     outcome: @import("product_task_view_contract").ApprovalOutcome,
     reason: ?ApprovalFailureReason = null,
+};
+
+/// A Run's LoadPythonRuntime found the managed Office Python not ready
+/// while someone could answer. The user's answer ends the request, and so
+/// does what the user did instead (`withdrawn`): a message, an archive, a
+/// deletion.
+pub const OfficeRequest = struct {
+    run_id: u64,
+    state: enum { open, declined, continued, withdrawn } = .open,
 };
 
 pub const Task = struct {
@@ -1877,6 +1933,35 @@ pub const Task = struct {
     /// Original history frame of a Task restored by ignoring unknown fields.
     /// Such a Task is read-only and commits write this frame back unchanged.
     read_only_history: ?ReadOnlyHistory = null,
+    /// The Office request a Run of this Task raised. Runtime-only: after a
+    /// restart the user asks again (office_request.zig).
+    office_request: ?OfficeRequest = null,
+    /// The ManageScheduledTasks request waiting on a card or the reviewer,
+    /// and what Control worked out for it. Runtime-only.
+    scheduled_tasks_call: ?ScheduledTasksCall = null,
+
+    /// Its arguments wait for Control, which writes the card's
+    /// presentation and the reviewer's Host facts from Schedule's own
+    /// records (Product owns the plans; Task only shows them).
+    pub const ScheduledTasksCall = struct {
+        run_id: u64,
+        request_id: u64,
+        arguments: ?[]u8 = null,
+        presentation: ?[]u8 = null,
+        review_facts: ?[]u8 = null,
+
+        pub fn deinit(self: *ScheduledTasksCall, allocator: std.mem.Allocator) void {
+            for ([_]?[]u8{ self.arguments, self.presentation, self.review_facts }) |entry| if (entry) |bytes| {
+                std.crypto.secureZero(u8, bytes);
+                allocator.free(bytes);
+            };
+            self.* = undefined;
+        }
+
+        pub fn matches(self: *const ScheduledTasksCall, run_id: u64, request_id: u64) bool {
+            return self.run_id == run_id and self.request_id == request_id;
+        }
+    };
 
     pub const NotificationMarks = struct {
         /// Highest Run id already announced as having reached a terminal phase.
@@ -2343,8 +2428,9 @@ pub const EventProjection = struct {
     now_ms: ?u64,
     free_text_fn: *const fn (*anyopaque, *TrackedText) void,
     context: *anyopaque,
-    retain_generated_media_fn: *const fn (*anyopaque, *RunRecord, []const u8, []const u8, u64, GeneratedMedia) EventProjectionError!*ToolView,
-    record_output_fn: ?*const fn (*anyopaque, *RunRecord, *const agent.FileDeliveryReceipt) EventProjectionError!void = null,
+    /// Makes the file a receipt names an output of the Run, at the place the
+    /// Run has reached. Absent where nothing may become an output.
+    admit_output_fn: ?*const fn (*anyopaque, *Task, *RunRecord, *const agent.OutputReceipt) EventProjectionError!void = null,
     max_assistant_message_bytes: usize,
     max_commentary_segments_per_run: usize,
     max_tool_field_bytes: usize,
@@ -2652,10 +2738,10 @@ pub fn applyEvent(
         }
     }
     const event = switch (envelope.event.value) {
-        .unknown => return if (envelope.delivered_file != null) error.InvalidDeliveryReceipt else .unknown,
+        .unknown => return if (envelope.output_receipts.len != 0) error.InvalidDeliveryReceipt else .unknown,
         .known => |known| known,
     };
-    if (envelope.delivered_file != null and event != .tool_result) return error.InvalidDeliveryReceipt;
+    if (envelope.output_receipts.len != 0 and event != .tool_result) return error.InvalidDeliveryReceipt;
     // The persisted output model has one classified response. Additional
     // legal Core output is a recording gap, never a second response/boundary.
     if (run.assistant_output_kind != null) switch (event) {
@@ -2778,12 +2864,13 @@ pub fn applyEvent(
         // not replace typed activity or in-flight counts.
         .progress => return .unchanged,
         .tool_result => |result| {
-            if (envelope.delivered_file != null and
-                (result.is_error or !std.mem.eql(u8, result.name, agent.FileDeliveryReceipt.tool_name)))
+            // Only a successful result of a tool that shows or saves files
+            // carries receipts; the Agent matched them to this result.
+            if (envelope.output_receipts.len != 0 and (result.is_error or !agent.outputTool(result.name)))
                 return error.InvalidDeliveryReceipt;
-            if (envelope.delivered_file) |*receipt| {
-                const record = projection.record_output_fn orelse return error.InvalidDeliveryReceipt;
-                try record(projection.context, run, receipt);
+            if (envelope.output_receipts.len != 0) {
+                const admit = projection.admit_output_fn orelse return error.InvalidDeliveryReceipt;
+                for (envelope.output_receipts) |*receipt| try admit(projection.context, task, run, receipt);
             }
             projectToolResultDetails(task.durable.id, run, envelope, projection) catch |failure| switch (failure) {
                 error.ProjectionCapacity, error.ToolCapacity => _ = recordEventProjectionFailure(run),
@@ -3086,12 +3173,7 @@ fn appendThinking(projection: EventProjection, run: *RunRecord, text: []const u8
 // A detail capacity gap must still publish and persist this tool_result.
 fn projectToolResultDetails(task_id: u64, run: *RunRecord, envelope: *const agent.OwnedCoreEvent, projection: EventProjection) EventProjectionError!void {
     const result = envelope.event.value.known.tool_result;
-    const tool = if (envelope.generated_image_path) |path|
-        try projection.retain_generated_media_fn(projection.context, run, result.id, path, task_id, .image)
-    else if (envelope.generated_video_path) |path|
-        try projection.retain_generated_media_fn(projection.context, run, result.id, path, task_id, .video)
-    else
-        try projection.findOrCreateTool(run, result.id, result.name, result.input);
+    const tool = try projection.findOrCreateTool(run, result.id, result.name, result.input);
     // The record changes from here on, even when a detail below is left out.
     run.tool_revision +%= 1;
     tool.is_error = result.is_error;
@@ -3119,8 +3201,7 @@ fn projectToolResultDetails(task_id: u64, run: *RunRecord, envelope: *const agen
     );
     tool.content_truncated = content.truncated;
     tool.redacted = tool.redacted or content.redacted;
-    if (!tool.receipt_metadata)
-        try projection.replaceFileReferences(tool, envelope, run.initial_credentials[0], task_id, run.generation);
+    try projection.replaceFileReferences(tool, envelope, run.initial_credentials[0], task_id, run.generation);
 }
 
 fn visionSummary(vision: ?OwnedFileReaders, input: []const u8, content: []const u8, buffer: []u8) ?[]const u8 {

@@ -19,10 +19,10 @@ const mcp_catalog = @import("agent_mcp_catalog");
 const mcp_runtime = @import("agent_mcp_runtime");
 const checkpoint = @import("agent_checkpoint");
 const event_pump = @import("event_pump");
-const delivery = @import("agent_file_delivery");
+const delivery = @import("agent_present_files");
 const sdk = @import("metask_agentcore");
 const generate_video = contract.generate_video;
-const mcp_install = contract.mcp_install;
+const mcp_manage = contract.mcp_manage;
 
 fn sessionOf(context: ?*anyopaque) *root.Session {
     return @ptrCast(@alignCast(context.?));
@@ -240,12 +240,13 @@ const session_vtable: port.SessionPort.VTable = .{
             input: surface.RunInput,
             image_input: ?surface.ImageGenerationRunInput,
             delivery_input: ?delivery.Input,
-            mcp_input: ?mcp_install.Input,
+            mcp_input: ?mcp_manage.Input,
             video_input: ?generate_video.Input,
             vision: ?contract.view_image.Input,
             office: ?contract.read_office.Input,
+            scheduled: ?contract.scheduled_tasks.Input,
         ) (surface.Error || std.mem.Allocator.Error)!u64 {
-            return sessionOf(context).prepareRunWithReaders(input, image_input, delivery_input, mcp_input, video_input, vision, office);
+            return sessionOf(context).prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, scheduled);
         }
     }.call,
     .begin_run_outcome = struct {
@@ -289,6 +290,11 @@ const session_vtable: port.SessionPort.VTable = .{
     .release_ui_unanswered = struct {
         fn call(context: ?*anyopaque, run_id: u64, request_id: u64) surface.Error!void {
             return sessionOf(context).releaseUiUnanswered(run_id, request_id);
+        }
+    }.call,
+    .answer_scheduled_tasks = struct {
+        fn call(context: ?*anyopaque, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) (surface.Error || std.mem.Allocator.Error)!void {
+            return sessionOf(context).answerScheduledTasks(run_id, request_id, succeeded, bytes);
         }
     }.call,
     .fail_ui_request_identity_contract = struct {

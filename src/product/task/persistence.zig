@@ -9,6 +9,7 @@ const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
 const task_state = @import("product_task_state");
+const legacy_outputs = @import("legacy_outputs.zig");
 const terminal_rules = @import("product_task_terminal");
 pub const security = @import("history_security.zig");
 pub const relocation = @import("history_relocation.zig");
@@ -1029,43 +1030,82 @@ pub const EnvironmentFaultWire = struct {
     }
 };
 
+/// A Run's output as history keeps it, in the one shape written now: what it
+/// is, where it shows and its bytes as last read. `kind` and `anchor` are
+/// always present, null only for a record read from older history and
+/// written back; `size_bytes` and `sha256` are null together, only for media
+/// generated before every output was read.
 pub const OutputWire = struct {
     id: []const u8,
     locator: []const u8,
-    size_bytes: u64,
-    sha256: []const u8,
+    kind: ?[]const u8,
+    anchor: ?task_state.PresentationAnchor,
+    size_bytes: ?u64,
+    sha256: ?[]const u8,
     redacted: bool,
+
+    const Current = struct {
+        id: []const u8,
+        locator: []const u8,
+        kind: ?[]const u8,
+        anchor: ?task_state.PresentationAnchor,
+        size_bytes: ?u64,
+        sha256: ?[]const u8,
+        redacted: bool,
+    };
+
+    /// One of the two shapes, each read strictly: a record that names `kind`
+    /// or `anchor` is the current shape, any other the older one
+    /// (`legacy_outputs.Delivery`).
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !OutputWire {
+        const value = try std.json.innerParse(std.json.Value, allocator, source, options);
+        return jsonParseFromValue(allocator, value, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !OutputWire {
+        if (value != .object) return error.UnexpectedToken;
+        var strict = options;
+        strict.ignore_unknown_fields = false;
+        if (value.object.contains("kind") or value.object.contains("anchor")) {
+            const current = try std.json.innerParseFromValue(Current, allocator, value, strict);
+            return .{ .id = current.id, .locator = current.locator, .kind = current.kind, .anchor = current.anchor, .size_bytes = current.size_bytes, .sha256 = current.sha256, .redacted = current.redacted };
+        }
+        const legacy = try std.json.innerParseFromValue(legacy_outputs.Delivery, allocator, value, strict);
+        return .{ .id = legacy.id, .locator = legacy.locator, .kind = null, .anchor = null, .size_bytes = legacy.size_bytes, .sha256 = legacy.sha256, .redacted = legacy.redacted };
+    }
 };
 
 fn freeOutputWires(allocator: std.mem.Allocator, outputs: []OutputWire) void {
     for (outputs) |output| {
         allocator.free(@constCast(output.id));
-        allocator.free(@constCast(output.sha256));
+        if (output.sha256) |digest| allocator.free(@constCast(digest));
     }
     allocator.free(outputs);
 }
 
 fn projectOutputs(allocator: std.mem.Allocator, run: *const task_state.RunRecord) ![]OutputWire {
-    const outputs = try allocator.alloc(OutputWire, countPresent(task_state.OutputRecord, &run.outputs));
+    const outputs = try allocator.alloc(OutputWire, run.outputs.items.len);
     errdefer allocator.free(outputs);
     var count: usize = 0;
     errdefer for (outputs[0..count]) |output| {
         allocator.free(@constCast(output.id));
-        allocator.free(@constCast(output.sha256));
+        if (output.sha256) |digest| allocator.free(@constCast(digest));
     };
-    for (run.outputs) |entry| if (entry) |output| {
+    for (run.outputs.items) |output| {
         const id = try allocator.dupe(u8, &std.fmt.bytesToHex(output.id, .lower));
         errdefer allocator.free(id);
-        const digest = try allocator.dupe(u8, &std.fmt.bytesToHex(output.sha256, .lower));
+        const digest = if (output.digest) |value| try allocator.dupe(u8, &std.fmt.bytesToHex(value.sha256, .lower)) else null;
         outputs[count] = .{
             .id = id,
             .locator = if (output.redacted) "" else output.locator,
-            .size_bytes = output.size_bytes,
+            .kind = if (output.kind) |kind| @tagName(kind) else null,
+            .anchor = output.anchor,
+            .size_bytes = if (output.digest) |value| value.size_bytes else null,
             .sha256 = digest,
             .redacted = output.redacted,
         };
         count += 1;
-    };
+    }
     return outputs;
 }
 
@@ -1077,19 +1117,28 @@ fn outputIdentity(comptime len: usize, value: []const u8) error{Invalid}![len]u8
     return bytes;
 }
 
+/// The facts every record must hold together: a kind is missing only beside
+/// bytes, and bytes are missing only for an image or a video. History from
+/// before one record per path may hold a path twice in a Run.
 fn validateOutputs(outputs: []const OutputWire) error{Invalid}!void {
-    if (outputs.len > agent.max_file_deliveries_per_run) return error.Invalid;
+    if (outputs.len > agent.max_outputs_per_run) return error.Invalid;
     for (outputs, 0..) |output, index| {
         const id = try outputIdentity(16, output.id);
-        const digest = try outputIdentity(32, output.sha256);
         if (std.mem.allEqual(u8, &id, 0)) return error.Invalid;
+        const kind = if (output.kind) |text| parseEnum(task_state.OutputKind, text) orelse return error.Invalid else null;
+        if ((output.size_bytes == null) != (output.sha256 == null)) return error.Invalid;
+        if (output.sha256) |digest| {
+            _ = try outputIdentity(32, digest);
+        } else if (kind != task_state.OutputKind.image and kind != task_state.OutputKind.video) return error.Invalid;
+        if (kind == null and output.sha256 == null) return error.Invalid;
         if (output.redacted) {
             if (output.locator.len != 0) return error.Invalid;
         } else {
-            _ = agent.FileDeliveryReceipt.init(id, output.locator, output.size_bytes, digest) catch return error.Invalid;
+            agent.validateOutputPath(output.locator) catch return error.Invalid;
         }
-        for (outputs[0..index]) |previous|
+        for (outputs[0..index]) |previous| {
             if (std.mem.eql(u8, previous.id, output.id)) return error.Invalid;
+        }
     }
 }
 
@@ -1858,10 +1907,6 @@ fn projectRun(
             for (tool.file_refs.?) |reference_entry| {
                 const reference = reference_entry orelse continue;
                 references[file_ref_index] = .{
-                    .generated_image = reference.generated_image,
-                    .generated_video = if (reference.generated_video) true else null,
-                    .presentation_state = if (reference.presentation_anchor != null) "anchored" else "legacy",
-                    .presentation_anchor = reference.presentation_anchor,
                     .id = reference.id,
                     .title = reference.title,
                     .display_path = reference.display_path,
@@ -2052,7 +2097,6 @@ pub const RestoreProjection = struct {
         value: []const u8,
         max: usize,
     ) ProjectionError![]u8,
-    copy_receipt_fn: *const fn (*anyopaque, []const u8, usize) ProjectionError![]u8,
     alloc_fn: *const fn (
         context: *anyopaque,
         capacity: usize,
@@ -2072,20 +2116,8 @@ pub const RestoreProjection = struct {
     reserve_bytes_fn: *const fn (*anyopaque, usize) error{ProjectionCapacity}!void,
     release_bytes_fn: *const fn (*anyopaque, usize) void,
 
-    fn copy(self: RestoreProjection, value: []const u8, max: usize) ProjectionError![]u8 {
+    pub fn copy(self: RestoreProjection, value: []const u8, max: usize) ProjectionError![]u8 {
         return self.copy_fn(self.context, value, max);
-    }
-
-    fn copyReceipt(self: RestoreProjection, value: []const u8, max: usize) ProjectionError![]u8 {
-        return self.copy_receipt_fn(self.context, value, max);
-    }
-
-    fn copyReference(self: RestoreProjection, receipt: bool, value: []const u8, max: usize) ProjectionError![]u8 {
-        return if (receipt) self.copyReceipt(value, max) else self.copy(value, max);
-    }
-
-    fn freeReference(self: RestoreProjection, receipt: bool, value: []u8) void {
-        if (receipt) self.allocator.free(value) else self.free(value);
     }
 
     fn alloc(self: RestoreProjection, capacity: usize) ProjectionError![]u8 {
@@ -2101,7 +2133,7 @@ pub const RestoreProjection = struct {
         return self.append_text_fn(self.context, target, suffix, max);
     }
 
-    fn free(self: RestoreProjection, value: []u8) void {
+    pub fn free(self: RestoreProjection, value: []u8) void {
         self.free_fn(self.context, value);
     }
 
@@ -2122,7 +2154,6 @@ pub fn validateRestorableTask(allocator: std.mem.Allocator, value: TaskWire, lim
         .allocator = restore.allocator,
         .limits = limits,
         .copy_fn = Restore.copy,
-        .copy_receipt_fn = Restore.copy,
         .alloc_fn = Restore.alloc,
         .append_text_fn = Restore.append,
         .free_fn = Restore.free,
@@ -2282,7 +2313,7 @@ pub fn restoreTask(
         deinitRestoredRun(projection, run);
     };
     for (wire.runs, 0..) |run, index| {
-        runs[index] = try restoreRun(projection, run);
+        runs[index] = try restoreRun(projection, wire.id, run);
         restored_runs += 1;
     }
     const completion_seen_run_id = wire.completion_seen_run_id orelse
@@ -2449,7 +2480,7 @@ fn restoreCheckpointRecord(
     };
 }
 
-fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_state.RunRecord {
+fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) RestoreError!task_state.RunRecord {
     if (wire.additional_inputs.len > agent.max_submitted_inputs) return error.TaskStoreCorrupt;
     const additional = try projection.allocator.alloc(?task_state.AdditionalInput, wire.additional_inputs.len);
     errdefer projection.allocator.free(additional);
@@ -2573,22 +2604,11 @@ fn restoreRun(projection: RestoreProjection, wire: RunWire) RestoreError!task_st
             restored_file_changes += 1;
         }
     }
-    validateOutputs(wire.outputs) catch return error.TaskStoreCorrupt;
     validateUpdatedOutputIds(wire.updated_output_ids) catch return error.TaskStoreCorrupt;
     const updated_output_ids = try projection.allocator.dupe([32]u8, wire.updated_output_ids);
     errdefer projection.allocator.free(updated_output_ids);
-    var outputs: [agent.max_file_deliveries_per_run]?task_state.OutputRecord = @splat(null);
-    errdefer for (outputs) |entry| if (entry) |output| projection.allocator.free(output.locator);
-    for (wire.outputs, 0..) |output, index| {
-        const locator = try projection.copyReceipt(output.locator, agent.FileDeliveryReceipt.max_path_bytes);
-        outputs[index] = .{
-            .id = outputIdentity(16, output.id) catch unreachable,
-            .locator = locator,
-            .size_bytes = output.size_bytes,
-            .sha256 = outputIdentity(32, output.sha256) catch unreachable,
-            .redacted = output.redacted or !std.mem.eql(u8, locator, output.locator),
-        };
-    }
+    var outputs = try restoreOutputs(projection, task_id, wire);
+    errdefer deinitRestoredOutputs(projection, &outputs);
     const model_error_storage: ?*task_state.RunModelError = if (wire.model_error) |value| saved: {
         const detail = value.toRecord() catch return error.TaskStoreCorrupt;
         const storage = try projection.allocator.create(task_state.RunModelError);
@@ -2848,15 +2868,40 @@ fn restoreRunInput(
     } };
 }
 
+/// A Run's outputs from history, read strictly and never written back while
+/// reading. Older history's two other shapes read through `legacy_outputs`:
+/// a delivery with no kind or place reads with neither, and shows at the end
+/// of the reply; a Host generation's marked reference reads as an output.
+fn restoreOutputs(projection: RestoreProjection, task_id: u64, wire: RunWire) RestoreError!std.ArrayList(task_state.OutputRecord) {
+    validateOutputs(wire.outputs) catch return error.TaskStoreCorrupt;
+    var outputs: std.ArrayList(task_state.OutputRecord) = .empty;
+    errdefer deinitRestoredOutputs(projection, &outputs);
+    try outputs.ensureTotalCapacityPrecise(projection.allocator, wire.outputs.len);
+    for (wire.outputs) |output| {
+        const locator = try projection.copy(output.locator, agent.OutputReceipt.max_path_bytes);
+        outputs.appendAssumeCapacity(.{
+            .id = outputIdentity(16, output.id) catch unreachable,
+            .locator = locator,
+            .kind = if (output.kind) |kind| parseEnum(task_state.OutputKind, kind).? else null,
+            .anchor = output.anchor,
+            .digest = if (output.sha256) |digest| .{ .size_bytes = output.size_bytes.?, .sha256 = outputIdentity(32, digest) catch unreachable } else null,
+            .redacted = output.redacted or !std.mem.eql(u8, locator, output.locator),
+        });
+    }
+    try legacy_outputs.appendGenerated(projection, task_id, wire, &outputs);
+    return outputs;
+}
+
+fn deinitRestoredOutputs(projection: RestoreProjection, outputs: *std.ArrayList(task_state.OutputRecord)) void {
+    for (outputs.items) |output| projection.free(output.locator);
+    outputs.deinit(projection.allocator);
+}
+
 fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_state.ToolView {
-    const receipt_metadata = if (wire.file_refs) |refs| generated: {
-        for (refs) |reference| if (reference.generated_image or reference.isGeneratedVideo()) break :generated true;
-        break :generated false;
-    } else false;
-    const id = try projection.copyReference(receipt_metadata, wire.id, projection.limits.max_tool_field_bytes);
-    errdefer projection.freeReference(receipt_metadata, id);
-    const name = try projection.copyReference(receipt_metadata, wire.name, projection.limits.max_tool_field_bytes);
-    errdefer projection.freeReference(receipt_metadata, name);
+    const id = try projection.copy(wire.id, projection.limits.max_tool_field_bytes);
+    errdefer projection.free(id);
+    const name = try projection.copy(wire.name, projection.limits.max_tool_field_bytes);
+    errdefer projection.free(name);
     const input = try projection.copy(wire.input, projection.limits.max_tool_field_bytes);
     errdefer projection.free(input);
     const progress = try projection.copy(wire.progress, projection.limits.max_tool_field_bytes);
@@ -2903,7 +2948,6 @@ fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_
         .progress_truncated = wire.progress_truncated,
         .content_truncated = wire.content_truncated,
         .redacted = redacted,
-        .receipt_metadata = receipt_metadata,
     };
 }
 
@@ -2913,12 +2957,9 @@ fn restoreFileReference(
 ) RestoreError!task_state.FileReferenceView {
     const locator_kind = parseEnum(task_state.FileReferenceLocatorKind, wire.locator_kind) orelse
         return error.TaskStoreCorrupt;
-    const video = wire.isGeneratedVideo();
-    const generated = wire.generated_image or video;
+    // A Host generation's marker, read from older history, made the file an
+    // output of the Run (`restoreOutputs`); the reference itself is ordinary.
     var reference = task_state.FileReferenceView{
-        .generated_image = wire.generated_image,
-        .generated_video = video,
-        .presentation_anchor = wire.presentation_anchor,
         .id = undefined,
         .title = undefined,
         .display_path = undefined,
@@ -2930,23 +2971,15 @@ fn restoreFileReference(
             .end = .{ .line = range.end.line, .column = range.end.column },
         } else null,
     };
-    reference.id = try projection.copyReference(generated, wire.id, projection.limits.max_file_ref_field_bytes);
-    errdefer projection.freeReference(generated, reference.id);
-    reference.title = try projection.copyReference(generated, wire.title, projection.limits.max_file_ref_field_bytes);
-    errdefer projection.freeReference(generated, reference.title);
-    reference.display_path = try projection.copyReference(
-        generated,
-        wire.display_path,
-        projection.limits.max_file_ref_field_bytes,
-    );
-    errdefer projection.freeReference(generated, reference.display_path);
-    reference.kind = try projection.copyReference(generated, wire.kind, projection.limits.max_file_ref_field_bytes);
-    errdefer projection.freeReference(generated, reference.kind);
-    reference.locator = try projection.copyReference(
-        generated,
-        wire.locator,
-        projection.limits.max_file_ref_field_bytes,
-    );
+    reference.id = try projection.copy(wire.id, projection.limits.max_file_ref_field_bytes);
+    errdefer projection.free(reference.id);
+    reference.title = try projection.copy(wire.title, projection.limits.max_file_ref_field_bytes);
+    errdefer projection.free(reference.title);
+    reference.display_path = try projection.copy(wire.display_path, projection.limits.max_file_ref_field_bytes);
+    errdefer projection.free(reference.display_path);
+    reference.kind = try projection.copy(wire.kind, projection.limits.max_file_ref_field_bytes);
+    errdefer projection.free(reference.kind);
+    reference.locator = try projection.copy(wire.locator, projection.limits.max_file_ref_field_bytes);
     return reference;
 }
 
@@ -3203,11 +3236,11 @@ fn deinitRestoredFileReference(
     projection: RestoreProjection,
     reference: *task_state.FileReferenceView,
 ) void {
-    projection.freeReference(reference.generated(), reference.id);
-    projection.freeReference(reference.generated(), reference.title);
-    projection.freeReference(reference.generated(), reference.display_path);
-    projection.freeReference(reference.generated(), reference.kind);
-    projection.freeReference(reference.generated(), reference.locator);
+    projection.free(reference.id);
+    projection.free(reference.title);
+    projection.free(reference.display_path);
+    projection.free(reference.kind);
+    projection.free(reference.locator);
     reference.* = undefined;
 }
 
@@ -3222,8 +3255,8 @@ fn deinitRestoredFileChange(
 }
 
 fn deinitRestoredTool(projection: RestoreProjection, tool: *task_state.ToolView) void {
-    projection.freeReference(tool.receipt_metadata, tool.id);
-    projection.freeReference(tool.receipt_metadata, tool.name);
+    projection.free(tool.id);
+    projection.free(tool.name);
     projection.free(tool.input);
     projection.free(tool.progress);
     projection.free(tool.content);
@@ -3313,7 +3346,7 @@ fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) 
         deinitRestoredFileChange(projection, change);
     }
     projection.allocator.free(run.file_changes);
-    for (run.outputs) |entry| if (entry) |output| projection.allocator.free(output.locator);
+    deinitRestoredOutputs(projection, &run.outputs);
     projection.allocator.free(run.updated_output_ids);
     projection.allocator.free(run.commentary_ends);
     deinitRestoredRunInput(projection, &run.input);
@@ -3364,6 +3397,35 @@ const MetaWire = struct {
     next_task_id: u64,
     next_task_recent_order: u64,
 };
+
+/// The history a data directory starts with: no Workspace or Task, and new
+/// Tasks in the first-install mode, written out. A history without a mode was
+/// written before the mode was kept and reads as the mode its profile implies
+/// (`recoveredDefaults`), so an upgrade keeps what it held.
+pub fn newHistory(owned_task_floor: u64) StateWire {
+    const mode = task_state.ApprovalMode.first_install;
+    return .{
+        .default_permission_profile = @tagName(mode.profile()),
+        .default_approval_mode = @tagName(mode),
+        .next_workspace_id = 1,
+        .next_workspace_recent_order = 1,
+        .next_task_id = 1,
+        .next_task_recent_order = 1,
+        .owned_task_floor = owned_task_floor,
+        .workspaces = &.{},
+        .tasks = &.{},
+    };
+}
+
+test "a new history starts new Tasks in the first-install mode" {
+    const fresh = newHistory(7);
+    try std.testing.expectEqualStrings("auto_review", fresh.default_approval_mode.?);
+    try std.testing.expectEqualStrings("approval_required", fresh.default_permission_profile);
+    try std.testing.expectEqual(@as(u64, 7), fresh.owned_task_floor);
+    const defaults = recoveredDefaults(fresh);
+    try std.testing.expectEqual(task_state.ApprovalMode.auto_review, defaults.mode);
+    try std.testing.expect(!defaults.degraded);
+}
 
 /// Preferences follow Runtime recovery policy, independently of Task facts.
 pub fn recoveredDefaults(state: StateWire) struct { mode: task_state.ApprovalMode, degraded: bool } {
@@ -4276,6 +4338,8 @@ fn validatePresentation(task: TaskWire, limits: Limits) !void {
                 try validatePresentationItem(task, ref.presentation_state, if (ref.presentation_anchor) |a| a.presentation_order else null, if (ref.presentation_anchor) |a| a.after_output_count else 0, limits, &seen);
             }
         };
+        for (run.outputs) |output| if (output.anchor) |anchor|
+            try validatePresentationItem(task, "anchored", anchor.presentation_order, anchor.after_output_count, limits, &seen);
     }
 }
 
@@ -6815,7 +6879,6 @@ fn restoreTestTask(arena: *std.heap.ArenaAllocator, wire: TaskWire) RestoreError
         .allocator = restore.allocator,
         .limits = testLimits(),
         .copy_fn = Restore.copy,
-        .copy_receipt_fn = Restore.copy,
         .alloc_fn = Restore.alloc,
         .append_text_fn = Restore.append,
         .free_fn = Restore.free,
@@ -7224,8 +7287,8 @@ test "canonical approval resolution distinguishes the prior record from an unrel
     try std.testing.expectEqual(Commit.outcome_unknown, (Capability{ .enabled = true }).resolveCommit(@splat(1)));
 }
 
-test "Output metadata validates identities, safe locators, redaction, duplicates and capacity" {
-    var values = [_]OutputWire{.{ .id = "01" ** 16, .locator = "成果/report.docx", .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false }};
+test "Output metadata validates identities, kinds, bytes, safe locators, redaction, duplicates and capacity" {
+    var values = [_]OutputWire{.{ .id = "01" ** 16, .locator = "成果/report.docx", .kind = "file", .anchor = .{ .after_output_count = 1, .presentation_order = 3 }, .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false }};
     try validateOutputs(&values);
     for ([_][]const u8{ "", "0" ** 32, "A" ** 32, "01" ** 15, "01" ** 17 }) |id| {
         values[0].id = id;
@@ -7237,6 +7300,21 @@ test "Output metadata validates identities, safe locators, redaction, duplicates
         try std.testing.expectError(error.Invalid, validateOutputs(&values));
     }
     values[0].sha256 = "ab" ** 32;
+    values[0].kind = "document";
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    // A kind is missing only beside bytes; bytes only for an image or a video.
+    values[0].kind = null;
+    try validateOutputs(&values);
+    values[0].size_bytes = null;
+    values[0].sha256 = null;
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    values[0].kind = "file";
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    values[0].kind = "video";
+    try validateOutputs(&values);
+    values[0].sha256 = "ab" ** 32;
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    values[0].size_bytes = 42;
     for ([_][]const u8{ "", "../x", "C:/x", "/x", "a//b", "a:stream" }) |path| {
         values[0].locator = path;
         try std.testing.expectError(error.Invalid, validateOutputs(&values));
@@ -7248,16 +7326,96 @@ test "Output metadata validates identities, safe locators, redaction, duplicates
     try validateOutputs(&values);
     var duplicate = [_]OutputWire{ values[0], values[0] };
     try std.testing.expectError(error.Invalid, validateOutputs(&duplicate));
-    var excess = [_]OutputWire{values[0]} ** (agent.max_file_deliveries_per_run + 1);
+    var excess = [_]OutputWire{values[0]} ** (agent.max_outputs_per_run + 1);
     try std.testing.expectError(error.Invalid, validateOutputs(&excess));
 }
 
+test "An output record reads in the current shape or, strictly, in the shape written before kinds and places" {
+    const legacy =
+        \\[{"id":"01010101010101010101010101010101","locator":"old.docx","size_bytes":4,"sha256":"abababababababababababababababababababababababababababababababab","redacted":false}]
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const read = try std.json.parseFromSliceLeaky([]OutputWire, arena.allocator(), legacy, .{});
+    try std.testing.expectEqual(@as(?[]const u8, null), read[0].kind);
+    try std.testing.expect(read[0].anchor == null);
+    try std.testing.expectEqual(@as(?u64, 4), read[0].size_bytes);
+    try validateOutputs(read);
+    // Written back, it takes the current shape and reads the same.
+    const written = try std.json.Stringify.valueAlloc(arena.allocator(), read, .{});
+    try std.testing.expect(std.mem.indexOf(u8, written, "\"kind\":null,\"anchor\":null") != null);
+    const again = try std.json.parseFromSliceLeaky([]OutputWire, arena.allocator(), written, .{});
+    try std.testing.expectEqualDeep(read[0], again[0]);
+    // One key more or less than either shape is refused, even when the
+    // rest of the history is read leniently.
+    for ([_][]const u8{
+        \\[{"id":"01010101010101010101010101010101","locator":"x","size_bytes":4,"sha256":"ab","redacted":false,"extra":1}]
+        ,
+        \\[{"id":"01010101010101010101010101010101","locator":"x","size_bytes":4,"redacted":false}]
+        ,
+        \\[{"id":"01010101010101010101010101010101","locator":"x","kind":"file","size_bytes":4,"sha256":"ab","redacted":false}]
+        ,
+        \\[{"id":"01010101010101010101010101010101","locator":"x","kind":"file","anchor":null,"size_bytes":4,"sha256":"ab","redacted":false,"generated":true}]
+        ,
+    }) |text| {
+        try std.testing.expect(std.meta.isError(std.json.parseFromSliceLeaky([]OutputWire, arena.allocator(), text, .{ .ignore_unknown_fields = true })));
+    }
+}
+
+test "A Host-generated reference in older history reads as an output of its Run, the same every time" {
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    var wire = reviewTestRun();
+    var image_refs = [_]FileReferenceWire{.{ .generated_image = true, .presentation_state = "anchored", .presentation_anchor = .{ .after_output_count = 1, .presentation_order = 4 }, .id = "ref-1", .title = "", .display_path = "generated-images/a.png", .kind = "image", .locator_kind = "workspace_path", .locator = "generated-images/a.png" }};
+    var video_refs = [_]FileReferenceWire{.{ .generated_video = true, .presentation_state = "anchored", .presentation_anchor = .{ .after_output_count = 1, .presentation_order = 5 }, .id = "ref-2", .title = "", .display_path = "clips/v.mp4", .kind = "video", .locator_kind = "workspace_path", .locator = "clips/v.mp4" }};
+    // A path the Run already holds is not read twice.
+    var again_refs = [_]FileReferenceWire{.{ .generated_image = true, .id = "ref-3", .title = "", .display_path = "delivered.png", .kind = "image", .locator_kind = "workspace_path", .locator = "delivered.png" }};
+    var tools = [_]ToolWire{ testToolWire("call-1", &image_refs), testToolWire("call-2", &video_refs), testToolWire("call-3", &again_refs) };
+    wire.tools = &tools;
+    var delivered = [_]OutputWire{.{ .id = "07" ** 16, .locator = "delivered.png", .kind = null, .anchor = null, .size_bytes = 8, .sha256 = "cd" ** 32, .redacted = false }};
+    wire.outputs = &delivered;
+    var first = try restoreRun(projection, 7, wire);
+    defer deinitRestoredRun(projection, &first);
+    try std.testing.expectEqual(@as(usize, 3), first.outputs.items.len);
+    const image = first.outputs.items[1];
+    try std.testing.expectEqualStrings("generated-images/a.png", image.locator);
+    try std.testing.expectEqual(task_state.OutputKind.image, image.kind.?);
+    try std.testing.expectEqual(@as(u64, 4), image.anchor.?.presentation_order);
+    try std.testing.expect(image.digest == null);
+    try std.testing.expectEqual(task_state.OutputKind.video, first.outputs.items[2].kind.?);
+    // The reference itself is ordinary now.
+    try std.testing.expectEqualStrings("generated-images/a.png", first.tools[0].?.file_refs.?[0].?.locator);
+    var second = try restoreRun(projection, 7, wire);
+    defer deinitRestoredRun(projection, &second);
+    try std.testing.expectEqualSlices(u8, &image.id, &second.outputs.items[1].id);
+    try std.testing.expect(!std.mem.allEqual(u8, &image.id, 0));
+    // Written back, the Run keeps the same output, and no marker.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const projected = try projectRun(arena.allocator(), &first);
+    try std.testing.expectEqual(@as(usize, 3), projected.outputs.len);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(image.id, .lower), projected.outputs[1].id);
+    for (projected.tools) |tool| for (tool.file_refs.?) |reference| {
+        try std.testing.expect(!reference.generated_image and reference.generated_video == null and reference.presentation_anchor == null);
+    };
+    var restored_again = try restoreRun(projection, 7, projected);
+    defer deinitRestoredRun(projection, &restored_again);
+    try std.testing.expectEqual(@as(usize, 3), restored_again.outputs.items.len);
+    try std.testing.expectEqualSlices(u8, &image.id, &restored_again.outputs.items[1].id);
+}
+
+fn testToolWire(id: []const u8, refs: []FileReferenceWire) ToolWire {
+    return .{ .order = 1, .after_output_count = 0, .id = id, .name = "GenerateImage", .input = "{}", .progress = "", .content = "", .state = "completed", .is_error = false, .elapsed_ms = 1, .input_truncated = false, .progress_truncated = false, .content_truncated = false, .redacted = false, .file_refs = refs };
+}
+
 fn outputProjectionAllocationCase(allocator: std.mem.Allocator) !void {
-    var run: task_state.RunRecord = undefined;
-    run.outputs = @splat(null);
     var locator = [_]u8{'x'};
-    run.outputs[0] = .{ .id = @splat(1), .locator = &locator, .size_bytes = 1, .sha256 = @splat(2) };
-    run.outputs[1] = .{ .id = @splat(3), .locator = &locator, .size_bytes = 2, .sha256 = @splat(4), .redacted = true };
+    var records = [_]task_state.OutputRecord{
+        .{ .id = @splat(1), .locator = &locator, .kind = .file, .anchor = null, .digest = .{ .size_bytes = 1, .sha256 = @splat(2) } },
+        .{ .id = @splat(3), .locator = &locator, .kind = .image, .anchor = null, .digest = null, .redacted = true },
+    };
+    var run: task_state.RunRecord = undefined;
+    run.outputs = .fromOwnedSlice(&records);
     const values = try projectOutputs(allocator, &run);
     defer freeOutputWires(allocator, values);
     try std.testing.expectEqualStrings("x", values[0].locator);
@@ -7344,7 +7502,7 @@ const RestoreTestMemory = struct {
     fn reserve(_: *anyopaque, _: usize) error{ProjectionCapacity}!void {}
     fn release(_: *anyopaque, _: usize) void {}
     fn projection(self: *@This()) RestoreProjection {
-        return .{ .context = self, .allocator = self.allocator, .limits = testLimits(), .copy_fn = copy, .copy_receipt_fn = copy, .alloc_fn = alloc, .append_text_fn = append, .free_fn = free, .free_text_fn = freeText, .reserve_bytes_fn = reserve, .release_bytes_fn = release };
+        return .{ .context = self, .allocator = self.allocator, .limits = testLimits(), .copy_fn = copy, .alloc_fn = alloc, .append_text_fn = append, .free_fn = free, .free_text_fn = freeText, .reserve_bytes_fn = reserve, .release_bytes_fn = release };
     }
 };
 
@@ -7370,7 +7528,7 @@ fn restoreHistoryAllocationCase(allocator: std.mem.Allocator, with_model_error: 
     };
     var inputs = [_]AdditionalInputWire{.{ .id = 1, .after_output_count = 0, .operation_id = "input-1", .text = "constraint", .redacted = false, .sequence = null, .adopted_turn = null, .order = null, .state = "unknown" }};
     wire.additional_inputs = &inputs;
-    var restored = try restoreRun(projection, wire);
+    var restored = try restoreRun(projection, 1, wire);
     defer deinitRestoredRun(projection, &restored);
     try std.testing.expect(restored.execution == null);
     try std.testing.expectEqual(@as(usize, 1), restored.additional_inputs.len);
@@ -7397,7 +7555,7 @@ test "a Run ended by the environment-fault breaker keeps the fault AgentCore nam
     runs[0].outcome = "failed";
     runs[0].cause = "environment_unavailable";
     runs[0].environment_fault = .{ .tool = "mcp__metateam__0123456789abcdef", .code = "instance_unavailable" };
-    var restored = try restoreRun(projection, runs[0]);
+    var restored = try restoreRun(projection, 1, runs[0]);
     defer deinitRestoredRun(projection, &restored);
     const fault = restored.terminal_payload.environment_fault.?;
     try std.testing.expectEqualStrings("mcp__metateam__0123456789abcdef", fault.toolName());

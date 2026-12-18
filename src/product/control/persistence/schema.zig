@@ -31,6 +31,8 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 26, .name = "data_root_relocations", .sql = @embedFile("migrations/0026_data_root_relocations.sql") },
     .{ .version = 27, .name = "unattended_approval", .sql = @embedFile("migrations/0027_unattended_approval.sql") },
     .{ .version = 28, .name = "permission_review_audit", .sql = @embedFile("migrations/0028_permission_review_audit.sql") },
+    .{ .version = 29, .name = "default_approval_mode_reset", .sql = @embedFile("migrations/0029_default_approval_mode_reset.sql") },
+    .{ .version = 30, .name = "output_kinds_and_places", .sql = @embedFile("migrations/0030_output_kinds_and_places.sql") },
 };
 
 pub const codec = @import("codec.zig");

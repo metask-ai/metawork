@@ -9,6 +9,10 @@ import {
   decodeRunToolsFixture,
 } from "./test-support/decode-product-state-fixture.mjs";
 import { decodeSendInputResult } from "../frontend/src/contracts/decode-contracts.ts";
+import {
+  decodeScheduledTasksPermissionPresentation,
+  decodeScheduledTasksToolResult,
+} from "../frontend/src/contracts/scheduled-tasks-tool.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -17,6 +21,7 @@ import {
   assertDisconnected,
   decodeAccountCommandResult,
   decodeExecutionCommandResult,
+  decodeProviderCreateResult,
   assertSignalAcknowledged,
   assertTaskArchived,
   assertTaskFlag,
@@ -70,8 +75,8 @@ test("MCP installation operations are strict safe facts with terminal history", 
     phase: "ready",
     failure: null,
     authorizationFailure: null,
-    sourceOrigin: "https://source.example",
     targetOrigin: "https://target.example",
+    command: null,
     canCancel: false,
     missingCredentials: [],
   };
@@ -117,8 +122,8 @@ test("MCP authorization failure detail is bounded display text tied to its failu
     phase: "failed",
     failure: "authorization_failed",
     authorizationFailure,
-    sourceOrigin: "https://help.suno.com",
     targetOrigin: "https://api.suno.com",
+    command: null,
     canCancel: false,
     missingCredentials: [],
   };
@@ -324,6 +329,7 @@ test("review audit only describes once-only reviewer decisions and keeps legal o
     detailTruncated: false,
     redacted: false,
     answeredBy: "reviewer",
+    policyBasis: null,
     review: null,
     reviewReason: "Matches the user request",
     agentRequestId: "",
@@ -361,6 +367,7 @@ test("a policy answer is one allow or denial, with no reviewer reason or authori
     detailTruncated: false,
     redacted: false,
     answeredBy: "policy",
+    policyBasis: "grant",
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -1187,6 +1194,150 @@ test("typed Bash presentation rejects contradictory or malformed detail", () => 
     mutate(invalid.tasks[0].runs[0].tools[0]);
     assert.throws(() => decodeAppSnapshot(invalid));
   }
+});
+
+test("ManageScheduledTasks presentations carry the Host's preview and result text", () => {
+  const plan = {
+    id: "7",
+    title: "AI news",
+    instruction: "Summarize the news.",
+    schedule: { kind: "weekly", time: "09:00", weekdays: [1, 3] },
+    timezone: "Asia/Shanghai",
+    nextRun: "2026-12-17T09:00+08:00",
+    model: "DeepSeek V3",
+    approvalMode: "auto_review",
+  };
+  const update = decodeScheduledTasksPermissionPresentation(
+    {
+      kind: "scheduled_tasks",
+      action: "update",
+      task: plan,
+      after: {
+        schedule: { kind: "daily", time: "10:00" },
+        timezone: "Asia/Shanghai",
+        nextRun: "2026-12-17T10:00+08:00",
+      },
+    },
+    "pendingUi.presentation",
+    "host",
+    "ManageScheduledTasks",
+  );
+  assert.equal(update.action, "update");
+  assert.deepEqual(update.task.schedule.weekdays, [1, 3]);
+  assert.equal(update.after.schedule.time, "10:00");
+  assert.equal(update.after.title, null);
+  const refusal = decodeScheduledTasksPermissionPresentation(
+    { kind: "scheduled_tasks", action: "update", refusal: "too_wide" },
+    "pendingUi.presentation",
+    "host",
+    "ManageScheduledTasks",
+  );
+  assert.equal(refusal.refusal, "too_wide");
+  // Only the Host's own tool carries the preview.
+  assert.throws(() =>
+    decodeScheduledTasksPermissionPresentation(
+      { kind: "scheduled_tasks", action: "list" },
+      "pendingUi.presentation",
+      "mcp",
+      "ManageScheduledTasks",
+    ),
+  );
+  assert.throws(() =>
+    decodeScheduledTasksPermissionPresentation(
+      {
+        kind: "scheduled_tasks",
+        action: "create",
+        task: { ...plan, extra: 1 },
+      },
+      "pendingUi.presentation",
+      "host",
+      "ManageScheduledTasks",
+    ),
+  );
+
+  const item = {
+    id: "7",
+    revision: "3",
+    title: "AI news",
+    instruction: "Summarize the news.",
+    schedule: { kind: "daily", time: "10:00" },
+    timezone: "Asia/Shanghai",
+    nextRun: "2026-12-17T10:00+08:00",
+    state: "active",
+    approvalMode: "auto_review",
+    model: "DeepSeek V3",
+    editableHere: true,
+  };
+  const updated = decodeScheduledTasksToolResult(
+    JSON.stringify({
+      status: "updated",
+      changed: ["schedule"],
+      before: {
+        schedule: { kind: "daily", time: "09:00" },
+        timezone: "Asia/Shanghai",
+      },
+      task: item,
+      message: "Updated.",
+    }),
+    "result",
+  );
+  assert.equal(updated.status, "updated");
+  assert.deepEqual(updated.changed, ["schedule"]);
+  assert.equal(updated.beforeSchedule.time, "09:00");
+  assert.equal(updated.task.nextRun, "2026-12-17T10:00+08:00");
+  assert.deepEqual(
+    decodeScheduledTasksToolResult(
+      '{"status":"refused","reason":"needs_attention","attention":"signed_out","message":"m"}',
+      "result",
+    ),
+    { status: "refused", reason: "needs_attention", message: "m" },
+  );
+  // Text that is not the Host's result shape shows no card.
+  assert.equal(
+    decodeScheduledTasksToolResult("Permission denied", "result"),
+    null,
+  );
+
+  const candidate = clone(fixture);
+  const tool = {
+    afterOutputCount: null,
+    id: "tool-1",
+    order: "1",
+    name: "ManageScheduledTasks",
+    bash: null,
+    presentation: {
+      kind: "scheduled_tasks",
+      action: "create",
+      paused: null,
+      result: JSON.stringify({
+        status: "created",
+        task: item,
+        message: "Created.",
+      }),
+    },
+    errorDetail: null,
+    input: "{}",
+    progress: "",
+    content: "result",
+    state: "completed",
+    isError: false,
+    elapsedMs: "1",
+    inputTruncated: false,
+    progressTruncated: false,
+    contentTruncated: false,
+    redacted: false,
+    fileRefs: [],
+  };
+  candidate.tasks[0].runs[0].tools = [tool];
+  const decoded = decodeAppSnapshot(candidate).tasks[0].runs[0].tools[0];
+  assert.equal(decoded.presentation.result.status, "created");
+  assert.equal(decoded.presentation.result.task.title, "AI news");
+  const running = clone(fixture);
+  running.tasks[0].runs[0].tools = [{ ...tool, state: "running" }];
+  assert.throws(() => decodeAppSnapshot(running));
+  const misnamed = clone(fixture);
+  misnamed.tasks[0].runs[0].tools = [{ ...tool, name: "ManageMcp" }];
+  assert.throws(() => decodeAppSnapshot(misnamed));
 });
 
 test("typed built-in Tool presentations remain identity-bound and terminal-safe", () => {
@@ -2489,7 +2640,7 @@ test("MCP management is capability-gated and identity checked", () => {
         runtimeStatus: "ready",
         connectionRecovery: null,
         newTaskAccess: "available",
-        safeDiagnostic: "",
+        diagnostic: null,
         connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
         authorizationFailure: null,
         tools: [
@@ -2527,7 +2678,7 @@ test("MCP management is capability-gated and identity checked", () => {
         runtimeStatus: "needs_authentication",
         connectionRecovery: null,
         newTaskAccess: "unavailable",
-        safeDiagnostic: "Sign in again.",
+        diagnostic: "credential_unavailable",
         connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
         authorizationFailure: null,
         tools: [],
@@ -2535,6 +2686,27 @@ test("MCP management is capability-gated and identity checked", () => {
     ],
   };
   assert.deepEqual(decodeAppSnapshot(withMcp), withMcp);
+  // Every reason code Product writes decodes: the Zig MCP tests check that
+  // Product writes exactly the codes of this shared fixture. A sentence, as
+  // Product wrote before PR 5, never does.
+  const diagnostics = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/mcp-diagnostics.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.ok(diagnostics.length >= 19);
+  for (const diagnostic of diagnostics) {
+    const coded = clone(withMcp);
+    coded.mcp.servers[1].diagnostic = diagnostic;
+    assert.deepEqual(decodeAppSnapshot(coded), coded);
+  }
+  const sentence = clone(withMcp);
+  sentence.mcp.servers[1].diagnostic = "Server is unavailable";
+  assert.throws(() => decodeAppSnapshot(sentence), /diagnostic/);
 
   for (const limit of [
     undefined,
@@ -2873,6 +3045,75 @@ test("Execution command acknowledgements stay outside the Account error domain",
       }),
     /expected null/,
   );
+});
+
+test("a provider create's receipt names the committed source only when accepted, and always its epoch", () => {
+  const wire = readFileSync(
+    new URL("../src/bridge/provider_create.fixture", import.meta.url),
+    "utf8",
+  );
+  const accepted = JSON.parse(wire);
+  assert.deepEqual(decodeProviderCreateResult(accepted), {
+    accepted: true,
+    errorCode: "none",
+    attemptId: null,
+    provider: {
+      id: "custom-provider-0123456789abcdef0123456789abcdef",
+      providerRevision: "7",
+      sourceGeneration: "11",
+      catalogGeneration: "13",
+    },
+    securityEpoch: "2",
+  });
+  const refused = {
+    accepted: false,
+    errorCode: "credential_store_write_failed",
+    attemptId: null,
+    provider: null,
+    securityEpoch: "3",
+  };
+  assert.deepEqual(decodeProviderCreateResult(refused), refused);
+  const rejects = (value, pattern) =>
+    assert.throws(() => decodeProviderCreateResult(value), pattern);
+  // Accepted names its source; refused names none.
+  rejects({ ...accepted, provider: null }, /expected object/);
+  rejects(
+    { ...refused, provider: accepted.provider },
+    /a refused create names no source/,
+  );
+  // Every key, always: the epoch too, refused or not.
+  const { provider: _provider, ...withoutProvider } = accepted;
+  rejects(withoutProvider, /expected keys mismatch/);
+  const { securityEpoch: _epoch, ...withoutEpoch } = refused;
+  rejects(withoutEpoch, /expected keys mismatch/);
+  rejects({ ...accepted, extra: true }, /expected keys mismatch/);
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, displayName: "x" } },
+    /expected keys mismatch/,
+  );
+  // The epoch and the generations are positive u64 wire integers, as in a snapshot.
+  rejects({ ...accepted, securityEpoch: "0" }, /positive/);
+  rejects({ ...refused, securityEpoch: 3 }, /expected string/);
+  for (const key of [
+    "providerRevision",
+    "sourceGeneration",
+    "catalogGeneration",
+  ])
+    rejects(
+      { ...accepted, provider: { ...accepted.provider, [key]: "0" } },
+      /positive/,
+    );
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, id: "" } },
+    /invalid source identity/,
+  );
+  rejects(
+    { ...accepted, provider: { ...accepted.provider, id: "x".repeat(129) } },
+    /invalid source identity/,
+  );
+  // The Execution result's own rules still hold.
+  rejects({ ...accepted, errorCode: "custom_provider_invalid" }, /must agree/);
+  rejects({ ...refused, attemptId: "4" }, /expected null/);
 });
 
 test("Task metadata mutation acknowledgements are identity-checked and exact", () => {
@@ -3866,6 +4107,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -3886,6 +4128,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -3908,6 +4151,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -3939,6 +4183,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     canonicalArgumentsDigest: "digest-9",
     candidate: null,
     remember: null,
+    onceOnly: null,
     reason: null,
     unattendedDeadlineUnixMs: null,
   };
@@ -3955,6 +4200,52 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     scope: "exact_arguments",
   };
   assert.doesNotThrow(() => decodeAppSnapshot(sessionPermission));
+  // A card that allows only once may say why; nothing else may.
+  for (const onceOnly of ["reviewer_denied", "hidden_content", "runs_code"]) {
+    const once = clone(pendingPermission);
+    once.tasks[0].pendingUi.onceOnly = onceOnly;
+    assert.equal(decodeAppSnapshot(once).tasks[0].pendingUi.onceOnly, onceOnly);
+  }
+  for (const [mutate, message] of [
+    [(p) => (p.onceOnly = "denied_session"), /onceOnly/],
+    [(p) => delete p.onceOnly, /onceOnly/],
+    // A card that offers the remembered allow states no reason.
+    [
+      (p) => {
+        p.onceOnly = "hidden_content";
+        p.candidate = { ruleId: "rule-9", scope: "exact_arguments" };
+        p.availableChoices = ["deny_once", "allow_once", "allow_session"];
+      },
+      /allows once and offers nothing to remember/,
+    ],
+    // Nor a card without "allow once".
+    [
+      (p) => {
+        p.onceOnly = "hidden_content";
+        p.availableChoices = ["deny_once"];
+      },
+      /allows once and offers nothing to remember/,
+    ],
+    // Only built-in Bash runs code.
+    [
+      (p) => {
+        p.onceOnly = "runs_code";
+        p.toolNamespace = "mcp";
+      },
+      /runs_code belongs to built-in Bash/,
+    ],
+  ]) {
+    const refused = clone(pendingPermission);
+    mutate(refused.tasks[0].pendingUi);
+    assert.throws(() => decodeAppSnapshot(refused), message);
+  }
+  // No card offers a remembered denial: a Host that published one broke the contract.
+  const deniedSession = clone(sessionPermission);
+  deniedSession.tasks[0].pendingUi.availableChoices.push("deny_session");
+  assert.throws(
+    () => decodeAppSnapshot(deniedSession),
+    /pendingUi\.availableChoices\[3\]/,
+  );
 
   const filePermission = clone(sessionPermission);
   Object.assign(filePermission.tasks[0].pendingUi, {
@@ -4010,6 +4301,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4037,6 +4329,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "",
@@ -4064,6 +4357,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     review: null,
     reviewReason: null,
     agentRequestId: "agent-request-11",
@@ -4396,7 +4690,7 @@ test("a sensitive read fixture matches the Host pending serializer and its remem
     [(value) => (value.remember.place = "anywhere"), /place/],
     [
       (value) => (value.availableChoices = ["deny_once", "allow_once"]),
-      /both Session choices/,
+      /the Session choice/,
     ],
     [
       (value) => (value.remember = { kind: "domain", host: "example.com" }),
@@ -4456,6 +4750,7 @@ test("approval mode changes preserve historical Run permissions and reviewer pro
     detailTruncated: false,
     redacted: false,
     answeredBy: "reviewer",
+    policyBasis: null,
     review: null,
     reviewReason: "Matches the user request",
     agentRequestId: "",
@@ -4964,7 +5259,7 @@ test("disabled MCP management rejects a nonbaseline redaction state", () => {
   );
 });
 
-test("presentation anchors are strict and lossless for both messages and generated images", () => {
+test("presentation anchors are strict and lossless for both messages and outputs", () => {
   const value = clone(fixture);
   const run = value.tasks[0].runs[0];
   run.submission = {
@@ -4974,61 +5269,122 @@ test("presentation anchors are strict and lossless for both messages and generat
     afterOutputCount: 1,
     presentationOrder: "18446744073709551614",
   };
-  const tool = {
-    afterOutputCount: null,
-    id: "tool-1",
-    order: "1",
-    name: "Read",
-    bash: null,
-    presentation: null,
-    errorDetail: null,
-    input: "{}",
-    progress: "",
-    content: "ok",
-    state: "completed",
-    isError: false,
-    elapsedMs: "1",
-    inputTruncated: false,
-    progressTruncated: false,
-    contentTruncated: false,
-    redacted: false,
-  };
-  tool.fileRefs = [
+  run.outputs = [
     {
-      id: "image",
-      title: "",
+      id: "0a".repeat(16),
       displayPath: "image.png",
-      generatedImage: true,
-      presentationAnchor: {
+      kind: "image",
+      anchor: {
         afterOutputCount: 1,
         presentationOrder: "18446744073709551613",
       },
+      sizeBytes: "3",
+      redacted: false,
     },
   ];
-  run.tools = [tool];
   assert.deepEqual(decodeAppSnapshot(value), value);
-  const video = clone(value);
-  const videoReference = video.tasks[0].runs[0].tools[0].fileRefs[0];
-  delete videoReference.generatedImage;
-  videoReference.generatedVideo = true;
-  videoReference.displayPath = "generated-videos/clip.mp4";
-  assert.deepEqual(decodeAppSnapshot(video), video);
-  const conflicting = clone(video);
-  conflicting.tasks[0].runs[0].tools[0].fileRefs[0].generatedImage = true;
-  assert.throws(() => decodeAppSnapshot(conflicting), /generated media/);
-  videoReference.presentationAnchor = null;
-  assert.throws(() => decodeAppSnapshot(video), /generated media/);
   for (const order of ["0", "18446744073709551616", 1, "01"]) {
     const candidate = clone(value);
-    candidate.tasks[0].runs[0].tools[0].fileRefs[0].presentationAnchor.presentationOrder =
-      order;
+    candidate.tasks[0].runs[0].outputs[0].anchor.presentationOrder = order;
     assert.throws(() => decodeAppSnapshot(candidate));
   }
   const missing = clone(value);
   delete missing.tasks[0].runs[0].submission.presentationOrder;
   assert.throws(() => decodeAppSnapshot(missing), /presentationOrder/);
-  delete value.tasks[0].runs[0].tools[0].fileRefs[0].presentationAnchor;
-  assert.throws(() => decodeAppSnapshot(value), /presentationAnchor/);
+  // An output always says whether it has a place.
+  const unplaced = clone(value);
+  delete unplaced.tasks[0].runs[0].outputs[0].anchor;
+  assert.throws(() => decodeAppSnapshot(unplaced));
+});
+
+test("an output is read by its kind and place, never by how it was made", () => {
+  const value = clone(fixture);
+  const run = value.tasks[0].runs[0];
+  const row = (values) => ({
+    id: "0a".repeat(16),
+    displayPath: "results/clip.mp4",
+    kind: "video",
+    anchor: null,
+    sizeBytes: "3",
+    redacted: false,
+    ...values,
+  });
+  for (const output of [
+    row({}),
+    // From older history: a delivery with no kind or place, and media
+    // generated before outputs were read, with no bytes.
+    row({ kind: null }),
+    row({ sizeBytes: null }),
+  ]) {
+    run.outputs = [output];
+    assert.deepEqual(decodeAppSnapshot(value).tasks[0].runs[0].outputs, [
+      output,
+    ]);
+  }
+  for (const output of [
+    row({ kind: null, sizeBytes: null }),
+    row({ kind: "file", sizeBytes: null }),
+    row({ kind: "document" }),
+    row({ generated: "video" }),
+    row({ fileReferenceId: "file-3-5-2-1" }),
+  ]) {
+    run.outputs = [output];
+    assert.throws(() => decodeAppSnapshot(value), JSON.stringify(output));
+  }
+  // A reference is only a reference.
+  run.outputs = [];
+  run.tools = [];
+  const reference = clone(value);
+  reference.tasks[0].runs[0].tools = [
+    {
+      afterOutputCount: null,
+      id: "tool-1",
+      order: "1",
+      name: "GenerateImage",
+      bash: null,
+      presentation: null,
+      errorDetail: null,
+      input: "{}",
+      progress: "",
+      content: "ok",
+      state: "completed",
+      isError: false,
+      elapsedMs: "1",
+      inputTruncated: false,
+      progressTruncated: false,
+      contentTruncated: false,
+      redacted: false,
+      fileRefs: [
+        {
+          id: "image",
+          title: "",
+          displayPath: "image.png",
+          generatedImage: true,
+        },
+      ],
+    },
+  ];
+  assert.throws(() => decodeAppSnapshot(reference));
+});
+
+// Outputs are shown by kind and place alone: no output contract carries how
+// a file became one.
+test("no output contract names how an output was made", () => {
+  const source = readFileSync(
+    new URL("../frontend/src/contracts/contracts.ts", import.meta.url),
+    "utf8",
+  );
+  for (const name of [
+    "OutputView",
+    "ConversationOutputView",
+    "FileReferenceView",
+    "RunFileReferences",
+  ]) {
+    const start = source.indexOf(`export type ${name} =`);
+    assert.notEqual(start, -1, name);
+    const end = source.indexOf("\nexport ", start + 1);
+    assert.doesNotMatch(source.slice(start, end), /generated/i, name);
+  }
 });
 
 test("handoff history keeps model advice separate from user and cancellation attribution", () => {
@@ -5044,6 +5400,7 @@ test("handoff history keeps model advice separate from user and cancellation att
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     reviewReason: null,
     agentRequestId: "",
     permission: null,
@@ -5094,6 +5451,7 @@ test("a review audit carries its time and usage, and refuses spending no review 
     detailTruncated: false,
     redacted: false,
     answeredBy: "user",
+    policyBasis: null,
     reviewReason: null,
     agentRequestId: "",
     permission: null,
@@ -5220,7 +5578,54 @@ test("a review audit carries its time and usage, and refuses spending no review 
   assert.doesNotThrow(() => decodeAppSnapshot(value));
   record.state = "allowed_once";
   record.answeredBy = "policy";
+  record.policyBasis = "grant";
   assert.throws(() => decodeAppSnapshot(value), /superseded|review/);
+});
+
+test("a policy answer names why MetaWork's rules answered, and no other answer names a basis", () => {
+  // Product writes these exact records (task/view.zig pins them).
+  const records = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/permission-policy-records.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const value = clone(fixture);
+  value.tasks[0].uiHistory.push(...records);
+  assert.deepEqual(
+    decodeAppSnapshot(value)
+      .tasks[0].uiHistory.slice(-records.length)
+      .map((record) => [record.answeredBy, record.policyBasis]),
+    [
+      ["policy", "grant"],
+      ["policy", "hard_limit"],
+      ["policy", "user_named_host"],
+      ["reviewer", null],
+      ["user", null],
+    ],
+  );
+  const rejects = (index, change) => {
+    const broken = clone(value);
+    const tail = broken.tasks[0].uiHistory.length - records.length;
+    Object.assign(broken.tasks[0].uiHistory[tail + index], change);
+    assert.throws(() => decodeAppSnapshot(broken), /policy|basis/);
+  };
+  // A policy answer without its basis, or with one Product never writes.
+  rejects(0, { policyBasis: null });
+  rejects(0, { policyBasis: "whim" });
+  // Nobody else names one.
+  rejects(3, { policyBasis: "grant" });
+  rejects(4, { policyBasis: "hard_limit" });
+  // A hard limit only denies; a host the user wrote only allows.
+  rejects(1, { state: "allowed_once" });
+  rejects(2, { state: "denied" });
+  // A remembered choice does either.
+  const denied = clone(value);
+  denied.tasks[0].uiHistory.at(-records.length).state = "denied";
+  assert.doesNotThrow(() => decodeAppSnapshot(denied));
 });
 
 test("every review audit Product writes decodes, for each way a request ends at each review phase", () => {
@@ -5256,6 +5661,7 @@ test("every review audit Product writes decodes, for each way a request ends at 
       detailTruncated: false,
       redacted: false,
       answeredBy: shape.answeredBy,
+      policyBasis: shape.policyBasis,
       reviewReason: shape.answeredBy === "reviewer" ? reason : null,
       agentRequestId: "",
       permission: null,

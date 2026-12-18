@@ -2,15 +2,53 @@ const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const image_metadata = @import("metawork_image_metadata");
+const image_pixels = @import("metawork_image_pixels");
+const image_encode = @import("metawork_image_encode");
 const file_target = @import("product_control_file_target");
 
 pub const max_in_flight: usize = 8;
 pub const worker_count: usize = 2;
+/// The WebView limits an original is delivered within. An image past any of
+/// them is shown through a version the Host fits within `fitted`.
 pub const max_image_source_bytes = 10 * 1024 * 1024;
 pub const max_image_slots: usize = 2;
 pub const max_image_held_bytes: usize = max_image_slots * max_image_source_bytes;
 pub const max_image_pixels: u64 = 4096 * 4096;
 pub const max_image_side: u32 = 8192;
+/// Past these an image is never decoded: it is a file, with a reason. The
+/// side and pixel limits are what its header declares.
+pub const max_derive_source_bytes: usize = 64 * 1024 * 1024;
+pub const max_derive_side: u32 = 16384;
+pub const max_derive_pixels: u64 = 100_000_000;
+/// What the lane's derivations hold at once: the sources they read, and the
+/// pixels the platform decodes them into. Past either a request is busy.
+pub const max_derive_held_source_bytes: usize = 64 * 1024 * 1024;
+pub const max_derive_buffer_bytes: usize = 40 * 1024 * 1024;
+
+/// How large a derived image may be, and how it is encoded: as JPEG at
+/// `jpeg_quality` when no pixel is transparent, as PNG otherwise, shrunk
+/// further until the bytes fit.
+pub const Derivation = struct {
+    max_side: u32,
+    max_pixels: u32,
+    max_bytes: usize,
+    jpeg_quality: u8,
+};
+/// What a Workspace image shows in a reply, a list row or a viewer's strip:
+/// twice the largest place it is drawn at, 480 by 360 CSS pixels.
+pub const reduced: Derivation = .{ .max_side = 1024, .max_pixels = 1_048_576, .max_bytes = 384 * 1024, .jpeg_quality = 85 };
+/// What a viewer shows for an original past the WebView limits: the area of
+/// 3840 by 2160, within the original-image budget it is delivered under.
+pub const fitted: Derivation = .{ .max_side = 4096, .max_pixels = 8_294_400, .max_bytes = max_image_source_bytes, .jpeg_quality = 90 };
+
+comptime {
+    // One answer carries a whole reduced image as Base64 inside the SDK's
+    // 1 MiB asynchronous response; the decode buffers must hold one fit.
+    if (std.base64.standard.Encoder.calcSize(reduced.max_bytes) > 768 * 1024 or
+        fitted.max_pixels * 4 > max_derive_buffer_bytes or
+        max_derive_source_bytes > max_derive_held_source_bytes)
+        @compileError("derivation limits no longer fit the lane's budgets");
+}
 pub const min_video_bytes: u64 = 16;
 pub const max_video_bytes: u64 = 64 * 1024 * 1024;
 pub const media_chunk_bytes: usize = 262143;
@@ -37,9 +75,9 @@ pub const Subject = union(enum) {
     /// Only an identity the reply plays in place is read as a video. A path
     /// in the file tree or a plain link shows one the way it shows any file it
     /// cannot show.
-    fn video(self: Subject, location: file_target.Location) VideoRule {
+    fn video(self: Subject, _: file_target.Location) VideoRule {
         return switch (self) {
-            .file => |target| if (location.generated_video) .generated else if (target == .output) .recognized else .none,
+            .file => |target| if (target == .output) .recognized else .none,
             .directory, .draft_attachment, .task_attachment => .none,
         };
     }
@@ -114,9 +152,20 @@ pub const State = enum {
     failed,
 };
 
+/// Where a read stopped short: opening the Workspace root, opening the
+/// file or directory, its metadata, reading it, holding its bytes, listing
+/// a directory, or encoding what was derived from it.
+pub const Stage = enum { open_root, open, stat, read, allocate, list, encode };
+
+/// The stage and error behind a `failed` or `restricted` read, for the
+/// owner's one record of it. A read that was cancelled or ran out of time
+/// has none.
+pub const Failure = struct { stage: Stage, err: anyerror };
+
 /// Delivering a preview and describing the same file are one read and one
-/// judgement. Describing keeps what was found and none of the bytes.
-pub const Mode = enum { deliver, describe };
+/// judgement. Describing keeps what was found and none of the bytes. A
+/// thumbnail is the reduced image derived from that same read.
+pub const Mode = enum { deliver, describe, thumbnail };
 
 /// What a file is, by the content it holds right now. `previewable` is whether
 /// a Workspace preview of it would show anything; an image always does, and a
@@ -152,9 +201,20 @@ pub const Completion = struct {
     entries: []const DirectoryEntry = &.{},
     completion_id: u64,
     state: State,
+    failure: ?Failure = null,
     content: []const u8,
     image_info: ?image_metadata.Metadata = null,
+    /// `content` is an image the Host derived, not the file's own bytes.
+    derived: ?Derived = null,
     truncated: bool,
+};
+
+/// What a derivation made: its size and format, and the size the original
+/// is shown at, upright.
+pub const Derived = struct {
+    size: image_pixels.Size,
+    format: image_metadata.Format,
+    source: image_pixels.Size,
 };
 
 pub const Taken = struct {
@@ -190,9 +250,8 @@ pub const Executor = struct {
     }
 };
 
-/// How an MP4 is recognized for a subject. `generated` is the Host's own
-/// record that it wrote one; it is the only subject that has no other reading.
-const VideoRule = enum { none, recognized, generated };
+/// How an MP4 is recognized for a subject: by its content, for an output.
+const VideoRule = enum { none, recognized };
 
 /// The major brands of an MP4 a video element plays. HEIC, AVIF, QuickTime and
 /// M4A open with the same box, so the box alone says nothing.
@@ -206,15 +265,40 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
     const boxed = header.len >= min_video_bytes and size <= max_video_bytes and std.mem.eql(u8, header[4..8], "ftyp");
     switch (video) {
         .none => {},
-        .generated => return if (boxed) .video else .unsupported,
         .recognized => if (boxed) for (video_brands) |brand| {
             if (std.mem.eql(u8, header[8..12], brand)) return .video;
         },
     }
     if (header.len >= 21 and std.mem.eql(u8, header[0..4], "RIFF") and std.mem.eql(u8, header[8..16], "WEBPVP8X") and header[20] & 2 != 0)
         return .animated_image;
-    if (isImage(header)) return if (size > max_image_source_bytes) .image_limit else .image;
+    if (isImage(header)) return if (size > max_derive_source_bytes) .image_limit else .image;
     return .text;
+}
+
+/// What an output is, from its first bytes and its size: the same reading a
+/// reply's output gets when it is shown. The one rule; the file check and the
+/// preview both ask it. An animated image is a file.
+pub const OutputKind = enum { image, video, file };
+
+pub fn outputKind(header: []const u8, size: u64) OutputKind {
+    return switch (classifyHeader(header, size, .recognized)) {
+        .image, .image_limit => .image,
+        .video => .video,
+        .animated_image, .unsupported, .text => .file,
+    };
+}
+
+test "an output's kind follows its content, never its name" {
+    try std.testing.expectEqual(OutputKind.image, outputKind("\x89PNG\r\n\x1a\n", 8));
+    try std.testing.expectEqual(OutputKind.image, outputKind("\xff\xd8\xff\xe0", max_image_source_bytes + 1));
+    try std.testing.expectEqual(OutputKind.image, outputKind("RIFF\x00\x00\x00\x00WEBPVP8 ", 16));
+    try std.testing.expectEqual(OutputKind.file, outputKind("RIFF\x00\x00\x00\x00WEBPVP8X\x00\x00\x00\x00\x02", 32));
+    const mp4 = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+    try std.testing.expectEqual(OutputKind.video, outputKind(mp4, 1024));
+    try std.testing.expectEqual(OutputKind.file, outputKind(mp4, max_video_bytes + 1));
+    try std.testing.expectEqual(OutputKind.file, outputKind("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00", 1024));
+    try std.testing.expectEqual(OutputKind.file, outputKind("PK\x03\x04", 4096));
+    try std.testing.expectEqual(OutputKind.file, outputKind("", 0));
 }
 
 fn isImage(bytes: []const u8) bool {
@@ -234,7 +318,13 @@ const Job = struct {
     max_lines: usize,
     max_line_bytes: usize,
     image_info: ?image_metadata.Metadata = null,
+    derived: ?Derived = null,
+    /// Held under the original-image budget: an original to deliver, or a
+    /// fit that is delivered in its place.
     reserved_image_bytes: usize = 0,
+    /// Held under the derivation budget: a source read only to judge it or
+    /// derive from it.
+    reserved_source_bytes: usize = 0,
     reserved_video: bool = false,
     video: bool = false,
     size_bytes: u64 = 0,
@@ -242,6 +332,7 @@ const Job = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     created_at: std.Io.Timestamp,
     state: State = .failed,
+    failure: ?Failure = null,
     buffer: []u8 = &.{},
     content: []const u8 = &.{},
     truncated: bool = false,
@@ -254,8 +345,16 @@ const Job = struct {
             self.clearContent();
             self.description = null;
             self.state = .failed;
+            self.failure = null;
         }
         self.lane.publish(self);
+    }
+
+    /// Ends this read in `state` because `stage` returned `err`.
+    fn fail(self: *Job, state: State, stage: Stage, err: anyerror) ReadOutcome {
+        self.state = state;
+        self.failure = .{ .stage = stage, .err = err };
+        return .completed;
     }
 
     /// Turns the outcome of the read every preview makes into what was found,
@@ -279,6 +378,7 @@ const Job = struct {
         const self: *Job = @ptrCast(@alignCast(context));
         self.cancelled.store(true, .release);
         self.state = .failed;
+        self.failure = null;
         self.lane.publish(self);
     }
 
@@ -303,6 +403,7 @@ const Job = struct {
     const ReadOutcome = enum { completed, changed };
 
     fn readOnce(self: *Job) ReadOutcome {
+        self.failure = null;
         if (self.cancelled.load(.acquire)) {
             self.state = .failed;
             return .completed;
@@ -310,10 +411,7 @@ const Job = struct {
         var root = std.Io.Dir.openDirAbsolute(self.lane.io, self.location.root, .{
             .access_sub_paths = true,
             .follow_symlinks = false,
-        }) catch {
-            self.state = .restricted;
-            return .completed;
-        };
+        }) catch |err| return self.fail(.restricted, .open_root, err);
         defer root.close(self.lane.io);
         if (self.subject == .directory) return self.readDirectory(root);
         // Every file is reached one component at a time, so no link in the
@@ -324,19 +422,15 @@ const Job = struct {
             return .completed;
         }
         const split = std.mem.lastIndexOfScalar(u8, path, '/');
-        var parent = openWorkspaceDirectory(self.lane.io, root, if (split) |index| path[0..index] else "") catch |err| {
-            self.state = openFailure(err);
-            return .completed;
-        };
+        var parent = openWorkspaceDirectory(self.lane.io, root, if (split) |index| path[0..index] else "") catch |err|
+            return self.fail(openFailure(err), .open, err);
         defer parent.close(self.lane.io);
         const name = path[if (split) |index| index + 1 else 0..];
         // Opening a pipe waits for whoever writes to it and would hold this
         // worker. No Windows directory holds one.
         if (builtin.os.tag != .windows) {
-            const named = parent.statFile(self.lane.io, name, .{ .follow_symlinks = false }) catch |err| {
-                self.state = openFailure(err);
-                return .completed;
-            };
+            const named = parent.statFile(self.lane.io, name, .{ .follow_symlinks = false }) catch |err|
+                return self.fail(openFailure(err), .open, err);
             switch (named.kind) {
                 .file => {},
                 .directory, .sym_link => {
@@ -350,25 +444,22 @@ const Job = struct {
             .allow_directory = false,
             .follow_symlinks = false,
             .resolve_beneath = true,
-        }) catch |err| {
-            self.state = openFailure(err);
-            return .completed;
-        };
+        }) catch |err| return self.fail(openFailure(err), .open, err);
         defer file.close(self.lane.io);
 
-        const before = file.stat(self.lane.io) catch {
-            self.state = .failed;
-            return .completed;
-        };
+        const before = file.stat(self.lane.io) catch |err| return self.fail(.failed, .stat, err);
         if (before.kind != .file) return self.notRegular();
         self.size_bytes = before.size;
         var header: [30]u8 = undefined;
         const header_len: usize = @intCast(@min(before.size, header.len));
-        const header_read = file.readPositionalAll(self.lane.io, header[0..header_len], 0) catch {
-            self.state = .failed;
-            return .completed;
-        };
+        const header_read = file.readPositionalAll(self.lane.io, header[0..header_len], 0) catch |err|
+            return self.fail(.failed, .read, err);
         const kind = classifyHeader(header[0..header_read], before.size, self.subject.video(self.location));
+        // A thumbnail is only ever of an image; any other file has none.
+        if (self.mode == .thumbnail and kind != .image and kind != .image_limit and kind != .animated_image) {
+            self.state = .unsupported;
+            return .completed;
+        }
         switch (kind) {
             .image => {},
             .text => if (self.subject.storeOwned()) {
@@ -409,27 +500,25 @@ const Job = struct {
         const image = kind == .image;
         const wanted: usize = @intCast(if (image or self.video) before.size else @min(before.size, self.max_bytes));
         if (image) {
-            if (!self.lane.reserveImage(wanted)) {
+            // A delivery that may hand this very original over holds it under
+            // the original budget from the start. Any other read of an image
+            // holds its source only while it is judged or derived from.
+            const original = self.mode == .deliver and wanted <= max_image_source_bytes;
+            if (!(if (original) self.lane.reserveImage(wanted) else self.lane.reserveSource(wanted))) {
                 self.state = .busy;
                 return .completed;
             }
-            self.reserved_image_bytes = wanted;
+            if (original) self.reserved_image_bytes = wanted else self.reserved_source_bytes = wanted;
         }
         if (wanted == 0) {
-            const after = file.stat(self.lane.io) catch {
-                self.state = .failed;
-                return .completed;
-            };
+            const after = file.stat(self.lane.io) catch |err| return self.fail(.failed, .stat, err);
             if (metadataChanged(before, after)) return .changed;
             self.state = .ready;
             self.content = &.{};
             self.truncated = before.size > self.max_bytes;
             return .completed;
         }
-        const bytes = self.lane.allocator.alloc(u8, wanted) catch {
-            self.state = .failed;
-            return .completed;
-        };
+        const bytes = self.lane.allocator.alloc(u8, wanted) catch |err| return self.fail(.failed, .allocate, err);
         self.buffer = bytes;
         self.content = bytes;
         var read: usize = 0;
@@ -440,18 +529,16 @@ const Job = struct {
                 return .completed;
             }
             const amount = @min(wanted - read, 64 * 1024);
-            const count = file.readPositionalAll(self.lane.io, bytes[read..][0..amount], read) catch {
+            const count = file.readPositionalAll(self.lane.io, bytes[read..][0..amount], read) catch |err| {
                 self.clearContent();
-                self.state = .failed;
-                return .completed;
+                return self.fail(.failed, .read, err);
             };
             read += count;
             if (count != amount) break;
         }
-        const after = file.stat(self.lane.io) catch {
+        const after = file.stat(self.lane.io) catch |err| {
             self.clearContent();
-            self.state = .failed;
-            return .completed;
+            return self.fail(.failed, .stat, err);
         };
         if (read != wanted or metadataChanged(before, after)) return .changed;
 
@@ -471,12 +558,19 @@ const Job = struct {
                 self.state = .animated_image;
                 return .completed;
             }
-            if (info.size.width > max_image_side or info.size.height > max_image_side or info.size.pixels() > max_image_pixels) {
+            if (info.size.width > max_derive_side or info.size.height > max_derive_side or info.size.pixels() > max_derive_pixels) {
                 self.clearContent();
                 self.state = .image_limit;
                 return .completed;
             }
             self.image_info = info;
+            const within = bytes.len <= max_image_source_bytes and info.size.width <= max_image_side and
+                info.size.height <= max_image_side and info.size.pixels() <= max_image_pixels;
+            switch (self.mode) {
+                .describe => {},
+                .deliver => if (!within) return self.derive(fitted),
+                .thumbnail => return self.derive(reduced),
+            }
             self.state = .ready;
             return .completed;
         }
@@ -494,6 +588,80 @@ const Job = struct {
         return .completed;
     }
 
+    /// Replaces the source just read with an image derived from it within
+    /// `spec`. The platform decodes straight down to the size asked for, so
+    /// no buffer ever holds the original's full pixels. The source is given
+    /// back before encoding. A delivery's derived image takes the original's
+    /// budget, since it is what will be handed over.
+    fn derive(self: *Job, spec: Derivation) ReadOutcome {
+        const info = self.image_info.?;
+        const source = upright(info);
+        const budget: usize = @intCast(source.limitSide(spec.max_side).fit(spec.max_pixels).pixels());
+        const buffer_bytes = budget * 4;
+        if (!self.lane.reserveBuffer(buffer_bytes)) {
+            self.clearContent();
+            self.state = .busy;
+            return .completed;
+        }
+        defer self.lane.releaseBuffer(buffer_bytes);
+        const pixels = self.lane.allocator.alloc(u8, buffer_bytes) catch |err| {
+            self.clearContent();
+            return self.fail(.failed, .allocate, err);
+        };
+        defer wipe(self.lane.allocator, pixels);
+        const decoded = self.lane.decoder.decode(self.content, pixels, budget) catch {
+            // Bytes the platform cannot decode show nothing in place.
+            self.clearContent();
+            self.state = .unsupported;
+            return .completed;
+        };
+        self.dropSource();
+        if (self.cancelled.load(.acquire)) {
+            self.clearContent();
+            self.state = .failed;
+            return .completed;
+        }
+        const image = image_pixels.Image.init(pixels[0..@intCast(decoded.pixels() * 4)], decoded) catch {
+            self.clearContent();
+            self.state = .unsupported;
+            return .completed;
+        };
+        const options: image_encode.Options = if (image.isOpaque()) .{ .jpeg = .{ .quality = spec.jpeg_quality } } else .{ .png = .{} };
+        const encoded = image_encode.encodeBounded(self.lane.allocator, image, decoded.limitSide(spec.max_side).fit(spec.max_pixels), spec.max_bytes, options) catch |err| {
+            self.clearContent();
+            return self.fail(.failed, .encode, err);
+        };
+        if (self.mode == .deliver) {
+            if (!self.lane.reserveImage(encoded.bytes.len)) {
+                wipe(self.lane.allocator, encoded.bytes);
+                self.clearContent();
+                self.state = .busy;
+                return .completed;
+            }
+            self.reserved_image_bytes = encoded.bytes.len;
+        }
+        self.buffer = encoded.bytes;
+        self.content = encoded.bytes;
+        self.derived = .{ .size = encoded.size, .format = switch (options) {
+            .png => .png,
+            .jpeg => .jpeg,
+        }, .source = source };
+        self.state = .ready;
+        return .completed;
+    }
+
+    /// Wipes and frees the source bytes and gives back whatever budget held
+    /// them, leaving what was learned of them.
+    fn dropSource(self: *Job) void {
+        if (self.buffer.len != 0) wipe(self.lane.allocator, self.buffer);
+        self.buffer = &.{};
+        self.content = &.{};
+        if (self.reserved_image_bytes != 0) self.lane.releaseImage(self.reserved_image_bytes);
+        self.reserved_image_bytes = 0;
+        if (self.reserved_source_bytes != 0) self.lane.releaseSource(self.reserved_source_bytes);
+        self.reserved_source_bytes = 0;
+    }
+
     fn openFailure(err: anyerror) State {
         return switch (err) {
             error.FileNotFound, error.NotDir => .missing,
@@ -508,18 +676,13 @@ const Job = struct {
     }
 
     fn readDirectory(self: *Job, root: std.Io.Dir) ReadOutcome {
-        var directory = openWorkspaceDirectory(self.lane.io, root, self.location.relative) catch |err| {
-            self.state = openFailure(err);
-            return .completed;
-        };
+        var directory = openWorkspaceDirectory(self.lane.io, root, self.location.relative) catch |err|
+            return self.fail(openFailure(err), .open, err);
         defer directory.close(self.lane.io);
         var iterator = directory.iterate();
         var visited: usize = 0;
         var bytes: usize = 0;
-        while (iterator.next(self.lane.io) catch {
-            self.state = .failed;
-            return .completed;
-        }) |entry| {
+        while (iterator.next(self.lane.io) catch |err| return self.fail(.failed, .list, err)) |entry| {
             if (self.cancelled.load(.acquire)) {
                 self.state = .failed;
                 return .completed;
@@ -530,10 +693,7 @@ const Job = struct {
                 break;
             }
             if ((entry.kind != .file and entry.kind != .directory) or !validWorkspacePath(entry.name, false) or std.mem.indexOfScalar(u8, entry.name, '/') != null) continue;
-            const name = self.lane.allocator.dupe(u8, entry.name) catch {
-                self.state = .failed;
-                return .completed;
-            };
+            const name = self.lane.allocator.dupe(u8, entry.name) catch |err| return self.fail(.failed, .allocate, err);
             self.entries[self.entry_count] = .{ .name = name, .kind = if (entry.kind == .directory) .directory else .file };
             self.entry_count += 1;
             bytes += name.len;
@@ -549,17 +709,11 @@ const Job = struct {
             self.lane.allocator.free(name);
         }
         self.entry_count = 0;
-        if (self.buffer.len != 0) {
-            std.crypto.secureZero(u8, self.buffer);
-            self.lane.allocator.free(self.buffer);
-        }
-        self.buffer = &.{};
-        self.content = &.{};
+        self.dropSource();
         self.truncated = false;
         self.image_info = null;
+        self.derived = null;
         self.video = false;
-        if (self.reserved_image_bytes != 0) self.lane.releaseImage(self.reserved_image_bytes);
-        self.reserved_image_bytes = 0;
         if (self.reserved_video) self.lane.releaseVideo();
         self.reserved_video = false;
     }
@@ -588,12 +742,17 @@ pub const Lane = struct {
     image_count: usize = 0,
     image_bytes: usize = 0,
     video_reserved: bool = false,
+    /// The platform decoder, called on the lane's workers.
+    decoder: image_pixels.Decoder,
+    source_bytes: usize = 0,
+    buffer_bytes: usize = 0,
 
     pub fn create(
         io: std.Io,
         allocator: std.mem.Allocator,
         notifier: Notifier,
         executor: Executor,
+        decoder: image_pixels.Decoder,
     ) std.mem.Allocator.Error!*Lane {
         const self = try allocator.create(Lane);
         errdefer allocator.destroy(self);
@@ -602,6 +761,7 @@ pub const Lane = struct {
             .allocator = allocator,
             .notifier = notifier,
             .executor = executor,
+            .decoder = decoder,
         };
         return self;
     }
@@ -677,6 +837,7 @@ pub const Lane = struct {
         std.debug.assert(self.active_count == 0);
         std.debug.assert(self.completion_count == 0);
         std.debug.assert(self.image_count == 0 and self.image_bytes == 0);
+        std.debug.assert(self.source_bytes == 0 and self.buffer_bytes == 0);
         std.debug.assert(!self.video_reserved);
         const allocator = self.allocator;
         allocator.destroy(self);
@@ -704,8 +865,10 @@ pub const Lane = struct {
                 .entries = job.entries[0..job.entry_count],
                 .completion_id = job.completion_id,
                 .state = job.state,
+                .failure = job.failure,
                 .content = job.content,
                 .image_info = job.image_info,
+                .derived = job.derived,
                 .truncated = job.truncated,
             },
         };
@@ -770,6 +933,34 @@ pub const Lane = struct {
         self.image_bytes -= bytes;
     }
 
+    fn reserveSource(self: *Lane, bytes: usize) bool {
+        self.lock();
+        defer self.unlock();
+        if (!self.accepting or bytes > max_derive_held_source_bytes - self.source_bytes) return false;
+        self.source_bytes += bytes;
+        return true;
+    }
+    fn releaseSource(self: *Lane, bytes: usize) void {
+        self.lock();
+        defer self.unlock();
+        std.debug.assert(self.source_bytes >= bytes);
+        self.source_bytes -= bytes;
+    }
+
+    fn reserveBuffer(self: *Lane, bytes: usize) bool {
+        self.lock();
+        defer self.unlock();
+        if (!self.accepting or bytes > max_derive_buffer_bytes - self.buffer_bytes) return false;
+        self.buffer_bytes += bytes;
+        return true;
+    }
+    fn releaseBuffer(self: *Lane, bytes: usize) void {
+        self.lock();
+        defer self.unlock();
+        std.debug.assert(self.buffer_bytes >= bytes);
+        self.buffer_bytes -= bytes;
+    }
+
     fn reserveVideo(self: *Lane) bool {
         self.lock();
         defer self.unlock();
@@ -803,6 +994,17 @@ pub const Lane = struct {
         self.mutex.unlock(self.io);
     }
 };
+
+/// The size an image is shown at: its Exif orientation turns it upright,
+/// and orientations 5 to 8 swap its sides.
+fn upright(info: image_metadata.Metadata) image_pixels.Size {
+    return if (@intFromEnum(info.orientation) >= 5) .{ .width = info.size.height, .height = info.size.width } else info.size;
+}
+
+fn wipe(allocator: std.mem.Allocator, bytes: []u8) void {
+    std.crypto.secureZero(u8, bytes);
+    allocator.free(bytes);
+}
 
 fn metadataChanged(before: std.Io.File.Stat, after: std.Io.File.Stat) bool {
     return before.inode != after.inode or
@@ -891,7 +1093,7 @@ test "file preview workspace directory reads children on demand and opens unrefe
         }
     };
     var context: u8 = 0;
-    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = Harness.wake }, .{ .context = &context, .enqueue_fn = Harness.enqueue });
+    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = Harness.wake }, .{ .context = &context, .enqueue_fn = Harness.enqueue }, test_decoder.decoder(null));
     defer {
         lane.stopAdmission();
         lane.deinit();
@@ -954,7 +1156,7 @@ test "file preview lane classifies bounded text empty and unsafe files" {
     }, .{
         .context = &executor_context,
         .enqueue_fn = TestExecutor.enqueue,
-    });
+    }, test_decoder.decoder(null));
     defer {
         lane.stopAdmission();
         lane.deinit();
@@ -1015,7 +1217,7 @@ test "file preview image source is bounded and malformed containers are not read
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "small.jpg", .data = "\xff\xd8\xffbinary-image" });
     const large = try tmp.dir.createFile(std.testing.io, "large.png", .{});
     try large.writeStreamingAll(std.testing.io, "\x89PNG\r\n\x1a\n");
-    try large.setLength(std.testing.io, max_image_source_bytes + 1);
+    try large.setLength(std.testing.io, max_derive_source_bytes + 1);
     large.close(std.testing.io);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "animated.webp", .data = "RIFF0000WEBPVP8X0000\x02rest" });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -1029,7 +1231,7 @@ test "file preview image source is bounded and malformed containers are not read
         }
     };
     var context: u8 = 0;
-    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = TestExecutor.wake }, .{ .context = &context, .enqueue_fn = TestExecutor.enqueue });
+    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = TestExecutor.wake }, .{ .context = &context, .enqueue_fn = TestExecutor.enqueue }, test_decoder.decoder(null));
     defer {
         lane.stopAdmission();
         lane.deinit();
@@ -1071,7 +1273,7 @@ test "two retained image buffers do not take text capacity and busy retains no b
         }
     };
     var context: u8 = 0;
-    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = Sync.wake }, .{ .context = &context, .enqueue_fn = Sync.enqueue });
+    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = Sync.wake }, .{ .context = &context, .enqueue_fn = Sync.enqueue }, test_decoder.decoder(null));
     defer {
         lane.stopAdmission();
         lane.deinit();
@@ -1112,7 +1314,7 @@ test "cancelled queued reads publish once without opening or reserving an image"
         }
     };
     var context: Deferred = .{};
-    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = Deferred.wake }, .{ .context = &context, .enqueue_fn = Deferred.enqueue });
+    const lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = Deferred.wake }, .{ .context = &context, .enqueue_fn = Deferred.enqueue }, test_decoder.decoder(null));
     defer {
         lane.stopAdmission();
         lane.deinit();
@@ -1143,14 +1345,28 @@ const TestLane = struct {
     var context: u8 = 0;
 
     fn init() !TestLane {
-        return .{ .lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = wake }, .{ .context = &context, .enqueue_fn = enqueue }) };
+        return initWith(null);
+    }
+    fn initWith(decoding: ?*test_decoder) !TestLane {
+        return .{ .lane = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = wake }, .{ .context = &context, .enqueue_fn = enqueue }, test_decoder.decoder(decoding)) };
     }
     fn deinit(self: TestLane) void {
         self.lane.stopAdmission();
         self.lane.deinit();
     }
 
-    const Outcome = struct { state: State, image: bool, video: bool, description: ?Description, content_len: usize };
+    const Outcome = struct {
+        state: State,
+        image: bool,
+        video: bool,
+        description: ?Description,
+        content_len: usize,
+        derived: ?Derived = null,
+        /// What the delivered bytes are, read back from them.
+        content_facts: ?image_metadata.Metadata = null,
+        /// The original-image budget held while the completion is.
+        held_image_bytes: usize = 0,
+    };
 
     fn read(self: TestLane, mode: Mode, target: file_target.Target, root: []const u8, relative: []const u8) !Outcome {
         var input = testInput(.{ .file = target }, root, relative);
@@ -1161,13 +1377,51 @@ const TestLane = struct {
         try self.lane.begin(input);
         const taken = self.lane.take().?;
         defer self.lane.release(taken);
+        // Derivation budgets are given back on the worker, before its result.
+        try std.testing.expectEqual(@as(usize, 0), self.lane.source_bytes);
+        try std.testing.expectEqual(@as(usize, 0), self.lane.buffer_bytes);
         return .{
             .state = taken.completion.state,
             .image = taken.completion.image_info != null,
             .video = taken.completion.video,
             .description = taken.completion.description,
             .content_len = taken.completion.content.len,
+            .derived = taken.completion.derived,
+            .content_facts = if (taken.completion.derived != null) try image_metadata.read(taken.completion.content) else null,
+            .held_image_bytes = self.lane.image_bytes,
         };
+    }
+};
+
+/// Stands in for the platform decoder: it reads the container's size, turns
+/// it upright and shrinks it in its own shape to the budget, as the platform
+/// does, and paints a gradient at `alpha`.
+const test_decoder = struct {
+    alpha: u8 = 255,
+    fail: bool = false,
+    calls: usize = 0,
+    /// The largest pixel budget any call asked for.
+    widest: usize = 0,
+
+    fn decoder(self: ?*test_decoder) image_pixels.Decoder {
+        return .{ .context = self, .decode_fn = decode };
+    }
+
+    fn decode(context: ?*anyopaque, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!image_pixels.Size {
+        const self: ?*test_decoder = @ptrCast(@alignCast(context));
+        var alpha: u8 = 255;
+        if (self) |value| {
+            value.calls += 1;
+            value.widest = @max(value.widest, max_pixels);
+            if (value.fail) return error.ImageDecodeFailed;
+            alpha = value.alpha;
+        }
+        const size = upright(try image_metadata.read(bytes)).limitSide(8192).fit(max_pixels);
+        if (size.pixels() > buffer.len / 4) return error.ImageTooLarge;
+        for (0..size.height) |y| for (0..size.width) |x| {
+            buffer[(y * size.width + x) * 4 ..][0..4].* = .{ @truncate(x * 255 / size.width), @truncate(y * 255 / size.height), 128, alpha };
+        };
+        return size;
     }
 };
 
@@ -1187,12 +1441,23 @@ fn testJpeg(comptime height: u16, comptime width: u16) *const [test_jpeg.len]u8 
 }
 
 fn testPng(allocator: std.mem.Allocator, animated: bool) ![]u8 {
+    return testPngOf(allocator, 2, 1, animated, 4);
+}
+
+/// A PNG container of the given size whose image data is `data_len` bytes
+/// that no decoder would accept: the reader checks structure, not pixels.
+fn testPngOf(allocator: std.mem.Allocator, width: u32, height: u32, animated: bool, data_len: usize) ![]u8 {
     var bytes: std.ArrayList(u8) = .empty;
     errdefer bytes.deinit(allocator);
     try bytes.appendSlice(allocator, "\x89PNG\r\n\x1a\n");
     const Chunk = struct { kind: *const [4]u8, data: []const u8 };
-    const header = "\x00\x00\x00\x02\x00\x00\x00\x01\x08\x06\x00\x00\x00";
-    const chunks = [_]Chunk{ .{ .kind = "IHDR", .data = header }, .{ .kind = "acTL", .data = "\x00\x00\x00\x02\x00\x00\x00\x00" }, .{ .kind = "IDAT", .data = "data" }, .{ .kind = "IEND", .data = "" } };
+    var header = "\x00\x00\x00\x02\x00\x00\x00\x01\x08\x06\x00\x00\x00".*;
+    std.mem.writeInt(u32, header[0..4], width, .big);
+    std.mem.writeInt(u32, header[4..8], height, .big);
+    const data = try allocator.alloc(u8, data_len);
+    defer allocator.free(data);
+    @memset(data, 'd');
+    const chunks = [_]Chunk{ .{ .kind = "IHDR", .data = &header }, .{ .kind = "acTL", .data = "\x00\x00\x00\x02\x00\x00\x00\x00" }, .{ .kind = "IDAT", .data = data }, .{ .kind = "IEND", .data = "" } };
     for (chunks) |chunk| {
         if (!animated and std.mem.eql(u8, chunk.kind, "acTL")) continue;
         var word: [4]u8 = undefined;
@@ -1246,8 +1511,13 @@ test "file preview describes every file as previewing it would turn out" {
         .{ .name = "apng.png", .bytes = apng, .kind = .opaque_file },
         .{ .name = "moving.webp", .bytes = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x00\x00 and more", .kind = .opaque_file },
         .{ .name = "bytes.png", .bytes = "\x89PNG\r\n\x1a\n", .size = max_image_source_bytes + 1, .kind = .opaque_file },
-        .{ .name = "pixels.jpg", .bytes = testJpeg(8000, 3000), .kind = .opaque_file },
-        .{ .name = "side.jpg", .bytes = testJpeg(2, 8193), .kind = .opaque_file },
+        // Past the WebView limits an image is shown through a fit of it.
+        .{ .name = "pixels.jpg", .bytes = testJpeg(1025, 16384), .kind = .image },
+        .{ .name = "side.jpg", .bytes = testJpeg(2, 8193), .kind = .image },
+        // Past the derivation limits it is a file.
+        .{ .name = "huge.jpg", .bytes = testJpeg(20000, 20000), .kind = .opaque_file },
+        .{ .name = "long.jpg", .bytes = testJpeg(2, 16385), .kind = .opaque_file },
+        .{ .name = "beyond.png", .bytes = "\x89PNG\r\n\x1a\n", .size = max_derive_source_bytes + 1, .kind = .opaque_file },
         .{ .name = "cut.png", .bytes = png[0 .. png.len - 4], .kind = .opaque_file },
         .{ .name = "a.gif", .bytes = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00", .kind = .opaque_file },
         .{ .name = "isom.mp4", .bytes = brand.box("isom"), .kind = .video },
@@ -1321,6 +1591,7 @@ test "file preview describes every file as previewing it would turn out" {
         try std.testing.expectEqual(tab.state == .ready, shown);
     }
     try std.testing.expectEqual(@as(usize, 0), lane.lane.image_count);
+    try std.testing.expectEqual(@as(usize, 0), lane.lane.source_bytes);
     try std.testing.expect(!lane.lane.video_reserved);
 }
 
@@ -1370,7 +1641,7 @@ test "file preview never opens a pipe" {
     try std.testing.expectEqual(State.unsupported, delivered.state);
 }
 
-test "file preview descriptions return their slots and never hold the video slot" {
+test "file preview descriptions hold no original or video slot and return their budget" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1389,9 +1660,21 @@ test "file preview descriptions return their slots and never hold the video slot
         slot.* = lane.lane.take().?;
         try std.testing.expectEqual(State.ready, slot.completion.state);
     }
-    const busy = try lane.read(.describe, test_output, root, "a.jpg");
-    try std.testing.expectEqual(State.busy, busy.state);
-    try std.testing.expect(busy.description == null);
+    // Describing holds what it reads under the derivation budget, never an
+    // original's slot: it answers while both are taken, and is busy only
+    // when the budget it does use is.
+    const described = try lane.read(.describe, test_output, root, "a.jpg");
+    try std.testing.expectEqual(State.ready, described.state);
+    lane.lane.source_bytes = max_derive_held_source_bytes - test_jpeg.len + 1;
+    var input = testInput(.{ .file = test_output }, root, "a.jpg");
+    input.mode = .describe;
+    input.completion_id = 9;
+    try lane.lane.begin(input);
+    const refused = lane.lane.take().?;
+    try std.testing.expectEqual(State.busy, refused.completion.state);
+    try std.testing.expect(refused.completion.description == null);
+    lane.lane.release(refused);
+    lane.lane.source_bytes = 0;
     // A video is described without its slot.
     const video = try lane.read(.describe, test_output, root, "a.mp4");
     try std.testing.expectEqual(State.ready, video.state);
@@ -1403,4 +1686,162 @@ test "file preview descriptions return their slots and never hold the video slot
     }
     try std.testing.expectEqual(@as(usize, 0), lane.lane.image_count);
     try std.testing.expectEqual(@as(usize, 0), lane.lane.image_bytes);
+}
+
+test "file preview derives every image's thumbnail and fits an original past the WebView limits" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var decoding: test_decoder = .{};
+    const lane = try TestLane.initWith(&decoding);
+    defer lane.deinit();
+    // The wallpapers that once showed as file cards, as containers of the
+    // same sizes: 3840 by 2160 in 12.9 MiB, past the byte limit, and 6016 by
+    // 6016 in 853 KiB and in 7.8 MiB, past the pixel limit.
+    const wide = try testPngOf(allocator, 3840, 2160, false, 13_500_000);
+    defer allocator.free(wide);
+    try tmp.dir.writeFile(io, .{ .sub_path = "wide.png", .data = wide });
+    for ([_]struct { []const u8, usize }{ .{ "square.jpg", 873_472 }, .{ "heavy.jpg", 8_178_892 } }) |file| {
+        const bytes = try allocator.alloc(u8, file[1]);
+        defer allocator.free(bytes);
+        @memset(bytes, 0);
+        @memcpy(bytes[0..test_jpeg.len], testJpeg(6016, 6016));
+        try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = bytes });
+    }
+    // A small one within every limit, with and without transparency.
+    try tmp.dir.writeFile(io, .{ .sub_path = "small.jpg", .data = test_jpeg });
+
+    const Expected = struct { name: []const u8, source: image_pixels.Size, reduced: image_pixels.Size, fitted: ?image_pixels.Size };
+    for ([_]Expected{
+        .{ .name = "wide.png", .source = .{ .width = 3840, .height = 2160 }, .reduced = .{ .width = 1024, .height = 576 }, .fitted = .{ .width = 3840, .height = 2160 } },
+        .{ .name = "square.jpg", .source = .{ .width = 6016, .height = 6016 }, .reduced = .{ .width = 1024, .height = 1024 }, .fitted = .{ .width = 2880, .height = 2880 } },
+        .{ .name = "heavy.jpg", .source = .{ .width = 6016, .height = 6016 }, .reduced = .{ .width = 1024, .height = 1024 }, .fitted = .{ .width = 2880, .height = 2880 } },
+        .{ .name = "small.jpg", .source = .{ .width = 3, .height = 2 }, .reduced = .{ .width = 3, .height = 2 }, .fitted = null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        decoding.widest = 0;
+        const thumbnail = try lane.read(.thumbnail, test_output, root, case.name);
+        try std.testing.expectEqual(State.ready, thumbnail.state);
+        const reduced_image = thumbnail.derived.?;
+        try std.testing.expectEqual(case.source, reduced_image.source);
+        try std.testing.expectEqual(case.reduced, reduced_image.size);
+        try std.testing.expectEqual(case.reduced, thumbnail.content_facts.?.size);
+        try std.testing.expectEqual(image_metadata.Format.jpeg, thumbnail.content_facts.?.format);
+        try std.testing.expect(thumbnail.content_len <= reduced.max_bytes);
+        // The platform never decodes more than the thumbnail needs, and a
+        // thumbnail takes no original slot.
+        try std.testing.expect(decoding.widest <= reduced.max_pixels);
+        try std.testing.expectEqual(@as(usize, 0), thumbnail.held_image_bytes);
+
+        const viewer = try lane.read(.deliver, test_output, root, case.name);
+        try std.testing.expectEqual(State.ready, viewer.state);
+        try std.testing.expectEqual(viewer.content_len, viewer.held_image_bytes);
+        const fit = case.fitted orelse {
+            // Within the limits the original itself is delivered.
+            try std.testing.expect(viewer.derived == null);
+            try std.testing.expectEqual(test_jpeg.len, viewer.content_len);
+            continue;
+        };
+        const fitted_image = viewer.derived.?;
+        try std.testing.expectEqual(fit, fitted_image.size);
+        try std.testing.expectEqual(case.source, fitted_image.source);
+        try std.testing.expectEqual(fit, viewer.content_facts.?.size);
+        try std.testing.expect(viewer.content_len <= fitted.max_bytes);
+        try std.testing.expect(fit.pixels() <= fitted.max_pixels and @max(fit.width, fit.height) <= fitted.max_side);
+        try std.testing.expect(decoding.widest <= fitted.max_pixels);
+
+        // Describing it says it is an image, at its own size.
+        const described = try lane.read(.describe, test_output, root, case.name);
+        try std.testing.expectEqual(case.source.width, described.description.?.kind.image.width);
+    }
+    // An image with transparency keeps it: its derived image is PNG.
+    decoding.alpha = 200;
+    const translucent = try lane.read(.thumbnail, test_output, root, "square.jpg");
+    try std.testing.expectEqual(image_metadata.Format.png, translucent.content_facts.?.format);
+    try std.testing.expect(translucent.content_len <= reduced.max_bytes);
+    try std.testing.expectEqual(@as(usize, 0), lane.lane.image_count);
+}
+
+test "file preview keeps an image it will not decode a file, with its reason" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var decoding: test_decoder = .{};
+    const lane = try TestLane.initWith(&decoding);
+    defer lane.deinit();
+    const apng = try testPng(allocator, true);
+    defer allocator.free(apng);
+    try tmp.dir.writeFile(io, .{ .sub_path = "huge.jpg", .data = testJpeg(20000, 20000) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "moving.png", .data = apng });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "plain text" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "clip.mp4", .data = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "small.jpg", .data = test_jpeg });
+    const beyond = try tmp.dir.createFile(io, "beyond.png", .{});
+    try beyond.writeStreamingAll(io, "\x89PNG\r\n\x1a\n");
+    try beyond.setLength(io, max_derive_source_bytes + 1);
+    beyond.close(io);
+    for ([_]struct { []const u8, State }{
+        .{ "huge.jpg", .image_limit },
+        .{ "beyond.png", .image_limit },
+        .{ "moving.png", .animated_image },
+        .{ "notes.txt", .unsupported },
+        .{ "clip.mp4", .unsupported },
+    }) |case| for ([_]Mode{ .thumbnail, .deliver }) |mode| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], @tagName(mode) });
+        const outcome = try lane.read(mode, test_output, root, case[0]);
+        // Text is still text, and an output's MP4 still plays, when delivered.
+        if (mode == .deliver and (case[1] == .unsupported)) continue;
+        try std.testing.expectEqual(case[1], outcome.state);
+        try std.testing.expectEqual(@as(usize, 0), outcome.content_len);
+    };
+    // Nothing past the limits reached the decoder.
+    try std.testing.expectEqual(@as(usize, 0), decoding.calls);
+    // What the platform cannot decode shows nothing in place, and keeps
+    // nothing held.
+    decoding.fail = true;
+    const undecodable = try lane.read(.thumbnail, test_output, root, "small.jpg");
+    try std.testing.expectEqual(State.unsupported, undecodable.state);
+    try std.testing.expectEqual(@as(usize, 1), decoding.calls);
+    // An original within the limits is delivered without a decode.
+    const original = try lane.read(.deliver, test_output, root, "small.jpg");
+    try std.testing.expectEqual(State.ready, original.state);
+    try std.testing.expectEqual(@as(usize, 1), decoding.calls);
+}
+
+test "file preview derivations are busy past their budgets and give them back" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var decoding: test_decoder = .{};
+    const lane = try TestLane.initWith(&decoding);
+    defer lane.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "small.jpg", .data = test_jpeg });
+    for ([_]struct { *usize, usize }{
+        .{ &lane.lane.source_bytes, max_derive_held_source_bytes - test_jpeg.len + 1 },
+        .{ &lane.lane.buffer_bytes, max_derive_buffer_bytes - 3 * 2 * 4 + 1 },
+    }) |budget| {
+        budget[0].* = budget[1];
+        var input = testInput(.{ .file = test_output }, root, "small.jpg");
+        input.mode = .thumbnail;
+        try lane.lane.begin(input);
+        const taken = lane.lane.take().?;
+        try std.testing.expectEqual(State.busy, taken.completion.state);
+        try std.testing.expectEqual(@as(usize, 0), taken.completion.content.len);
+        lane.lane.release(taken);
+        // What the refused request had reserved is back; the rest is as it was.
+        try std.testing.expectEqual(budget[1], budget[0].*);
+        budget[0].* = 0;
+        try std.testing.expectEqual(@as(usize, 0), lane.lane.source_bytes);
+        try std.testing.expectEqual(@as(usize, 0), lane.lane.buffer_bytes);
+    }
+    const ready = try lane.read(.thumbnail, test_output, root, "small.jpg");
+    try std.testing.expectEqual(State.ready, ready.state);
 }

@@ -1,3 +1,4 @@
+import { Files } from "lucide-react";
 import {
   useEffect,
   useLayoutEffect,
@@ -24,10 +25,12 @@ function pathSegments(path: string): string[] {
 }
 
 function revealTaskPanelTab(list: HTMLElement, tab: HTMLElement): void {
+  const shortcut = list.querySelector<HTMLElement>("[data-list]");
+  if (tab === shortcut) return;
   const listRect = list.getBoundingClientRect();
+  const start = listRect.left + (shortcut?.offsetWidth ?? 0);
   const tabRect = tab.getBoundingClientRect();
-  if (tabRect.left < listRect.left)
-    list.scrollLeft -= listRect.left - tabRect.left;
+  if (tabRect.left < start) list.scrollLeft -= start - tabRect.left;
   else if (tabRect.right > listRect.right)
     list.scrollLeft += tabRect.right - listRect.right;
 }
@@ -75,6 +78,7 @@ export function taskPanelTabLabels(tabs: TaskPanelTab[]): Map<string, string> {
 
 type TaskPanelProps = {
   title: string;
+  listSearch?: ReactNode;
   tabs: TaskPanelTab[];
   activeTabId: string | null;
   /** The file a tab shows, whose menu its button opens. */
@@ -103,7 +107,8 @@ export function TaskPanel(props: TaskPanelProps) {
 
 function TaskPanelFrame({
   title,
-  tabs,
+  listSearch,
+  tabs: sessionTabs,
   activeTabId,
   fileOf,
   fileTreeOpen,
@@ -117,6 +122,14 @@ function TaskPanelFrame({
 }: TaskPanelProps) {
   const { t } = useI18n();
   const openMenu = useOpenFileMenu();
+  // The output list is the panel's starting view. Show its shortcut only
+  // when there are other views to switch between.
+  const outputs = sessionTabs.find((tab) => tab.kind === "outputs");
+  const listOnly = !!outputs && sessionTabs.length === 1;
+  const tabs =
+    outputs && sessionTabs[0] !== outputs
+      ? [outputs, ...sessionTabs.filter((tab) => tab !== outputs)]
+      : sessionTabs;
   const labels = taskPanelTabLabels(tabs);
   const fileTreeToggleLabel = t(
     fileTreeOpen ? "task_panel.hide_file_tree" : "task_panel.show_file_tree",
@@ -205,12 +218,23 @@ function TaskPanelFrame({
   }
 
   return (
-    <div className="task-panel-frame">
+    <div
+      className="task-panel-frame"
+      data-list-search={listSearch ? true : undefined}
+    >
       <header className="task-panel-header">
         <h2 id="task-panel-title" className="sr-only">
           {title}
         </h2>
-        {tabs.length > 0 ? (
+        {listOnly ? (
+          <div
+            className="task-panel-header-spacer"
+            data-task-panel-tab-id={outputs.tabId}
+            tabIndex={-1}
+          >
+            {listSearch}
+          </div>
+        ) : tabs.length > 0 ? (
           <div
             ref={tabList}
             className="task-panel-tabs"
@@ -219,6 +243,7 @@ function TaskPanelFrame({
           >
             {tabs.map((tab, index) => {
               const active = tab.tabId === activeTabId;
+              const isList = tab.kind === "outputs";
               const label = labelFor(tab);
               const tabDomId = `task-panel-tab-${index}`;
               const file = fileOf?.(tab);
@@ -229,6 +254,7 @@ function TaskPanelFrame({
                 <div
                   className="task-panel-tab-item"
                   data-active={active}
+                  data-list={isList || undefined}
                   key={tab.tabId}
                 >
                   <button
@@ -241,12 +267,19 @@ function TaskPanelFrame({
                     data-task-panel-tab-id={tab.tabId}
                     className="task-panel-tab focus-ring"
                     role="tab"
+                    aria-label={isList ? label : undefined}
                     aria-selected={active}
                     aria-controls="task-panel-tabpanel"
                     tabIndex={
                       tab.tabId === (focusedTabId ?? activeTabId) ? 0 : -1
                     }
-                    title={"displayPath" in tab ? tab.displayPath : label}
+                    title={
+                      isList
+                        ? t("outputs.all_files")
+                        : "displayPath" in tab
+                          ? tab.displayPath
+                          : label
+                    }
                     onFocus={() => setFocusedTabId(tab.tabId)}
                     onClick={() => onSelectTab(tab.tabId)}
                     {...menu}
@@ -262,25 +295,25 @@ function TaskPanelFrame({
                       moveTabFocus(tab.tabId, event.key);
                     }}
                   >
-                    {"displayPath" in tab ? (
+                    {isList ? (
+                      <Files size={16} strokeWidth={1.7} aria-hidden="true" />
+                    ) : "displayPath" in tab ? (
                       <FileTypeIcon name={tab.displayPath} />
                     ) : (
-                      <Icon
-                        name={
-                          tab.kind === "review" ? "file-diff" : "skill-file"
-                        }
-                      />
+                      <Icon name="file-diff" />
                     )}
-                    <span>{label}</span>
+                    {!isList && <span>{label}</span>}
                   </button>
-                  <button
-                    type="button"
-                    className="task-panel-tab-close focus-ring"
-                    aria-label={t("task_panel.close_tab", { title: label })}
-                    onClick={() => onCloseTab(tab.tabId)}
-                  >
-                    <Icon name="close" />
-                  </button>
+                  {!isList && (
+                    <button
+                      type="button"
+                      className="task-panel-tab-close focus-ring"
+                      aria-label={t("task_panel.close_tab", { title: label })}
+                      onClick={() => onCloseTab(tab.tabId)}
+                    >
+                      <Icon name="close" />
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -290,7 +323,7 @@ function TaskPanelFrame({
         )}
         <div className="task-panel-header-actions">
           {tabs.length > 0 && attention}
-          {tabs.length > 0 && (
+          {!listOnly && tabs.length > 0 && (
             <span className="task-panel-context-action-slot">{actions}</span>
           )}
           <Tooltip.Root>
@@ -326,8 +359,12 @@ function TaskPanelFrame({
           <div
             id="task-panel-tabpanel"
             className="task-panel-content"
-            role="tabpanel"
-            aria-labelledby={`task-panel-tab-${tabs.findIndex((tab) => tab.tabId === activeTabId)}`}
+            role={listOnly ? undefined : "tabpanel"}
+            aria-labelledby={
+              listOnly
+                ? undefined
+                : `task-panel-tab-${tabs.findIndex((tab) => tab.tabId === activeTabId)}`
+            }
           >
             {children}
           </div>

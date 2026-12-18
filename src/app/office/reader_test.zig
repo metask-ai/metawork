@@ -80,13 +80,17 @@ const Workbook = struct {
     strings: []const []const u8 = &.{},
     styles: ?[]const u8 = null,
     date1904: bool = false,
+    /// Saved as a macro-enabled workbook with a VBA project.
+    macros: bool = false,
 };
 
 const sml = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 
 fn xlsx(a: Allocator, wb: Workbook) ![]u8 {
     var entries: std.ArrayList(Entry) = .empty;
-    try entries.append(a, .{ .name = "[Content_Types].xml", .data = types_head ++ "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>" });
+    const main_type = if (wb.macros) "application/vnd.ms-excel.sheet.macroEnabled.main+xml" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+    try entries.append(a, .{ .name = "[Content_Types].xml", .data = try std.fmt.allocPrint(a, types_head ++ "<Override PartName=\"/xl/workbook.xml\" ContentType=\"{s}\"/></Types>", .{main_type}) });
+    if (wb.macros) try entries.append(a, .{ .name = "xl/vbaProject.bin", .data = "VBA" });
     try entries.append(a, .{ .name = "_rels/.rels", .data = try rootRels(a, "xl/workbook.xml") });
     var book: std.ArrayList(u8) = .empty;
     var rels: std.ArrayList(u8) = .empty;
@@ -836,5 +840,228 @@ test "PPTX files saved by PowerPoint read their text and notes" {
         var out: std.Io.Writer.Allocating = .init(a);
         try std.json.Stringify.value(field(page, "slides").?, .{}, &out.writer);
         try std.testing.expectEqualStrings(case[1], out.written());
+    }
+}
+
+const mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+test "DOCX reads one branch of alternate content and the text with tracked changes accepted" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.a();
+    // Word saves a text box twice: a DrawingML shape, and VML for readers
+    // that do not understand it.
+    const box = "<w:txbxContent><w:p><w:r><w:t>框内</w:t></w:r></w:p></w:txbxContent>";
+    const body = "<w:p><w:r><w:t>前文</w:t></w:r><w:r><mc:AlternateContent xmlns:mc=\"" ++ mc ++ "\"><mc:Choice Requires=\"wps\"><w:drawing>" ++ box ++ "</w:drawing></mc:Choice>" ++
+        "<mc:Fallback><w:pict>" ++ box ++ "</w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>" ++
+        "<w:p><w:moveFromRangeStart w:id=\"1\" w:name=\"m\"/><w:moveFrom w:id=\"2\"><w:r><w:t>被移走的句子。</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"1\"/><w:r><w:t>留下</w:t></w:r></w:p>" ++
+        "<w:p><w:moveToRangeStart w:id=\"3\" w:name=\"m\"/><w:moveTo w:id=\"4\"><w:r><w:t>被移走的句子。</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"3\"/></w:p>";
+    try f.put("moved.docx", try docx(a, body, null));
+    const page = try f.page(.{ .path = "moved.docx" });
+    try expectJson(&f, "{\"paragraphs\":4,\"tables\":0,\"headings\":[]}", field(page, "outline").?);
+    try expectJson(&f, "[{\"p\":1,\"t\":\"前文\"},{\"p\":2,\"t\":\"框内\"},{\"p\":3,\"t\":\"留下\"},{\"p\":4,\"t\":\"被移走的句子。\"}]", field(page, "items").?);
+    try expectJson(&f, "[\"Text and saved values only. Images and embedded objects are omitted.\",\"Empty paragraphs are skipped. Headers, footers, footnotes, endnotes and comments are omitted.\",\"The document has tracked changes; its text is shown with all of them accepted.\"]", field(page, "warnings").?);
+    try std.testing.expectEqual(@as(usize, 1), field(try f.page(.{ .path = "moved.docx", .find = "框内" }), "items").?.array.items.len);
+    // A page past the changes still says so; a document without any does not.
+    try std.testing.expectEqual(@as(usize, 3), field(try f.page(.{ .path = "moved.docx", .range = "4" }), "warnings").?.array.items.len);
+    try f.put("plain.docx", try docx(a, try wp(a, "正文"), null));
+    try std.testing.expectEqual(@as(usize, 2), field(try f.page(.{ .path = "plain.docx" }), "warnings").?.array.items.len);
+}
+
+test "DOCX marks hidden text and wholly hidden paragraphs and rows" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.a();
+    const hidden = "<w:rPr><w:vanish/></w:rPr>";
+    const body = "<w:p><w:r><w:t xml:space=\"preserve\">可见文字 </w:t></w:r><w:r>" ++ hidden ++ "<w:t>隐藏文字</w:t></w:r><w:r><w:t>。</w:t></w:r></w:p>" ++
+        "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r>" ++ hidden ++ "<w:t>整段隐藏</w:t></w:r></w:p>" ++
+        "<w:p><w:r><w:rPr><w:vanish w:val=\"0\"/></w:rPr><w:t>不隐藏</w:t></w:r></w:p>" ++
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r>" ++ hidden ++ "<w:t>乙</w:t></w:r></w:p></w:tc></w:tr>" ++
+        "<w:tr><w:tc><w:p><w:r>" ++ hidden ++ "<w:t>丙</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+    try f.put("hidden.docx", try docx(a, body, null));
+    try expectJson(&f, "[{\"p\":1,\"t\":\"可见文字 隐藏文字。\",\"hiddenText\":[\"隐藏文字\"]},{\"p\":2,\"t\":\"整段隐藏\",\"hidden\":true},{\"p\":3,\"t\":\"不隐藏\"}," ++
+        "{\"p\":4,\"table\":1,\"r\":1,\"cells\":[\"甲\",\"乙\"],\"hiddenText\":[\"乙\"]},{\"p\":6,\"table\":1,\"r\":2,\"cells\":[\"丙\"],\"hidden\":true}]", field(try f.page(.{ .path = "hidden.docx" }), "items").?);
+
+    // A paragraph cut across pages marks the hidden text of each piece, and
+    // every page stays within its size.
+    const long = try std.mem.concat(a, u8, &.{ "<w:p><w:r><w:t>", "见" ** 9000, "</w:t></w:r><w:r>", hidden, "<w:t>藏", "\"" ** 3000, "</w:t></w:r><w:r><w:t>尾</w:t></w:r></w:p>" });
+    try f.put("long.docx", try docx(a, long, null));
+    const result = try paged(&f, .{ .path = "long.docx", .range = "1" });
+    try std.testing.expect(result.calls > 1);
+    var text: std.ArrayList(u8) = .empty;
+    var concealed: std.ArrayList(u8) = .empty;
+    for (result.pages) |page| for (field(page, "items").?.array.items) |item| {
+        try text.appendSlice(a, field(item, "t").?.string);
+        if (field(item, "hiddenText")) |pieces| for (pieces.array.items) |piece| try concealed.appendSlice(a, piece.string);
+        if (field(item, "hidden")) |_| try concealed.appendSlice(a, field(item, "t").?.string);
+    };
+    try std.testing.expectEqualStrings("见" ** 9000 ++ "藏" ++ "\"" ** 3000 ++ "尾", text.items);
+    try std.testing.expectEqualStrings("藏" ++ "\"" ** 3000, concealed.items);
+}
+
+test "XLSX marks hidden rows and columns and lists them in the overview" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.a();
+    try f.put("hidden.xlsx", try xlsx(a, .{ .sheets = &.{.{
+        .name = "S",
+        .xml = try std.mem.concat(a, u8, &.{
+            "<cols><col min=\"1\" max=\"1\" width=\"9\"/><col min=\"2\" max=\"2\" width=\"0\" hidden=\"1\"/><col min=\"4\" max=\"5\" hidden=\"true\"/></cols><sheetData>",
+            "<row r=\"1\">",
+            try inline_(a, "A1", "a"),
+            try inline_(a, "B1", "b"),
+            "</row>",
+            "<row r=\"2\" hidden=\"1\">",
+            try inline_(a, "A2", "h"),
+            "<c r=\"C2\"><v>20</v></c></row>",
+            "<row r=\"3\"><c r=\"C3\"><v>10</v></c></row>",
+            "<row r=\"4\"><c r=\"C4\"><f>SUBTOTAL(109,C2:C3)</f><v>10</v></c></row></sheetData>",
+        }),
+    }} }));
+    const page = try f.page(.{ .path = "hidden.xlsx" });
+    try expectJson(&f, "[{\"name\":\"S\",\"range\":\"A1:C4\",\"rows\":4,\"hiddenRows\":1,\"hiddenColumns\":[\"B\"]}]", field(page, "sheets").?);
+    try expectJson(&f, "[{\"r\":1,\"A\":\"a\",\"B\":{\"v\":\"b\",\"hidden\":true}},{\"r\":2,\"hidden\":true,\"A\":\"h\",\"C\":\"20\"},{\"r\":3,\"C\":\"10\"},{\"r\":4,\"C\":{\"f\":\"SUBTOTAL(109,C2:C3)\",\"v\":\"10\"}}]", field(blocks(page)[0], "rows").?);
+    // A long run of hidden column ranges is listed only in part.
+    var cols: std.ArrayList(u8) = .empty;
+    try cols.appendSlice(a, "<cols>");
+    for (0..20) |i| try cols.print(a, "<col min=\"{d}\" max=\"{d}\" hidden=\"1\"/>", .{ 2 * i + 1, 2 * i + 1 });
+    try cols.appendSlice(a, "</cols><sheetData><row r=\"1\"><c r=\"AZ1\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>1</v></c></row></sheetData>");
+    try f.put("many.xlsx", try xlsx(a, .{ .sheets = &.{.{ .name = "M", .xml = cols.items }} }));
+    const many = field(try f.page(.{ .path = "many.xlsx" }), "sheets").?.array.items[0];
+    try std.testing.expectEqual(@as(usize, 16), field(many, "hiddenColumns").?.array.items.len);
+    try std.testing.expect(field(many, "hiddenColumnsTruncated").?.bool);
+}
+
+test "ReadOffice names password-protected files, macro-enabled packages and missing content types" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.a();
+    // A password-protected document is a compound file under its usual name.
+    var compound: [512]u8 = @splat(0);
+    @memcpy(compound[0..8], &[_]u8{ 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 });
+    for ([_][]const u8{ "locked.docx", "locked.xlsx", "locked.pptx", "locked.xlsm" }) |name| {
+        try f.put(name, &compound);
+        try std.testing.expectEqual(tool.Failure.encrypted, try f.failure(.{ .path = name }));
+    }
+    const book: Workbook = .{ .macros = true, .sheets = &.{.{ .name = "S", .xml = try std.mem.concat(a, u8, &.{ "<sheetData><row r=\"1\">", try inline_(a, "A1", "x"), "</row></sheetData>" }) }} };
+    try f.put("book.xlsm", try xlsx(a, book));
+    const page = try f.page(.{ .path = "book.xlsm" });
+    try std.testing.expectEqualStrings("xlsm", field(page, "format").?.string);
+    const warnings = field(page, "warnings").?.array.items;
+    try std.testing.expectEqualStrings("The file contains macros, which ReadOffice never runs.", warnings[warnings.len - 1].string);
+    // Office opens a macro-enabled extension only with its own content type.
+    try f.put("renamed.xlsm", try xlsx(a, .{ .sheets = book.sheets }));
+    try std.testing.expectEqual(tool.Failure.unsupported_format, try f.failure(.{ .path = "renamed.xlsm" }));
+    try f.put("renamed.xlsx", try xlsx(a, book));
+    try std.testing.expectEqual(tool.Failure.unsupported_format, try f.failure(.{ .path = "renamed.xlsx" }));
+    for ([_][]const u8{ "legacy.xls", "notes.txt" }) |name| {
+        try f.put(name, "x");
+        try std.testing.expectEqual(tool.Failure.unsupported_format, try f.failure(.{ .path = name }));
+    }
+}
+
+const sales_csv = "姓名,金额\r\n张三,\"1,200\"\r\n\"李\n四\",300\r\n";
+const sales_blocks = "[{\"rows\":[{\"r\":1,\"A\":\"姓名\",\"B\":\"金额\"},{\"r\":2,\"A\":\"张三\",\"B\":\"1,200\"},{\"r\":3,\"A\":\"李\\n四\",\"B\":\"300\"}]}]";
+
+test "CSV and TSV read as one unnamed sheet, decoded from the encoding each page names" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.a();
+    try f.put("sales.csv", sales_csv);
+    try std.testing.expectEqualStrings(
+        "{\"status\":\"ok\",\"format\":\"csv\",\"encoding\":\"utf-8\",\"sheets\":[{\"range\":\"A1:B3\",\"rows\":3}],\"blocks\":" ++ sales_blocks ++ ",\"nextCursor\":null,\"warnings\":[]}",
+        try f.text(.{ .path = "sales.csv" }),
+    );
+    try f.put("sales-bom.csv", "\xEF\xBB\xBF" ++ sales_csv);
+    const utf16 = try std.unicode.utf8ToUtf16LeAlloc(a, sales_csv);
+    try f.put("sales-utf16.csv", try std.mem.concat(a, u8, &.{ "\xFF\xFE", std.mem.sliceAsBytes(utf16) }));
+    const cases = [_][2][]const u8{ .{ "sales-bom.csv", "utf-8-sig" }, .{ "sales-utf16.csv", "utf-16" } } ++
+        // What Excel saves as "CSV" on Chinese Windows. GB18030 is decoded by
+        // the system's converter, which only Windows and macOS have here.
+        if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos) [_][2][]const u8{.{ "sales-gbk.csv", "gb18030" }} else [_][2][]const u8{};
+    try f.put("sales-gbk.csv", "\xD0\xD5\xC3\xFB,\xBD\xF0\xB6\xEE\r\n\xD5\xC5\xC8\xFD,\"1,200\"\r\n\"\xC0\xEE\n\xCB\xC4\",300\r\n");
+    for (cases) |case| {
+        const page = try f.page(.{ .path = case[0] });
+        try std.testing.expectEqualStrings(case[1], field(page, "encoding").?.string);
+        try expectJson(&f, sales_blocks, field(page, "blocks").?);
+    }
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .macos) {
+        // Four-byte GB18030 reaches beyond the Basic Multilingual Plane.
+        try f.put("emoji.csv", "\xD6\xD0,\x94\x39\xFC\x36\n");
+        try expectJson(&f, "[{\"rows\":[{\"r\":1,\"A\":\"中\",\"B\":\"😀\"}]}]", field(try f.page(.{ .path = "emoji.csv" }), "blocks").?);
+    }
+    // Neither UTF-8 nor GB18030, or UTF-16 cut inside a character.
+    try f.put("binary.csv", "a,\x80\xFF\n");
+    try std.testing.expectEqual(tool.Failure.invalid_document, try f.failure(.{ .path = "binary.csv" }));
+    try f.put("odd.csv", "\xFF\xFEa\x00b");
+    try std.testing.expectEqual(tool.Failure.invalid_document, try f.failure(.{ .path = "odd.csv" }));
+    try f.put("bad-bom.csv", "\xEF\xBB\xBFa,\xFF\n");
+    try std.testing.expectEqual(tool.Failure.invalid_document, try f.failure(.{ .path = "bad-bom.csv" }));
+    // TSV splits on tabs only.
+    try f.put("table.tsv", "a,b\tc\n");
+    const tsv = try f.page(.{ .path = "table.tsv" });
+    try std.testing.expectEqualStrings("tsv", field(tsv, "format").?.string);
+    try expectJson(&f, "[{\"rows\":[{\"r\":1,\"A\":\"a,b\",\"B\":\"c\"}]}]", field(tsv, "blocks").?);
+    // An empty file is a sheet without rows.
+    try f.put("empty.csv", "");
+    try expectJson(&f, "[{\"rows\":0}]", field(try f.page(.{ .path = "empty.csv" }), "sheets").?);
+}
+
+test "CSV range, find, limit and cursor select records like rows" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.a();
+    var data: std.ArrayList(u8) = .empty;
+    try data.appendSlice(a, "编号,名称,备注\n");
+    for (2..3001) |r| try data.print(a, "TC-{d},名称{d},\"{s}\"\n", .{ r, r, "说明" ** 20 });
+    try f.put("cases.csv", data.items);
+    const all = try paged(&f, .{ .path = "cases.csv" });
+    try std.testing.expect(all.calls > 1);
+    var next: i64 = 1;
+    for (all.pages, 0..) |page, i| {
+        // Only the first page has the overview; every page names the encoding.
+        try std.testing.expectEqual(i == 0, field(page, "sheets") != null);
+        try std.testing.expectEqualStrings("utf-8", field(page, "encoding").?.string);
+        for (blocks(page)) |block| for (rowsOf(block)) |row| {
+            try std.testing.expectEqual(next, field(row, "r").?.integer);
+            next += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(i64, 3001), next);
+    try expectJson(&f, "[{\"rows\":[{\"r\":2,\"B\":\"名称2\"},{\"r\":3,\"B\":\"名称3\"}]}]", field(try f.page(.{ .path = "cases.csv", .range = "B2:B3" }), "blocks").?);
+    const found = try f.page(.{ .path = "cases.csv", .find = "tc-2999" });
+    try std.testing.expectEqual(@as(i64, 2999), field(rowsOf(blocks(found)[0])[0], "r").?.integer);
+    try std.testing.expectEqual(@as(usize, 5), rowsOf(blocks(try f.page(.{ .path = "cases.csv", .limit = 5 }))[0]).len);
+    // One table: no sheet to name.
+    try std.testing.expectEqual(tool.Failure.invalid_arguments, try f.failure(.{ .path = "cases.csv", .sheet = "cases" }));
+    try std.testing.expectEqual(tool.Failure.invalid_arguments, try f.failure(.{ .path = "cases.csv", .range = "5-8" }));
+}
+
+test "ReadOffice reports every allocation failure as out_of_memory, never as a busy reader" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.a();
+    try f.put("small.xlsx", try xlsx(a, .{ .strings = &.{"共享"}, .sheets = &.{.{ .name = "S", .xml = try std.mem.concat(a, u8, &.{ "<cols><col min=\"2\" max=\"2\" hidden=\"1\"/></cols><sheetData><row r=\"1\">", try inline_(a, "A1", "a"), "<c r=\"B1\" t=\"s\"><v>0</v></c></row></sheetData>" }) }} }));
+    try f.put("small.docx", try docx(a, try wp(a, "正文"), null));
+    try f.put("small.csv", "姓名,金额\n张三,1\n");
+    for ([_][]const u8{ "small.xlsx", "small.docx", "small.csv" }) |name| {
+        var failures: usize = 0;
+        for (0..5000) |index| {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
+            const file = try f.tmp.dir.openFile(std.testing.io, name, .{});
+            defer file.close(std.testing.io);
+            const outcome = reader.read(std.testing.io, failing.allocator(), file, .{ .path = name }, f.key, &.init(false));
+            switch (outcome) {
+                .page => |page| {
+                    std.testing.allocator.free(page);
+                    break;
+                },
+                .failed => |failure| {
+                    try std.testing.expectEqual(tool.Failure.out_of_memory, failure);
+                    failures += 1;
+                },
+            }
+        } else return error.NeverSucceeded;
+        try std.testing.expect(failures > 0);
     }
 }

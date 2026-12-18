@@ -1368,7 +1368,7 @@ test("task controls keep draft choice separate from default session and verified
   const { InboxHandoffProvider, HandoffControls, MessageAttachment } =
     await vite.ssrLoadModule("/src/features/inbox/InboxHandoff.tsx");
   const { newHandoffDraft, matchingDrafts, quoteMessage } =
-    await vite.ssrLoadModule("/src/features/inbox/handoff-drafts.ts");
+    await vite.ssrLoadModule("/src/stores/handoff-drafts.ts");
   const account = "a".repeat(64),
     storeId = "c".repeat(32);
   const source = { binding: "1", account, referenced: "old", canonical: "new" };
@@ -1403,21 +1403,23 @@ test("task controls keep draft choice separate from default session and verified
   let saveLink;
   let preferred = true;
   const client = {
-    handoffSessions: async (_binding, _account, id) => ({
-      storeId,
-      sessions:
-        id === "other"
-          ? [{ taskId: "5", preferred: true }]
-          : [
-              { taskId: "1", preferred },
-              { taskId: "2", preferred: false },
-            ],
-    }),
-    changeHandoff: async (...args) => {
-      operations.push(args);
-      await new Promise((resolve, reject) => {
-        saveLink = { resolve, reject };
-      });
+    tasks: {
+      handoffSessions: async (_binding, _account, id) => ({
+        storeId,
+        sessions:
+          id === "other"
+            ? [{ taskId: "5", preferred: true }]
+            : [
+                { taskId: "1", preferred },
+                { taskId: "2", preferred: false },
+              ],
+      }),
+      changeHandoff: async (...args) => {
+        operations.push(args);
+        await new Promise((resolve, reject) => {
+          saveLink = { resolve, reject };
+        });
+      },
     },
   };
   const tasks = ["1", "2", "3", "4", "5"].map((id) => ({

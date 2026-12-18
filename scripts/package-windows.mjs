@@ -13,11 +13,25 @@ import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
-import { buildFrontend, nativeCli, repositoryRoot } from "./build.mjs";
+import {
+  buildFrontend,
+  buildNative,
+  nativeCli,
+  repositoryRoot,
+} from "./build.mjs";
 import { readNativePackageManifest } from "./package-metadata.mjs";
+import {
+  readUpdateConfig,
+  releaseArchive,
+  requireUpdateTestKey,
+  trustedUpdateKeys,
+  updateTestArtifactName,
+  withPackageManifest,
+} from "./update-config.mjs";
 import { runChild } from "./run-child-process.mjs";
 import { verifyNativeAutomationIsolation } from "./verify-native-automation-isolation.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
+import { verifyOfficeSkill } from "./office-skill-assets.mjs";
 import { verifyMainPackageStage } from "./main-package-contents.mjs";
 import {
   stageAgentCoreRuntimeAssets,
@@ -65,6 +79,7 @@ export function windowsDistributionForArchitecture(
   architecture,
   root = repositoryRoot,
   manifest = packageManifest,
+  { updateTest = false } = {},
 ) {
   const policy = windowsArchitecturePolicies[architecture];
   if (!policy) {
@@ -72,7 +87,19 @@ export function windowsDistributionForArchitecture(
       `unsupported Windows package architecture ${architecture}; expected x64 or arm64`,
     );
   }
-  const installerArtifactName = `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${architecture}.exe`;
+  // An acceptance build (--update-test-key) names both files *-updatetest.
+  const named = (fileName) =>
+    updateTest ? updateTestArtifactName(fileName) : fileName;
+  const installerArtifactName = named(
+    `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${architecture}.exe`,
+  );
+  const updateArchiveName = named(
+    releaseArchive(
+      `windows-${policy.sdkArchitecture}`,
+      manifest.metadata.version,
+      manifest.identity.executableName,
+    ).fileName,
+  );
   return Object.freeze({
     architecture,
     installerArtifactName,
@@ -83,6 +110,10 @@ export function windowsDistributionForArchitecture(
       installerArtifactName,
     ),
     sdkInstallerName: `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${policy.sdkArchitecture}-setup.exe`,
+    // The SDK's update archive, renamed to the download host's name for it.
+    sdkUpdateArchiveName: `${manifest.identity.executableName}-${manifest.metadata.version}-windows-${policy.sdkArchitecture}-update.zip`,
+    updateArchiveName,
+    updateArchivePath: path.join(root, "zig-out", "package", updateArchiveName),
     peMachine: policy.peMachine,
     releaseBuildPath: path.join(
       root,
@@ -106,6 +137,7 @@ export function parseWindowsPackageArguments(arguments_) {
   let architectureSeen = false;
   let signing = "none";
   let signingSeen = false;
+  let updateTestKey = null;
   for (let index = 0; index < arguments_.length; index += 1) {
     const argument = arguments_[index];
     if (argument === "x64" || argument === "arm64") {
@@ -116,6 +148,18 @@ export function parseWindowsPackageArguments(arguments_) {
       }
       architecture = argument;
       architectureSeen = true;
+      continue;
+    }
+    if (
+      argument === "--update-test-key" ||
+      argument.startsWith("--update-test-key=")
+    ) {
+      if (updateTestKey !== null)
+        throw new Error("--update-test-key may only be specified once");
+      updateTestKey =
+        argument === "--update-test-key"
+          ? (arguments_[++index] ?? "")
+          : argument.slice("--update-test-key=".length);
       continue;
     }
     let value;
@@ -134,7 +178,7 @@ export function parseWindowsPackageArguments(arguments_) {
     }
     signing = value;
   }
-  return Object.freeze({ architecture, signing });
+  return Object.freeze({ architecture, signing, updateTestKey });
 }
 
 function uniquePaths(paths) {
@@ -358,6 +402,7 @@ export function verifyWindowsRuntimeStage(
   ]) {
     requireRegularFile(path.join(stagePath, relativePath));
   }
+  verifyOfficeSkill(path.join(stagePath, "resources"));
   verifyWindowsIcon(
     stagePath,
     windowsTrayIconSourcePath,
@@ -406,6 +451,33 @@ export function verifyWindowsRuntimeStage(
   }
 }
 
+export function verifyWindowsUpdateArchive(archivePath) {
+  requireRegularFile(archivePath);
+  const bytes = readFileSync(archivePath);
+  if (
+    bytes.length < 100_000 ||
+    bytes.toString("latin1", 0, 4) !== "PK\x03\x04"
+  ) {
+    throw new Error("Windows update archive is not a ZIP of the install image");
+  }
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * The keys the install image's native-install.json gives the updater must
+ * be exactly the ones this package trusts: app.zon's, or an acceptance
+ * build's test key.
+ */
+export function verifyWindowsUpdateKeys(stagePath, keys) {
+  const configPath = path.join(stagePath, "native-install.json");
+  requireRegularFile(configPath);
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  if (config.update_public_keys !== keys.join(","))
+    throw new Error(
+      "Windows install image does not trust exactly this package's update keys",
+    );
+}
+
 export function verifyWindowsInstaller(installerPath) {
   requireRegularFile(installerPath);
   const bytes = readFileSync(installerPath);
@@ -442,7 +514,12 @@ async function verifyWindowsSignature(configuration, filePath, label) {
 
 export function buildWindowsInstaller(
   root,
-  { signing, runtimeStagePath, releaseExecutablePath },
+  {
+    signing,
+    runtimeStagePath,
+    releaseExecutablePath,
+    manifestPath = path.join(root, "app.zon"),
+  },
   run = runChild,
 ) {
   return run(
@@ -452,9 +529,14 @@ export function buildWindowsInstaller(
       "package",
       "--target",
       "windows",
+      // One signed install image, written as the installer for new installs
+      // and as the update archive the SDK updater installs from.
       "--installer",
+      "--update-archive",
+      // The SDK resolves the manifest's paths from its folder, so an
+      // acceptance build's derived manifest sits beside app.zon.
       "--manifest",
-      path.join(root, "app.zon"),
+      manifestPath,
       ...(signing === "required" ? [] : ["--no-sign"]),
       "--output",
       runtimeStagePath,
@@ -477,7 +559,17 @@ async function packageWindows() {
     throw new Error("package:windows must run on Windows");
   }
   const options = parseWindowsPackageArguments(process.argv.slice(2));
-  const distribution = windowsDistributionForArchitecture(options.architecture);
+  const updateConfig = readUpdateConfig(repositoryRoot);
+  const updateTestKey =
+    options.updateTestKey === null
+      ? null
+      : requireUpdateTestKey(options.updateTestKey, updateConfig);
+  const distribution = windowsDistributionForArchitecture(
+    options.architecture,
+    repositoryRoot,
+    packageManifest,
+    { updateTest: updateTestKey !== null },
+  );
   const signing = windowsSigningConfiguration(options);
 
   const bundle = await resolveAgentCorePackage(repositoryRoot, {
@@ -485,23 +577,14 @@ async function packageWindows() {
   });
   await buildFrontend(repositoryRoot, { target: bundle.target });
   rmSync(distribution.releaseBuildPath, { recursive: true, force: true });
-  await runChild(
-    "zig",
-    [
-      "build",
-      `-Dtarget=${bundle.target}`,
-      "-Doptimize=ReleaseSafe",
-      "-Dautomatic-update-check=true",
-      "-Ddistribution=true",
-      "--prefix",
-      distribution.releaseBuildPath,
-    ],
-    {
-      cwd: repositoryRoot,
-      label: "Isolated Windows ReleaseSafe build",
-      timeoutMs: null,
-    },
-  );
+  // The installed distribution, in its own prefix.
+  await buildNative(repositoryRoot, {
+    optimize: "ReleaseSafe",
+    target: bundle.target,
+    distribution: true,
+    updateTestKey,
+    installPrefix: distribution.releaseBuildPath,
+  });
   const releaseExecutablePath = path.join(
     distribution.releaseBuildPath,
     "bin",
@@ -511,17 +594,25 @@ async function packageWindows() {
 
   rmSync(distribution.runtimeStagePath, { recursive: true, force: true });
   rmSync(distribution.installerArtifactPath, { force: true });
+  rmSync(distribution.updateArchivePath, { force: true });
   stageWindowsTrayIcon(distribution.runtimeStagePath);
   stageWindowsWindowIcon(distribution.runtimeStagePath);
   const bin = path.join(distribution.runtimeStagePath, "bin");
   await stageAgentCoreRuntimeAssets(bundle, bin);
 
-  await buildWindowsInstaller(repositoryRoot, {
-    signing: options.signing,
-    runtimeStagePath: distribution.runtimeStagePath,
-    releaseExecutablePath,
-  });
+  await withPackageManifest(repositoryRoot, updateTestKey, (manifestPath) =>
+    buildWindowsInstaller(repositoryRoot, {
+      signing: options.signing,
+      runtimeStagePath: distribution.runtimeStagePath,
+      releaseExecutablePath,
+      manifestPath,
+    }),
+  );
   verifyWindowsRuntimeStage(distribution.runtimeStagePath, distribution);
+  verifyWindowsUpdateKeys(
+    distribution.runtimeStagePath,
+    updateTestKey === null ? trustedUpdateKeys(updateConfig) : [updateTestKey],
+  );
   await verifyAgentCoreRuntimeAssets(bundle, bin);
   verifyMainPackageStage(distribution.runtimeStagePath);
   if (signing) {
@@ -547,6 +638,19 @@ async function packageWindows() {
   const bytes = statSync(distribution.installerArtifactPath).size;
   console.log(
     `built ${signing ? "signed" : "unsigned"} Windows ${distribution.architecture} installer with NSIS: ${distribution.installerArtifactPath} (sha256=${digest}, ${bytes} bytes)`,
+  );
+  renameSync(
+    path.join(
+      path.dirname(distribution.updateArchivePath),
+      distribution.sdkUpdateArchiveName,
+    ),
+    distribution.updateArchivePath,
+  );
+  const archiveDigest = verifyWindowsUpdateArchive(
+    distribution.updateArchivePath,
+  );
+  console.log(
+    `built ${signing ? "signed" : "unsigned"} Windows ${distribution.architecture} update archive: ${distribution.updateArchivePath} (sha256=${archiveDigest}, ${statSync(distribution.updateArchivePath).size} bytes)`,
   );
 }
 

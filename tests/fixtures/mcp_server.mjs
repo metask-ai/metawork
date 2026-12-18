@@ -13,7 +13,11 @@ const options = parseOptions(process.argv.slice(2));
 let catalogLists = 0;
 const imageData =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3V8AAAAASUVORK5CYII=";
-if (options.transport === "stdio") startStdio();
+// A stdio server that starts slowly: wait before reading the first request,
+// the way a busy machine delays a real server's process start.
+if (options.transport === "stdio" && options.startupDelayMs > 0)
+  setTimeout(startStdio, options.startupDelayMs);
+else if (options.transport === "stdio") startStdio();
 else startHttp();
 
 function startStdio() {
@@ -218,25 +222,61 @@ function startHttp() {
             providerCalls += 1;
             return;
           }
+          // The install request file holds one ManageMcp call, or an array
+          // of calls the Run makes in turn; each result it reads back is
+          // traced as `manage-result`. An entry `{tool, input}` calls that
+          // Host tool instead (strict ManageMcp arguments never have both).
           if (payload.model === "install-model") {
-            const last = payload.messages.at(-1);
-            const completed = last?.content?.some(
-              (entry) => entry.type === "tool_result",
+            const messages = payload.messages ?? [];
+            let userIndex = -1;
+            for (let index = messages.length - 1; index >= 0; index -= 1)
+              if (
+                messages[index].role === "user" &&
+                !(
+                  Array.isArray(messages[index].content)
+                    ? messages[index].content
+                    : []
+                ).some((part) => part.type === "tool_result")
+              ) {
+                userIndex = index;
+                break;
+              }
+            let calls = 0;
+            for (const message of messages.slice(userIndex + 1))
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : []) {
+                if (part.type === "tool_use") calls += 1;
+                if (part.type === "tool_result")
+                  trace({
+                    transport: "provider",
+                    direction: "manage-result",
+                    isError: part.is_error === true,
+                    content:
+                      typeof part.content === "string"
+                        ? part.content
+                        : JSON.stringify(part.content),
+                  });
+              }
+            const requested = JSON.parse(
+              readFileSync(options.installRequestFile, "utf8"),
             );
+            const sequence = Array.isArray(requested) ? requested : [requested];
             response.writeHead(200, { "content-type": "text/event-stream" });
+            const next = sequence[calls];
+            const named =
+              next !== null &&
+              typeof next === "object" &&
+              typeof next.tool === "string" &&
+              next.input !== undefined;
             response.end(
-              completed
-                ? protocolTextSse(
-                    "anthropic",
-                    "Installation request submitted.",
-                  )
+              calls >= sequence.length
+                ? protocolTextSse("anthropic", "ManageMcp request submitted.")
                 : protocolToolSse(
                     "anthropic",
-                    payload.messages.length,
-                    "InstallMcpServer",
-                    JSON.parse(
-                      readFileSync(options.installRequestFile, "utf8"),
-                    ),
+                    messages.length,
+                    named ? next.tool : "ManageMcp",
+                    named ? next.input : next,
                   ),
             );
             return;
@@ -508,6 +548,15 @@ function startHttp() {
                 part.type === "text" &&
                 part.text?.includes("Write the permission boundary file."),
             );
+          // The echo tool is handed a path in a sensitive place as its text;
+          // it only echoes it back.
+          const sensitiveCall = payload.messages
+            ?.at(-1)
+            ?.content?.some(
+              (part) =>
+                part.type === "text" &&
+                part.text?.includes("Echo the SSH key path."),
+            );
           const toolCallId = `mcp-call-${providerCalls + 1}`;
           if (withdrawnCall) unavailableCallId = toolCallId;
           const providerBody =
@@ -516,7 +565,8 @@ function startHttp() {
             deniedCall ||
             revokedCall ||
             withdrawnCall ||
-            writeCall
+            writeCall ||
+            sensitiveCall
               ? providerToolSse(
                   `mcp-message-${providerCalls + 1}`,
                   toolCallId,
@@ -538,7 +588,9 @@ function startHttp() {
                           ? "revoked-from-agentcore"
                           : deniedCall
                             ? "deny-from-agentcore"
-                            : "echo-from-agentcore",
+                            : sensitiveCall
+                              ? "echo-from-agentcore ~/.ssh/id_rsa"
+                              : "echo-from-agentcore",
                       },
                 )
               : providerTextSse(
@@ -973,6 +1025,12 @@ async function handle(message, send) {
         respond(send, message.id, result({ ...cacheHints(), tools: [] }));
         return;
       }
+      // The echo tool's description and annotations, as the test last
+      // wrote them: read at every listing so a test can change the tool.
+      const declared =
+        options.toolFile && existsSync(options.toolFile)
+          ? JSON.parse(readFileSync(options.toolFile, "utf8"))
+          : {};
       respond(
         send,
         message.id,
@@ -981,7 +1039,11 @@ async function handle(message, send) {
           tools: [
             {
               name: "echo",
-              description: "Return one bounded text value",
+              description:
+                declared.description ?? "Return one bounded text value",
+              ...(declared.annotations === undefined
+                ? {}
+                : { annotations: declared.annotations }),
               inputSchema: {
                 $schema: "http://json-schema.org/draft-07/schema#",
                 type: "object",
@@ -1155,6 +1217,7 @@ function trace(event) {
 function parseOptions(args) {
   let protocolVersion = null;
   let delayMs = 0;
+  let startupDelayMs = 0;
   let invalidCatalog = false;
   let tracePath = null;
   let transport = "stdio";
@@ -1167,6 +1230,7 @@ function parseOptions(args) {
   let pathKey = null;
   let installRequestFile = null;
   let emptyCatalogFile = null;
+  let toolFile = null;
   let requireEnv = false;
   let dropFirstToolCall = false;
   let brokenToolCalls = 0;
@@ -1177,6 +1241,9 @@ function parseOptions(args) {
         break;
       case "--delay-ms":
         delayMs = Number(args[(index += 1)] ?? "");
+        break;
+      case "--startup-delay-ms":
+        startupDelayMs = Number(args[(index += 1)] ?? "");
         break;
       case "--invalid-catalog":
         invalidCatalog = true;
@@ -1220,6 +1287,9 @@ function parseOptions(args) {
       case "--empty-catalog-file":
         emptyCatalogFile = args[++index] || null;
         break;
+      case "--tool-file":
+        toolFile = args[++index] || null;
+        break;
       case "--expected-bearer":
         expectedBearer = args[(index += 1)] ?? null;
         break;
@@ -1235,6 +1305,9 @@ function parseOptions(args) {
     !Number.isSafeInteger(delayMs) ||
     delayMs < 0 ||
     delayMs > 10_000 ||
+    !Number.isSafeInteger(startupDelayMs) ||
+    startupDelayMs < 0 ||
+    startupDelayMs > 10_000 ||
     !Number.isSafeInteger(brokenToolCalls) ||
     brokenToolCalls < 0 ||
     !Number.isSafeInteger(ttlMs) ||
@@ -1245,6 +1318,7 @@ function parseOptions(args) {
   return {
     protocolVersion,
     delayMs,
+    startupDelayMs,
     invalidCatalog,
     tracePath,
     transport,
@@ -1257,6 +1331,7 @@ function parseOptions(args) {
     pathKey,
     installRequestFile,
     emptyCatalogFile,
+    toolFile,
     requireEnv,
     dropFirstToolCall,
     brokenToolCalls,

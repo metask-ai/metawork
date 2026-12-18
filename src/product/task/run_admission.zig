@@ -1,5 +1,5 @@
 //! How a Task's Run or compaction is prepared, reserved and started
-//! (docs/plans/product-owner-architecture.md §5.1): the input it compiles,
+//! (docs/product-architecture.md §2.2): the input it compiles,
 //! the budget it checks and the record it reserves.
 
 const std = @import("std");
@@ -11,8 +11,8 @@ const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const task_execution = @import("product_task_execution");
 const task_agent_session = @import("product_task_agent_session");
-const owned_task_execution = @import("product_task_execution_binding");
 const input_queue = @import("input_queue.zig");
+const model_binding = @import("model_binding.zig");
 const recovery_runtime = @import("recovery_runtime.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -139,8 +139,12 @@ pub fn prepareRun(
     const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
-    var mcp_installation = effects.mcp_installation;
-    if (mcp_installation) |*value| value.task_id = task.durable.id;
+    var mcp_manage = effects.mcp_manage;
+    if (mcp_manage) |*value| value.task_id = task.durable.id;
+    // Only a Run someone is there to answer may manage scheduled tasks: a
+    // scheduled run never makes or changes one.
+    var scheduled_tasks = if (interaction == .interactive) effects.schedule_tool else null;
+    if (scheduled_tasks) |*value| value.task_id = task.durable.id;
     // The Session is idle here and stays so until the Run is prepared, so
     // this is the one place where the Conversation this input is about to
     // enter can be named. Both numbers come from one read.
@@ -197,9 +201,9 @@ pub fn prepareRun(
     errdefer if (rewound) if (task.runtime.attached()) |attached| {
         attached.health = .session_poisoned;
     };
-    var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input) else null;
+    var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
-    const run_id = try access.prepareRunWithReaders(agent_input, image, delivery, mcp_installation, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null);
+    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks);
     var prepared = true;
     errdefer if (prepared)
         task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -210,6 +214,7 @@ pub fn prepareRun(
     errdefer if (record_owned) discardRun(self, task, slot, effects.release);
     const run_record = &task.durable.runs[slot].?;
     run_record.permission_interaction = interaction;
+    run_record.start_approval_mode = task_state.ApprovalMode.fromFacts(task.durable.permission_profile, task.durable.permission_review_delegated);
     run_record.file_readers = readers;
     readers = null;
     run_record.id = run_id;
@@ -260,23 +265,10 @@ pub fn prepareRun(
         .checkpoint_lease = checkpoint_lease.take(),
         .notifier = effects.worker.notifier,
         .projector = effects.worker.projector,
-        .completion_factory = effects.worker.completion_factory,
         .checkpoint = effects.worker.checkpoint,
     };
     run_lease_owned = false;
     checkpoint_lease_owned = false;
-    if (run_record.execution.?.automatic_title.state.load(.acquire) == .pending) {
-        job.title_execution = owned_task_execution.OwnedTaskExecution.cloneTarget(self.allocator, .{
-            .provider_id = execution.target.provider_id,
-            .protocol = execution.target.protocol,
-            .base_url = execution.target.base_url,
-            .model = execution.target.model,
-        }, execution.execution_generation) catch null;
-        if (job.title_execution != null)
-            job.title_credential = task.runtime.execution().?.reader(effects.worker.checkpoint.io) catch null;
-        if (job.title_execution == null or job.title_credential == null)
-            run_record.execution.?.automatic_title.state.store(.ready, .release);
-    }
     run_record.execution.?.checkpoint_export_context = .{
         .task_id = task.durable.id,
         .binding_epoch = task.durable.binding_epoch,
@@ -885,7 +877,7 @@ pub fn reserveRun(
     errdefer self.allocator.destroy(run_execution);
     const model_error_storage = try self.allocator.create(task_state.RunModelError);
     errdefer self.allocator.destroy(model_error_storage);
-    run_execution.* = .{};
+    run_execution.* = .{ .allocator = self.allocator };
     task.durable.next_run_generation += 1;
     var title = task_state.AutomaticTitle{};
     if (task.durable.next_run_generation == 1 and task.durable.title.len == 0)
@@ -994,7 +986,8 @@ pub fn cleanRunEffects(effects: OperationEffects) OperationEffects {
     clean.video_execution = null;
     clean.file_readers = null;
     clean.file_delivery = null;
-    clean.mcp_installation = null;
+    clean.mcp_manage = null;
+    clean.schedule_tool = null;
     return clean;
 }
 
@@ -1141,7 +1134,7 @@ pub fn applyModelIntent(
 // ---------------------------------------------------------------- protocol
 
 // How a queued message, a continuation or an explicit command gets its Run
-// (docs/plans/product-owner-architecture.md §1.2, S3). Control executes the
+// (docs/product-architecture.md §1.1). Control executes the
 // needs; every transition of Task's state happens here, in `step` or
 // `settle`. An admission begins and ends inside one pass of the driver: it
 // holds nothing of another owner's between passes.
@@ -1221,6 +1214,10 @@ pub const Admission = struct {
     resources_lent: bool = false,
     /// The Skill step the last outcome asked for, taken by the next step.
     skill_action: ?Runtime.SkillPreparationAction = null,
+    /// The binding epoch the continuation's own Skill preparation finished
+    /// at. The Run admitted right after it, at the same epoch, takes the
+    /// catalog that preparation installed instead of preparing it again.
+    continuation_skills_epoch: ?u64 = null,
     /// A continuation's merged batch, owned.
     text: ?[]u8 = null,
     /// The Skill an explicit command names, borrowed for the command, and
@@ -1354,6 +1351,7 @@ fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void 
             switch (task_policy.dispose(unit, refusal)) {
                 .wait => finishEnding(self, admission, .{ .published = false, .pass_done = true }, out),
                 .fail => |failure| {
+                    self.recordContinuationFailed(admission.task_id, .{ .reason = failure.reason, .cause = failure.cause });
                     if (unit == .continuation_run)
                         input_queue.finishInputContinuation(self, admission.task_id, source_id, failure.reason)
                     else
@@ -1424,6 +1422,10 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
             }
         },
         .continuation_skills, .skills => {
+            if (admission.stage == .skills and admission.continuation_skills_epoch == admission.binding_epoch) {
+                finishSkills(admission);
+                continue;
+            }
             const action = admission.skill_action orelse self.advanceSkillPreparation(task_id, admission.binding_epoch, .inspect) catch |err| {
                 refuse(self, admission, err, out);
                 return null;
@@ -1531,7 +1533,10 @@ fn finishSkills(admission: *Admission) void {
     if (admission.stage == .skills) {
         admission.skill_scope = true;
         admission.stage = .mcp;
-    } else admission.stage = .continuation_mcp;
+    } else {
+        admission.continuation_skills_epoch = admission.binding_epoch;
+        admission.stage = .continuation_mcp;
+    }
 }
 
 /// Takes what Control did for the admission's need.
@@ -1609,25 +1614,9 @@ fn finishRestore(self: *Runtime, admission: *Admission, end: recovery_runtime.Re
 
 fn settleBinding(self: *Runtime, admission: *Admission, leaves: Leaves, out: *Out) void {
     const task_id = admission.task_id;
-    const renew = switch (admission.plan) {
-        .renew => true,
-        .set_model => |change| change.renew,
-        .rebind, .restore => false,
-        .keep, .blocked => unreachable,
-    };
-    if (renew) {
-        const input = admission.candidate.?.input();
-        const renewal = self.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
-            self.failMetaskCredentialUpdate(task_id, input.credential_generation, err, leaves.operation);
-            return refuse(self, admission, if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable, out);
-        };
-        switch (renewal) {
-            .unrelated => return refuse(self, admission, error.ExecutionUnavailable, out),
-            .deferred => return refuse(self, admission, error.TaskBusy, out),
-            .updated, .unchanged => {},
-        }
-    }
-    if (admission.plan == .renew) {
+    const adoption = model_binding.adoptCandidate(self, task_id, admission.plan, admission.candidate.?.input(), leaves.operation) catch |err|
+        return refuse(self, admission, err, out);
+    if (adoption == .keep) {
         admission.candidate.?.deinit();
         admission.candidate = null;
         admission.plan = .keep;
@@ -1822,6 +1811,7 @@ pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: 
         .run_resources => |result| if (result == .ready) out.effect(.release_run_resources),
         .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
         .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
-        .skills => {},
+        // None holds anything to release: a catalog offer is lent.
+        .skills, .removal, .retirement, .initial_catalog => {},
     }
 }

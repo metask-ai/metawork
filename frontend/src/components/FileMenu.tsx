@@ -34,6 +34,9 @@ export type MenuFile = {
    * Null while there is none to copy, absent for anything but an image.
    */
   copyImage?: ((signal: AbortSignal) => Promise<FileMenuOutcome>) | null;
+  /** Why the image cannot be copied however long one waits; with a null
+   * `copyImage`, the unavailable item says it. */
+  copyImageNote?: MessageId;
 };
 
 export type FileMenuAction =
@@ -80,6 +83,8 @@ type FileActionItem = {
   action: MenuAction;
   icon: (typeof copyImage | (typeof items)[number])["icon"];
   label: MessageId;
+  /** Why an unavailable item is unavailable, when the reason lasts. */
+  note?: MessageId;
   disabled: boolean;
   run: () => void;
 };
@@ -101,12 +106,12 @@ export function ImageFileActions({ file }: { file: MenuFile }) {
           .filter(({ action }) =>
             ["copy_image", "save", "open", "reveal"].includes(action),
           )
-          .map(({ action, icon, label, disabled, run }) => (
+          .map(({ action, icon, label, note, disabled, run }) => (
             <button
               key={action}
               type="button"
               aria-label={t(label)}
-              title={t(label)}
+              title={t(note ?? label)}
               disabled={disabled}
               onClick={run}
             >
@@ -266,6 +271,9 @@ export function FileMenuScope({
           action === "open" && file.delivery?.opensInBrowser
             ? "outputs.open_browser"
             : label,
+        ...(action === "copy_image" && !file.copyImage && file.copyImageNote
+          ? { note: file.copyImageNote }
+          : {}),
         disabled: disabled(file, action),
         run: () => void perform(file, action),
       }),
@@ -356,8 +364,13 @@ export function FileMenuScope({
             >
               {menu &&
                 itemsFor(menu.file).map(
-                  ({ action, icon, label, disabled, run }) => (
-                    <Menu.Item key={action} disabled={disabled} onClick={run}>
+                  ({ action, icon, label, note, disabled, run }) => (
+                    <Menu.Item
+                      key={action}
+                      disabled={disabled}
+                      title={note && t(note)}
+                      onClick={run}
+                    >
                       <Icon name={icon} />
                       {t(label)}
                     </Menu.Item>

@@ -1,5 +1,5 @@
 //! The Task driver and its execution table
-//! (docs/plans/product-owner-architecture.md §1.2, §5.2).
+//! (docs/product-architecture.md §1.1).
 //!
 //! `drive` is the only caller of Task's `step` and `settle`. Before each
 //! step it computes the Task's facts by value; for a need it runs the
@@ -13,6 +13,7 @@
 //! until Task commits or releases it.
 
 const std = @import("std");
+const product_log = @import("metawork_log_contract");
 const control = @import("runtime.zig");
 const Runtime = control.Runtime;
 const Error = control.Error;
@@ -34,6 +35,9 @@ pub const Driver = struct {
     /// A credential registered for a need changed Schedule's projections;
     /// they publish once the pass ends, outside the execution table.
     schedule_changed: bool = false,
+    /// Schedule changed inside another owner's transition and was published
+    /// there; Task's plan dues are refreshed once a pass ends.
+    plan_dues_stale: bool = false,
 };
 
 /// What Control lends one Task's admission for the pass, until Task commits
@@ -122,22 +126,6 @@ pub fn driveRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64, o
     return admitRestore(self, task_id);
 }
 
-/// Transitional (PR 3 removes it with the approval callbacks): an approval
-/// change's restore, asked for by Task's approval sync through its callback,
-/// goes through the same one admission. It is not a driver entry: it admits
-/// only this restore, and the guard counts it among the approval callbacks'
-/// exceptions.
-pub fn admitApprovalRestore(self: *Runtime, task_id: u64, binding_epoch: u64, revision: u64) product_task.CommandResult {
-    if (self.task_driver.driving) @panic("Task driver reentered");
-    self.task_driver.driving = true;
-    defer self.task_driver.driving = false;
-    // A credential the admission learned changed Schedule: published before
-    // the approval sync goes on, as every driver entry does.
-    defer publishScheduleChanges(self);
-    self.task_runtime.requestCommand(task_id, binding_epoch, .{ .restore = .{ .approval = revision } });
-    return admitRestore(self, task_id);
-}
-
 /// Steps the restore a command asked for to its end.
 fn admitRestore(self: *Runtime, task_id: u64) product_task.CommandResult {
     var slot: RunSlot = .{};
@@ -167,6 +155,104 @@ fn admitRestore(self: *Runtime, task_id: u64) product_task.CommandResult {
             },
         }
     }
+}
+
+/// Control's approval pass (docs/product-architecture.md §1.1): reaps the approval lane, hands the history writer what is its own,
+/// then steps each Task's approval change until it waits, ends or has taken
+/// its steps for this pass. A detached Task's change admits its restore in
+/// the same pass, through the restore's one admission. True when something
+/// a person sees changed.
+// guard: reentry-root
+pub fn driveApproval(self: *Runtime) bool {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    // A credential a change's restore learned changed Schedule: published
+    // before the lifecycle pass goes on, as every driver entry does.
+    defer publishScheduleChanges(self);
+    var changed = false;
+    const report = self.task_runtime.reapApprovalJobs(.{
+        .lane = approvalLane(self),
+        .store = self.checkpoint_store,
+        .shutting_down = self.shutting_down,
+    });
+    for (report.items()) |event| switch (event) {
+        .writer => |completion| self.history_writer.finishProjection(completion),
+        .health => |learned| self.history_writer.noteLaneHealth(learned.health, learned.origin),
+        .published => self.bumpRevision(),
+        .model_intent => |done| {
+            self.history_writer.finishModelIntentReadback(done.commit, done.failure_origin);
+            if (done.installed) |task_id| self.rememberTaskModelPreference(task_id);
+        },
+    };
+    changed = report.changed;
+    self.history_writer.noteAdoptionReadback();
+    if (self.shutting_down) self.history_writer.takeShutdownWitness();
+    var units = self.task_runtime.unitsWithWork().approving();
+    while (units.next()) |task_id| changed = approveTask(self, task_id) or changed;
+    if (changed) self.bumpRevision();
+    return changed;
+}
+
+/// One Task's approval change, to the point where it waits again.
+fn approveTask(self: *Runtime, task_id: u64) bool {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, task_id, &slot);
+    var changed = false;
+    while (true) {
+        const facts = taskFacts(self, task_id);
+        switch (self.task_runtime.step(task_id, &facts, approvalLeaves(self, &slot))) {
+            .idle => return changed,
+            .progressed => |progress| {
+                changed = true;
+                if (progress.changes.durable) self.history_writer.noteDurableChange();
+                if (progress.pass_done) return changed;
+            },
+            .need => |need| {
+                var context: ExecContext = .{
+                    .control = exec_resources.handle(self),
+                    .skill = &self.skill,
+                    .command_input = null,
+                    .slot = &slot,
+                };
+                slot.learned_count = 0;
+                const outcome = execute(&context, need);
+                finishExecution(self, &slot, outcome);
+                const settled = self.task_runtime.settle(need.ticket, outcome, approvalLeaves(self, &slot));
+                releaseCatalogOffer(self, &slot);
+                if (applyApprovalSettled(self, settled, &changed)) return changed;
+            },
+        }
+    }
+}
+
+/// What settling an approval change's need, or its restore's, reports. True
+/// when this Task's pass is done.
+fn applyApprovalSettled(self: *Runtime, settled: protocol.Settled, changed: *bool) bool {
+    for (settled.effects) |effect| switch (effect) {
+        .recover_expired_mcp_catalog => self.recoverExpiredMcpCatalogNoFail(),
+        else => unreachable,
+    };
+    if (settled.changes.durable) self.history_writer.noteDurableChange();
+    changed.* = changed.* or settled.published;
+    return settled.pass_done;
+}
+
+/// The approval lane: the approval executor, its notifier and the history
+/// store a confirmed write goes to.
+fn approvalLane(self: *Runtime) @typeInfo(@FieldType(product_task.Leaves, "approval_lane")).optional.child {
+    return .{
+        .approval_executor = self.approvalExecutor(),
+        .approval_notifier = self.approvalNotifier(),
+        .persistence = self.task_persistence,
+    };
+}
+
+/// The leaves of the approval pass: a step's, and the approval lane.
+fn approvalLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
+    var leaves = taskLeaves(self, slot);
+    leaves.approval_lane = approvalLane(self);
+    return leaves;
 }
 
 /// What a lifecycle pass's settling of restore attempts changed.
@@ -255,6 +341,209 @@ fn recoveryLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
     return leaves;
 }
 
+/// What a deletion pass did, for the command or lifecycle pass that ran it.
+pub const DeletionPass = struct {
+    changed: bool = false,
+    failed: ?protocol.RemovalFailure = null,
+
+    fn include(self: *DeletionPass, report: protocol.RemovalReport) void {
+        self.changed = self.changed or report.changed;
+        if (report.failed) |failure| self.failed = failure;
+    }
+};
+
+/// Control's deletion pass (S8): each deleting Task takes one step of its
+/// deletion. Releasing the Session is Task's own; the history write without
+/// the record is `commit_removal`, and what the record owned goes as leaf
+/// effects once it committed.
+// guard: reentry-root
+pub fn driveDeletions(self: *Runtime) DeletionPass {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    defer publishScheduleChanges(self);
+    var pass: DeletionPass = .{};
+    var units = self.task_runtime.unitsWithWork().deleting();
+    while (units.next()) |task_id| stepDeletion(self, task_id, &pass);
+    return pass;
+}
+
+fn stepDeletion(self: *Runtime, task_id: u64, pass: *DeletionPass) void {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, task_id, &slot);
+    const facts = taskFacts(self, task_id);
+    switch (self.task_runtime.step(task_id, &facts, deletionLeaves(self, &slot))) {
+        .idle => {},
+        .progressed => |progress| includeRemoval(self, pass, progress.removal),
+        .need => |need| {
+            var context: ExecContext = .{
+                .control = exec_resources.handle(self),
+                .skill = &self.skill,
+                .command_input = null,
+                .slot = &slot,
+            };
+            slot.learned_count = 0;
+            const outcome = execute(&context, need);
+            finishExecution(self, &slot, outcome);
+            const settled = self.task_runtime.settle(need.ticket, outcome, deletionLeaves(self, &slot));
+            for (settled.effects) |effect| switch (effect) {
+                .task_removed => self.releaseRemovedTask(task_id),
+                .delete_task_storage => self.deleteRemovedTaskStorage(task_id),
+                else => unreachable,
+            };
+            includeRemoval(self, pass, settled.removal);
+        },
+    }
+}
+
+/// A deletion that failed is recorded once where the pass learns it,
+/// whoever asked: the person's command or a later lifecycle pass. The
+/// pass then keeps only the last failure for the command to answer with.
+fn includeRemoval(self: *Runtime, pass: *DeletionPass, report: protocol.RemovalReport) void {
+    if (report.failed) |failure| if (self.log_sink) |sink| sink.record(.@"error", .@"task.delete_failed", .{
+        .task_id = failure.task_id,
+        .stage = if (failure.write == null) DeletionStage.detach else .write,
+        .write = failure.write,
+        .@"error" = failure.err,
+        .origin = if (failure.err) |err| (if (err == error.OutOfMemory) product_log.Origin.internal else .unknown) else product_log.Origin.unknown,
+    });
+    pass.include(report);
+}
+
+const DeletionStage = enum { detach, write };
+
+/// Control's initial-catalog pass (S12): each Automatic Task's first Skill
+/// catalog moves on with what the Workspace and Skill say now. Task decides
+/// whether to begin, wait, install or give up; Control does Skill's work.
+/// Runs where the lifecycle pass and a new Automatic Task ask for it.
+/// True when any Task's first catalog moved on.
+// guard: reentry-root
+pub fn driveInitialCatalogs(self: *Runtime) bool {
+    if (self.shutting_down) return false;
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    var changed = false;
+    for (0..self.workspace.slotCount()) |index| {
+        const workspace = self.workspace.factsAt(index) orelse continue;
+        if (workspace.kind != .automatic or workspace.automatic_task_id == 0) continue;
+        const task_id = workspace.automatic_task_id;
+        const projection = self.task_runtime.catalogProjection(task_id) orelse continue;
+        if (!self.task_runtime.initialCatalogNeeded(task_id) and projection.availability != .loading) continue;
+        changed = stepInitialCatalog(self, task_id, workspace) or changed;
+    }
+    return changed;
+}
+
+fn stepInitialCatalog(self: *Runtime, task_id: u64, workspace: product_workspace.Facts) bool {
+    var changed = false;
+    // Begin, then install what Skill already has: at most both in a pass.
+    for (0..3) |_| {
+        var slot: RunSlot = .{};
+        defer releaseLeftovers(self, task_id, &slot);
+        var facts = taskFacts(self, task_id);
+        facts.initial_catalog = initialCatalogFacts(self, workspace);
+        switch (self.task_runtime.step(task_id, &facts, initialCatalogLeaves(self, &slot))) {
+            .idle => return changed,
+            .progressed => changed = true,
+            .need => |need| {
+                var context: ExecContext = .{
+                    .control = exec_resources.handle(self),
+                    .skill = &self.skill,
+                    .command_input = null,
+                    .slot = &slot,
+                };
+                slot.learned_count = 0;
+                const outcome = execute(&context, need);
+                finishExecution(self, &slot, outcome);
+                const settled = self.task_runtime.settle(need.ticket, outcome, initialCatalogLeaves(self, &slot));
+                for (settled.effects) |effect| switch (effect) {
+                    .catalog_installed => |installed| {
+                        self.projection_bytes -= installed.released_bytes;
+                        self.projection_bytes += installed.charged_bytes;
+                        self.bumpRevision();
+                    },
+                    else => unreachable,
+                };
+                changed = true;
+            },
+        }
+    }
+    return changed;
+}
+
+/// What the Workspace and Skill say of an Automatic Task's first catalog.
+fn initialCatalogFacts(self: *Runtime, workspace: product_workspace.Facts) protocol.InitialCatalogFacts {
+    const authority = self.skill.workspaceCatalogAuthority(workspace.id, workspace.epoch) catch null;
+    return .{
+        .scope = .{ .workspace_id = workspace.id, .workspace_epoch = workspace.epoch },
+        .home = self.canonical_user_home != null,
+        .workspace_available = workspace.authorization == .available,
+        .catalog = if (authority) |value| switch (value) {
+            .loading => .loading,
+            .ready, .degraded => .ready,
+            .uninitialized, .unavailable => .unavailable,
+        } else .unavailable,
+    };
+}
+
+fn initialCatalogLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
+    var leaves = taskLeaves(self, slot);
+    leaves.initial_catalogs = true;
+    return leaves;
+}
+
+fn deletionLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
+    var leaves = taskLeaves(self, slot);
+    leaves.deletions = true;
+    return leaves;
+}
+
+/// Control's retirement pass (S8): each Task lets go of the credentials it
+/// retired once nothing can borrow them. Schedule prepares and Control
+/// scrubs outside Task (`retire_credential`); Task scrubs itself and
+/// releases; the history store learns the set without it after.
+// guard: reentry-root
+pub fn driveRetirements(self: *Runtime) void {
+    if (self.task_driver.driving) @panic("Task driver reentered");
+    self.task_driver.driving = true;
+    defer self.task_driver.driving = false;
+    defer publishScheduleChanges(self);
+    var units = self.task_runtime.unitsWithWork().retiring();
+    while (units.next()) |task_id| retireTaskCredentials(self, task_id);
+}
+
+fn retireTaskCredentials(self: *Runtime, task_id: u64) void {
+    var slot: RunSlot = .{};
+    defer releaseLeftovers(self, task_id, &slot);
+    var leaves = taskLeaves(self, &slot);
+    leaves.retirements = true;
+    while (true) {
+        const facts = taskFacts(self, task_id);
+        switch (self.task_runtime.step(task_id, &facts, leaves)) {
+            .idle => return,
+            .progressed => unreachable,
+            .need => |need| {
+                var context: ExecContext = .{
+                    .control = exec_resources.handle(self),
+                    .skill = &self.skill,
+                    .command_input = null,
+                    .slot = &slot,
+                };
+                slot.learned_count = 0;
+                const outcome = execute(&context, need);
+                finishExecution(self, &slot, outcome);
+                const settled = self.task_runtime.settle(need.ticket, outcome, leaves);
+                for (settled.effects) |effect| switch (effect) {
+                    .credential_retired => |retired| self.finishCredentialRetirement(retired),
+                    else => unreachable,
+                };
+                if (settled.pass_done) return;
+            },
+        }
+    }
+}
+
 /// Test seam: the MCP step of a Run's admission, without the Run.
 // guard: reentry-root
 pub fn testMcpStep(self: *Runtime, task_id: u64, binding_epoch: u64) Error!void {
@@ -301,9 +590,14 @@ fn finishExecution(self: *Runtime, slot: *RunSlot, outcome: protocol.Outcome) vo
 }
 
 fn publishScheduleChanges(self: *Runtime) void {
-    if (!self.task_driver.schedule_changed) return;
-    self.task_driver.schedule_changed = false;
-    self.publishScheduleChangesNoFail();
+    if (self.task_driver.schedule_changed) {
+        self.task_driver.schedule_changed = false;
+        self.publishScheduleChangesNoFail();
+    }
+    if (self.task_driver.plan_dues_stale) {
+        self.task_driver.plan_dues_stale = false;
+        self.refreshTaskPlanDues();
+    }
 }
 
 /// One Task's pass. True when its budget ran out with work left. An
@@ -364,7 +658,8 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
         },
         .binding = null,
         .workspace = .{ .refused = error.UnknownTask },
-        .history_blocked = history_writer.blockedFor(self),
+        .history_blocked = self.history_writer.blocked(),
+        .mcp_applying = self.mcpApplying(),
         .checkpoint_detach_open = self.history_writer.gate(.checkpoint_detach) == .open,
         .workspace_catalog = .{ .refused = error.UnknownTask },
     };
@@ -376,12 +671,18 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
             .available
         else |err|
             .{ .refused = err },
-        .history_blocked = history_writer.blockedFor(self),
+        .history_blocked = self.history_writer.blocked(),
+        .mcp_applying = self.mcpApplying(),
         .checkpoint_detach_open = self.history_writer.gate(.checkpoint_detach) == .open,
         .workspace_catalog = if (self.workspaceCatalog(query.workspace_id)) |catalog|
             .{ .projection = catalog }
         else |err|
             .{ .refused = err },
+        .removal = .{
+            .quiescent = self.taskRemovalQuiescent(task_id, query.workspace_id),
+            .checkpoint_store_available = self.checkpoint_store_health.load(.acquire) != .unavailable,
+        },
+        .auxiliary_call_pending = self.taskAuxiliaryCallPending(task_id),
     };
 }
 
@@ -407,6 +708,7 @@ fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
     const task_id = need.ticket.task_id;
     return switch (need.work) {
         .prepare_skills => |skill_step| .{ .skills = prepareSkills(context, task_id, need.ticket.binding_epoch, skill_step) },
+        .prepare_initial_catalog => |initial_step| .{ .initial_catalog = prepareInitialCatalog(context, task_id, need.ticket.binding_epoch, initial_step) },
         .prepare_mcp_reference => |membership| .{ .mcp = prepareMcp(context, task_id, membership) },
         .resolve_binding => .{ .binding = resolveBinding(context, task_id) },
         .gather_run_resources => |request| .{ .run_resources = if (exec_resources.gatherRunResources(context.control, task_id, request, context.command_input, context.slot)) |resources|
@@ -419,7 +721,10 @@ fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
             else |err|
                 .{ .failed = err } },
             .restore_adoption => .{ .persist = exec_resources.captureRecoveryBinding(context.control) },
+            .approval_confirmation => .{ .persist = exec_resources.captureApprovalConfirmation(context.control) },
         },
+        .commit_removal => |removal| .{ .removal = exec_resources.commitRemoval(context.control, removal.workspace_id) },
+        .retire_credential => |retiring| .{ .retirement = exec_resources.retireCredentialOutside(context.control, retiring.value) },
         .gather_restore_inputs => |request| .{ .restore_inputs = switch (request) {
             .admit => |admit| if (exec_resources.gatherRestoreInputs(context.control, task_id, admit.candidate, admit.captured, .{
                 .workspace_id = admit.workspace_id,
@@ -480,6 +785,22 @@ fn prepareSkills(context: *ExecContext, task_id: u64, binding_epoch: u64, skill_
 }
 
 // guard: exec-table
+fn prepareInitialCatalog(context: *ExecContext, task_id: u64, binding_epoch: u64, initial_step: protocol.InitialCatalogStep) protocol.InitialCatalogResult {
+    switch (initial_step) {
+        .begin => |scope| {
+            exec_resources.beginAutomaticCatalog(context.control, scope) catch |err| return .{ .refused = err };
+            return .begun;
+        },
+        .install => {
+            // The pass takes the offer back after its `settle`.
+            std.debug.assert(context.slot.catalog == null);
+            context.slot.catalog = exec_resources.prepareCatalogInstall(context.control, task_id, binding_epoch) catch |err| return .{ .refused = err };
+            return .{ .install = context.slot.catalog.?.offer() };
+        },
+    }
+}
+
+// guard: exec-table
 fn prepareMcp(context: *ExecContext, task_id: u64, membership: protocol.McpMembership) protocol.McpReferenceResult {
     const preparation = exec_resources.prepareMcpReference(context.control, task_id, membership.held_digest) catch |err| return .{ .refused = err };
     return switch (preparation) {
@@ -526,6 +847,8 @@ fn applySettled(self: *Runtime, task_id: u64, settled: protocol.Settled, slot: *
         .commit_run_resources => self.releaseRunSlot(slot, .commit),
         .release_run_resources => self.releaseRunSlot(slot, .rollback),
         .commit_history_now => self.history_writer.commitProjection(),
+        // Only the deletion and retirement passes return these.
+        .task_removed, .delete_task_storage, .credential_retired => unreachable,
     };
     if (settled.changes.durable) self.history_writer.noteDurableChange();
     if (settled.published) self.bumpRevision();

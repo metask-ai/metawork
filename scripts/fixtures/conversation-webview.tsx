@@ -135,10 +135,19 @@ const base = {
           id: "picture",
           title: "",
           displayPath: "original.png",
-          generatedImage: true,
-          presentationAnchor: { afterOutputCount: 1, presentationOrder: "1" },
         },
       ],
+    },
+  ],
+  // The saved image is an output of the Run, placed where it was made.
+  outputs: [
+    {
+      id: "0a".repeat(16),
+      displayPath: "original.png",
+      kind: "image",
+      anchor: { afterOutputCount: 1, presentationOrder: "1" },
+      sizeBytes: "1",
+      redacted: false,
     },
   ],
 };

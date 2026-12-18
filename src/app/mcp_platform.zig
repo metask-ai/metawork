@@ -11,7 +11,6 @@ const agent = @import("metawork_agent");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_oauth = @import("metawork_mcp_oauth");
 const app_identity = @import("metawork_app_identity");
-const process_compat = @import("metawork_mcp_process_compat");
 const fs = @import("metawork_fs_contract");
 const catalog_budget = @import("mcp_catalog_budget.zig");
 const process_observation = @import("mcp_process_observation.zig");
@@ -1205,7 +1204,7 @@ fn serverSecrets(
     server: mcp_configuration.ServerWire,
     preparation: *const mcp_configuration.Preparation,
 ) BuildError![]const []const u8 {
-    const count = server.transport.environment.len + server.transport.headers.len + if (server.installation) |operation| operation.credentials.len else @as(usize, 0);
+    const count = server.transport.environment.len + server.transport.headers.len;
     const values = try allocator.alloc([]const u8, count);
     var write: usize = 0;
     for (server.transport.environment) |entry| {
@@ -1226,13 +1225,6 @@ fn serverSecrets(
             write += 1;
         }
     }
-    if (server.installation) |operation| for (operation.credentials) |slot| if (slot.credential_ref) |locator| {
-        const secret = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
-        if (!containsSecret(values[0..write], secret)) {
-            values[write] = secret;
-            write += 1;
-        }
-    };
     return values[0..write];
 }
 
@@ -1240,6 +1232,69 @@ fn containsSecret(values: []const []const u8, candidate: []const u8) bool {
     for (values) |value| if (std.mem.eql(u8, value, candidate)) return true;
     return false;
 }
+
+/// A stdio server's process tree ends with its connection. On POSIX the child
+/// leads its own process group (`pgid = 0`), and terminating the connection
+/// kills the group. On Windows the child starts suspended, joins this
+/// non-inheritable kill-on-close Job and only then runs; closing the Job's
+/// only handle ends the tree, descendants holding pipe ends included. Spawn
+/// and pipe I/O stay with std.process and std.Io.
+const WindowsJob = struct {
+    handle: ?windows.HANDLE,
+
+    const windows = std.os.windows;
+    const BasicLimits = extern struct {
+        process_time: i64 = 0,
+        job_time: i64 = 0,
+        flags: u32 = 0,
+        min_working_set: usize = 0,
+        max_working_set: usize = 0,
+        active_processes: u32 = 0,
+        affinity: usize = 0,
+        priority: u32 = 0,
+        scheduling: u32 = 0,
+    };
+    const ExtendedLimits = extern struct {
+        basic: BasicLimits = .{},
+        io_counters: [6]u64 = @splat(0),
+        process_memory: usize = 0,
+        job_memory: usize = 0,
+        peak_process_memory: usize = 0,
+        peak_job_memory: usize = 0,
+    };
+    const kill_on_job_close: u32 = 0x00002000;
+    const extended_limit_information: u32 = 9;
+
+    extern "kernel32" fn CreateJobObjectW(?*const anyopaque, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
+    extern "kernel32" fn SetInformationJobObject(windows.HANDLE, u32, *const anyopaque, u32) callconv(.winapi) i32;
+    extern "kernel32" fn AssignProcessToJobObject(windows.HANDLE, windows.HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn ResumeThread(windows.HANDLE) callconv(.winapi) u32;
+
+    fn init() error{JobUnavailable}!WindowsJob {
+        const handle = CreateJobObjectW(null, null) orelse return error.JobUnavailable;
+        errdefer windows.CloseHandle(handle);
+        const limits: ExtendedLimits = .{ .basic = .{ .flags = kill_on_job_close } };
+        if (SetInformationJobObject(handle, extended_limit_information, &limits, @sizeOf(ExtendedLimits)) == 0)
+            return error.JobUnavailable;
+        return .{ .handle = handle };
+    }
+
+    /// The caller cleans up the still-suspended child on either failure.
+    fn attachAndResume(self: *WindowsJob, child: *std.process.Child) error{JobUnavailable}!void {
+        const process = child.id orelse return error.JobUnavailable;
+        if (AssignProcessToJobObject(self.handle.?, process) == 0)
+            return error.JobUnavailable;
+        if (ResumeThread(child.thread_handle) == std.math.maxInt(u32))
+            return error.JobUnavailable;
+    }
+
+    /// No other component receives this handle. Closing its only reference
+    /// terminates the assigned tree, including descendants holding pipe ends.
+    fn deinit(self: *WindowsJob) void {
+        if (self.handle) |handle| windows.CloseHandle(handle);
+        self.handle = null;
+    }
+};
 
 const StdioContext = struct {
     allocator: std.mem.Allocator,
@@ -1288,7 +1343,7 @@ const StdioContext = struct {
         stdout_buffer: []u8,
         stdout_reader: std.Io.File.Reader,
         stderr_task: std.Io.Future(void),
-        job: if (builtin.os.tag == .windows) process_compat.Job else void,
+        job: if (builtin.os.tag == .windows) WindowsJob else void,
         dead: std.atomic.Value(bool) = .init(false),
 
         fn terminate(self: *Connection) void {
@@ -1332,7 +1387,7 @@ const StdioContext = struct {
 
     fn openConnection(self: *StdioContext) OpenError!*Connection {
         var job = if (builtin.os.tag == .windows)
-            process_compat.Job.init() catch return error.ResourceUnavailable
+            WindowsJob.init() catch return error.ResourceUnavailable
         else {};
         errdefer if (builtin.os.tag == .windows) job.deinit();
         // std closes temporary child-side handles before spawn returns, and
@@ -2096,7 +2151,8 @@ fn createHttpOwner(
     };
     errdefer std.crypto.secureZero(u8, @constCast(context.url));
     context.custom_headers = try owned.alloc(std.http.Header, server.transport.headers.len);
-    const installation_secret_count = if (server.installation) |operation| operation.credentials.len else @as(usize, 0);
+    // An installation's header prefix, such as `Bearer `, frames the token.
+    const installation_secret_count = if (server.installation) |operation| operation.header_prefixes.len else @as(usize, 0);
     const private_secret_count = if (server.transport.sensitive_endpoint) |endpoint| 1 + endpoint.secret_parts.len else 0;
     var secrets = try std.ArrayList([]u8).initCapacity(owned, server.transport.headers.len + private_secret_count + installation_secret_count);
     errdefer for (secrets.items) |secret| std.crypto.secureZero(u8, secret);
@@ -2120,16 +2176,15 @@ fn createHttpOwner(
             .value = header_value,
         };
     }
-    if (server.installation) |operation| for (operation.credentials) |slot| {
-        const locator = slot.credential_ref orelse return error.InvalidConfig;
-        const value = resolvedCredential(preparation, locator) orelse return error.InvalidConfig;
-        // An installation may frame a stored token with a prefix and suffix.
-        // Protect the token itself if the server echoes it without that framing.
-        const token = std.mem.trim(u8, value, " \t");
-        const guarded = for (context.custom_headers) |header| {
-            if (token.len != 0 and std.mem.indexOf(u8, header.value, token) != null) break token;
-        } else value;
-        secrets.appendAssumeCapacity(try owned.dupe(u8, guarded));
+    if (server.installation) |operation| for (operation.header_prefixes) |entry| {
+        // Protect the token itself if the server echoes it without the
+        // prefix the installation put before it.
+        for (context.custom_headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, entry.name) or !std.mem.startsWith(u8, header.value, entry.prefix)) continue;
+            const token = std.mem.trim(u8, header.value[entry.prefix.len..], " \t");
+            if (token.len != 0) secrets.appendAssumeCapacity(try owned.dupe(u8, token));
+            break;
+        }
     };
     context.secret_values = secrets.items;
     if (server.auth.oauth) |oauth| {

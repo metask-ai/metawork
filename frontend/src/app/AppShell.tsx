@@ -259,7 +259,9 @@ export function AppShell({
         : "app.toggle_sidebar",
   );
   const navigationWidth = navigationVisible ? primaryNavigationWidth : 0;
-  const newTaskShortcut = desktopPlatform() === "macos" ? "⌘N" : "Ctrl+N";
+  const platform = desktopPlatform();
+  const newTaskShortcut = platform === "macos" ? "⌘N" : "Ctrl+N";
+  const titleInStage = platform === "macos" || platform === "windows";
   const effectiveRightPanelOpen = rightPanelOpen;
   const [rightPanelPresent, setRightPanelPresent] = useState(rightPanelOpen);
   const rightPanelElement = useRef<HTMLElement>(null);
@@ -507,8 +509,10 @@ export function AppShell({
           target.closest(
             '[role="dialog"], [role="menu"], [role="alertdialog"]',
           ) ||
-          // The modal can mount one frame before it receives initial focus.
-          document.querySelector('[role="dialog"][data-open]')
+          // Escape belongs to an open popup even while its trigger has focus.
+          document.querySelector(
+            '[role="dialog"][data-open], [role="menu"][data-open]',
+          )
         )
           return;
         if (drawerOpen && !event.defaultPrevented) {
@@ -533,7 +537,7 @@ export function AppShell({
           className="commandbar-leading-actions"
           data-native-window-drag-exclude=""
         >
-          {navigation && <BrandLogo label={t("app.name")} horizontal />}
+          {navigation && <BrandLogo label={t("app.name")} />}
           <div
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}
@@ -591,14 +595,14 @@ export function AppShell({
         </div>
         <div
           className="commandbar-context"
-          data-visible={contextVisible}
+          data-visible={contextVisible && !titleInStage}
           data-native-window-drag-exclude={overlay ? "" : undefined}
         >
           <div
             className="commandbar-inert-content"
             inert={overlay ? true : undefined}
           >
-            {contextVisible && (
+            {contextVisible && !titleInStage && (
               <span className="commandbar-task">{taskTitle}</span>
             )}
           </div>
@@ -787,6 +791,15 @@ export function AppShell({
           role={taskStageLabel ? "group" : undefined}
           tabIndex={taskStageLabel ? -1 : undefined}
         >
+          {contextVisible && titleInStage && (
+            <h1
+              className="task-stage-title"
+              data-size={platform === "macos" ? "compact" : "large"}
+              title={taskTitle}
+            >
+              {taskTitle}
+            </h1>
+          )}
           {children}
         </section>
         {effectiveRightPanelOpen && rightPanelDocked && (

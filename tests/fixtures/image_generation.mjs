@@ -61,7 +61,22 @@ let active = 0;
 let imageCalls = 0;
 let dialogueCalls = 0;
 let videoPolls = 0;
+let videoDownloads = 0;
 const pending = [];
+// The gateway's own error answer (writeOAIError): JSON, code null.
+function gatewayError(response, status, type, message) {
+  response.writeHead(status, { "content-type": "application/json" });
+  return response.end(
+    JSON.stringify({ error: { message, type, code: null } }) + "\n",
+  );
+}
+// The whole create request, byte for byte: seedance-2.0-fast's parameters,
+// lowercase resolution, no audio field.
+const videoCreateBody = JSON.stringify({
+  model: "seedance-2.0-fast",
+  input: { prompt: "A black screen" },
+  parameters: { duration: 5, resolution: "720p", ratio: "16:9" },
+});
 function image(response) {
   response.writeHead(200, { "content-type": "application/json" });
   response.end(
@@ -90,16 +105,8 @@ const server = createServer(async (request, response) => {
         throw Error("video credential or fixture mode");
       const id = "video_fixture";
       if (request.method === "POST" && request.url === "/v1/videos") {
-        const video = JSON.parse(Buffer.concat(chunks));
-        if (
-          video.model !== "wan3.0-video-prime" ||
-          video.input?.prompt !== "A black screen" ||
-          video.parameters?.duration !== 5 ||
-          video.parameters.resolution !== "720P" ||
-          video.parameters.ratio !== "16:9" ||
-          video.parameters.audio !== true
-        )
-          throw Error("video payload");
+        const video = Buffer.concat(chunks).toString();
+        if (video !== videoCreateBody) throw Error(`video payload ${video}`);
         trace({ kind: "video_create", videoAcceptEncoding });
         if (mode === "video-hold") {
           setTimeout(() => response.destroy(), 10_000).unref();
@@ -142,6 +149,22 @@ const server = createServer(async (request, response) => {
       if (request.url !== `/v1/videos/${id}/content`)
         throw Error("video read path");
       trace({ kind: "video_download", videoAcceptEncoding });
+      videoDownloads++;
+      // A job the gateway reports complete before it can serve the video.
+      if (mode === "video-download-not-ready" && videoDownloads <= 2)
+        return gatewayError(
+          response,
+          409,
+          "invalid_request_error",
+          "video is not ready",
+        );
+      if (mode === "video-download-missing")
+        return gatewayError(
+          response,
+          404,
+          "invalid_request_error",
+          "video task not found",
+        );
       if (mode === "video-repeat-download-reset") {
         const marker = join(dirname(tracePath), "reset-video-download");
         const socket = request.socket;
@@ -162,10 +185,13 @@ const server = createServer(async (request, response) => {
         });
         return response.write(mp4.subarray(0, 64));
       }
-      if (mode === "video-download-failed") {
-        response.writeHead(502);
-        return response.end();
-      }
+      if (mode === "video-download-failed")
+        return gatewayError(
+          response,
+          502,
+          "server_error",
+          "upstream video fetch failed",
+        );
       if (mode === "video-download-short") {
         response.writeHead(200, {
           "content-type": "video/mp4",
@@ -262,7 +288,121 @@ const server = createServer(async (request, response) => {
       if (mode === "oversized") return response.end("x".repeat(140 * 1024));
       return image(response);
     }
+    // A Session from before PresentFiles calls DeliverFile once; the same
+    // conversation, restored under PresentFiles, then only answers. Either
+    // protocol carries the earlier call in its history.
+    if (mode === "present-legacy-name") {
+      const protocol =
+        request.url === "/v1/chat/completions"
+          ? "chat"
+          : request.url === "/v1/messages"
+            ? "anthropic"
+            : null;
+      if (!protocol) throw Error("unexpected target");
+      const offered = (payload.tools ?? []).map(
+        (tool) => tool.function?.name ?? tool.name,
+      );
+      const history = payload.messages.flatMap((message) =>
+        protocol === "chat"
+          ? (message.tool_calls ?? []).map((call) => call.function.name)
+          : Array.isArray(message.content)
+            ? message.content
+                .filter((part) => part.type === "tool_use")
+                .map((part) => part.name)
+            : [],
+      );
+      const resultCount = payload.messages.flatMap((message) =>
+        protocol === "chat"
+          ? message.role === "tool"
+            ? [message]
+            : []
+          : Array.isArray(message.content)
+            ? message.content.filter((part) => part.type === "tool_result")
+            : [],
+      ).length;
+      trace({
+        kind: "present-legacy",
+        protocol,
+        offered,
+        offered_legacy: offered.includes("DeliverFile"),
+        history,
+        results: resultCount,
+      });
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        offered.includes("DeliverFile") && !history.length
+          ? protocolToolSse(protocol, payload.messages.length, "DeliverFile", {
+              path: "result.docx",
+            })
+          : protocolTextSse(protocol, "legacy presentation fixture completed"),
+      );
+    }
     if (request.url !== "/v1/messages") throw Error("unexpected target");
+    if (mode === "attachment-formats" || mode === "image-rejected") {
+      // Each image part's declared media type next to the format its own
+      // leading bytes show, the check AgentCore makes before sending it.
+      const sniff = (bytes) =>
+        bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+          ? "image/png"
+          : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+            ? "image/jpeg"
+            : bytes.subarray(0, 4).toString("latin1") === "RIFF" &&
+                bytes.subarray(8, 12).toString("latin1") === "WEBP"
+              ? "image/webp"
+              : /^GIF8[79]a/.test(bytes.subarray(0, 6).toString("latin1"))
+                ? "image/gif"
+                : "unknown";
+      const blocks = payload.messages.flatMap((m) =>
+        typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : m.content,
+      );
+      const images = blocks.filter((p) => p.type === "image");
+      const texts = blocks.filter((p) => p.type === "text").map((p) => p.text);
+      for (const image of images) {
+        const bytes = Buffer.from(image.source?.data ?? "", "base64");
+        trace({
+          kind: "image_part",
+          media_type: image.source?.media_type,
+          sniffed: sniff(bytes),
+          bytes: bytes.length,
+        });
+      }
+      if (mode === "image-rejected" && images.length !== 0) {
+        trace({ kind: "image_rejected" });
+        response.writeHead(400, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message:
+                "The request failed because the image format is not supported by the API.",
+            },
+          }),
+        );
+      }
+      trace({
+        kind: "dialogue_request",
+        images: images.length,
+        removed_image_notes: texts.filter((t) => t.startsWith("[image removed"))
+          .length,
+      });
+      if (payload.stream !== true) {
+        response.writeHead(200, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Fixture title" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        );
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(protocolTextSse("anthropic", "Images received."));
+    }
     if (mode === "read-office") {
       const blocks = payload.messages.flatMap((m) =>
         typeof m.content === "string"
@@ -776,12 +916,17 @@ const server = createServer(async (request, response) => {
             protocolToolSse(
               "anthropic",
               payload.messages.length,
-              "DeliverFile",
-              { path: value.path },
+              "PresentFiles",
+              { paths: [value.path] },
             ),
           );
         }
-        if (value.status !== "delivered") throw Error("video delivery receipt");
+        if (
+          !Array.isArray(value.shown) ||
+          value.shown.length !== 1 ||
+          value.not_shown !== undefined
+        )
+          throw Error("video presentation result");
       }
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
@@ -795,17 +940,25 @@ const server = createServer(async (request, response) => {
             ),
       );
     }
-    if (mode === "mcp-installation") {
-      const tool = payload.tools.find(
-        (entry) => entry.name === "InstallMcpServer",
-      );
-      if (!tool || tool.input_schema.additionalProperties !== false)
-        throw Error("proposal schema");
+    // A Session that offered the earlier InstallMcpServer calls it once; the
+    // same conversation, restored under ManageMcp, then only answers.
+    if (mode === "mcp-legacy-name") {
+      const offered = payload.tools.map((entry) => entry.name);
+      trace({
+        kind: "legacy-name",
+        offered,
+        history: messages.flatMap((message) =>
+          Array.isArray(message.content)
+            ? message.content
+                .filter((part) => part.type === "tool_use")
+                .map((part) => part.name)
+            : [],
+        ),
+      });
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
-        results.length
-          ? protocolTextSse("anthropic", "proposal fixture completed")
-          : protocolToolSse(
+        offered.includes("InstallMcpServer") && !results.length
+          ? protocolToolSse(
               "anthropic",
               payload.messages.length,
               "InstallMcpServer",
@@ -815,25 +968,47 @@ const server = createServer(async (request, response) => {
                   displayName: "Fixture MCP",
                   transport: "stdio",
                   command: "node",
-                  arguments: ["--filter=$HOME", ""],
                   authMode: "none",
                 },
               },
-            ),
+            )
+          : protocolTextSse("anthropic", "legacy fixture completed"),
+      );
+    }
+    if (mode === "mcp-installation") {
+      const tool = payload.tools.find((entry) => entry.name === "ManageMcp");
+      if (!tool || tool.input_schema.additionalProperties !== false)
+        throw Error("ManageMcp schema");
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        results.length
+          ? protocolTextSse("anthropic", "ManageMcp fixture completed")
+          : protocolToolSse("anthropic", payload.messages.length, "ManageMcp", {
+              action: "add",
+              name: "Fixture MCP",
+              command: "node",
+              args: ["--filter=$HOME", ""],
+            }),
       );
     }
     if (mode === "delivery" || mode === "delivery-xlsx") {
-      const delivery = payload.tools.find(
-        (tool) => tool.name === "DeliverFile",
+      const presentation = payload.tools.find(
+        (tool) => tool.name === "PresentFiles",
       );
+      const paths = presentation?.input_schema.properties.paths;
       if (
-        !delivery ||
-        JSON.stringify(Object.keys(delivery.input_schema.properties)) !==
-          '["path"]' ||
-        delivery.input_schema.additionalProperties !== false ||
-        JSON.stringify(delivery.input_schema.required) !== '["path"]'
+        !presentation ||
+        payload.tools.some((tool) => tool.name === "DeliverFile") ||
+        JSON.stringify(Object.keys(presentation.input_schema.properties)) !==
+          '["paths"]' ||
+        paths.type !== "array" ||
+        paths.items?.type !== "string" ||
+        paths.minItems !== 1 ||
+        paths.maxItems !== 32 ||
+        presentation.input_schema.additionalProperties !== false ||
+        JSON.stringify(presentation.input_schema.required) !== '["paths"]'
       )
-        throw Error("delivery schema");
+        throw Error("presentation schema");
       response.writeHead(200, { "content-type": "text/event-stream" });
       return response.end(
         results.length
@@ -841,9 +1016,11 @@ const server = createServer(async (request, response) => {
           : protocolToolSse(
               "anthropic",
               payload.messages.length,
-              "DeliverFile",
+              "PresentFiles",
               {
-                path: mode === "delivery-xlsx" ? "result.xlsx" : "result.docx",
+                paths: [
+                  mode === "delivery-xlsx" ? "result.xlsx" : "result.docx",
+                ],
               },
             ),
       );

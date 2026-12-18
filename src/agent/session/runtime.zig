@@ -9,7 +9,7 @@ const wire = sdk.types;
 
 // Accepting a new Core ABI revision requires explicit product approval.
 comptime {
-    if (sdk.types.ABI_REVISION != 34) @compileError("MetaWork expects AgentCore ABI revision 34");
+    if (sdk.types.ABI_REVISION != 35) @compileError("MetaWork expects AgentCore ABI revision 35");
 }
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");
@@ -26,8 +26,9 @@ const image = contract.image_generation;
 const image_tool = contract.generate_image;
 const video_tool = contract.generate_video;
 const vision_tool = contract.view_image;
-const delivery_tool = @import("agent_file_delivery");
-const mcp_install = contract.mcp_install;
+const delivery_tool = @import("agent_present_files");
+const mcp_manage = contract.mcp_manage;
+const scheduled_tasks_tool = contract.scheduled_tasks;
 // Intentional same-module cycle with session.zig; Runtime and Session retain
 // direct typed references without introducing a speculative context layer.
 const root = @import("../session.zig");
@@ -85,6 +86,9 @@ const McpRefreshLease = struct {
 /// beat anyway. A command rule matches only the spelling it names; it routes
 /// calls, it is not a boundary.
 ///
+/// One allow rule: LoadPythonRuntime only reports the managed Office
+/// Python's state, so no mode asks for it or sends it to review.
+///
 /// Every Session carries the same set, a scheduled Task's too: every Session
 /// waits for an answer, and Product decides how long an unattended Run's
 /// request waits (`releaseUiUnanswered`).
@@ -93,6 +97,9 @@ const PermissionRules = struct {
     deny: []wire.BytesViewV1 = &.{},
     ask: []wire.BytesViewV1 = &.{},
     rules: wire.PermissionRuleSetV1 = routed_rules,
+
+    /// Host tools no mode asks for.
+    const allowed = [_]wire.BytesViewV1{sdk.bytesView(contract.load_python_runtime.name)};
 
     const write_tools = [_][]const u8{ "Write", "Edit" };
     /// Every tool whose target MetaWork establishes and decides.
@@ -158,6 +165,8 @@ const PermissionRules = struct {
         rules.deny_count = deny.len;
         rules.ask = ask.ptr;
         rules.ask_count = ask.len;
+        rules.allow = &allowed;
+        rules.allow_count = allowed.len;
         return .{ .text = text, .deny = deny, .ask = ask, .rules = rules };
     }
 
@@ -363,16 +372,16 @@ pub const Runtime = struct {
         delivery_descriptor.name = sdk.bytesView(delivery_tool.name);
         delivery_descriptor.description = sdk.bytesView(delivery_tool.description);
         delivery_descriptor.input_schema_json = sdk.bytesView(delivery_tool.schema);
-        delivery_descriptor.execute = Session.executeDelivery;
-        delivery_descriptor.release_result = Session.releaseDeliveryResult;
+        delivery_descriptor.execute = Session.executePresentation;
+        delivery_descriptor.release_result = Session.releasePresentationResult;
         var mcp_descriptor = std.mem.zeroes(wire.HostToolV1);
         mcp_descriptor.struct_size = @sizeOf(wire.HostToolV1);
         mcp_descriptor.ctx = self;
-        mcp_descriptor.name = sdk.bytesView(mcp_install.name);
-        mcp_descriptor.description = sdk.bytesView(mcp_install.description);
-        mcp_descriptor.input_schema_json = sdk.bytesView(mcp_install.schema);
-        mcp_descriptor.execute = Session.executeMcpInstallation;
-        mcp_descriptor.release_result = Session.releaseMcpInstallationResult;
+        mcp_descriptor.name = sdk.bytesView(mcp_manage.name);
+        mcp_descriptor.description = sdk.bytesView(mcp_manage.description);
+        mcp_descriptor.input_schema_json = sdk.bytesView(mcp_manage.schema);
+        mcp_descriptor.execute = Session.executeMcpManage;
+        mcp_descriptor.release_result = Session.releaseMcpManageResult;
         var video_descriptor = std.mem.zeroes(wire.HostToolV1);
         video_descriptor.struct_size = @sizeOf(wire.HostToolV1);
         video_descriptor.ctx = self;
@@ -394,7 +403,18 @@ pub const Runtime = struct {
         office_descriptor.description = sdk.bytesView(contract.read_office.description);
         office_descriptor.input_schema_json = sdk.bytesView(contract.read_office.schema);
         office_descriptor.execute = Session.executeOffice;
-        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor };
+        var python_runtime_descriptor = vision_descriptor;
+        python_runtime_descriptor.name = sdk.bytesView(contract.load_python_runtime.name);
+        python_runtime_descriptor.description = sdk.bytesView(contract.load_python_runtime.description);
+        python_runtime_descriptor.input_schema_json = sdk.bytesView(contract.load_python_runtime.schema);
+        python_runtime_descriptor.execute = Session.executePythonRuntime;
+        var scheduled_tasks_descriptor = mcp_descriptor;
+        scheduled_tasks_descriptor.name = sdk.bytesView(scheduled_tasks_tool.name);
+        scheduled_tasks_descriptor.description = sdk.bytesView(scheduled_tasks_tool.description);
+        scheduled_tasks_descriptor.input_schema_json = sdk.bytesView(scheduled_tasks_tool.schema);
+        scheduled_tasks_descriptor.execute = Session.executeScheduledTasks;
+        scheduled_tasks_descriptor.release_result = Session.releaseScheduledTasksResult;
+        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, python_runtime_descriptor, scheduled_tasks_descriptor };
         runtime_config.host_tools = &host_tools;
         runtime_config.host_tool_count = host_tools.len;
         const mcp_registry_generation = if (limits.mcp_input) |input|
@@ -454,7 +474,7 @@ pub const Runtime = struct {
     }
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
-        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_install.name, video_tool.name, vision_tool.name, contract.read_office.name };
+        const names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_python_runtime.name, scheduled_tasks_tool.name };
         const views = try self.allocator.alloc(wire.BytesViewV1, capabilities.builtins.len + names.len);
         for (capabilities.builtins, views[0..capabilities.builtins.len]) |tool, *view|
             view.* = sdk.bytesView(capabilities.wireName(tool));
@@ -956,6 +976,9 @@ pub const Runtime = struct {
         std.debug.assert(!session.core_call_in_progress);
         std.debug.assert(session.abort_calls_in_progress == 0);
 
+        var mcp_tools = try self.mcpSessionToolsLocked(selection);
+        var mcp_tools_adopted = false;
+        defer if (!mcp_tools_adopted) mcp_tools.deinit();
         const raw_selection = mcp_catalog.rawSelectionReplacement(selection);
         var diagnostic = emptyOwnedBytes();
         const status_code = self.api.mcp().updateSelection()(
@@ -973,6 +996,10 @@ pub const Runtime = struct {
             session.broadcast();
             return error.SessionPoisoned;
         }
+        if (status == .ok) {
+            session.adoptMcpToolsLocked(mcp_tools);
+            mcp_tools_adopted = true;
+        }
         return switch (status) {
             .ok => {},
             .busy => error.SessionNotIdle,
@@ -982,6 +1009,28 @@ pub const Runtime = struct {
             .out_of_memory, .core_error, .resource_limit => error.McpSelectionUpdateFailed,
             else => unreachable,
         };
+    }
+
+    /// The MCP tools `selection` names, each with its server's observations,
+    /// as a Session's permission callback looks them up. Requires
+    /// `sessions_mutex`: the server lists it searches change under it.
+    fn mcpSessionToolsLocked(self: *Runtime, selection: ?*const McpSelection) std.mem.Allocator.Error!mcp_runtime.tool_observation.SessionTools {
+        const value = selection orelse return .{};
+        const selected = mcp_catalog.selectionPermissionTools(value);
+        var tools = try mcp_runtime.tool_observation.SessionTools.init(self.allocator, selected.len);
+        errdefer tools.deinit();
+        for (selected) |tool| {
+            const member = self.mcp_servers.memberFor(tool.binding_identity) orelse for (self.retired_mcp_servers.items) |*retired| {
+                if (retired.memberFor(tool.binding_identity)) |found| break found;
+            } else null;
+            try tools.add(
+                tool.permission_binding,
+                tool.name,
+                if (member) |found| found.expected.id else "",
+                if (member) |found| found.observations else null,
+            );
+        }
+        return tools;
     }
 
     fn finishMcpCall(self: *Runtime, keep_catalog: bool) void {
@@ -1090,6 +1139,8 @@ pub const Runtime = struct {
             if (!self.acceptsMcpGeneration(mcp_catalog.selectionGeneration(selection)))
                 return error.StaleMcpSelection;
         }
+        var mcp_tools = try self.mcpSessionToolsLocked(options.mcp_selection);
+        errdefer mcp_tools.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1131,6 +1182,7 @@ pub const Runtime = struct {
             .workspace_epoch = workspace_epoch,
             .shell_policy = options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
+            .mcp_tools = mcp_tools,
             .control_block = control_block,
             .next_run_id = options.operation_id_floor.last_run_id,
             .next_compact_id = options.operation_id_floor.last_compact_id,
@@ -1343,6 +1395,11 @@ pub const Runtime = struct {
                 return error.StaleMcpSelection;
             }
         }
+        var mcp_tools = self.mcpSessionToolsLocked(session_options.mcp_selection) catch |err| {
+            self.sessions_mutex.unlock(self.io);
+            return err;
+        };
+        defer if (!session_installed) mcp_tools.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1383,6 +1440,7 @@ pub const Runtime = struct {
             .workspace_epoch = workspace_epoch,
             .shell_policy = session_options.shell_policy,
             .skill_restore_inputs = skill_restore_inputs,
+            .mcp_tools = mcp_tools,
             .control_block = control_block,
             .next_run_id = session_options.operation_id_floor.last_run_id,
             .next_compact_id = session_options.operation_id_floor.last_compact_id,
@@ -1994,7 +2052,8 @@ test "every Session routes reads, fetches and named locations, a scheduled Task'
     var rules = try PermissionRules.init(std.testing.allocator, &.{"C:\\D/*"}, &.{ ".ssh", "User Data", "bad(word", "", "wide*" });
     defer rules.deinit(std.testing.allocator);
     const routed = &rules.rules;
-    try std.testing.expectEqual(@as(u64, 0), routed.allow_count);
+    try std.testing.expectEqual(@as(u64, 1), routed.allow_count);
+    try std.testing.expectEqualStrings("LoadPythonRuntime", try sdk.borrowedBytes(routed.allow.?[0]));
     try std.testing.expectEqual(@as(u64, 2), routed.deny_count);
     const expected_ask = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice", "Bash(*.ssh*)", "Bash(*User Data*)" };
     try std.testing.expectEqual(@as(u64, expected_ask.len), routed.ask_count);

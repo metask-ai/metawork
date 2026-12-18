@@ -1,5 +1,6 @@
 //! Product-owned, file-backed attachment staging.
 const std = @import("std");
+pub const log = @import("metawork_log_contract");
 pub const store = @import("attachment_store.zig");
 pub const FileStore = store.FileStore;
 pub const Format = enum { png, jpeg, webp };
@@ -21,9 +22,10 @@ pub const Candidate = struct {
 pub const testing = if (@import("builtin").is_test) @import("attachment/testing.zig") else void;
 pub const image = @import("attachment/image.zig");
 pub const ImagePreparation = image.Decoder;
+/// Decodes and renders one image off the calling thread.
 pub const RenderPort = struct {
     context: *anyopaque,
-    render_fn: *const fn (*anyopaque, *image.Work) Error!void,
+    render_fn: *const fn (*anyopaque, *image.Work, ImagePreparation) Error!void,
 };
 /// Application-validated development resources. An ordinary Bash invocation,
 /// not a filesystem or shell authority grant.
@@ -75,9 +77,38 @@ pub fn thumbnailPixelBudget(width: u32, height: u32) usize {
     return @max(1, scaled_width) * @max(1, scaled_height);
 }
 pub const ReceiveFile = struct { display_name: []const u8, size_bytes: usize };
+/// Where a draft's bytes come from when it references a Workspace file or a
+/// Task's retained original rather than an upload
+/// (docs/product-architecture.md §2.6). The draft owns it from
+/// the reference's start until its memory is freed; whether the source
+/// still holds is the composition's to say, and is asked before the draft
+/// is published ready and again before it is sent.
+pub const DraftSource = struct {
+    context: *anyopaque,
+    /// The Workspace file the draft's bytes are a snapshot of, as the
+    /// absolute path the model is pointed at; null for a Task's original.
+    workspace_path: ?[]const u8,
+    holds_fn: *const fn (*anyopaque, Use) bool,
+    deinit_fn: *const fn (*anyopaque) void,
+
+    /// What the source has to hold for: the draft being kept (staged,
+    /// previewed, read), or sent with a message to the Task named.
+    pub const Use = union(enum) { kept, sent: u64 };
+
+    pub fn holds(self: DraftSource, use: Use) bool {
+        return self.holds_fn(self.context, use);
+    }
+
+    fn deinit(self: DraftSource) void {
+        self.deinit_fn(self.context);
+    }
+};
+
 const Receive = struct {
     id: u64,
     indices: []usize,
+    /// The reference this batch stages, if it is one.
+    source: ?DraftSource = null,
     classification_error: ?Error = null,
     file_index: usize = 0,
     offset: usize = 0,
@@ -122,7 +153,7 @@ pub fn originalExtension(format: Format) []const u8 {
     };
 }
 /// How a sent file is to be read, after where it is.
-const inspect_guidance = "Choose appropriate tools and available Skills to inspect this file format; for DOCX, XLSX and PPTX call ReadOffice with this file_path as path, start from its overview and read only the parts the task needs; for calculations over many spreadsheet rows use the xlsx Skill; for text, use Read with bounded line ranges and Grep; do not assume the entire file was included in this message.";
+const inspect_guidance = "Choose appropriate tools and available Skills to inspect this file format; for DOCX, XLSX, PPTX, CSV and TSV call ReadOffice with this file_path as path, start from its overview and read only the parts the task needs; ReadOffice returns only text and saved values, so for layouts, styles, shape positions or charts, and for calculations over many spreadsheet rows, run a script with the Python from LoadPythonRuntime;for text, use Read with bounded line ranges and Grep; do not assume the entire file was included in this message.";
 pub const BorrowedPart = union(enum) {
     image: struct { id: u64, format: Format, bytes: []const u8, reference: []const u8 },
     text: struct { id: u64, bytes: []const u8 },
@@ -153,6 +184,8 @@ const Entry = struct {
     /// The absolute path of the Workspace file a reference names. The model
     /// is pointed at this file, never at the store copy.
     workspace_path: ?[]u8 = null,
+    /// The reference this draft was staged from, if it was one.
+    source: ?DraftSource = null,
     /// A referenced Workspace file that is not an image: nothing was copied,
     /// `file` carries only its size, and no store operation ever touches it.
     in_place: bool = false,
@@ -160,8 +193,24 @@ const Entry = struct {
     retry_task_id: u64 = 0,
 };
 pub const CleanupDebt = struct { count: usize, bytes: usize };
+
+/// Who acts on a failed attachment operation. Product's own faults and a
+/// transfer the Renderer and Host disagree on are internal; the device,
+/// filesystem or permissions behind a read or write are the user's
+/// environment, as is a file dialog that failed.
+pub fn failureOrigin(err: anyerror) log.Origin {
+    return switch (err) {
+        error.OutOfMemory, error.InvalidTransfer, error.IdentityExhausted => .internal,
+        error.DialogFailed => .environment,
+        else => log.storageFailureOrigin(err),
+    };
+}
+
 pub const Runtime = struct {
-    log_sink: ?@import("metawork_log_contract").Sink = null,
+    log_sink: ?log.Sink = null,
+    /// Set while the Runtime shuts down. Files left then are reported once,
+    /// as `attachment.cleanup_incomplete`, not one by one.
+    closing: bool = false,
     allocator: std.mem.Allocator,
     limits: Limits,
     file_store: ?*FileStore,
@@ -174,6 +223,8 @@ pub const Runtime = struct {
     receiving: ?Receive = null,
     next_receive_id: u64 = 1,
     preparing: ?u64 = null,
+    /// The reference the prepared batch will stage, once one is named.
+    preparing_source: ?DraftSource = null,
 
     pub fn available(self: *const Runtime) bool {
         return self.file_store != null and self.images.decode_fn != null;
@@ -198,6 +249,17 @@ pub const Runtime = struct {
         const store_backend = self.file_store orelse return;
         store_backend.cleanupOrphanTasks(self.allocator, owned_floor, referenced) catch {};
     }
+    /// The largest file an attachment may hold.
+    pub fn maxFileBytes(self: *const Runtime) usize {
+        return self.limits.max_file_bytes;
+    }
+
+    /// The directory the originals are kept in, when they are kept.
+    pub fn storeDirectory(self: *const Runtime) ?[]const u8 {
+        const kept = self.file_store orelse return null;
+        return kept.directory;
+    }
+
     pub fn init(allocator: std.mem.Allocator, limits: Limits, file_store: ?*FileStore, images: ImagePreparation, archive_tool: ?ArchiveTool) Error!Runtime {
         if (limits.max_files == 0 or limits.max_records < limits.max_files or limits.max_records > record_capacity or limits.max_display_name_bytes == 0 or limits.max_file_bytes == 0 or limits.max_staged_bytes == 0) return error.InvalidLimits;
         const archive_description = if (archive_tool) |tool| try tool.describe(allocator) else null;
@@ -209,11 +271,20 @@ pub const Runtime = struct {
     pub fn reportCleanupIncomplete(self: *Runtime, phase: enum { staging, shutdown }) void {
         if (self.log_sink) |sink| sink.record(.warn, .@"attachment.cleanup_incomplete", .{
             .phase = phase,
-            .origin = @import("metawork_log_contract").Origin.unknown,
+            .origin = log.Origin.unknown,
         });
     }
 
+    /// The one record a failed attachment operation leaves. Its owner
+    /// decides the level and calls this once per failure.
+    pub fn recordFailure(self: *const Runtime, level: log.Level, fields: anytype) void {
+        const sink = self.log_sink orelse return;
+        sink.record(level, .@"attachment.operation_failed", fields);
+    }
+
     pub fn deinit(self: *Runtime) void {
+        self.closing = true;
+        if (self.preparing_source) |source| source.deinit();
         if (self.receiving) |receive| _ = self.cancelReceive(receive.id);
         var incomplete = false;
         for (self.slots) |*slot| if (slot.*) |*entry| {
@@ -288,7 +359,7 @@ pub const Runtime = struct {
         for (indices) |slot| self.slots[slot].?.batch_id = id;
         owns_indices = false;
         if (initialize) for (indices) |slot| {
-            fs.create(self.slots[slot].?.file) catch |err| {
+            fs.create(self.slots[slot].?.file, null) catch |err| {
                 _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
                 return err;
             };
@@ -303,23 +374,39 @@ pub const Runtime = struct {
         self.preparing = id;
         return id;
     }
+    /// Names the reference the prepared batch `id` will stage. The draft
+    /// owns `source` from here; on an error the caller keeps it.
+    pub fn referenceFrom(self: *Runtime, id: u64, source: DraftSource) Error!void {
+        if (self.preparing != id) return error.StaleTransfer;
+        if (self.preparing_source != null) return error.InputBusy;
+        self.preparing_source = source;
+    }
     pub fn reservePrepared(self: *Runtime, id: u64, files: []const ReceiveFile) Error!void {
         if (self.preparing != id) return error.StaleTransfer;
         self.preparing = null;
+        const source = self.preparing_source;
+        self.preparing_source = null;
+        errdefer if (source) |value| value.deinit();
         _ = try self.reserve(files, false, id);
+        self.receiving.?.source = source;
     }
     pub fn cancelPreparing(self: *Runtime, id: u64) bool {
         if (self.preparing != id) return false;
         self.preparing = null;
+        if (self.preparing_source) |source| source.deinit();
+        self.preparing_source = null;
         return true;
     }
     /// Ends a prepared reference as a ready draft that copies nothing: the file
     /// stays in the Workspace and only its path is handed on when sent. It
     /// takes a record slot but no staged bytes, so the byte limits do not
-    /// apply; the caller binds the path before the draft can be sent.
+    /// apply; the path is the reference source's, kept with the draft.
     pub fn publishInPlace(self: *Runtime, id: u64, file: ReceiveFile, output: []Descriptor) Error![]const Descriptor {
         if (self.preparing != id) return error.StaleTransfer;
         self.preparing = null;
+        const source = self.preparing_source;
+        self.preparing_source = null;
+        errdefer if (source) |value| value.deinit();
         if (output.len == 0) return error.TooManyFiles;
         if (!validDisplayName(file.display_name, self.limits.max_display_name_bytes)) return error.InvalidDisplayName;
         if (file.size_bytes == 0) return error.EmptyFile;
@@ -329,12 +416,17 @@ pub const Runtime = struct {
         const slot = self.emptyIndex() orelse
             return if (self.cleanupDebt().count != 0) error.CleanupFailed else error.StagingCapacity;
         const name = try self.allocator.dupe(u8, file.display_name);
+        errdefer image.wipe(self.allocator, name);
+        // A source that no longer holds is refused before the draft is ready.
+        const workspace_path = try self.keptSourcePath(source);
         self.slots[slot] = .{
             .id = self.next_id,
             .batch_id = id,
             .display_name = name,
             .file = .{ .name = @splat(0), .size = file.size_bytes },
             .in_place = true,
+            .workspace_path = workspace_path,
+            .source = source,
         };
         self.next_id +%= 1;
         output[0] = self.descriptor(self.slots[slot].?);
@@ -354,7 +446,7 @@ pub const Runtime = struct {
     }
     pub fn appendReceive(self: *Runtime, id: u64, file_index: usize, offset: usize, bytes: []const u8) Error!void {
         const writer = try self.writeHandle(id, file_index, offset, bytes.len);
-        try writer.append(self.file_store.?.io, offset, bytes);
+        try writer.append(self.file_store.?.io, offset, bytes, null);
         try self.acknowledgeWrite(id, file_index, offset, bytes.len);
         // Legacy synchronous commands acknowledge one file chunk per loop
         // turn. Classify on its last chunk, preserving batch rejection at finish.
@@ -384,7 +476,7 @@ pub const Runtime = struct {
             if (std.meta.eql(writer.file, file)) return writer;
             self.closeWriter(batch);
         }
-        const writer = try (self.file_store orelse return error.StagingCapacity).openWriter(file);
+        const writer = try (self.file_store orelse return error.StagingCapacity).openWriter(file, null);
         batch.writer = writer;
         return writer;
     }
@@ -424,7 +516,7 @@ pub const Runtime = struct {
         if (self.next_id == 0 or receive.indices.len - 1 > std.math.maxInt(u64) - self.next_id) return error.IdentityExhausted;
         if (!validated) for (receive.indices) |slot| {
             const entry = &self.slots[slot].?;
-            self.file_store.?.finish(entry.file) catch |err| {
+            self.file_store.?.finish(entry.file, null) catch |err| {
                 _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
                 return err;
             };
@@ -433,6 +525,18 @@ pub const Runtime = struct {
                 return err;
             }
         };
+        // A reference whose source no longer holds is refused before its
+        // draft is ready; its copy goes with the batch.
+        if (receive.source) |source| {
+            const path = self.keptSourcePath(source) catch |err| {
+                _ = self.cancelReceiveChecked(id) catch return error.CleanupFailed;
+                return err;
+            };
+            const entry = &self.slots[receive.indices[0]].?;
+            entry.workspace_path = path;
+            entry.source = source;
+            self.receiving.?.source = null;
+        }
         for (receive.indices, 0..) |slot, index| {
             const entry = &self.slots[slot].?;
             entry.id = self.next_id;
@@ -460,6 +564,7 @@ pub const Runtime = struct {
         // for the in-flight job, and the rest run after a completion — so no
         // worker is writing through its copy of the handle.
         self.closeWriter(&self.receiving.?);
+        if (receive.source) |source| source.deinit();
         var cleaned = true;
         for (receive.indices) |slot| {
             if (self.destroyEntry(&self.slots[slot].?, false)) self.slots[slot] = null else cleaned = false;
@@ -601,14 +706,40 @@ pub const Runtime = struct {
         self.slots[index] = null;
         return true;
     }
-    pub fn bindWorkspacePath(self: *Runtime, id: u64, path: []const u8) Error!void {
-        const entry = &self.slots[self.findIndex(id) orelse return error.UnknownAttachment].?;
-        if (entry.state != .ready or entry.workspace_path != null) return error.AttachmentBusy;
-        entry.workspace_path = try self.allocator.dupe(u8, path);
-    }
 
     pub fn hasEntry(self: *const Runtime, id: u64) bool {
         return self.findIndex(id) != null;
+    }
+
+    /// The reference a draft was staged from, if it was one.
+    pub fn draftSource(self: *const Runtime, id: u64) ?DraftSource {
+        const index = self.findIndex(id) orelse return null;
+        return self.slots[index].?.source;
+    }
+
+    /// Whether a reference's source is still waiting on its staging: named
+    /// for a prepared batch, or with a batch that is being received.
+    pub fn sourcePending(self: *const Runtime) bool {
+        if (self.preparing_source != null) return true;
+        const receive = self.receiving orelse return false;
+        return receive.source != null;
+    }
+
+    /// A draft that is not a reference, or whose source still holds for
+    /// keeping it.
+    pub fn sourceHolds(self: *const Runtime, id: u64) bool {
+        const source = self.draftSource(id) orelse return true;
+        return source.holds(.kept);
+    }
+
+    /// The Workspace path a reference's draft keeps, checked to hold just
+    /// before the draft is published ready. A path that cannot be kept
+    /// refuses the draft as a stale one, as its source would.
+    fn keptSourcePath(self: *Runtime, source: ?DraftSource) Error!?[]u8 {
+        const value = source orelse return null;
+        if (!value.holds(.kept)) return error.StaleTransfer;
+        const path = value.workspace_path orelse return null;
+        return self.allocator.dupe(u8, path) catch error.StaleTransfer;
     }
 
     pub fn descriptorFor(self: *const Runtime, id: u64) ?Descriptor {
@@ -678,7 +809,7 @@ pub const Runtime = struct {
         // record is going away with it, so nothing can address this file again.
         self.releaseThumbnailFile(entry);
         if (!entry.in_place) {
-            self.file_store.?.deleteChecked(entry.file) catch {
+            self.file_store.?.deleteChecked(entry.file, null) catch {
                 self.releaseImage(entry);
                 entry.state = .task_cleanup_pending;
                 return false;
@@ -691,11 +822,10 @@ pub const Runtime = struct {
     fn classify(self: *Runtime, entry: *Entry) Error!void {
         var work = (try image.Work.load(self.allocator, self.file_store.?, entry.file)) orelse return;
         defer work.deinit(self.allocator);
-        try work.decode(self.allocator, self.images);
         if (self.render_port) |port| {
-            try port.render_fn(port.context, &work);
+            try port.render_fn(port.context, &work, self.images);
         } else if (@import("builtin").is_test) {
-            work.render(self.allocator) catch return error.UnsupportedType;
+            work.prepare(self.allocator, self.images) catch return error.UnsupportedType;
         } else return error.StagingCapacity;
         try self.installImage(entry, &work);
     }
@@ -875,7 +1005,21 @@ pub const Runtime = struct {
             entry.state = .cleanup_pending;
             return false;
         }
-        if (!keep_original) self.file_store.?.deleteChecked(entry.file) catch {
+        var delete_cause: ?anyerror = null;
+        if (!keep_original) self.file_store.?.deleteChecked(entry.file, &delete_cause) catch |err| {
+            // The staged copy stays on disk; the user is told cleanup did not
+            // finish. Every caller that surfaces it relies on this record.
+            if (!self.closing) {
+                const cause = delete_cause orelse err;
+                self.recordFailure(.warn, .{
+                    .operation = .cleanup,
+                    .stage = .delete,
+                    .@"error" = cause,
+                    .origin = failureOrigin(cause),
+                    .batch_id = entry.batch_id,
+                    .attachment_id = entry.id,
+                });
+            }
             self.releaseImage(entry);
             entry.state = .cleanup_pending;
             return false;
@@ -893,6 +1037,7 @@ pub const Runtime = struct {
         entry.thumbnail_height = 0;
     }
     fn freeEntryMemory(self: *Runtime, entry: *Entry) void {
+        if (entry.source) |source| source.deinit();
         self.releaseImage(entry);
         if (entry.workspace_path) |path| self.allocator.free(path);
         image.wipe(self.allocator, entry.display_name);
@@ -1177,7 +1322,7 @@ test "image attachment allocations survive task ownership and retry rollback unt
             .deletion_failed => {
                 var path_buffer: [max_original_relative_bytes]u8 = undefined;
                 const path = try store.relativePath(entry.file, &path_buffer);
-                try fixture.store.deleteChecked(entry.file);
+                try fixture.store.deleteChecked(entry.file, null);
                 try fixture.store.root.createDir(std.testing.io, path, .default_dir);
                 try std.testing.expectError(error.CleanupFailed, runtime.settleTaskInput(id, 42, false));
                 try std.testing.expectEqual(.task_cleanup_pending, entry.state);
@@ -1629,7 +1774,7 @@ test "failed physical deletion retains bounded debt and protects other grants" {
     const file = runtime.slots[runtime.findIndex(first_id).?].?.file;
     var name_buffer: [80]u8 = undefined;
     const relative = try std.fmt.bufPrint(&name_buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-    try fixture.store.deleteChecked(file);
+    try fixture.store.deleteChecked(file, null);
     try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
     try std.testing.expect(!runtime.release(first_id));
     try std.testing.expectEqual(@as(usize, 10), runtime.used_bytes);
@@ -1784,11 +1929,46 @@ test "shutdown records incomplete attachment cleanup without exposing the staged
         const file = runtime.slots[runtime.findIndex(ready[0].id).?].?.file;
         var buf: [80]u8 = undefined;
         const relative = try std.fmt.bufPrint(&buf, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-        try fixture.store.deleteChecked(file);
+        try fixture.store.deleteChecked(file, null);
         try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
     }
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"attachment.cleanup_incomplete", .warn, .{ .phase = "shutdown", .origin = "unknown" });
+}
+
+test "a staged file that cannot be removed is recorded once with the system's cause" {
+    var fixture = try TestStore.init();
+    defer fixture.deinit();
+    var records: log.testing.Records = .{ .only = .@"attachment.operation_failed" };
+    var runtime = try Runtime.init(std.testing.allocator, testLimits(), &fixture.store, .{}, null);
+    defer runtime.deinit();
+    runtime.log_sink = records.sink();
+    var output: [1]Descriptor = undefined;
+    const ready = try runtime.stageBatch(&.{.{ .display_name = "a", .bytes = "x" }}, &output);
+    const id = ready[0].id;
+    const file = runtime.slots[runtime.findIndex(id).?].?.file;
+    var buf: [80]u8 = undefined;
+    const relative = try std.fmt.bufPrint(&buf, "0/{s}.{s}", .{ file.name, file.extension.slice() });
+    // A directory where the staged file was cannot be removed as a file.
+    try fixture.store.deleteChecked(file, null);
+    try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
+    try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));
+    // Asking again while the cleanup is pending tries nothing new.
+    try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    const entry = records.entries[0];
+    try std.testing.expectEqual(log.Level.warn, entry.level);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, entry.fields.json(), .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try std.testing.expectEqualStrings("cleanup", fields.get("operation").?.string);
+    try std.testing.expectEqualStrings("delete", fields.get("stage").?.string);
+    try std.testing.expectEqualStrings("environment", fields.get("origin").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(id)), fields.get("attachment_id").?.integer);
+    // The platform's own refusal (IsDir, AccessDenied or PermissionDenied),
+    // not the store's collapsed name.
+    try std.testing.expect(!std.mem.eql(u8, fields.get("error").?.string, "DeleteFailed"));
+    try fixture.store.root.deleteDir(std.testing.io, relative);
 }
 
 test "more than one message of failed deletions remains charged until physical cleanup" {
@@ -1808,7 +1988,7 @@ test "more than one message of failed deletions remains charged until physical c
         const file = runtime.slots[runtime.findIndex(id).?].?.file;
         const relative = try std.fmt.bufPrint(buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
         len.* = relative.len;
-        try fixture.store.deleteChecked(file);
+        try fixture.store.deleteChecked(file, null);
         try fixture.store.root.createDir(std.testing.io, relative, .default_dir);
         try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));
         try std.testing.expectError(error.CleanupFailed, runtime.releaseChecked(id));

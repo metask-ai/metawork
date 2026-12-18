@@ -754,6 +754,15 @@ test "Skill enablement codec is strict and retirement removes a Workspace id" {
         "{\"schema\":1,\"workspaces\":[]}",
         limits,
     ));
+    inline for (.{
+        // Repeated key, a key both enabled and disabled, a revision ahead of
+        // the last one, an unknown field, and a schema other than 1.
+        "{\"schema\":1,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[\"review\",\"review\"]},\"workspaces\":[]}",
+        "{\"schema\":1,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":1,\"enabled_override_skill_policy_keys\":[\"review\"],\"disabled_override_skill_policy_keys\":[\"review\"]}]}",
+        "{\"schema\":1,\"last_revision\":1,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[]}",
+        "{\"schema\":1,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[\"review\"],\"extra\":true},\"workspaces\":[]}",
+        "{\"schema\":0,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[]}",
+    }) |bytes| try std.testing.expectError(error.StoreCorrupt, decode(std.testing.allocator, bytes, limits));
 }
 
 test "Skill enablement clone isolates failed candidates" {

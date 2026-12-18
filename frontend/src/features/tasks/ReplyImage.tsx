@@ -1,15 +1,27 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
-import type { FilePreview, FileTarget } from "../../contracts/contracts.ts";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
+import type {
+  FilePreview,
+  FileTarget,
+  MediaThumbnailResult,
+  PreviewSourceSize,
+} from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
   useFileMenuTrigger,
-  type MenuFile,
 } from "../../components/FileMenu.tsx";
-import { previewImageCopy } from "../../components/preview-image-copy.ts";
+import { originalImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { MediaLightbox } from "../../components/MediaLightbox.tsx";
-import { useEventCallback } from "../../components/ui/useEventCallback.ts";
+import { MediaChoices } from "./MediaChoices.tsx";
 import { fileName } from "./FileCard.tsx";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
 import {
@@ -17,298 +29,430 @@ import {
   previewNotInline,
   type FileDescriber,
   type FilePreviewLoader,
+  type FileThumbnailLoader,
 } from "./reply-files.ts";
 
-const maxWidth = 288;
-const maxHeight = 180;
+import {
+  navigateMedia,
+  revealMedia,
+  stripLayout,
+  type MediaSize,
+} from "./media-strip.ts";
+type DecodedPicture = MediaSize & { id: string };
 
-/** The box an image of this size is shown in, so nothing moves when it loads. */
-function imageBox(
-  size: { width: number; height: number },
-  thumbnail = false,
-): CSSProperties {
+export type ReplyImageItem = {
+  target: FileTarget;
+  displayPath: string;
+  size?: MediaSize;
+  openable?: boolean;
+};
+
+type ImageOptions = {
+  enabled: boolean;
+  /** The viewer tier: the original, or the Host's fit of one past the limits. */
+  load?: FilePreviewLoader;
+  /** What the picture shows in place: the Host's reduced image of it. */
+  loadThumbnail?: FileThumbnailLoader;
+  describe?: FileDescriber;
+};
+
+/** A picture shown in place, with its original's size when the Host gave it. */
+type Picture = FilePreview & { source?: PreviewSourceSize | null };
+
+function reducedPicture(result: MediaThumbnailResult): Picture {
+  const empty = { content: "", truncated: false, redacted: false };
+  switch (result.state) {
+    case "ready":
+      return {
+        ...empty,
+        state: "ready",
+        image: result.image,
+        release: result.release,
+        source: result.source,
+      };
+    case "capacity":
+      return { ...empty, state: "error", reason: "capacity" };
+    case "unsupported":
+      return {
+        ...empty,
+        state: "unsupported",
+        ...(result.reason ? { reason: result.reason } : {}),
+      };
+    default:
+      return { ...empty, state: result.state };
+  }
+}
+
+type ImageProps = ReplyImageItem &
+  ImageOptions & {
+    onOpen?: (opener: HTMLButtonElement) => void;
+    thumbnail?: boolean;
+  };
+
+const pendingSize = { width: 480, height: 320 };
+const imageBounds = {
+  thumbnail: { width: 48, height: 36 },
+  generated: { width: 480, height: 360 },
+  compact: { width: 288, height: 180 },
+};
+
+function imageBox(size: MediaSize, bounds: MediaSize): CSSProperties {
+  // The strip fits each picture to a common height in CSS using the
+  // conversation width. Keep the intrinsic width as the upper bound.
   const scale = Math.min(
     1,
-    (thumbnail ? 48 : maxWidth) / size.width,
-    (thumbnail ? 36 : maxHeight) / size.height,
+    bounds.width / size.width,
+    bounds.height / size.height,
   );
   return {
     width: `${Math.max(1, Math.round(size.width * scale))}px`,
     aspectRatio: `${size.width} / ${size.height}`,
-  };
+    "--reply-image-ratio": size.width / size.height,
+  } as CSSProperties;
 }
 
-/** An image of the reply: one the Host generated, or one that was delivered. */
-export function ReplyImage(props: {
-  target: FileTarget;
-  displayPath: string;
-  /** Known before it loads, for an image that was described first. */
-  size?: { width: number; height: number };
-  openable?: boolean;
-  enabled: boolean;
-  load?: FilePreviewLoader;
-  describe?: FileDescriber;
-  onOpen?: (opener: HTMLButtonElement) => void;
-  thumbnail?: boolean;
+const failure: Picture = {
+  state: "error",
+  content: "",
+  truncated: false,
+  redacted: false,
+};
+
+// The inline picture and the viewer's thumbnail share one prefetch lease of
+// the Host's reduced image.
+function ImageRequest({
+  id,
+  load,
+  root,
+  viewerRail,
+  index,
+  selected,
+  strip,
+  publish,
+}: {
+  id: string;
+  load?: FileThumbnailLoader;
+  root: RefObject<HTMLDivElement | null>;
+  viewerRail: HTMLDivElement | null;
+  index: number;
+  selected: boolean;
+  strip: boolean;
+  publish: (key: string, value?: Picture) => void;
 }) {
-  return (
-    <FileMenuScope
-      className="reply-media"
-      resetKey={JSON.stringify(props.target)}
-    >
-      <ReplyImageContent
-        key={JSON.stringify([
-          props.target,
-          props.enabled,
-          Boolean(props.onOpen),
-        ])}
-        {...props}
-      />
-    </FileMenuScope>
+  const [visible, setVisible] = useState(
+    typeof IntersectionObserver === "undefined",
   );
+  const asCard = useRef(false);
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") return;
+    const node = strip
+      ? root.current?.children[index]
+      : selected
+        ? root.current
+        : (viewerRail?.children[index] ??
+          root.current?.querySelectorAll(".reply-image-choice")[index]);
+    if (!node) return;
+    const visibleNodes = new Set<Element>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) visibleNodes.add(entry.target);
+          else visibleNodes.delete(entry.target);
+        }
+        setVisible(visibleNodes.size > 0);
+      },
+      { rootMargin: strip ? "240px 0px" : selected ? "240px" : "0px" },
+    );
+    observer.observe(node);
+    const choice = viewerRail?.children[index];
+    if (strip && choice) observer.observe(choice);
+    return () => observer.disconnect();
+  }, [index, selected, root, viewerRail, strip]);
+
+  useEffect(() => {
+    if (!visible || !load || asCard.current) return;
+    let owned: Picture | undefined;
+    function release() {
+      const previous = owned;
+      owned = undefined;
+      previous?.release?.();
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    void load(JSON.parse(id) as FileTarget, {
+      signal,
+      priority: "prefetch",
+    }).then(
+      (result) => {
+        const value = reducedPicture(result);
+        if (signal.aborted) return value.release?.();
+        if (previewNotInline(value)) {
+          asCard.current = true;
+          value.release?.();
+          publish(id, value);
+          return;
+        }
+        owned = value;
+        publish(id, { ...value, release });
+      },
+      () => {
+        if (!signal.aborted) publish(id, failure);
+      },
+    );
+    return () => {
+      controller.abort();
+      if (!asCard.current) publish(id);
+      release();
+    };
+  }, [visible, id, load, publish]);
+  return null;
 }
 
-function ReplyImageContent({
+export function ReplyImage({
   target,
   displayPath,
   size,
   openable,
+  ...options
+}: ImageProps) {
+  return (
+    <ReplyImageGroup
+      items={[{ target, displayPath, size, openable }]}
+      {...options}
+    />
+  );
+}
+
+export function ReplyImageGroup(
+  props: ImageOptions & {
+    items: ReplyImageItem[];
+    generated?: boolean;
+    thumbnail?: boolean;
+    onOpen?: ImageProps["onOpen"];
+  },
+) {
+  if (!props.items.length) return null;
+  return (
+    <ImageGroupContent
+      key={JSON.stringify([props.items[0].target, props.enabled])}
+      {...props}
+    />
+  );
+}
+
+function ImageGroupContent({
+  items,
   enabled,
   load,
+  loadThumbnail,
   describe,
-  onOpen,
+  generated,
   thumbnail,
-}: Parameters<typeof ReplyImage>[0]) {
-  const root = useRef<HTMLElement | null>(null);
+  onOpen,
+}: Parameters<typeof ReplyImageGroup>[0]) {
+  const root = useRef<HTMLDivElement>(null);
+  const [viewerRail, setViewerRail] = useState<HTMLDivElement | null>(null);
   const opener = useRef<HTMLButtonElement>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
-  const identity = JSON.stringify(target);
-  const [result, setResult] = useState<{
-    identity: string;
-    value: FilePreview;
-  } | null>(null);
-  const [attempt, setAttempt] = useState(0);
-  // What is not shown in place stays a card: asking again each time it comes
-  // into view would move everything below it.
-  const [notInline, setNotInline] = useState<string | null>(null);
-  const asCard = notInline === identity;
-  const preview =
-    enabled && result?.identity === identity ? result.value : null;
+  const [previews, setPreviews] = useState<ReadonlyMap<string, Picture>>(
+    () => new Map(),
+  );
+  // Sizes outlive the preview lease so horizontal scrolling never collapses a released tile.
+  const [decoded, setDecoded] = useState<Record<string, DecodedPicture>>({});
+  const [attempts, setAttempts] = useState<Record<string, number>>({});
+  const publish = useCallback((key: string, value?: Picture) => {
+    setPreviews((previous) => {
+      if (previous.get(key) === value) return previous;
+      const next = new Map(previous);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+  const ids = items.map((item) => JSON.stringify(item.target));
+  const strip = !!generated && !thumbnail && items.length > 1;
+  const bounds = thumbnail
+    ? imageBounds.thumbnail
+    : generated
+      ? imageBounds.generated
+      : imageBounds.compact;
+  function pictureSize(key: string, index: number) {
+    const image = previews.get(key)?.image;
+    const known = decoded[key];
+    if (known && (known.id === image?.id || (strip && !image))) return known;
+    return items[index].size ?? image;
+  }
+  const sizes = strip
+    ? ids.map((key, index) => pictureSize(key, index) ?? pendingSize)
+    : [];
+  const selected = selectedId ? Math.max(0, ids.indexOf(selectedId)) : 0;
+  const id = ids[selected];
+  const item = items[selected];
+  const { target, displayPath, openable } = item;
   const menu = menuFile(target, displayPath, { openable });
-
-  useEffect(() => {
-    let current = true;
-    let owned: FilePreview | undefined;
-    let controller = new AbortController();
-    let version = 0;
-    setResult(null);
-    if (!enabled || !load || asCard) return;
-    let started = false;
-    function request() {
-      if (started) return;
-      started = true;
-      controller = new AbortController();
-      const requestVersion = ++version;
-      void load!(JSON.parse(identity) as FileTarget, {
-        signal: controller.signal,
-        priority: "prefetch",
-      }).then(
-        (value) => {
-          if (!current || requestVersion !== version) {
-            value.release?.();
-          } else if (previewNotInline(value)) {
-            value.release?.();
-            setNotInline(identity);
-          } else {
-            owned = value;
-            setResult({ identity, value });
-          }
-        },
-        () => {
-          if (current && requestVersion === version)
-            setResult({
-              identity,
-              value: {
-                state: "error",
-                content: "",
-                truncated: false,
-                redacted: false,
-              },
-            });
-        },
-      );
-    }
-    const observer =
-      typeof IntersectionObserver === "undefined"
-        ? null
-        : new IntersectionObserver(
-            (entries) => {
-              if (entries.some((entry) => entry.isIntersecting)) {
-                request();
-              } else if (started) {
-                version++;
-                controller.abort();
-                owned?.release?.();
-                owned = undefined;
-                started = false;
-                setResult(null);
-              }
-            },
-            { rootMargin: "240px" },
-          );
-    if (observer && root.current) observer.observe(root.current);
-    else request();
-    return () => {
-      current = false;
-      controller.abort();
-      owned?.release?.();
-      observer?.disconnect();
-    };
-  }, [identity, enabled, load, attempt, asCard]);
-
-  if (asCard && !expanded)
-    return (
-      <DescribedFileCard
-        target={target}
-        displayPath={displayPath}
-        openable={openable}
-        describe={describe}
-      />
-    );
-  return (
-    <>
-      <ImageFigure
-        onEnlarge={(button) => {
-          opener.current = button;
-          setExpanded(true);
+  useLayoutEffect(() => {
+    if (!strip || !expanded || !root.current || !opener.current) return;
+    revealMedia(root.current, opener.current);
+  }, [strip, expanded, id, previews, decoded]);
+  const choices = (viewer = false) =>
+    items.length > 1 ? (
+      <MediaChoices
+        disabled={!enabled}
+        onRailChange={viewer ? setViewerRail : undefined}
+        items={items}
+        selected={selected}
+        render={(id) => {
+          const image = previews.get(id)?.image;
+          return image ? <PreviewImageView image={image} alt="" /> : null;
         }}
-        root={root}
-        preview={preview}
-        displayPath={displayPath}
-        menu={menu}
-        size={size}
+        select={(index) => setSelectedId(ids[index])}
+      />
+    ) : null;
+  function figure(index: number) {
+    const picture = items[index];
+    const key = ids[index];
+    const preview = previews.get(key);
+    const size = sizes[index] ?? pictureSize(key, index);
+    if (
+      preview &&
+      previewNotInline(preview) &&
+      (!expanded || index !== selected)
+    )
+      return (
+        <DescribedFileCard
+          {...picture}
+          describe={describe}
+          reason={preview.reason === "capacity" ? undefined : preview.reason}
+        />
+      );
+    return (
+      <ImageFigure
+        opener={index === selected ? opener : undefined}
+        item={picture}
+        decoded={!!preview?.image && decoded[key]?.id === preview.image.id}
+        style={size && imageBox(size, strip ? size : bounds)}
+        onDecoded={(value) =>
+          setDecoded((previous) => ({ ...previous, [key]: value }))
+        }
         enabled={enabled}
-        onOpen={onOpen}
-        thumbnail={thumbnail}
+        preview={preview}
+        readOriginal={
+          load &&
+          ((signal) =>
+            load(picture.target, { signal, priority: "interactive" }))
+        }
+        onOpen={
+          !thumbnail && load
+            ? () => {
+                setSelectedId(key);
+                setExpanded(true);
+              }
+            : onOpen
+        }
         onFailure={() => {
           preview?.release?.();
-          setResult({
-            identity,
-            value: {
-              state: "error",
-              content: "",
-              truncated: false,
-              redacted: false,
-            },
-          });
+          publish(key, failure);
         }}
-        onRetry={() => setAttempt((value) => value + 1)}
+        onRetry={() =>
+          setAttempts((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }))
+        }
       />
+    );
+  }
+  return (
+    <FileMenuScope className="reply-media" resetKey={id}>
+      <div
+        ref={root}
+        className={
+          strip
+            ? "reply-image-group reply-image-strip reply-media-strip"
+            : items.length > 1
+              ? "reply-image-group"
+              : undefined
+        }
+        onKeyDown={strip ? navigateMedia : undefined}
+        style={strip ? stripLayout(sizes) : undefined}
+      >
+        {enabled &&
+          ids.map((key, index) => (
+            <ImageRequest
+              key={key + ":" + (attempts[key] ?? 0)}
+              id={key}
+              load={loadThumbnail}
+              root={root}
+              viewerRail={viewerRail}
+              index={index}
+              selected={selected === index}
+              strip={strip}
+              publish={publish}
+            />
+          ))}
+        {strip
+          ? ids.map((key, index) => (
+              <div className="reply-media-tile" key={key}>
+                {figure(index)}
+              </div>
+            ))
+          : figure(selected)}
+        {!strip && choices()}
+      </div>
       {expanded && (
         <MediaLightbox
           target={{ media: target, name: fileName(displayPath) }}
           load={load}
           file={menu}
           finalFocus={opener}
+          animateFromTrigger={generated}
+          navigation={choices(true)}
           onClose={() => setExpanded(false)}
         />
       )}
-    </>
+    </FileMenuScope>
   );
 }
 
 function ImageFigure({
-  onEnlarge,
-  root,
+  opener,
   preview,
-  displayPath,
-  menu,
-  size,
+  item,
   enabled,
+  readOriginal,
   onOpen,
-  thumbnail,
+  style,
+  decoded,
+  onDecoded,
   onFailure,
   onRetry,
 }: {
-  onEnlarge: (opener: HTMLButtonElement) => void;
-  root: React.RefObject<HTMLElement | null>;
-  preview: FilePreview | null;
-  displayPath: string;
-  menu: MenuFile;
-  size?: { width: number; height: number };
+  opener?: RefObject<HTMLButtonElement | null>;
+  preview?: Picture;
+  item: ReplyImageItem;
   enabled: boolean;
-  onOpen?: (opener: HTMLButtonElement) => void;
-  thumbnail?: boolean;
+  /** Reads the original through the viewer tier, for a copy of it. */
+  readOriginal?: (signal: AbortSignal) => Promise<FilePreview>;
+  onOpen?: ImageProps["onOpen"];
+  style?: CSSProperties;
+  decoded: boolean;
+  onDecoded: (picture: DecodedPicture) => void;
   onFailure: () => void;
   onRetry: () => void;
 }) {
   const { t } = useI18n();
-  const cancelClick = useRef<() => void>(() => {});
-  const openPanel = useEventCallback(onOpen);
-  useEffect(() => () => cancelClick.current(), []);
-
-  function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
-    cancelClick.current();
-    const button = event.currentTarget;
-    if (event.detail === 0) {
-      openPanel?.(button);
-      return;
-    }
-    if (event.detail === 2) {
-      onEnlarge(button);
-      return;
-    }
-    if (event.detail !== 1) return;
-
-    const { clientX, clientY } = event;
-    const columns = button.closest(".app-columns");
-    function afterReflow(second: MouseEvent) {
-      if (
-        second.detail !== 2 ||
-        !(second.target instanceof Node) ||
-        !columns?.contains(second.target) ||
-        button.contains(second.target) ||
-        Math.hypot(second.clientX - clientX, second.clientY - clientY) > 5
-      )
-        return;
-      second.preventDefault();
-      second.stopPropagation();
-      onEnlarge(button);
-    }
-    const timer = setTimeout(() => {
-      // A slow system double-click can land outside the thumbnail once this
-      // single click opens the panel. Only its next click can complete it.
-      if (button.closest('.app-window[data-right-panel-open="false"]'))
-        document.addEventListener("click", afterReflow, {
-          capture: true,
-          once: true,
-        });
-      openPanel?.(button);
-    }, 300);
-    cancelClick.current = () => {
-      clearTimeout(timer);
-      document.removeEventListener("click", afterReflow, true);
-    };
-  }
-  // A rotated photograph is only known to be one once it is decoded.
-  const [decoded, setDecoded] = useState<{
-    id: string;
-    width: number;
-    height: number;
-  } | null>(null);
+  const { target, displayPath, openable } = item;
   const image = preview?.image;
+  // The picture is the Host's reduced image: a copy is of the original.
   const trigger = useFileMenuTrigger({
-    ...menu,
-    copyImage: previewImageCopy(image, decoded?.id === image?.id),
+    ...menuFile(target, displayPath, { openable }),
+    ...originalImageCopy(readOriginal, decoded, preview?.source),
   });
   const state =
     image || preview?.state === "ready" ? undefined : preview?.state;
-  const natural = image && decoded?.id === image.id ? decoded : (size ?? image);
   const content = image ? (
     <PreviewImageView
       image={image}
       alt={displayPath}
-      onReady={(width, height) => setDecoded({ id: image.id, width, height })}
+      onReady={(width, height) => onDecoded({ id: image.id, width, height })}
       onFailure={onFailure}
     />
   ) : (
@@ -323,14 +467,15 @@ function ImageFigure({
     </span>
   );
   return (
-    <figure ref={root} className="reply-image">
+    <figure className="reply-image">
       {onOpen && enabled ? (
         <button
+          ref={opener}
           type="button"
           className="reply-image-open focus-ring"
-          style={natural && imageBox(natural, thumbnail)}
+          style={style}
           aria-label={t("file_preview.open", { path: displayPath })}
-          onClick={handleClick}
+          onClick={(event) => onOpen(event.currentTarget)}
           {...trigger}
         >
           {content}
@@ -340,7 +485,7 @@ function ImageFigure({
           role="group"
           tabIndex={0}
           className="reply-image-open focus-ring"
-          style={natural && imageBox(natural, thumbnail)}
+          style={style}
           aria-label={displayPath}
           {...trigger}
         >

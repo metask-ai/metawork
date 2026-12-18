@@ -17,6 +17,7 @@
   --metask-light-canvas: #f6f6f4;
   --metask-light-panel: #fafaf8;
   --metask-light-panel-2: #f3f3f1;
+  --metask-light-raised: #ffffff;
   --metask-light-text: #171717;
   --metask-light-text-muted: #6e6e74;
   --metask-light-border: #e3e3e5;
@@ -24,6 +25,9 @@
   --metask-dark-canvas: #0f1115;
   --metask-dark-panel: #12141b;
   --metask-dark-panel-2: #181a23;
+  /* One more step of the dark ladder (canvas, panel, panel-2): a raised
+   * surface stays above the panel-2 insets it holds. */
+  --metask-dark-raised: #1e202b;
   --metask-dark-text: #f4f5f7;
   --metask-dark-text-muted: #a7abb7;
   --metask-dark-border: #2b2f3a;
@@ -38,6 +42,7 @@
   --metask-text-label: 12px;
   --metask-text-control: 13px;
   --metask-text-body: 13px;
+  --metask-text-reading: 14px;
   --metask-text-lead: 15px;
   --metask-text-title: 17px;
   --metask-text-title-lg: 19px;
@@ -47,6 +52,9 @@
   --ui-surface-canvas: var(--metask-light-canvas);
   --ui-surface-panel: var(--metask-light-panel);
   --ui-surface-panel-2: var(--metask-light-panel-2);
+  /* A card that must stand out from the conversation it sits in: the
+   * approval card only. */
+  --ui-surface-raised: var(--metask-light-raised);
   --ui-content-primary: var(--metask-light-text);
   --ui-content-muted: var(--metask-light-text-muted);
   --ui-text-selection-surface: color-mix(
@@ -131,6 +139,7 @@
   --ui-surface-canvas: var(--metask-dark-canvas);
   --ui-surface-panel: var(--metask-dark-panel);
   --ui-surface-panel-2: var(--metask-dark-panel-2);
+  --ui-surface-raised: var(--metask-dark-raised);
   --ui-content-primary: var(--metask-dark-text);
   --ui-content-muted: var(--metask-dark-text-muted);
   --ui-text-selection-surface: color-mix(
@@ -231,7 +240,7 @@
   --font-weight-normal: 400;
   --font-weight-medium: 500;
   --font-weight-semibold: 500;
-  --font-weight-bold: 600;
+  --font-weight-bold: 500;
   --font-sans: var(--metask-font-sans);
   --font-mono: var(--metask-font-mono);
   --font-display: var(--metask-font-sans);
@@ -239,6 +248,7 @@
   --text-label: var(--metask-text-label);
   --text-control: var(--metask-text-control);
   --text-body: var(--metask-text-body);
+  --text-reading: var(--metask-text-reading);
   --text-lead: var(--metask-text-lead);
   --text-title: var(--metask-text-title);
   --text-title-lg: var(--metask-text-title-lg);

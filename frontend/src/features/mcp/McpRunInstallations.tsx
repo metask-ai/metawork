@@ -63,7 +63,13 @@ export function McpRunInstallations({
         ))}
       {installation.notice?.taskId === taskId &&
         installation.notice.runId === runId && (
-          <p role="status">{t("mcp.install.rejected")}</p>
+          <p role="status">
+            {t(
+              installation.notice.action === "remove"
+                ? "mcp.install.remove_not_done"
+                : "mcp.install.rejected",
+            )}
+          </p>
         )}
     </>
   );

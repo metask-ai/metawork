@@ -1,19 +1,23 @@
 # MetaWork Windows 分发
 
-> 状态：Windows 主包、Office 资源与私有依赖、Authenticode 与发布验证的 source of truth
+> 状态：Windows 主包、内置 Office Skill、Authenticode 与发布验证的 source of truth
 
-`npm run package:windows` 是 Windows 安装 artifact 的正式工程入口，默认选择 x64；`npm run package:windows -- arm64` 选择 ARM64。每次调用只输出所选架构的一个版本化安装器：
+`npm run package:windows` 是 Windows 安装 artifact 的正式工程入口，默认选择 x64；`npm run package:windows -- arm64` 选择 ARM64。每次调用输出所选架构的一个版本化安装器和同一安装镜像的更新 ZIP：
 
 Windows development baseline 与平台证据见[验证规范](validation.md)；本文不定义 development bringup。
 
 ```text
 zig-out/package/metawork-<version>-windows-x64.exe
+zig-out/package/metawork-<version>-windows-x64.zip
 zig-out/package/metawork-<version>-windows-arm64.exe
+zig-out/package/metawork-<version>-windows-arm64.zip
 ```
 
-安装器按当前用户安装到 `%LOCALAPPDATA%\Programs\MetaWork`，不请求管理员权限；它注册开始菜单入口和卸载程序，并提供默认不勾选的桌面快捷方式。卸载项以安装器的 `app_id`（即 `app.zon` 的 id）命名，「切换到安装版」按同一个 id 读取卸载项里的安装位置。Native SDK 不提供卸载项发布者的配置（缺口 G2），安装钩子在安装完成时写入 `Publisher`，值为 `Hangzhou Yuan Renwu Technology Co., Ltd.`。它和代码签名证书上的组织名逐字一致，用户在「应用」列表里看到的发布者才和 UAC、SmartScreen、文件属性里显示的对得上；换证书时，`packaging/windows/migration.nsh` 的 `MW_PUBLISHER` 要同步改。注册表路径 `HKCU\Software\Metask` 是品牌名，不是发布者，不随证书变。安装后运行的是 Native SDK package 中的完整目录，不能把其中的 `metawork.exe` 单独取出分发。
+安装器按当前用户安装到 `%LOCALAPPDATA%\Programs\MetaWork`，不请求管理员权限；它注册开始菜单入口和卸载程序，并提供默认不勾选的桌面快捷方式。卸载项以安装器的 `app_id`（即 `app.zon` 的 id）命名。发布者是 `app.zon` 的 `.publisher`，值为 `Hangzhou Yuan Renwu Technology Co., Ltd.`：Native SDK 把它写进卸载项的 `Publisher`，以及安装包和 `metawork.exe` 的 CompanyName。它和代码签名证书上的组织名逐字一致，用户在「应用」列表里看到的发布者才和 UAC、SmartScreen、文件属性里显示的对得上。`packaging/windows/migration.nsh` 的 `MW_PUBLISHER` 是同一个值，身份退役用它核对旧卸载程序的签名；换证书时两处一起改，打包测试钉住两者相同。注册表路径 `HKCU\Software\Metask` 是品牌名，不是发布者，不随证书变。安装后运行的是 Native SDK package 中的完整目录，不能把其中的 `metawork.exe` 单独取出分发。
 
 交互式安装和卸载检测到 MetaWork 正在运行时，会先征求用户确认。点击“确定”后，向导请求应用正常退出，并显示等待提示。宽限期结束后，向导会强制结束安装目录中仍在运行的应用进程。正在执行的任务会停止。点击“取消”会退出向导，应用继续运行。如果自动关闭失败，可从系统托盘退出 MetaWork 后点击“重试”。静默模式（`/S`）检测到应用运行时以退出码 2 结束。
+
+装好之后由 SDK 在应用内更新（见 [Product 架构](product-architecture.md#28-应用内更新)）：更新包解到安装目录的 `app.next\`，启动器在「重启以更新」或下次打开时换上新版。这条路径不运行安装器，也不运行安装钩子，「设置 → 应用」里显示的版本号保持安装时的值。不是用安装程序装的副本不能自动更新，界面提示去官网下载安装程序。
 
 ## 工具与执行
 
@@ -47,7 +51,7 @@ npm run package:windows -- arm64 --signing none
 
 0.3.5 起、正式版身份切换以前的 NSIS 安装包以 `com.metask.metawork.dev` 安装。从切换到正式版身份 `com.metask.metawork` 的版本起，安装器先退役这样的安装，再装进它原来的目录，只留下一个 MetaWork；切换以前的安装包不做这一步。
 
-交互安装时，目录页预选旧安装的目录。离开欢迎页时，向导说明将先移除旧版程序、数据和设置都会保留；旧版正在运行时先征求关闭。确认后，向导运行旧版的卸载程序，核对旧卸载项和协议注册都已不在，再把旧的 WebView2 profile 和窗口状态复制到新 id 的目录（原件保留），然后照常安装，最后以新身份重建桌面快捷方式、改写任务栏上的固定项。旧卸载程序只在签名有效、证书组织名与卸载项发布者一致、正式版没有已装在别处、也没有进行中的 Inno 迁移时才运行，否则由向导按旧镜像的清单自行清理，共用的协议和开始菜单项只在仍指向旧目录时才删。卸载项登记的目录里认不出旧版的镜像时（例如目录被删或换成了别的应用），向导只删旧版的登记，不碰这个目录里的文件。在退役之后、安装之前取消，旧程序已经移除、数据还在，重新运行安装包即可。
+交互安装时，目录页预选旧安装的目录。离开欢迎页时，向导说明将先移除旧版程序、数据和设置都会保留；旧版正在运行时先征求关闭。确认后，向导运行旧版的卸载程序，核对旧卸载项和协议注册都已不在，再把旧的 WebView2 profile 和窗口状态复制到新 id 的目录（不含浏览器会自己重建的缓存，原件保留），然后照常安装，最后以新身份重建桌面快捷方式、改写任务栏上的固定项。旧卸载程序只在签名有效、证书组织名与卸载项发布者一致、正式版没有已装在别处、也没有进行中的 Inno 迁移时才运行，否则由向导按旧镜像的清单自行清理，共用的协议和开始菜单项只在仍指向旧目录时才删。卸载项登记的目录里认不出旧版的镜像时（例如目录被删或换成了别的应用），向导只删旧版的登记，不碰这个目录里的文件。在退役之后、安装之前取消，旧程序已经移除、数据还在，重新运行安装包即可。
 
 静默部署（`/S`）在 Native SDK 的目录检查之前没有可用的钩子（缺口 G1），装进旧版所在的目录会以退出码 1 结束，旧安装原样不动。静默部署任选一种：
 
@@ -62,14 +66,14 @@ npm run package:windows -- arm64 --signing none
 
 1. 构建所选架构的 ReleaseSafe Host 和 Renderer，检查 GUI subsystem、PE machine、automation isolation 和主包资源边界。SDK 生成安装镜像和单文件 NSIS 包，根启动器启动 `app\bin\metawork.exe`。
 2. 复核 `windows_nsis.zig` 在 MUI2 之后、页面及语言宏之前 include 项目 hooks，安装前后钩子仍在相应阶段，初始目录与 helper 接口仍适用。CI 编译正确位置，并要求两种错误位置触发编译错误。
-3. 复核 `createDesktopArtifact` 复用干净的预置 staging 并在其后枚举整个安装镜像。图标、rg 和许可证由脚本在 SDK 调用前放入既有相对路径。CI 对真实安装后的这四个文件逐字节比对源镜像，staging 另与仓库图标及锁定的目标包核对。
-4. 打包脚本使用 `app.zon`，默认的 `--signing none` 向 SDK 传入 `--no-sign`。`--signing required` 使用清单中的 `installer.sign_command`，由同一 Certum EV 封装签署和验证 Host、SDK 启动器、卸载器及最终安装器。产物使用既有架构文件名，输出字节数与 SHA-256。
+3. 复核 `createDesktopArtifact` 复用干净的预置 staging 并在其后枚举整个安装镜像。图标、rg 和许可证由脚本在 SDK 调用前放入既有相对路径。CI 对真实安装后的这四个文件逐字节比对源镜像，staging 另与仓库图标及锁定的目标包核对。从已发布版本原地升级的 CI 场景还依赖 SDK 的三点行为：不带 `/D` 的静默安装装进卸载项登记的目录；写入前先删掉原有的 `app`、`app.next`、`app.prev`；装好后 `app` 与整个安装镜像（不含 `install\`）逐文件一致。SDK 改变其中任何一点，这个场景都会失败。
+4. 打包脚本使用 `app.zon`，以 `--installer --update-archive` 从同一安装镜像产出安装器和更新 ZIP（改名为 `metawork-<版本>-windows-<x64|arm64>.zip`，见[更新包与签名 feed](release.md#更新包与签名-feed)）。默认的 `--signing none` 向 SDK 传入 `--no-sign`。`--signing required` 使用清单中的 `installer.sign_command`，由同一 Certum EV 封装签署和验证 Host、SDK 启动器、卸载器及最终安装器。产物使用既有架构文件名，输出字节数与 SHA-256。
 
 安装包通过 Renderer 资源携带仓库根目录的 [MetaWork MIT 许可证](../LICENSE)。
 
-发布产物前，runtime stage 必须通过主包资源检查，不混入展开的 Office 资源树、Python、Node 或文档库。完整 Skill/helper/必要 XSD 以压缩内嵌资源随主包发布，解包前接受固定摘要、大小及路径检查；不以压缩规避内容边界。发布失败不阻止应用启动。整包体积不设上限，也不记录基线：打包成功日志输出最终安装器的体积与 SHA-256，不与任何历史版本比较。应用自身代码的合理增长可以接受，主包不携带解释器、文档库和展开资源树才是边界，由 [`scripts/main-package-contents.mjs`](../scripts/main-package-contents.mjs) 的主包资源检查强制执行：命中即抛出，不接受任何体积数字替代，也不以单个 executable 或资源压缩量代替整包测量。已发布产物的权威体积在下载主机上，每个文件的 `content-length` 都可直接查询，仓库不维护副本。
+发布产物前，runtime stage 必须通过主包资源检查，不混入展开的 Office 资源树、Python、Node 或文档库。内置 Skill 在安装目录的 `app\resources\skills`（现在只有 `office\SKILL.md`），runtime stage 检查和 NSIS 实装检查都要求它与源目录 `src/product/skill/builtin` 的文件集合和字节一致（`scripts/office-skill-assets.mjs`）；文件缺失不阻止应用启动。整包体积不设上限，也不记录基线：打包成功日志输出最终安装器的体积与 SHA-256，不与任何历史版本比较。应用自身代码的合理增长可以接受，主包不携带解释器、文档库和展开资源树才是边界，由 [`scripts/main-package-contents.mjs`](../scripts/main-package-contents.mjs) 的主包资源检查强制执行：命中即抛出，不接受任何体积数字替代，也不以单个 executable 或资源压缩量代替整包测量。已发布产物的权威体积在下载主机上，每个文件的 `content-length` 都可直接查询，仓库不维护副本。
 
-跨平台标签、CI 打包、正式产物上传和更新清单发布见[发布流程](release.md)。
+跨平台标签、CI 打包、正式产物上传、更新 feed 与浏览器清单的发布见[发布流程](release.md)。
 
 ## 签名边界
 
@@ -89,12 +93,8 @@ signed path 使用 `/sha1` 在默认的当前用户个人证书库中精确选�
 
 该入口只调用现有 Windows certificate provider，不安装、升级、登录或修改 SimplySign，不导入导出证书，也不改变 CSP/KSP、证书库或 PIN 设置。是否弹出 SimplySign 授权由现有 provider 和证书策略决定。
 
-打包入口开启 automatic-update-check，发布者通过下载清单交付新的 NSIS 包。见[发布流程](release.md)。
+打包入口构建的是正式版（`-Dartifact=release`），正式版本身就开启更新检查。已安装的 0.3.9 及以后版本经 SDK 更新 feed 取得更新 ZIP；下载清单只为 0.3.x 客户端交付新的 NSIS 包。见[发布流程](release.md)。
 
-## Office Skill 与私有依赖
+## Office Skill
 
-Office 能力与用户授权由[产品需求](requirements.md#53-task)拥有，准备与执行生命周期由 [Product Skill 合同](product-architecture.md#内置-office-skill)拥有。主包仅携带完整 Skill、固定准备/调用脚本及锁定输入，不携带解释器或第三方文档库，不运行组件 producer 或系统安装器。
-
-Windows x64 的既有发行、库锁和环境身份保持；Windows ARM64 采用独立的官方 `pythonarm64` NuGet 与 Node Windows ARM64 ZIP 输入，不能借 x64 仿真或 wheel 代替原生接受。两目标均保持 Python/Node 独立准备。所有发行包在解包或执行前必须完整匹配主包输入的摘要。Python requirements 按目标固定全部直接/传递依赖和 wheel 哈希，拒绝源码编译；Node 使用独立最小 package-lock 的完整性身份并禁用安装脚本。具体版本、来源、摘要和依赖集合由唯一机器输入拥有，不在本文镜像。各目标运行及安装产物验收独立记录于[验证规范](validation.md#office-skill-与私有环境验证)，输入存在不表示 ARM64 已通过执行验收。
-
-引导不得依赖尚未下载的解释器；使用公司策略允许且经过真实 AgentCore Shell 验证的既有系统能力，不绕过企业策略、不预建多套静默 fallback。已知发行包完整摘要通过后可使用成熟解包工具；这不降低用户附件 ZIP helper 的有界安全规则。镜像/代理/证书兼容必须实际验证，既有直接 URL 不被当作自动支持镜像，不输出认证配置或凭据。准备及调用不修改全局 PATH、文件关联或用户包管理器配置，不提权；每个环境由独立临时目录验证后原子发布，不能覆盖或修改正在使用的目录。
+Office 能力由[产品需求](requirements.md#53-task)拥有，Skill 的加载与失败边界由 [Product Skill 合同](product-architecture.md#内置-office-skill)拥有。安装包只带内置 office Skill 的一份 `SKILL.md`，不带解释器、文档库、脚本或旧 Skill 归档。创作用的 Python 是独立发布、按需下载的组件，见[发布流程](release.md#office-python-组件)。

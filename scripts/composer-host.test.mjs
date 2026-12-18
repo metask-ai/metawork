@@ -1,0 +1,563 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+
+import { JSDOM } from "jsdom";
+import { createElement } from "react";
+import { createServer } from "vite";
+
+import { productStateFixture } from "./test-support/product-view-fixture.mjs";
+
+// The Composer's commands as the whole App runs them (features/composer):
+// the shown Task's model choice and the refresh of the Composer's Skill
+// catalog, with the feedback each shows and the committed view each reads,
+// and a Run's input copied back into the draft. The AppConnection never
+// talks to a Host: the test raises its callbacks, so a snapshot, a new
+// generation and each wait for a committed view happen where the test says.
+// The commands are answered at the client's native bridge, by command name,
+// the same however the client sends them.
+
+const fixture = JSON.parse(
+  readFileSync(
+    "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+    "utf8",
+  ),
+);
+const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+  pretendToBeVisual: true,
+  url: "http://localhost/",
+});
+dom.window.PointerEvent ??= dom.window.MouseEvent;
+Object.assign(
+  globalThis,
+  Object.fromEntries(
+    [
+      "window",
+      "document",
+      "Node",
+      "NodeFilter",
+      "DocumentFragment",
+      "Element",
+      "HTMLElement",
+      "HTMLButtonElement",
+      "HTMLInputElement",
+      "HTMLTextAreaElement",
+      "MutationObserver",
+      "CustomEvent",
+      "PointerEvent",
+    ].map((key) => [key, key === "window" ? dom.window : dom.window[key]]),
+  ),
+);
+Object.assign(globalThis, {
+  getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+  requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+  cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+  ResizeObserver: class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  },
+});
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: dom.window.navigator,
+});
+window.matchMedia = (media) => ({
+  media,
+  matches: false,
+  addEventListener() {},
+  removeEventListener() {},
+});
+for (const method of [
+  "setPointerCapture",
+  "releasePointerCapture",
+  "scrollIntoView",
+])
+  HTMLElement.prototype[method] ??= () => {};
+HTMLElement.prototype.hasPointerCapture ??= () => false;
+HTMLButtonElement.prototype.getBoundingClientRect = () => ({
+  x: 16,
+  y: 16,
+  width: 320,
+  height: 44,
+  top: 16,
+  right: 336,
+  bottom: 60,
+  left: 16,
+  toJSON() {
+    return this;
+  },
+});
+globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
+
+const { act, cleanup, fireEvent, render, screen, waitFor } =
+  await import("./renderer-testing-library.mjs");
+const { default: userEvent } = await import("@testing-library/user-event");
+const vite = await createServer({
+  root: join(process.cwd(), "frontend"),
+  appType: "custom",
+  logLevel: "silent",
+  server: { middlewareMode: true },
+});
+const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
+const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+const { AppConnection } = await vite.ssrLoadModule(
+  "/src/services/connection.ts",
+);
+const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+
+test.beforeEach(() => {
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+});
+test.afterEach(() => cleanup());
+test.after(async () => {
+  await vite.close();
+  dom.window.close();
+});
+
+const t = (id, values) => translate("en-US", id, values);
+const command = {
+  selectModel: "metawork.tasks.selectModel",
+  refreshWorkspaceCatalog: "metawork.workspaces.refreshSkillCatalog",
+  archive: "metawork.tasks.archive",
+  stop: "metawork.tasks.stop",
+};
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+/**
+ * Asserts presence by comparing, never by handing a jsdom element to
+ * assert: a failed assert on one inspects the whole document and React's
+ * fibers, which runs to gigabytes in a second.
+ */
+function assertNotShown(element, what) {
+  assert.ok(element === null, `${what} is still shown`);
+}
+
+/** How many feedback notices with `title` the page shows. */
+function notices(title) {
+  return [...document.querySelectorAll(".feedback-notice")].filter((notice) =>
+    notice.textContent.includes(title),
+  ).length;
+}
+
+/** A finished Run of the fixture's, so its Task can be compacted or edited. */
+function finishedRun(overrides = {}) {
+  const run = structuredClone(fixture.tasks[0].runs[0]);
+  return Object.assign(run, {
+    phase: "completed",
+    activity: null,
+    terminal: {
+      outcome: "completed",
+      cause: null,
+      diagnosticDisposition: "absent",
+      recordingIncomplete: false,
+      feedback: {
+        guidance: "none",
+        reason: null,
+        offerInputPreparation: false,
+      },
+      environmentFault: null,
+      modelError: null,
+    },
+    ...overrides,
+  });
+}
+
+/**
+ * The whole App over an AppConnection the test drives, in generation "1",
+ * with Task 3 (Run task) open in the workbench. `refreshes` holds each wait
+ * for a committed view, which the test ends; `sent` records the Task
+ * commands the bridge was given, each answered by a deferred the test
+ * settles. `setup` changes Task 3, and the snapshot, first.
+ */
+async function renderApp(ctx, { setup = () => {} } = {}) {
+  const connections = [];
+  ctx.mock.method(AppConnection.prototype, "start", function () {
+    connections.push(this);
+    return Promise.resolve();
+  });
+  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
+  const refreshes = [];
+  ctx.mock.method(AppConnection.prototype, "refresh", () => {
+    const gate = deferred();
+    refreshes.push(gate);
+    return gate.promise;
+  });
+  for (const [name, fn] of Object.entries({
+    available: () => true,
+    onShortcut: () => () => {},
+    onHostSignal: () => () => {},
+    onTaskOpen: () => () => {},
+    onFileDrop: () => () => {},
+  }))
+    ctx.mock.method(BridgeClient.prototype, name, fn);
+  const sent = [];
+  const answers = [];
+  // Waits for commands to reach the bridge: each is woken as they arrive.
+  const arrivals = [];
+  const bridge = {
+    invoke(name, payload) {
+      if (!Object.values(command).includes(name))
+        return Promise.reject(new Error("Native Host bridge is unavailable"));
+      sent.push([name, payload]);
+      const answer = deferred();
+      answers.push([name, answer]);
+      for (const arrival of [...arrivals])
+        if (arrival.reached()) {
+          arrivals.splice(arrivals.indexOf(arrival), 1);
+          arrival.resolve();
+        }
+      return answer.promise;
+    },
+    on: () => () => {},
+  };
+  ctx.mock.method(BridgeClient.prototype, "bridge", () => bridge);
+
+  const snapshot = structuredClone(fixture);
+  const task = snapshot.tasks[0];
+  Object.assign(task, {
+    title: "Run task",
+    currentRunId: "0",
+    currentRunPhase: null,
+    activeOperation: null,
+    inputReady: true,
+    runs: [],
+  });
+  snapshot.workspaces[0].signals.running = 0;
+  setup(task, snapshot);
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale() {}, t } },
+      createElement(App),
+    ),
+  );
+  await waitFor(() => assert.equal(connections.length, 1));
+  const connection = () => connections.at(-1);
+  const raise = (name, ...values) =>
+    act(() => connection().callbacks[name](...values));
+  const view = () => productStateFixture(snapshot, connection().scope);
+  let generation = "1";
+  const publish = () => {
+    snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+    return raise("onSnapshot", view(), generation);
+  };
+  const connect = async (next) => {
+    generation = next;
+    await raise("onGeneration", next);
+    await raise("onSecurityInvalidated", "1", next);
+    await publish();
+    await raise("onReady", true);
+    await raise("onStatus", { kind: "connected", recovered: false });
+  };
+  await connect("1");
+  await waitFor(() =>
+    assert.ok(
+      document.querySelector('.task-list [data-task-id="3"]') !== null,
+      "Task 3 is listed",
+    ),
+  );
+  fireEvent.click(document.querySelector('.task-list [data-task-id="3"]'));
+  await publish();
+  await act(async () => {
+    for (const gate of refreshes) gate.resolve();
+  });
+  const named = (name) => sent.filter(([sentName]) => sentName === name);
+  const latest = (name) =>
+    answers.filter(([answered]) => answered === name).at(-1)[1];
+  return {
+    snapshot,
+    task,
+    refreshes,
+    publish,
+    connect,
+    named,
+    /** Resolves once the bridge has been given `count` commands of `name`. */
+    sent: (name, count = 1) =>
+      new Promise((resolve) => {
+        const reached = () => named(name).length >= count;
+        if (reached()) resolve();
+        else arrivals.push({ reached, resolve });
+      }),
+    /** The connection reports that the security epoch is now `epoch`. */
+    invalidateSecurity: (epoch) =>
+      raise("onSecurityInvalidated", epoch, generation),
+    /** The view scope the App last gave the connection. */
+    scope: () => connection().scope,
+    /** Settles the answer to the latest command of `name` with `value`. */
+    answer: (name, value) =>
+      act(async () => {
+        latest(name).resolve(value);
+        await settled();
+      }),
+    /** Fails the answer to the latest command of `name` with `error`. */
+    fail: (name, error) =>
+      act(async () => {
+        latest(name).reject(error);
+        await settled();
+      }),
+    /** Ends every wait for a committed view asked for so far. */
+    viewsRead: () =>
+      act(async () => {
+        for (const gate of refreshes) gate.resolve();
+        await settled();
+      }),
+  };
+}
+
+/**
+ * Waits until `ready()` holds. The check is a plain boolean: a failed assert
+ * on a jsdom element inspects the whole document.
+ */
+async function until(ready, what) {
+  await waitFor(() => {
+    if (!ready()) throw new Error(`still waiting: ${what}`);
+  });
+}
+
+/** A few turns of the event loop, for an answer's continuation to run. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+/** The Composer's text box; the edit of a sent message has its own. */
+const composerInput = () =>
+  [...document.querySelectorAll(".ai-composer textarea")].find(
+    (element) => !element.closest(".run-input-edit"),
+  );
+
+async function compact() {
+  fireEvent.change(composerInput(), { target: { value: "/compact" } });
+  fireEvent.click(
+    await screen.findByRole("option", { name: /Compact context/ }),
+  );
+}
+
+/** Opens the edit of the Task's sent message and sends `text`. */
+async function edit(text) {
+  fireEvent.click(await screen.findByRole("button", { name: t("input.edit") }));
+  const editor = await screen.findByRole("textbox", { name: t("input.edit") });
+  fireEvent.change(editor, { target: { value: text } });
+  fireEvent.click(screen.getByRole("button", { name: t("run.submit") }));
+}
+
+/** Opens the shown Task's model menu and chooses `name`. */
+async function chooseModel(name) {
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await user.click(await screen.findByRole("option", { name, exact: true }));
+}
+
+/** A second model of the first provider, which an open Task may switch to. */
+function secondModel(task, snapshot) {
+  const provider = snapshot.models.providers[0];
+  provider.models.push({
+    ...provider.models[0],
+    id: "second-model",
+    displayName: "Second model",
+  });
+}
+
+const modelRefused = (reason) => ({
+  accepted: false,
+  taskId: "3",
+  selectionRevision: null,
+  reason,
+});
+
+test("a Task's model choice: a refusal reads the view before it says why; an accepted one reads the view after", async (ctx) => {
+  const app = await renderApp(ctx, { setup: secondModel });
+  await chooseModel("Second model");
+  await waitFor(() => assert.equal(app.named(command.selectModel).length, 1));
+  const [, payload] = app.named(command.selectModel)[0];
+  assert.equal(payload.taskId, "3");
+  await app.viewsRead();
+  const before = app.refreshes.length;
+  await app.answer(command.selectModel, modelRefused("task_busy"));
+  assert.equal(app.refreshes.length, before + 1);
+  assert.equal(notices(t("mutation.reason.task_busy")), 0);
+  await app.viewsRead();
+  assert.ok(notices(t("mutation.reason.task_busy")) > 0, "the refusal is told");
+  await chooseModel("Second model");
+  await waitFor(() => assert.equal(app.named(command.selectModel).length, 2));
+  await app.viewsRead();
+  const second = app.refreshes.length;
+  await app.answer(command.selectModel, {
+    accepted: true,
+    taskId: "3",
+    selectionRevision: "2",
+    reason: null,
+  });
+  assert.equal(app.refreshes.length, second + 1);
+});
+
+test("a model choice whose answer is lost reads the view, then says it is unconfirmed", async (ctx) => {
+  const app = await renderApp(ctx, { setup: secondModel });
+  await chooseModel("Second model");
+  await waitFor(() => assert.equal(app.named(command.selectModel).length, 1));
+  await app.viewsRead();
+  const before = app.refreshes.length;
+  await app.fail(command.selectModel, new Error("lost"));
+  assert.equal(app.refreshes.length, before + 1);
+  const unconfirmed = t("feedback.unconfirmed", {
+    operation: t("operation.execution"),
+  });
+  assert.equal(notices(unconfirmed), 0);
+  await app.viewsRead();
+  assert.ok(notices(unconfirmed) > 0, "the lost answer is told");
+});
+
+/** Opens the Composer's slash menu and asks it to refresh its Skills. */
+async function refreshSkills() {
+  fireEvent.change(composerInput(), { target: { value: "/" } });
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("slash.refresh") }),
+  );
+}
+
+test("the Composer's Skill catalog refresh goes once at a time; a refusal says why, a failure reads the view first", async (ctx) => {
+  const app = await renderApp(ctx);
+  await refreshSkills();
+  fireEvent.click(screen.getByRole("button", { name: t("slash.refresh") }));
+  await waitFor(() =>
+    assert.equal(app.named(command.refreshWorkspaceCatalog).length, 1),
+  );
+  const [, payload] = app.named(command.refreshWorkspaceCatalog)[0];
+  assert.equal(payload.workspaceId, app.task.workspaceId);
+  const before = app.refreshes.length;
+  await app.answer(command.refreshWorkspaceCatalog, {
+    accepted: false,
+    workspaceId: payload.workspaceId,
+    reason: "workspace_unavailable",
+  });
+  assert.equal(app.refreshes.length, before);
+  assert.ok(
+    notices(t("mutation.reason.workspace_unavailable")) > 0,
+    "the refusal is told",
+  );
+  await refreshSkills();
+  await waitFor(() =>
+    assert.equal(app.named(command.refreshWorkspaceCatalog).length, 2),
+  );
+  await app.fail(command.refreshWorkspaceCatalog, new Error("no refresh"));
+  assert.equal(app.refreshes.length, before + 1);
+  assert.equal(notices(t("slash.catalog_refresh_failed")), 0);
+  await app.viewsRead();
+  assert.ok(notices(t("slash.catalog_refresh_failed")) > 0, "failure told");
+  await refreshSkills();
+  await waitFor(() =>
+    assert.equal(app.named(command.refreshWorkspaceCatalog).length, 3),
+  );
+  await app.answer(command.refreshWorkspaceCatalog, {
+    accepted: true,
+    workspaceId: payload.workspaceId,
+    reason: null,
+  });
+  assert.equal(app.refreshes.length, before + 2);
+});
+
+/** Task 3 with a failed last Run that offers its input for a retry. */
+function failedRun(task) {
+  task.runs = [
+    finishedRun({
+      phase: "failed",
+      input: { kind: "text", text: "Try this again", redacted: false },
+      terminal: {
+        ...finishedRun().terminal,
+        outcome: "failed",
+        feedback: {
+          guidance: "prepare_retry",
+          reason: null,
+          offerInputPreparation: true,
+        },
+      },
+    }),
+  ];
+}
+
+test("a failed Run's input goes back into an empty draft; a draft with content stays as it is", async (ctx) => {
+  const app = await renderApp(ctx, { setup: failedRun });
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("run.prepare_retry") }),
+  );
+  await waitFor(() => assert.equal(composerInput().value, "Try this again"));
+  fireEvent.change(composerInput(), { target: { value: "My own words" } });
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("run.review_draft") }),
+  );
+  await settled();
+  assert.equal(composerInput().value, "My own words");
+  assert.equal(app.named(command.selectModel).length, 0);
+});
+
+/** Keeps the fixture's running Run on Task 3. */
+function runningRun(task) {
+  const running = fixture.tasks[0];
+  Object.assign(task, {
+    currentRunId: running.currentRunId,
+    currentRunPhase: running.currentRunPhase,
+    activeOperation: running.activeOperation,
+    inputReady: running.inputReady,
+    runs: structuredClone(running.runs),
+  });
+}
+
+// The stop is the submission's (features/composer); the Composer shows what
+// it says.
+
+test("a stop the Host fails is told over the Composer, then reads the view", async (ctx) => {
+  const app = await renderApp(ctx, { setup: runningRun });
+  const stop = () => screen.getByRole("button", { name: t("task.stop") });
+  await waitFor(() => assert.equal(stop().disabled, false));
+  fireEvent.click(stop());
+  await waitFor(() => assert.equal(app.named(command.stop).length, 1));
+  assert.equal(screen.queryByText(t("run.stop_failed")), null);
+  await app.fail(command.stop, new Error("refused"));
+  await screen.findByText(t("run.stop_failed"));
+  // The stop reads the view; it can be asked again once that is in.
+  assert.equal(stop().disabled, true);
+  await app.viewsRead();
+  await waitFor(() => assert.equal(stop().disabled, false));
+});
+
+test("a failed stop's diagnostic is in the Task's information until the security epoch changes", async (ctx) => {
+  const app = await renderApp(ctx, { setup: runningRun });
+  const stop = () => screen.getByRole("button", { name: t("task.stop") });
+  await until(() => !stop().disabled, "Stop can be pressed");
+  fireEvent.click(stop());
+  await app.sent(command.stop);
+  await app.fail(command.stop, new Error("stop-wire-diagnostic"));
+  await screen.findByText(t("run.stop_failed"));
+  // Opens the Task's information, unless it is open.
+  const information = async () => {
+    if (screen.queryByText(t("task.selected_provider")) === null)
+      fireEvent.click(
+        screen.getByRole("button", { name: t("task.information") }),
+      );
+    await screen.findByText(t("task.selected_provider"));
+  };
+  await information();
+  fireEvent.click(await screen.findByText(t("task.operation_diagnostics")));
+  await screen.findByText("stop-wire-diagnostic");
+  // A new security epoch withdraws what the old one's diagnostics said.
+  app.snapshot.securityEpoch = "2";
+  await app.invalidateSecurity("2");
+  await app.publish();
+  await information();
+  assert.ok(
+    screen.queryByText(t("task.operation_diagnostics")) === null,
+    "the stop's diagnostic is still offered",
+  );
+  // The stop's notice stays: only the diagnostic belonged to the old epoch.
+  assert.ok(screen.queryByText(t("run.stop_failed")) !== null);
+});

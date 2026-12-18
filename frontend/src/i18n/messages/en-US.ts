@@ -3,6 +3,13 @@ export const enUS = {
   "model_picker.back": "Back to models",
   "model_picker.unknown": "Not provided",
   "model_picker.details": "Model details",
+  "model_picker.current_load": "Current load",
+  "model_picker.load.idle": "Idle",
+  "model_picker.load.normal": "Normal",
+  "model_picker.load.busy": "Busy",
+  "model_picker.load.queued": "Queued",
+  "model_picker.score": "AA score",
+  "model_picker.multiplier": "Usage multiplier",
   "model_picker.inputs": "Capabilities",
   "model_picker.text": "Text",
   "model_picker.image": "Images",
@@ -15,6 +22,28 @@ export const enUS = {
   "model_picker.effort.medium": "Medium",
   "model_picker.effort.high": "High",
   "model_picker.effort.xhigh": "Extra high",
+  "quick_model.configure": "Configure custom models",
+  "quick_model.manage": "Manage",
+  "quick_model.add": "Add a custom model",
+  "quick_model.provider": "Provider",
+  "quick_model.endpoint": "API URL",
+  "quick_model.key_placeholder": "Enter your API key",
+  "quick_model.show_key": "Show API key",
+  "quick_model.hide_key": "Hide API key",
+  "quick_model.model_choice": "Select or enter a model ID",
+  "quick_model.suggestions": "Show available model IDs",
+  "quick_model.model_entry": "Enter the model ID",
+  "quick_model.long_key":
+    "The API key exceeds the 4096-byte limit. Re-enter the key.",
+  "quick_model.long_id": "Model IDs can be up to 256 bytes.",
+  "quick_model.submit": "Test and save",
+  "quick_model.retry": "Test again",
+  "quick_model.review":
+    "Couldn't verify this configuration. Check it in Models before trying again.",
+  "quick_model.failed":
+    "Model saved. The connection test didn't pass. Try again or edit the model in settings.",
+  "quick_model.rejected":
+    "Couldn't save this model. Check the settings and re-enter your API key.",
   "model_picker.effort.max": "Max",
   "model_picker.effort_unavailable":
     "This reasoning effort can't be set right now.",
@@ -105,6 +134,11 @@ export const enUS = {
     "This response reached the model's output limit.",
   "run.model_error.category.unknown":
     "The model service could not complete this request.",
+  "run.recharge_prompt.title": "Insufficient U credit balance",
+  "run.recharge_prompt.description":
+    "Your balance is insufficient to continue this task. After topping up, return to this conversation to retry.",
+  "run.recharge_prompt.later": "Not now",
+  "run.recharge_prompt.open": "Top up",
   "run.model_error.reason.metask_insufficient_balance":
     "Your Metask balance and plan quota are insufficient.",
   "run.model_error.reason.metask_account_suspended":
@@ -135,54 +169,6 @@ export const enUS = {
   "run.provider_failure.partial_title": "The response is incomplete",
   "run.model_error.open_account": "Open account settings",
   "run.model_error.open_models": "Open model settings",
-  "run.model_error.supplemental":
-    "The following model error also occurred. The main reason this request ended is shown above.",
-  "run.model_error.message_hidden":
-    "The model error message was removed for privacy.",
-  "run.model_error.upstream_truncated":
-    "The model service detail was truncated upstream.",
-  "run.model_error.host_redacted":
-    "MetaWork removed sensitive content from this detail.",
-  "run.model_error.host_truncated":
-    "MetaWork shows only part of this detail because it is too long.",
-  "run.model_error.diagnostic_withheld":
-    "Additional technical details are stored on this device and cannot be shown here.",
-  "run.diagnostics.finished": "Finished at",
-  "run.diagnostics.unrecorded": "Not recorded",
-  "run.diagnostics.message": "Service message",
-  "run.diagnostics.http": "HTTP status",
-  "run.diagnostics.note": "Note",
-  "run.diagnostics.line": "{label}: {value}",
-  "run.diagnostics.copy": "Copy diagnostics",
-  "run.diagnostics.technical": "Technical details",
-  "run.model_error.kind.authentication": "Authentication",
-  "run.model_error.kind.permission": "Permission",
-  "run.model_error.kind.payment_required": "Payment",
-  "run.model_error.kind.not_found": "Not found",
-  "run.model_error.kind.invalid_request": "Invalid request",
-  "run.model_error.kind.context_window": "Context limit",
-  "run.model_error.kind.rate_limited": "Rate limit",
-  "run.model_error.kind.overloaded": "Busy",
-  "run.model_error.kind.server_error": "Server error",
-  "run.model_error.kind.timeout": "Timeout",
-  "run.model_error.kind.connection": "Connection",
-  "run.model_error.kind.stream_interrupted": "Stream interrupted",
-  "run.model_error.kind.output_limit": "Output limit",
-  "run.model_error.kind.unknown": "Unknown",
-  "run.model_error.category_label": "Error category",
-  "run.model_error.code": "Service error code",
-  "run.model_error.type": "Service error type",
-  "run.model_error.requestId": "Service request ID",
-  "run.model_error.attempts": "Attempts for this request",
-  "run.model_error.retry_label": "Trying the request again",
-  "run.model_error.retry.retryable":
-    "Another request may work. This does not mean earlier tool actions can safely be repeated.",
-  "run.model_error.retry.not_retryable":
-    "Sending the same request unchanged is unlikely to help.",
-  "run.model_error.retry.unknown":
-    "It is unknown whether resending this request would help.",
-  "run.model_error.retry_after": "Suggested retry delay",
-  "run.model_error.empty": "(empty)",
   "archive.success": "Task archived. Find it in Settings → Archived tasks.",
   "archive.undo": "Undo",
 
@@ -255,6 +241,8 @@ export const enUS = {
   "app.toggle_navigation": "Toggle navigation drawer",
   "app.navigation": "Primary navigation",
   "app.workbench": "Workbench",
+  "navigation.workbench_waiting":
+    "Workbench, {count} waiting for your approval",
   "app.workbench_tools": "Workbench tools",
   "inbox.title": "Messages",
   "inbox.toggle_conversations": "Toggle conversation list",
@@ -437,6 +425,7 @@ export const enUS = {
   "about.current_version": "Current version",
   "about.visit_website": "Visit website",
   "about.contact_us": "Contact us",
+  "about.browser_failed": "Couldn’t open your browser. Try again later.",
   "about.about_us": "About us",
   "report.entry": "Send feedback",
   "report.report_problem": "Report a problem",
@@ -444,30 +433,45 @@ export const enUS = {
   "report.title.suggestion": "Send feedback",
   "report.title.error": "Report an error",
   "report.title.bug": "Report a problem",
+  "report.connection_privacy_note":
+    "The report includes your MetaWork version, system details and logs. Standard logs exclude conversations, file paths and keys.",
   "report.privacy_note":
-    "The report includes the MetaWork version, system details and MetaWork's logs. The logs contain no conversation, file paths or keys. Your conversation is only sent if you attach it below.",
+    "Metask will receive the app version, system details and logs. Standard logs exclude conversations, file paths and keys.",
   "report.detail_logs_note":
     "The logs include detailed diagnostics, which may contain file paths and text returned by outside services.",
   "report.description_label": "Description",
   "report.description_placeholder":
-    "What happened, or what would you like to see?",
+    "What happened, or what would you like to see? (required)",
   "report.description_optional": "Anything to add (optional)",
-  "report.attach_session": "Attach the conversation of “{title}”",
+  "report.attach_session":
+    "Attach the full conversation for “{title}”, including tool inputs and outputs",
   "report.preparing": "Preparing…",
-  "report.preview": "Preview",
+  "report.preview_report": "Preview",
+  "report.preview_title": "Report preview",
+  "report.preview_model": "Model used: {model}",
   "report.send": "Send",
+  "report.send_report": "Send report",
   "report.sending": "Sending…",
-  "report.preview_description":
-    "These files will be uploaded to support.metask-ai.com. The conversation is the one shown in MetaWork, with the account and model credentials MetaWork stores hidden. Other keys in file contents or command output can't be recognized, so check it before you send it. The raw session checkpoint is not sent.",
+  "report.preview_recent":
+    "Showing the last {shown} of {total} turns. The full conversation will be sent.",
+  "report.preview_single":
+    "Showing turn {turn} of {total}. The full conversation will be sent.",
+  "report.preview_range":
+    "Showing turns {range} of {total}. The full conversation will be sent.",
   "report.preview_truncated":
-    "The preview shows the first {shown} of {total} characters. The full conversation is uploaded.",
+    "Showing the first {shown} characters of turn {turn} of {total}. The full conversation will be sent.",
+  "report.preview_more": "Show more",
+  "report.user": "You",
+  "report.assistant": "Assistant",
+  "report.tool_input": "{name} · Tool input",
+  "report.tool_output": "{name} · Tool output",
+  "report.tool_error": "{name} · Tool error",
+  "report.preview_page":
+    "Page {page} of {pages}. The full conversation will be sent.",
+  "report.preview_previous_page": "Previous page",
+  "report.preview_next_page": "Next page",
   "report.preview_transcript": "Show conversation",
   "report.back": "Back",
-  "report.upload_session": "Upload",
-  "report.confirm_title": "Upload this conversation?",
-  "report.confirm_description":
-    "The conversation, including tool input and output, will be sent to Metask to investigate this report.",
-  "report.confirm_upload": "Upload",
   "report.retry": "Try again",
   "report.copy_id": "Copy report number",
   "report.export_zip": "Save as zip",
@@ -497,88 +501,98 @@ export const enUS = {
     "MetaWork and AgentCore versions, build type, operating system, and processor architecture.",
   "report.automatic_errors_excluded":
     "Diagnostic reports do not include the original error message, conversation content, logs, or account details.",
-  "report.attach_recent_session": "Attach a Task's conversation",
+  "report.attach_recent_session":
+    "Attach a Task’s full conversation, including tool inputs and outputs",
   "report.no_session": "Don't attach",
   "report.session_task": "Task {id}",
   "about.developer": "Developer",
   "about.developer_name": "Metask",
   "about.version": "Version",
-  "updates.section": "Version updates",
-  "updates.badge": "Update",
-  "updates.available": "Update available",
-  "updates.open": "View new version {version}",
-  "updates.new_version": "Version {version} is available",
+  "updates.section": "Updates",
+  "updates.badge": "New version",
+  "updates.open": "View the update",
+  "updates.updated_to": "Updated to v{version}",
   "updates.check": "Check for updates",
-  "updates.retry": "Retry check",
+  "updates.website": "Download from the website",
   "updates.checking": "Checking for updates…",
-  "updates.check_hint": "Check whether a new version is available.",
-  "updates.latest": "You’re up to date.",
-  "updates.check_failed": "Couldn’t check for updates. Try again later.",
-  "updates.last_known":
-    "This check failed. This is the last confirmed version.",
-  "updates.download": "Download in browser",
-  "updates.cancel_download": "Cancel download",
-  "updates.preparing": "Checking the download link…",
-  "updates.browser_opened": "Sent to your browser. Check the download there.",
-  "updates.package_missing":
-    "The update package for this platform is not available yet. Visit the website.",
-  "updates.link_invalid":
-    "The download link is unavailable. Download from the website.",
-  "updates.version_changed":
-    "The version information changed. Check for updates again.",
-  "updates.download_unavailable":
-    "The download link is temporarily unavailable. Retry or visit the website.",
-  "updates.browser_failed": "Couldn’t open your browser. Try again later.",
-  "updates.action_unavailable":
-    "This action is unavailable. Check the current status before retrying.",
-  "updates.command_unknown":
-    "The outcome couldn’t be confirmed. Check the current status or your browser before retrying.",
-  "updates.website": "Download website",
-  "updates.install": "Download and install",
+  "updates.latest": "You're up to date",
+  "updates.latest_detail": "MetaWork v{version} is the latest version.",
+  "updates.available": "New version v{version} is available",
+  "updates.current_version": "You have v{version}.",
+  "updates.available_protected":
+    "Installing it requires this Mac's administrator password.",
+  "updates.download": "Download update",
+  "updates.update": "Update",
+  "updates.downloading": "Downloading v{version}",
+  "updates.progress_label": "Download progress",
+  "updates.percent": "{percent}%",
+  "updates.cancel": "Cancel",
+  "updates.ready": "v{version} is ready to install",
+  "updates.ready_windows":
+    "Restart now to use the new version. If you don't, MetaWork switches to it the next time you open it.",
+  "updates.ready_macos":
+    "Restart now to use the new version. If you don't, it is installed when you quit MetaWork.",
+  "updates.ready_protected":
+    "To install it, restart and enter this Mac's administrator password.",
+  "updates.ready_protected_detail":
+    "If you don't install it now, it has to be downloaded again the next time you open MetaWork.",
   "updates.restart_to_install": "Restart to update",
-  "updates.installing_download":
-    "Downloading the new version in the background…",
-  "updates.install_unavailable":
-    "In-app updates are unavailable here. Download the latest version in your browser.",
-  "updates.install_ready":
-    "The new version is downloaded and verified. Restart now to update, which interrupts running tasks, or install on your next normal quit.",
-  "updates.install_launching": "Restarting to finish the update…",
-  "updates.install_download_failed":
-    "The new version could not be downloaded. Try again or download it from the website.",
-  "updates.install_verification_failed":
-    "The downloaded installer failed verification and was discarded. Try again or download it from the website.",
-  "updates.install_storage_failed":
-    "The installer could not be saved. Check the free disk space and try again.",
-  "updates.install_launch_failed":
-    "The installer could not be started. Try again or download it from the website.",
-  "updates.diagnostics": "Check details",
-  "updates.diagnostic_line":
+  "updates.restart_and_install": "Restart and install",
+  "updates.authorizing": "Waiting for administrator approval…",
+  "updates.error_network":
+    "Can't reach the update server. Check your network and try again.",
+  "updates.error_feed":
+    "The update information didn't pass verification, so the update was stopped. Try again later, or download the new version from the website.",
+  "updates.error_archive":
+    "The downloaded update didn't pass verification and was discarded. Try again, or download it from the website.",
+  "updates.error_disk":
+    "Couldn't save the update. Check your disk space and try again.",
+  "updates.check_failed": "Couldn't check for updates",
+  "updates.download_failed": "Couldn't download the update",
+  "updates.retry": "Try again",
+  "updates.cannot_update": "Can't update automatically",
+  "updates.read_only":
+    "MetaWork can't update itself where it is now. Drag it to the Applications folder and open it again, or download the new version from the website.",
+  "updates.not_installed":
+    "This copy of MetaWork wasn't installed with the installer, so it can't update itself. Download the installer from the website.",
+  "updates.command_failed": "That step didn't complete. Try again later.",
+  "updates.restart_failed":
+    "Couldn't restart to finish the update. Try again later.",
+  "updates.restart_confirm_title": "Restart now to finish the update?",
+  "updates.restart_confirm_body.one":
+    "{count} task is running. Restarting will interrupt it.",
+  "updates.restart_confirm_body.other":
+    "{count} tasks are running. Restarting will interrupt them.",
+  "updates.restart_confirm": "Restart",
+  "updates.later": "Later",
+  "updates.ok": "OK",
+  "request.diagnostic_line":
     "Stage: {phase} · Reason: {cause} · Took: {elapsed}",
-  "updates.phase.admission": "starting the request",
-  "updates.phase.resolve": "finding the server",
-  "updates.phase.connect": "connecting",
-  "updates.phase.tls": "negotiating TLS",
-  "updates.phase.send": "sending the request",
-  "updates.phase.head": "waiting for a reply",
-  "updates.phase.body": "reading the reply",
-  "updates.phase.complete": "finishing",
-  "updates.cause.invalid_request":
+  "request.phase.admission": "starting the request",
+  "request.phase.resolve": "finding the server",
+  "request.phase.connect": "connecting",
+  "request.phase.tls": "negotiating TLS",
+  "request.phase.send": "sending the request",
+  "request.phase.head": "waiting for a reply",
+  "request.phase.body": "reading the reply",
+  "request.phase.complete": "finishing",
+  "request.cause.invalid_request":
     "the request was rejected before it was sent",
-  "updates.cause.dns_failed": "the server address could not be found",
-  "updates.cause.connect_failed": "the connection could not be opened",
-  "updates.cause.tls_failed": "the secure connection failed",
-  "updates.cause.write_failed": "the request could not be sent",
-  "updates.cause.read_failed": "the reply could not be read",
-  "updates.cause.invalid_response": "the reply was not usable",
-  "updates.cause.response_too_large": "the reply was too large",
-  "updates.cause.out_of_memory": "there was not enough memory",
-  "updates.cause.resource_limit": "too many requests were already running",
-  "updates.cause.cancelled": "the check was stopped",
-  "updates.cause.deadline_exceeded": "the time limit ran out",
-  "updates.elapsed.under_1s": "under a second",
-  "updates.elapsed.under_5s": "a few seconds",
-  "updates.elapsed.under_15s": "over five seconds",
-  "updates.elapsed.over_15s": "over fifteen seconds",
+  "request.cause.dns_failed": "the server address could not be found",
+  "request.cause.connect_failed": "the connection could not be opened",
+  "request.cause.tls_failed": "the secure connection failed",
+  "request.cause.write_failed": "the request could not be sent",
+  "request.cause.read_failed": "the reply could not be read",
+  "request.cause.invalid_response": "the reply was not usable",
+  "request.cause.response_too_large": "the reply was too large",
+  "request.cause.out_of_memory": "there was not enough memory",
+  "request.cause.resource_limit": "too many requests were already running",
+  "request.cause.cancelled": "the request was stopped",
+  "request.cause.deadline_exceeded": "the time limit ran out",
+  "request.elapsed.under_1s": "under a second",
+  "request.elapsed.under_5s": "a few seconds",
+  "request.elapsed.under_15s": "over five seconds",
+  "request.elapsed.over_15s": "over fifteen seconds",
   "connection.connecting": "Connecting…",
   "connection.connected": "Connected.",
   "connection.recovered": "Connection restored.",
@@ -733,6 +747,9 @@ export const enUS = {
   "task.item": "Task {id}",
   "task.new": "New task",
   "task.open": "Open a task",
+  "task.load_failed":
+    "This task couldn’t load. Try again or open another task.",
+  "task.retry_load": "Reload task",
   "plugins.title": "Plugins",
   "plugins.subtitle": "Manage skills and connectors to extend your tasks.",
   "plugins.sections": "Plugin types",
@@ -889,9 +906,6 @@ export const enUS = {
   "mcp.add.sensitive_endpoint_replace":
     "Enter the full address to replace the saved address.",
   "mcp.install.phase.preparing": "Preparing configuration…",
-  "mcp.install.phase.needs_authorization":
-    "Confirm this installation in the system confirmation window.",
-  "mcp.install.phase.acquiring_credentials": "Obtaining credentials securely…",
   "mcp.install.phase.needs_credentials": "Enter the required credential below.",
   "mcp.install.phase.needs_oauth":
     "Complete sign-in in the authorization window.",
@@ -906,10 +920,6 @@ export const enUS = {
     "Stopping installation. Further stages are blocked.",
   "mcp.install.failure.invalid_request":
     "The installation instructions could not be applied.",
-  "mcp.install.failure.credential_request_failed":
-    "Credential retrieval failed. Check the installation source before retrying.",
-  "mcp.install.failure.credential_request_interrupted":
-    "Credential retrieval was interrupted. Retry this installation explicitly.",
   "mcp.install.failure.configuration_changed":
     "The configuration changed during installation.",
   "mcp.install.failure.authorization_failed":
@@ -921,12 +931,48 @@ export const enUS = {
   "mcp.install.failure.timeout": "Installation exceeded its time budget.",
   "mcp.install.credential": "Credential: {slot}",
   "mcp.install.title": "Connector setup",
+  "office.request.title": "Office component",
+  "office.request.phase.cancelled_download": "The download was cancelled.",
+  "office.request.phase.cancelled_install": "The installation was cancelled.",
+  "office.request.progress": "{received} of {download}",
+  "office.request.progress_label": "Download progress",
+  "office.request.cancel_download": "Cancel download",
+  "office.request.cancel_install": "Cancel installation",
+  "office.request.refused":
+    "That did not go through. The card shows what is true now.",
+  "office.request.phase.not_installed":
+    "Working with Office files needs the Office component ({version}, Python {python}): a {download} download, {installed} once installed.",
+  "office.request.phase.downloading": "Downloading…",
+  "office.request.phase.verifying": "Verifying…",
+  "office.request.phase.installing": "Installing…",
+  "office.request.phase.ready": "The Office component is ready.",
+  "office.request.phase.failed": "The Office component could not be installed.",
+  "office.request.phase.repair_required":
+    "The Office component is damaged and needs repair.",
+  "office.request.reason.network": "The network could not be reached.",
+  "office.request.reason.checksum": "A downloaded file did not match.",
+  "office.request.reason.archive": "A downloaded file is damaged.",
+  "office.request.reason.no_space": "There is not enough disk space.",
+  "office.request.reason.storage": "The files could not be written.",
+  "office.request.reason.imports": "The installed component did not start.",
+  "office.request.reason.blocked": "The system blocked the component.",
+  "office.request.reason.timeout": "A step took too long.",
+  "office.request.install": "Download",
+  "office.request.retry": "Retry",
+  "office.request.repair": "Repair",
+  "office.request.decline": "Don't download now",
+  "office.request.continue": "Continue",
+  "office.request.continue_text":
+    "I approved the Office component download. Continue the Office task.",
+  "office.request.action_failed": "The action could not be completed.",
   "mcp.install.submit": "Save credential",
   "mcp.install.cancel": "Cancel installation",
   "mcp.install.action_failed":
     "The action could not be confirmed. Check the current status and retry.",
   "mcp.install.rejected":
     "Could not create the connector. Open Connectors to check its status.",
+  "mcp.install.remove_not_done":
+    "The connector was not removed. Open Connectors to check its status.",
   "mcp.add.endpoint": "MCP server address",
   "mcp.add.endpoint_help":
     "Use an HTTP or HTTPS address. User info and fragments are not accepted.",
@@ -961,8 +1007,38 @@ export const enUS = {
   "mcp.next.credentials.body":
     "Add the required credential to connect and load available tools.",
   "mcp.next.configure_credentials": "Set credentials",
-  "mcp.next.apply_failed.body":
+  "mcp.diagnostic.runtime_outcome_unknown":
+    "It's unknown whether the latest configuration was applied.",
+  "mcp.diagnostic.authorization_recovery_pending":
+    "Sign-in is being restored. The connection will retry automatically.",
+  "mcp.diagnostic.connection_capacity_full": "MCP connections are at capacity.",
+  "mcp.diagnostic.process_handshake_incomplete":
+    "The process started but did not complete the MCP handshake. Check its arguments and dependencies.",
+  "mcp.diagnostic.executable_missing":
+    "The executable was not found. Check the command, installation and search path.",
+  "mcp.diagnostic.executable_access_denied":
+    "Permission to start the executable was denied. Check file and directory access.",
+  "mcp.diagnostic.executable_invalid":
+    "The executable isn't valid for this platform. Check the selected program.",
+  "mcp.diagnostic.process_spawn_failed":
+    "The process could not be started. Check the program and working directory.",
+  "mcp.diagnostic.host_resources_unavailable":
+    "The system doesn't have the resources to start the process. Free some resources and retry the connection.",
+  "mcp.diagnostic.process_stdio_closed":
+    "The process started, then its standard input and output closed. Check its arguments and dependencies.",
+  "mcp.diagnostic.refresh_not_scheduled":
+    "Automatic refresh couldn't be scheduled.",
+  "mcp.diagnostic.refresh_paused":
+    "Tool catalog refresh paused after repeated failures.",
+  "mcp.diagnostic.catalog_expired": "The tool catalog has expired.",
+  "mcp.diagnostic.configuration_not_applied":
     "The settings are saved. The server has not loaded.",
+  "mcp.diagnostic.catalog_unavailable": "The tool catalog is unavailable.",
+  "mcp.diagnostic.catalog_not_observed": "No current tool catalog yet.",
+  "mcp.diagnostic.credential_unavailable": "The credential is unavailable.",
+  "mcp.diagnostic.server_unavailable": "The server is unavailable.",
+  "mcp.diagnostic.configuration_or_catalog_invalid":
+    "The configuration or tool catalog is invalid.",
   "mcp.next.retry_connection.body":
     "Retry the saved connection to update tools and task access.",
   "mcp.next.retry_connection.action": "Retry connection",
@@ -1236,7 +1312,6 @@ export const enUS = {
   "task.phase.queued": "Queued",
   "task.phase.running": "Working",
   "task.phase.waiting_ui": "Needs attention",
-  "task.phase.reviewing": "Automatic review",
   "task.phase.stopping": "Stopping",
   "task.phase.completed": "Completed",
   "task.phase.stopped": "Stopped",
@@ -1262,7 +1337,7 @@ export const enUS = {
     "Attempt {attempt} of {max} · retrying in {delay} ms",
   "run.activity.retry_detail_now": "Attempt {attempt} of {max} · retrying now",
   "task.signal.running": "Working",
-  "task.signal.attention": "Attention",
+  "task.signal.attention": "Needs approval",
   "task.signal.failed": "Failed",
   "task.signal.interrupted": "Interrupted",
   "task.signal.completed": "New completion",
@@ -1576,6 +1651,11 @@ export const enUS = {
   "process.skill.failed": "Skill failed",
   "process.skill.count": "{n} skill calls",
   "process.skill.one": "{n} skill call",
+  "process.manage_mcp.running": "Managing MCP server",
+  "process.manage_mcp.completed": "Managed MCP server",
+  "process.manage_mcp.failed": "MCP server management failed",
+  "process.manage_mcp.count": "{n} MCP management calls",
+  "process.manage_mcp.one": "{n} MCP management call",
   "process.mcp.running": "Calling",
   "process.mcp.completed": "Called",
   "process.mcp.failed": "Call failed",
@@ -1611,11 +1691,8 @@ export const enUS = {
     "No response was generated. You can try again later.",
   "run.provider_failure.partial_impact":
     "The response stopped before it was complete.",
-  "run.provider_failure.diagnostic_withheld":
-    "Additional technical details are stored on this device and cannot be shown here.",
   "run.provider_failure.review_tool_effects":
     "Review the earlier execution records before sending again.",
-  "run.view_diagnostics": "View run details",
   "slash.title": "Composer actions",
   "slash.group.commands": "Commands",
   "slash.group.skills": "Skills",
@@ -1660,9 +1737,10 @@ export const enUS = {
   "file_preview.state.capacity":
     "Image preview limit reached. Close other images and retry.",
   "file_preview.state.image_limit":
-    "Image exceeds the preview file size or dimension limit.",
+    "This image is too large to preview in the app.",
   "file_preview.state.animated_image": "Only static images can be previewed.",
   "file_preview.loading": "Loading preview…",
+  "file_preview.reduced": "Original {width} × {height}, shown reduced",
   "file_preview.close": "Close file preview",
   "file_preview.open": "Preview {path}",
   "file_preview.link_unavailable.outside_workspace":
@@ -1698,8 +1776,11 @@ export const enUS = {
   "outputs.edit": "Reference in conversation",
   "outputs.copy_path": "Copy path",
   "outputs.copy_image": "Copy image",
+  "outputs.copy_image_too_large":
+    "The original is too large to copy. Save it or open it in its default app.",
   "outputs.register": "Add to outputs",
   "outputs.state.registered": "Added to outputs",
+  "outputs.state.outputs_full": "This turn's outputs are full",
   "outputs.state.edit_prepared": "File reference added to the input.",
   "outputs.state.edit_unavailable":
     "Cannot reference this file now. Check it again.",
@@ -1724,6 +1805,23 @@ export const enUS = {
   "outputs.state.unavailable": "File operations are unavailable",
   "outputs.state.failed": "File operation failed. Try again.",
   "outputs.title": "Delivered files",
+  "outputs.search": "Search files",
+  "outputs.clear_search": "Clear search",
+  "outputs.categories": "File types",
+  "outputs.more_categories": "Show more categories",
+  "outputs.less_categories": "Show fewer categories",
+  "outputs.category.document": "Documents",
+  "outputs.category.sheet": "Spreadsheets",
+  "outputs.category.slides": "Slides",
+  "outputs.category.code": "Code",
+  "outputs.category.image": "Images",
+  "outputs.category.video": "Videos",
+  "outputs.category.archive": "Archives",
+  "outputs.category.other": "Other",
+  "outputs.all_files": "All files",
+  "outputs.results": "Search results",
+  "outputs.no_results": "No matching files",
+  "outputs.reset_filters": "Clear filters",
   "outputs.more": "More file actions",
   "outputs.open_browser": "Open in browser",
   "outputs.view_source": "View source",
@@ -1736,6 +1834,7 @@ export const enUS = {
   "outputs.state.copy_failed": "Could not copy. Try again.",
   "outputs.state.opened": "Sent to the default application",
   "outputs.updated": "File changed during this turn",
+  "outputs.updated_short": "Updated",
   "outputs.hidden_path": "File path hidden",
   "file_menu.label": "File actions",
   "file_card.separator": ", ",
@@ -1783,10 +1882,6 @@ export const enUS = {
   "inspector.mcp_none": "Ready · no tools selected",
   "inspector.mcp_unavailable": "Unavailable",
   "inspector.needs_attention": "Needs your attention",
-  "inspector.diagnostic_code": "Error identifier",
-  "inspector.diagnostic_run": "Run ID",
-  "inspector.diagnostic_model": "Model for this run",
-  "inspector.diagnostic_protocol": "Execution protocol",
   "inspector.work_process": "Work process",
   "inspector.tool.running": "In progress",
   "inspector.tool.completed": "Completed",
@@ -1899,33 +1994,91 @@ export const enUS = {
     "The operation did not run because you denied permission.",
   "approval.tool_unanswered": "Nobody answered, so {tool} was skipped.",
   "approval.operation_unanswered": "Nobody answered, so this step was skipped.",
+  "approval.review.denied":
+    "Automatic review denied {tool}, so it did not run.",
+  "approval.review.denied_operation":
+    "Automatic review denied this step, so it did not run.",
+  "approval.review.reason": "Reason: {reason}",
+  "approval.review.concern": "Review's concern: {reason}",
+  "approval.review.rejection_limit":
+    "Automatic review disagreed three times in a row, so this one was yours to decide.",
+  "approval.review.failed.unavailable":
+    "Automatic review couldn't finish and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.timeout":
+    "Automatic review timed out and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.call_failed":
+    "Automatic review was unavailable and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.invalid_response":
+    "Automatic review gave no valid decision. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.context_incomplete":
+    "Automatic review lacked the information it needs and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.capacity":
+    "Automatic review was busy and made no judgment. That doesn't mean the operation is unsafe.",
+  "approval.review.failed.state_changed":
+    "Permission settings changed, so this review no longer counted.",
+  "approval.review.failed.input_changed":
+    "Automatic review hadn't yet considered your new instructions.",
+  "approval.review.failed.no_cause": "Automatic review reached no decision.",
+  "approval.review.superseded":
+    "You decided before automatic review finished; it had run {seconds}s.",
+  "approval.review.superseded_untimed":
+    "You decided before automatic review finished.",
+  "approval.review.meta": "Reviewed in {seconds}s · {tokens} tokens",
+  "approval.review.meta_no_cost": "Reviewed in {seconds}s · cost unknown",
+  "approval.policy.hard_limit":
+    "MetaWork doesn't allow writing to its own data folder, so {tool} did not run.",
+  "approval.policy.hard_limit_operation":
+    "MetaWork doesn't allow writing to its own data folder, so this step did not run.",
+  "approval.policy.denied_grant":
+    "{tool} did not run: this task remembers to deny it.",
+  "approval.policy.denied_grant_operation":
+    "This step did not run: this task remembers to deny it.",
+  "approval.handled.grant": "Allowed: this task remembers to allow it",
+  "approval.handled.user_named_host":
+    "Allowed: you named this site in this task",
+  "approval.auto_handled": "{count} handled automatically",
+  "approval.you_allowed": "You allowed {count}",
+  "approval.handled_mixed":
+    "{automatic} handled automatically, you allowed {yours}",
+  "approval.handled.reviewer": "Automatic review allowed it once",
+  "approval.handled.user_once": "You allowed it once",
+  "approval.handled.user_always":
+    "You allowed it, and this task remembers the choice",
   "approval.unattended_deadline":
     "This scheduled run is unattended: if nobody answers by {time}, this step is skipped and the run continues.",
   "approval.reviewer_note": "Reviewer’s note:",
   "approval.agent_purpose": "Agent’s description:",
   "approval.command": "Command to run",
-  "approval.partial_preview":
-    "Only part of this operation is shown. Open Request information to see it in full.",
   "approval.command_effects":
     "The system has not verified the command’s full effects.",
   "approval.command_unavailable":
     "The command is unavailable. Open Request information to review its arguments.",
+  "approval.command_expand": "Show full command",
+  "approval.command_collapse": "Show less",
+  "approval.once_only.runs_code":
+    "This command runs code from a script or file, so it can only be allowed once.",
+  "approval.once_only.reviewer_denied":
+    "Automatic review judged that this step should not run, so you can only decide on it this once.",
+  "approval.once_only.hidden_content":
+    "This card can’t show everything in the request, so it can only be allowed once.",
   "approval.full_request": "Request information",
   "approval.hide_request": "Hide request information",
   "approval.handoff.rejection_limit":
-    "Repeated review denials require your decision for this operation. Automatic review resumes afterward.",
+    "Automatic review disagreed three times in a row, so this one is yours to decide. Automatic review resumes afterward.",
   "approval.handoff.unavailable":
-    "Automatic review could not finish. Please confirm.",
+    "Automatic review couldn't finish and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
   "approval.handoff.reviewer_concern":
     "Automatic review raised a concern that needs your confirmation.",
   "approval.handoff.context_incomplete":
-    "Automatic review is missing required information. Please confirm.",
-  "approval.handoff.timeout": "Automatic review timed out. Please confirm.",
+    "Automatic review lacked the information it needs and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
+  "approval.handoff.timeout":
+    "Automatic review timed out and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
   "approval.handoff.call_failed":
-    "Automatic review is temporarily unavailable. Please confirm.",
+    "Automatic review is unavailable right now and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
   "approval.handoff.invalid_response":
-    "Automatic review returned no valid decision. Please confirm.",
-  "approval.handoff.capacity": "Automatic review is busy. Please confirm.",
+    "Automatic review gave no valid decision. That doesn't mean the operation is unsafe. Please confirm.",
+  "approval.handoff.capacity":
+    "Automatic review is busy and made no judgment. That doesn't mean the operation is unsafe. Please confirm.",
   "approval.handoff.input_changed":
     "Automatic review has not considered your new instructions. Please confirm.",
   "approval.handoff.state_changed":
@@ -1934,17 +2087,13 @@ export const enUS = {
   "approval.arguments": "Arguments",
   "approval.deny": "Deny",
   "approval.allow_once": "Allow once",
-  "approval.allow_session_file": "Allow further changes to this file",
-  "approval.deny_session_file": "Deny further changes to this file",
-  "approval.scope_file_session":
-    "Only {tool} changes to this file are covered. The changes may differ.",
-  "approval.allow_session": "Allow future identical operations",
-  "approval.deny_session": "Deny future identical operations",
-  "approval.more_allow_options": "More approval options",
-  "approval.scope_once": "Only this operation",
+  "approval.allow_session": "Always allow",
   "approval.scope_session_available":
-    "The full operation details must match this request exactly.",
-  "approval.session_expiry": "Applies only to this task, never to other tasks.",
+    "Only for identical operations in this task.",
+  "approval.scope_command_session":
+    "Only in this task, with the same command and Agent description.",
+  "approval.scope_file_session":
+    "Only for {tool} changes to this file in this task, even if the content differs.",
   "approval.handoff.sensitive_location":
     "This involves a sensitive location. Please confirm.",
   "approval.handoff.unverifiable_target":
@@ -1958,18 +2107,13 @@ export const enUS = {
     "MetaWork can't verify whether this path leads to a sensitive location.",
   "approval.note.unverifiable_url":
     "MetaWork can't verify which site this address actually reaches.",
-  "approval.allow_session_place": "Allow future reads of this location",
-  "approval.deny_session_place": "Deny future reads of this location",
-  "approval.allow_session_host": "Allow future visits to {host}",
-  "approval.deny_session_host": "Deny future visits to {host}",
-  "approval.scope_place_read":
-    "Only reading this file is covered, not other files in the same sensitive location.",
+  "approval.scope_place_read": "Only for reading this file in this task.",
   "approval.scope_place_list":
-    "Only listing file names in this location is covered, not reading their contents.",
+    "Only for listing file names here in this task, excluding file contents.",
   "approval.scope_place_search":
-    "Only searching file contents in this location is covered. Results show the matching content.",
+    "Only for searching file contents here and showing matches in this task.",
   "approval.scope_host_session":
-    "Only visits to {host} are covered. Allowing a site also allows the sites it redirects to.",
+    "Only for visits to {host} and sites it redirects to in this task.",
   "approval.place.ssh": "SSH keys (~/.ssh)",
   "approval.place.gnupg": "GPG keys (~/.gnupg)",
   "approval.place.aws": "AWS credentials (~/.aws)",
@@ -1994,14 +2138,6 @@ export const enUS = {
     "The previous denial applied only to that request.",
   "approval.reason_policy_changed":
     "The permission policy changed after the previous decision.",
-  "approval.reason_candidate_changed":
-    "AgentCore issued a different session-rule identity for this request.",
-  "approval.reason_session_choice_unavailable":
-    "AgentCore did not offer a session-scoped choice for this request.",
-  "approval.restore_rules_invalidated":
-    "Some session rules were invalidated during restoration. MetaWork cannot tell whether they relate to this request.",
-  "approval.reason_session_grant_missed":
-    "This request matches the previous session rule, but AgentCore asked again. The earlier grant may not have been applied.",
   "approval.response_failed": "The response could not be sent. Try again.",
   "approval.response_sent": "Response sent.",
   "approval.sending": "Sending your response…",
@@ -2186,12 +2322,12 @@ export const enUS = {
     "Automatic review uses the task model and incurs additional usage charges. It is not a safety guarantee and decides only this operation. Built-in, Host and connector tools are reviewed against your task. Decisions requiring your input or review failures return to manual approval.",
   "permission.new_task.label": "Approval mode",
   "permission.new_task.help":
-    "Remembered across restarts for new Tasks. Existing conversations can change their own mode.",
+    "Remembered across restarts for new Tasks. Existing tasks can change their own mode.",
   "permission.task.label": "Approval mode",
   "permission.task.help":
-    "Shows the current mode of this conversation. Change it in the composer.",
+    "Shows this task's current mode. Change it in the composer.",
   "permission.task.full_access.help":
-    "This session uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
+    "This task uses Full access. Routine approval is skipped; AgentCore and system protections still apply.",
   "approval.previous_policy":
     "This request uses the rules in effect before the mode changed.",
   "permission.change.live_help":
@@ -2235,9 +2371,9 @@ export const enUS = {
   "permission.change.rejection.unavailable":
     "This conversation cannot change approval mode right now. Check its recovery notice.",
   "permission.change.rejection.revision_exhausted":
-    "This conversation cannot change approval mode again.",
+    "This task can't change its approval mode again.",
   "permission.change.rejection.review_exhausted":
-    "This conversation cannot enable automatic review.",
+    "This task can't turn on automatic approval.",
   "permission.change.rejection.shutting_down":
     "MetaWork is closing. Restart before choosing.",
   "permission.menu_help":
@@ -2754,6 +2890,79 @@ export const enUS = {
   "notification.schedule.needs_attention": "Scheduled task needs attention",
   "notification.run.completed": "Task finished",
   "notification.run.failed": "Task failed",
+  "approval.action.scheduled_tasks.list": "List scheduled tasks",
+  "approval.action.scheduled_tasks.create": "Create a scheduled task",
+  "approval.action.scheduled_tasks.update": "Change a scheduled task",
+  "approval.action.scheduled_tasks.pause": "Pause a scheduled task",
+  "approval.action.scheduled_tasks.resume": "Resume a scheduled task",
+  "approval.action.scheduled_tasks.delete": "Delete a scheduled task",
+  "approval.action.scheduled_tasks.refused": "Manage scheduled tasks",
+  "process.scheduled_tasks.running": "Managing scheduled tasks",
+  "process.scheduled_tasks.completed": "Managed scheduled tasks",
+  "process.scheduled_tasks.failed": "Scheduled task request not done",
+  "process.scheduled_tasks.count": "Managed scheduled tasks {n} times",
+  "process.scheduled_tasks.one": "Managed scheduled tasks {n} time",
+  "scheduled.tool.every_hours": "every {n} h",
+  "scheduled.tool.every_minutes": "every {n} min",
+  "scheduled.tool.every_seconds": "every {n} s",
+  "scheduled.tool.rule_once": "{date} {time} (once)",
+  "scheduled.tool.rule_interval": "{every}, from {start}",
+  "scheduled.tool.listed": "Listed {n} scheduled tasks",
+  "scheduled.tool.created": "Created “{title}”",
+  "scheduled.tool.updated": "Changed “{title}”",
+  "scheduled.tool.paused": "Paused “{title}”",
+  "scheduled.tool.resumed": "Resumed “{title}”",
+  "scheduled.tool.deleted": "Deleted “{title}”",
+  "scheduled.tool.next_run": "next run {time}",
+  "scheduled.tool.open_page": "View in Scheduled Tasks",
+  "scheduled.tool.will_refuse": "Approving does nothing: {reason}",
+  "scheduled.tool.field.title": "Title",
+  "scheduled.tool.field.title_change": "Title",
+  "scheduled.tool.field.schedule": "Time",
+  "scheduled.tool.field.schedule_change": "Time",
+  "scheduled.tool.field.first_run": "First run",
+  "scheduled.tool.field.next_run": "Next run",
+  "scheduled.tool.field.model": "Model",
+  "scheduled.tool.field.approval_mode": "Approval mode",
+  "scheduled.tool.field.instruction": "Instruction",
+  "scheduled.tool.field.instruction_before": "Old instruction",
+  "scheduled.tool.field.instruction_after": "New instruction",
+  "scheduled.tool.note.workspace":
+    "Each run starts in a new automatic workspace and sees neither this project nor this conversation.",
+  "scheduled.tool.note.delete":
+    "This can't be undone; tasks it already ran are kept.",
+  "scheduled.tool.note.mode_kept":
+    "The model and approval mode stay as they are.",
+  "scheduled.tool.note.cut":
+    "The instruction is long; only its start is shown here. The request details have all of it.",
+  "scheduled.tool.refusal.not_available":
+    "A scheduled run can't manage scheduled tasks",
+  "scheduled.tool.refusal.not_found": "That scheduled task doesn't exist",
+  "scheduled.tool.refusal.changed":
+    "That scheduled task changed after the model read it",
+  "scheduled.tool.refusal.too_wide":
+    "Its approval mode is wider than this task's: here it can only be paused or deleted; change or resume it on the Scheduled Tasks page",
+  "scheduled.tool.refusal.needs_attention":
+    "It needs attention on the Scheduled Tasks page first",
+  "scheduled.tool.refusal.no_future_run": "It has no next run time",
+  "scheduled.tool.refusal.passed": "That time has passed",
+  "scheduled.tool.refusal.no_such_time":
+    "That time doesn't exist in this time zone (the clock skips it)",
+  "scheduled.tool.refusal.timezone_unknown": "The system time zone is unknown",
+  "scheduled.tool.refusal.limit_reached": "The scheduled task limit is reached",
+  "scheduled.tool.refusal.model_unavailable":
+    "This task's model can't be used for scheduled tasks",
+  "scheduled.tool.refusal.signed_out":
+    "Not signed in to the account the model needs",
+  "scheduled.tool.refusal.workspace_unavailable":
+    "The folders scheduled runs use can't be prepared right now",
+  "scheduled.tool.refusal.save_failed": "Couldn't save; nothing changed",
+  "scheduled.tool.refusal.busy": "Too many requests at once; try again shortly",
+  "scheduled.tool.refusal.cancelled":
+    "The run stopped; check the Scheduled Tasks page",
+  "scheduled.tool.refusal.unavailable":
+    "Scheduled tasks can't be managed right now",
+  "scheduled.tool.refusal.invalid": "The request's details aren't valid",
   "notification.run.needs_approval": "Task is waiting for your approval",
 } as const;
 export type MessageId = keyof typeof enUS;

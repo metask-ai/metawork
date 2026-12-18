@@ -1,6 +1,6 @@
 const std = @import("std");
 const sdk = @import("metask_agentcore");
-const file_delivery = @import("agent_file_delivery");
+const output = @import("agent_output_receipt");
 
 pub const Error = error{
     EventTooLarge,
@@ -8,10 +8,9 @@ pub const Error = error{
 };
 
 pub const OwnedCoreEvent = struct {
-    generated_image_path: ?[]u8 = null,
-    generated_video_path: ?[]u8 = null,
-    /// Agent-verified receipt, never decoded from Core JSON or tool text.
-    delivered_file: ?file_delivery.Receipt = null,
+    /// What a file tool's call made outputs of the Run, owned through
+    /// `allocator`: Agent-verified, never decoded from Core JSON or tool text.
+    output_receipts: []output.OutputReceipt = &.{},
     /// Enqueue order at the source, preserved across the execution link.
     sequence: u64 = 0,
     session_id: u64,
@@ -22,17 +21,13 @@ pub const OwnedCoreEvent = struct {
     allocator: std.mem.Allocator,
 
     pub fn ownedBytes(self: *const OwnedCoreEvent) usize {
-        return self.encoded_bytes +|
-            (if (self.generated_image_path) |path| path.len else @as(usize, 0)) +|
-            (if (self.generated_video_path) |path| path.len else @as(usize, 0)) +|
-            (if (self.delivered_file != null) @as(usize, @sizeOf(file_delivery.Receipt)) else 0);
+        return self.encoded_bytes +| self.output_receipts.len *| @sizeOf(output.OutputReceipt);
     }
 
     /// Ownership transfers from the sink to the caller. Do not copy this
     /// value; call `deinit` exactly once after consuming the SDK parse owner.
     pub fn deinit(self: *OwnedCoreEvent) void {
-        if (self.generated_image_path) |path| self.allocator.free(path);
-        if (self.generated_video_path) |path| self.allocator.free(path);
+        self.allocator.free(self.output_receipts);
         self.allocator.free(self.json);
         self.event.deinit();
         self.* = undefined;
@@ -41,8 +36,7 @@ pub const OwnedCoreEvent = struct {
     /// Drops the SDK parse owner and transfers the raw, already-validated
     /// event bytes to the transport layer without copying them again.
     pub fn takeJson(self: *OwnedCoreEvent) OwnedEventJson {
-        if (self.generated_image_path) |path| self.allocator.free(path);
-        if (self.generated_video_path) |path| self.allocator.free(path);
+        self.allocator.free(self.output_receipts);
         self.event.deinit();
         const result = OwnedEventJson{
             .session_id = self.session_id,

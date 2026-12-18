@@ -5,7 +5,6 @@
 const std = @import("std");
 const log = @import("metawork_log_contract");
 const renderer_errors = @import("renderer_errors.zig");
-const update = @import("metawork_product_update");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
 const drafts = @import("metawork_product_drafts");
@@ -26,7 +25,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 32;
+const async_product_handler_count = 33;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -212,18 +211,6 @@ pub const McpSecretSlot = union(enum) {
     installation_credential: []const u8,
 };
 
-/// Application-owned Models effects that cannot run inside Product Control.
-pub const UpdatesHost = struct {
-    context: *anyopaque,
-    check_fn: *const fn (*anyopaque) update.CommandOutcome,
-    download_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
-    website_fn: *const fn (*anyopaque) bool,
-    cancel_fn: *const fn (*anyopaque) void,
-    install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
-    restart_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
-    cancel_install_fn: *const fn (*anyopaque, []const u8) update.CommandOutcome,
-};
-
 /// Application-owned MetaTeam inbox effects. The coordinator answers the
 /// asynchronous reads itself, on the main thread, once its request finishes.
 pub const InboxHost = struct {
@@ -252,7 +239,9 @@ pub const InboxHost = struct {
 pub const FeedbackHost = struct {
     context: *anyopaque,
     submit_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, feedback.Submission) bool,
-    stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) ?u64,
+    /// Fails with why a part was not staged, which the command's failure
+    /// records.
+    stage_fn: *const fn (*anyopaque, []const u8, u64, []const u8) anyerror!u64,
     describe_fn: *const fn (*anyopaque) FeedbackDescription,
 };
 
@@ -430,7 +419,7 @@ pub const Dispatcher = struct {
     };
     const PreviewMedia = struct { token: []const u8, media: product_control.FilePreviewMedia };
     const PreviewInFlight = struct {
-        answer: enum { preview, directory, description } = .preview,
+        answer: enum { preview, directory, description, thumbnail } = .preview,
         active: bool = false,
         generation: u64 = 0,
         window_id: native_sdk.platform.WindowId = 0,
@@ -503,7 +492,6 @@ pub const Dispatcher = struct {
     mcp_draft_probe: ?McpDraftReply = null,
     mcp_draft_add: ?McpDraftReply = null,
     models_host: ?ModelsHost = null,
-    updates_host: ?UpdatesHost = null,
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
@@ -604,10 +592,6 @@ pub const Dispatcher = struct {
         self.drafts_host = host;
     }
 
-    pub fn setUpdatesHost(self: *Dispatcher, host: ?UpdatesHost) void {
-        self.updates_host = host;
-    }
-
     fn recordCommandFailure(self: *Dispatcher, name: commands.Name, err: anyerror) void {
         const sink = self.log_sink orelse return;
         sink.record(.@"error", .@"bridge.command_failed", .{
@@ -672,16 +656,9 @@ pub const Dispatcher = struct {
             .{ .name = commands.window_chrome_control, .function = controlWindowChrome },
             .{ .name = commands.window_chrome_disconnect, .function = disconnectWindowChrome },
             .{ .name = commands.read_preview_image, .function = readPreviewImage },
-            .{ .name = commands.media_thumbnail, .function = mediaThumbnail },
             .{ .name = commands.read_preview_video, .function = readPreviewVideo },
             .{ .name = commands.open_external_link, .function = openExternalLink },
             .{ .name = commands.register_notification_text, .function = registerNotificationText },
-            .{ .name = commands.updates_check, .function = checkUpdates },
-            .{ .name = commands.updates_open_download, .function = openUpdateDownload },
-            .{ .name = commands.updates_open_website, .function = openUpdateWebsite },
-            .{ .name = commands.updates_prepare_install, .function = prepareUpdateInstall },
-            .{ .name = commands.updates_cancel_install, .function = cancelUpdateInstall },
-            .{ .name = commands.updates_restart_to_install, .function = restartToInstallUpdate },
             .{ .name = commands.inbox_retry, .function = retryInbox },
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
             .{ .name = commands.inbox_mark_read, .function = markInboxRead },
@@ -706,6 +683,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_skill, .function = retrySkill },
             .{ .name = commands.skill_detail, .function = skillDetail },
             .{ .name = commands.mcp_cancel_installation, .function = cancelMcpInstallation },
+            .{ .name = commands.office_answer_request, .function = answerOfficeRequest },
             .{ .name = commands.mcp_create_stdio_server, .function = createMcpStdioServer },
             .{ .name = commands.mcp_create_http_server, .function = createMcpHttpServer },
             .{ .name = commands.mcp_update_stdio_connection, .function = updateMcpStdioConnection },
@@ -827,6 +805,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[29] = self.asyncHandler(commands.drafts_read, beginDraftRead, "Drafts are unavailable");
         self.registered_async_handlers[30] = self.asyncHandler(commands.drafts_write, beginDraftWrite, "Drafts are unavailable");
         self.registered_async_handlers[31] = self.asyncHandler(commands.drafts_import_legacy, beginDraftImport, "Drafts are unavailable");
+        self.registered_async_handlers[32] = self.asyncHandler(commands.media_thumbnail, beginMediaThumbnail, "Thumbnail rejected");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -893,7 +872,6 @@ pub const Dispatcher = struct {
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
         self.settleDialogs();
-        if (self.updates_host) |host| host.cancel_fn(host.context);
         if (self.inbox_host) |host| host.cancel_fn(host.context);
         self.cancelFileActionConnection();
         self.cancelPreviewConnection();
@@ -1137,7 +1115,6 @@ pub const Dispatcher = struct {
         }
         if (self.control) |control| control.cancelSnapshot();
         self.cancelPreviewConnection();
-        if (self.updates_host) |host| host.cancel_fn(host.context);
         if (self.inbox_host) |host| host.cancel_fn(host.context);
         self.settleDialogs();
         self.cancelFileActionConnection();
@@ -1470,61 +1447,8 @@ pub const Dispatcher = struct {
         try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
         const offset = try handlers.parseWireId(parsed.value.offset);
         const host = self.feedback_host orelse return error.InvalidBridgePayload;
-        const staged = host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text) orelse return error.InvalidBridgePayload;
+        const staged = try host.stage_fn(host.context, parsed.value.key, offset, parsed.value.text);
         return std.fmt.bufPrint(output, "{{\"stagedBytes\":\"{d}\"}}", .{staged});
-    }
-
-    fn checkUpdates(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
-        defer parsed.deinit();
-        const result: update.CommandOutcome = if (self.updates_host) |host| host.check_fn(host.context) else .unavailable;
-        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
-    }
-
-    fn openUpdateDownload(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.UpdateDownload, invocation.request.payload);
-        defer parsed.deinit();
-        _ = try update.Version.parse(parsed.value.expectedVersion);
-        const result: update.CommandOutcome = if (self.updates_host) |host| host.download_fn(host.context, parsed.value.expectedVersion) else .unavailable;
-        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
-    }
-
-    fn prepareUpdateInstall(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.installCommand(invocation, output, .prepare);
-    }
-
-    fn cancelUpdateInstall(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.installCommand(invocation, output, .cancel);
-    }
-
-    fn restartToInstallUpdate(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.installCommand(invocation, output, .restart);
-    }
-
-    fn installCommand(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, step: enum { prepare, cancel, restart }) anyerror![]const u8 {
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.UpdateDownload, invocation.request.payload);
-        defer parsed.deinit();
-        _ = try update.Version.parse(parsed.value.expectedVersion);
-        const result: update.CommandOutcome = if (self.updates_host) |host| switch (step) {
-            .prepare => host.install_fn(host.context, parsed.value.expectedVersion),
-            .cancel => host.cancel_install_fn(host.context, parsed.value.expectedVersion),
-            .restart => host.restart_fn(host.context, parsed.value.expectedVersion),
-        } else .unavailable;
-        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(result)});
     }
 
     fn retryInbox(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -1674,17 +1598,6 @@ pub const Dispatcher = struct {
         if (!host.open_file_fn(host.context, responder, invocation.request.id, request)) return error.InvalidBridgePayload;
     }
 
-    fn openUpdateWebsite(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
-        defer parsed.deinit();
-        const opened = if (self.updates_host) |host| host.website_fn(host.context) else false;
-        return encodeExternalLinkOutcome(output, if (opened) "opened" else "unavailable");
-    }
-
     fn openExternalLink(
         context: *anyopaque,
         invocation: native_sdk.bridge.Invocation,
@@ -1705,7 +1618,19 @@ pub const Dispatcher = struct {
         self.platform.open_external_url_fn(
             self.platform.context,
             parsed.value.url,
-        ) catch return encodeExternalLinkOutcome(output, "unavailable");
+        ) catch |err| {
+            // The command answers `unavailable`; the record says why, never
+            // the address.
+            if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.command_failed", .{
+                .origin = switch (err) {
+                    error.WrongThread, error.RuntimeUnavailable => log.Origin.internal,
+                    else => .environment,
+                },
+                .command = @field(commands.Name, commands.open_external_link),
+                .@"error" = err,
+            });
+            return encodeExternalLinkOutcome(output, "unavailable");
+        };
         return encodeExternalLinkOutcome(output, "opened");
     }
 
@@ -2135,7 +2060,9 @@ pub const Dispatcher = struct {
 
     fn previewFile(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginPreview(invocation, responder) catch {
+        self.beginPreview(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.preview_file), err);
             respondFilePreview(responder, invocation.request.id, .failed, "", false, false, null);
         };
     }
@@ -2145,7 +2072,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.FilePreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
@@ -2165,7 +2093,9 @@ pub const Dispatcher = struct {
     }
     fn describeFile(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginDescription(invocation, responder) catch {
+        self.beginDescription(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.describe_file), err);
             respondFileDescription(responder, invocation.request.id, .failed, null);
         };
     }
@@ -2175,7 +2105,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.FilePreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
@@ -2196,7 +2127,9 @@ pub const Dispatcher = struct {
     }
     fn listDirectory(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginListDirectory(invocation, responder) catch {
+        self.beginListDirectory(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.list_directory), err);
             respondDirectory(responder, invocation.request.id, .failed, &.{}, false, false);
         };
     }
@@ -2206,7 +2139,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.ListDirectoryRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water or parsed.value.path.len > product_control.max_file_target_path_bytes) return error.InvalidBridgePayload;
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
+        if (parsed.value.path.len > product_control.max_file_target_path_bytes) return error.InvalidBridgePayload;
         self.preview_high_water = key.preview_id;
         const task_id = try handlers.parseWireId(parsed.value.taskId);
         if (task_id == 0) return error.InvalidBridgePayload;
@@ -2288,6 +2222,7 @@ pub const Dispatcher = struct {
             .preview => respondFilePreview(pending.responder, request_id, state, result.content, result.truncated, result.redacted, media),
             .directory => respondDirectory(pending.responder, request_id, state, result.entries, result.truncated, result.redacted),
             .description => respondFileDescription(pending.responder, request_id, state, result.description),
+            .thumbnail => respondThumbnail(pending.responder, request_id, state, result.thumbnail),
         }
     }
     fn respondPreviewRelease(responder: native_sdk.bridge.AsyncResponder, id: []const u8, generation: u64, preview_id: u64) void {
@@ -2359,52 +2294,107 @@ pub const Dispatcher = struct {
         }
     }
 
-    /// The thumbnail tier is a single synchronous answer: Product holds the
-    /// derived pixels already, so there is no queue, no grant and no chunk
-    /// reader, and nothing stays reserved after the response is written.
-    fn mediaThumbnail(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
+    /// The thumbnail tier answers once, with the whole image: no grant, no
+    /// chunk reader, and nothing held once the answer is written. An
+    /// attachment's chip was derived when it was staged and is answered at
+    /// once. A Workspace file's thumbnail is derived from its current content
+    /// on the File Preview lane, which it shares with previews and
+    /// descriptions: the same in-flight table, ids, release and deadline.
+    fn beginMediaThumbnail(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
-        try self.requireWindow(invocation.source.window_id);
-        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.MediaThumbnailRequest, invocation.request.payload);
         defer parsed.deinit();
-        const generation = try handlers.parseWireId(parsed.value.generation);
-        try self.delivery.validateConnection(generation, invocation.source.window_id);
+        const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
+        // A thumbnail released or replaced before its request arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
+        self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
-        const resolution = try self.resolveMediaTarget(generation, invocation.source.window_id, parsed.value.target);
-        const target = switch (resolution) {
-            .target => |value| value,
-            .missing => return std.fmt.bufPrint(output, "{{\"state\":\"missing\"}}", .{}),
-        };
-        // A Task-owned chip is one bounded read of an already derived item;
-        // this frame lends that read its buffer, and nothing is held once the
-        // response is written.
-        var derivative: [product_control.max_attachment_thumbnail_bytes]u8 = undefined;
-        return switch (control.mediaThumbnail(target, &derivative)) {
-            .ready => |thumbnail| writeMediaThumbnail(output, thumbnail),
-            .unavailable => |state| std.fmt.bufPrint(output, "{{\"state\":\"{s}\"}}", .{filePreviewStateName(state)}),
-        };
+        switch (parsed.value.target) {
+            .media => |media| {
+                const resolution = try self.resolveMediaTarget(key.generation, invocation.source.window_id, media);
+                const target = switch (resolution) {
+                    .target => |value| value,
+                    .missing => return respondThumbnail(responder, invocation.request.id, .missing, null),
+                };
+                // A Task-owned chip is one bounded read of an already derived
+                // item; this frame lends that read its buffer.
+                var derivative: [product_control.max_attachment_thumbnail_bytes]u8 = undefined;
+                switch (control.mediaThumbnail(target, &derivative)) {
+                    .ready => |thumbnail| respondThumbnail(responder, invocation.request.id, .ready, thumbnail),
+                    .unavailable => |state| respondThumbnail(responder, invocation.request.id, state, null),
+                }
+            },
+            .file => |target| {
+                const id = self.reserveFilePreview(responder, invocation.request.id) orelse
+                    return respondThumbnail(responder, invocation.request.id, .busy, null);
+                for (&self.preview_in_flight) |*slot| if (slot.active and slot.completion_id == id) {
+                    slot.generation = key.generation;
+                    slot.preview_id = key.preview_id;
+                    slot.window_id = invocation.source.window_id;
+                    slot.answer = .thumbnail;
+                    break;
+                };
+                switch (control.beginFileThumbnail(id, target)) {
+                    .queued => self.updatePreviewTimer(),
+                    .immediate => |state| self.completeFilePreview(.{ .completion_id = id, .state = state, .content = "", .truncated = false, .redacted = false }),
+                }
+            },
+        }
     }
 
-    fn writeMediaThumbnail(output: []u8, thumbnail: product_control.MediaThumbnail) ![]const u8 {
-        const prefix = try std.fmt.bufPrint(
-            output,
-            "{{\"state\":\"ready\",\"thumbnail\":{{\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"width\":{d},\"height\":{d},\"securityEpoch\":\"{d}\",\"dataBase64\":\"",
-            .{ thumbnail.media_type, thumbnail.bytes.len, thumbnail.width, thumbnail.height, thumbnail.security_epoch },
-        );
+    /// `ready` carries the image whole; every other answer is its state, and
+    /// an image past the limits a Host decodes also says why.
+    fn respondThumbnail(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, thumbnail: ?product_control.MediaThumbnail) void {
+        var buffer: [native_sdk.bridge.max_result_bytes]u8 = undefined;
+        const response = writeMediaThumbnail(&buffer, state, thumbnail) catch {
+            responder.fail(request_id, .internal_error, "Thumbnail encoding failed") catch {};
+            return;
+        };
+        responder.success(request_id, response) catch {};
+    }
+
+    fn writeMediaThumbnail(output: []u8, state: product_control.FilePreviewState, thumbnail: ?product_control.MediaThumbnail) ![]const u8 {
+        const ready = if (state == .ready) thumbnail else null;
+        const value = ready orelse return switch (state) {
+            .image_limit, .animated_image => std.fmt.bufPrint(output, "{{\"state\":\"unsupported\",\"reason\":\"{s}\"}}", .{@tagName(state)}),
+            else => std.fmt.bufPrint(output, "{{\"state\":\"{s}\"}}", .{thumbnailStateName(if (state == .ready) .failed else state)}),
+        };
+        var writer = std.Io.Writer.fixed(output);
+        try writer.print("{{\"state\":\"ready\",\"thumbnail\":{{\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"width\":{d},\"height\":{d},", .{ value.media_type, value.bytes.len, value.width, value.height });
+        if (value.source) |source|
+            try writer.print("\"sourceWidth\":{d},\"sourceHeight\":{d},", .{ source.width, source.height })
+        else
+            try writer.writeAll("\"sourceWidth\":null,\"sourceHeight\":null,");
+        try writer.print("\"securityEpoch\":\"{d}\",\"dataBase64\":\"", .{value.security_epoch});
+        const prefix = writer.buffered().len;
         const suffix = "\"}}";
-        const encoded_len = std.base64.standard.Encoder.calcSize(thumbnail.bytes.len);
-        if (encoded_len > output.len - prefix.len - suffix.len) return error.InvalidBridgePayload;
-        const encoded = std.base64.standard.Encoder.encode(output[prefix.len..][0..encoded_len], thumbnail.bytes);
-        @memcpy(output[prefix.len + encoded.len ..][0..suffix.len], suffix);
-        return output[0 .. prefix.len + encoded.len + suffix.len];
+        const encoded_len = std.base64.standard.Encoder.calcSize(value.bytes.len);
+        if (encoded_len > output.len - prefix - suffix.len) return error.InvalidBridgePayload;
+        const encoded = std.base64.standard.Encoder.encode(output[prefix..][0..encoded_len], value.bytes);
+        @memcpy(output[prefix + encoded.len ..][0..suffix.len], suffix);
+        return output[0 .. prefix + encoded.len + suffix.len];
+    }
+
+    /// A thumbnail has no grant to re-authorize, so a stale security epoch is
+    /// an error like any other the Renderer asks again after.
+    fn thumbnailStateName(state: product_control.FilePreviewState) []const u8 {
+        return switch (state) {
+            .ready => "ready",
+            .busy => "busy",
+            .missing => "missing",
+            .restricted => "restricted",
+            .unsupported, .image_limit, .animated_image => "unsupported",
+            .changing => "changing",
+            .stale_security, .failed => "error",
+        };
     }
 
     fn mediaPreview(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.beginMediaPreview(invocation, responder) catch {
+        self.beginMediaPreview(invocation, responder) catch |err| {
+            // An error here is the Bridge's own; Product records what it refuses.
+            self.recordCommandFailure(@field(commands.Name, commands.media_preview), err);
             respondFilePreview(responder, invocation.request.id, .failed, "", false, false, null);
         };
     }
@@ -2418,7 +2408,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.MediaPreviewRequest, invocation.request.payload);
         defer parsed.deinit();
         const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        if (key.preview_id <= self.preview_high_water) return error.InvalidBridgePayload;
+        // A preview released or replaced before its open arrived.
+        if (key.preview_id <= self.preview_high_water) return error.StalePreviewRequest;
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const resolution = try self.resolveMediaTarget(key.generation, invocation.source.window_id, parsed.value.target);
@@ -2631,7 +2622,13 @@ pub const Dispatcher = struct {
         const info = descriptor.media;
         const video = std.mem.eql(u8, info.media_type, "video/mp4");
         try writer.print(",\"{s}\":{{\"token\":\"{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"chunkBytes\":\"{d}\",\"securityEpoch\":\"{d}\"", .{ if (video) "video" else "image", descriptor.token, info.media_type, info.size_bytes, product_control.file_preview_chunk_bytes, info.security_epoch });
-        if (!video) try writer.print(",\"width\":{d},\"height\":{d}", .{ info.width, info.height });
+        if (!video) {
+            try writer.print(",\"width\":{d},\"height\":{d},\"original\":", .{ info.width, info.height });
+            if (info.original) |original|
+                try writer.print("{{\"width\":{d},\"height\":{d}}}", .{ original.width, original.height })
+            else
+                try writer.writeAll("null");
+        }
         try writer.writeByte('}');
     }
 
@@ -2787,22 +2784,12 @@ pub const Dispatcher = struct {
         try self.delivery.validateConnection(generation, invocation.source.window_id);
         return .{ .generation = generation, .batch_id = batch_id };
     }
-    fn respondAddError(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, err: anyerror) void {
+    /// Answers an add with a reason. Product decides what its own errors mean
+    /// (`refuseAttachmentAdd`); the Bridge only names the transfers it
+    /// refuses itself.
+    fn respondAddRejection(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, reason: product_control.AttachmentStagingRejection) void {
         var buffer: [256]u8 = undefined;
-        const reason: []const u8 = switch (err) {
-            error.InputBusy => "input_busy",
-            error.CleanupFailed, error.DeleteFailed => "cleanup_failed",
-            error.StaleTransfer => "stale_transfer",
-            error.InvalidTransfer => "invalid_transfer",
-            error.UnsupportedType, error.EmptyFile, error.InvalidDisplayName => "unsupported_type",
-            error.FileTooLarge => "file_too_large",
-            error.FileChanged => "file_changed",
-            error.TooManyFiles, error.EmptyBatch => "too_many_files",
-            error.StagingCapacity, error.Capacity, error.OutOfMemory, error.IdentityExhausted => "staging_capacity",
-            error.ShuttingDown, error.ExecutorShuttingDown => "shutting_down",
-            else => "read_failed",
-        };
-        const value = std.fmt.bufPrint(&buffer, "{{\"status\":\"rejected\",\"reason\":\"{s}\"}}", .{reason}) catch unreachable;
+        const value = std.fmt.bufPrint(&buffer, "{{\"status\":\"rejected\",\"reason\":\"{s}\"}}", .{@tagName(reason)}) catch unreachable;
         responder.success(request_id, value) catch {};
     }
     fn addSlot(self: *Dispatcher, responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, generation: u64, window: native_sdk.platform.WindowId, batch: u64) ?u64 {
@@ -2840,46 +2827,46 @@ pub const Dispatcher = struct {
         const source = value.source;
         if (source == .native_paths and self.platform.attachment_input != .native_paths) return error.InvalidBridgePayload;
         if (key.batch_id <= self.receive_high_water) {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         }
         self.receive_high_water = key.batch_id;
         if (self.receive_active != null or self.add_cancel != null) {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         }
         const max_files = @min(attachment_grant.max_batch_files, value.remainingFiles.value);
         if (max_files == 0 or (source == .native_paths and source.native_paths.len > max_files)) {
-            respondAddError(responder, invocation.request.id, error.TooManyFiles);
+            respondAddRejection(responder, invocation.request.id, .too_many_files);
             return;
         }
         const control = try self.requireProductControl();
         if (source == .file_bytes) {
             const files = source.file_bytes;
             if (files.len == 0 or files.len > max_files) {
-                respondAddError(responder, invocation.request.id, error.TooManyFiles);
+                respondAddRejection(responder, invocation.request.id, .too_many_files);
                 return;
             }
             var metadata: [attachment_grant.max_batch_files]product_control.AttachmentReceiveFile = undefined;
             for (files, 0..) |file, index| {
                 const size = try handlers.parseWireId(file.sizeBytes);
                 metadata[index] = .{ .display_name = file.name, .size_bytes = std.math.cast(usize, size) orelse {
-                    respondAddError(responder, invocation.request.id, error.FileTooLarge);
+                    respondAddRejection(responder, invocation.request.id, .file_too_large);
                     return;
                 } };
             }
             const product_id = control.prepareAttachmentAdd() catch |err| {
-                respondAddError(responder, invocation.request.id, err);
+                respondAddRejection(responder, invocation.request.id, control.refuseAttachmentAdd(null, .admission, err));
                 return;
             };
             const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
                 _ = control.cancelAttachmentPreparation(product_id);
-                respondAddError(responder, invocation.request.id, error.InputBusy);
+                respondAddRejection(responder, invocation.request.id, .input_busy);
                 return;
             };
             self.receive_active = .{ .batch_id = key.batch_id, .product_id = product_id, .unified = true, .bytes = true };
             control.beginPreparedAttachmentBytes(completion, product_id, metadata[0..files.len]) catch |err| {
-                self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+                self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
                 return;
             };
             return;
@@ -2887,16 +2874,16 @@ pub const Dispatcher = struct {
         var path_storage: [native_sdk.platform.max_drop_paths_bytes]u8 = undefined;
         const paths = if (source == .native_paths) addPaths(source.native_paths, &path_storage) catch |err| {
             if (err != error.TooManyFiles) return err;
-            respondAddError(responder, invocation.request.id, err);
+            respondAddRejection(responder, invocation.request.id, .too_many_files);
             return;
         } else &.{};
         const product_id = control.prepareAttachmentAdd() catch |err| {
-            respondAddError(responder, invocation.request.id, err);
+            respondAddRejection(responder, invocation.request.id, control.refuseAttachmentAdd(null, .admission, err));
             return;
         };
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
             _ = control.cancelAttachmentPreparation(product_id);
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
         self.receive_active = .{ .batch_id = key.batch_id, .product_id = product_id, .unified = true, .bytes = false };
@@ -2906,24 +2893,24 @@ pub const Dispatcher = struct {
         if (source == .workspace_file or source == .message_file) {
             control.beginAttachmentReference(completion, product_id, if (source == .workspace_file) .{ .file = source.workspace_file } else .{ .message = source.message_file }) catch |err| {
                 _ = control.cancelAttachmentPreparation(product_id);
-                self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+                self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
             };
         } else if (source == .native_paths) {
-            self.attachmentDialogResult(completion, .{ .files = .{ .paths = paths, .count = source.native_paths.len } });
+            self.attachmentDialogResult(completion, .{ .files = .{ .paths = paths, .count = source.native_paths.len } }, error.DialogFailed);
         } else if (self.automation.active()) {
             const selected_paths = self.automation.attachmentPaths() orelse {
-                self.attachmentDialogResult(completion, .failed);
+                self.attachmentDialogResult(completion, .failed, error.AutomationPathsUnavailable);
                 return;
             };
             const count = countAutomationAttachmentPaths(selected_paths) orelse {
-                self.attachmentDialogResult(completion, .failed);
+                self.attachmentDialogResult(completion, .failed, error.AutomationPathsUnavailable);
                 return;
             };
-            self.attachmentDialogResult(completion, .{ .files = .{ .paths = selected_paths, .count = count } });
+            self.attachmentDialogResult(completion, .{ .files = .{ .paths = selected_paths, .count = count } }, error.DialogFailed);
         } else {
             self.attachment_dialog_completion = .{ .context = self, .result_fn = attachmentDialogCallback };
-            const handle = self.platform.request_dialog_fn(self.platform.context, completion, invocation.source.window_id, .{ .open = .{ .title = "Choose files", .allow_multiple = true } }, &self.attachment_dialog_completion) catch {
-                self.attachmentDialogResult(completion, .failed);
+            const handle = self.platform.request_dialog_fn(self.platform.context, completion, invocation.source.window_id, .{ .open = .{ .title = "Choose files", .allow_multiple = true } }, &self.attachment_dialog_completion) catch |err| {
+                self.attachmentDialogResult(completion, .failed, err);
                 return;
             };
             for (&self.attachment_in_flight) |*slot| if (slot.active and slot.completion_id == completion) {
@@ -2934,10 +2921,12 @@ pub const Dispatcher = struct {
 
     fn attachmentDialogCallback(context: *anyopaque, id: u64, result: Dialog.Result) void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.attachmentDialogResult(id, result);
+        self.attachmentDialogResult(id, result, error.DialogFailed);
     }
 
-    fn attachmentDialogResult(self: *Dispatcher, id: u64, result: Dialog.Result) void {
+    /// `dialog_error` is what a `.failed` dialog returned, if it said; a
+    /// dialog that answered `.failed` itself said nothing more.
+    fn attachmentDialogResult(self: *Dispatcher, id: u64, result: Dialog.Result, dialog_error: anyerror) void {
         const slot = for (&self.attachment_in_flight) |*item| {
             if (item.active and item.completion_id == id) break item;
         } else return;
@@ -2959,7 +2948,7 @@ pub const Dispatcher = struct {
             .files => |files| files,
             else => {
                 _ = control.cancelAttachmentPreparation(active.product_id);
-                self.completeAttachmentStaging(id, if (result == .cancelled) .cancelled else .{ .rejected = .read_failed });
+                self.completeAttachmentStaging(id, if (result == .cancelled) .cancelled else .{ .rejected = control.refuseAttachmentAdd(id, .dialog, dialog_error) });
                 return;
             },
         };
@@ -2970,23 +2959,7 @@ pub const Dispatcher = struct {
         }
         control.beginPreparedAttachmentStaging(id, active.product_id, selected.count, selected.paths) catch |err| {
             _ = control.cancelAttachmentPreparation(active.product_id);
-            self.completeAttachmentStaging(id, .{ .rejected = addRejection(err) });
-        };
-    }
-
-    fn addRejection(err: anyerror) product_control.AttachmentStagingRejection {
-        return switch (err) {
-            error.InvalidTransfer => .invalid_transfer,
-            error.StaleTransfer => .stale_transfer,
-            error.InputBusy => .input_busy,
-            error.CleanupFailed, error.DeleteFailed => .cleanup_failed,
-            error.UnsupportedType, error.EmptyFile, error.InvalidDisplayName => .unsupported_type,
-            error.TooManyFiles, error.EmptyBatch => .too_many_files,
-            error.FileTooLarge => .file_too_large,
-            error.FileChanged => .file_changed,
-            error.StagingCapacity, error.OutOfMemory, error.Capacity, error.IdentityExhausted => .staging_capacity,
-            error.ShuttingDown, error.ExecutorShuttingDown => .shutting_down,
-            else => .read_failed,
+            self.completeAttachmentStaging(id, .{ .rejected = control.refuseAttachmentAdd(id, .admission, err) });
         };
     }
     fn appendAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -2998,11 +2971,11 @@ pub const Dispatcher = struct {
         const value = parsed.value;
         const key = try self.requireAddKey(invocation, value.generation, value.batchId);
         const active = self.receive_active orelse {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         };
         if (!active.unified or !active.bytes or active.batch_id != key.batch_id) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         if (self.add_cancel != null) {
@@ -3013,27 +2986,28 @@ pub const Dispatcher = struct {
         defer std.crypto.secureZero(u8, &bytes);
         const decoder = std.base64.standard.Decoder;
         const size = decoder.calcSizeForSlice(value.dataBase64) catch {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         if (size == 0 or size > bytes.len) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         decoder.decode(bytes[0..size], value.dataBase64) catch {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         const offset = std.math.cast(usize, try handlers.parseWireId(value.offset)) orelse {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         };
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
-        (try self.requireProductControl()).appendAttachmentBytes(completion, active.product_id, value.fileIndex, offset, bytes[0..size]) catch |err| {
-            self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+        const control = try self.requireProductControl();
+        control.appendAttachmentBytes(completion, active.product_id, value.fileIndex, offset, bytes[0..size]) catch |err| {
+            self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
         };
     }
     fn finishAttachmentAddChecked(context: *anyopaque, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) anyerror!void {
@@ -3044,11 +3018,11 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const key = try self.requireAddKey(invocation, parsed.value.generation, parsed.value.batchId);
         const active = self.receive_active orelse {
-            respondAddError(responder, invocation.request.id, error.StaleTransfer);
+            respondAddRejection(responder, invocation.request.id, .stale_transfer);
             return;
         };
         if (!active.unified or !active.bytes or active.batch_id != key.batch_id) {
-            respondAddError(responder, invocation.request.id, error.InvalidTransfer);
+            respondAddRejection(responder, invocation.request.id, .invalid_transfer);
             return;
         }
         if (self.add_cancel != null) {
@@ -3056,11 +3030,12 @@ pub const Dispatcher = struct {
             return;
         }
         const completion = self.addSlot(responder, invocation.request.id, key.generation, invocation.source.window_id, key.batch_id) orelse {
-            respondAddError(responder, invocation.request.id, error.InputBusy);
+            respondAddRejection(responder, invocation.request.id, .input_busy);
             return;
         };
-        (try self.requireProductControl()).finishAttachmentBytes(completion, active.product_id) catch |err| {
-            self.completeAttachmentStaging(completion, .{ .rejected = addRejection(err) });
+        const control = try self.requireProductControl();
+        control.finishAttachmentBytes(completion, active.product_id) catch |err| {
+            self.completeAttachmentStaging(completion, .{ .rejected = control.refuseAttachmentAdd(completion, .admission, err) });
         };
     }
     // A failed unpublished batch owns records that have no grants. Once a
@@ -3163,12 +3138,14 @@ pub const Dispatcher = struct {
         responder: native_sdk.bridge.AsyncResponder,
     ) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = self.callbacks.enter() catch {
+        var callback = self.callbacks.enter() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .shutting_down);
             return;
         };
         defer callback.deinit();
-        self.requireWindow(invocation.source.window_id) catch {
+        self.requireWindow(invocation.source.window_id) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .shutting_down);
             return;
         };
@@ -3176,7 +3153,8 @@ pub const Dispatcher = struct {
             handlers.AttachmentPaths,
             invocation.request.payload,
             native_sdk.platform.max_drop_paths_bytes * 2,
-        ) catch {
+        ) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.add_dropped_attachments), err);
             respondAttachmentRejected(responder, invocation.request.id, .read_failed);
             return;
         };
@@ -3239,17 +3217,12 @@ pub const Dispatcher = struct {
             respondAttachmentRejected(responder, request_id, .staging_capacity);
             return;
         };
-        (self.requireProductControl() catch {
+        const control = self.requireProductControl() catch {
             self.completeAttachmentRejected(completion_id, .shutting_down);
             return;
-        }).beginAttachmentStaging(completion_id, path_count, paths) catch |err| {
-            self.completeAttachmentRejected(completion_id, switch (err) {
-                error.ShuttingDown => .shutting_down,
-                error.Capacity, error.OutOfMemory => .staging_capacity,
-                error.InputBusy => .input_busy,
-                error.CleanupFailed => .cleanup_failed,
-                else => .read_failed,
-            });
+        };
+        control.beginAttachmentStaging(completion_id, path_count, paths) catch |err| {
+            self.completeAttachmentRejected(completion_id, control.refuseAttachmentAdd(completion_id, .admission, err));
         };
     }
 
@@ -3323,7 +3296,7 @@ pub const Dispatcher = struct {
                 .cancelled => {
                     if (batch_id) |batch| {
                         _ = self.cleanAdd(generation, window_id, batch) catch {
-                            respondAddError(responder, request_id, error.CleanupFailed);
+                            respondAddRejection(responder, request_id, .cleanup_failed);
                             return;
                         };
                     }
@@ -3349,7 +3322,7 @@ pub const Dispatcher = struct {
                         self.releaseAttachmentDescriptors(descriptors);
                         if (batch_id) |batch| {
                             _ = self.cleanAdd(generation, window_id, batch) catch {
-                                respondAddError(responder, request_id, error.CleanupFailed);
+                                respondAddRejection(responder, request_id, .cleanup_failed);
                                 return;
                             };
                         }
@@ -3480,19 +3453,22 @@ pub const Dispatcher = struct {
         responder: native_sdk.bridge.AsyncResponder,
     ) anyerror!void {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = self.callbacks.enter() catch {
+        var callback = self.callbacks.enter() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .capacity);
             return;
         };
         defer callback.deinit();
-        self.requireWindow(invocation.source.window_id) catch {
+        self.requireWindow(invocation.source.window_id) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
         var parsed = handlers.parsePayload(
             handlers.FileChangeDiffRequest,
             invocation.request.payload,
-        ) catch {
+        ) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
@@ -3501,15 +3477,18 @@ pub const Dispatcher = struct {
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         }
-        const task_id = handlers.parseWireId(parsed.value.taskId) catch {
+        const task_id = handlers.parseWireId(parsed.value.taskId) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
-        const run_id = handlers.parseWireId(parsed.value.runId) catch {
+        const run_id = handlers.parseWireId(parsed.value.runId) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .not_recorded);
             return;
         };
-        const control = self.requireProductControl() catch {
+        const control = self.requireProductControl() catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.diff_file), err);
             respondFileChangeDiffUnavailable(responder, invocation.request.id, .capacity);
             return;
         };
@@ -3849,10 +3828,9 @@ pub const Dispatcher = struct {
         models_contract.validateCustomProviderSpec(spec) catch
             return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
-        return encodeExecutionResult(
-            output,
-            control.createCustomProviderWithCredential(parsed.value.apiKey, spec),
-        );
+        const result = control.createCustomProviderWithCredential(parsed.value.apiKey, spec);
+        // Read after Control published the create, in this same call.
+        return encodeProviderCreateResult(output, result, control.projectionSecurityEpoch());
     }
 
     fn builtinProviderCreate(
@@ -3878,15 +3856,14 @@ pub const Dispatcher = struct {
             !models_contract.validProviderBaseUrl(parsed.value.baseUrl))
             return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
-        return encodeExecutionResult(
-            output,
-            control.createBuiltinProviderWithCredential(
-                parsed.value.apiKey,
-                provider_id,
-                parsed.value.baseUrl,
-                if (parsed.value.model) |model| try parseCustomModel(model) else null,
-            ),
+        const result = control.createBuiltinProviderWithCredential(
+            parsed.value.apiKey,
+            provider_id,
+            parsed.value.baseUrl,
+            if (parsed.value.model) |model| try parseCustomModel(model) else null,
         );
+        // Read after Control published the create, in this same call.
+        return encodeProviderCreateResult(output, result, control.projectionSecurityEpoch());
     }
 
     fn builtinProviderUpdateBaseUrl(
@@ -4338,15 +4315,21 @@ pub const Dispatcher = struct {
         };
         return switch (self.platform.open_directory_fn(self.platform.context, directory)) {
             .opened => "{\"opened\":true}",
-            .directory_unavailable => self.workspaceOpenFailed("directory_unavailable", directory),
-            .system_open_failed => self.workspaceOpenFailed("system_open_failed", directory),
+            .directory_unavailable => |err| self.workspaceOpenFailed("directory_unavailable", directory, err),
+            .system_open_failed => |err| self.workspaceOpenFailed("system_open_failed", directory, err),
         };
     }
 
-    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8) []const u8 {
+    fn workspaceOpenFailed(self: *Dispatcher, comptime reason: []const u8, directory: []const u8, err: anyerror) []const u8 {
         if (self.log_sink) |sink| sink.record(.@"error", .@"workspace.open_failed", .{
-            .origin = log.Origin.environment,
+            // The Host had no runtime or was asked off its thread; anything else
+            // is the folder or the system that opens it.
+            .origin = switch (err) {
+                error.WrongThread, error.RuntimeUnavailable => log.Origin.internal,
+                else => .environment,
+            },
             .reason = log.literal(reason),
+            .@"error" = err,
             .path = log.PathFeatures.init(directory, .workspace, directory.len >= std.Io.Dir.max_path_bytes),
         });
         return "{\"opened\":false,\"reason\":\"" ++ reason ++ "\"}";
@@ -4675,7 +4658,7 @@ pub const Dispatcher = struct {
         } else control.createTaskForWorkspace(workspace_request, project_id, model_selection, parsed.value.expectedSkillCatalogRevision, skill_selection_revision, .{ .interactive = approval_mode });
         const task_id = creation catch |err| {
             if (err == error.TaskBusy and parsed.value.handoff != null) return encodeTaskCreateResult(output, false, null, null, null, "history_unavailable", null, null);
-            if (taskCreateRejection(err)) |reason|
+            if (product_control.taskCreateRejection(err)) |reason|
                 return encodeTaskCreateResult(output, false, null, null, null, reason, if (err == error.SessionReleaseFailed) control.sessionReleaseFailureTaskId() else null, null);
             return err;
         };
@@ -4758,7 +4741,7 @@ pub const Dispatcher = struct {
             binding_epoch,
             control_input,
         ) catch |err| {
-            if (taskRunRejection(err)) |reason|
+            if (product_control.taskRunRejection(err)) |reason|
                 return encodeTaskRunResult(output, false, task_id, null, reason);
             return err;
         };
@@ -5026,7 +5009,7 @@ pub const Dispatcher = struct {
         const expected_revision = try handlers.parseWireId(parsed.value.expectedApprovalRevision);
         if (task_id == 0 or epoch == 0 or expected_revision == 0) return error.InvalidBridgeId;
         const revision = (try self.requireProductControl()).setApprovalMode(task_id, parsed.value.targetMode, epoch, expected_revision) catch |err| {
-            if (taskApprovalModeRejection(err)) |reason|
+            if (product_control.taskApprovalModeRejection(err)) |reason|
                 return encodeTaskApprovalModeResult(output, task_id, null, reason);
             return err;
         };
@@ -5080,7 +5063,7 @@ pub const Dispatcher = struct {
                 .expected_catalog_generation = catalog_generation,
             },
         ) catch |err| {
-            if (taskModelSelectionRejection(err)) |reason| {
+            if (product_control.taskModelSelectionRejection(err)) |reason| {
                 self.notifyCommitted();
                 return encodeTaskModelSelectionResult(
                     output,
@@ -5124,7 +5107,7 @@ pub const Dispatcher = struct {
             task_id,
             binding_epoch,
         ) catch |err| {
-            if (taskCompactRejection(err)) |reason|
+            if (product_control.taskCompactRejection(err)) |reason|
                 return encodeTaskCompactResult(
                     output,
                     false,
@@ -5167,7 +5150,7 @@ pub const Dispatcher = struct {
             task_id,
             binding_epoch,
         ) catch |err| {
-            if (taskRestoreRejection(err)) |reason|
+            if (product_control.taskRestoreRejection(err)) |reason|
                 return encodeTaskRestoreResult(
                     output,
                     false,
@@ -5381,11 +5364,11 @@ pub const Dispatcher = struct {
                 parsed.value.expectedSelectionRevision,
             ),
         }) catch |err| {
-            const reason = skillMutationRejection(err) orelse return err;
+            const reason = product_control.skillMutationReason(err) orelse return err;
             return std.fmt.bufPrint(
                 output,
                 "{{\"applied\":false,\"selectionRevision\":null,\"reason\":\"{s}\"}}",
-                .{reason},
+                .{@tagName(reason)},
             );
         };
         self.notifyCommitted();
@@ -5540,14 +5523,14 @@ pub const Dispatcher = struct {
                     control.retrySkillVerification(install_id);
             },
         } catch |err| {
-            if (skillMutationRejection(err)) |reason| {
-                if (skillMutationMayHaveCommitted(err)) self.notifyCommitted();
+            if (product_control.skillMutationReason(err)) |reason| {
+                if (product_control.skillMutationMayHaveCommitted(err)) self.notifyCommitted();
                 return encodeSkillMutationResult(
                     output,
                     false,
                     null,
                     false,
-                    reason,
+                    @tagName(reason),
                 );
             }
             return err;
@@ -5593,7 +5576,7 @@ pub const Dispatcher = struct {
             install_id,
         ) catch |err| return encodeSkillDetailUnavailable(
             output,
-            skillMutationRejection(err) orelse "detail_unavailable",
+            @tagName(product_control.skillDetailReason(err)),
         );
         defer detail.deinit();
         return encodeSkillDetail(output, &detail);
@@ -5609,6 +5592,27 @@ pub const Dispatcher = struct {
         const revision = try handlers.parseWireId(parsed.value.installationRevision);
         const control = try self.requireProductControl();
         return self.finishMcpMutation(control, output, try control.cancelMcpInstallation(parsed.value.serverId, revision));
+    }
+
+    /// The Office card's answer. The continuation's sentence is the
+    /// Renderer's, in the interface language; the Host checks it as a sent
+    /// message, never its words.
+    fn answerOfficeRequest(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
+        var parsed = try handlers.parsePayload(handlers.OfficeAnswerRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        const run_id = try handlers.parseWireId(parsed.value.runId);
+        const action = std.meta.stringToEnum(product_control.Runtime.OfficeAction, parsed.value.action) orelse return error.InvalidBridgePayload;
+        if (task_id == 0 or run_id == 0 or (action == .@"continue") != (parsed.value.text != null)) return error.InvalidBridgePayload;
+        if (parsed.value.text) |text| if (text.len == 0 or text.len > 1024) return error.InvalidBridgePayload;
+        const accepted = try (try self.requireProductControl()).answerOfficeRequest(task_id, run_id, parsed.value.revision, action, parsed.value.text);
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"accepted\":{}}}", .{accepted});
     }
 
     fn createMcpStdioServer(
@@ -5727,7 +5731,12 @@ pub const Dispatcher = struct {
         const pending = self.mcp_draft_probe orelse return;
         var buffer: [32 * 1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        std.json.Stringify.value(.{ .outcome = "redirected", .endpoint = result.redirected }, .{}, &writer) catch return self.finishMcpHttpDraft("failed");
+        std.json.Stringify.value(.{ .outcome = "redirected", .endpoint = result.redirected }, .{}, &writer) catch |err| {
+            // The probe itself is recorded with its result; answering it
+            // failed here.
+            self.recordCommandFailure(@field(commands.Name, commands.mcp_probe_http_draft), err);
+            return self.finishMcpHttpDraft("failed");
+        };
         self.mcp_draft_probe = null;
         pending.success(writer.buffered());
     }
@@ -5777,7 +5786,10 @@ pub const Dispatcher = struct {
         const saved = result orelse return reply.success("{\"outcome\":\"failed\"}");
         const control = self.control orelse return reply.success("{\"outcome\":\"unavailable\"}");
         var buffer: [256]u8 = undefined;
-        const response = self.finishMcpCreate(control, &buffer, saved) catch return reply.success("{\"outcome\":\"unavailable\"}");
+        const response = self.finishMcpCreate(control, &buffer, saved) catch |err| {
+            self.recordCommandFailure(@field(commands.Name, commands.mcp_verify_add_http_draft), err);
+            return reply.success("{\"outcome\":\"unavailable\"}");
+        };
         reply.success(response);
     }
 
@@ -6950,7 +6962,44 @@ fn encodeExecutionResult(
     output: []u8,
     result: models_contract.CommandResult,
 ) ![]const u8 {
-    const error_code: []const u8 = if (result.accepted)
+    var writer = std.Io.Writer.fixed(output);
+    writer.print(
+        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null}}",
+        .{ result.accepted, executionErrorCode(result) },
+    ) catch return error.NoSpaceLeft;
+    return writer.buffered();
+}
+
+/// A provider create's receipt: the Execution command result, the source an
+/// accepted create committed (null otherwise), and the security epoch the
+/// projection is in once Control has published the command.
+fn encodeProviderCreateResult(
+    output: []u8,
+    result: models_contract.CommandResult,
+    security_epoch: u64,
+) ![]const u8 {
+    if (result.accepted != (result.created != null) or security_epoch == 0)
+        return error.InvalidModelsCommandResult;
+    var writer = std.Io.Writer.fixed(output);
+    writer.print(
+        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null,\"provider\":",
+        .{ result.accepted, executionErrorCode(result) },
+    ) catch return error.NoSpaceLeft;
+    if (result.created) |*created| {
+        writer.writeAll("{\"id\":") catch return error.NoSpaceLeft;
+        std.json.Stringify.value(created.id(), .{}, &writer) catch return error.NoSpaceLeft;
+        writer.print(
+            ",\"providerRevision\":\"{d}\",\"sourceGeneration\":\"{d}\",\"catalogGeneration\":\"{d}\"}}",
+            .{ created.provider_revision, created.source_generation, created.catalog_generation },
+        ) catch return error.NoSpaceLeft;
+    } else writer.writeAll("null") catch return error.NoSpaceLeft;
+    writer.print(",\"securityEpoch\":\"{d}\"}}", .{security_epoch}) catch
+        return error.NoSpaceLeft;
+    return writer.buffered();
+}
+
+fn executionErrorCode(result: models_contract.CommandResult) []const u8 {
+    return if (result.accepted)
         "none"
     else switch (result.error_code.?) {
         .authorization_unavailable => "authorization_unavailable",
@@ -6967,12 +7016,6 @@ fn encodeExecutionResult(
         .operation_in_progress => "operation_in_progress",
         .user_cancelled => "user_cancelled",
     };
-    var writer = std.Io.Writer.fixed(output);
-    writer.print(
-        "{{\"accepted\":{},\"errorCode\":\"{s}\",\"attemptId\":null}}",
-        .{ result.accepted, error_code },
-    ) catch return error.NoSpaceLeft;
-    return writer.buffered();
 }
 
 /// Some public commands deliver domain outcomes through the SDK's
@@ -7007,7 +7050,6 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.WorkspaceCapacity,
             error.SessionCapacity,
             error.RunCapacity,
-            error.ScheduleTimerUnavailable,
             error.WorkspaceUnavailable,
             error.InvalidWorkspace,
             error.UnknownWorkspace,
@@ -7018,6 +7060,21 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.UnknownScheduledTask,
             error.ScheduledTaskNeedsAttention,
             => null,
+            // The Host clock the schedule reads was not there: the run the
+            // person asked for could not start.
+            error.ScheduleTimerUnavailable => .environment,
+            else => .internal,
+        },
+        // Product records a Task deletion that failed, with where it stopped
+        // and why; these are the names the command answers it with.
+        @field(commands.Name, commands.delete_task) => switch (err) {
+            error.TaskPersistenceFailed, error.TaskPersistenceOutcomeUnknown => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.feedback_stage) => switch (err) {
+            // A session too large to send is the person's own.
+            error.FeedbackTooLarge => null,
+            // The Renderer named a key or an offset the Host did not give it.
             else => .internal,
         },
         @field(commands.Name, commands.choose_workspace), @field(commands.Name, commands.add_project) => switch (err) {
@@ -7028,144 +7085,74 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
         },
         @field(commands.Name, commands.update_scheduled_task), @field(commands.Name, commands.delete_scheduled_task), @field(commands.Name, commands.set_scheduled_task_enabled) => switch (err) {
             error.ScheduledTaskEpochMismatch, error.UnknownScheduledTask, error.ScheduledTaskNeedsAttention => null,
+            // A schedule the person wrote that does not validate.
+            error.InvalidSchedule, error.InvalidScheduledTaskInput => .user,
+            else => .internal,
+        },
+        @field(commands.Name, commands.create_scheduled_task) => switch (err) {
+            error.InvalidSchedule, error.InvalidScheduledTaskInput => .user,
+            else => .internal,
+        },
+        // The Task or Run the person acted on has ended or moved on.
+        @field(commands.Name, commands.stop), @field(commands.Name, commands.cancel) => switch (err) {
+            error.UnknownTask, error.TaskClosing, error.NoSuchRun => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.respond_ui) => switch (err) {
+            // The request was answered, withdrawn or replaced meanwhile.
+            error.UnknownTask, error.TaskClosing, error.NoSuchRun, error.NoPendingUiRequest, error.StaleUiResponse => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.cancel_compact) => switch (err) {
+            error.UnknownTask, error.NoSuchCompact => null,
+            else => .internal,
+        },
+        // Without a reason of their own, these still answer the request:
+        // a restore or a renewal under way, history whose last write is
+        // not known yet, or a Session still closing or none free.
+        @field(commands.Name, commands.run), @field(commands.Name, commands.restore_task) => switch (err) {
+            error.RestoreBusy,
+            error.McpRestoreBusy,
+            error.TaskPersistenceOutcomeUnknown,
+            error.RecoveryUnavailable,
+            error.SessionReleasing,
+            error.SessionCapacity,
+            error.TaskClosing,
+            => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.cancel_attachment_add) => switch (err) {
+            // The add is between steps; the Renderer asks again.
+            error.AttachmentCancelBusy => null,
+            else => .internal,
+        },
+        // Attachments records a staged file it could not remove where the
+        // removal failed.
+        @field(commands.Name, commands.release_attachment), @field(commands.Name, commands.cancel_attachment_receive), @field(commands.Name, commands.finish_attachment_receive) => switch (err) {
+            error.CleanupFailed => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.choose_automatic_workspace_root), @field(commands.Name, commands.reset_automatic_workspace_root), @field(commands.Name, commands.retry_automatic_workspace_root) => switch (err) {
+            // Another change of the root came first.
+            error.AutomaticWorkspaceRootGenerationMismatch => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.preview_file), @field(commands.Name, commands.describe_file), @field(commands.Name, commands.list_directory), @field(commands.Name, commands.media_preview), @field(commands.Name, commands.media_thumbnail) => switch (err) {
+            // A preview released or replaced before its open arrived.
+            error.StalePreviewRequest => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.window_chrome_refresh), @field(commands.Name, commands.window_chrome_control), @field(commands.Name, commands.window_chrome_disconnect) => switch (err) {
+            // The page asked for a document the window has since replaced.
+            error.StaleWindowChromeDocument => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.read_run_process), @field(commands.Name, commands.snapshot) => switch (err) {
+            // Read before the first projection was published.
+            error.InvalidViewRequest => null,
             else => .internal,
         },
         else => .internal,
-    };
-}
-
-fn taskCreateRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.SessionReleasing => "session_releasing",
-        error.SessionReleaseFailed => "session_close_failed",
-        error.SessionCapacity => "session_capacity",
-        error.ExecutionUnavailable, error.ExecutionInUse => "execution_unavailable",
-        error.ScheduledTaskPersistenceUnavailable => "schedule_persistence_unavailable",
-        error.ScheduledTaskPersistenceFailed => "schedule_persistence_failed",
-        error.ScheduledTaskPersistenceOutcomeUnknown => "schedule_persistence_outcome_unknown",
-        error.HandoffConflict => "handoff_changed",
-        error.TaskPersistenceUnavailable, error.TaskPersistenceFailed => "history_unavailable",
-        error.InvalidWorkspace => "workspace_unavailable",
-        error.ProjectUnavailable => "project_unavailable",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.WorkspaceRemovalInProgress => "workspace_removing",
-        error.CatalogLoading => "catalog_loading",
-        error.CatalogUnavailable => "catalog_unavailable",
-        error.ModelSelectionChanged => "model_selection_changed",
-        error.StaleCatalog => "stale_catalog",
-        error.TaskCapacity, error.ProjectionCapacity => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskRunRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.BindingEpochMismatch => "binding_changed",
-        error.ExecutionUnavailable, error.ExecutionGenerationMismatch => "binding_unavailable",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.TaskBusy => "task_busy",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.WorkspaceRemovalInProgress => "workspace_removing",
-        error.CatalogLoading => "catalog_loading",
-        error.CatalogUnavailable => "catalog_unavailable",
-        error.StaleCatalog => "stale_catalog",
-        error.SkillNotFound => "skill_not_found",
-        error.SkillUnavailable => "skill_unavailable",
-        error.InvalidSkillArguments => "invalid_skill_arguments",
-        error.MissingInstruction => "missing_instruction",
-        error.UnsupportedType => "unsupported_attachment",
-        error.McpSelectionUpdateFailed => "mcp_update_failed",
-        error.RunCapacity, error.QueueFull, error.ProjectionCapacity => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskApprovalModeRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.UnknownTask => "task_not_found",
-        error.BindingEpochMismatch => "stale_binding",
-        error.ApprovalRevisionMismatch => "stale_revision",
-        error.TaskBusy => "busy",
-        error.TaskClosing => "task_closed",
-        error.UnsupportedPermissionProfile => "unsupported_interaction",
-        error.ApprovalUnavailable => "unavailable",
-        error.ApprovalRevisionExhausted => "revision_exhausted",
-        error.ReviewGenerationExhausted => "review_exhausted",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskModelSelectionRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.TaskPersistenceUnavailable => "persistence_unavailable",
-        error.TaskPersistenceFailed => "persistence_failed",
-        error.TaskPersistenceOutcomeUnknown => "persistence_outcome_unknown",
-        error.InvalidTaskModel, error.ModelSelectionChanged => "model_selection_changed",
-        error.TaskModelMismatch => "model_changed",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.TaskBusy, error.SessionNotIdle => "task_busy",
-        error.ExecutorShuttingDown => "shutting_down",
-        error.ProjectionCapacity, error.OutOfMemory => "capacity_reached",
-        else => null,
-    };
-}
-
-fn taskCompactRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.BindingEpochMismatch => "binding_changed",
-        error.ExecutionUnavailable, error.ExecutionGenerationMismatch => "binding_unavailable",
-        error.UnknownTask, error.TaskClosing => "task_unavailable",
-        error.UnknownWorkspace,
-        error.WorkspaceUnavailable,
-        error.WorkspaceIdentityUntrusted,
-        error.WorkspaceEpochMismatch,
-        error.WorkspaceRemovalInProgress,
-        => "task_unavailable",
-        // Admitting the model for a compaction can defer a credential renewal
-        // or start the rebind an installed source change requires.
-        error.TaskBusy,
-        error.TaskPersistenceOutcomeUnknown,
-        error.RestoreBusy,
-        error.McpRestoreBusy,
-        => "task_busy",
-        error.RecoveryUnavailable,
-        error.SessionReleasing,
-        error.SessionCapacity,
-        error.SessionReleaseFailed,
-        => "binding_unavailable",
-        error.NoSuchRun => "no_history",
-        error.CompactCapacity,
-        error.CompactIdExhausted,
-        error.RestoreAttemptExhausted,
-        error.QueueFull,
-        error.ProjectionCapacity,
-        error.OutOfMemory,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
-    };
-}
-
-fn taskRestoreRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.SessionReleasing => "session_releasing",
-        error.SessionReleaseFailed => "session_close_failed",
-        error.SessionCapacity => "session_capacity",
-        error.BindingEpochMismatch => "binding_changed",
-        error.UnknownTask => "task_unavailable",
-        error.RecoveryUnavailable, error.TaskBusy => "recovery_unavailable",
-        error.RestoreAttemptExhausted,
-        error.QueueFull,
-        error.ProjectionCapacity,
-        error.OutOfMemory,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        else => null,
     };
 }
 
@@ -7253,61 +7240,6 @@ fn parseSkillInstallId(value: []const u8) !skill_management.InstallId {
     _ = std.fmt.hexToBytes(&result, value) catch
         return error.InvalidBridgePayload;
     return result;
-}
-
-fn skillMutationRejection(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.InvalidAsset,
-        error.InvalidDefinition,
-        error.SkillDefinitionMissing,
-        error.SourceUnavailable,
-        error.ArchiveCorrupt,
-        error.InvalidSkillId,
-        => "source_changed",
-        error.AssetNotFound, error.SkillNotFound => "asset_unavailable",
-        error.TransactionAlreadyActive,
-        error.TransactionMissing,
-        error.InvalidTransaction,
-        error.RevisionMismatch,
-        error.StaleCatalog,
-        error.CatalogUnavailable,
-        => "state_changed",
-        error.TargetAlreadyExists, error.DuplicateTarget => "target_exists",
-        error.TaskBusy => "busy",
-        error.CatalogLoading => "catalog_loading",
-        error.WorkspaceEpochMismatch => "workspace_changed",
-        error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted => "workspace_unavailable",
-        error.ProjectionCapacity,
-        error.QueueFull,
-        error.WorkspaceCapacity,
-        error.RevisionExhausted,
-        error.StoreTooLarge,
-        error.StoreEncodeFailed,
-        => "capacity_reached",
-        error.ExecutorShuttingDown => "shutting_down",
-        error.PersistenceFailed,
-        error.PersistenceOutcomeUnknown,
-        error.WriteFailed,
-        error.FileTransactionFailed,
-        error.CandidateUnavailable,
-        error.TargetUnavailable,
-        error.RootUnavailable,
-        error.RecoveryUnavailable,
-        => "local_storage_failed",
-        else => null,
-    };
-}
-
-fn skillMutationMayHaveCommitted(err: anyerror) bool {
-    return switch (err) {
-        error.PersistenceFailed,
-        error.PersistenceOutcomeUnknown,
-        error.FileTransactionFailed,
-        error.CandidateUnavailable,
-        error.TargetUnavailable,
-        => true,
-        else => false,
-    };
 }
 
 fn validSessionBlocker(accepted: bool, reason: ?[]const u8, task_id: ?u64) bool {
@@ -7879,78 +7811,86 @@ test "attachment media commands bind the draft grant to this connection and wind
 
     const output = try std.testing.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
     defer std.testing.allocator.free(output);
-    const thumbnail = native.registry.find(commands.media_thumbnail).?;
-    const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    // The thumbnail tier is asynchronous like the viewer tier and shares its
+    // preview ids; an attachment's chip is answered within the request.
+    var thumbs: Capture = .{ .control = control };
+    defer thumbs.deinit();
+    const Answer = struct {
+        fn of(capture: *Capture) !std.json.Parsed(std.json.Value) {
+            return std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+        }
+        fn state(capture: *Capture) ![]const u8 {
+            var parsed = try of(capture);
+            defer parsed.deinit();
+            const result = parsed.value.object.get("result") orelse return "rejected";
+            const value = result.object.get("state").?.string;
+            inline for (.{ "ready", "missing", "error", "unsupported" }) |name| if (std.mem.eql(u8, value, name)) return name;
+            return error.TestUnexpectedResult;
+        }
+        fn foreign(native_value: native_sdk.bridge.Dispatcher, capture: *Capture, payload_text: []const u8) !void {
+            const handler = native_value.async_registry.find(commands.media_thumbnail).?;
+            const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 4 };
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = payload_text }, .source = source }, .{ .context = capture, .source = source, .respond_fn = Capture.receive });
+        }
+    };
+    try std.testing.expect(native.registry.find(commands.media_thumbnail) == null);
+    const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"10\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
     defer std.testing.allocator.free(payload);
-    const request: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = payload },
-        .source = .{ .origin = "zero://app", .window_id = 3 },
-    };
-    const foreign: native_sdk.bridge.Invocation = .{ .request = request.request, .source = .{ .origin = "zero://app", .window_id = 4 } };
-    if (thumbnail.invoke_fn(thumbnail.context, foreign, output)) |_| return error.ForeignWindowThumbnailAllowed else |_| {}
-    const result = try thumbnail.invoke_fn(thumbnail.context, request, output);
-    var decoded_result = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result, .{});
-    defer decoded_result.deinit();
-    const item = decoded_result.value.object.get("thumbnail").?.object;
-    try std.testing.expectEqualStrings("ready", decoded_result.value.object.get("state").?.string);
-    try std.testing.expectEqualStrings("image/png", item.get("mediaType").?.string);
-    try std.testing.expectEqual(@as(i64, 3), item.get("width").?.integer);
-    try std.testing.expectEqual(@as(i64, 2), item.get("height").?.integer);
-    const encoded = item.get("dataBase64").?.string;
-    const decoded = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
-    defer std.testing.allocator.free(decoded);
-    try std.base64.standard.Decoder.decode(decoded, encoded);
-    // The chip receives the derived PNG, never the staged original's identity.
-    try std.testing.expect(std.mem.startsWith(u8, decoded, "\x89PNG\r\n\x1a\n"));
-    try std.testing.expect(result.len < native_sdk.bridge.max_result_bytes);
-
-    // An unregistered kind or a malformed token fails closed; a token this
-    // connection does not hold is an ordinary missing state.
-    for ([_][]const u8{
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"inputAttachment\",\"token\":\"" ++ "a" ** 48 ++ "\"}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"nothex\"}}",
-    }) |invalid| {
-        const rejected: native_sdk.bridge.Invocation = .{
-            .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = invalid },
-            .source = request.source,
-        };
-        if (thumbnail.invoke_fn(thumbnail.context, rejected, output)) |_| return error.InvalidTargetAccepted else |_| {}
+    try Answer.foreign(native, &thumbs, payload);
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+    const before = thumbs.calls;
+    try thumbs.invoke(native, commands.media_thumbnail, "{\"generation\":\"1\",\"previewId\":\"11\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ "b" ** 48 ++ "\"}}");
+    try std.testing.expectEqual(before + 1, thumbs.calls);
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    const draft_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"12\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(draft_payload);
+    try thumbs.invoke(native, commands.media_thumbnail, draft_payload);
+    {
+        var decoded_result = try Answer.of(&thumbs);
+        defer decoded_result.deinit();
+        const result = decoded_result.value.object.get("result").?.object;
+        const item = result.get("thumbnail").?.object;
+        try std.testing.expectEqualStrings("ready", result.get("state").?.string);
+        try std.testing.expectEqualStrings("image/png", item.get("mediaType").?.string);
+        try std.testing.expectEqual(@as(i64, 3), item.get("width").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), item.get("height").?.integer);
+        // A chip's derivative does not record the original's size.
+        try std.testing.expect(item.get("sourceWidth").? == .null and item.get("sourceHeight").? == .null);
+        const encoded = item.get("dataBase64").?.string;
+        const decoded = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
+        defer std.testing.allocator.free(decoded);
+        try std.base64.standard.Decoder.decode(decoded, encoded);
+        // The chip receives the derived PNG, never the staged original's identity.
+        try std.testing.expect(std.mem.startsWith(u8, decoded, "\x89PNG\r\n\x1a\n"));
     }
-    const unknown_payload = "{\"generation\":\"1\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"" ++ "b" ** 48 ++ "\"}}";
-    const unknown: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = unknown_payload },
-        .source = request.source,
-    };
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, unknown, output));
+    // An id at or below the last one seen is a request already released.
+    try thumbs.invoke(native, commands.media_thumbnail, draft_payload);
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+
+    // An unregistered kind or a malformed token fails closed.
+    for ([_][]const u8{
+        "{\"generation\":\"1\",\"previewId\":\"20\",\"target\":{\"kind\":\"inputAttachment\",\"token\":\"" ++ "a" ** 48 ++ "\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"21\",\"target\":{\"kind\":\"draftAttachment\",\"token\":\"nothex\"}}",
+        "{\"generation\":\"1\",\"previewId\":\"22\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"0\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}",
+        "{\"generation\":\"1\",\"previewId\":\"23\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"\"},\"index\":0}}",
+    }) |invalid| {
+        try thumbs.invoke(native, commands.media_thumbnail, invalid);
+        try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
+    }
 
     // A Task-owned target needs no grant: the Bridge proves the shape and the
     // window, and Product answers for the message. This Task's message has no
     // image attachment, so it is an ordinary missing state rather than an
     // error, and another window cannot ask at all.
-    const sent_payload = "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}";
-    const sent: native_sdk.bridge.Invocation = .{
-        .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = sent_payload },
-        .source = request.source,
-    };
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, sent, output));
-    const sent_foreign: native_sdk.bridge.Invocation = .{ .request = sent.request, .source = .{ .origin = "zero://app", .window_id = 4 } };
-    if (thumbnail.invoke_fn(thumbnail.context, sent_foreign, output)) |_| return error.ForeignWindowThumbnailAllowed else |_| {}
-    for ([_][]const u8{
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"0\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"0\"},\"index\":0}}",
-        "{\"generation\":\"1\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"submission\",\"operationId\":\"\"},\"index\":0}}",
-    }) |invalid| {
-        const rejected: native_sdk.bridge.Invocation = .{
-            .request = .{ .id = "thumb", .command = commands.media_thumbnail, .payload = invalid },
-            .source = request.source,
-        };
-        if (thumbnail.invoke_fn(thumbnail.context, rejected, output)) |_| return error.InvalidTargetAccepted else |_| {}
-    }
+    try thumbs.invoke(native, commands.media_thumbnail, "{\"generation\":\"1\",\"previewId\":\"30\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}");
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    try Answer.foreign(native, &thumbs, "{\"generation\":\"1\",\"previewId\":\"31\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}");
+    try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
 
     // The viewer tier shares the File Preview grant, chunk reader and release.
     var opened: Capture = .{ .control = control };
     defer opened.deinit();
-    const preview_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"1\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    const preview_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"40\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
     defer std.testing.allocator.free(preview_payload);
     try opened.invoke(native, commands.media_preview, preview_payload);
     try opened.wait(&boundary, 1);
@@ -7958,12 +7898,14 @@ test "attachment media commands bind the draft grant to this connection and wind
     defer response.deinit();
     const image = response.value.object.get("result").?.object.get("image").?.object;
     try std.testing.expectEqualStrings("image/jpeg", image.get("mediaType").?.string);
-    const chunk_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"1\",\"token\":\"{s}\",\"offset\":\"0\",\"securityEpoch\":\"{s}\"}}", .{ image.get("token").?.string, image.get("securityEpoch").?.string });
+    // Within the WebView limits the viewer gets the original itself.
+    try std.testing.expect(image.get("original").? == .null);
+    const chunk_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"40\",\"token\":\"{s}\",\"offset\":\"0\",\"securityEpoch\":\"{s}\"}}", .{ image.get("token").?.string, image.get("securityEpoch").?.string });
     defer std.testing.allocator.free(chunk_payload);
     const reader = native.registry.find(commands.read_preview_image).?;
     const chunk_result = try reader.invoke_fn(reader.context, .{
         .request = .{ .id = "read", .command = commands.read_preview_image, .payload = chunk_payload },
-        .source = request.source,
+        .source = .{ .origin = "zero://app", .window_id = 3 },
     }, output);
     var chunk = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chunk_result, .{});
     defer chunk.deinit();
@@ -7973,13 +7915,16 @@ test "attachment media commands bind the draft grant to this connection and wind
     try std.testing.expectEqualStrings(jpeg, original);
     var released: Capture = .{ .control = control };
     defer released.deinit();
-    try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"1\"}");
+    try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"40\"}");
     try std.testing.expect(!control.hasFilePreviews());
 
     // A consumed grant takes both tiers with it: the draft no longer owns it.
     boundary.attachment_grants.consume(&.{token}, 1, 3);
-    try std.testing.expectEqualStrings("{\"state\":\"missing\"}", try thumbnail.invoke_fn(thumbnail.context, request, output));
-    const retry_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"2\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    const consumed_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"41\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
+    defer std.testing.allocator.free(consumed_payload);
+    try thumbs.invoke(native, commands.media_thumbnail, consumed_payload);
+    try std.testing.expectEqualStrings("missing", try Answer.state(&thumbs));
+    const retry_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"42\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
     defer std.testing.allocator.free(retry_payload);
     try opened.invoke(native, commands.media_preview, retry_payload);
     try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"state\":\"missing\"") != null);
@@ -8069,8 +8014,19 @@ test "file preview native grants bind authority and cancellation and expire with
     var released: Capture = .{ .control = control, .released_check = true };
     defer released.deinit();
     try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"1\"}");
+    // A preview released before its open is answered, and is not a failure;
+    // a request the Bridge cannot read is recorded.
+    var records: log.testing.Records = .{ .only = .@"bridge.command_failed" };
+    boundary.log_sink = records.sink();
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"1\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
     try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"state\":\"error\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+    var malformed: Capture = .{ .control = control };
+    defer malformed.deinit();
+    try malformed.invoke(native, commands.preview_file, "{}");
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "internal", .command = commands.preview_file, .@"error" = "InvalidBridgePayload" });
+    boundary.log_sink = null;
     try std.testing.expect(!control.hasFilePreviews());
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"2\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
     try opened.wait(&boundary, 2);
@@ -8357,10 +8313,28 @@ test "file preview async response preserves the exact bounded wire shape" {
     try std.testing.expectEqualStrings("image/png", result.get("image").?.object.get("mediaType").?.string);
     try std.testing.expectEqualStrings("", result.get("content").?.string);
     try std.testing.expect(result.get("image").?.object.get("dataBase64") == null);
-    const fixture = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("file_preview_image.fixture"), .{});
-    defer fixture.deinit();
-    try std.testing.expectEqualStrings(fixture.value.object.get("image").?.object.get("token").?.string, result.get("image").?.object.get("token").?.string);
+    const image_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, image.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(image_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_image.fixture"), "\r\n"), image_encoded);
     try std.testing.expect(capture.response.?.len < native_sdk.bridge.max_result_bytes);
+    // An original past the WebView limits is delivered as the Host's fit of
+    // it, and says the original's size.
+    capture.reset();
+    var fitted_descriptor = descriptor;
+    fitted_descriptor.media = .{ .id = 3, .size_bytes = 1024 * 1024, .width = 2880, .height = 2880, .media_type = "image/jpeg", .security_epoch = 1, .original = .{ .width = 6016, .height = 6016 } };
+    Dispatcher.respondFilePreview(responder, "preview-fitted", .ready, "", false, false, fitted_descriptor);
+    var fitted = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer fitted.deinit();
+    const fitted_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, fitted.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(fitted_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_fitted.fixture"), "\r\n"), fitted_encoded);
+    // A thumbnail arrives whole in its answer, in the shape the Renderer
+    // decodes; past the derivation limits it says why it is a file.
+    var thumbnail_output: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("media_thumbnail.fixture"), "\r\n"), try Dispatcher.writeMediaThumbnail(&thumbnail_output, .ready, .{ .bytes = "\x00\x00\x00", .width = 1024, .height = 576, .media_type = "image/jpeg", .security_epoch = 1, .source = .{ .width = 3840, .height = 2160 } }));
+    try std.testing.expectEqualStrings("{\"state\":\"unsupported\",\"reason\":\"image_limit\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .image_limit, null));
+    try std.testing.expectEqualStrings("{\"state\":\"error\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .stale_security, null));
+    try std.testing.expectEqualStrings("{\"state\":\"error\"}", try Dispatcher.writeMediaThumbnail(&thumbnail_output, .ready, null));
     capture.reset();
     Dispatcher.respondFilePreview(responder, "preview-busy", .busy, "must not appear", true, true, descriptor);
     var busy = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
@@ -8528,6 +8502,153 @@ test "Account command response encoding rejects inconsistent attempt metadata" {
     );
 }
 
+test "a provider create's receipt names the committed source only when accepted" {
+    var output: [512]u8 = undefined;
+    const created: models_contract.CreatedProvider = .of(.{
+        .id = "custom-provider-0123456789abcdef0123456789abcdef",
+        .display_name = "Provider",
+        .protocol = .openai_chat_completions,
+        .normalized_base_url = "https://example.com/v1/chat/completions",
+        .state = .configuring,
+        .credential_status = .ready,
+        .enabled = true,
+        .provider_revision = 7,
+        .source_generation = 11,
+        .catalog_generation = 13,
+    });
+    try std.testing.expectEqualStrings(
+        std.mem.trimEnd(u8, @embedFile("provider_create.fixture"), "\r\n"),
+        try encodeProviderCreateResult(&output, .{ .accepted = true, .created = created }, 2),
+    );
+    // A refusal names no source, and still says which epoch it answered in.
+    try std.testing.expectEqualStrings(
+        "{\"accepted\":false,\"errorCode\":\"custom_provider_persistence_unavailable\",\"attemptId\":null,\"provider\":null,\"securityEpoch\":\"3\"}",
+        try encodeProviderCreateResult(&output, .rejected(.persistence_unavailable), 3),
+    );
+    // Neither half a receipt nor one without an epoch goes out.
+    var named_refusal: models_contract.CommandResult = .rejected(.invalid_provider);
+    named_refusal.created = created;
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, named_refusal, 3));
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, .acceptedResult(), 3));
+    try std.testing.expectError(error.InvalidModelsCommandResult, encodeProviderCreateResult(&output, .{ .accepted = true, .created = created }, 0));
+}
+
+test "a provider create answers with the source it committed and the epoch Control published it in" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, output: []u8, command: []const u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"q\",\"command\":\"{s}\",\"payload\":{s}}}", .{ command, payload }) catch unreachable;
+            return n.dispatch(request, .{ .origin = "zero://app", .window_id = 3 }, output);
+        }
+    };
+    // Each create gets its own slot; keys are kept per slot.
+    const Vault = struct {
+        const prefix = "custom-provider-" ++ "0" ** 31;
+        slots: u8 = 0,
+        secrets: [4][64]u8 = undefined,
+        lengths: [4]usize = @splat(0),
+
+        fn index(slot: []const u8) usize {
+            return slot[slot.len - 1] - '0';
+        }
+        fn generate(context: *anyopaque, output: *[fixture.models_ports.credential_slot_bytes]u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(output[0..prefix.len], prefix);
+            output[output.len - 1] = '0' + self.slots;
+            self.slots += 1;
+        }
+        fn store(context: *anyopaque, slot: []const u8, value: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(self.secrets[index(slot)][0..value.len], value);
+            self.lengths[index(slot)] = value.len;
+        }
+        fn get(context: *anyopaque, slot: []const u8, output: []u8) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const len = self.lengths[index(slot)];
+            if (len == 0) return null;
+            @memcpy(output[0..len], self.secrets[index(slot)][0..len]);
+            return output[0..len];
+        }
+        fn delete(context: *anyopaque, slot: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.lengths[index(slot)] = 0;
+        }
+        fn port(self: *@This()) fixture.models_ports.CredentialVault {
+            return .{ .context = self, .generate_slot_fn = generate, .store_fn = store, .get_fn = get, .delete_fn = delete };
+        }
+    };
+    var control = try product_control.TestSupport.viewFixture();
+    defer control.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var vault: Vault = .{};
+    control.stopCustomProviders();
+    try control.startCustomProviders(root[0..try tmp.dir.realPath(std.testing.io, &root)], vault.port());
+    defer control.stopCustomProviders();
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    var output: [4096]u8 = undefined;
+    _ = Host.dispatch(native, &output, commands.connect, "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}");
+
+    const Receipt = struct {
+        fn expect(owner: *product_control.Runtime, response: []const u8, index: usize, epoch: u64) !void {
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, response, .{});
+            defer parsed.deinit();
+            const result = parsed.value.object.get("result").?.object;
+            try std.testing.expect(result.get("accepted").?.bool);
+            const provider = result.get("provider").?.object;
+            const source = owner.modelsView().custom_providers[index];
+            var digits: [20]u8 = undefined;
+            try std.testing.expectEqualStrings(source.id, provider.get("id").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.provider_revision}), provider.get("providerRevision").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.source_generation}), provider.get("sourceGeneration").?.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{source.catalog_generation}), provider.get("catalogGeneration").?.string);
+            try std.testing.expectEqual(epoch, owner.projectionSecurityEpoch());
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{epoch}), result.get("securityEpoch").?.string);
+        }
+    };
+    // A key nothing knew advances the epoch inside the create: the receipt
+    // carries the advanced one.
+    const first = control.projectionSecurityEpoch();
+    try Receipt.expect(&control, Host.dispatch(native, &output, commands.custom_provider_create, "{\"displayName\":\"Local\",\"protocol\":\"openai_chat_completions\",\"normalizedBaseUrl\":\"http://127.0.0.1:11434/v1/chat/completions\",\"apiKey\":\"first-configured-key-0001\",\"model\":{\"id\":\"model-a\"}}"), 0, first + 1);
+    // A placeholder key is never held, so the epoch stays.
+    try Receipt.expect(&control, Host.dispatch(native, &output, commands.builtin_provider_create, "{\"providerId\":\"deepseek\",\"baseUrl\":\"https://api.deepseek.com\",\"apiKey\":\"ollama\",\"model\":{\"id\":\"deepseek-flash\"}}"), 1, first + 1);
+    // A refusal names no source and answers in the epoch it was refused in.
+    control.stopCustomProviders();
+    var refused = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, Host.dispatch(native, &output, commands.custom_provider_create, "{\"displayName\":\"Local\",\"protocol\":\"openai_chat_completions\",\"normalizedBaseUrl\":\"http://127.0.0.1:11434/v1/chat/completions\",\"apiKey\":\"second-configured-key-02\"}"), .{});
+    defer refused.deinit();
+    const result = refused.value.object.get("result").?.object;
+    try std.testing.expect(!result.get("accepted").?.bool);
+    try std.testing.expect(result.get("provider").? == .null);
+    var digits: [20]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{control.projectionSecurityEpoch()}), result.get("securityEpoch").?.string);
+}
+
 test "Execution command responses preserve the existing Bridge error vocabulary" {
     var output: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
@@ -8573,10 +8694,10 @@ test "Task model selection result acknowledges intent revision and preserves typ
     );
     try std.testing.expectEqualStrings(
         "{\"accepted\":false,\"taskId\":\"3\",\"selectionRevision\":null,\"reason\":\"persistence_outcome_unknown\"}",
-        try encodeTaskModelSelectionResult(&output, false, 3, null, taskModelSelectionRejection(error.TaskPersistenceOutcomeUnknown)),
+        try encodeTaskModelSelectionResult(&output, false, 3, null, product_control.taskModelSelectionRejection(error.TaskPersistenceOutcomeUnknown)),
     );
     // A choice the model list no longer offers reads as a changed list.
-    for ([_]anyerror{ error.ModelSelectionChanged, error.InvalidTaskModel }) |err| try std.testing.expectEqualStrings("model_selection_changed", taskModelSelectionRejection(err).?);
+    for ([_]anyerror{ error.ModelSelectionChanged, error.InvalidTaskModel }) |err| try std.testing.expectEqualStrings("model_selection_changed", product_control.taskModelSelectionRejection(err).?);
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, true, 0, 7, null));
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, true, 3, 0, null));
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, false, 3, 7, "persistence_failed"));
@@ -9173,8 +9294,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
     const fixture = @import("lifecycle_fixture");
     const Harness = struct {
         workspace_path: []const u8,
-        update_calls: usize = 0,
-        update_cancels: usize = 0,
         inbox_calls: usize = 0,
         inbox_cancels: usize = 0,
         inbox_retries: usize = 0,
@@ -9201,11 +9320,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
         completion: ?*const Dialog.Completion = null,
         token: u64 = 0,
 
-        fn checkUpdates(context: *anyopaque) update.CommandOutcome {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.update_calls += 1;
-            return .accepted;
-        }
         fn retryInbox(context: *anyopaque, binding: u64) inbox.CommandOutcome {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.inbox_calls += 1;
@@ -9259,7 +9373,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
         }
-        fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) ?u64 {
+        fn stageFeedback(_: *anyopaque, _: []const u8, offset: u64, text: []const u8) anyerror!u64 {
             return offset + text.len;
         }
         fn describeFeedback(_: *anyopaque) FeedbackDescription {
@@ -9279,17 +9393,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
             if (read.binding != 4) return false;
             responder.success(id, "{\"answered\":true}") catch {};
             return true;
-        }
-        fn downloadUpdate(context: *anyopaque, version: []const u8) update.CommandOutcome {
-            std.testing.expectEqualStrings("0.2.8", version) catch return .rejected;
-            return checkUpdates(context);
-        }
-        fn updateWebsite(context: *anyopaque) bool {
-            return checkUpdates(context) == .accepted;
-        }
-        fn cancelUpdate(context: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.update_cancels += 1;
         }
         fn wake(context: ?*anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(context.?));
@@ -9501,7 +9604,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .refresh_catalog_fn = Harness.refreshModels,
         .reset_store_fn = Harness.resetModels,
     });
-    dispatcher.setUpdatesHost(.{ .context = &harness, .check_fn = Harness.checkUpdates, .download_fn = Harness.downloadUpdate, .website_fn = Harness.updateWebsite, .cancel_fn = Harness.cancelUpdate, .install_fn = Harness.downloadUpdate, .cancel_install_fn = Harness.downloadUpdate, .restart_fn = Harness.downloadUpdate });
     dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .describe_fn = Harness.describeFeedback });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
     const native_dispatcher = dispatcher.register(
@@ -9722,32 +9824,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
         &response,
     );
     try std.testing.expectEqualSlices(notification_text.Locale, &.{ .@"zh-CN", .@"en-US", .@"en-US" }, harness.reported_locales.items);
-    for ([_][]const u8{
-        "{\"id\":\"update-extra\",\"command\":\"metawork.updates.check\",\"payload\":{\"url\":\"https://evil.test\"}}",
-        "{\"id\":\"update-url\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"0.2.8\",\"url\":\"https://evil.test\"}}",
-        "{\"id\":\"update-invalid\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"latest\"}}",
-        "{\"id\":\"update-website-extra\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{\"url\":\"https://evil.test\"}}",
-        "{\"id\":\"update-install-path\",\"command\":\"metawork.updates.prepareInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\",\"path\":\"C:\\\\evil.exe\"}}",
-        "{\"id\":\"update-restart-invalid\",\"command\":\"metawork.updates.restartToInstall\",\"payload\":{\"expectedVersion\":\"latest\"}}",
-    }) |request| {
-        const denied = native_dispatcher.dispatch(request, source, &response);
-        try std.testing.expect(std.mem.indexOf(u8, denied, "\"handler_failed\"") != null);
-    }
-    const wrong_update = native_dispatcher.dispatch("{\"id\":\"update-wrong-window\",\"command\":\"metawork.updates.check\",\"payload\":{}}", .{ .origin = "zero://app", .window_id = 99 }, &response);
-    try std.testing.expect(std.mem.indexOf(u8, wrong_update, "\"handler_failed\"") != null);
-    try std.testing.expectEqual(@as(usize, 0), harness.update_calls);
-    for ([_][]const u8{
-        "{\"id\":\"update-check\",\"command\":\"metawork.updates.check\",\"payload\":{}}",
-        "{\"id\":\"update-download\",\"command\":\"metawork.updates.openDownload\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
-        "{\"id\":\"update-install\",\"command\":\"metawork.updates.prepareInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
-        "{\"id\":\"update-restart\",\"command\":\"metawork.updates.restartToInstall\",\"payload\":{\"expectedVersion\":\"0.2.8\"}}",
-    }) |request| {
-        const accepted = native_dispatcher.dispatch(request, source, &response);
-        try std.testing.expect(std.mem.indexOf(u8, accepted, "\"outcome\":\"accepted\"") != null);
-    }
-    const website = native_dispatcher.dispatch("{\"id\":\"update-website\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{}}", source, &response);
-    try std.testing.expect(std.mem.indexOf(u8, website, "\"outcome\":\"opened\"") != null);
-    try std.testing.expectEqual(@as(usize, 5), harness.update_calls);
 
     // Inbox commands carry identities only: a binding, a request, a member
     // or a task. Anything else in the payload is refused before the Host.
@@ -10074,14 +10150,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
             try std.testing.expectEqual(case[1], std.mem.indexOf(u8, capture.response.?, "\"answered\":true") != null);
         }
     }
-    const cancels = harness.update_cancels;
     const inbox_breaks = harness.inbox_cancels;
     dispatcher.breakConnection();
-    try std.testing.expectEqual(cancels + 1, harness.update_cancels);
     try std.testing.expectEqual(inbox_breaks + 1, harness.inbox_cancels);
-    const disconnected_update = native_dispatcher.dispatch("{\"id\":\"update-after-disconnect\",\"command\":\"metawork.updates.openWebsite\",\"payload\":{}}", source, &response);
-    try std.testing.expect(std.mem.indexOf(u8, disconnected_update, "\"handler_failed\"") != null);
-    try std.testing.expectEqual(@as(usize, 5), harness.update_calls);
+    const disconnected_link = native_dispatcher.dispatch("{\"id\":\"link-after-disconnect\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com/\"}}", source, &response);
+    try std.testing.expect(std.mem.indexOf(u8, disconnected_link, "\"handler_failed\"") != null);
     _ = native_dispatcher.dispatch("{\"id\":\"update-reconnect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &response);
     for ([_][]const u8{
         "{\"id\":\"open-https\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com/a?q=1#result\"}}",
@@ -10103,13 +10176,20 @@ test "Dispatcher validates authority before domain calls and preserves committed
     }
     try std.testing.expectEqual(@as(usize, 3), harness.external_link_calls);
     harness.external_link_error = error.SystemHandlerUnavailable;
+    var link_records: log.testing.Records = .{};
+    const previous_sink = dispatcher.log_sink;
+    dispatcher.log_sink = link_records.sink();
     const unavailable_link = native_dispatcher.dispatch(
         "{\"id\":\"unavailable-link\",\"command\":\"metawork.host.links.openExternal\",\"payload\":{\"url\":\"https://example.com\"}}",
         source,
         &response,
     );
+    dispatcher.log_sink = previous_sink;
     try std.testing.expect(std.mem.indexOf(u8, unavailable_link, "\"outcome\":\"unavailable\"") != null);
     try std.testing.expectEqual(@as(usize, 4), harness.external_link_calls);
+    // The answer is `unavailable`; the one record says why, never the address.
+    try std.testing.expectEqual(@as(usize, 1), link_records.count);
+    try link_records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "environment", .command = commands.open_external_link, .@"error" = "SystemHandlerUnavailable" });
     harness.external_link_error = null;
     var recovery_request_storage: [256]u8 = undefined;
     const task_recovery_request = try std.fmt.bufPrint(
@@ -10627,6 +10707,41 @@ test "a dropped path stages a whole original without a byte round trip" {
     try capture.wait(&control_runtime, &dispatcher, 4);
     try capture.expect("\"status\":\"ready\"");
     try capture.expect("\"displayName\":\"pasted.bin\"");
+
+    // A dropped file that is gone when it is read is answered like any
+    // refusal. Product, which held the system's error, records it once; the
+    // Bridge records nothing.
+    var records: log.testing.Records = .{};
+    control_runtime.attachments.log_sink = records.sink();
+    dispatcher.log_sink = records.sink();
+    var sources_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sources_len = try sources.dir.realPath(std.testing.io, &sources_buffer);
+    const missing = try std.fs.path.join(fixture_arena.allocator(), &.{ sources_buffer[0..sources_len], "missing.txt" });
+    const missing_begin = try std.json.Stringify.valueAlloc(fixture_arena.allocator(), .{
+        .generation = "1",
+        .batchId = "3",
+        .source = .{ .kind = "native_paths", .paths = [_][]const u8{missing} },
+    }, .{});
+    try capture.invoke(native, source, commands.begin_attachment_add, missing_begin);
+    try capture.wait(&control_runtime, &dispatcher, 5);
+    try capture.expect("\"status\":\"rejected\",\"reason\":\"read_failed\"");
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"attachment.operation_failed", .@"error", .{
+        .operation = "add",
+        .stage = "probe",
+        .reason = "read_failed",
+        .@"error" = "FileNotFound",
+        .origin = "environment",
+        .path = .{
+            .bytes = missing.len,
+            .non_ascii = for (missing) |byte| {
+                if (!std.ascii.isAscii(byte)) break true;
+            } else false,
+            .spaces = std.mem.indexOfScalar(u8, missing, ' ') != null,
+            .location = "external",
+            .over_limit = false,
+        },
+    });
 }
 
 test "unified add async jobs join cancellation and freeze their protocol producer" {
@@ -10846,7 +10961,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
         if (std.mem.eql(u8, entry.display_name, "file9.txt")) {
             // A directory at the original path deterministically denies deletion.
             debt_path = try std.fmt.bufPrint(&debt_path_buffer, "0/{s}.txt", .{entry.file.name});
-            try store.deleteChecked(entry.file);
+            try store.deleteChecked(entry.file, null);
             try store.root.createDir(std.testing.io, debt_path.?, .default_dir);
         }
         if (std.mem.eql(u8, entry.display_name, "file10.txt")) untouched_id = entry.id;
@@ -11003,7 +11118,7 @@ test "unified add async jobs join cancellation and freeze their protocol produce
             }
             var blocker_buffer: [80]u8 = undefined;
             const blocker = try std.fmt.bufPrint(&blocker_buffer, "0/{s}.{s}", .{ file.name, file.extension.slice() });
-            try store.deleteChecked(file);
+            try store.deleteChecked(file, null);
             try store.root.createDir(std.testing.io, blocker, .default_dir);
             // Fault injection deliberately breaks the one-debt-per-record
             // invariant. Keep every injected entry live so pruning cannot hide
@@ -11192,6 +11307,45 @@ test "local Schedule requests validate their clock, zone and frequency fields" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidBridgePayload, handlers.parseScheduledTaskRecurrence(parsed.value));
     }
+}
+
+test "Bridge diagnostics record why a feedback part was not staged, but not a session too large" {
+    const stage = @field(commands.Name, commands.feedback_stage);
+    for ([_]anyerror{ error.InvalidFeedbackKey, error.FeedbackOffsetMismatch, error.OutOfMemory }) |err|
+        try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(stage, err));
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(stage, error.FeedbackTooLarge));
+}
+
+test "Bridge diagnostics record a run now the schedule's clock could not start" {
+    const run_now = @field(commands.Name, commands.run_scheduled_task_now);
+    try std.testing.expectEqual(@as(?log.Origin, .environment), commandFailureOrigin(run_now, error.ScheduleTimerUnavailable));
+}
+
+test "Bridge diagnostics leave a Task deletion that failed to Product's record" {
+    const delete = @field(commands.Name, commands.delete_task);
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(delete, error.TaskPersistenceFailed));
+    try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(delete, error.TaskPersistenceOutcomeUnknown));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(delete, error.OutOfMemory));
+}
+
+test "Bridge diagnostics skip a command's normal outcomes and what its owner already recorded" {
+    const skipped = .{
+        .{ commands.stop, error.TaskClosing },
+        .{ commands.cancel, error.NoSuchRun },
+        .{ commands.respond_ui, error.StaleUiResponse },
+        .{ commands.cancel_compact, error.NoSuchCompact },
+        .{ commands.run, error.RestoreBusy },
+        .{ commands.restore_task, error.TaskPersistenceOutcomeUnknown },
+        .{ commands.cancel_attachment_add, error.AttachmentCancelBusy },
+        .{ commands.release_attachment, error.CleanupFailed },
+        .{ commands.reset_automatic_workspace_root, error.AutomaticWorkspaceRootGenerationMismatch },
+        .{ commands.window_chrome_refresh, error.StaleWindowChromeDocument },
+        .{ commands.read_run_process, error.InvalidViewRequest },
+    };
+    inline for (skipped) |case| try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(@field(commands.Name, case[0]), case[1]));
+    try std.testing.expectEqual(@as(?log.Origin, .user), commandFailureOrigin(@field(commands.Name, commands.create_scheduled_task), error.InvalidSchedule));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, commands.respond_ui), error.UiRequestIdentityCollision));
+    try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, commands.run), error.OutOfMemory));
 }
 
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {
@@ -11622,13 +11776,13 @@ test "Product view Session pressure rejection fixture preserves exact reason and
     try std.testing.expectEqualStrings(restore, try encodeTaskRestoreResult(&output, false, 3, null, "session_close_failed", 7));
     try std.testing.expectError(error.InvalidSessionPressureResult, encodeTaskCreateResult(&output, false, null, null, null, "session_close_failed", null, null));
     try std.testing.expectError(error.InvalidSessionPressureResult, encodeTaskRestoreResult(&output, false, 3, null, "session_releasing", 7));
-    try std.testing.expectEqualStrings("session_releasing", taskCreateRejection(error.SessionReleasing).?);
-    try std.testing.expectEqualStrings("session_close_failed", taskRestoreRejection(error.SessionReleaseFailed).?);
-    try std.testing.expectEqualStrings("session_capacity", taskCreateRejection(error.SessionCapacity).?);
-    try std.testing.expectEqualStrings("schedule_persistence_failed", taskCreateRejection(error.ScheduledTaskPersistenceFailed).?);
-    try std.testing.expectEqualStrings("schedule_persistence_unavailable", taskCreateRejection(error.ScheduledTaskPersistenceUnavailable).?);
-    try std.testing.expectEqualStrings("schedule_persistence_outcome_unknown", taskCreateRejection(error.ScheduledTaskPersistenceOutcomeUnknown).?);
-    try std.testing.expect(taskCreateRejection(error.TaskBusy) == null);
+    try std.testing.expectEqualStrings("session_releasing", product_control.taskCreateRejection(error.SessionReleasing).?);
+    try std.testing.expectEqualStrings("session_close_failed", product_control.taskRestoreRejection(error.SessionReleaseFailed).?);
+    try std.testing.expectEqualStrings("session_capacity", product_control.taskCreateRejection(error.SessionCapacity).?);
+    try std.testing.expectEqualStrings("schedule_persistence_failed", product_control.taskCreateRejection(error.ScheduledTaskPersistenceFailed).?);
+    try std.testing.expectEqualStrings("schedule_persistence_unavailable", product_control.taskCreateRejection(error.ScheduledTaskPersistenceUnavailable).?);
+    try std.testing.expectEqualStrings("schedule_persistence_outcome_unknown", product_control.taskCreateRejection(error.ScheduledTaskPersistenceOutcomeUnknown).?);
+    try std.testing.expect(product_control.taskCreateRejection(error.TaskBusy) == null);
 }
 
 test "notification navigation retains only a real Task and uses the shared connection fixture" {
@@ -11710,6 +11864,71 @@ test "Skill import preparation matches Renderer fixture and refuses mixed target
     try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @import("contract_fixture").skill_import_preview, "\r\n"), encoded);
     try std.testing.expectError(error.InvalidBridgePayload, parseSkillImportTarget(.{ .kind = "personal", .workspaceId = null, .expectedWorkspaceEpoch = null, .installId = "00112233445566778899aabbccddeeff" }));
     try std.testing.expectError(error.InvalidBridgePayload, parseSkillImportTarget(.{ .kind = "project", .workspaceId = "1", .expectedWorkspaceEpoch = null, .installId = null }));
+}
+
+test "A failed Save As answers normally on the Bridge and leaves the owner's one record" {
+    const Host = struct {
+        fn wake(_: ?*anyopaque) !void {}
+        fn emit(_: ?*anyopaque, _: native_sdk.platform.WindowId, _: []const u8, _: []const u8) !void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) !void {}
+        fn cancel(_: ?*anyopaque, _: u64) !void {}
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    const Capture = struct {
+        response: ?[]u8 = null,
+        count: usize = 0,
+        fn receive(context: *anyopaque, _: native_sdk.bridge.Source, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.response) |old| std.testing.allocator.free(old);
+            self.response = try std.testing.allocator.dupe(u8, bytes);
+            self.count += 1;
+        }
+    };
+    var records: log.testing.Records = .{};
+    var capture: Capture = .{};
+    defer if (capture.response) |bytes| std.testing.allocator.free(bytes);
+    const control = try std.testing.allocator.create(product_control.Runtime);
+    defer std.testing.allocator.destroy(control);
+    try product_control.TestSupport.filePreviewFixture(control, "/tmp/metawork-test");
+    try product_control.TestSupport.recordDeliveredOutputFixture(control);
+    defer control.deinit();
+    control.log_sink = records.sink();
+    var save_effect: product_control.TestSupport.FileSaveEffect = .{ .main_thread_id = std.Thread.getCurrentId(), .stage_failure = error.NoSpaceLeft };
+    product_control.TestSupport.bindFileSaveEffect(control, &save_effect);
+    var boundary = try Dispatcher.init(std.testing.allocator, control, undefined, undefined, .{ .context = null, .wake_fn = Host.wake, .emit_fn = Host.emit, .start_timer_fn = Host.timer, .cancel_timer_fn = Host.cancel, .now_fn = Host.now, .on_main_thread_fn = Host.main, .canonicalize_directory_fn = undefined, .window_chrome_connect_fn = undefined, .window_chrome_refresh_fn = undefined, .window_chrome_control_fn = undefined }, .{}, 3);
+    defer boundary.deinit();
+    defer {
+        control.shutdownFileActions();
+        control.drainFileActions(boundary.fileActionSink());
+        boundary.settleFileActionsForShutdown();
+    }
+    boundary.log_sink = records.sink();
+    _ = try boundary.delivery.connect(3, boundary.transport());
+    const native = boundary.register(@import("policy.zig").product(.release));
+    const handler = native.async_registry.find(commands.file_action).?;
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    const save = "{\"generation\":\"1\",\"operationId\":\"1\",\"target\":{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"7\",\"outputId\":\"03030303030303030303030303030303\"},\"action\":\"save\"}";
+    try handler.invoke_fn(handler.context, .{ .request = .{ .id = "save-fails", .command = commands.file_action, .payload = save }, .source = source }, .{ .context = &capture, .source = source, .respond_fn = Capture.receive });
+    try save_effect.finish();
+    for (0..5000) |_| {
+        _ = boundary.onTimer(file_action_timer_id);
+        if (capture.count != 0) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+    // The command succeeded: its result is the state the user is shown.
+    var response = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer response.deinit();
+    const result = try std.json.Stringify.valueAlloc(std.testing.allocator, response.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("{\"generation\":\"1\",\"operationId\":\"1\",\"state\":\"save_failed\"}", result);
+    // Product, which held the error, recorded it; the Bridge did not.
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "stage", .state = "save_failed", .@"error" = "NoSpaceLeft", .origin = "environment", .path = .{ .bytes = "results/年度报告.docx".len, .non_ascii = true, .spaces = false, .location = "workspace", .over_limit = false } });
 }
 
 test "Skill detail dialog projects the author body and matches the Renderer fixture" {
@@ -12027,6 +12246,83 @@ test "Workspace opening and removal Bridge validate authority and preserve files
     try tmp.dir.deleteTree(std.testing.io, "project");
     const missing = "{\"id\":\"remove\",\"command\":\"metawork.workspaces.remove\",\"payload\":{\"workspaceId\":\"1\",\"expectedWorkspaceEpoch\":\"3\"}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(missing, source, &output), accepted) != null);
+}
+
+test "the Office card's answer decodes the Renderer's exact payload and reaches Product Control" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, output: []u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"office\",\"command\":\"{s}\",\"payload\":{s}}}", .{ commands.office_answer_request, payload }) catch unreachable;
+            return n.dispatch(request, source, output);
+        }
+        fn contains(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    };
+    fixture.fake_core.reset();
+    const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        fixture.shutdownTestComposition(runtime) catch unreachable;
+        fixture.deinitTestComposition(runtime);
+    }
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
+    defer control.deinit();
+    try fixture.installProductControlExecution(&control);
+    const task_id = try control.createTask(fixture.productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .random_fn = Host.random,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    var output: [4096]u8 = undefined;
+    var buffer: [512]u8 = undefined;
+    // The payload exactly as services/requests/office.ts sends it (pinned
+    // there by scripts/office-request.test.mjs).
+    const install = try std.fmt.bufPrint(&buffer, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null}}", .{task_id});
+    // Before the window connects nothing reaches Control.
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, install), "handler_failed"));
+    _ = native.dispatch("{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &output);
+    // Decoded and answered by Control: no request stands, so not accepted.
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, install), "{\"accepted\":false}"));
+    var continuation: [512]u8 = undefined;
+    const proceed = try std.fmt.bufPrint(&continuation, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":\"I approved the Office component download. Continue the Office task.\"}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, proceed), "{\"accepted\":false}"));
+    for ([_][]const u8{
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"reinstall\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":\"go\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":\"\"}",
+        "{\"taskId\":\"0\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null,\"operationId\":\"x\"}",
+    }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, invalid), "handler_failed"));
 }
 
 test "Task and project pin Bridge receipts follow the Product owner" {

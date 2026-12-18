@@ -112,6 +112,23 @@ function text(value: string): Block[] {
   return value.trim() ? [{ type: "text", text: value }] : [];
 }
 
+export const transcriptPreviewCharacters = 200_000;
+const previewTurns = 5;
+
+export type TranscriptRow =
+  | { role: Message["role"]; text: string }
+  | {
+      role: "tool_input" | "tool_output" | "tool_error";
+      name: string;
+      text: string;
+    };
+
+export type TranscriptExcerpt = {
+  turns: TranscriptRow[][];
+  first: number;
+  last: number;
+};
+
 /**
  * The Task's conversation as the metacodes transcript the feedback service
  * renders: one `{role, blocks}` per line. It is built from what the Host
@@ -121,9 +138,21 @@ export async function buildTranscript(
   taskId: string,
   readSnapshot: SnapshotReader,
   read: ToolReader,
+  previewThroughRunId?: string,
 ) {
-  const messages: Message[] = [];
-  for (const run of await readAllRuns(readSnapshot, taskId)) {
+  const runs = await readAllRuns(readSnapshot, taskId);
+  const last =
+    previewThroughRunId === undefined
+      ? runs.length
+      : runs.findIndex((run) => run.id === previewThroughRunId) + 1;
+  if (previewThroughRunId !== undefined && !last)
+    throw new Error("Reported run unavailable");
+
+  // A Run can contribute several user and assistant lines, including tool results.
+  const lines: string[] = [];
+  const turns: TranscriptRow[][] = [];
+  for (const run of runs) {
+    const messages: Message[] = [];
     messages.push({ role: "user", blocks: text(inputText(run)) });
     for (const input of run.additionalInputs)
       if (input.state === "adopted")
@@ -152,9 +181,43 @@ export async function buildTranscript(
       });
     const response = text(run.output.response || run.output.provisional);
     if (response.length) messages.push({ role: "assistant", blocks: response });
+    const rows: TranscriptRow[] = [];
+    const toolNames = new Map(tools.map((tool) => [tool.id, tool.name]));
+    for (const message of messages) {
+      if (!message.blocks.length) continue;
+      lines.push(JSON.stringify(message) + "\n");
+      for (const block of message.blocks) {
+        if (block.type === "text") {
+          rows.push({ role: message.role, text: block.text });
+        } else if (block.type === "tool_use") {
+          rows.push({
+            role: "tool_input",
+            name: block.name,
+            text: block.input,
+          });
+        } else {
+          rows.push({
+            role: block.is_error ? "tool_error" : "tool_output",
+            name: toolNames.get(block.tool_use_id)!,
+            text: block.content,
+          });
+        }
+      }
+    }
+    turns.push(rows);
   }
-  return messages
-    .filter((message) => message.blocks.length)
-    .map((message) => JSON.stringify(message) + "\n")
-    .join("");
+
+  // Keep the selected Run even if it alone needs clipping in the preview.
+  let start = Math.max(0, last - 1);
+  const size = (index: number) =>
+    turns[index]?.reduce((sum, row) => sum + row.text.length, 0) ?? 0;
+  let length = size(start);
+  while (start > 0 && last - start < previewTurns) {
+    const previous = size(start - 1);
+    if (length + previous > transcriptPreviewCharacters) break;
+    length += previous;
+    start--;
+  }
+  const excerpt: TranscriptExcerpt = { turns, first: start + 1, last };
+  return { text: lines.join(""), excerpt };
 }

@@ -17,6 +17,7 @@ const data_root = @import("data_root.zig");
 const credentials = @import("credentials.zig");
 const legacy_import = @import("legacy_import.zig");
 const faults_api = @import("faults.zig");
+const app_settings = @import("../settings.zig");
 
 const testing = std.testing;
 const io = testing.io;
@@ -288,6 +289,27 @@ const Env = struct {
         return record_api.read(arena, io, self.files(), dir);
     }
 
+    fn settingsPath(self: *Env, allocator: std.mem.Allocator) ![]u8 {
+        const data_dir = try self.dataDir();
+        defer testing.allocator.free(data_dir);
+        return std.fs.path.join(allocator, &.{ data_dir, app_settings.directory_name, app_settings.file_name });
+    }
+
+    fn hasSettingsFile(self: *Env) !bool {
+        const path = try self.settingsPath(testing.allocator);
+        defer testing.allocator.free(path);
+        return exists(path);
+    }
+
+    /// What the settings owner reads at this launch.
+    fn settings(self: *Env) !app_settings.Values {
+        const path = try self.settingsPath(testing.allocator);
+        defer testing.allocator.free(path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, testing.allocator, .limited(app_settings.max_file_bytes));
+        defer testing.allocator.free(bytes);
+        return app_settings.decode(testing.allocator, bytes);
+    }
+
     fn exists(path: []const u8) bool {
         std.Io.Dir.cwd().access(io, path, .{}) catch return false;
         return true;
@@ -310,6 +332,17 @@ const Env = struct {
         const progress = (try self.record(arena.allocator())).?;
         try testing.expect(progress.completed);
         try testing.expectEqual(if (moved_root) record_api.Paths.done else record_api.Paths.not_needed, progress.paths);
+        // The seeded 0.3.x root never ran a release that keeps the settings
+        // in the Host.
+        try testing.expectEqual(if (moved_root) record_api.Settings.done else record_api.Settings.not_needed, progress.settings);
+        if (moved_root) {
+            const filled = try self.settings();
+            try testing.expectEqual(true, filled.model_setup_introduced.?);
+            // Left undecided: automatic reports take their default, on, and
+            // the language follows the system.
+            try testing.expect(filled.automatic_error_reports == null);
+            try testing.expect(filled.display_language == null);
+        } else try testing.expect(!try self.hasSettingsFile());
         try testing.expectEqual(record_api.Credentials.done, progress.account);
         try testing.expectEqual(record_api.Credentials.done, progress.models);
         try testing.expectEqual(record_api.Credentials.done, progress.mcp);
@@ -616,7 +649,7 @@ test "identity migration defers a root it cannot rename and copies nothing" {
     }
     // The prompt says the data could not be moved and stayed where it was.
     switch (root.decide(report)) {
-        .stop => |stop| try testing.expectEqual(@import("../single_instance_coordinator.zig").EarlyFailure.data_move_failed, stop.failure),
+        .stop => |stop| try testing.expectEqual(@import("metawork_app_instance").EarlyFailure.data_move_failed, stop.failure),
         .proceed => return error.TestUnexpectedResult,
     }
     try testing.expect(Env.exists(env.seeded));
@@ -865,6 +898,77 @@ test "identity migration follows a moved root whose record cannot be read" {
     defer arena.deinit();
     const progress = (try env.record(arena.allocator())).?;
     try testing.expect(std.mem.endsWith(u8, progress.old_root.?, legacy.macos_data_directory_name));
+}
+
+test "identity migration keeps the settings of a root a release keeping them in the Host ran on" {
+    var env: Env = undefined;
+    try env.init(.macos);
+    defer env.deinit();
+    // That release makes the directory at every launch, with a file only
+    // once the user decides something.
+    const directory = try std.fs.path.join(testing.allocator, &.{ env.seeded, app_settings.directory_name });
+    defer testing.allocator.free(directory);
+    try std.Io.Dir.cwd().createDirPath(io, directory);
+    try env.launch(.macos, null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const progress = (try env.record(arena.allocator())).?;
+    try testing.expect(progress.completed);
+    try testing.expectEqual(record_api.Paths.done, progress.paths);
+    try testing.expectEqual(record_api.Settings.not_needed, progress.settings);
+    // Its defaults stand: nothing is written for it.
+    try testing.expect(!try env.hasSettingsFile());
+}
+
+test "identity migration fills only the settings the user has not decided since the move" {
+    var env: Env = undefined;
+    try env.init(.macos);
+    defer env.deinit();
+    // The launch that moved the root stopped before the settings were
+    // filled; the user then decided the introduction and the reports.
+    try testing.expectEqual(data_root.Outcome.moved, try prepare(&env, env.leases.leases()));
+    const path = try env.settingsPath(testing.allocator);
+    defer testing.allocator.free(path);
+    const bytes = try app_settings.encode(testing.allocator, .{ .automatic_error_reports = false, .model_setup_introduced = false });
+    defer testing.allocator.free(bytes);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    try env.launch(.macos, null);
+    const kept = try env.settings();
+    try testing.expectEqual(false, kept.automatic_error_reports.?);
+    try testing.expectEqual(false, kept.model_setup_introduced.?);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const progress = (try env.record(arena.allocator())).?;
+    try testing.expectEqual(record_api.Settings.done, progress.settings);
+    try testing.expect(progress.completed);
+}
+
+test "identity migration fills a moved root's settings without holding up history" {
+    var env: Env = undefined;
+    try env.init(.macos);
+    defer env.deinit();
+    try testing.expectEqual(data_root.Outcome.moved, try prepare(&env, env.leases.leases()));
+    // A file where the settings directory belongs: nothing can be recorded.
+    const data_dir = try env.dataDir();
+    defer testing.allocator.free(data_dir);
+    const blocker = try std.fs.path.join(testing.allocator, &.{ data_dir, app_settings.directory_name });
+    defer testing.allocator.free(blocker);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blocker, .data = "" });
+    try env.launch(.macos, null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    {
+        const progress = (try env.record(arena.allocator())).?;
+        try testing.expectEqual(record_api.Paths.done, progress.paths);
+        try testing.expectEqual(record_api.Settings.pending, progress.settings);
+        try testing.expect(!progress.completed);
+    }
+    // Once the settings can be recorded, the next launch fills them in.
+    try std.Io.Dir.cwd().deleteFile(io, blocker);
+    try env.launch(.macos, null);
+    try env.expectMigrated(true);
+    try testing.expectEqual(@as(usize, 1), env.relocations);
 }
 
 test "identity migration derives the old root only from the release layout" {

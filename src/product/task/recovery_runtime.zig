@@ -1,4 +1,4 @@
-//! Task's recovery and rebind (docs/plans/product-owner-architecture.md §5.1):
+//! Task's recovery and rebind (docs/product-architecture.md §4.6):
 //! a restore's admission and start, and settling what its bounded job
 //! found -- a rebind's baseline export, confirmation and close, the
 //! candidate's adoption or rejection, and the one restore of the original
@@ -20,6 +20,8 @@ const owned_task_execution = @import("product_task_execution_binding");
 const product_skill = @import("metawork_product_skill");
 const recovery_job = @import("product_task_recovery_job");
 const input_queue = @import("input_queue.zig");
+const approval = @import("approval.zig");
+const model_binding = @import("model_binding.zig");
 const runtime = @import("runtime.zig");
 const protocol = @import("protocol.zig");
 const Runtime = runtime.Runtime;
@@ -1134,7 +1136,7 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                     job.noteLogCause(.{ .failure = .restore_rejected });
                 }
                 std.debug.assert(task.runtime.attachment == .detached);
-                settling.leaves.operation.release.redactAll(candidate.execution.projectedSecret());
+                self.retireCredential(settling.leaves.operation.release, candidate.execution.projectedSecret());
                 job.credential = &.{};
                 if (job.rebind) |*rebind| if (rebind.original_credential.ptr == candidate.execution.secret.ptr) {
                     rebind.original_credential = &.{};
@@ -1198,7 +1200,7 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
 
 // ---------------------------------------------------------------- an attempt's result
 // A recovery job's completion comes back to Task in Control's lifecycle pass,
-// as before (docs/plans/product-owner-architecture.md §1.2), now through the
+// as before (docs/product-architecture.md §1.1), now through the
 // protocol: Task asks what the Workspace, Models, Account and the capability
 // filters say now (`gather_restore_inputs.recheck`) and takes one transition
 // of the job's result against that in `settle`; a rebind's baseline and a
@@ -1496,8 +1498,7 @@ pub fn releaseAttemptOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort
 }
 
 // ---------------------------------------------------------------- admission
-// A restore's one admission (docs/plans/product-owner-architecture.md §4.2,
-// PR 2b): the checks the restore and rebind entries made in Control, here,
+// A restore's one admission (docs/product-architecture.md §4.6): the checks the restore and rebind entries made in Control, here,
 // with what other owners hold coming in as facts and needs. A queued
 // message, a continuation and a compaction run it inside their own
 // admission; the user's restore and an approval change's run it as a
@@ -1510,8 +1511,8 @@ pub const RestoreOrigin = union(enum) {
     user,
     /// A queued message whose Session has to come back first.
     queued,
-    /// An approval change's restore, at its revision. Its adapter is
-    /// transitional (PR 3 removes it).
+    /// An approval change's restore, at its revision. The change takes
+    /// how it ends (`approval.settleRestore`).
     approval: u64,
     /// A Run's rebind to the Task's intent, with the candidate its binding
     /// need resolved: a message's or an explicit Run's (no source), a
@@ -1749,25 +1750,9 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
             .refused => |err| return .{ .refused = admission.refusal(err) },
             .candidate => |result| {
                 admission.candidate = result.value;
-                const renew = switch (admission.plan) {
-                    .renew => true,
-                    .set_model => |change| change.renew,
-                    .rebind, .restore => false,
-                    .keep, .blocked => unreachable,
-                };
-                if (renew) {
-                    const input = admission.candidate.?.input();
-                    const renewal = self.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
-                        self.failMetaskCredentialUpdate(task_id, input.credential_generation, err, leaves.operation);
-                        return .{ .refused = admission.refusal(if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable) };
-                    };
-                    switch (renewal) {
-                        .unrelated => return .{ .refused = admission.refusal(error.ExecutionUnavailable) },
-                        .deferred => return .{ .refused = admission.refusal(error.TaskBusy) },
-                        .updated, .unchanged => {},
-                    }
-                }
-                if (admission.plan == .renew) {
+                const adoption = model_binding.adoptCandidate(self, task_id, admission.plan, admission.candidate.?.input(), leaves.operation) catch |err|
+                    return .{ .refused = admission.refusal(err) };
+                if (adoption == .keep) {
                     admission.candidate.?.deinit();
                     admission.candidate = null;
                     admission.plan = .keep;
@@ -1861,7 +1846,8 @@ pub const CommandRestore = struct {
 
 pub fn requestRestore(self: *Runtime, task_id: u64, expected_binding_epoch: u64, origin: RestoreOrigin) void {
     std.debug.assert(self.restore_command == null);
-    self.command_result = null;
+    // An approval change's restore leaves the commands' result alone.
+    if (origin != .approval) self.command_result = null;
     self.restore_command = .{ .admission = RestoreAdmission.init(task_id, expected_binding_epoch, origin) };
 }
 
@@ -1877,9 +1863,12 @@ pub fn commandStep(self: *Runtime, command: *CommandRestore, facts: *const proto
             return .{ .need = .{ .ticket = ticket, .work = work } };
         },
         .ended => |end| {
+            // An approval change's restore ends the change's step whatever
+            // came of it.
+            const for_approval = command.admission.origin == .approval;
             endCommand(self, end);
             // A refusal publishes nothing unless a yielded Session did.
-            return if (published) .{ .progressed = .{ .pass_done = true } } else .idle;
+            return if (published or for_approval) .{ .progressed = .{ .pass_done = true } } else .idle;
         },
     }
 }
@@ -1891,18 +1880,24 @@ pub fn commandSettle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.
     command.awaiting = null;
     var published = false;
     const end = restoreSettle(self, &command.admission, outcome, leaves, &published) orelse return .{ .published = published };
+    const for_approval = command.admission.origin == .approval;
     endCommand(self, end);
-    return .{ .published = published, .pass_done = true };
+    return .{ .published = published or for_approval, .pass_done = true };
 }
 
 fn endCommand(self: *Runtime, end: RestoreEnd) void {
     var command = self.restore_command.?;
     command.admission.deinit();
     self.restore_command = null;
-    self.command_result = switch (end) {
+    const result: runtime.CommandResult = switch (end) {
         .started => |attempt| .{ .started = attempt },
         .refused => |err| .{ .failed = err },
     };
+    // An approval change's restore is the change's, not a command's.
+    switch (command.admission.origin) {
+        .approval => approval.settleRestore(self, command.admission.task_id, approvalRecoveryOutcome(self, result)),
+        .user, .queued, .rebind => self.command_result = result,
+    }
 }
 
 /// What an approval change's restore came to, for the change.

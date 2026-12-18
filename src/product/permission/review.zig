@@ -1,11 +1,17 @@
 //! One-shot permission advice; never an approval authority or a Task owner.
-//! The caller supplies a frozen Completion, sanitized input and a fresh token,
-//! and runs this blocking function on a worker, never the main/Run thread.
+//! The caller supplies the route (a frozen Completion and what its model
+//! declares), sanitized input and a fresh token, and runs this blocking
+//! function on a worker, never the main/Run thread. The call itself is an
+//! auxiliary call (`completion.auxiliary`).
 
 const std = @import("std");
 const completion = @import("agent_completion");
+const auxiliary = completion.auxiliary;
 
 pub const max_input_bytes: usize = 32 * 1024;
+/// The sanitized arguments' share of the input; the user history takes the
+/// rest.
+pub const max_arguments_bytes: usize = max_input_bytes / 2;
 pub const max_arguments_depth: usize = 64;
 pub const max_result_bytes: usize = 2048;
 pub const max_reason_characters: usize = 120;
@@ -17,6 +23,23 @@ pub const max_output_tokens: u64 = 4096;
 pub const timeout_ms: u64 = 60_000;
 /// DNS, TCP and TLS share at most 15 s of the review budget.
 const connect_timeout_ms: u32 = @min(timeout_ms, 15_000);
+
+/// Why the caller could not prepare a request for review. The caller
+/// sanitizes, since it holds the credentials; what a failure means for the
+/// request is Task's.
+pub const PreparationFailure = enum {
+    /// Memory for the sanitized copy ran out.
+    capacity,
+    /// The arguments or the history went past `max_arguments_depth`,
+    /// `max_arguments_bytes` or `max_input_bytes`.
+    input_limit,
+    /// A known credential is an argument's key or a number, which cannot be
+    /// redacted in place: the request is not sent.
+    sensitive_arguments,
+    /// The arguments did not decode, or the reviewer's call could not be
+    /// set up or started.
+    unavailable,
+};
 
 /// Borrowed until review returns. The caller must remove credentials and other
 /// prohibited secrets before admission; this module is not a DLP classifier.
@@ -256,53 +279,23 @@ fn decodeSuggestion(allocator: std.mem.Allocator, text: []const u8, usage: compl
     return suggestion;
 }
 
-const Watchdog = struct {
-    io: std.Io,
-    deadline: std.Io.Clock.Timestamp,
-    cancellation: *completion.Cancellation,
-    finished: std.atomic.Value(bool) = .init(false),
-    timed_out: std.atomic.Value(bool) = .init(false),
-    failed: std.atomic.Value(bool) = .init(false),
-
-    fn run(self: *Watchdog) void {
-        while (!self.finished.load(.acquire)) {
-            if (self.cancellation.isRequested()) return;
-            if (expired(self.io, self.deadline)) {
-                self.timed_out.store(true, .release);
-                self.cancellation.request();
-                return;
-            }
-            std.Io.Timeout.sleep(.{ .duration = .{
-                .raw = std.Io.Duration.fromMilliseconds(10),
-                .clock = .awake,
-            } }, self.io) catch {
-                self.failed.store(true, .release);
-                self.cancellation.request();
-                return;
-            };
-        }
-    }
-};
-
-fn expired(io: std.Io, deadline: std.Io.Clock.Timestamp) bool {
-    return std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline);
-}
-
-/// Consumes neither Completion nor Cancellation. Both, the input, and the
-/// transport must outlive this call; a fresh token is mandatory for each call.
-/// deadline uses the awake clock and includes preparation/Completion/decoding.
-/// complete() and the watchdog are quiescent before any outcome is returned.
+/// Consumes neither the route's Completion nor the Cancellation. Both, the
+/// input, and the transport must outlive this call; a fresh token is mandatory
+/// for each call. deadline uses the awake clock and includes
+/// preparation/Completion/decoding. The route's Completion and the watchdog
+/// are quiescent before any outcome is returned.
 pub fn review(
     allocator: std.mem.Allocator,
     io: std.Io,
-    owner: *completion.Completion,
+    route: auxiliary.Route,
     input: Input,
     cancellation: *completion.Cancellation,
     deadline: std.Io.Clock.Timestamp,
 ) Outcome {
     if (deadline.clock != .awake) return .{ .failure = .invalid_input };
+    const bound: auxiliary.Deadline = .{ .io = io, .at = deadline };
     if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = null } };
-    if (expired(io, deadline)) return .{ .failure = .{ .timeout = null } };
+    if (bound.expired()) return .{ .failure = .{ .timeout = null } };
     var encoded = encodeInput(allocator, input) catch |err| return .{ .failure = switch (err) {
         error.NotDelegated => .not_delegated,
         error.InvalidInput => .invalid_input,
@@ -310,51 +303,37 @@ pub fn review(
         error.OutOfMemory => .out_of_memory,
     } };
     defer encoded.deinit();
-    if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = null } };
-    if (expired(io, deadline)) return .{ .failure = .{ .timeout = null } };
-    var watchdog = Watchdog{ .io = io, .deadline = deadline, .cancellation = cancellation };
-    const thread = std.Thread.spawn(.{}, Watchdog.run, .{&watchdog}) catch
-        return .{ .failure = .{ .watchdog_unavailable = null } };
     const messages = [_]completion.Message{.{ .role = .user, .text = encoded.bytes[0..encoded.len] }};
-    var outcome = owner.complete(.{
+    var outcome = auxiliary.call(route, .{
         .system = policy,
         .messages = &messages,
         .max_output_tokens = max_output_tokens,
         .connect_timeout_ms = connect_timeout_ms,
         .idle_timeout_ms = timeout_ms,
-    }, cancellation);
-    watchdog.finished.store(true, .release);
-    thread.join();
-    defer switch (outcome) {
-        .result => |*result| {
-            std.crypto.secureZero(u8, result.text);
-            result.deinit();
-        },
-        .failure => {},
+    }, cancellation, bound);
+    defer outcome.deinit();
+    const reply = switch (outcome) {
+        .failure => |failure| return .{ .failure = switch (failure) {
+            .cancelled => |replied| .{ .cancelled = replied },
+            .timeout => |replied| .{ .timeout = replied },
+            .watchdog_unavailable => |replied| .{ .watchdog_unavailable = replied },
+            .completion => |reason| .{ .completion = reason },
+        } },
+        .reply => |*value| value,
     };
-    // A reply that arrived before the call ran out of time or was cancelled
-    // was still paid for.
-    const replied: ?completion.Usage = switch (outcome) {
-        .result => |value| value.usage,
-        .failure => null,
-    };
-    if (watchdog.timed_out.load(.acquire)) return .{ .failure = .{ .timeout = replied } };
-    if (watchdog.failed.load(.acquire)) return .{ .failure = .{ .watchdog_unavailable = replied } };
-    if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = replied } };
-    if (expired(io, deadline)) return .{ .failure = .{ .timeout = replied } };
-    const result = switch (outcome) {
-        .failure => |failure| return .{ .failure = .{ .completion = failure } },
-        .result => |value| value,
-    };
-    if (result.stop_reason == .max_tokens) return .{ .failure = .{ .output_limit = result.usage } };
-    if (result.stop_reason != .end_turn) return .{ .failure = .{ .incomplete_output = result.usage } };
-    const suggestion = decodeSuggestion(allocator, result.text, result.usage) catch |err| return .{ .failure = switch (err) {
-        error.InvalidOutput => .{ .invalid_output = result.usage },
-        error.OutputLimit => .{ .output_limit = result.usage },
+    const usage = reply.usage();
+    switch (reply.ending()) {
+        .finished => {},
+        .output_limit => return .{ .failure = .{ .output_limit = usage } },
+        .incomplete => return .{ .failure = .{ .incomplete_output = usage } },
+    }
+    const suggestion = decodeSuggestion(allocator, reply.text(), usage) catch |err| return .{ .failure = switch (err) {
+        error.InvalidOutput => .{ .invalid_output = usage },
+        error.OutputLimit => .{ .output_limit = usage },
         error.OutOfMemory => .out_of_memory,
     } };
-    if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = result.usage } };
-    if (expired(io, deadline)) return .{ .failure = .{ .timeout = result.usage } };
+    if (cancellation.isRequested()) return .{ .failure = .{ .cancelled = usage } };
+    if (bound.expired()) return .{ .failure = .{ .timeout = usage } };
     return .{ .suggestion = suggestion };
 }
 
@@ -363,6 +342,14 @@ const test_input: Input = .{
     .user_intent = "Validate the application.",
     .request = .{ .tool_name = "Bash", .arguments_json = "{\"command\":\"node --check app.js\"}", .working_directory = "C:/workspace" },
 };
+
+fn testRoute(owner: *completion.Completion) auxiliary.Route {
+    return .{ .completion = owner, .can_disable_reasoning = false };
+}
+
+fn expired(io: std.Io, deadline: std.Io.Clock.Timestamp) bool {
+    return std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline);
+}
 
 fn testDeadline(milliseconds: i64) std.Io.Clock.Timestamp {
     return std.Io.Clock.Timestamp.now(std.testing.io, .awake).addDuration(.{
@@ -377,6 +364,8 @@ const FakeTransport = struct {
     failure: ?completion.TransportError = null,
     block_until_cancel: bool = false,
     cancel_on_response: ?*completion.Cancellation = null,
+    /// Whether the request must turn the model's thinking off.
+    disables_reasoning: bool = false,
     calls: usize = 0,
     signals: std.atomic.Value(usize) = .init(0),
     entered: std.atomic.Value(bool) = .init(false),
@@ -403,6 +392,9 @@ const FakeTransport = struct {
         std.testing.expectEqual(@as(i64, max_output_tokens), fields.get("max_tokens").?.integer) catch return error.Unexpected;
         std.testing.expectEqualStrings(policy, fields.get("system").?.string) catch return error.Unexpected;
         std.testing.expect(!fields.contains("tools") and !fields.contains("stream")) catch return error.Unexpected;
+        if (self.disables_reasoning) {
+            std.testing.expectEqualStrings("disabled", fields.get("thinking").?.object.get("type").?.string) catch return error.Unexpected;
+        } else std.testing.expect(!fields.contains("thinking")) catch return error.Unexpected;
         std.testing.expect(std.mem.indexOf(u8, request.body, "fixture-credential") == null) catch return error.Unexpected;
         self.entered.store(true, .release);
         if (self.block_until_cancel) {
@@ -641,12 +633,29 @@ test "one-shot review uses frozen Completion and returns advice without granting
         const owner = try fake.owner();
         defer owner.deinit();
         var cancellation = owner.newCancellation();
-        const outcome = review(std.testing.allocator, std.testing.io, owner, test_input, &cancellation, testDeadline(2000));
+        const outcome = review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &cancellation, testDeadline(2000));
         try std.testing.expectEqual(decision, outcome.suggestion.decision);
         try std.testing.expectEqualStrings("Bounded effect.", outcome.suggestion.reason.text());
         try std.testing.expectEqual(@as(u64, 5), outcome.suggestion.usage.output_tokens);
         try std.testing.expectEqual(@as(usize, 1), fake.calls);
         try std.testing.expect(fake.exited);
+    }
+}
+
+test "the reviewer turns thinking off only when the route declares the model can, with the same output budget" {
+    const text = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .decision = "allow_once", .reason = "Bounded effect." }, .{});
+    defer std.testing.allocator.free(text);
+    const wire = try providerResponse(text, "end_turn");
+    defer std.testing.allocator.free(wire);
+    for ([_]bool{ false, true }) |can_disable_reasoning| {
+        var fake = FakeTransport{ .response = wire, .disables_reasoning = can_disable_reasoning };
+        const owner = try fake.owner();
+        defer owner.deinit();
+        var cancellation = owner.newCancellation();
+        const outcome = review(std.testing.allocator, std.testing.io, .{ .completion = owner, .can_disable_reasoning = can_disable_reasoning }, test_input, &cancellation, testDeadline(2000));
+        // The fake fails the call on any other request shape.
+        try std.testing.expectEqual(Decision.allow_once, outcome.suggestion.decision);
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
     }
 }
 
@@ -656,14 +665,14 @@ test "review preflight rejects cancellation expired deadline missing delegation 
     defer owner.deinit();
     var cancelled = owner.newCancellation();
     cancelled.request();
-    try std.testing.expectEqual(Failure{ .cancelled = null }, review(std.testing.allocator, std.testing.io, owner, test_input, &cancelled, testDeadline(2000)).failure);
+    try std.testing.expectEqual(Failure{ .cancelled = null }, review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &cancelled, testDeadline(2000)).failure);
     var token = owner.newCancellation();
-    try std.testing.expectEqual(Failure{ .timeout = null }, review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(-1)).failure);
+    try std.testing.expectEqual(Failure{ .timeout = null }, review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &token, testDeadline(-1)).failure);
     var input = test_input;
     input.host.delegated = false;
-    try std.testing.expectEqual(Failure.not_delegated, review(std.testing.allocator, std.testing.io, owner, input, &token, testDeadline(2000)).failure);
+    try std.testing.expectEqual(Failure.not_delegated, review(std.testing.allocator, std.testing.io, testRoute(owner), input, &token, testDeadline(2000)).failure);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectEqual(Failure.out_of_memory, review(failing.allocator(), std.testing.io, owner, test_input, &token, testDeadline(2000)).failure);
+    try std.testing.expectEqual(Failure.out_of_memory, review(failing.allocator(), std.testing.io, testRoute(owner), test_input, &token, testDeadline(2000)).failure);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
@@ -684,7 +693,7 @@ test "invalid model output and incomplete output are failures not deny or needs_
         const owner = try fake.owner();
         defer owner.deinit();
         var token = owner.newCancellation();
-        const outcome = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(2000));
+        const outcome = review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &token, testDeadline(2000));
         try std.testing.expect(outcome == .failure);
         try std.testing.expectEqual(fixture.failure, outcome.failure);
         try std.testing.expectEqual(replied, outcome.failure.usage().?);
@@ -702,7 +711,7 @@ test "Completion failures are preserved with no retry or response body diagnosti
         const owner = try fake.owner();
         defer owner.deinit();
         var token = owner.newCancellation();
-        const failure = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(2000)).failure;
+        const failure = review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &token, testDeadline(2000)).failure;
         try std.testing.expectEqual(fixture.expected, failure.completion);
         // No reply arrived, so nothing was reported as used.
         try std.testing.expect(failure.usage() == null);
@@ -712,7 +721,7 @@ test "Completion failures are preserved with no retry or response body diagnosti
     const owner = try fake.owner();
     defer owner.deinit();
     var token = owner.newCancellation();
-    const failure = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(2000)).failure.completion.provider_rejected;
+    const failure = review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &token, testDeadline(2000)).failure.completion.provider_rejected;
     try std.testing.expectEqual(@as(u16, 429), failure.status);
 }
 
@@ -721,7 +730,7 @@ test "deadline cancels blocked Completion and returns only after transport exit"
     const owner = try fake.owner();
     defer owner.deinit();
     var token = owner.newCancellation();
-    const outcome = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(100));
+    const outcome = review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &token, testDeadline(100));
     try std.testing.expectEqual(Failure{ .timeout = null }, outcome.failure);
     try std.testing.expect(fake.observed_cancellation and fake.exited);
     try std.testing.expectEqual(@as(usize, 1), fake.signals.load(.acquire));
@@ -743,7 +752,7 @@ test "caller cancellation settles blocked Completion and suppresses late success
     defer owner.deinit();
     var token = owner.newCancellation();
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{ &fake, &token });
-    const outcome = review(std.testing.allocator, std.testing.io, owner, test_input, &token, testDeadline(2000));
+    const outcome = review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &token, testDeadline(2000));
     thread.join();
     try std.testing.expectEqual(Failure{ .cancelled = null }, outcome.failure);
     try std.testing.expect(fake.exited and fake.observed_cancellation);
@@ -756,7 +765,7 @@ test "caller cancellation settles blocked Completion and suppresses late success
     late.cancel_on_response = &late_token;
     // Completion itself drops a reply that lands after the cancellation, so
     // no usage reaches the review here.
-    try std.testing.expectEqual(Failure{ .cancelled = null }, review(std.testing.allocator, std.testing.io, late_owner, test_input, &late_token, testDeadline(2000)).failure);
+    try std.testing.expectEqual(Failure{ .cancelled = null }, review(std.testing.allocator, std.testing.io, testRoute(late_owner), test_input, &late_token, testDeadline(2000)).failure);
 }
 
 test "a failure reports the usage of a reply that had already arrived, and none without one" {

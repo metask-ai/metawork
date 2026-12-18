@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   classifyChangedPaths,
   readMergePaths,
+  selectsUpdateAcceptance,
   selectsWindowsMigration,
 } from "./classify-ci-inputs.mjs";
 
@@ -49,6 +50,15 @@ test("Native test and distribution changes select their respective jobs", () => 
     "assets/icons/MetaWork.icon/icon.json",
     "scripts/macos-icon-preflight.mjs",
     "scripts/main-package-contents.mjs",
+    "scripts/office-skill-assets.mjs",
+    "scripts/update-config.mjs",
+    "scripts/sign-update.mjs",
+    "src/product/skill/builtin/office/SKILL.md",
+    // The Windows installer's scripts are not inputs of the Native graph.
+    "scripts/package-windows.mjs",
+    "scripts/sign-windows-file.mjs",
+    "scripts/ci/windows-migration.ps1",
+    "scripts/ci/install-nsis.ps1",
   ];
   assert.deepEqual(classifyChangedPaths([...native, ...packaging]), {
     native,
@@ -56,14 +66,16 @@ test("Native test and distribution changes select their respective jobs", () => 
   });
 });
 
-test("Windows migration follows installer inputs and the single-instance layout", () => {
+test("Windows migration follows installer inputs", () => {
   for (const input of [
     "packaging/windows/migration.nsh",
     "packaging/windows/identity-retire.nsh",
     "scripts/ci/windows-migration.ps1",
     "scripts/ci/windows-identity-retire.ps1",
-    "src/app/single_instance_coordinator.zig",
+    "scripts/packager-owned-files.mjs",
+    "scripts/package-windows.mjs",
     "app.zon",
+    "src/product/skill/builtin/office/SKILL.md",
   ]) {
     assert.ok(selectsWindowsMigration(input), input);
   }
@@ -71,6 +83,7 @@ test("Windows migration follows installer inputs and the single-instance layout"
     "scripts/package-macos.mjs",
     "frontend/src/app.css",
     "src/agent/session.zig",
+    "src/app/instance.zig",
   ]) {
     assert.equal(selectsWindowsMigration(input), false, input);
   }
@@ -138,7 +151,7 @@ test("the CI entry compares the PR merge candidate with its target parent", (t) 
   });
   assert.equal(
     readFileSync(output, "utf8"),
-    "native=false\npackaging=true\nmigration=true\n",
+    "native=false\npackaging=true\nmigration=true\nupdates=true\n",
   );
   assert.ok(readFileSync(summary, "utf8").includes(installer));
 
@@ -156,4 +169,38 @@ test("the CI entry compares the PR merge candidate with its target parent", (t) 
     () => readMergePaths(shallow, candidate),
     /complete PR merge candidate diff/u,
   );
+});
+
+test("the Windows update acceptance follows the update path, the installer and the SDK", () => {
+  for (const input of [
+    "scripts/ci/windows-update-acceptance.ps1",
+    "scripts/ci/prepare-update-acceptance.mjs",
+    "scripts/test-support/update-feed-server.mjs",
+    "scripts/sign-update.mjs",
+    "scripts/package-windows.mjs",
+    "src/app/update_log.zig",
+    "frontend/src/features/account/update-model.ts",
+    "packaging/windows/migration.nsh",
+    "package-lock.json",
+    "app.zon",
+    ".github/workflows/ci.yml",
+  ])
+    assert.ok(selectsUpdateAcceptance(input), input);
+  for (const input of [
+    "build.zig",
+    "src/app.zig",
+    "scripts/package-macos.mjs",
+    "frontend/src/app.css",
+    "docs/release.md",
+  ])
+    assert.ok(!selectsUpdateAcceptance(input), input);
+  const workflow = readFileSync(
+    new URL("../.github/workflows/ci.yml", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    workflow,
+    /updates: \$\{\{ steps\.select\.outputs\.updates \}\}/u,
+  );
+  assert.match(workflow, /needs\.pr-check-plan\.outputs\.updates == 'true'/u);
 });

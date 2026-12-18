@@ -6,6 +6,7 @@ import { createElement, Fragment } from "react";
 import { createServer } from "vite";
 import {
   deriveTaskReadingPlan,
+  mediaOutputs,
   undisplayedOutputs,
 } from "../frontend/src/features/tasks/assistant-output.ts";
 import { formatFileSize } from "../frontend/src/i18n/formatters.ts";
@@ -76,10 +77,33 @@ const { taskPanelFileTarget } = await vite.ssrLoadModule(
   "/src/features/task-panel/task-panel-state.ts",
 );
 const { WorkspaceFileTree } = await vite.ssrLoadModule(
-  "/src/features/workspaces/WorkspaceFileTree.tsx",
+  "/src/features/task-panel/WorkspaceFileTree.tsx",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+
+/**
+ * A picture in place shows the Host's reduced image of the file. These
+ * fixtures answer it with the image a preview of the same file gives.
+ */
+function reducedFrom(preview) {
+  if (preview.state === "ready" && preview.image)
+    return {
+      state: "ready",
+      image: preview.image,
+      source: null,
+      release: preview.release ?? (() => {}),
+    };
+  if (preview.reason === "capacity") return { state: "capacity" };
+  if (preview.state === "ready") return { state: "unsupported" };
+  return preview.reason
+    ? { state: preview.state, reason: preview.reason }
+    : { state: preview.state };
+}
+const thumbnailFrom =
+  (load) =>
+  async (...request) =>
+    reducedFrom(await load(...request));
 
 const five = [
   "Open in default app",
@@ -103,6 +127,8 @@ const outputTarget = (outputId) => ({
 const output = (id, displayPath, values = {}) => ({
   id,
   displayPath,
+  kind: "file",
+  anchor: null,
   sizeBytes: "1",
   redacted: false,
   ...values,
@@ -241,6 +267,7 @@ test("a file menu offers the same five actions in the same order and opens witho
         displayPath: "generated-images/a.png",
         enabled: true,
         load,
+        loadThumbnail: thumbnailFrom(load),
         onOpen: () => {},
       }),
       createElement(ReplyVideo, {
@@ -618,15 +645,23 @@ test("a file is referenced only while the interface still shows it", () => {
         id: "7",
         outputs: [output("a", "a.md"), output("h", "", { redacted: true })],
         fileReferences: {
-          media: [],
           links: [{ id: "file-3-1-1-1", title: "", displayPath: "a.md" }],
           linksComplete: true,
         },
       },
     ],
-    conversationOutputs: [{ ...output("old", "old.md"), runId: "5" }],
+    conversationOutputs: [
+      { ...output("old", "old.md"), runId: "5" },
+      {
+        ...output("early", "generated-images/early.png", { kind: "image" }),
+        runId: "5",
+      },
+      { ...output("gone", "", { kind: "image", redacted: true }), runId: "5" },
+    ],
   };
   const workspaces = [{ id: "2", epoch: "4" }];
+  // An output of a Run outside the loaded history, as the Host lists it.
+  const early = { ...outputTarget("early"), runId: "5" };
   const workspace = {
     kind: "workspace",
     taskId: "3",
@@ -639,6 +674,7 @@ test("a file is referenced only while the interface still shows it", () => {
     reference,
     outputTarget("a"),
     { ...outputTarget("old"), runId: "5" },
+    early,
     workspace,
   ]) {
     assert.equal(shown(target), true);
@@ -650,6 +686,8 @@ test("a file is referenced only while the interface still shows it", () => {
     outputTarget("h"),
     outputTarget("missing"),
     { ...outputTarget("old"), runId: "6" },
+    { ...early, runId: "6" },
+    { ...outputTarget("gone"), runId: "5" },
     { ...workspace, workspaceEpoch: "5" },
     { ...workspace, workspaceId: "9" },
   ])
@@ -763,6 +801,15 @@ function installImageEncoding(t, { decode, png = "png", write }) {
 }
 
 async function shownImage(handler, resource) {
+  // The original a copy reads is the same image the cell shows here.
+  const load = async () => ({
+    state: "ready",
+    content: "",
+    truncated: false,
+    redacted: false,
+    image: resource.image,
+    release: () => {},
+  });
   const mounted = render(
     view(
       handler,
@@ -770,14 +817,8 @@ async function shownImage(handler, resource) {
         target: reference,
         displayPath: "generated-images/a.jpg",
         enabled: true,
-        load: async () => ({
-          state: "ready",
-          content: "",
-          truncated: false,
-          redacted: false,
-          image: resource.image,
-          release: () => {},
-        }),
+        load,
+        loadThumbnail: thumbnailFrom(load),
         onOpen: () => {},
       }),
     ),
@@ -834,12 +875,7 @@ test("copying an image is offered first, on an image alone, once it is shown", a
         target: reference,
         displayPath: "a.png",
         enabled: true,
-        load: async () => ({
-          state: "missing",
-          content: "",
-          truncated: false,
-          redacted: false,
-        }),
+        loadThumbnail: async () => ({ state: "missing" }),
         onOpen: () => {},
       }),
       card(),
@@ -975,20 +1011,24 @@ const described = {
 };
 
 function filesView(handler, props) {
+  const load =
+    props.load ??
+    (async () => ({
+      state: "missing",
+      content: "",
+      truncated: false,
+      redacted: false,
+    }));
   return view(
     handler,
     createElement(RunFiles, {
       taskId: "3",
       runId: "7",
       enabled: true,
-      load: async () => ({
-        state: "missing",
-        content: "",
-        truncated: false,
-        redacted: false,
-      }),
       onOpen: () => {},
       ...props,
+      load,
+      loadThumbnail: thumbnailFrom(load),
     }),
   );
 }
@@ -1063,6 +1103,7 @@ test("a reply keeps its files while they cannot be read and asks again when one 
   // No player without a connection, but still the file.
   assert.ok(!mounted.container.querySelector(".reply-video"));
   assert.ok(screen.getByRole("group", { name: "clip.mp4, 20 B" }));
+  assert.ok(screen.getByRole("group", { name: "notes.md, 1.5 KB" }));
   mounted.rerender(filesView(handler, { outputs, describe }));
   await waitFor(() =>
     assert.ok(mounted.container.querySelector(".reply-video")),
@@ -1086,7 +1127,7 @@ test("a reply keeps its files while they cannot be read and asks again when one 
   await waitFor(() => assert.equal(asked.length, 6));
 });
 
-test("a card that can be previewed is a button, and one that cannot does nothing but keep its menu", async () => {
+test("each available reply file opens its panel directly even when its contents cannot be previewed", async () => {
   const { handler, calls } = handlerFixture();
   const opened = [];
   const asked = [];
@@ -1111,24 +1152,28 @@ test("a card that can be previewed is a button, and one that cannot does nothing
   fireEvent.click(button);
   assert.deepEqual(opened, [{ path: "results/notes.md", opener: button }]);
 
-  const still = screen.getByRole("group", { name: "report.docx, 2.3 MB" });
-  assert.equal(still.tagName, "DIV");
-  assert.equal(still.tabIndex, 0);
-  assert.doesNotMatch(still.getAttribute("aria-label"), /Preview/);
-  assert.ok(!still.closest("button"));
+  const report = screen.getByRole("button", {
+    name: "Preview report.docx, 2.3 MB",
+  });
+  assert.equal(report.hasAttribute("aria-haspopup"), false);
   const before = asked.length;
   const user = userEvent.setup({ document: dom.window.document });
-  still.focus();
-  await user.click(still);
-  await user.keyboard("{Enter}");
-  await user.keyboard(" ");
-  assert.equal(opened.length, 1);
+  await user.click(report);
+  assert.deepEqual(opened.slice(1), [
+    { path: "results/report.docx", opener: report },
+  ]);
+  await user.keyboard("{Enter} ");
+  assert.equal(opened.length, 4);
   assert.equal(asked.length, before);
   assert.deepEqual(calls, []);
-  const menu = await openMenu(still, "Shift+F10");
-  // It was delivered and the Host opens no such file.
-  assert.deepEqual(disabledItems(menu), [five[0]]);
-  await closeMenu(menu);
+  for (const how of ["pointer", "Shift+F10"]) {
+    const menu = await openMenu(report, how);
+    // The Host has no external opener for this delivery.
+    assert.deepEqual(disabledItems(menu), [five[0]]);
+    await closeMenu(menu);
+  }
+  assert.equal(opened.length, 4);
+  assert.deepEqual(calls, []);
 
   // Nothing is previewed while the Workspace cannot be browsed.
   mounted.rerender(filesView(handler, { ...props, onOpen: undefined }));
@@ -1138,6 +1183,14 @@ test("a card that can be previewed is a button, and one that cannot does nothing
       name: "notes.md, 1.5 KB, File changed during this turn",
     }),
   );
+  const unavailable = screen.getByRole("group", {
+    name: "report.docx, 2.3 MB",
+  });
+  assert.equal(unavailable.tabIndex, 0);
+  await user.click(unavailable);
+  await user.keyboard("{Enter} ");
+  assert.equal(opened.length, 4);
+  assert.equal(asked.length, before);
 });
 
 test("a file that cannot be reached says why in place of its size and greys its menu", async () => {
@@ -1210,13 +1263,23 @@ test("a reply asks again when it comes back into view and keeps its arrangement 
       screen.getByRole("button", { name: "Preview notes.md, 1.5 KB" }) ===
         button,
     );
-    // It is not text any more: the focus stays on the card it was on.
+    // The content changed, but the same card still opens the file.
     await act(async () => asked[4].resolve(described.opaque));
     await act(async () => asked[5].resolve(described.opaque));
-    assert.ok(!screen.queryByRole("button", { name: /Preview/ }));
     assert.ok(
       document.activeElement ===
-        screen.getByRole("group", { name: "notes.md, 2.3 MB" }),
+        screen.getByRole("button", { name: "Preview notes.md, 2.3 MB" }),
+    );
+    // Losing access changes the button to a group without losing focus.
+    await visibility.set(false);
+    await visibility.set(true);
+    await act(async () => asked[6].resolve({ state: "missing", file: null }));
+    await act(async () => asked[7].resolve(described.opaque));
+    assert.ok(
+      document.activeElement ===
+        screen.getByRole("group", {
+          name: "notes.md, File is no longer available",
+        }),
     );
   } finally {
     visibility.restore();
@@ -1240,6 +1303,7 @@ test("an image or video that is not shown in place becomes a card of the same fi
       const asked = [];
       const loads = [];
       let released = 0;
+      const picture = component === ReplyImage;
       render(
         view(
           handler,
@@ -1251,6 +1315,14 @@ test("an image or video that is not shown in place becomes a card of the same fi
               loads.push(target);
               return { ...result, release: () => released++ };
             },
+            // A picture asks for the Host's reduced image, which a file the
+            // Host does not show as one does not have.
+            loadThumbnail: async (target) => {
+              loads.push(target);
+              return result.reason
+                ? { state: "unsupported", reason: result.reason }
+                : { state: "unsupported" };
+            },
             describe: async (target) => {
               asked.push(target);
               return described.opaque;
@@ -1260,12 +1332,18 @@ test("an image or video that is not shown in place becomes a card of the same fi
         ),
       );
       const name = path.split("/").at(-1);
+      // An image the Host would not show says why on its card.
+      const why =
+        picture && result.reason
+          ? `, ${translate("en-US", `file_preview.state.${result.reason}`)}`
+          : "";
       const element = await screen.findByRole("group", {
-        name: `${name}, 2.3 MB`,
+        name: `${name}, 2.3 MB${why}`,
       });
       assert.deepEqual(asked, [reference]);
       assert.equal(loads.length, 1);
-      assert.equal(released, 1);
+      // A reduced answer that shows nothing holds nothing to release.
+      assert.equal(released, picture ? 0 : 1);
       fireEvent.click(element);
       const menu = await openMenu(element);
       // A name the Host wrote opens; nobody has to be asked first.
@@ -1286,7 +1364,7 @@ test("an image or video that is not shown in place becomes a card of the same fi
           target: reference,
           displayPath: "a.png",
           enabled: true,
-          load: async () => result,
+          loadThumbnail: thumbnailFrom(async () => result),
           describe: async () => assert.fail("its kind did not change"),
           onOpen: () => {},
         }),
@@ -1761,12 +1839,67 @@ test("the panel enlarges its decoded original and restores focus after closing",
   assert.ok(screen.getByText("replacement"));
 });
 
-test("a reply shows each of its files once", () => {
-  const media = (kind, displayPath) => ({
-    kind,
-    identity: `9:${kind}:${displayPath}`,
-    reference: { id: displayPath, title: "", displayPath },
+test("a click on the empty area closes the viewer, and a press on the image, a control or a drag does not", async (t) => {
+  installImageEncoding(t, { decode: async () => {} });
+  const user = userEvent.setup({ document });
+  const { image } = imageResource();
+  render(view(null, panelFilePreview({ image })));
+  const opener = screen.getByRole("button", { name: "Enlarge a.png" });
+  const inline = within(opener).getByRole("img");
+  await waitFor(() => assert.equal(inline.getAttribute("src"), image.src));
+  await act(async () => fireEvent.load(inline));
+  await user.click(opener);
+  const dialog = await screen.findByRole("dialog", { name: "a.png" });
+  const enlarged = within(dialog).getByRole("img", { name: "a.png" });
+  await waitFor(() => assert.equal(enlarged.getAttribute("src"), image.src));
+  await act(async () => fireEvent.load(enlarged));
+  enlarged.closest(".media-lightbox-image").setPointerCapture = () => {};
+  const stage = dialog.querySelector(".media-lightbox-stage");
+  const at = (target, clientX) => ({
+    target,
+    coords: { clientX, clientY: 50 },
   });
+  const press = (from, ...rest) =>
+    user.pointer([
+      { keys: "[MouseLeft>]", ...from },
+      ...rest,
+      { keys: "[/MouseLeft]" },
+    ]);
+  const open = () => assert.equal(screen.queryByRole("dialog"), dialog);
+
+  await user.click(enlarged);
+  await user.dblClick(enlarged);
+  await user.click(within(dialog).getByRole("button", { name: "Zoom in" }));
+  open();
+  // Pressed on the image and released on the stage, after dragging the
+  // enlarged image or barely moving the fitted one: the browser clicks the
+  // stage, which is still no click on the empty area.
+  await press(at(enlarged, 100), at(stage, 160));
+  open();
+  await user.dblClick(enlarged);
+  await press(at(enlarged, 100), at(stage, 102));
+  open();
+  // Pressed on the stage and released on the image, or dragged away and back.
+  await press(at(stage, 4), at(enlarged, 6));
+  await press(at(stage, 4), at(stage, 40), at(stage, 4));
+  open();
+  await user.click(stage);
+  await waitFor(() =>
+    assert.ok(
+      !screen.queryByRole("dialog") && document.activeElement === opener,
+    ),
+  );
+});
+
+test("a reply shows each of its files once", () => {
+  const place = { afterOutputCount: 1, presentationOrder: "1" };
+  const media = (kind, item) => ({
+    kind,
+    identity: `9:${kind}:${item.id}`,
+    output: item,
+  });
+  const picture = output("1", "a.png", { kind: "image", anchor: place });
+  const clip = output("2", "clip.mp4", { kind: "video", anchor: place });
   const text = {
     kind: "assistant",
     identity: "9:output:0",
@@ -1780,24 +1913,31 @@ test("a reply shows each of its files once", () => {
     ],
     redacted: false,
   };
-  const entries = [text, media("image", "a.png"), media("video", "clip.mp4")];
+  const entries = [text, media("image", picture), media("video", clip)];
   const shown = (outputs, flow = entries) =>
     undisplayedOutputs(outputs, flow).map((item) => item.id);
-  // An image or a video of this reply is the delivery itself.
-  assert.deepEqual(shown([output("1", "a.png"), output("2", "clip.mp4")]), []);
+  // An image or a video of this reply is the output itself.
+  assert.deepEqual(shown([picture, clip]), []);
   // A link is a mention: the card stays.
   assert.deepEqual(shown([output("3", "notes.md")]), ["3"]);
   assert.deepEqual(shown([output("4", "other/clip.mp4")]), ["4"]);
-  // A hidden path matches nothing, not even another hidden path.
-  assert.deepEqual(
-    shown([output("5", "", { redacted: true })], [media("image", "")]),
-    ["5"],
-  );
   // Another reply showing it does not count.
-  assert.deepEqual(shown([output("1", "a.png")], [text]), ["1"]);
+  assert.deepEqual(shown([picture], [text]), ["1"]);
   // Nor does a video that has no place in the reading flow.
-  assert.deepEqual(shown([output("2", "clip.mp4")], [text]), ["2"]);
+  assert.deepEqual(shown([clip], [text]), ["2"]);
   assert.deepEqual(shown([], entries), []);
+  // Only an image or a video with a path left shows where it happened; an
+  // earlier output this Run only updated has no place in it.
+  assert.deepEqual(
+    mediaOutputs([
+      picture,
+      clip,
+      output("3", "notes.md"),
+      output("5", "", { kind: "image", anchor: place, redacted: true }),
+      output("6", "old.png", { kind: "image", updated: true }),
+    ]).map((item) => item.id),
+    ["1", "2"],
+  );
 });
 
 test("the files of a reply follow its last output and come before what supplements it", () => {
@@ -1817,33 +1957,18 @@ test("the files of a reply follow its last output and come before what supplemen
       redacted: false,
       provisionalRedacted: false,
     },
-    fileReferences: {
-      media: [
-        {
-          id: "image",
-          title: "",
-          displayPath: "a.png",
-          generatedImage: true,
-          presentationAnchor: { afterOutputCount: 1, presentationOrder: "1" },
-        },
-        // An old video without an anchor has no place in the flow.
-        {
-          id: "video",
-          title: "",
-          displayPath: "old.mp4",
-          generatedVideo: true,
-        },
-      ],
-      links: [],
-      linksComplete: true,
-    },
+    fileReferences: { links: [], linksComplete: true },
     toolLog: { count: "0", revision: "0" },
     process: { revision: "0", segments: [] },
     fileChanges: null,
     outputs: [
-      output("1", "a.png"),
+      output("1", "a.png", {
+        kind: "image",
+        anchor: { afterOutputCount: 1, presentationOrder: "1" },
+      }),
       output("2", "notes.md"),
-      output("3", "old.mp4"),
+      // An old video without a place has none in the flow.
+      output("3", "old.mp4", { kind: "video" }),
     ],
     ...values,
   });
@@ -1865,9 +1990,169 @@ test("the files of a reply follow its last output and come before what supplemen
   );
   // Nothing left to show is no entry at all.
   assert.equal(
-    plan(run({ outputs: [output("1", "a.png")] })).some(
-      (entry) => entry.kind === "files",
-    ),
+    plan(
+      run({
+        outputs: [
+          output("1", "a.png", {
+            kind: "image",
+            anchor: { afterOutputCount: 1, presentationOrder: "1" },
+          }),
+        ],
+      }),
+    ).some((entry) => entry.kind === "files"),
     false,
   );
+});
+
+test("a fit of an original past the WebView limits says so, zooms to its own pixels and is not copied", async (t) => {
+  const user = userEvent.setup({ document });
+  const { writes } = installImageEncoding(t, { decode: async () => {} });
+  const { handler } = handlerFixture();
+  const { image } = imageResource();
+  Object.assign(image, { original: { width: 6016, height: 6016 } });
+  const reduced = translate("en-US", "file_preview.reduced", {
+    width: 6016,
+    height: 6016,
+  });
+  const tooLarge = translate("en-US", "outputs.copy_image_too_large");
+  const mounted = render(view(handler, panel({}, panelFilePreview({ image }))));
+  // The tab says what it shows.
+  assert.ok(screen.getByText(reduced));
+  const opener = screen.getByRole("button", { name: "Enlarge a.png" });
+  const inline = within(opener).getByRole("img");
+  await waitFor(() => assert.equal(inline.getAttribute("src"), image.src));
+  await act(async () => fireEvent.load(inline));
+  // A copy is of the original's resolution, which this is not: it says why.
+  const menu = await openMenu(opener);
+  assert.deepEqual(disabledItems(menu), ["Copy image"]);
+  assert.equal(
+    within(menu)
+      .getByRole("menuitem", { name: "Copy image" })
+      .getAttribute("title"),
+    tooLarge,
+  );
+  await closeMenu(menu);
+  await user.click(opener);
+  const dialog = within(await screen.findByRole("dialog", { name: "a.png" }));
+  const img = dialog.getByRole("img");
+  Object.defineProperties(img, {
+    naturalWidth: { value: 400 },
+    naturalHeight: { value: 200 },
+  });
+  await act(async () => fireEvent.load(img));
+  assert.ok(dialog.getByText(reduced));
+  const copy = dialog.getByRole("button", { name: "Copy image" });
+  assert.equal(copy.disabled, true);
+  assert.equal(copy.getAttribute("title"), tooLarge);
+  // Its 1:1 is as far as it goes.
+  await user.click(dialog.getByRole("button", { name: /1:1/ }));
+  assert.ok(dialog.getByText("100%"));
+  assert.equal(dialog.getByRole("button", { name: "Zoom in" }).disabled, true);
+  assert.equal(writes.length, 0);
+  mounted.unmount();
+});
+
+test("a picture shown reduced copies its original, and says why when the original is too large", async (t) => {
+  const tooLarge = translate("en-US", "outputs.copy_image_too_large");
+  for (const { name, source, original, message, disabled } of [
+    // The reduced answer already says the original is past the limits.
+    {
+      name: "known from its size",
+      source: { width: 6016, height: 6016 },
+      disabled: true,
+    },
+    // Only reading it finds that the viewer could show no more than a fit.
+    {
+      name: "found on reading",
+      source: { width: 3840, height: 2160 },
+      original: { width: 3840, height: 2160 },
+      message: tooLarge,
+    },
+    // Within the limits the original itself is copied.
+    { name: "within the limits", source: null, message: null },
+  ])
+    await t.test(name, async (t) => {
+      const { writes, drawn } = installImageEncoding(t, {
+        decode: async () => {},
+      });
+      const { handler } = handlerFixture();
+      const shown = imageResource();
+      const read = imageResource();
+      Object.assign(read.image, {
+        src: "data:image/png;base64,T1JJR0lOQUw=",
+        ...(original ? { original } : {}),
+      });
+      const reads = [];
+      let released = 0;
+      const mounted = render(
+        view(
+          handler,
+          createElement(ReplyImage, {
+            target: reference,
+            displayPath: "generated-images/a.jpg",
+            enabled: true,
+            loadThumbnail: async () => ({
+              state: "ready",
+              image: shown.image,
+              source,
+              release: () => {},
+            }),
+            load: async (target, options) => {
+              reads.push([target, options.priority]);
+              return {
+                state: "ready",
+                content: "",
+                truncated: false,
+                redacted: false,
+                image: read.image,
+                release: () => released++,
+              };
+            },
+            onOpen: () => {},
+          }),
+        ),
+      );
+      await waitFor(() =>
+        assert.ok(mounted.container.querySelector("img")?.getAttribute("src")),
+      );
+      await act(async () =>
+        fireEvent.load(mounted.container.querySelector("img")),
+      );
+      const button = screen.getByRole("button", { name: /^Preview/ });
+      const menu = await openMenu(button);
+      if (disabled) {
+        assert.deepEqual(disabledItems(menu), ["Copy image"]);
+        assert.equal(
+          within(menu)
+            .getByRole("menuitem", { name: "Copy image" })
+            .getAttribute("title"),
+          tooLarge,
+        );
+        assert.deepEqual(reads, []);
+        return;
+      }
+      const settled = [];
+      await act(async () => {
+        fireEvent.click(
+          within(menu).getByRole("menuitem", { name: "Copy image" }),
+        );
+        // The write starts within the click, before the original is read.
+        assert.equal(writes.length, 1);
+        writes[0].items["image/png"].then(
+          () => settled.push("written"),
+          () => settled.push("refused"),
+        );
+      });
+      await waitFor(() => assert.equal(released, 1));
+      assert.deepEqual(reads, [[reference, "interactive"]]);
+      assert.equal(screen.queryByRole("status")?.textContent ?? null, message);
+      if (message) {
+        assert.deepEqual(settled, ["refused"]);
+        assert.equal(drawn.length, 0);
+      } else {
+        assert.deepEqual(settled, ["written"]);
+        // What is copied is the original, not the picture shown.
+        assert.equal(drawn[0].source, read.image.src);
+      }
+    });
 });

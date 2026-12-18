@@ -565,8 +565,8 @@ const SendInputReason = task_state.SendInputReason;
 const InputWaitReason = task_state.InputWaitReason;
 
 /// An owner's refusal of a queued message's, a continuation's or a command's
-/// Run, as Task's dispositions know it (docs/plans/product-owner-architecture.md
-/// §1.2). Naming an error is not a decision: one no row names is
+/// Run, as Task's dispositions know it (docs/product-architecture.md
+/// §1.1). Naming an error is not a decision: one no row names is
 /// `Unclassified`, and each disposition decides about that explicitly.
 pub const AdmissionError = error{
     RunChanged,
@@ -729,7 +729,7 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
 }
 
 /// Who ends a wait, and how the wake reaches the driver
-/// (docs/plans/product-owner-architecture.md §1.2, the wait table).
+/// (docs/product-architecture.md §1.1).
 pub const Wake = enum {
     /// Run adoption and terminal events: the event pump wakes the drain.
     agent_events,
@@ -1244,9 +1244,9 @@ pub fn conversationOutput(task: *const task_state.Task, delivered: *const task_s
 pub fn outputAtLocator(task: *const task_state.Task, locator: []const u8) ?*const task_state.OutputRecord {
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!runProjected(task, run)) continue;
-        for (&run.outputs) |*slot| if (slot.*) |*output| {
+        for (run.outputs.items) |*output| {
             if (!output.redacted and std.mem.eql(u8, output.locator, locator)) return output;
-        };
+        }
     };
     return null;
 }
@@ -1254,13 +1254,28 @@ pub fn outputAtLocator(task: *const task_state.Task, locator: []const u8) ?*cons
 pub fn outputByIdentity(task: *const task_state.Task, id: [16]u8) ?*const task_state.OutputRecord {
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!runProjected(task, run)) continue;
-        for (&run.outputs) |*slot| if (slot.*) |*output| {
+        for (run.outputs.items) |*output| {
             if (!std.mem.eql(u8, &output.id, &id)) continue;
             const canonical = conversationOutput(task, output);
             return if (canonical == output) output else null;
-        };
+        }
     };
     return null;
+}
+
+/// The latest showing of an output's path among the visible Runs: what the
+/// user was last given, and so what "check file" compares the file against.
+/// An output with no path left is its own latest showing.
+pub fn latestOutput(task: *const task_state.Task, output: *const task_state.OutputRecord) *const task_state.OutputRecord {
+    if (output.redacted or output.locator.len == 0) return output;
+    var latest = output;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (!runProjected(task, run)) continue;
+        for (run.outputs.items) |*candidate| {
+            if (!candidate.redacted and std.mem.eql(u8, candidate.locator, output.locator)) latest = candidate;
+        }
+    };
+    return latest;
 }
 
 pub fn outputRegistrationCandidate(task: *const task_state.Task, run: *const task_state.RunRecord, change: *const task_state.FileChangeView) bool {
@@ -1920,16 +1935,26 @@ test "a rewind leaves its turns in history and out of the Conversation" {
     );
 }
 
-test "conversation output identity survives different delivery bytes and follows Run visibility" {
+fn testOutput(id: u8, locator: []const u8, size: u64) task_state.OutputRecord {
+    return .{ .id = @splat(id), .locator = @constCast(locator), .kind = .file, .anchor = null, .digest = .{ .size_bytes = size, .sha256 = @splat(id) } };
+}
+
+test "conversation output identity survives different bytes, follows Run visibility, and the latest showing is the baseline" {
+    var first = [_]task_state.OutputRecord{testOutput(1, "report.xlsx", 11)};
+    var second = [_]task_state.OutputRecord{testOutput(2, "report.xlsx", 22)};
     var runs = [_]?task_state.RunRecord{ terminalRun(1, .covered), terminalRun(2, .covered) };
-    runs[0].?.outputs[0] = .{ .id = @splat(1), .locator = @constCast("report.xlsx"), .size_bytes = 11, .sha256 = @splat(11) };
-    runs[1].?.outputs[0] = .{ .id = @splat(2), .locator = @constCast("report.xlsx"), .size_bytes = 22, .sha256 = @splat(22) };
+    runs[0].?.outputs = .fromOwnedSlice(&first);
+    runs[1].?.outputs = .fromOwnedSlice(&second);
     var task: task_state.Task = undefined;
     task.durable.runs = &runs;
 
-    try std.testing.expectEqual(@as([16]u8, @splat(1)), conversationOutput(&task, &runs[1].?.outputs[0].?).id);
+    try std.testing.expectEqual(@as([16]u8, @splat(1)), conversationOutput(&task, &second[0]).id);
+    try std.testing.expectEqual(@as(u64, 22), latestOutput(&task, &first[0]).digest.?.size_bytes);
     runs[0].?.superseded_by_run_id = 2;
-    try std.testing.expectEqual(@as([16]u8, @splat(2)), conversationOutput(&task, &runs[1].?.outputs[0].?).id);
+    try std.testing.expectEqual(@as([16]u8, @splat(2)), conversationOutput(&task, &second[0]).id);
+    runs[0].?.superseded_by_run_id = null;
+    runs[1].?.superseded_by_run_id = 3;
+    try std.testing.expectEqual(@as(u64, 11), latestOutput(&task, &first[0]).digest.?.size_bytes);
 }
 
 test "approval checkpoint survives a later Task model change but keeps revision and frontier exact" {

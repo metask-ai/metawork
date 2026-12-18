@@ -1,21 +1,12 @@
 import { createServer } from "node:http";
-import { appendFileSync, mkdirSync, existsSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
 import { windowsPowerShell } from "../../scripts/test-support/windows-powershell.mjs";
 import { protocolTextSse } from "./provider_protocol.mjs";
 
-const [tracePath, mode, archive, componentHost] = process.argv.slice(2);
+const [tracePath, mode, componentHost] = process.argv.slice(2);
 const workspace = dirname(tracePath);
-const resources = join(workspace, "resources");
 const skillResources = mode.startsWith("skill-resource-");
-mkdirSync(resources);
-const unpack = spawnSync(
-  process.platform === "win32" ? "tar.exe" : "/usr/bin/tar",
-  ["-xf", archive, "-C", resources],
-);
-if (unpack.status !== 0)
-  throw Error("Office fixture resource extraction failed");
 const trace = (value) =>
   appendFileSync(tracePath, JSON.stringify(value) + "\n");
 let requests = 0;
@@ -64,45 +55,6 @@ function command() {
     return process.platform === "win32"
       ? windowsPowerShell("[IO.File]::WriteAllText('denied.txt', 'must-not-execute')")
       : "printf 'must-not-execute' > denied.txt";
-  if (mode === "stale-entry" || mode === "unreachable-preparation") {
-    if (process.platform !== "darwin") throw Error("macOS preparation-path fixture required");
-    const quote = (text) => "'" + text.replaceAll("'", "'\\''") + "'";
-    if (mode === "stale-entry")
-      return "/bin/sh " + quote(join(workspace, "expired-activation/environment/run.sh")) + " python unused.py";
-    // Only this child gets an isolated HOME and an unreachable loopback proxy.
-    // The unchanged official prepare entry cannot reach its download source.
-    const proxy = "http://127.0.0.1:1";
-    return "HOME=" + quote(workspace) + " " +
-      ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-        .map((name) => name + "=" + quote(proxy)).join(" ") +
-      " NO_PROXY='' no_proxy='' /bin/sh " +
-      quote(join(resources, "xlsx/environment/prepare.sh")) + " python";
-  }
-  if (mode === "missing-environment") {
-    const entry = join(
-      resources,
-      "xlsx/environment",
-      process.platform === "win32" ? "run.cmd" : "run.sh",
-    );
-    if (process.platform === "win32") {
-      const quote = (text) => "'" + text.replaceAll("'", "''") + "'";
-      return windowsPowerShell(
-        "$env:LOCALAPPDATA=" +
-        quote(workspace) +
-        "; & " +
-        quote(entry) +
-        " python missing.py; exit $LASTEXITCODE"
-      );
-    }
-    const quote = (text) => "'" + text.replaceAll("'", "'\\''") + "'";
-    return (
-      "HOME=" +
-      quote(workspace) +
-      " /bin/sh " +
-      quote(entry) +
-      " python missing.py"
-    );
-  }
   return process.platform === "win32"
     ? windowsPowerShell("[IO.File]::WriteAllText('operation.txt', 'controlled-office-tool'); [Console]::Write([IO.File]::ReadAllText('operation.txt'))")
     : "printf 'controlled-office-tool' > operation.txt; cat operation.txt";
@@ -266,7 +218,7 @@ const server = createServer(async (request, response) => {
       if (requests > lastRequest) throw Error("unexpected long-run replay");
     }
     if (results.length && mode !== "slow-stop") {
-      const failed = ["nonzero", "missing-environment", "stale-entry", "unreachable-preparation", "deny"].includes(mode);
+      const failed = ["nonzero", "deny"].includes(mode);
       const result = results.at(-1);
       if (mode === "deny") {
         if (!result.is_error) throw Error("denied operation was not refused");
@@ -278,8 +230,7 @@ const server = createServer(async (request, response) => {
         // Bash invocation success and the child process exit are distinct.
         // A nonzero process exit remains a structured Bash result.
         const bash = JSON.parse(result.content);
-        const expectedExit = ({ nonzero: 7, "missing-environment": 3,
-          "stale-entry": 127, "unreachable-preparation": 7 })[mode] ?? 0;
+        const expectedExit = mode === "nonzero" ? 7 : 0;
         if (
           result.is_error ||
           bash.schema_version !== "metacodes.bash-result.v2" ||
@@ -295,16 +246,6 @@ const server = createServer(async (request, response) => {
           if (bash.stdout !== expectedOutput || bash.stderr !== "" ||
               readFileSync(join(workspace, "operation.txt"), "utf8") !== expectedOutput)
             throw Error("unexpected controlled process output");
-        }
-        if (mode === "unreachable-preparation") {
-          if (!bash.stderr.includes("curl: (7)") || !bash.stderr.includes("127.0.0.1"))
-            throw Error("Official preparation did not fail at the loopback proxy");
-          const metadata = JSON.parse(readFileSync(join(resources, "xlsx/environment/environment.json"), "utf8"));
-          const dependencies = join(workspace, "Library/Application Support", metadata.namespace);
-          if (!existsSync(dependencies) || readdirSync(dependencies).length !== 0)
-            throw Error("Failed preparation published an environment or retained a stage");
-          trace({ kind: "preparation-cleanup", exit_code: bash.exit_code,
-            published_environment: false, stage_count: 0 });
         }
       }
       if (mode === "deny" && existsSync(join(workspace, "denied.txt")))

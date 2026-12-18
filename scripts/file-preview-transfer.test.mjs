@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import {
-  decodeAttachmentThumbnail,
+  decodeMediaThumbnail,
   decodeFileDescription,
   decodeFilePreview,
   decodeWorkspaceDirectory,
@@ -101,6 +101,7 @@ class Host {
   epoch = "1";
   width = 1;
   height = 1;
+  original = null;
   active = new Map();
   cancelled = new Set();
   calls = [];
@@ -132,6 +133,7 @@ class Host {
           sizeBytes: String(this.bytes.length),
           width: this.width,
           height: this.height,
+          original: this.original,
           chunkBytes: "262143",
           securityEpoch: this.epoch,
         },
@@ -474,6 +476,8 @@ const thumbnailResponse = (overrides = {}) => ({
     sizeBytes: String(png.length),
     width: 1,
     height: 1,
+    sourceWidth: null,
+    sourceHeight: null,
     securityEpoch: "1",
     dataBase64: png.toString("base64"),
     ...overrides,
@@ -497,44 +501,145 @@ test("a derived thumbnail arrives in one response with no grant to release", asy
     result.image.src,
     `data:image/png;base64,${png.toString("base64")}`,
   );
-  // One request, one response: no previewId, no chunk read, no release.
+  // One request, one response: no chunk read and no release.
   assert.deepEqual(calls, [
     {
       command: commands.mediaThumbnail,
-      payload: { generation: "4", target: draft },
+      payload: { generation: "4", previewId: "1", target: draft },
     },
   ]);
+  assert.equal(result.source, null);
   result.release();
   assert.equal(result.image.valid(), false);
 });
 
-test("thumbnail descriptors stay inside the published derived-item limits", () => {
-  assert.deepEqual(decodeAttachmentThumbnail(thumbnailResponse()), {
+test("thumbnail descriptors stay inside the published derived-item limits", async () => {
+  const { sourceWidth, sourceHeight, ...thumbnail } =
+    thumbnailResponse().thumbnail;
+  assert.deepEqual(decodeMediaThumbnail(thumbnailResponse()), {
     state: "ready",
-    thumbnail: { ...thumbnailResponse().thumbnail, sizeBytes: png.length },
+    thumbnail: { ...thumbnail, sizeBytes: png.length, source: null },
   });
-  for (const state of ["missing", "restricted", "unsupported", "error"])
-    assert.deepEqual(decodeAttachmentThumbnail({ state }), { state });
+  assert.equal(sourceWidth ?? sourceHeight, null);
+  // A Workspace image's thumbnail, as the Host writes it.
+  const fixture = JSON.parse(
+    await readFile(
+      new URL("../src/bridge/media_thumbnail.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  assert.deepEqual(decodeMediaThumbnail(fixture).thumbnail, {
+    mediaType: "image/jpeg",
+    sizeBytes: 3,
+    width: 1024,
+    height: 576,
+    source: { width: 3840, height: 2160 },
+    securityEpoch: "1",
+    dataBase64: "AAAA",
+  });
+  for (const state of [
+    "busy",
+    "missing",
+    "restricted",
+    "unsupported",
+    "changing",
+    "error",
+  ])
+    assert.deepEqual(decodeMediaThumbnail({ state }), { state });
+  for (const reason of ["image_limit", "animated_image"])
+    assert.deepEqual(decodeMediaThumbnail({ state: "unsupported", reason }), {
+      state: "unsupported",
+      reason,
+    });
   for (const invalid of [
     { state: "ready" },
-    { state: "busy" },
+    { state: "stale_security" },
+    { state: "missing", reason: "image_limit" },
+    { state: "unsupported", reason: "too_big" },
     { state: "missing", thumbnail: thumbnailResponse().thumbnail },
   ])
-    assert.throws(() => decodeAttachmentThumbnail(invalid));
+    assert.throws(() => decodeMediaThumbnail(invalid));
   for (const overrides of [
-    { mediaType: "image/jpeg" },
-    { sizeBytes: String(160 * 1024 + 1) },
-    { width: 257 },
-    { height: 300 },
+    { mediaType: "image/webp" },
+    { sizeBytes: String(384 * 1024 + 1) },
+    { width: 1025 },
+    { height: 1100 },
     { width: 1.5 },
+    { sourceWidth: 3840 },
+    { sourceWidth: 16385, sourceHeight: 2 },
+    { sourceWidth: 0, sourceHeight: 2 },
     { securityEpoch: "0" },
     { dataBase64: "not base64!" },
     { sizeBytes: "3" },
   ])
     assert.throws(
-      () => decodeAttachmentThumbnail(thumbnailResponse(overrides)),
-      new RegExp("thumbnail|sizeBytes|mediaType|securityEpoch"),
+      () => decodeMediaThumbnail(thumbnailResponse(overrides)),
+      new RegExp("thumbnail|sizeBytes|mediaType|securityEpoch|source"),
     );
+});
+
+test("a Workspace image's thumbnail waits out a busy Host and is withdrawn with its caller", async () => {
+  const output = {
+    kind: "output",
+    taskId: "3",
+    runId: "4",
+    outputId: "0a".repeat(16),
+  };
+  const calls = [];
+  let busy = 1;
+  let held;
+  const loader = new FilePreviewLoader(
+    async (command, payload) => {
+      calls.push({ command, payload });
+      if (command === commands.releasePreview)
+        return { ...payload, released: true };
+      if (busy-- > 0) return { state: "busy" };
+      if (payload.target.outputId === "held")
+        return new Promise((resolve) => {
+          held = resolve;
+        });
+      return thumbnailResponse({ sourceWidth: 6016, sourceHeight: 6016 });
+    },
+    () => "4",
+  );
+  const result = await loader.loadThumbnail(output);
+  assert.equal(result.state, "ready");
+  assert.deepEqual(result.source, { width: 6016, height: 6016 });
+  // The busy answer is asked again under a new preview id, and nothing is
+  // released for an answered request.
+  assert.deepEqual(
+    calls.map(({ command, payload }) => [command, payload.previewId]),
+    [
+      [commands.mediaThumbnail, "1"],
+      [commands.mediaThumbnail, "2"],
+    ],
+  );
+  assert.deepEqual(calls[1].payload.target, output);
+  result.release();
+  // A derivation still under way is withdrawn when its caller leaves.
+  const controller = new AbortController();
+  const pending = loader.loadThumbnail(
+    { ...output, outputId: "held" },
+    { signal: controller.signal },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  controller.abort();
+  assert.deepEqual(calls.at(-1), {
+    command: commands.releasePreview,
+    payload: { generation: "4", previewId: "3" },
+  });
+  // Its late answer is dropped, not shown.
+  held(thumbnailResponse());
+  await assert.rejects(pending, { name: "AbortError" });
+  // Past the derivation limits the Host says why.
+  const limited = new FilePreviewLoader(
+    async () => ({ state: "unsupported", reason: "image_limit" }),
+    () => "4",
+  );
+  assert.deepEqual(await limited.loadThumbnail(output), {
+    state: "unsupported",
+    reason: "image_limit",
+  });
 });
 
 test("a thumbnail from a stale security epoch is taken again after the new one", async () => {
@@ -679,7 +784,7 @@ test("file descriptions decode the Host fixture exactly and carry no content", a
     { ...text, file: { ...text.file, path: "C:/secret" } },
     { ...text, file: { ...text.file, open: "default_app" } },
     { ...image, file: { ...image.file, width: 0 } },
-    { ...image, file: { ...image.file, height: 8193 } },
+    { ...image, file: { ...image.file, height: 16385 } },
     { ...image, file: { ...image.file, sizeBytes: "01" } },
     { ...image, file: { ...image.file, kind: "audio" } },
   ])
@@ -759,4 +864,46 @@ test("descriptions wait out a full window queue instead of failing", async () =>
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.equal(described, 14);
+});
+
+test("a fit of an original past the WebView limits says the original's size", async () => {
+  const fixture = JSON.parse(
+    await readFile(
+      new URL("../src/bridge/file_preview_fitted.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  const decoded = decodeFilePreview(fixture);
+  assert.deepEqual(decoded.image.original, { width: 6016, height: 6016 });
+  assert.equal(decoded.image.width, 2880);
+  for (const change of [
+    // A fit is re-encoded, within its own limits and never past the original.
+    { mediaType: "image/webp" },
+    { width: 4097, height: 100 },
+    { width: 2881, height: 2881 },
+    { original: { width: 2000, height: 2000 } },
+    { original: { width: 6016 } },
+    { original: { width: 16385, height: 6016 } },
+    { sizeBytes: "10485761" },
+  ])
+    assert.throws(
+      () =>
+        decodeFilePreview({
+          ...fixture,
+          image: { ...fixture.image, ...change },
+        }),
+      /Invalid Host contract/,
+    );
+  const host = new Host();
+  host.width = 2880;
+  host.height = 2880;
+  host.original = { width: 6016, height: 6016 };
+  const result = await host.loader.load(referenceTarget("7", "wallpaper"));
+  assert.equal(result.state, "ready");
+  assert.deepEqual(result.image.original, { width: 6016, height: 6016 });
+  result.release();
+  host.original = null;
+  const original = await host.loader.load(referenceTarget("7", "small"));
+  assert.equal(original.image.original, null);
+  original.release();
 });

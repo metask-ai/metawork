@@ -59,7 +59,30 @@ pub const SkillImportPreparation = runtime_impl.SkillImportPreparation;
 pub const SkillImportTarget = runtime_impl.SkillImportTarget;
 pub const SkillImportEffect = runtime_impl.SkillImportEffect;
 pub const SkillImportSourceKind = runtime_impl.SkillImportSourceKind;
+/// The reason a refused Task command answers on the wire, as Product
+/// Control decides it; null when the command fails with the error instead.
+pub fn taskCreateRejection(err: anyerror) ?[]const u8 {
+    return if (runtime_impl.taskCreateReason(err)) |reason| @tagName(reason) else null;
+}
+pub fn taskRunRejection(err: anyerror) ?[]const u8 {
+    return if (runtime_impl.taskRunReason(err)) |reason| @tagName(reason) else null;
+}
+pub fn taskApprovalModeRejection(err: anyerror) ?[]const u8 {
+    return if (runtime_impl.taskApprovalModeReason(err)) |reason| @tagName(reason) else null;
+}
+pub fn taskModelSelectionRejection(err: anyerror) ?[]const u8 {
+    return if (runtime_impl.taskModelSelectionReason(err)) |reason| @tagName(reason) else null;
+}
+pub fn taskCompactRejection(err: anyerror) ?[]const u8 {
+    return if (runtime_impl.taskCompactReason(err)) |reason| @tagName(reason) else null;
+}
+pub fn taskRestoreRejection(err: anyerror) ?[]const u8 {
+    return if (runtime_impl.taskRestoreReason(err)) |reason| @tagName(reason) else null;
+}
 pub const skillImportReason = runtime_impl.skillImportReason;
+pub const skillMutationReason = runtime_impl.skillMutationReason;
+pub const skillDetailReason = runtime_impl.skillDetailReason;
+pub const skillMutationMayHaveCommitted = runtime_impl.skillMutationMayHaveCommitted;
 pub const PermissionChoice = runtime_impl.PermissionChoice;
 pub const UiResponse = runtime_impl.UiResponse;
 pub const Configuration = runtime_impl.Configuration;
@@ -117,6 +140,7 @@ pub const FileChangeDiffResult = runtime_impl.FileChangeDiffResult;
 pub const FileChangeDiffSink = runtime_impl.FileChangeDiffSink;
 pub const FileChangeDiffAdmission = runtime_impl.FileChangeDiffAdmission;
 pub const ScheduleTimer = runtime_impl.ScheduleTimer;
+pub const SystemTimeZone = runtime_impl.SystemTimeZone;
 pub const UnattendedWaitTimer = runtime_impl.UnattendedWaitTimer;
 pub const SchedulePersistence = runtime_impl.SchedulePersistence;
 pub const SchedulePersistenceCommit = runtime_impl.SchedulePersistenceCommit;

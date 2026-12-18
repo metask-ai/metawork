@@ -53,7 +53,7 @@ pub const Paths = struct {
         self.* = .{ .allocator = allocator };
 
         const resolved_directory = try native_sdk.app_dirs.resolveOne(
-            .{ .name = dataDirectoryName(builtin.os.tag) },
+            .{ .name = dataDirectoryName() },
             native_sdk.app_dirs.currentPlatform(),
             native_sdk.debug.envFromMap(env_map),
             .data,
@@ -175,8 +175,8 @@ pub const Paths = struct {
     }
 };
 
-pub fn dataDirectoryName(os_tag: @TypeOf(builtin.os.tag)) []const u8 {
-    return app_identity.dataDirectoryName(os_tag);
+pub fn dataDirectoryName() []const u8 {
+    return app_identity.dataDirectoryName();
 }
 
 /// The automatic Workspace system root's name inside the data directory.
@@ -184,31 +184,24 @@ pub const automatic_workspace_directory = "workspaces";
 
 /// The directories inside the data directory that hold MetaWork's own state:
 /// history, the user's settings, Composer drafts, credentials, MCP
-/// configuration, AgentCore state, the built-in Office Skill, product
-/// components, downloaded installers and fault records. The Agent denies built-in Write and Edit
+/// configuration, AgentCore state, the Office Skills earlier releases
+/// published (`builtin-office`, left on disk), product components, the
+/// installers Windows releases 0.3.3 to 0.3.8 downloaded (`updates`, left on
+/// disk; nothing writes it since 0.3.9: docs/transition-compatibility.md,
+/// "旧更新器的下载目录"), fault records and, on macOS, the Native SDK's
+/// single-instance lock under `data`. The Agent denies built-in Write and Edit
 /// into each of them, and into every file directly in the data directory.
 /// The automatic Workspace system root
 /// is not among them: Tasks write there. Product's own check covers the
 /// whole data directory less that root, so a directory missing here is still
 /// guarded wherever Product decides.
-pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "components", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
+pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "components", "data", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
 
 /// The directories inside the data directory a Task may not read without a
-/// person: every protected one but the built-in Office Skill, whose
-/// instructions and scripts the model reads by design. A Task's own
-/// attachments, kept under `workbench`, stay readable to it (Product).
-pub const sensitive_data_directories = blk: {
-    var list: [protected_data_directories.len - 1][]const u8 = undefined;
-    var index: usize = 0;
-    for (protected_data_directories) |directory| {
-        if (std.mem.eql(u8, directory, builtin_office_directory)) continue;
-        list[index] = directory;
-        index += 1;
-    }
-    break :blk list;
-};
-
-pub const builtin_office_directory = "builtin-office";
+/// person: every protected one. A Task's own attachments, kept under
+/// `workbench`, stay readable to it (Product). The built-in Office Skill
+/// ships with the application, outside the data directory.
+pub const sensitive_data_directories = protected_data_directories;
 
 /// The Agent's deny patterns for `data_root`: `<data_root>/*` and
 /// `<data_root>/<directory>/**` for each protected directory. Owned by the
@@ -291,21 +284,14 @@ test "every state directory Paths makes is protected; the automatic Workspace ro
 }
 
 test "product and automation data roots are compile-time isolated" {
-    try std.testing.expectEqualStrings(
-        "com.metask.metawork.dev",
-        app_identity.bundle_id,
-    );
-    for ([_]@TypeOf(builtin.os.tag){ .macos, .windows }) |os| try std.testing.expectEqualStrings(
-        app_identity.dataDirectoryNameFor(app_identity.artifact_kind, os, app_identity.switched_to_release_identity),
-        dataDirectoryName(os),
-    );
-    if (app_identity.artifact_kind == .automation) {
-        try std.testing.expectEqualStrings("MetaWork Automation", dataDirectoryName(.macos));
-        try std.testing.expectEqualStrings("MetaWork Automation", dataDirectoryName(.windows));
-    } else {
-        try std.testing.expectEqualStrings("MetaWork Dev", dataDirectoryName(.macos));
-        try std.testing.expectEqualStrings("MetaWork", dataDirectoryName(.windows));
-    }
+    try std.testing.expectEqualStrings("com.metask.metawork", app_identity.bundle_id);
+    try std.testing.expectEqualStrings(app_identity.dataDirectoryNameFor(app_identity.artifact_kind), dataDirectoryName());
+    // No build shares another kind's data directory, on any platform.
+    try std.testing.expectEqualStrings(switch (app_identity.artifact_kind) {
+        .release => "MetaWork",
+        .development => "MetaWork Dev",
+        .automation => "MetaWork Automation",
+    }, dataDirectoryName());
 }
 
 test "canonical user home keeps its sentinel allocation through release" {

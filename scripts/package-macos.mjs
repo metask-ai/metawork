@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import {
   renameSync,
   rmdirSync,
-  writeFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -15,13 +14,20 @@ import {
   statSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 import {
   parseNativePackageMetadata,
   parseNativeProductIdentity,
   readNativePackageManifest,
 } from "./package-metadata.mjs";
+import {
+  readUpdateConfig,
+  requireUpdateTestKey,
+  trustedUpdateKeys,
+  updateTestArtifactName,
+  withPackageManifest,
+} from "./update-config.mjs";
 import { preflightMacosIcon } from "./macos-icon-preflight.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import {
@@ -30,11 +36,14 @@ import {
   verifyMacosExecutableSections,
 } from "./macos-executable-integrity.mjs";
 import { stageAgentCoreRuntimeAssets } from "./agentcore-runtime-assets.mjs";
-
-const repositoryRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "..",
-);
+import { verifyOfficeSkill } from "./office-skill-assets.mjs";
+import {
+  certificateRequirement,
+  parseCodeDirectoryIdentifier,
+  parseTeamIdentifier,
+  selectCodeSigningIdentity,
+} from "./macos-code-signature.mjs";
+import { nativeCli, repositoryRoot } from "./build.mjs";
 
 export { parseNativePackageMetadata, parseNativeProductIdentity };
 
@@ -73,14 +82,6 @@ const layoutVerifier = path.join(
   "packaging/macos/verify_layout.py",
 );
 const notarizationProfile = "metawork-notary";
-const nativeDispatcher = path.join(
-  repositoryRoot,
-  "node_modules",
-  "@native-sdk",
-  "cli",
-  "bin",
-  "native.js",
-);
 
 function distributionSigningKeychainPath() {
   const keychainPath = path.join(
@@ -99,7 +100,10 @@ function combinedOutput(result) {
   return `${result.stdout ?? ""}${result.stderr ?? ""}`;
 }
 
-export function macosDistributionForAgentCoreTarget(targetId) {
+export function macosDistributionForAgentCoreTarget(
+  targetId,
+  { updateTestKey = null } = {},
+) {
   const architecture =
     targetId === "aarch64-macos"
       ? { artifact: "arm64", executable: "arm64" }
@@ -110,11 +114,15 @@ export function macosDistributionForAgentCoreTarget(targetId) {
     throw new Error(`unsupported macOS package target: ${targetId}`);
   }
   const stem = `${localProductIdentity.executableName}-${localPackageMetadata.version}-macos`;
-  const diskImageName = `${stem}-${architecture.artifact}.dmg`;
+  // An acceptance build (--update-test-key) names both files *-updatetest.
+  const releaseName = `${stem}-${architecture.artifact}.dmg`;
+  const diskImageName =
+    updateTestKey === null ? releaseName : updateTestArtifactName(releaseName);
   const updateArchiveName = diskImageName.replace(/\.dmg$/u, ".zip");
   return Object.freeze({
     ...architecture,
     sdkDiskImageName: `${stem}-${targetId.split("-")[0]}-ReleaseSafe.dmg`,
+    sdkUpdateArchiveName: `${stem}-${targetId.split("-")[0]}-ReleaseSafe-update.zip`,
     diskImageName,
     diskImagePath: path.join(
       repositoryRoot,
@@ -129,6 +137,7 @@ export function macosDistributionForAgentCoreTarget(targetId) {
       updateArchiveName,
     ),
     targetId,
+    updateTestKey,
   });
 }
 
@@ -174,43 +183,22 @@ function run(command, args, options = {}) {
   return result;
 }
 
-export function parseCodeSigningIdentities(output) {
-  const identities = [];
-  for (const line of output.split(/\r?\n/u)) {
-    const match = line.match(/^\s*\d+\)\s+([0-9a-f]{40})\s+"([^"]+)"\s*$/iu);
-    if (match) {
-      identities.push({ fingerprint: match[1].toUpperCase(), name: match[2] });
-    }
-  }
-  return identities;
-}
-
 export function isDeveloperIdApplicationIdentityName(name) {
   return /^Developer ID Application: .+ \([A-Z0-9]{10}\)$/u.test(name);
 }
+
+// Distribution signs with one Developer ID Application identity, never a
+// development or ad hoc one (docs/macos-distribution.md).
+const developerId = Object.freeze({
+  kind: "Developer ID Application",
+  accepts: isDeveloperIdApplicationIdentityName,
+});
 
 export function selectDistributionCodeSigningIdentity(
   output,
   configuredFingerprint = null,
 ) {
-  const candidates = parseCodeSigningIdentities(output).filter(({ name }) =>
-    isDeveloperIdApplicationIdentityName(name),
-  );
-  const matching = configuredFingerprint
-    ? candidates.filter(
-        ({ fingerprint }) =>
-          fingerprint === configuredFingerprint.toUpperCase(),
-      )
-    : candidates;
-  if (matching.length !== 1) {
-    const qualifier = configuredFingerprint
-      ? ` matching configured fingerprint ${configuredFingerprint.toUpperCase()}`
-      : "";
-    throw new Error(
-      `Expected exactly one valid Developer ID Application Code Signing identity${qualifier}, found ${matching.length}. See docs/macos-distribution.md.`,
-    );
-  }
-  return matching[0];
+  return selectCodeSigningIdentity(output, developerId, configuredFingerprint);
 }
 
 export function parseDeveloperIdCertificateReport(output) {
@@ -228,24 +216,6 @@ export function parseDeveloperIdCertificateReport(output) {
   return { fingerprint, teamId };
 }
 
-export function parseCodeDirectoryIdentifier(output) {
-  const match = output.match(/^Identifier=(.+)$/mu);
-  if (!match) throw new Error("codesign output did not contain Identifier");
-  return match[1].trim();
-}
-
-export function parseTeamIdentifier(output) {
-  const match = output.match(/^TeamIdentifier=(.+)$/mu);
-  if (!match) throw new Error("codesign output did not contain TeamIdentifier");
-  const teamId = match[1].trim();
-  if (!/^[A-Z0-9]{10}$/u.test(teamId)) {
-    throw new Error(
-      `code signature has no Apple-issued Team Identifier: ${teamId}`,
-    );
-  }
-  return teamId;
-}
-
 export function parseSigningAuthorities(output) {
   return [...output.matchAll(/^Authority=(.+)$/gmu)].map((match) =>
     match[1].trim(),
@@ -253,17 +223,7 @@ export function parseSigningAuthorities(output) {
 }
 
 export function buildDeveloperIdRequirement(identifier, teamId, identityName) {
-  if (
-    !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/u.test(identifier) ||
-    !/^[A-Z0-9]{10}$/u.test(teamId) ||
-    !isDeveloperIdApplicationIdentityName(identityName) ||
-    /["\\]/u.test(identityName)
-  ) {
-    throw new Error(
-      "cannot build a Developer ID requirement from invalid identity metadata",
-    );
-  }
-  return `identifier "${identifier}" and anchor apple generic and certificate leaf[subject.OU] = ${teamId} and certificate leaf[subject.CN] = "${identityName}"`;
+  return certificateRequirement(identifier, teamId, identityName, developerId);
 }
 
 function requireMacos() {
@@ -390,8 +350,8 @@ export function verifyDeveloperIdSignature(
 }
 
 function runNative(args) {
-  requireTarget(nativeDispatcher);
-  run(process.execPath, [nativeDispatcher, ...args]);
+  requireTarget(nativeCli);
+  run(process.execPath, [nativeCli, ...args]);
 }
 
 function runNode(script, args = []) {
@@ -548,11 +508,13 @@ function verifyDeveloperIdDiskImageSignature(targetPath, identity) {
   return { authorities, report, teamId };
 }
 
-export function nativePackageArgs(identity) {
+export function nativePackageArgs(identity, manifest = "app.zon") {
   const args = [
     "package",
+    // The SDK resolves the manifest's paths from its folder, so an
+    // acceptance build's derived manifest sits beside app.zon.
     "--manifest",
-    "app.zon",
+    manifest,
     "--target",
     "macos",
     "--optimize",
@@ -571,17 +533,15 @@ export function nativePackageArgs(identity) {
         "--notary-profile",
         notarizationProfile,
         "--archive",
+        // The SDK zips the same notarized, stapled app after the DMG.
+        "--update-archive",
       ]
     : [...args, "--signing", "adhoc"];
 }
 
-export async function stageMacosInputs(bundle, destination, keySource) {
+export async function stageMacosInputs(bundle, destination) {
   rmSync(destination, { recursive: true, force: true });
   await stageAgentCoreRuntimeAssets(bundle, destination);
-  writeFileSync(
-    path.join(destination, "native-update.keys"),
-    readFileSync(keySource, "utf8").trim(),
-  );
 }
 
 function verifyBundleSignature(target, identity, identifier, deep = false) {
@@ -646,7 +606,36 @@ function verifyApp(check, app, identity, distribution, sections) {
   check("compiled icons", () => verifyIconFiles(app));
   check("Renderer file set and digests", () => verifyRenderer(app));
   check("tray icon", () => verifyTrayIcon(app));
-  for (const target of ["native-update.keys", "licenses/ripgrep-LICENSE-MIT"]) {
+  check("built-in office Skill", () =>
+    verifyOfficeSkill(path.join(app, "Contents/Resources")),
+  );
+  // app.zon declares `.updates`, so the SDK writes the keys the update
+  // helper trusts and builds the helper itself, signed inside the app.
+  check("update keys", () => {
+    const keys = readFileSync(
+      path.join(app, "Contents/Resources/native-update.keys"),
+      "utf8",
+    );
+    const expected = (
+      distribution.updateTestKey === null
+        ? trustedUpdateKeys(readUpdateConfig(repositoryRoot))
+        : [distribution.updateTestKey]
+    ).join(",");
+    if (keys !== expected)
+      throw new Error(
+        "packaged native-update.keys differs from the keys this package trusts",
+      );
+  });
+  check("update helper architecture and signature", () => {
+    const helper = path.join(app, "Contents/Helpers/native-update");
+    verifyArchitecture(helper, distribution.executable);
+    verifyBundleSignature(
+      helper,
+      identity,
+      `${localProductIdentity.bundleId}.native-update`,
+    );
+  });
+  for (const target of ["licenses/ripgrep-LICENSE-MIT"]) {
     check(target, () => {
       if (
         !readFileSync(path.join(app, "Contents/Resources", target)).equals(
@@ -784,8 +773,21 @@ export function parseMacosPackageArguments(arguments_) {
   let architectureSeen = false;
   let signing = "required";
   let signingSeen = false;
+  let updateTestKey = null;
   for (let index = 0; index < arguments_.length; index += 1) {
     const argument = arguments_[index];
+    if (
+      argument === "--update-test-key" ||
+      argument.startsWith("--update-test-key=")
+    ) {
+      if (updateTestKey !== null)
+        throw new Error("--update-test-key may only be specified once");
+      updateTestKey =
+        argument === "--update-test-key"
+          ? (arguments_[++index] ?? "")
+          : argument.slice("--update-test-key=".length);
+      continue;
+    }
     if (!argument.startsWith("--")) {
       if (architectureSeen) {
         throw new Error(
@@ -814,32 +816,25 @@ export function parseMacosPackageArguments(arguments_) {
     }
     signing = value;
   }
-  return Object.freeze({ architecture, signing });
+  return Object.freeze({ architecture, signing, updateTestKey });
 }
 
-export function prepareArchives(sdkDmg, dmg, app, zip) {
+/** The SDK's DMG and update ZIP, moved to the names this release uses. */
+export function prepareArchives(sdkDmg, dmg, sdkZip, zip) {
   renameSync(sdkDmg, dmg);
-  run("/usr/bin/ditto", [
-    "-c",
-    "-k",
-    "--sequesterRsrc",
-    "--keepParent",
-    app,
-    zip,
-  ]);
+  renameSync(sdkZip, zip);
 }
 
 async function packageArchitecture(distribution, bundle, identity) {
-  await stageMacosInputs(
-    bundle,
-    inputsPath,
-    path.join(repositoryRoot, "src/product/update_public_key.txt"),
-  );
+  await stageMacosInputs(bundle, inputsPath);
   verifyArchitecture(path.join(inputsPath, "rg"), distribution.executable);
   runNode("scripts/build.mjs", [
     "release",
     distribution.targetId,
-    "--automatic-update-check",
+    "--distribution",
+    ...(distribution.updateTestKey === null
+      ? []
+      : [`--update-test-key=${distribution.updateTestKey}`]),
   ]);
   const main = path.join(
     repositoryRoot,
@@ -851,9 +846,17 @@ async function packageArchitecture(distribution, bundle, identity) {
   const packageDir = path.dirname(packagedAppPath);
   mkdirSync(packageDir, { recursive: true });
   const sdkDmg = path.join(packageDir, distribution.sdkDiskImageName);
+  const sdkZip = path.join(packageDir, distribution.sdkUpdateArchiveName);
   rmSync(packagedAppPath, { recursive: true, force: true });
   rmSync(sdkDmg, { force: true });
-  runNative(nativePackageArgs(identity));
+  rmSync(sdkZip, { force: true });
+  // The packager runs in the repository root, beside the manifest.
+  await withPackageManifest(
+    repositoryRoot,
+    distribution.updateTestKey,
+    (manifest) =>
+      runNative(nativePackageArgs(identity, path.basename(manifest))),
+  );
 
   const failures = [];
   function check(label, verify) {
@@ -870,7 +873,7 @@ async function packageArchitecture(distribution, bundle, identity) {
     const dmg = path.join(work, distribution.diskImageName);
     const zip = path.join(work, path.basename(distribution.updateArchivePath));
     if (identity) {
-      prepareArchives(sdkDmg, dmg, packagedAppPath, zip);
+      prepareArchives(sdkDmg, dmg, sdkZip, zip);
     }
     verifyApp(check, packagedAppPath, identity, distribution, sections);
     if (identity)
@@ -903,10 +906,12 @@ async function packageArchitecture(distribution, bundle, identity) {
   }
 }
 
-async function packageMacos(selection, signing) {
+async function packageMacos(selection, signing, updateTestKey = null) {
   requireMacos();
-  const distributions = macosPackageTargetIds(selection).map(
-    macosDistributionForAgentCoreTarget,
+  const updateConfig = readUpdateConfig(repositoryRoot);
+  if (updateTestKey !== null) requireUpdateTestKey(updateTestKey, updateConfig);
+  const distributions = macosPackageTargetIds(selection).map((targetId) =>
+    macosDistributionForAgentCoreTarget(targetId, { updateTestKey }),
   );
   const bundles = new Map();
   for (const distribution of distributions) {
@@ -942,10 +947,10 @@ async function packageMacos(selection, signing) {
 }
 
 async function main() {
-  const { architecture, signing } = parseMacosPackageArguments(
+  const { architecture, signing, updateTestKey } = parseMacosPackageArguments(
     process.argv.slice(2),
   );
-  await packageMacos(architecture, signing);
+  await packageMacos(architecture, signing, updateTestKey);
 }
 
 const invokedPath = process.argv[1]

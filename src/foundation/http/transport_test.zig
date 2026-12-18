@@ -62,7 +62,7 @@ test "HTTP fixed execution closes controls and consumes a real response" {
     const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/fixture", .{listener.socket.address.getPort()});
     defer std.testing.allocator.free(url);
     var output: [8]u8 = undefined;
-    const result = engine.run(.{ .consumer = .update, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(3), .clock = .awake }) } }, fetch, .{ url, null, &output });
+    const result = engine.run(.{ .consumer = .office_component, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(3), .clock = .awake }) } }, fetch, .{ url, null, &output });
     try std.testing.expect(result.outcome == .completed);
     const reply = try result.outcome.completed;
     try std.testing.expectEqual(@as(u16, 200), reply.status);
@@ -1981,7 +1981,7 @@ test "HTTP invalid headers stop at admission before lookup or connect" {
             defer request.deinit();
         }
         fn rejected(engine: *http.Engine, options: http.Operation.Options) !void {
-            const result = engine.run(.{ .consumer = .update, .isolation = .public, .budget = .{ .deadline = backstop(engine.io) } }, open, .{options});
+            const result = engine.run(.{ .consumer = .office_component, .isolation = .public, .budget = .{ .deadline = backstop(engine.io) } }, open, .{options});
             try std.testing.expectEqual(contract.Cause.invalid_request, result.diagnostic.?.cause);
             try std.testing.expectEqual(contract.Phase.admission, result.diagnostic.?.phase);
             try std.testing.expectEqual(contract.Send.not_sent, result.send);
@@ -2198,7 +2198,7 @@ test "a suspend jump expires a blocked network read on the next boot clock check
     var output: [16]u8 = undefined;
     var url_buffer: [64]u8 = undefined;
     const start = Io.Clock.boot.now(std.testing.io);
-    const result = engine.run(.{ .consumer = .update, .isolation = .public, .budget = .{ .progress = .{
+    const result = engine.run(.{ .consumer = .office_component, .isolation = .public, .budget = .{ .progress = .{
         .connect = .fromSeconds(30),
         .idle = .fromSeconds(60),
     } } }, plainGet, .{ pool.url(&url_buffer), &output });

@@ -63,6 +63,9 @@ const { useGlobalInstructions } = await vite.ssrLoadModule(
 const { GlobalInstructionsSettings } = await vite.ssrLoadModule(
   "/src/features/instructions/GlobalInstructionsSettings.tsx",
 );
+const { TaskListProvider, useTaskList } = await vite.ssrLoadModule(
+  "/src/features/tasks/hooks/task-list.ts",
+);
 const { HostProvider } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
 );
@@ -277,43 +280,38 @@ function snapshotWith(patch = {}) {
 
 /**
  * The App's part: the one instance of the account's and the models'
- * commands, the T4 row and the archive's state, handed to the Settings
- * page as App.tsx hands them. `held.models` is the models' instance, for a
- * command another view starts.
+ * commands and the T4 row, handed to the Settings page as App.tsx hands
+ * them, and the Task list's, provided above the page as App.tsx provides
+ * it. `held.models` is the models' instance, for a command another view
+ * starts.
  */
 function AppSettings({ snapshot, held = {} }) {
   const account = useAccountCommands(feedbackWriter.update);
   const modelConfiguration = useModelConfiguration(feedbackWriter);
   held.models = modelConfiguration;
-  return createElement(Settings, {
+  const taskList = useTaskList({
     snapshot,
-    focusTarget: "title",
-    onBack() {},
-    legacyImport: null,
-    automaticErrorReports: { enabled: false, set() {} },
-    account,
-    modelConfiguration,
-    updateControls: {
-      disabled: false,
-      generation: "1",
-      check: async () => false,
-      download: async () => false,
-      install: async () => false,
-      cancel: async () => false,
-      restart: async () => false,
-      website: async () => false,
-    },
-    webLink: { failedLabel: "Could not open", onOpen: async () => false },
-    onOpenExternalLink: async () => false,
-    archive: {
-      query: "",
-      pending: {},
-      errors: {},
-      onQuery() {},
-      onRestore() {},
-      onDelete() {},
-    },
+    snapshotLoaded: true,
+    feedback: feedbackWriter,
+    generationNow: { current: "1" },
+    openTask() {},
   });
+  return createElement(
+    TaskListProvider,
+    { value: taskList },
+    createElement(Settings, {
+      snapshot,
+      focusTarget: "title",
+      onBack() {},
+      legacyImport: null,
+      automaticErrorReports: { enabled: false, set() {} },
+      account,
+      modelConfiguration,
+      updates: { status: null, pending: null, refused: null, act() {} },
+      webLink: { failedLabel: "Could not open", onOpen: async () => false },
+      onOpenExternalLink: async () => false,
+    }),
+  );
 }
 
 async function renderSettings(ctx, patch, held) {

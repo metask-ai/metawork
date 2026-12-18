@@ -13,11 +13,10 @@ import {
 import type {
   MediaTarget,
   ReasoningEffort,
-  ReasoningEffortChoice,
   SkillCatalogView,
   TaskView,
 } from "../../contracts/contracts.ts";
-import { maxPreviewImageBytes } from "../../contracts/contracts.ts";
+import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
 import { Composer } from "../../components/ai/index.ts";
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -34,7 +33,11 @@ import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import { ModelSelector, type ModelSelectorOption } from "./ModelSelector.tsx";
+import {
+  ModelSelector,
+  type ModelMenuActions,
+  type ModelSelectorOption,
+} from "./ModelSelector.tsx";
 import { SlashMenu, slashOptionId } from "./SlashMenu.tsx";
 import {
   composerDraftHasContent,
@@ -79,11 +82,11 @@ function formatAttachmentSize(value: string) {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
-/// The viewer tier refuses an original above the published Host ceiling, so a
-/// larger image keeps its thumbnail and offers no entry rather than an entry
-/// that is certain to fail.
+/// The viewer tier shows an original past the WebView limits as a fit of it,
+/// but derives nothing past its own ceiling: a larger image keeps its
+/// thumbnail and offers no entry rather than an entry that is certain to fail.
 function attachmentViewable(attachment: ComposerAttachment) {
-  return BigInt(attachment.sizeBytes) <= BigInt(maxPreviewImageBytes);
+  return BigInt(attachment.sizeBytes) <= BigInt(maxDerivedSourceBytes);
 }
 
 function attachmentTypeLabel(
@@ -156,6 +159,7 @@ export function ComposerFooter({
   workspaceSelectionPending = false,
   modelLabel,
   modelTriggerRef,
+  modelMenuActions,
   modelOptions,
   selectedModelId,
   modelEditable,
@@ -185,7 +189,6 @@ export function ComposerFooter({
   onConfirmAccess,
   onSelectWorkspace,
   onSelectModel,
-  reasoningEffort = null,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
 }: {
@@ -231,6 +234,7 @@ export function ComposerFooter({
   modelLabel: string | null;
   modelTriggerRef?: RefObject<HTMLButtonElement | null>;
   modelOptions: ModelSelectorOption[];
+  modelMenuActions?: ModelMenuActions;
   selectedModelId: string;
   modelEditable: boolean;
   modelSelectionDisabled: boolean;
@@ -269,7 +273,6 @@ export function ComposerFooter({
   onConfirmAccess: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
   onSelectModel: (id: string) => void;
-  reasoningEffort?: ReasoningEffortChoice | null;
   reasoningEffortPending?: boolean;
   onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
@@ -1134,6 +1137,7 @@ export function ComposerFooter({
                   <span className="sr-only">{t("account.model")}</span>
                   <ModelSelector
                     triggerRef={modelTriggerRef}
+                    modelMenuActions={modelMenuActions}
                     label={modelLabel}
                     options={modelOptions}
                     selectedId={selectedModelId}
@@ -1142,7 +1146,6 @@ export function ComposerFooter({
                     pending={modelSelectionPending}
                     contextTitle={modelContextTitle}
                     onSelect={onSelectModel}
-                    reasoningEffort={reasoningEffort}
                     reasoningEffortPending={reasoningEffortPending}
                     onSelectReasoningEffort={onSelectReasoningEffort}
                   />

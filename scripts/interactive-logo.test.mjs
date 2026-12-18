@@ -3,6 +3,7 @@ import test from "node:test";
 import { join } from "node:path";
 import { JSDOM } from "jsdom";
 import { createElement, StrictMode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const dom = new JSDOM("<!doctype html><body></body>", {
@@ -86,24 +87,21 @@ test.beforeEach(() => {
 });
 test.afterEach(() => cleanup());
 test.after(() => vite.close());
-function mount() {
-  const view = render(
-    createElement(
-      StrictMode,
-      null,
-      createElement(
-        I18nContext.Provider,
-        {
-          value: {
-            locale: "en-US",
-            setLocale() {},
-            t: (id, values) => translate("en-US", id, values),
-          },
-        },
-        createElement(InteractiveBrandLogo),
-      ),
-    ),
+function logo() {
+  return createElement(
+    I18nContext.Provider,
+    {
+      value: {
+        locale: "en-US",
+        setLocale() {},
+        t: (id, values) => translate("en-US", id, values),
+      },
+    },
+    createElement(InteractiveBrandLogo),
   );
+}
+function mount() {
+  const view = render(createElement(StrictMode, null, logo()));
   view.container.querySelector("button").getBoundingClientRect = () => ({
     left: 0,
     top: 0,
@@ -157,11 +155,10 @@ test("logo approaches before contact, dents only the touched patch, and stops on
       view.container.querySelector("feDisplacementMap").getAttribute("scale"),
     ) > 9,
   );
-  assert.ok(
-    view.container
-      .querySelector("feImage")
-      .getAttribute("href")
-      .startsWith("data:image/png"),
+  assert.equal(
+    view.container.querySelector("feImage").getAttribute("href"),
+    "data:image/png;base64,fixture",
+    "contact replaces the neutral map with the dent",
   );
   assert.equal(pixels[0], 128, "far corner remains neutral");
   assert.ok(
@@ -169,6 +166,31 @@ test("logo approaches before contact, dents only the touched patch, and stops on
     "contact neighborhood deforms",
   );
   assert.equal(frames.size, 0, "no perpetual animation after settling");
+});
+
+test("the displacement map has a source from the first frame and keeps one through reset", () => {
+  // WebKit draws nothing for a filter whose feImage has no source.
+  const source = /^data:image\/png;base64,./;
+  const first =
+    renderToStaticMarkup(logo()).match(
+      /<feImage\b[^>]*\shref="([^"]*)"/,
+    )?.[1] ?? "";
+  assert.match(first, source, "markup carries the map before any effect runs");
+  const view = mount();
+  const map = () =>
+    view.container.querySelector("feImage").getAttribute("href") ?? "";
+  assert.equal(map(), first, "mounted logo starts on the neutral map");
+  act(() => window.dispatchEvent(new window.Event("blur")));
+  assert.match(map(), source, "reset before contact keeps a map");
+  move(48, 28);
+  step(90);
+  assert.equal(map(), "data:image/png;base64,fixture");
+  move(250, 250);
+  step(150);
+  assert.equal(frames.size, 0, "settling resets the logo");
+  assert.match(map(), source, "reset after contact keeps a map");
+  act(() => window.dispatchEvent(new window.Event("blur")));
+  assert.match(map(), source, "a later reset keeps a map");
 });
 
 test("leaving produces a small damped swing then restores the original logo and clears the frame", () => {

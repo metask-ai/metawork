@@ -726,6 +726,58 @@ test "policy answers written by version 24 gain their basis and still load" {
     }
 }
 
+test "version 29 resets a manual or absent default mode to automatic review once, and keeps full access, every Task's mode and a later manual choice" {
+    try std.testing.expectEqualStrings("default_approval_mode_reset", schema.migrations[28].name);
+    const Mode = struct { profile: []const u8, mode: ?[]const u8 };
+    const Case = struct { default: Mode, expected: ?[]const u8, task: struct { profile: []const u8, delegated: bool } };
+    for ([_]Case{
+        // The default every first install since the SQL history wrote out.
+        .{ .default = .{ .profile = "approval_required", .mode = "manual" }, .expected = "auto_review", .task = .{ .profile = "approval_required", .delegated = true } },
+        // What an earlier version left absent reads as manual: reset too.
+        .{ .default = .{ .profile = "approval_required", .mode = null }, .expected = "auto_review", .task = .{ .profile = "approval_required", .delegated = false } },
+        .{ .default = .{ .profile = "full_access", .mode = "full_access" }, .expected = "full_access", .task = .{ .profile = "full_access", .delegated = false } },
+        .{ .default = .{ .profile = "full_access", .mode = null }, .expected = null, .task = .{ .profile = "approval_required", .delegated = false } },
+        .{ .default = .{ .profile = "approval_required", .mode = "auto_review" }, .expected = "auto_review", .task = .{ .profile = "approval_required", .delegated = false } },
+    }) |case| {
+        var temp = std.testing.tmpDir(.{});
+        defer temp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temp.dir);
+        var state = try history.fixture(a);
+        state.default_permission_profile = case.default.profile;
+        state.default_approval_mode = case.default.mode;
+        // A Task keeps its own mode whatever the default becomes.
+        state.tasks[0].permission_profile = case.task.profile;
+        state.tasks[0].permission_review_delegated = case.task.delegated;
+        try std.testing.expect(history.wire.validateCandidate(&state, history.limits) == null);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..28]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, 28);
+        }
+        var expected = state;
+        expected.default_approval_mode = case.expected;
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
+            try expectSame(a, db.capability(), expected);
+            // The person picks manual approval afterwards, as the writer
+            // stores it.
+            const chosen = [_]sql.Mutation{.{ .statement = .{ .sql = "UPDATE history_state SET default_permission_profile='approval_required', default_approval_mode='manual' WHERE singleton=1", .params = &.{} } }};
+            try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&chosen));
+        }
+        // The reset ran once: the choice outlives the next launch.
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        expected.default_permission_profile = "approval_required";
+        expected.default_approval_mode = "manual";
+        try expectSame(a, db.capability(), expected);
+    }
+}
+
 test "review audits written by version 27 load unchanged, and version 28 keeps their time, usage and superseded outcome" {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
@@ -749,7 +801,7 @@ test "review audits written by version 27 load unchanged, and version 28 keeps t
         // Upgraded through the marker: the record loads as it was written.
         const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
         defer db.destroy() catch unreachable;
-        try std.testing.expectEqual(@as(u32, 28), db.schemaVersion());
+        try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
         try expectSame(a, db.capability(), state);
     }
     for ([_]history.wire.ReviewWire{
@@ -1817,9 +1869,26 @@ test "production SQL history preserves Outputs metadata without file contents" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const state = try history.fixture(arena.allocator());
-    var outputs = [_]history.wire.OutputWire{.{ .id = "01" ** 16, .locator = "report.docx", .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false }};
+    var outputs = [_]history.wire.OutputWire{
+        .{ .id = "01" ** 16, .locator = "report.docx", .kind = "file", .anchor = .{ .after_output_count = 0, .presentation_order = 1 }, .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false },
+        // Read from older history and written back: no kind, no place.
+        .{ .id = "02" ** 16, .locator = "old.docx", .kind = null, .anchor = null, .size_bytes = 7, .sha256 = "cd" ** 32, .redacted = false },
+        // A generated image read from older history: no bytes to check.
+        .{ .id = "03" ** 16, .locator = "generated-images/a.png", .kind = "image", .anchor = null, .size_bytes = null, .sha256 = null, .redacted = false },
+    };
     state.tasks[0].runs[0].outputs = &outputs;
     state.tasks[0].runs[0].updated_output_ids = &.{("01" ** 16).*};
+    // A place is an order in the Task's presentation.
+    const task = &state.tasks[0];
+    task.presentation_format = 1;
+    task.next_presentation_order = 2;
+    for (task.input_submissions) |*input| input.submission.presentation_state = "legacy";
+    for (task.runs) |*run| {
+        if (run.submission) |*submission| submission.presentation_state = "legacy";
+        for (run.additional_inputs) |*input| {
+            if (input.submission) |*submission| submission.presentation_state = "legacy";
+        }
+    }
     const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
     defer database.destroy() catch unreachable;
     _ = try save(arena.allocator(), database.capability(), state);
@@ -1889,6 +1958,62 @@ test "history schema upgrades legacy video references and fences out the previou
         .expected_changes = .{ .exactly = 1 },
     }}));
     try std.testing.expectError(error.Invalid, history.load(allocator, database.capability()));
+}
+
+test "history schema 30 reads an output written before kinds and places without rewriting it" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const state = try history.fixture(allocator);
+    const path = try temporaryPath(allocator, temporary.dir);
+    const previous_migrations = schema.migrations[0..29];
+    const legacy = "[{\"id\":\"" ++ "01" ** 16 ++ "\",\"locator\":\"report.docx\",\"size_bytes\":42,\"sha256\":\"" ++ "ab" ** 32 ++ "\",\"redacted\":false}]";
+    const update = "UPDATE runs SET outputs_json=?1";
+    {
+        const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, previous_migrations);
+        defer previous.destroy() catch unreachable;
+        try insertAtVersion(allocator, previous.capability(), state, previous_migrations.len);
+        try std.testing.expectEqual(sql.MutationOutcome.committed, previous.capability().mutate(&.{.{
+            .statement = .{ .sql = update, .params = &.{.{ .text = legacy }} },
+            .expected_changes = .any,
+        }}));
+    }
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer database.destroy() catch unreachable;
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, previous_migrations));
+    const loaded = try history.load(allocator, database.capability());
+    const output = loaded.tasks[0].runs[0].outputs[0];
+    try std.testing.expectEqualStrings("report.docx", output.locator);
+    try std.testing.expect(output.kind == null and output.anchor == null);
+    try std.testing.expectEqual(@as(?u64, 42), output.size_bytes);
+    // Opening the history rewrote nothing.
+    const Text = struct {
+        value: ?[]const u8 = null,
+        allocator: std.mem.Allocator,
+        fn receiver(self: *@This()) sql.RowReceiver {
+            return .{ .context = self, .receive_fn = receive };
+        }
+        fn receive(context: *anyopaque, row: sql.Row) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.value != null) return;
+            self.value = switch (row.value(0)) {
+                .text => |text| self.allocator.dupe(u8, text) catch null,
+                else => null,
+            };
+        }
+    };
+    var stored: Text = .{ .allocator = allocator };
+    try std.testing.expectEqual(sql.QueryOutcome.ok, database.capability().query("SELECT outputs_json FROM runs", &.{}, stored.receiver()));
+    try std.testing.expectEqualStrings(legacy, stored.value.?);
+    // One key more than the older shape is refused, not guessed at.
+    const extra = "[{\"id\":\"" ++ "01" ** 16 ++ "\",\"locator\":\"report.docx\",\"size_bytes\":42,\"sha256\":\"" ++ "ab" ** 32 ++ "\",\"redacted\":false,\"delivered\":true}]";
+    try std.testing.expectEqual(sql.MutationOutcome.committed, database.capability().mutate(&.{.{
+        .statement = .{ .sql = update, .params = &.{.{ .text = extra }} },
+        .expected_changes = .any,
+    }}));
+    try std.testing.expect(std.meta.isError(history.load(allocator, database.capability())));
 }
 
 test "largest legal Tool value exceeds the old SQL cap and round-trips" {

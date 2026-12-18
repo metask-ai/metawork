@@ -3,12 +3,21 @@ const product_log = @import("metawork_log_contract");
 const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
-const update = @import("metawork_product_update");
 const office_component = @import("metawork_product_office_component");
+const office_handoff = @import("office_handoff.zig");
+const office_requests = @import("office_requests.zig");
+const scheduled_task_requests = @import("scheduled_task_requests.zig");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
 const task_driver = @import("task_driver.zig");
+const task_rejection = @import("task_rejection.zig");
+const lifecycle_sync = @import("lifecycle.zig");
+const snapshot_view = @import("snapshot.zig");
+const schedule_bridge = @import("schedule_bridge.zig");
+const coordinator_ports = @import("coordinator_ports.zig");
+const control_files = @import("files.zig");
+const control_limits = @import("limits.zig");
 pub const HandoffAction = handoff.Action;
 pub const HandoffSource = struct { binding: u64, account: []const u8, referenced: []const u8, canonical: []const u8 };
 const lifecycle = @import("metawork_agent_contract");
@@ -24,6 +33,8 @@ const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
 const permission_job = @import("permission_job.zig");
+const title_job = @import("title_job.zig");
+const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
 const file_change_io = @import("product_control_file_change_io");
@@ -151,9 +162,6 @@ pub const Error = view_plan.Error || view_cache.Error || task_runtime.RunError |
     AutomaticWorkspaceUnsupported,
 };
 
-const default_attachment_file_bytes: usize = 100_000_000;
-const default_attachment_count: usize = product_attachment.max_files_per_message;
-
 fn pendingAgentEvents(context: *anyopaque, session_id: u64, through: ?u64) usize {
     const runtime: *lifecycle.RuntimePort = @ptrCast(@alignCast(context));
     return runtime.pendingEventCountThrough(session_id, through);
@@ -162,8 +170,7 @@ fn pendingAgentEvents(context: *anyopaque, session_id: u64, through: ?u64) usize
 /// What a restore refusal becomes when the user, or a queued message on the
 /// user's behalf, asked for the restore.
 
-// Today's dispositions, pinned in S0 (docs/plans/product-owner-architecture.md
-// §4.2) and since PR 2a answered by Task's `dispose`. A row that changes is an
+// Today's dispositions, pinned in S0 of the Product owner refactor and since PR 2a answered by Task's `dispose`. A row that changes is an
 // intended behavior change and is listed in the PR that changes it.
 const task_policy_testing = product_task.testing.policy_module;
 const input_admission_dispositions = struct {
@@ -232,6 +239,9 @@ const input_admission_dispositions = struct {
     };
 };
 
+test {
+    _ = task_rejection;
+}
 test "Product ownership: input admission dispositions are pinned (S0 table a)" {
     for (input_admission_dispositions.rows) |row| {
         errdefer std.debug.print("input admission row {s}\n", .{@errorName(row.err)});
@@ -280,7 +290,7 @@ const task_recovery_testing = product_task.testing.recovery_runtime_module;
 const userRestoreRefusal = task_recovery_testing.userRestoreRefusal;
 const approvalRestoreOutcome = task_recovery_testing.approvalRestoreOutcome;
 const restore_dispositions = struct {
-    const Outcome = task_runtime.ApprovalRecoveryOutcome;
+    const Outcome = @typeInfo(@TypeOf(approvalRestoreOutcome)).@"fn".return_type.?;
     const Row = struct {
         err: Error,
         /// What a queued message fails with.
@@ -320,116 +330,418 @@ test "Product ownership: restore refusal dispositions by caller are pinned (S0 t
     }
 }
 
-pub fn persistenceLimits(limits: Limits, workspace_slots: usize) task_persistence.Limits {
-    return .{
-        .max_workspaces = @max(workspace_slots, std.math.maxInt(u32)),
-        .max_tasks = std.math.maxInt(u32),
-        .max_runs_per_task = std.math.maxInt(u32),
-        .max_pending_inputs_per_task = limits.max_pending_inputs_per_task,
-        .max_compacts_per_task = std.math.maxInt(u32),
-        .max_commentary_segments_per_run = limits.max_commentary_segments_per_run,
-        .max_file_refs_per_tool = limits.max_file_refs_per_tool,
-        .max_file_changes_per_run = limits.max_file_changes_per_run,
-        .max_ui_history_per_task = std.math.maxInt(u32),
-        .max_workspace_bytes = limits.max_workspace_bytes,
-        .max_task_title_bytes = limits.max_task_title_bytes,
-        .max_user_message_bytes = limits.max_user_message_bytes,
-        .max_attachments_per_run = limits.max_attachments_per_draft,
-        .max_assistant_message_bytes = limits.max_assistant_message_bytes,
-        .max_tool_field_bytes = limits.max_tool_field_bytes,
-        .max_file_ref_field_bytes = limits.max_file_ref_field_bytes,
-        .max_file_change_field_bytes = limits.max_file_change_field_bytes,
-        .max_file_change_diff_bytes = limits.max_file_change_diff_bytes,
-        .max_execution_model_bytes = models_contract.Limits.model_id_bytes,
-        .max_terminal_diagnostic_bytes = limits.max_terminal_diagnostic_bytes,
+// What each consumer answers for one Account sample and the Models answer for
+// the account it follows, pinned before PR 3 (S6) moves the Metask facts and
+// the binding plan into their owners (docs/product-architecture.md
+// §1.2). A row that changes is an intended behavior change and
+// is listed in that PR. A Task message's reason is Task's own table
+// ("Product ownership: a Metask message's reason by gate ...").
+const metask_gate_dispositions = struct {
+    const Catalog = enum { absent, loading, failed, ready };
+    const Row = struct {
+        account: account_contract.Authorization,
+        catalog: Catalog,
+        gate: product_task.protocol.MetaskGate,
+        /// What a due Scheduled Task on the fixture's Metask model does.
+        schedule: std.meta.Tag(product_schedule.Admission),
+        /// What a new Task on the fixture's Metask model is refused with.
+        new_task: ?Error,
+        /// What the catalogs offer independently of the Task's current model.
+        selection: @typeInfo(@TypeOf(models_aggregate.Runtime.selectionCatalogAvailability)).@"fn".return_type.?,
+        /// What choosing the Metask model for an open Task is refused with.
+        /// It asks Models for the exact choice and never asks Account.
+        select: ?Error,
+        /// What the Task's model menu says while its intent is Metask's:
+        /// Control's composition of the facts above.
+        menu: product_task.ModelSelectionAvailability,
     };
+    const signed_in: account_contract.Authorization = .{ .available = .{ .account_id = "account-1", .generation = 1 } };
+    const rows = [_]Row{
+        .{ .account = signed_in, .catalog = .ready, .gate = .{ .ready = 1 }, .schedule = .run, .new_task = null, .selection = .available, .select = null, .menu = .available },
+        .{ .account = signed_in, .catalog = .loading, .gate = .catalog_loading, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_loading, .select = error.ModelSelectionChanged, .menu = .catalog_loading },
+        .{ .account = signed_in, .catalog = .failed, .gate = .catalog_failed, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged, .menu = .catalog_unavailable },
+        .{ .account = signed_in, .catalog = .absent, .gate = .absent, .schedule = .catalog_loading, .new_task = error.ModelSelectionChanged, .selection = .catalog_unavailable, .select = error.ModelSelectionChanged, .menu = .catalog_loading },
+        .{ .account = .{ .checking = 4 }, .catalog = .ready, .gate = .{ .account_wait = 4 }, .schedule = .wait, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null, .menu = .available },
+        .{ .account = .signed_out, .catalog = .ready, .gate = .stop, .schedule = .hold, .new_task = error.ExecutionUnavailable, .selection = .available, .select = null, .menu = .available },
+    };
+
+    /// Puts the fixture's Models into `catalog` for the Metask account.
+    fn arrange(fixture: *MetaskScheduleFixture, catalog: Catalog) !void {
+        const generation = models_aggregate.TestSupport.shared_credentials.generation;
+        switch (catalog) {
+            .absent => {},
+            .ready => try fixture.loadCatalog("token-a"),
+            .loading, .failed => {
+                const control = &fixture.control;
+                models_aggregate.TestSupport.useSharedCredentials(&control.custom_providers, "account-1", "token-a");
+                _ = control.followMetaskPrincipal("account-1", generation);
+                const id = switch (control.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = "account-1", .generation = generation } }, 0).outcome) {
+                    .started => |value| value,
+                    .skipped, .rejected => return error.TestUnexpectedResult,
+                };
+                if (catalog == .failed) _ = control.failMetaskCatalogRequest(id, .{ .code = .catalog_unavailable, .retryable = false }, 0);
+            },
+        }
+    }
+};
+
+test "Product ownership: Metask admissions by Account and Models are pinned (S6 table)" {
+    const metask_model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    for (metask_gate_dispositions.rows) |row| {
+        errdefer std.debug.print("metask row {s} {s}\n", .{ @tagName(row.account), @tagName(row.catalog) });
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const control = &fixture.control;
+        try metask_gate_dispositions.arrange(&fixture, row.catalog);
+        // The selection a person makes while the catalog is ready; later
+        // states keep it.
+        const found: ?models_aggregate.Present = switch (control.custom_providers.lookup(metask_model, .current)) {
+            .present => |value| value,
+            .source_changed, .not_ready, .missing => null,
+        };
+        var account: TestAccount = .{ .value = row.account };
+        control.setAccountAuthorization(account.query());
+        try std.testing.expectEqualDeep(@as(?product_task.protocol.MetaskGate, row.gate), control.metaskGate(control.metaskUse()));
+        const binding: product_schedule.ModelBinding = .{
+            .model_ref = metask_model,
+            .source_generation = if (found) |value| value.target.source_generation else 1,
+            .protocol = if (found) |value| value.target.protocol else .anthropic_messages,
+        };
+        try std.testing.expectEqual(row.schedule, std.meta.activeTag(control.scheduleAdmission(control.metaskUse(), binding)));
+        const selection: NewTaskModelSelectionInput = .{
+            .target = metask_model,
+            .expected_source_generation = if (found) |value| value.target.source_generation else 1,
+            .expected_catalog_generation = if (found) |value| value.catalog_generation else 1,
+        };
+        if (row.new_task) |refused|
+            try std.testing.expectError(refused, control.validateNewTaskModelAdmission(selection))
+        else
+            try control.validateNewTaskModelAdmission(selection);
+        try std.testing.expectEqual(row.selection, models_aggregate.Runtime.selectionCatalogAvailability(control.custom_providers.view()));
+        // A Task whose intent is Metask's.
+        const task = control.testTask(3).?;
+        const previous_intent = task.durable.model_intent;
+        task.durable.model_intent = try product_task.testing.state_module.ModelIntent.init(std.testing.allocator, metask_model, 1);
+        defer {
+            task.durable.model_intent.?.deinit(std.testing.allocator);
+            task.durable.model_intent = previous_intent;
+        }
+        try std.testing.expectEqual(row.menu, control.taskModelSelectionAvailability(control.task_runtime.authorityQuery(3).?, control.metaskGate(control.metaskUse())));
+        const select = control.selectTaskModel(3, .{
+            .expected_selection_revision = control.task_runtime.modelFacts(3).?.intent_revision,
+            .target = metask_model,
+            .expected_source_generation = selection.expected_source_generation,
+            .expected_catalog_generation = selection.expected_catalog_generation,
+        });
+        if (row.select) |refused| try std.testing.expectError(refused, select) else _ = try select;
+    }
 }
 
-pub const Limits = struct {
-    worker_count: usize = 4,
-    queue_capacity: usize = 16,
-    max_events_per_drain: usize = 64,
-    max_event_drain_ns: u64 = 8 * std.time.ns_per_ms,
-    max_tasks: usize = 50,
-    max_workspace_list_bytes: usize = view_cache.blockByteLimit(.workspaces),
-    max_scheduled_tasks: usize = 16,
-    max_skill_assets: usize = 256,
-    max_runs_per_task: usize = 16,
-    max_pending_inputs_per_task: usize = 64,
-    /// Transitions the Task driver takes for one Task in one pass before it
-    /// moves on and asks for another wake (an admission under way always
-    /// finishes first). The queue's own bound before the protocol.
-    max_task_steps_per_pass: usize = 65,
-    max_compacts_per_task: usize = 16,
-    max_commentary_segments_per_run: usize = 256,
-    // Must contain the maximum structural projection (every Task/Run/Compact
-    // at capacity, including their eager terminal diagnostics) plus one full
-    // assistant message; the budget test binds this floor exactly.
-    max_projection_bytes: usize = 1536 * 1024,
-    max_history_bytes: ?usize = null,
-    max_workspace_bytes: usize = 16 * 1024,
-    max_catalog_projection_bytes: usize = 64 * 1024,
-    max_scheduled_task_projection_bytes: usize = 256 * 1024,
-    max_catalog_skills: usize = 128,
-    max_catalog_issues: usize = 128,
-    max_skill_arguments: usize = 64,
-    max_task_title_bytes: usize = 512,
-    max_user_message_bytes: usize = 256 * 1024,
-    max_attachments_per_draft: usize = default_attachment_count,
-    max_attachment_display_name_bytes: usize = 512,
-    max_attachment_file_bytes: usize = default_attachment_file_bytes,
-    max_staged_attachment_bytes: usize = default_attachment_count * default_attachment_file_bytes,
-    max_assistant_message_bytes: usize = 256 * 1024,
-    max_tool_field_bytes: usize = 256 * 1024,
-    max_file_refs_per_tool: usize = 32,
-    max_file_ref_field_bytes: usize = 8192,
-    max_file_changes_per_run: usize = 256,
-    max_file_change_field_bytes: usize = 4096,
-    max_file_change_diff_bytes: usize = 256 * 1024,
-    max_file_preview_bytes: usize = 256 * 1024,
-    max_file_preview_line_bytes: usize = 8192,
-    max_file_preview_lines: usize = 5000,
-    max_pending_ui_json_bytes: usize = 256 * 1024,
-    max_pending_ui_requests: usize = 4,
-    max_ui_history_per_task: usize = 8,
-    max_terminal_diagnostic_bytes: usize = 512,
-    // Full internal projection includes catalogs for all registered directories.
-    // Scoped Bridge views retain their independently enforced transport bounds.
-    max_snapshot_bytes: usize = 72 * 1024 * 1024,
+// What a Task's binding plan, and the admission that acts on it
+// (`prepareTaskBinding`, which the scheduled launch and a compaction use), come
+// to as Models' facts about the Task's installed Metask model and the Account's
+// renewal change. Written after PR 3 moved these decisions into Task and
+// Models: it pins the behavior as restructured, which the PR 3 review read
+// row by row against the code before it, for PR 4 and PR 5 to keep.
+//
+// A renewal that the Session takes in place (`updated`) needs a Session the
+// Task owns, which this fixture's binding is not: here the Session refuses
+// the update and the renewal is recorded as failed. The `updated` outcome is
+// pinned end to end on fake-Core Sessions in
+// tests/integration/lifecycle/metask_credential_test.zig ("Metask original
+// configuration restored across a renewal renews at the next admission",
+// "Metask hard expiry with no refresh underway renews on the next message and
+// runs it once").
+const binding_plan_dispositions = struct {
+    const Situation = enum {
+        /// Nothing changed since the intent was installed.
+        unchanged,
+        /// Account holds a newer login and the Session refuses the update:
+        /// the renewal fails and is recorded on the Task.
+        renewal_refused,
+        /// ... while the Task compacts: the renewal waits (`deferred`).
+        renewal_deferred,
+        /// ... while the Task's Session is asked to close: the renewal is
+        /// nothing to it (`unrelated`).
+        renewal_unrelated,
+        /// Models now serves the model over another wire protocol.
+        protocol_changed,
+        /// The catalog no longer lists the model.
+        model_removed,
+    };
+    const Prepared = union(enum) {
+        /// The plan the admission acts on; `keep` after a renewal in place.
+        plan: std.meta.Tag(task_runtime.Runtime.BindingPlan),
+        refused: Error,
+    };
+    const Row = struct {
+        situation: Situation,
+        plan: task_runtime.Runtime.BindingPlan,
+        /// Models still serves the installed model on the route it was bound to.
+        installed_available: bool,
+        prepared: Prepared,
+    };
+    const rows = [_]Row{
+        .{ .situation = .unchanged, .plan = .keep, .installed_available = true, .prepared = .{ .plan = .keep } },
+        .{ .situation = .renewal_refused, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.ExecutionUnavailable } },
+        .{ .situation = .renewal_deferred, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.TaskBusy } },
+        .{ .situation = .renewal_unrelated, .plan = .renew, .installed_available = true, .prepared = .{ .refused = error.ExecutionUnavailable } },
+        .{ .situation = .protocol_changed, .plan = .rebind, .installed_available = false, .prepared = .{ .plan = .rebind } },
+        .{ .situation = .model_removed, .plan = .{ .blocked = .model_unavailable }, .installed_available = false, .prepared = .{ .refused = error.ExecutionUnavailable } },
+    };
+    /// The fixture's Metask catalog, with its model now on the Responses API.
+    const responses_catalog =
+        \\{"object":"list","has_more":false,"data":[{"id":"fixture-model","object":"model","type":"model","capabilities":{"endpoints":{"responses":{"supported":true}}}}]}
+    ;
 };
 
-// Single Runtime-owned production source. Agent validates these product
-// limits against the official ABI ceilings at the dependency boundary.
-pub const durable_budget: lifecycle.SessionOpenOptions.DurableBudget = .{
-    .hard_bytes = 64 * 1024 * 1024,
-    .soft_bytes = 36 * 1024 * 1024,
-    .input_cap_bytes = 8 * 1024 * 1024,
-    .provider_request_cap_bytes = 18 * 1024 * 1024,
-    .provider_result_cap_bytes = 4 * 1024 * 1024,
-    .tool_result_cap_bytes = 2 * 1024 * 1024,
-    .mcp_result_cap_bytes = 2 * 1024 * 1024,
-    .audit_reserve_bytes = 4096,
-    .terminal_reserve_bytes = 1024,
-};
-
-pub const checkpoint_export_limits: lifecycle.CheckpointLimits = .{
-    .hard_bytes = durable_budget.hard_bytes,
-    .max_section_bytes = durable_budget.hard_bytes,
-    // Core Read stores the complete image JSON as one checkpoint string.
-    .max_string_bytes = std.base64.standard.Encoder.calcSize(lifecycle.multimodal_input_limits.max_image_raw_bytes) + 64 * 1024,
-    .max_messages = 4096,
-    .max_blocks_per_message = 256,
-    .chunk_bytes = 256 * 1024,
-};
-
-test "the durable budget, checkpoint envelope and transient provider ceiling agree" {
-    try std.testing.expectEqual(18 * 1024 * 1024, durable_budget.provider_request_cap_bytes);
-    try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.hard_bytes);
-    try std.testing.expectEqual(durable_budget.hard_bytes, checkpoint_export_limits.max_section_bytes);
-    try std.testing.expect(durable_budget.soft_bytes < durable_budget.hard_bytes - durable_budget.provider_request_cap_bytes - durable_budget.provider_result_cap_bytes);
-    try std.testing.expect(16 * 1024 * 1024 < durable_budget.provider_request_cap_bytes);
-    try std.testing.expect(durable_budget.provider_request_cap_bytes < 20_000_000);
+test "Product ownership: a Task's binding plan by Models and renewal facts is pinned (S6 table)" {
+    for (binding_plan_dispositions.rows) |row| {
+        errdefer std.debug.print("binding plan row {s}\n", .{@tagName(row.situation)});
+        var control = try testRuntime();
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        // The Task's intent is its installed model.
+        _ = try control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model"));
+        task.runtime.execution().?.model_intent_revision = task.durable.model_intent.?.revision;
+        var account: TestAccount = .{ .value = TestAccount.available(17) };
+        switch (row.situation) {
+            .unchanged => {},
+            .renewal_refused, .renewal_deferred, .renewal_unrelated => control.setAccountAuthorization(account.query()),
+            .protocol_changed => {
+                const principal = control.modelsView().providers[0].principal_ref;
+                const owned = try std.testing.allocator.dupe(u8, principal);
+                defer std.testing.allocator.free(owned);
+                try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, owned, binding_plan_dispositions.responses_catalog));
+            },
+            .model_removed => try TestSupport.replaceMetaskCatalog(&control, &.{.{ .id = "fixture-model-2", .display_name = "Second" }}, "fixture-model-2"),
+        }
+        switch (row.situation) {
+            .renewal_deferred => task.runtime.active_operation = .{ .compact = 1 },
+            .renewal_unrelated => task.runtime.close_requested = true,
+            else => {},
+        }
+        defer {
+            task.runtime.active_operation = .none;
+            task.runtime.close_requested = false;
+        }
+        try std.testing.expectEqualDeep(row.plan, control.taskBindingPlan(3, control.metaskUse()));
+        try std.testing.expectEqual(row.installed_available, control.installedModelAvailable(control.task_runtime.modelFacts(3).?));
+        if (control.prepareTaskBinding(3)) |prepared| {
+            var binding = prepared;
+            defer binding.deinit();
+            try std.testing.expectEqual(row.prepared, binding_plan_dispositions.Prepared{ .plan = std.meta.activeTag(binding.plan) });
+            // A plan that installs something comes with its candidate.
+            try std.testing.expectEqual(binding.plan != .keep, binding.candidate != null);
+        } else |err| try std.testing.expectEqual(row.prepared, binding_plan_dispositions.Prepared{ .refused = err });
+        // Only a renewal the Session refused is recorded as failed; one that
+        // waits is recorded as deferred.
+        try std.testing.expectEqual(row.situation == .renewal_refused, task.runtime.credential_update_failed);
+        try std.testing.expectEqual(row.situation == .renewal_deferred, task.runtime.credential_renewal_deferred);
+    }
 }
+
+// The same rows for a scheduled occurrence's start (PR 5, S10): Control
+// resolves only the candidate the plan asks for, and Task's
+// `startOccurrence` decides the plan and the renewal as `prepareTaskBinding`
+// does for a compaction. The fixture Task is interactive, so a start whose
+// binding goes through ends at the occurrence's own check (`InvalidInput`).
+test "Product ownership: a scheduled occurrence's start takes the binding plan as a compaction does (S10)" {
+    for (binding_plan_dispositions.rows) |row| {
+        errdefer std.debug.print("binding plan row {s}\n", .{@tagName(row.situation)});
+        var control = try testRuntime();
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        _ = try control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model"));
+        task.runtime.execution().?.model_intent_revision = task.durable.model_intent.?.revision;
+        var account: TestAccount = .{ .value = TestAccount.available(17) };
+        switch (row.situation) {
+            .unchanged => {},
+            .renewal_refused, .renewal_deferred, .renewal_unrelated => control.setAccountAuthorization(account.query()),
+            .protocol_changed => {
+                const principal = control.modelsView().providers[0].principal_ref;
+                const owned = try std.testing.allocator.dupe(u8, principal);
+                defer std.testing.allocator.free(owned);
+                try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, owned, binding_plan_dispositions.responses_catalog));
+            },
+            .model_removed => try TestSupport.replaceMetaskCatalog(&control, &.{.{ .id = "fixture-model-2", .display_name = "Second" }}, "fixture-model-2"),
+        }
+        switch (row.situation) {
+            .renewal_deferred => task.runtime.active_operation = .{ .compact = 1 },
+            .renewal_unrelated => task.runtime.close_requested = true,
+            else => {},
+        }
+        defer {
+            task.runtime.active_operation = .none;
+            task.runtime.close_requested = false;
+        }
+        const started = startFixtureOccurrence(&control);
+        switch (row.prepared) {
+            .plan => try std.testing.expectError(error.InvalidInput, started),
+            .refused => |err| try std.testing.expectError(err, started),
+        }
+        try std.testing.expectEqual(row.situation == .renewal_refused, task.runtime.credential_update_failed);
+        try std.testing.expectEqual(row.situation == .renewal_deferred, task.runtime.credential_renewal_deferred);
+    }
+}
+
+/// The fixture Task 3's occurrence start as the scheduled launch makes it,
+/// from the binding on: the candidate Control resolves, then Task's command.
+fn startFixtureOccurrence(control: *Runtime) Error!void {
+    var binding = try schedule_bridge.gatherOccurrenceBinding(control, 3);
+    defer binding.deinit();
+    var run = try control.task_runtime.startOccurrence(
+        3,
+        control.task_runtime.taskBindingEpoch(3).?,
+        "Occurrence",
+        control.limits.max_task_title_bytes,
+        .{ .text = "Check status" },
+        .timer,
+        binding.forTask(),
+        .{ .context = control, .manual = false, .recent_order = 0, .apply_fn = Runtime.ignoreTaskWorkspaceOrder, .rollback_fn = Runtime.ignoreTaskWorkspaceOrder },
+        control.taskRuntimeOperationEffects(),
+    );
+    run.rollback();
+}
+
+// What a Scheduled Task's binding is admitted to as Models' facts about its
+// source change: whether a change Models reports lasts (a Custom Provider's
+// new endpoint or removal: the plan stops) or may give way again (another
+// Metask account: the plan holds), and which source a Models command says it
+// may have changed. Written after PR 3, like the table above.
+const schedule_source_dispositions = struct {
+    const Situation = enum {
+        metask_unchanged,
+        /// Models follows another account, whose catalog lists the model too.
+        metask_other_account,
+        /// Models now serves the model over another wire protocol.
+        metask_protocol_changed,
+        custom_unchanged,
+        /// The provider's display name changes; its endpoint stays.
+        custom_renamed,
+        /// The provider moves to another endpoint.
+        custom_endpoint_changed,
+        custom_removed,
+    };
+    const Row = struct {
+        situation: Situation,
+        /// Whether the Models command named the binding's source as one it
+        /// may have changed; null where no command ran.
+        authority_changed: ?bool,
+        /// What Models says about a change of the binding's source.
+        change_lasts: bool,
+        schedule: std.meta.Tag(product_schedule.Admission),
+    };
+    const rows = [_]Row{
+        .{ .situation = .metask_unchanged, .authority_changed = null, .change_lasts = false, .schedule = .run },
+        .{ .situation = .metask_other_account, .authority_changed = null, .change_lasts = false, .schedule = .hold },
+        .{ .situation = .metask_protocol_changed, .authority_changed = null, .change_lasts = false, .schedule = .skip },
+        .{ .situation = .custom_unchanged, .authority_changed = null, .change_lasts = true, .schedule = .run },
+        .{ .situation = .custom_renamed, .authority_changed = true, .change_lasts = true, .schedule = .run },
+        .{ .situation = .custom_endpoint_changed, .authority_changed = true, .change_lasts = true, .schedule = .stop },
+        .{ .situation = .custom_removed, .authority_changed = true, .change_lasts = true, .schedule = .stop },
+    };
+};
+
+test "Product ownership: a Scheduled binding by Models' source facts is pinned (S6 table)" {
+    for (schedule_source_dispositions.rows) |row| {
+        errdefer std.debug.print("schedule source row {s}\n", .{@tagName(row.situation)});
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const control = &fixture.control;
+        try fixture.loadCatalog("token-a");
+        const metask = switch (row.situation) {
+            .metask_unchanged, .metask_other_account, .metask_protocol_changed => true,
+            else => false,
+        };
+        // The binding a Scheduled Task holds, taken while its source was as
+        // the person chose it.
+        const binding: product_schedule.ModelBinding = if (metask) metask: {
+            const provider = control.modelsView().providers[0];
+            const model_ref: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+            break :metask .{ .model_ref = model_ref, .source_generation = provider.source_generation, .protocol = control.custom_providers.exact(model_ref, provider.source_generation, provider.catalog_generation).?.target.protocol };
+        } else custom: {
+            const selection = try createReadyTestCustomProvider(control);
+            const provider = control.modelsView().custom_providers[0];
+            break :custom .{ .model_ref = .{ .source_id = selection.source_id, .model_id = "gpt-5" }, .source_generation = provider.source_generation, .protocol = provider.protocol };
+        };
+        var authority_changed: ?bool = null;
+        switch (row.situation) {
+            .metask_unchanged, .custom_unchanged => {},
+            .metask_other_account => try fixture.loadAccountCatalog("account-2", "token-b", "fixture-model"),
+            .metask_protocol_changed => try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, "account-1", binding_plan_dispositions.responses_catalog)),
+            .custom_renamed, .custom_endpoint_changed => {
+                const provider = control.modelsView().custom_providers[0];
+                const result = control.submitCustomProviderCommand(.{ .update = .{
+                    .selection = .{ .source_id = binding.model_ref.source_id, .expected_provider_revision = provider.provider_revision },
+                    .spec = .{
+                        .display_name = if (row.situation == .custom_renamed) "Renamed" else provider.display_name,
+                        .protocol = provider.protocol,
+                        .normalized_base_url = if (row.situation == .custom_renamed) provider.normalized_base_url else "https://example.com/v1/responses",
+                    },
+                } });
+                try std.testing.expect(result.accepted);
+                authority_changed = if (result.authority_changed) |source_id| std.mem.eql(u8, source_id, binding.model_ref.source_id) else false;
+            },
+            .custom_removed => {
+                const provider = control.modelsView().custom_providers[0];
+                const result = control.submitCustomProviderCommand(.{ .remove = .{ .source_id = binding.model_ref.source_id, .expected_provider_revision = provider.provider_revision } });
+                try std.testing.expect(result.accepted);
+                authority_changed = if (result.authority_changed) |source_id| std.mem.eql(u8, source_id, binding.model_ref.source_id) else false;
+            },
+        }
+        try std.testing.expectEqual(row.authority_changed, authority_changed);
+        try std.testing.expectEqual(row.change_lasts, models_aggregate.Runtime.sourceChangeLasts(binding.model_ref));
+        try std.testing.expectEqual(row.schedule, std.meta.activeTag(control.scheduleAdmission(null, binding)));
+    }
+}
+
+// Limits, durable budgets and the snapshot budget live in limits.zig.
+const default_attachment_file_bytes = control_limits.default_attachment_file_bytes;
+const default_attachment_count = control_limits.default_attachment_count;
+pub const persistenceLimits = control_limits.persistenceLimits;
+pub const Limits = control_limits.Limits;
+pub const durable_budget = control_limits.durable_budget;
+pub const checkpoint_export_limits = control_limits.checkpoint_export_limits;
+const json_string_expansion = control_limits.json_string_expansion;
+const root_snapshot_overhead = control_limits.root_snapshot_overhead;
+const account_snapshot_text_bytes = control_limits.account_snapshot_text_bytes;
+const custom_provider_snapshot_text_bytes = control_limits.custom_provider_snapshot_text_bytes;
+const account_snapshot_overhead = control_limits.account_snapshot_overhead;
+const model_metadata_snapshot_bytes = control_limits.model_metadata_snapshot_bytes;
+const custom_provider_snapshot_overhead = control_limits.custom_provider_snapshot_overhead;
+const task_snapshot_overhead = control_limits.task_snapshot_overhead;
+const scheduled_task_snapshot_overhead = control_limits.scheduled_task_snapshot_overhead;
+const skill_snapshot_structure = control_limits.skill_snapshot_structure;
+const run_snapshot_overhead = control_limits.run_snapshot_overhead;
+const commentary_segment_snapshot_overhead = control_limits.commentary_segment_snapshot_overhead;
+const compact_snapshot_overhead = control_limits.compact_snapshot_overhead;
+const catalog_snapshot_overhead = control_limits.catalog_snapshot_overhead;
+const catalog_skill_snapshot_overhead = control_limits.catalog_skill_snapshot_overhead;
+const catalog_argument_snapshot_overhead = control_limits.catalog_argument_snapshot_overhead;
+const catalog_issue_snapshot_overhead = control_limits.catalog_issue_snapshot_overhead;
+const tool_log_snapshot_overhead = control_limits.tool_log_snapshot_overhead;
+const tool_snapshot_overhead = control_limits.tool_snapshot_overhead;
+const file_change_collection_snapshot_overhead = control_limits.file_change_collection_snapshot_overhead;
+const file_change_record_snapshot_overhead = control_limits.file_change_record_snapshot_overhead;
+const file_change_min_display_path_bytes = control_limits.file_change_min_display_path_bytes;
+const file_change_id_min_bytes = control_limits.file_change_id_min_bytes;
+const file_change_id_next_bytes = control_limits.file_change_id_next_bytes;
+const file_change_id_remaining_bytes = control_limits.file_change_id_remaining_bytes;
+const one_digit_positive_values = control_limits.one_digit_positive_values;
+const two_digit_positive_values = control_limits.two_digit_positive_values;
+const file_change_min_id_capacity = control_limits.file_change_min_id_capacity;
+const file_change_next_id_capacity = control_limits.file_change_next_id_capacity;
+const pending_ui_snapshot_overhead = control_limits.pending_ui_snapshot_overhead;
+const ui_record_detail_capacity = control_limits.ui_record_detail_capacity;
+const ui_record_snapshot_overhead = control_limits.ui_record_snapshot_overhead;
+const catalogSnapshotLimits = control_limits.catalogSnapshotLimits;
+const accountFileChangeSnapshotTier = control_limits.accountFileChangeSnapshotTier;
+const fileChangeSnapshotAdditionalBytes = control_limits.fileChangeSnapshotAdditionalBytes;
+const pendingUiSnapshotBytes = control_limits.pendingUiSnapshotBytes;
+const admittedSnapshotBudgetBytes = control_limits.admittedSnapshotBudgetBytes;
 
 pub const Protocol = product_task.Protocol;
 pub const PermissionProfile = product_task.PermissionProfile;
@@ -452,11 +764,7 @@ pub const TaskCreateInput = struct {
     approval_mode: ?ApprovalMode = null,
 };
 
-pub const TaskPermissionRequest = union(enum) {
-    interactive: ?ApprovalMode,
-    /// A Task a schedule creates, in the plan's approval mode.
-    noninteractive: ApprovalMode,
-};
+pub const TaskPermissionRequest = product_task.ApprovalRequest;
 
 pub const TaskWorkspaceRequest = union(enum) {
     manual: struct {
@@ -632,13 +940,19 @@ pub const SkillImportPreparation = skill_runtime.ImportPreparation;
 pub const SkillImportTarget = skill_runtime.ImportTarget;
 pub const SkillImportEffect = skill_runtime.ImportEffect;
 pub const SkillImportSourceKind = skill_runtime.SourceKind;
+pub const TaskCreateReason = task_rejection.CreateReason;
+pub const taskCreateReason = task_rejection.createReason;
+pub const taskRunReason = task_rejection.runReason;
+pub const taskApprovalModeReason = task_rejection.approvalModeReason;
+pub const taskModelSelectionReason = task_rejection.modelSelectionReason;
+pub const taskCompactReason = task_rejection.compactReason;
+pub const taskRestoreReason = task_rejection.restoreReason;
 pub const skillImportReason = skill_runtime.importReason;
+pub const skillMutationReason = skill_runtime.mutationReason;
+pub const skillDetailReason = skill_runtime.detailReason;
+pub const skillMutationMayHaveCommitted = skill_runtime.mutationMayHaveCommitted;
 
 pub const Configuration = struct {
-    /// The running product's version, which update checks compare against.
-    /// Application composes it from its artifact identity; the default only
-    /// serves tests that never compare versions.
-    product_version: []const u8 = "0.0.0",
     log_sink: ?product_log.Sink = null,
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
@@ -646,6 +960,7 @@ pub const Configuration = struct {
     change_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
+    system_time_zone: SystemTimeZone = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// The history writer's readback backoff (history_writer.zig).
     history_readback_timer: history_writer.ReadbackTimer = .{},
@@ -656,6 +971,8 @@ pub const Configuration = struct {
     checkpoint_store: CheckpointStoreConfiguration = .{},
     file_change_store: FileChangeStoreConfiguration = .{},
     attachment_store: ?*product_attachment.FileStore = null,
+    /// The platform image decoder. Attachment staging and File Preview's
+    /// derived previews both decode with it, on their own workers.
     attachment_images: product_attachment.ImagePreparation = .{},
     attachment_archive_tool: ?AttachmentArchiveTool = null,
     schedule_notifier: ScheduleNotifier = .{},
@@ -748,77 +1065,10 @@ pub const RunNotificationKind = task_runtime.RunNotificationKind;
 pub const RunNotification = task_runtime.RunNotification;
 pub const RunNotifier = task_runtime.RunNotifier;
 
-const json_string_expansion: usize = 6;
-// A pending request's raw JSON already contains the escaped arguments string.
-// The snapshot retains arguments. Its bounded readable presentation shares the
-// fixed overhead allowance; oversized summaries use the visible-args fallback.
-const root_snapshot_overhead: usize = 1024;
-const account_snapshot_text_bytes: usize =
-    account_contract.Limits.account_id_bytes +
-    account_contract.Limits.display_name_bytes +
-    4 * account_contract.Limits.safe_diagnostic_bytes +
-    12 * account_contract.Limits.decimal_bytes +
-    (2 + account_contract.Limits.usage_history_days) *
-        account_contract.Limits.calendar_date_bytes +
-    account_contract.Limits.usage_history_days * 6 *
-        account_contract.Limits.decimal_bytes;
-const custom_provider_snapshot_text_bytes: usize =
-    models_contract.Limits.custom_provider_entries *
-    (models_contract.Limits.instance_id_bytes +
-        models_contract.Limits.display_name_bytes +
-        models_contract.Limits.base_url_bytes +
-        models_contract.Limits.model_id_bytes +
-        models_contract.Limits.custom_provider_model_entries *
-            (models_contract.Limits.model_id_bytes +
-                models_contract.Limits.model_display_name_bytes));
-const account_snapshot_overhead: usize = 1024 +
-    account_contract.Limits.usage_history_days * 192;
-const model_metadata_snapshot_bytes: usize = 1024;
-const custom_provider_snapshot_overhead: usize = 1024 +
-    models_contract.Limits.custom_provider_entries * 256;
-const task_snapshot_overhead: usize = 1024;
-const scheduled_task_snapshot_overhead: usize = 1024;
-const skill_snapshot_structure = skill_runtime.Runtime.snapshotStructureBounds();
-// Output identities, decimal sizes and object syntax are fixed overhead;
-// locator bytes already belong to the globally bounded text projection.
-const run_snapshot_overhead: usize = 1024 + 128 * lifecycle.max_file_deliveries_per_run;
-const commentary_segment_snapshot_overhead: usize = 3;
-const compact_snapshot_overhead: usize = 512;
-const catalog_snapshot_overhead: usize = 256;
-const catalog_skill_snapshot_overhead = skill_snapshot_structure.catalog_skill;
-const catalog_argument_snapshot_overhead = skill_snapshot_structure.argument;
-const catalog_issue_snapshot_overhead: usize = 128;
-/// Keys, decimal count and revision of a Run's Tool summary.
-const tool_log_snapshot_overhead: usize = 128;
-/// Non-text JSON of one Tool page entry: keys, flags, order and elapsed time.
-const tool_snapshot_overhead: usize = 512;
-// writeFileChanges emits at most this much non-projected JSON per collection
-// and record. The global projection allowance below already pays six bytes for
-// every retained text byte, so the record allowance only adds structure after
-// removing that deliberate overestimate for the canonical ASCII product id.
-const file_change_collection_snapshot_overhead: usize = 64;
-const file_change_record_snapshot_overhead: usize = 251;
-const file_change_min_display_path_bytes: usize = 1;
-const file_change_id_min_bytes: usize = "change-1-1-1".len;
-const file_change_id_next_bytes: usize = file_change_id_min_bytes + 1;
-const file_change_id_remaining_bytes: usize = file_change_id_next_bytes + 1;
-const one_digit_positive_values: usize = 9;
-const two_digit_positive_values: usize = 90;
-const file_change_min_id_capacity: usize =
-    one_digit_positive_values * one_digit_positive_values * one_digit_positive_values;
-const file_change_next_id_capacity: usize =
-    3 * two_digit_positive_values * one_digit_positive_values * one_digit_positive_values;
-const pending_ui_snapshot_overhead: usize = 8 * 1024;
-comptime {
-    if (product_task.max_permission_presentation_bytes > pending_ui_snapshot_overhead / 2)
-        @compileError("readable permission presentation exceeds its snapshot allowance");
-}
-const ui_record_detail_capacity = if (builtin.is_test) task_test_state.ui_record_detail_capacity else 0;
-const ui_record_snapshot_overhead: usize = 1024;
 const tool_route_digest_bytes = if (builtin.is_test) task_test_state.tool_route_digest_bytes else 0;
 const ToolState = if (builtin.is_test) task_test_state.ToolState else void;
 const RunPhase = if (builtin.is_test) task_test_state.RunPhase else void;
-const RunOutcome = product_task.RunOutcome;
+pub const RunOutcome = product_task.RunOutcome;
 const CompactPhase = if (builtin.is_test) task_test_state.CompactPhase else void;
 const CompactCause = if (builtin.is_test) task_test_state.CompactCause else void;
 const ActiveOperation = if (builtin.is_test) task_test_state.ActiveOperation else void;
@@ -841,21 +1091,21 @@ pub const TaskWorkspaceOrderContext = struct {
     preparation: *product_workspace.OrderPreparation,
 };
 
-const PreparedTaskCreate = struct {
+pub const PreparedTaskCreate = struct {
     task: task_runtime.PreparedCreate,
     order: product_workspace.OrderPreparation,
 
-    fn id(self: *const PreparedTaskCreate) u64 {
+    pub fn id(self: *const PreparedTaskCreate) u64 {
         return self.task.id();
     }
 
-    fn complete(self: *PreparedTaskCreate, control: *Runtime) u64 {
+    pub fn complete(self: *PreparedTaskCreate, control: *Runtime) u64 {
         const task_id = self.task.complete();
         if (self.order.isActive()) control.workspace.commitOrder(&self.order);
         return task_id;
     }
 
-    fn rollback(self: *PreparedTaskCreate, control: *Runtime) void {
+    pub fn rollback(self: *PreparedTaskCreate, control: *Runtime) void {
         const task_id = self.id();
         self.task.rollback();
         if (control.mcp) |*mcp| mcp.releaseTaskReference(task_id);
@@ -869,22 +1119,22 @@ pub const HandoffTransaction = struct {
     workspace: ?u64 = null,
 };
 
-const PreparedAutomaticBinding = struct {
+pub const PreparedAutomaticBinding = struct {
     workspace: product_workspace.PreparedAutomaticWorkspace,
 
-    fn id(self: *const PreparedAutomaticBinding) u64 {
+    pub fn id(self: *const PreparedAutomaticBinding) u64 {
         return self.workspace.id();
     }
 
-    fn facts(self: *const PreparedAutomaticBinding, control: *const Runtime) product_workspace.Facts {
+    pub fn facts(self: *const PreparedAutomaticBinding, control: *const Runtime) product_workspace.Facts {
         return control.workspace.preparedAutomaticFacts(&self.workspace);
     }
 
-    fn complete(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn complete(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.workspace.completeAutomatic(&self.workspace);
     }
 
-    fn rollback(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn rollback(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.unregisterPreparedAutomaticSkillNoFail(self.id());
         _ = control.workspace.rollbackPreparedAutomatic(
             &self.workspace,
@@ -892,51 +1142,12 @@ const PreparedAutomaticBinding = struct {
         );
     }
 
-    fn abandon(self: *PreparedAutomaticBinding, control: *Runtime) void {
+    pub fn abandon(self: *PreparedAutomaticBinding, control: *Runtime) void {
         control.unregisterPreparedAutomaticSkillNoFail(self.id());
         control.workspace.abandonPreparedAutomatic(
             &self.workspace,
             control.workspaceStorage(),
         );
-    }
-};
-
-const PreparedScheduledAdmission = struct {
-    control: *Runtime,
-    workspace: PreparedAutomaticBinding,
-    task: PreparedTaskCreate,
-    run: task_runtime.PreparedRun,
-    active: bool = true,
-
-    fn taskId(self: *const PreparedScheduledAdmission) u64 {
-        return self.task.id();
-    }
-
-    fn rollback(self: *PreparedScheduledAdmission) void {
-        std.debug.assert(self.active);
-        self.run.rollback();
-        self.task.rollback(self.control);
-        self.workspace.rollback(self.control);
-        self.active = false;
-    }
-
-    fn abandon(self: *PreparedScheduledAdmission) void {
-        std.debug.assert(self.active);
-        self.run.rollback();
-        self.task.rollback(self.control);
-        self.workspace.abandon(self.control);
-        self.active = false;
-    }
-
-    fn submit(
-        self: *PreparedScheduledAdmission,
-    ) error{ ExecutorShuttingDown, QueueFull }!u64 {
-        std.debug.assert(self.active);
-        const task_id = self.task.complete(self.control);
-        self.workspace.complete(self.control);
-        self.active = false;
-        _ = try self.run.submit();
-        return task_id;
     }
 };
 
@@ -1195,6 +1406,24 @@ fn productSkillPorts(
 
 pub const ScheduleTimer = product_schedule.Timer;
 
+/// The system's IANA time zone name, which Application reads each time:
+/// a scheduled task made from a conversation without a zone uses it.
+pub const SystemTimeZone = struct {
+    context: ?*anyopaque = null,
+    read_fn: *const fn (?*anyopaque, []u8) ?[]const u8 = unknownSystemTimeZone,
+
+    fn unknownSystemTimeZone(_: ?*anyopaque, _: []u8) ?[]const u8 {
+        return null;
+    }
+
+    /// The zone, when the system names one in the pinned IANA set.
+    pub fn zone(self: SystemTimeZone) ?product_schedule.TimeZone {
+        var buffer: [128]u8 = undefined;
+        const name = self.read_fn(self.context, &buffer) orelse return null;
+        return std.meta.stringToEnum(product_schedule.TimeZone, name);
+    }
+};
+
 /// A one-shot wall-clock timer for unattended approval waits, armed at a
 /// unix time in milliseconds. Not the schedule's timer: a wait still ends
 /// after its plan is paused or deleted.
@@ -1261,11 +1490,11 @@ fn formatFileReferenceId(
     ) catch unreachable;
 }
 
-const PathPlatform = enum {
+pub const PathPlatform = enum {
     windows,
     posix,
 
-    const host: PathPlatform = if (builtin.os.tag == .windows) .windows else .posix;
+    pub const host: PathPlatform = if (builtin.os.tag == .windows) .windows else .posix;
 
     fn separates(self: PathPlatform, byte: u8) bool {
         return byte == '/' or (self == .windows and byte == '\\');
@@ -1283,7 +1512,7 @@ const PathPlatform = enum {
 /// backslash is a character of a name. Nor does it say that it leaves out `.`
 /// and repeated separators, which change nothing about where the path leads.
 /// `..` stays in it: whether the path may be used at all is asked after.
-fn referenceRelativePath(
+pub fn referenceRelativePath(
     platform: PathPlatform,
     root: []const u8,
     locator: union(enum) { relative: []const u8, absolute: []const u8 },
@@ -1387,7 +1616,7 @@ pub const FileActionState = file_action.State;
 pub const FileActionResult = struct { completion_id: u64, state: FileActionState, committed: bool = false };
 pub const FileActionSink = struct { context: *anyopaque, request_active_fn: *const fn (*anyopaque, u64) bool, complete_fn: *const fn (*anyopaque, FileActionResult) void };
 
-fn fileActionAuthorityState(err: file_target.Error) FileActionState {
+pub fn fileActionAuthorityState(err: file_target.Error) FileActionState {
     return switch (err) {
         error.UnknownFile => .missing,
         error.RestrictedFile, error.UnsupportedFile => .restricted,
@@ -1398,7 +1627,7 @@ fn fileActionAuthorityState(err: file_target.Error) FileActionState {
 
 pub const FilePreviewState = file_preview.State;
 
-fn filePreviewAuthorityState(err: file_target.Error) FilePreviewState {
+pub fn filePreviewAuthorityState(err: file_target.Error) FilePreviewState {
     return switch (err) {
         error.ShuttingDown, error.StaleSecurityEpoch => .failed,
         error.UnknownFile => .missing,
@@ -1415,7 +1644,7 @@ pub const tool_page_source_bytes: usize = 256 * 1024;
 pub const DirectoryEntry = file_preview.DirectoryEntry;
 pub const file_preview_chunk_bytes = file_preview.media_chunk_bytes;
 pub const max_file_preview_media = file_preview.max_media_slots;
-const file_preview_scan_bytes = 256 * 1024;
+pub const file_preview_scan_bytes = 256 * 1024;
 
 /// Callback-scoped safe projection. `content` has already passed current
 /// authority and known-credential redaction and must not be retained by the
@@ -1427,6 +1656,9 @@ pub const FilePreviewMedia = struct {
     height: u32 = 0,
     media_type: []const u8,
     security_epoch: u64,
+    /// The original's upright size when this image is the Host's fit of an
+    /// original past the WebView limits; null when it is the original.
+    original: ?@import("metawork_image_pixels").Size = null,
 };
 pub const FileDescription = file_preview.Description;
 
@@ -1442,6 +1674,8 @@ pub const FilePreviewResult = struct {
     description: ?FileDescription = null,
     entries: []const DirectoryEntry = &.{},
     media: ?FilePreviewMedia = null,
+    /// Of a thumbnail request that is ready, and only of that.
+    thumbnail: ?MediaThumbnail = null,
     completion_id: u64,
     state: FilePreviewState,
     content: []const u8,
@@ -1457,14 +1691,17 @@ pub const FilePreviewSink = struct {
 pub const MediaKind = media_source.Kind;
 pub const MediaTier = media_source.Tier;
 
-/// Callback-scoped derived pixels for one chip. The bytes are borrowed from the
-/// owning aggregate and must not be retained after the caller's response.
+/// Callback-scoped derived pixels for one thumbnail. The bytes are borrowed
+/// from their owner and must not be retained after the caller's response.
 pub const MediaThumbnail = struct {
     bytes: []const u8,
     width: u32,
     height: u32,
     media_type: []const u8,
     security_epoch: u64,
+    /// The original's upright size. An attachment's chip derivative does not
+    /// record it.
+    source: ?@import("metawork_image_pixels").Size = null,
 };
 
 pub const MediaThumbnailResult = union(enum) {
@@ -1656,12 +1893,18 @@ pub const Runtime = struct {
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
     pub const testTaskSlots = if (builtin.is_test) TestSupport.taskSlots else struct {};
 
-    updates: update.Runtime,
     /// The Office Python component's state. Application's installer runs
     /// the jobs it starts and reports back through `officeComponentManagement`.
     office_python: office_component.Runtime = .{},
-    /// When the current installation began, for the state log.
-    office_python_started_ms: ?u64 = null,
+    /// Application's port to the component's jobs; null until Application
+    /// attaches its installer, and while it has none.
+    office_jobs: ?office_component.Jobs = null,
+    /// Office requests Runs raised on LoadPythonRuntime' thread, for
+    /// the main thread to hand to their Tasks.
+    office_handoff: office_handoff.Mailbox = .{},
+    /// Runs' ManageScheduledTasks calls, from their callbacks' threads to
+    /// the main thread (scheduled_task_requests.zig).
+    scheduled_task_requests: scheduled_task_requests.Mailbox,
     inbox: inbox.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
@@ -1690,6 +1933,7 @@ pub const Runtime = struct {
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
+    system_time_zone: SystemTimeZone = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -1736,7 +1980,6 @@ pub const Runtime = struct {
     assembling_snapshot: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     projection_history_epoch: u64 = 1,
     account_credentials: ?account_contract.AccessTokenProjection = null,
-    default_approval_mode: ApprovalMode = .auto_review,
     account_projection: account_projection.Projection,
     execution_generations: execution_state.Generations = .{},
     custom_providers: models_aggregate.Runtime,
@@ -1754,11 +1997,11 @@ pub const Runtime = struct {
     account_unauthorized: ?account_contract.UnauthorizedReport = null,
     file_delivery_preparation: ?control_ports.FileDeliveryPreparation = null,
     file_actions: file_action.Lane = .{},
-    reference_inputs: [product_attachment.record_capacity]?ReferenceInput = @splat(null),
     file_effects: ?control_ports.FileEffects = null,
     file_save: ?control_ports.FileSave = null,
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
-    permission_jobs: [permission_job.capacity]?*permission_job.Job = @splat(null),
+    permission_jobs: permission_job.Jobs = .{},
+    automatic_title_jobs: title_job.Jobs = .{},
     mcp: ?mcp_runtime.Runtime = null,
 
     pub fn init(
@@ -1875,6 +2118,8 @@ pub const Runtime = struct {
         var schedule = try product_schedule.Runtime.init(allocator, .{
             .max_items = limits.max_scheduled_tasks,
             .max_projection_bytes = limits.max_scheduled_task_projection_bytes,
+            .max_title_bytes = limits.max_task_title_bytes,
+            .max_input_bytes = limits.max_user_message_bytes,
         }, .{
             .log_sink = configuration.log_sink,
             .timer = configuration.schedule_timer,
@@ -1929,10 +2174,11 @@ pub const Runtime = struct {
             attachment_lane.finishShutdown(&attachments);
             attachment_lane.deinit();
         };
+        // The one platform decoder attachments decode with derives previews too.
         const preview_lane = try file_preview.Lane.create(io, allocator, .{
             .context = configuration.change_notifier.context,
             .wake_fn = configuration.change_notifier.wake,
-        }, filePreviewExecutor(preview_executor));
+        }, filePreviewExecutor(preview_executor), configuration.attachment_images);
         var preview_lane_owned = true;
         errdefer if (preview_lane_owned) {
             preview_lane.stopAdmission();
@@ -2016,15 +2262,13 @@ pub const Runtime = struct {
             .schedule = schedule,
             .skill = skill,
             .change_notifier = configuration.change_notifier,
+            .scheduled_task_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
+            .system_time_zone = configuration.system_time_zone,
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
-            .updates = update.Runtime.init(configuration.product_version, .{
-                .os = if (builtin.os.tag == .windows) .windows else .macos,
-                .arch = if (builtin.cpu.arch == .aarch64) .arm64 else .x64,
-            }) catch unreachable,
             .inbox = .init(allocator),
             .executor = executor,
             .approval_executor = approval_executor,
@@ -2074,6 +2318,7 @@ pub const Runtime = struct {
             }
         }
         control.workspace.validateRestoredAutomaticRoot();
+        control.recordAutomaticRootFailure();
         control.task_persistence.restore_fn = null;
         control.reserveTaskNumbersNoFail(history_next_task_id);
         control.reconcileCheckpointStoreNoFail();
@@ -2112,87 +2357,77 @@ pub const Runtime = struct {
         return control;
     }
 
-    /// The one place a Workspace file's identity becomes a location: bounded
-    /// identity and authority work on the main thread, no file effect. The
-    /// result borrows Product state and `scratch`. A caller that waits keeps
-    /// its own copy and resolves the same target again before any effect.
-    fn resolveFileTarget(self: *const Runtime, target: FileTarget, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
-        try self.requireFileAuthority();
-        const location = switch (target) {
-            .reference => |value| try self.referenceLocation(value, scratch),
-            .output => |value| try self.outputLocation(value),
-            .workspace => |value| try self.workspaceLocation(value, false),
-        };
-        try self.requireFileLocation(location);
-        return location;
-    }
-
-    /// The directory listing's half of the same rule. The root itself is a
-    /// valid directory, and never a valid file.
-    fn resolveDirectory(self: *const Runtime, target: FileTarget.Workspace) file_target.Error!file_target.Location {
-        try self.requireFileAuthority();
-        const location = try self.workspaceLocation(target, true);
-        try self.requireFileLocation(location);
-        return location;
-    }
-
-    fn requireFileAuthority(self: *const Runtime) file_target.Error!void {
-        if (self.shutting_down) return error.ShuttingDown;
-        if (self.projection_security_epoch == 0) return error.StaleSecurityEpoch;
-    }
-
-    fn requireFileLocation(self: *const Runtime, location: file_target.Location) file_target.Error!void {
-        if (!self.workspace.filePreviewAuthorized(location.workspace_id, location.workspace_epoch, location.root) or
-            self.containsKnownCredential(location.relative) or self.containsKnownCredential(location.root))
-            return error.RestrictedFile;
-    }
-
-    fn referenceLocation(self: *const Runtime, target: FileTarget.Reference, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
-        const reference = self.task_runtime.fileReference(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
-        if (reference.generated_video and reference.locator_kind != .workspace_path) return error.UnsupportedFile;
-        const relative = referenceRelativePath(.host, reference.workspace_root, switch (reference.locator_kind) {
-            .workspace_path => .{ .relative = reference.locator },
-            .absolute_path => .{ .absolute = reference.locator },
-            .uri => return error.UnsupportedFile,
-        }, scratch) orelse return error.RestrictedFile;
-        if (!file_preview.validWorkspacePath(relative, false)) return error.RestrictedFile;
-        return .{
-            .workspace_id = reference.workspace_id,
-            .workspace_epoch = reference.workspace_epoch,
-            .root = reference.workspace_root,
-            .relative = relative,
-            .generated_video = reference.generated_video,
-        };
-    }
-
-    fn outputLocation(self: *const Runtime, target: FileTarget.Output) file_target.Error!file_target.Location {
-        const reference = self.task_runtime.outputFileReference(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
-        if (reference.redacted) return error.RestrictedFile;
-        // Persisted/projection bytes must still be a valid delivery locator.
-        _ = lifecycle.FileDeliveryReceipt.init(reference.id, reference.locator, reference.size_bytes, reference.sha256) catch
-            return error.RestrictedFile;
-        return .{
-            .workspace_id = reference.workspace_id,
-            .workspace_epoch = reference.workspace_epoch,
-            .root = reference.workspace_root,
-            .relative = reference.locator,
-            .delivered = .{ .size_bytes = reference.size_bytes, .sha256 = reference.sha256 },
-        };
-    }
-
-    fn workspaceLocation(self: *const Runtime, target: FileTarget.Workspace, allow_root: bool) file_target.Error!file_target.Location {
-        if (target.task_id == 0) return error.RestrictedFile;
-        const binding = self.workspace.binding(target.workspace_id) orelse return error.UnknownFile;
-        if (binding.epoch != target.workspace_epoch or
-            !self.task_runtime.workspaceFileTaskMatches(target.task_id, target.workspace_id) or
-            !file_preview.validWorkspacePath(target.path, allow_root)) return error.RestrictedFile;
-        return .{
-            .workspace_id = target.workspace_id,
-            .workspace_epoch = binding.epoch,
-            .root = binding.canonical_root,
-            .relative = target.path,
-        };
-    }
+    // File identity, actions, preview, file-change diffs and attachment
+    // references: control/files.zig (docs/product-architecture.md §1.2).
+    const resolveFileTarget = control_files.resolveFileTarget;
+    const resolveDirectory = control_files.resolveDirectory;
+    const requireFileAuthority = control_files.requireFileAuthority;
+    const requireFileLocation = control_files.requireFileLocation;
+    const referenceLocation = control_files.referenceLocation;
+    const outputLocation = control_files.outputLocation;
+    const workspaceLocation = control_files.workspaceLocation;
+    pub const beginFileAction = control_files.beginFileAction;
+    const registrationLocation = control_files.registrationLocation;
+    pub const beginOutputRegistration = control_files.beginOutputRegistration;
+    const revalidateFileAction = control_files.revalidateFileAction;
+    const revalidateFileLocation = control_files.revalidateFileLocation;
+    const queueFileAction = control_files.queueFileAction;
+    const registerInspectedOutput = control_files.registerInspectedOutput;
+    pub const requestFileSave = control_files.requestFileSave;
+    pub const cancelFileSaveDialog = control_files.cancelFileSaveDialog;
+    pub const borrowFileSaveSource = control_files.borrowFileSaveSource;
+    pub const completeFileSave = control_files.completeFileSave;
+    pub const cancelFileAction = control_files.cancelFileAction;
+    pub const hasFileActions = control_files.hasFileActions;
+    pub const drainFileActions = control_files.drainFileActions;
+    pub const fileSaveCommitted = control_files.fileSaveCommitted;
+    pub const setFileSave = control_files.setFileSave;
+    pub const setFileEffects = control_files.setFileEffects;
+    pub const shutdownFileActions = control_files.shutdownFileActions;
+    pub const prepareAttachmentAdd = control_files.prepareAttachmentAdd;
+    pub const cancelAttachmentPreparation = control_files.cancelAttachmentPreparation;
+    pub const beginAttachmentStaging = control_files.beginAttachmentStaging;
+    pub const beginPreparedAttachmentStaging = control_files.beginPreparedAttachmentStaging;
+    pub const beginAttachmentReference = control_files.beginAttachmentReference;
+    const referencedFilePresent = control_files.referencedFilePresent;
+    const openReferenceSource = control_files.openReferenceSource;
+    pub const beginPreparedAttachmentBytes = control_files.beginPreparedAttachmentBytes;
+    pub const appendAttachmentBytes = control_files.appendAttachmentBytes;
+    pub const finishAttachmentBytes = control_files.finishAttachmentBytes;
+    pub const cancelAttachmentStaging = control_files.cancelAttachmentStaging;
+    pub const refuseAttachmentAdd = control_files.refuseAttachmentAdd;
+    pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
+    pub const beginFilePreview = control_files.beginFilePreview;
+    pub const beginFileDescription = control_files.beginFileDescription;
+    pub const beginFileThumbnail = control_files.beginFileThumbnail;
+    pub const beginDirectory = control_files.beginDirectory;
+    const queueFilePreview = control_files.queueFilePreview;
+    const attachmentReferenceCurrent = control_files.attachmentReferenceCurrent;
+    const attachmentOriginalAuthority = control_files.attachmentOriginalAuthority;
+    const taskAttachmentOriginalAuthority = control_files.taskAttachmentOriginalAuthority;
+    pub const mediaThumbnail = control_files.mediaThumbnail;
+    pub const beginMediaPreview = control_files.beginMediaPreview;
+    const acceptedAttachmentMedia = control_files.acceptedAttachmentMedia;
+    const mediaUnavailableState = control_files.mediaUnavailableState;
+    const workspacePathHasCredential = control_files.workspacePathHasCredential;
+    const filePreviewAuthority = control_files.filePreviewAuthority;
+    pub const drainFilePreviewCompletions = control_files.drainFilePreviewCompletions;
+    const filePreviewCredentialOverlap = control_files.filePreviewCredentialOverlap;
+    pub const releaseFilePreview = control_files.releaseFilePreview;
+    pub const readFilePreviewMedia = control_files.readFilePreviewMedia;
+    pub const hasFilePreviews = control_files.hasFilePreviews;
+    pub const hasFilePreviewMedia = control_files.hasFilePreviewMedia;
+    const enqueueFileChangeDiff = control_files.enqueueFileChangeDiff;
+    pub const beginFileChangeDiff = control_files.beginFileChangeDiff;
+    pub const drainFileChangeCompletions = control_files.drainFileChangeCompletions;
+    const sanitizeFilePreviewInto = control_files.sanitizeFilePreviewInto;
+    const filePreviewCredentialSafeCutoff = control_files.filePreviewCredentialSafeCutoff;
+    const knownCredentialMayContinueAtCodepoint = control_files.knownCredentialMayContinueAtCodepoint;
+    pub const FileActionAdmission = control_files.FileActionAdmission;
+    pub const FilePreviewAdmission = control_files.FilePreviewAdmission;
+    const ReferenceInput = control_files.ReferenceInput;
+    pub const ReferenceTarget = control_files.ReferenceTarget;
+    const PreviewProjection = control_files.PreviewProjection;
 
     fn workspaceStorage(self: *Runtime) product_workspace.Storage {
         return .{
@@ -2202,1088 +2437,6 @@ pub const Runtime = struct {
             .free_fn = freeWorkspaceStorage,
             .redact_fn = redactWorkspaceStorage,
         };
-    }
-
-    pub const FileActionAdmission = union(enum) { choosing, queued, immediate: FileActionState };
-
-    /// Main-loop admission only: no file I/O. The operation keeps an owned copy
-    /// of what the target resolved to, and nothing else.
-    pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, action: FileAction) FileActionAdmission {
-        if (self.shutting_down or self.file_actions.stopping) return .{ .immediate = .failed };
-        if (!action.accepts(target)) return .{ .immediate = .restricted };
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = self.resolveFileTarget(target, &scratch) catch |err|
-            return .{ .immediate = fileActionAuthorityState(err) };
-        if (action == .open) {
-            const effects = self.file_effects orelse return .{ .immediate = .unavailable };
-            if (effects.open_kind_fn(effects.context, location.relative) == null) return .{ .immediate = .open_unsupported };
-        }
-        var input = file_action.Input.init(self.allocator, .{ .file = .{ .target = target, .action = action } }, location, self.projection_security_epoch) catch
-            return .{ .immediate = .failed };
-        var input_owned = true;
-        defer if (input_owned) input.deinit();
-        if (action == .save) {
-            const save = self.file_save orelse return .{ .immediate = .unavailable };
-            save.validate_path_fn(location.relative) catch return .{ .immediate = .restricted };
-            var total: usize = 0;
-            for (self.pending_file_saves) |pending| if (pending != null) {
-                total += 1;
-            };
-            for (self.file_actions.jobs) |job| if (job != null) {
-                total += 1;
-            };
-            if (total >= file_action.max_in_flight) return .{ .immediate = .busy };
-            for (&self.pending_file_saves) |*slot| if (slot.* == null) {
-                slot.* = .{ .id = completion_id, .input = input };
-                input_owned = false;
-                return .choosing;
-            };
-            return .{ .immediate = .busy };
-        }
-        const result = self.queueFileAction(completion_id, input);
-        if (result == .queued) input_owned = false;
-        return result;
-    }
-
-    fn registrationLocation(self: *const Runtime, registration: file_action.Subject.Registration) file_target.Error!file_target.Location {
-        try self.requireFileAuthority();
-        const reference = self.task_runtime.outputRegistrationReference(registration.task_id, registration.run_id, registration.change_id) orelse return error.RestrictedFile;
-        const preparation = self.file_delivery_preparation orelse return error.RestrictedFile;
-        const validate_path = preparation.validate_path_fn orelse return error.RestrictedFile;
-        validate_path(reference.locator) catch return error.RestrictedFile;
-        const location: file_target.Location = .{
-            .workspace_id = reference.workspace_id,
-            .workspace_epoch = reference.workspace_epoch,
-            .root = reference.workspace_root,
-            .relative = reference.locator,
-        };
-        try self.requireFileLocation(location);
-        return location;
-    }
-
-    pub fn beginOutputRegistration(self: *Runtime, completion_id: u64, task_id: u64, run_id: u64, change_id: []const u8) FileActionAdmission {
-        if (self.history_writer.requiredBlocked()) return .{ .immediate = .busy };
-        const registration: file_action.Subject.Registration = .{ .task_id = task_id, .run_id = run_id, .change_id = change_id };
-        const location = self.registrationLocation(registration) catch |err|
-            return .{ .immediate = fileActionAuthorityState(err) };
-        var input = file_action.Input.init(self.allocator, .{ .registration = registration }, location, self.projection_security_epoch) catch
-            return .{ .immediate = .failed };
-        const result = self.queueFileAction(completion_id, input);
-        if (result != .queued) input.deinit();
-        return result;
-    }
-
-    /// Runs again after the worker, before any result becomes usable: the same
-    /// subject must still resolve to exactly what was admitted. What the worker
-    /// proved about the file is a separate fact; neither authorizes alone.
-    fn revalidateFileAction(self: *const Runtime, input: *const file_action.Input) file_target.Error!void {
-        if (input.security_epoch == 0 or input.security_epoch != self.projection_security_epoch)
-            return error.StaleSecurityEpoch;
-        try self.revalidateFileLocation(input);
-    }
-
-    /// The location half of that check, judged with today's authorization and
-    /// known credentials: the subject still resolves to exactly the location
-    /// it was admitted at.
-    fn revalidateFileLocation(self: *const Runtime, input: *const file_action.Input) file_target.Error!void {
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const current = switch (input.subject) {
-            .file => |value| try self.resolveFileTarget(value.target, &scratch),
-            .registration => |value| try self.registrationLocation(value),
-        };
-        if (!current.eql(input.location)) return error.RestrictedFile;
-    }
-
-    fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.Input) FileActionAdmission {
-        const effect: ?control_ports.FileEffect = switch (input.subject) {
-            .registration => null,
-            .file => |value| switch (value.action) {
-                .check => null,
-                .open => .open,
-                .reveal => .reveal,
-                .copy_path => .copy_path,
-                .check_current => .locate,
-                .save => unreachable,
-            },
-        };
-        var work: file_action.Work = if (effect) |kind| prepared: {
-            const effects = self.file_effects orelse return .{ .immediate = .unavailable };
-            break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, input.location.relative, kind) catch |err|
-                return .{ .immediate = file_action.effectFailure(err) } };
-        } else prepared: {
-            const preparation = self.file_delivery_preparation orelse return .{ .immediate = .unavailable };
-            const workspace = self.workspace.recoveryBinding(input.location.workspace_id) orelse unreachable;
-            break :prepared .{ .inspect = preparation.prepare(workspace) orelse return .{ .immediate = .unavailable } };
-        };
-        var work_owned = true;
-        defer if (work_owned) work.deinit();
-        self.revalidateFileAction(&input) catch |err| return .{ .immediate = fileActionAuthorityState(err) };
-        self.file_actions.begin(self.io, self.allocator, .{
-            .context = self.change_notifier.context,
-            .wake_fn = self.change_notifier.wake,
-        }, completion_id, input, work) catch |err|
-            return .{ .immediate = if (err == error.Capacity) .busy else .failed };
-        work_owned = false;
-        return .queued;
-    }
-
-    fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, inspected: file_target.Delivered) FileActionState {
-        if (self.history_writer.requiredBlocked()) return .busy;
-        self.revalidateFileAction(input) catch |err| return fileActionAuthorityState(err);
-        const target = input.subject.registration;
-        var id: [16]u8 = undefined;
-        std.Io.randomSecure(self.io, &id) catch return .failed;
-        const receipt = lifecycle.FileDeliveryReceipt.init(id, input.location.relative, inspected.size_bytes, inspected.sha256) catch return .restricted;
-        const added = self.task_runtime.addUserOutput(target.task_id, target.run_id, &receipt, self.taskEventEffects()) catch |err|
-            return if (err == error.ToolCapacity) .busy else .failed;
-        if (!added and self.history_writer.health == .ready) return .registered;
-        self.history_writer.commitIfConfigured(.required) catch |err| {
-            if (added and err != error.TaskPersistenceOutcomeUnknown) {
-                self.task_runtime.discardUserOutput(target.task_id, target.run_id, id);
-            }
-            self.bumpRevision();
-            _ = self.change_notifier.notify();
-            return if (err == error.TaskBusy) .busy else .failed;
-        };
-        if (added) {
-            self.bumpRevision();
-            _ = self.change_notifier.notify();
-        }
-        return .registered;
-    }
-
-    pub fn requestFileSave(self: *Runtime, id: u64, parent: u64, completion: *const FileSavePort.Completion) !u64 {
-        const source = try self.borrowFileSaveSource(id);
-        const port = self.file_save orelse return error.UnsupportedService;
-        return port.begin_fn(port.context, id, parent, std.fs.path.basename(source.relative_path), completion);
-    }
-
-    pub fn cancelFileSaveDialog(self: *Runtime, handle: u64) void {
-        if (self.file_save) |port| port.cancel_fn(port.context, handle);
-    }
-
-    pub fn borrowFileSaveSource(self: *Runtime, id: u64) file_target.Error!control_ports.FileSaveInput {
-        for (&self.pending_file_saves) |*slot| if (slot.*) |*pending| {
-            if (pending.id != id) continue;
-            try self.revalidateFileAction(&pending.input);
-            return .{ .io = self.io, .workspace_root = pending.input.location.root, .relative_path = pending.input.location.relative };
-        };
-        return error.UnknownFile;
-    }
-
-    pub fn completeFileSave(self: *Runtime, id: u64, result: FileSavePort.Result) FileActionAdmission {
-        var effect_owned = result == .selected;
-        defer if (effect_owned) {
-            var effect = result.selected;
-            effect.deinit();
-        };
-        for (&self.pending_file_saves) |*slot| if (slot.*) |pending| {
-            if (pending.id != id) continue;
-            var input = pending.input;
-            slot.* = null;
-            var input_owned = true;
-            defer if (input_owned) input.deinit();
-            switch (result) {
-                .cancelled => return .{ .immediate = .cancelled },
-                .failed => |err| return .{ .immediate = switch (err) {
-                    error.UnsupportedService, error.RuntimeUnavailable => .unavailable,
-                    error.UnknownFile, error.RestrictedFile, error.UnsupportedFile, error.StaleSecurityEpoch, error.ShuttingDown => |authority| fileActionAuthorityState(authority),
-                    else => .save_failed,
-                } },
-                .selected => {},
-            }
-            self.revalidateFileAction(&input) catch |err| return .{ .immediate = fileActionAuthorityState(err) };
-            self.file_actions.begin(self.io, self.allocator, .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake }, id, input, .{ .save = result.selected }) catch |err| return .{ .immediate = if (err == error.Capacity) .busy else .failed };
-            input_owned = false;
-            effect_owned = false;
-            return .queued;
-        };
-        return .{ .immediate = .cancelled };
-    }
-
-    pub fn cancelFileAction(self: *Runtime, completion_id: u64) FileActionCancel {
-        for (&self.pending_file_saves) |*slot| if (slot.*) |pending| {
-            if (pending.id != completion_id) continue;
-            var input = pending.input;
-            slot.* = null;
-            input.deinit();
-            return .pending_cancelled;
-        };
-        if (self.file_actions.publicationCommitted(completion_id)) return .committed;
-        return if (self.file_actions.cancel(completion_id)) .job_cancelling else .not_found;
-    }
-
-    pub fn hasFileActions(self: *const Runtime) bool {
-        return self.file_actions.hasPending();
-    }
-
-    pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
-        self.file_actions.expire(self.io);
-        while (self.file_actions.awaitingPublication()) |publication| {
-            const state = if (!sink.request_active_fn(sink.context, publication.completion_id)) FileActionState.cancelled else if (self.revalidateFileAction(publication.input)) |_| FileActionState.ready else |err| fileActionAuthorityState(err);
-            self.file_actions.decide(publication, state);
-        }
-        while (self.file_actions.take(self.io)) |taken| {
-            var state = if (taken.committed or taken.state == .cleanup_failed) taken.state else if (!sink.request_active_fn(sink.context, taken.completion_id)) FileActionState.cancelled else if (self.revalidateFileAction(taken.input)) |_| taken.state else |err| fileActionAuthorityState(err);
-            if (state == .ready) state = switch (taken.input.subject) {
-                .registration => self.registerInspectedOutput(taken.input, taken.job.inspected.?),
-                .file => |value| performed: {
-                    if (taken.job.work == .effect) {
-                        const effect = taken.job.work.effect;
-                        effect.perform_fn(effect.context) catch |err| break :performed file_action.effectFailure(err);
-                    }
-                    break :performed switch (value.action) {
-                        .open => .opened,
-                        .reveal => .revealed,
-                        .copy_path => .path_copied,
-                        .check, .check_current => .ready,
-                        .save => unreachable,
-                    };
-                },
-            };
-            const completion_id = taken.completion_id;
-            self.file_actions.release(taken);
-            sink.complete_fn(sink.context, .{ .completion_id = completion_id, .state = state, .committed = taken.committed });
-        }
-    }
-
-    pub fn fileSaveCommitted(self: *const Runtime, completion_id: u64) bool {
-        return self.file_actions.publicationCommitted(completion_id);
-    }
-
-    pub fn setFileSave(self: *Runtime, save: control_ports.FileSave) void {
-        self.file_save = save;
-    }
-
-    pub fn setFileEffects(self: *Runtime, effects: control_ports.FileEffects) void {
-        self.file_effects = effects;
-    }
-
-    pub fn shutdownFileActions(self: *Runtime) void {
-        for (&self.pending_file_saves) |*slot| if (slot.*) |pending| {
-            var input = pending.input;
-            slot.* = null;
-            input.deinit();
-        };
-        self.file_actions.shutdown();
-    }
-
-    pub const FilePreviewAdmission = union(enum) {
-        queued,
-        immediate: FilePreviewState,
-    };
-
-    pub fn prepareAttachmentAdd(self: *Runtime) Error!u64 {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        return self.attachment_lane.prepareAdd(&self.attachments);
-    }
-    pub fn cancelAttachmentPreparation(self: *Runtime, id: u64) bool {
-        return self.attachments.cancelPreparing(id);
-    }
-    pub fn beginAttachmentStaging(self: *Runtime, completion_id: u64, path_count: usize, paths: []const u8) Error!void {
-        const id = try self.prepareAttachmentAdd();
-        return self.beginPreparedAttachmentStaging(completion_id, id, path_count, paths);
-    }
-    pub fn beginPreparedAttachmentStaging(self: *Runtime, completion_id: u64, id: u64, path_count: usize, paths: []const u8) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        return self.attachment_lane.beginPreparedPaths(&self.attachments, completion_id, id, path_count, paths);
-    }
-    const ReferenceInput = struct {
-        completion_id: u64,
-        attachment_id: ?u64 = null,
-        task_id: u64,
-        source: union(enum) {
-            workspace: file_action.Input,
-            message: struct { target: MessageAttachment, original: [32]u8 },
-        },
-
-        fn deinit(input: *ReferenceInput, allocator: std.mem.Allocator) void {
-            switch (input.source) {
-                .workspace => |*file| file.deinit(),
-                .message => |m| if (m.target.message == .submission) allocator.free(m.target.message.submission),
-            }
-        }
-        /// Judged under the current security epoch, not the one the file was
-        /// chosen under. The staged bytes are the draft's own, as an upload's
-        /// are, so a new epoch reads the reference again rather than losing
-        /// it; only a source that no longer resolves, or now shows a known
-        /// credential, refuses.
-        fn current(input: *const ReferenceInput, control: *const Runtime) bool {
-            if (control.projection_security_epoch == 0) return false;
-            switch (input.source) {
-                .workspace => |*file| control.revalidateFileLocation(file) catch return false,
-                .message => |m| {
-                    const record = control.task_runtime.messageFile(m.target.task_id, m.target.message, m.target.index) orelse return false;
-                    const name = record.retainedOriginal() orelse return false;
-                    if (control.containsKnownCredential(record.display_name) or !std.mem.eql(u8, &name, &m.original)) return false;
-                },
-            }
-            return true;
-        }
-    };
-
-    pub const ReferenceTarget = union(enum) { file: FileTarget, message: MessageAttachment };
-
-    pub fn beginAttachmentReference(self: *Runtime, completion: u64, id: u64, target: ReferenceTarget) !void {
-        try self.requireFileAuthority();
-        for (&self.reference_inputs) |*slot| if (slot.*) |*entry| {
-            if (entry.attachment_id) |value| if (!self.attachments.hasEntry(value)) {
-                entry.deinit(self.allocator);
-                slot.* = null;
-            };
-        };
-        const slot = for (&self.reference_inputs) |*entry| {
-            if (entry.* == null) break entry;
-        } else return error.Capacity;
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        var source: attachment_staging.ReferenceSource = undefined;
-        var input: ReferenceInput = .{ .completion_id = completion, .task_id = undefined, .source = undefined };
-        switch (target) {
-            .file => |file| {
-                const location = try self.resolveFileTarget(file, &scratch);
-                input.task_id = switch (file) {
-                    inline else => |v| v.task_id,
-                };
-                input.source = .{ .workspace = try file_action.Input.init(self.allocator, .{ .file = .{ .target = file, .action = .check_current } }, location, self.projection_security_epoch) };
-                source = .{ .root = location.root, .relative = location.relative, .display_name = std.fs.path.basename(location.relative), .in_place = true, .open_fn = openReferenceSource };
-            },
-            .message => |msg| {
-                const record = self.task_runtime.messageFile(msg.task_id, msg.message, msg.index) orelse return error.UnknownAttachment;
-                if (self.containsKnownCredential(record.display_name)) return error.RestrictedFile;
-                const original = record.retainedOriginal() orelse return error.UnknownAttachment;
-                const format: ?product_attachment.Format = if (record.format) |fmt| switch (fmt) {
-                    .png => .png,
-                    .jpeg => .jpeg,
-                    .webp => .webp,
-                } else null;
-                const kept = self.attachments.retainedOriginal(original, msg.task_id, format, record.display_name, record.size_bytes, &scratch) orelse return error.UnknownAttachment;
-                input.task_id = msg.task_id;
-                input.source = .{ .message = .{ .target = msg, .original = original } };
-                if (msg.message == .submission) input.source.message.target.message = .{ .submission = try self.allocator.dupe(u8, msg.message.submission) };
-                source = .{ .root = kept.directory, .relative = kept.relative, .display_name = record.display_name, .expected_size = record.size_bytes, .open_fn = openReferenceSource };
-            },
-        }
-        errdefer input.deinit(self.allocator);
-        try self.attachment_lane.beginReference(&self.attachments, completion, id, source);
-        slot.* = input;
-    }
-
-    /// Whether the Workspace file a reference names is still there as a
-    /// regular file. Sending decides it, not the Renderer's check before the
-    /// send: a resend never runs that check, and the model is pointed at
-    /// this very file. A link or a directory in its place is not the file.
-    fn referencedFilePresent(self: *const Runtime, location: file_target.Location) bool {
-        if (!file_preview.validWorkspacePath(location.relative, false)) return false;
-        var root = std.Io.Dir.openDirAbsolute(self.io, location.root, .{ .follow_symlinks = false }) catch return false;
-        defer root.close(self.io);
-        const separator = std.mem.lastIndexOfScalar(u8, location.relative, '/');
-        var parent = file_preview.openWorkspaceDirectory(self.io, root, if (separator) |pos| location.relative[0..pos] else "") catch return false;
-        defer parent.close(self.io);
-        const stat = parent.statFile(self.io, std.fs.path.basename(location.relative), .{ .follow_symlinks = false }) catch return false;
-        return stat.kind == .file;
-    }
-
-    /// The Agent's file tools take absolute paths, so a referenced Workspace
-    /// file is named by its root and relative path joined in the Host's own
-    /// separator.
-    fn bindReferencedWorkspacePath(self: *Runtime, id: u64, location: file_target.Location) !void {
-        const absolute = try std.fs.path.join(self.allocator, &.{ location.root, location.relative });
-        defer self.allocator.free(absolute);
-        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, absolute, '/', '\\');
-        try self.attachments.bindWorkspacePath(id, absolute);
-    }
-
-    fn openReferenceSource(io: std.Io, root_path: []const u8, relative: []const u8) !product_attachment.store.Source {
-        if (!file_preview.validWorkspacePath(relative, false)) return error.RestrictedFile;
-        var root = try std.Io.Dir.openDirAbsolute(io, root_path, .{ .follow_symlinks = false });
-        defer root.close(io);
-        const separator = std.mem.lastIndexOfScalar(u8, relative, '/');
-        var parent = try file_preview.openWorkspaceDirectory(io, root, if (separator) |pos| relative[0..pos] else "");
-        defer parent.close(io);
-        const name = std.fs.path.basename(relative);
-        if ((try parent.statFile(io, name, .{ .follow_symlinks = false })).kind != .file) return error.UnsupportedType;
-        const file = try no_follow_file.open(parent, io, name, .{ .follow_symlinks = false, .resolve_beneath = true });
-        errdefer file.close(io);
-        const stat = try file.stat(io);
-        if (stat.kind != .file or stat.size == 0) return error.UnsupportedType;
-        return .{ .handle = file, .before = stat };
-    }
-
-    pub fn beginPreparedAttachmentBytes(self: *Runtime, completion_id: u64, id: u64, files: []const product_attachment.ReceiveFile) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        defer self.pruneInputRetries();
-        return self.attachment_lane.beginPreparedBytes(&self.attachments, completion_id, id, files);
-    }
-    pub fn appendAttachmentBytes(self: *Runtime, completion_id: u64, id: u64, index: usize, offset: usize, bytes: []const u8) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        return self.attachment_lane.appendBytes(&self.attachments, completion_id, id, index, offset, bytes);
-    }
-    pub fn finishAttachmentBytes(self: *Runtime, completion_id: u64, id: u64) Error!void {
-        if (self.shutting_down) return error.ExecutorShuttingDown;
-        return self.attachment_lane.finishBytes(&self.attachments, completion_id, id);
-    }
-    pub fn cancelAttachmentStaging(self: *Runtime, completion_id: u64) bool {
-        return self.attachment_lane.cancelStaging(completion_id);
-    }
-    pub fn drainAttachmentStagingCompletions(self: *Runtime, sink: AttachmentStagingSink) void {
-        defer self.pruneInputRetries();
-        const Forward = struct {
-            control: *Runtime,
-            sink: AttachmentStagingSink,
-            fn complete(context: *anyopaque, id: u64, result: attachment_staging.Result) void {
-                const f: *@This() = @ptrCast(@alignCast(context));
-                var answer = result;
-                for (&f.control.reference_inputs) |*slot| if (slot.*) |*entry| {
-                    if (entry.completion_id != id or entry.attachment_id != null) continue;
-                    if (result == .ready) {
-                        const resource = result.ready[0].id;
-                        var valid = entry.current(f.control);
-                        if (valid and entry.source == .workspace) f.control.bindReferencedWorkspacePath(resource, entry.source.workspace.location) catch {
-                            valid = false;
-                        };
-                        if (valid) {
-                            entry.attachment_id = resource;
-                            break;
-                        }
-                        const released = f.control.releaseAttachmentChecked(resource) catch false;
-                        answer = .{ .rejected = if (released) .stale_transfer else .cleanup_failed };
-                    }
-                    entry.deinit(f.control.allocator);
-                    slot.* = null;
-                    break;
-                };
-                f.sink.complete_fn(f.sink.context, id, answer);
-            }
-        };
-        var forward: Forward = .{ .control = self, .sink = sink };
-        self.attachment_lane.drainCompletions(&self.attachments, .{ .context = &forward, .complete_fn = Forward.complete });
-    }
-
-    /// Performs only bounded identity/authority work on the main thread and
-    /// submits immutable Host-only input to the preview lane. File I/O never
-    /// occurs in this call.
-    pub fn beginFilePreview(self: *Runtime, completion_id: u64, target: FileTarget) FilePreviewAdmission {
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = self.resolveFileTarget(target, &scratch) catch |err|
-            return .{ .immediate = filePreviewAuthorityState(err) };
-        return self.queueFilePreview(completion_id, .deliver, .{ .file = target }, location);
-    }
-
-    /// What a file is right now, from the same read and the same judgement a
-    /// preview of it makes, and nothing of its content.
-    pub fn beginFileDescription(self: *Runtime, completion_id: u64, target: FileTarget) FilePreviewAdmission {
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = self.resolveFileTarget(target, &scratch) catch |err|
-            return .{ .immediate = filePreviewAuthorityState(err) };
-        return self.queueFilePreview(completion_id, .describe, .{ .file = target }, location);
-    }
-
-    pub fn beginDirectory(self: *Runtime, completion_id: u64, target: FileTarget.Workspace) FilePreviewAdmission {
-        const location = self.resolveDirectory(target) catch |err|
-            return .{ .immediate = filePreviewAuthorityState(err) };
-        return self.queueFilePreview(completion_id, .deliver, .{ .directory = target }, location);
-    }
-
-    fn queueFilePreview(self: *Runtime, completion_id: u64, mode: file_preview.Mode, subject: file_preview.Subject, location: file_target.Location) FilePreviewAdmission {
-        if (self.preview_executor_shutdown) return .{ .immediate = .failed };
-        self.preview_lane.begin(.{
-            .mode = mode,
-            .subject = subject,
-            .location = location,
-            .completion_id = completion_id,
-            .max_bytes = self.limits.max_file_preview_bytes,
-            .max_lines = self.limits.max_file_preview_lines,
-            .max_line_bytes = self.limits.max_file_preview_line_bytes,
-        }) catch |err| return .{ .immediate = if (err == error.Capacity) .busy else .failed };
-        return .queued;
-    }
-
-    /// A draft that came from a conversation file reference still counts only
-    /// while its source does; any other draft is not asked.
-    fn attachmentReferenceCurrent(self: *const Runtime, attachment_id: u64) bool {
-        for (self.reference_inputs) |slot| if (slot) |entry| {
-            if (entry.attachment_id == attachment_id) return entry.current(self);
-        };
-        return true;
-    }
-
-    /// The draft still has to own this exact staged original, at delivery and
-    /// again at every chunk. A batch that was borrowed for a Task in the
-    /// meantime stops resolving, so the grant is released instead of reading a
-    /// file that now belongs to Task ownership.
-    fn attachmentOriginalAuthority(self: *Runtime, attachment_id: u64, location: file_target.Location) FilePreviewState {
-        if (!self.attachmentReferenceCurrent(attachment_id)) return .restricted;
-        var relative: [product_attachment.max_original_relative_bytes]u8 = undefined;
-        const resolution = media_source.resolve(
-            .{ .draft_attachment = attachment_id },
-            .viewer,
-            .{ .staging = &self.attachments },
-            &relative,
-        );
-        const stored = switch (resolution) {
-            .stored => |value| value,
-            .derived => unreachable,
-            .unavailable => |availability| return mediaUnavailableState(availability),
-        };
-        if (!std.mem.eql(u8, stored.directory, location.root) or
-            !std.mem.eql(u8, stored.relative, location.relative)) return .missing;
-        return .ready;
-    }
-
-    /// An accepted original does not change hands again: it stays under its
-    /// Task until the Task is deleted, so the re-check is that the Task is
-    /// still readable. The record that names it is immutable history. A scrub
-    /// that rewrites what is shown, or an unknown credential learned since,
-    /// advances the projection security epoch, which the existing delivery and
-    /// chunk checks already refuse on. A file that is gone fails the read as
-    /// `missing` without this having to predict it.
-    fn taskAttachmentOriginalAuthority(self: *Runtime, task_id: u64) FilePreviewState {
-        return if (self.task_runtime.mediaReadable(task_id)) .ready else .missing;
-    }
-
-    /// Derived pixels for one chip, answered on the main thread: no decode, no
-    /// original-image slot, and the bytes leave inside a single response. A
-    /// draft chip is served from memory; a Task-owned chip is one bounded read
-    /// of the small derivative staging already encoded for it, which is why the
-    /// caller lends the buffer that read lands in -- the result borrows it for
-    /// exactly as long as it borrows a draft's own bytes.
-    pub fn mediaThumbnail(self: *Runtime, target: MediaTarget, scratch: []u8) MediaThumbnailResult {
-        std.debug.assert(scratch.len >= max_attachment_thumbnail_bytes);
-        if (target == .draft_attachment and !self.attachmentReferenceCurrent(target.draft_attachment)) return .{ .unavailable = .restricted };
-        if (self.shutting_down or self.projection_security_epoch == 0) return .{ .unavailable = .failed };
-        var relative: [product_attachment.max_original_relative_bytes]u8 = undefined;
-        const resolution = media_source.resolve(
-            target,
-            .thumbnail,
-            .{
-                .staging = &self.attachments,
-                .accepted = self.acceptedAttachmentMedia(target),
-                .thumbnail_buffer = scratch,
-            },
-            &relative,
-        );
-        const derived = switch (resolution) {
-            .derived => |value| value,
-            .stored => unreachable,
-            .unavailable => |availability| return .{ .unavailable = mediaUnavailableState(availability) },
-        };
-        const limit = media_source.policy(.thumbnail).max_delivered_bytes.?;
-        if (derived.bytes.len == 0 or derived.bytes.len > limit) return .{ .unavailable = .unsupported };
-        // Re-encoded pixels carry no container metadata out of the original, so
-        // the bytes being delivered are the only ones a scan can protect. One
-        // pass covers the whole item, which leaves no chunk boundary to cross.
-        if (self.containsKnownCredential(derived.bytes)) return .{ .unavailable = .restricted };
-        return .{ .ready = .{
-            .bytes = derived.bytes,
-            .width = derived.width,
-            .height = derived.height,
-            .media_type = derived.media_type,
-            .security_epoch = self.projection_security_epoch,
-        } };
-    }
-
-    /// The viewer tier for a registered image: the original, read inside the
-    /// existing bounded lane and charged to the existing original-image budget.
-    pub fn beginMediaPreview(self: *Runtime, completion_id: u64, target: MediaTarget) FilePreviewAdmission {
-        if (target == .draft_attachment and !self.attachmentReferenceCurrent(target.draft_attachment)) return .{ .immediate = .restricted };
-        if (self.shutting_down) return .{ .immediate = .failed };
-        var relative: [product_attachment.max_original_relative_bytes]u8 = undefined;
-        const resolution = media_source.resolve(
-            target,
-            .viewer,
-            .{ .staging = &self.attachments, .accepted = self.acceptedAttachmentMedia(target) },
-            &relative,
-        );
-        const stored = switch (resolution) {
-            .stored => |value| value,
-            .derived => unreachable,
-            .unavailable => |availability| return .{ .immediate = mediaUnavailableState(availability) },
-        };
-        return self.queueFilePreview(completion_id, .deliver, switch (target) {
-            .draft_attachment => |attachment_id| .{ .draft_attachment = attachment_id },
-            .message_attachment => |value| .{ .task_attachment = value.task_id },
-        }, .{ .workspace_id = 0, .workspace_epoch = 0, .root = stored.directory, .relative = stored.relative });
-    }
-
-    /// The record a Task-owned target names, asked of the Task that owns it.
-    /// A draft target has no Task record by construction.
-    fn acceptedAttachmentMedia(self: *const Runtime, target: MediaTarget) ?media_source.Accepted {
-        const sent = switch (target) {
-            .draft_attachment => return null,
-            .message_attachment => |value| value,
-        };
-        if (sent.index > media_source.max_index) return null;
-        const accepted = self.task_runtime.acceptedAttachment(sent.task_id, sent.message, sent.index) orelse return null;
-        return .{
-            .task_id = sent.task_id,
-            .media = .{
-                .original_name = accepted.media.original_name,
-                .thumbnail_name = accepted.media.thumbnail_name,
-                .thumbnail_size_bytes = accepted.media.thumbnail_size_bytes,
-                .thumbnail_width = accepted.media.thumbnail_width,
-                .thumbnail_height = accepted.media.thumbnail_height,
-            },
-            .format = switch (accepted.format) {
-                .png => .png,
-                .jpeg => .jpeg,
-                .webp => .webp,
-            },
-            .size_bytes = accepted.size_bytes,
-        };
-    }
-
-    fn mediaUnavailableState(availability: media_source.Availability) FilePreviewState {
-        return switch (availability) {
-            .missing => .missing,
-            .restricted => .restricted,
-            .unsupported => .unsupported,
-        };
-    }
-
-    fn workspacePathHasCredential(self: *const Runtime, path: []const u8) bool {
-        var index: usize = 0;
-        while (index < path.len) : (index += credential_match.codepointLen(path, index)) {
-            if (self.knownCredentialEndAtCodepoint(path, index) != null) return true;
-        }
-        return false;
-    }
-
-    fn filePreviewAuthority(self: *Runtime, raw: file_preview.Completion) FilePreviewState {
-        var scratch: [file_target.max_path_bytes]u8 = undefined;
-        const location = switch (raw.subject) {
-            .draft_attachment => |attachment_id| return self.attachmentOriginalAuthority(attachment_id, raw.location),
-            .task_attachment => |task_id| return self.taskAttachmentOriginalAuthority(task_id),
-            .file => |target| self.resolveFileTarget(target, &scratch),
-            .directory => |target| self.resolveDirectory(target),
-        } catch |err| return filePreviewAuthorityState(err);
-        return if (location.eql(raw.location)) .ready else .restricted;
-    }
-
-    /// Complete raw reads on the main loop; image buffers stay in their Product
-    /// lane until scanning/transfer finishes. Bridge only sees sanitized data.
-    pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
-        self.preview_lane.expireRequests();
-        while (self.preview_lane.take()) |taken| {
-            const raw = taken.completion;
-            var state = self.filePreviewAuthority(raw);
-            if (state == .ready) state = raw.state;
-            if (self.shutting_down or self.preview_executor_shutdown or self.preview_lane.wasCancelled(taken)) state = .failed;
-            if (raw.mode == .describe) {
-                // Nothing the file holds leaves the lane, so there is nothing
-                // to scan: a preview of it still makes its own checks.
-                sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = state, .content = "", .description = if (state == .ready) raw.description else null, .truncated = false, .redacted = false });
-                self.preview_lane.release(taken);
-                continue;
-            }
-            if (raw.subject == .directory) {
-                var safe_entries: [file_preview.max_directory_entries]DirectoryEntry = undefined;
-                var count: usize = 0;
-                var redacted = false;
-                if (state == .ready) for (raw.entries) |entry| {
-                    var path_buffer: [4096]u8 = undefined;
-                    const path = std.fmt.bufPrint(&path_buffer, "{s}{s}{s}", .{ raw.location.relative, if (raw.location.relative.len == 0) @as([]const u8, "") else "/", entry.name }) catch {
-                        redacted = true;
-                        continue;
-                    };
-                    if (self.workspacePathHasCredential(path)) {
-                        redacted = true;
-                        continue;
-                    }
-                    safe_entries[count] = entry;
-                    count += 1;
-                };
-                sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = state, .content = "", .entries = safe_entries[0..count], .truncated = state == .ready and raw.truncated, .redacted = state == .ready and redacted });
-                self.preview_lane.release(taken);
-                continue;
-            }
-            if (state == .ready and (raw.image_info != null or raw.video)) {
-                if (self.projection_security_epoch == 0) state = .failed else {
-                    const overlap = self.filePreviewCredentialOverlap() catch {
-                        self.preview_lane.release(taken);
-                        sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .failed, .content = "", .truncated = false, .redacted = false });
-                        continue;
-                    };
-                    const vacant = for (&self.preview_media) |*slot| {
-                        if (slot.* == null) break slot;
-                    } else unreachable;
-                    const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-                    vacant.* = .{ .taken = taken, .security_epoch = self.projection_security_epoch, .overlap = overlap, .created_at = timestamp, .touched_at = timestamp };
-                    continue;
-                }
-            }
-            var truncated = false;
-            var redacted = false;
-            var safe_buffer: []u8 = &.{};
-            var safe_content: []const u8 = &.{};
-            defer if (safe_buffer.len != 0) {
-                std.crypto.secureZero(u8, safe_buffer);
-                self.allocator.free(safe_buffer);
-            };
-            if (state == .ready) {
-                const cutoff = self.filePreviewCredentialSafeCutoff(
-                    raw.content,
-                    raw.truncated,
-                );
-                truncated = raw.truncated or cutoff < raw.content.len;
-                redacted = cutoff < raw.content.len;
-                if (cutoff != 0) {
-                    safe_buffer = self.allocator.alloc(u8, cutoff) catch {
-                        state = .failed;
-                        self.preview_lane.release(taken);
-                        sink.complete_fn(sink.context, .{
-                            .completion_id = raw.completion_id,
-                            .state = state,
-                            .content = "",
-                            .truncated = false,
-                            .redacted = false,
-                        });
-                        continue;
-                    };
-                    const projected = self.sanitizeFilePreviewInto(
-                        safe_buffer,
-                        raw.content[0..cutoff],
-                    );
-                    safe_content = safe_buffer[0..projected.len];
-                    redacted = projected.redacted or redacted;
-                }
-            }
-            if (state != .ready) {
-                safe_content = &.{};
-                truncated = false;
-                redacted = false;
-            }
-            self.preview_lane.release(taken);
-            sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = state, .content = safe_content, .truncated = truncated, .redacted = redacted });
-        }
-        for (&self.preview_media) |*slot| {
-            const image = if (slot.*) |*value| value else continue;
-            const raw = image.taken.completion;
-            var failure = self.filePreviewAuthority(raw);
-            if (image.security_epoch != self.projection_security_epoch) failure = .stale_security;
-            if (image.cancelled or self.shutting_down or self.preview_executor_shutdown or self.preview_lane.wasCancelled(image.taken)) failure = .failed;
-            const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-            if (image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s or image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s) failure = .failed;
-            if (failure != .ready) {
-                const announced = image.announced;
-                self.preview_lane.release(image.taken);
-                slot.* = null;
-                if (!announced) sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = failure, .content = "", .truncated = false, .redacted = false });
-                continue;
-            }
-            if (image.announced) continue;
-            // Bound each drain without paying one event-loop wake per 32 KiB.
-            const end = @min(raw.content.len, image.scanned + file_preview_scan_bytes);
-            const scan_end = end + @min(image.overlap, raw.content.len - end);
-            if (self.containsKnownCredential(raw.content[image.scanned..scan_end])) {
-                self.preview_lane.release(image.taken);
-                slot.* = null;
-                sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .restricted, .content = "", .truncated = false, .redacted = false });
-                continue;
-            }
-            image.scanned = end;
-            if (end != raw.content.len) {
-                _ = self.change_notifier.notify();
-                continue;
-            }
-            image.announced = true;
-            var media: FilePreviewMedia = .{
-                .id = raw.completion_id,
-                .size_bytes = raw.content.len,
-                .media_type = "video/mp4",
-                .security_epoch = image.security_epoch,
-            };
-            if (raw.image_info) |info| {
-                media.media_type = info.format.mediaType();
-                media.width = info.size.width;
-                media.height = info.size.height;
-            }
-            sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .ready, .content = "", .truncated = false, .redacted = false, .media = media });
-        }
-    }
-
-    fn filePreviewCredentialOverlap(self: *Runtime) !usize {
-        const Max = struct {
-            length: usize = 0,
-            fn visit(context: *anyopaque, secret: []const u8) std.mem.Allocator.Error!void {
-                const value: *@This() = @ptrCast(@alignCast(context));
-                value.length = @max(value.length, secret.len);
-            }
-        };
-        var value: Max = .{};
-        try self.visitOwnerCredentials(&value, Max.visit);
-        try self.task_runtime.visitExecutionCredentials(&value, Max.visit);
-        if (value.length > projection_step_bytes) return error.CredentialCapacity;
-        return value.length -| 1;
-    }
-
-    /// true means no read/scan still owns bytes; false waits for its completion.
-    pub fn releaseFilePreview(self: *Runtime, id: u64) bool {
-        for (&self.preview_media) |*slot| if (slot.*) |*image| {
-            if (image.taken.completion.completion_id != id) continue;
-            if (image.announced) {
-                self.preview_lane.release(image.taken);
-                slot.* = null;
-                return true;
-            }
-            image.cancelled = true;
-            _ = self.change_notifier.notify();
-            return false;
-        };
-        const pending = self.preview_lane.cancelRequest(id);
-        if (pending) _ = self.change_notifier.notify();
-        return !pending;
-    }
-
-    pub fn readFilePreviewMedia(self: *Runtime, id: u64, offset: usize) error{ MissingPreview, StaleSecurityEpoch, RestrictedPreview, InvalidOffset }![]const u8 {
-        for (&self.preview_media) |*slot| if (slot.*) |*image| {
-            if (image.taken.completion.completion_id != id) continue;
-            if (image.security_epoch != self.projection_security_epoch) {
-                _ = self.releaseFilePreview(id);
-                return error.StaleSecurityEpoch;
-            }
-            const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-            if (image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s or
-                image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s)
-            {
-                _ = self.releaseFilePreview(id);
-                return error.MissingPreview;
-            }
-            if (self.shutting_down or self.filePreviewAuthority(image.taken.completion) != .ready) {
-                _ = self.releaseFilePreview(id);
-                return error.RestrictedPreview;
-            }
-            if (!image.announced or image.cancelled or offset != image.next_offset or offset >= image.taken.completion.content.len) return error.InvalidOffset;
-            const end = offset + @min(file_preview_chunk_bytes, image.taken.completion.content.len - offset);
-            image.next_offset = end;
-            image.touched_at = .now(self.io, .awake);
-            return image.taken.completion.content[offset..end];
-        };
-        return error.MissingPreview;
-    }
-
-    pub fn hasFilePreviews(self: *Runtime) bool {
-        return self.preview_lane.hasActive();
-    }
-
-    pub fn hasFilePreviewMedia(self: *const Runtime, id: u64) bool {
-        for (self.preview_media) |entry| if (entry) |image| {
-            if (image.announced and image.taken.completion.completion_id == id) return true;
-        };
-        return false;
-    }
-
-    fn enqueueFileChangeDiff(
-        raw_context: *anyopaque,
-        task_id: u64,
-        run_generation: u64,
-        change_order: u64,
-        content: []const u8,
-    ) task_runtime.FileChangeDiffAdmission {
-        const self: *Runtime = @ptrCast(@alignCast(raw_context));
-        const lane = self.file_change_lane orelse return .unavailable;
-        if (self.shutting_down or self.file_change_executor_shutdown or
-            content.len == 0 or content.len > self.limits.max_file_change_diff_bytes or
-            !std.unicode.utf8ValidateSlice(content))
-            return .unavailable;
-        var safe = self.allocator.alloc(u8, content.len) catch return .unavailable;
-        const projected = self.sanitizeFilePreviewInto(safe, content);
-        if (projected.len != safe.len) {
-            safe = self.allocator.realloc(safe, projected.len) catch {
-                std.crypto.secureZero(u8, safe);
-                self.allocator.free(safe);
-                return .unavailable;
-            };
-        }
-        lane.beginWrite(.{
-            .task_id = task_id,
-            .run_generation = run_generation,
-            .change_order = change_order,
-            .content = safe,
-            .redacted = projected.redacted,
-            .max_bytes = self.limits.max_file_change_diff_bytes,
-        }) catch {
-            std.crypto.secureZero(u8, safe);
-            self.allocator.free(safe);
-            return .unavailable;
-        };
-        return .{ .queued = .{ .redacted = projected.redacted } };
-    }
-
-    pub fn beginFileChangeDiff(
-        self: *Runtime,
-        completion_id: u64,
-        task_id: u64,
-        run_id: u64,
-        file_change_id: []const u8,
-    ) FileChangeDiffAdmission {
-        if (self.shutting_down or self.file_change_executor_shutdown)
-            return .{ .immediate = .capacity };
-        const lane = self.file_change_lane orelse
-            return .{ .immediate = .not_recorded };
-        const reference = self.task_runtime.fileChangeArtifact(
-            task_id,
-            run_id,
-            file_change_id,
-        ) orelse return .{ .immediate = .not_recorded };
-        lane.beginRead(.{
-            .completion_id = completion_id,
-            .identity = .{
-                .task_id = task_id,
-                .run_generation = reference.artifact.run_generation,
-                .change_order = reference.artifact.change_order,
-                .digest = reference.artifact.digest,
-                .byte_size = reference.artifact.byte_size,
-            },
-            .max_bytes = self.limits.max_file_change_diff_bytes,
-            .complete = reference.diff_complete,
-            .redacted = reference.redacted,
-        }) catch return .{ .immediate = .capacity };
-        return .queued;
-    }
-
-    pub fn drainFileChangeCompletions(
-        self: *Runtime,
-        sink: FileChangeDiffSink,
-    ) void {
-        const lane = self.file_change_lane orelse return;
-        while (lane.take()) |taken| {
-            defer lane.release(taken);
-            switch (taken.completion) {
-                .write => |write| {
-                    const retained = self.task_runtime.completeFileChangeArtifact(
-                        write.task_id,
-                        write.run_generation,
-                        write.change_order,
-                        if (write.identity) |identity| .{
-                            .run_generation = identity.run_generation,
-                            .change_order = identity.change_order,
-                            .digest = identity.digest,
-                            .byte_size = identity.byte_size,
-                        } else null,
-                        write.redacted,
-                    );
-                    if (retained) {
-                        self.history_writer.commitProjection();
-                        self.bumpRevision();
-                    } else if (write.identity) |identity| {
-                        if (self.file_change_store) |store| store.delete(
-                            identity,
-                            self.limits.max_file_change_diff_bytes,
-                        );
-                    }
-                },
-                .read => |read| {
-                    if (!self.task_runtime.ownsFileChangeArtifact(.{
-                        .run_generation = read.identity.run_generation,
-                        .change_order = read.identity.change_order,
-                        .digest = read.identity.digest,
-                        .byte_size = read.identity.byte_size,
-                    }, read.identity.task_id)) {
-                        sink.complete_fn(sink.context, .{ .unavailable = .{
-                            .completion_id = read.completion_id,
-                            .reason = .not_recorded,
-                        } });
-                        continue;
-                    }
-                    switch (read.state) {
-                        .ready => {
-                            // Artifacts are sanitized when written, but a
-                            // credential can become known after that durable
-                            // boundary. The lane owns this mutable buffer
-                            // through the synchronous sink call and securely
-                            // zeros it on release, so scrub the temporary copy
-                            // again against every credential that is live now.
-                            const content = read.content;
-                            const read_redacted = self.redactWithKnownCredentialsNoFail(
-                                content,
-                            );
-                            sink.complete_fn(sink.context, .{ .ready = .{
-                                .completion_id = read.completion_id,
-                                .content = content,
-                                .complete = read.complete,
-                                .redacted = read.redacted or read_redacted,
-                            } });
-                        },
-                        .missing => sink.complete_fn(sink.context, .{ .unavailable = .{
-                            .completion_id = read.completion_id,
-                            .reason = .missing,
-                        } }),
-                        .corrupt => sink.complete_fn(sink.context, .{ .unavailable = .{
-                            .completion_id = read.completion_id,
-                            .reason = .corrupt,
-                        } }),
-                        .failed => sink.complete_fn(sink.context, .{ .unavailable = .{
-                            .completion_id = read.completion_id,
-                            .reason = .capacity,
-                        } }),
-                    }
-                },
-            }
-        }
-    }
-
-    const PreviewProjection = struct {
-        len: usize,
-        redacted: bool,
-    };
-
-    fn sanitizeFilePreviewInto(
-        self: *const Runtime,
-        output: []u8,
-        value: []const u8,
-    ) PreviewProjection {
-        var read: usize = 0;
-        var write: usize = 0;
-        var redacted = false;
-        while (read < value.len) {
-            if (self.knownCredentialEndAtCodepoint(value, read)) |redaction_end| {
-                const marker_len = @min(redaction_end - read, 3);
-                @memset(output[write..][0..marker_len], '*');
-                write += marker_len;
-                read = redaction_end;
-                redacted = true;
-                continue;
-            }
-            const codepoint_len = credential_match.codepointLen(value, read);
-            @memcpy(output[write..][0..codepoint_len], value[read..][0..codepoint_len]);
-            write += codepoint_len;
-            read += codepoint_len;
-        }
-        return .{ .len = write, .redacted = redacted };
-    }
-
-    fn filePreviewCredentialSafeCutoff(
-        self: *const Runtime,
-        value: []const u8,
-        truncated: bool,
-    ) usize {
-        if (!truncated or value.len == 0) return value.len;
-        var index = value.len - @min(
-            value.len,
-            models_contract.Limits.credential_bytes - 1,
-        );
-        while (index < value.len and value[index] & 0xc0 == 0x80) index += 1;
-        while (index < value.len) {
-            if (self.knownCredentialMayContinueAtCodepoint(value, index))
-                return index;
-            index += credential_match.codepointLen(value, index);
-        }
-        return value.len;
-    }
-
-    fn knownCredentialMayContinueAtCodepoint(
-        self: *const Runtime,
-        value: []const u8,
-        codepoint_start: usize,
-    ) bool {
-        const codepoint_len = credential_match.codepointLen(value, codepoint_start);
-        for (0..codepoint_len) |offset| {
-            if (self.ownerCredentialQuery(.{ .value = value[codepoint_start + offset ..], .kind = .continuation }).matched != 0) return true;
-            if (self.task_runtime.executionCredentialMayContinue(
-                value[codepoint_start + offset ..],
-            )) return true;
-        }
-        return false;
     }
 
     pub fn setScheduleBackgroundAvailableNoFail(
@@ -3530,7 +2683,7 @@ pub const Runtime = struct {
 
     /// A credential Product Control acquires outside the Task protocol:
     /// both halves at once, then a Schedule change is published.
-    fn prepareTaskCredential(self: *Runtime, credential: []const u8) Error!void {
+    pub fn prepareTaskCredential(self: *Runtime, credential: []const u8) Error!void {
         defer self.publishScheduleChangesNoFail();
         try self.registerTaskCredential(credential);
         _ = self.finishLearningCredentials(&.{credential});
@@ -3561,19 +2714,13 @@ pub const Runtime = struct {
         while (self.task_runtime.nextActiveOperation(&cursor)) |active| {
             const task_id = active.task_id;
             const facts = self.task_runtime.modelFacts(task_id) orelse continue;
-            if (!runsOnMetask(facts)) continue;
+            if (!facts.runs_on_metask) continue;
             switch (active.operation) {
                 .run => |run_id| self.stopRun(task_id, run_id, .account_logout) catch {},
                 .compact => |operation_id| self.stopCompact(task_id, operation_id, .account_logout) catch {},
                 .none, .restore => {},
             }
         }
-    }
-
-    /// What the Task is running on now. A model chosen for its next turn
-    /// does not move the Run or the compaction underway.
-    fn runsOnMetask(facts: task_runtime.Runtime.ModelFacts) bool {
-        return if (facts.installed) |installed| installed.is_metask else false;
     }
 
     pub fn runningTaskCount(self: *const Runtime) usize {
@@ -3591,7 +2738,7 @@ pub const Runtime = struct {
         var cursor: task_runtime.Runtime.OperationCursor = .{};
         while (self.task_runtime.nextActiveOperation(&cursor)) |active| {
             const facts = self.task_runtime.modelFacts(active.task_id) orelse continue;
-            if (!runsOnMetask(facts)) continue;
+            if (!facts.runs_on_metask) continue;
             switch (active.operation) {
                 .run, .compact => count += 1,
                 .none, .restore => {},
@@ -3602,7 +2749,7 @@ pub const Runtime = struct {
 
     /// Models or Account facts changed. Schedule rearms on them and judges
     /// nothing: no observation stops or records a definition.
-    fn publishAdmissionChangesNoFail(self: *Runtime) void {
+    pub fn publishAdmissionChangesNoFail(self: *Runtime) void {
         const authority = self.scheduleAuthority();
         self.publishAdmission(&authority);
     }
@@ -3640,10 +2787,9 @@ pub const Runtime = struct {
     }
 
     fn newTaskMetask(self: *Runtime, use: ?account_contract.Authorization.Use) execution_state.MetaskAdmission {
-        return switch (use orelse return .none) {
-            .ready => .none,
-            .wait => if (self.account_projection.view().cannot_reach) .@"unreachable" else .recovering,
-            .stop => .none,
+        return switch (self.metaskGate(use) orelse return .none) {
+            .account_wait => if (self.account_projection.view().cannot_reach) .@"unreachable" else .recovering,
+            .ready, .stop, .catalog_loading, .catalog_failed, .absent => .none,
         };
     }
 
@@ -3710,12 +2856,13 @@ pub const Runtime = struct {
         if (command == .test_model)
             return .rejected(.test_unavailable);
         const result = self.custom_providers.submitCommand(command);
-        if (result.accepted) switch (command) {
-            // Only these can change a source's identity.
-            .update => |value| self.finishModelsCommandNoFail(value.selection.source_id),
-            .remove => |value| self.finishModelsCommandNoFail(value.source_id),
-            else => self.finishModelsCommitNoFail(),
-        };
+        // Models says which source's identity the command may have changed.
+        if (result.accepted) {
+            if (result.authority_changed) |source_id|
+                self.finishModelsCommandNoFail(source_id)
+            else
+                self.finishModelsCommitNoFail();
+        }
         return result;
     }
 
@@ -3729,8 +2876,10 @@ pub const Runtime = struct {
         var candidate = self.custom_providers.resolveProbeCandidate(command) catch
             return .{ .rejected = .test_unavailable };
         defer candidate.deinit();
-        var execution = candidate.intoConfig(execution_generation) catch
+        var execution = candidate.intoConfig(execution_generation) catch |err| {
+            self.custom_providers.recordTestStartRefused(err);
             return .{ .rejected = .test_unavailable };
+        };
         const result = self.custom_providers.submitCommand(.{
             .test_model = command,
         });
@@ -3745,9 +2894,9 @@ pub const Runtime = struct {
     pub fn completeCustomModelTest(
         self: *Runtime,
         command: models_contract.CustomModelTestCommand,
-        succeeded: bool,
+        outcome: models_contract.CustomModelTestResult,
     ) models_contract.CommandResult {
-        const result = self.custom_providers.completeTest(command, succeeded);
+        const result = self.custom_providers.completeTest(command, outcome);
         if (result.accepted) {
             self.finishModelsCommitNoFail();
         }
@@ -3922,7 +3071,7 @@ pub const Runtime = struct {
                     restored.catalog_generation,
                 ) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    else => error.InvalidAutomationExecution,
+                    error.InvalidProvider, error.CredentialStoreUnavailable, error.ProtocolChanged => error.InvalidAutomationExecution,
                 };
                 if (candidate) |existing| {
                     var owned = existing;
@@ -3964,7 +3113,7 @@ pub const Runtime = struct {
         // network probe during Application bootstrap. Releasing this owned
         // config before completion preserves the normal probe ownership shape.
         probe.deinit();
-        if (!self.completeCustomModelTest(probe_command, true).accepted)
+        if (!self.completeCustomModelTest(probe_command, .connected).accepted)
             return error.InvalidAutomationExecution;
 
         view = self.modelsView();
@@ -4064,7 +3213,7 @@ pub const Runtime = struct {
     }
 
     fn workspaceSkillCatalogAuthorized(workspace: product_workspace.Facts) bool {
-        return workspace.kind == .manual and workspace.visible and workspace.authorization == .available;
+        return workspace.directoryManageable();
     }
 
     fn skillBudgetAvailable(context: *anyopaque, reclaimable: usize) usize {
@@ -4090,7 +3239,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn syncSkillCatalogsNoFail(self: *Runtime) bool {
+    pub fn syncSkillCatalogsNoFail(self: *Runtime) bool {
         if (self.skill_readers[@intFromEnum(SkillReader.composer)]) |reader| {
             if (self.skillScopeReadable(.composer, reader.scope))
                 self.skill.requestObservedReconciliation(reader.scope);
@@ -4102,55 +3251,23 @@ pub const Runtime = struct {
         );
     }
 
-    /// Runs only after Task/Session publication; prepared Schedule workspaces
-    /// never acquire a catalog or a job and keep required durable admission.
-    fn syncInitialAutomaticCatalogsNoFail(self: *Runtime) bool {
-        if (self.shutting_down) return false;
-        var changed = false;
-        for (0..self.workspace.slotCount()) |index| {
-            const workspace = self.workspace.factsAt(index) orelse continue;
-            if (workspace.kind != .automatic or workspace.automatic_task_id == 0) continue;
-            const task_id = workspace.automatic_task_id;
-            const projection = self.task_runtime.catalogProjection(task_id) orelse continue;
-            if (self.task_runtime.initialCatalogNeeded(task_id)) {
-                self.task_runtime.markInitialCatalog(task_id, true);
-                changed = true;
-                if (self.canonical_user_home == null or workspace.authorization != .available) {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                }
-                self.skill.setWorkspaceCatalogAuthorized(workspace.id, workspace.epoch, true, self.skillProjectionBudget()) catch {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                };
-                self.skill.ensureWorkspaceCatalog(workspace.id, workspace.epoch, self.skillProjectionBudget()) catch {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    continue;
-                };
-            } else if (projection.availability != .loading) continue;
-            const authority = self.skill.workspaceCatalogAuthority(workspace.id, workspace.epoch) catch {
-                self.task_runtime.markInitialCatalog(task_id, false);
-                changed = true;
-                continue;
-            };
-            switch (authority) {
-                .loading => {},
-                .ready, .degraded => {
-                    const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse continue;
-                    // The public refresh transaction consumes the same binding
-                    // identity, but sync must not recursively invoke lifecycle.
-                    self.installTaskCatalog(task_id, binding_epoch) catch {
-                        self.task_runtime.markInitialCatalog(task_id, false);
-                    };
-                    changed = true;
-                },
-                .uninitialized, .unavailable => {
-                    self.task_runtime.markInitialCatalog(task_id, false);
-                    changed = true;
-                },
-            }
-        }
-        return changed;
+    /// An Automatic Workspace's Skill catalog may be queried while the
+    /// Workspace is available and its Task is not being deleted: a fact of
+    /// the Workspace's and its Task's lifecycle, set in this one place.
+    pub fn syncAutomaticCatalogAuthorization(self: *Runtime, workspace: product_workspace.Facts) Error!void {
+        if (workspace.kind != .automatic) return;
+        const authorized = workspace.authorization == .available and workspace.automatic_task_id != 0 and
+            self.task_runtime.taskDeletionState(workspace.automatic_task_id) == .idle;
+        try self.skill.setWorkspaceCatalogAuthorized(workspace.id, workspace.epoch, authorized, self.skillProjectionBudget());
+    }
+
+    /// An Automatic Task's first catalog begins (S12): Skill may query its
+    /// Workspace, and starts the catalog.
+    pub fn beginAutomaticCatalog(self: *Runtime, scope: product_task.protocol.CatalogScope) Error!void {
+        const workspace = self.workspace.facts(scope.workspace_id) orelse return error.UnknownWorkspace;
+        if (workspace.epoch != scope.workspace_epoch) return error.WorkspaceEpochMismatch;
+        try self.syncAutomaticCatalogAuthorization(workspace);
+        try self.skill.ensureWorkspaceCatalog(scope.workspace_id, scope.workspace_epoch, self.skillProjectionBudget());
     }
 
     pub fn workspaceCatalog(
@@ -4165,7 +3282,7 @@ pub const Runtime = struct {
     pub const SkillReader = enum { composer, management };
     pub const SkillReadScope = skill_runtime.ManagementScope;
 
-    fn releaseUnusedSkillScope(self: *Runtime, scope: SkillReadScope) void {
+    pub fn releaseUnusedSkillScope(self: *Runtime, scope: SkillReadScope) void {
         for (self.skill_readers) |reader| if (reader) |active| {
             if (active.scope.eql(scope)) return;
         };
@@ -4210,8 +3327,7 @@ pub const Runtime = struct {
     /// Materialize query authority only after the reader's scope was checked.
     fn bindReadableSkillWorkspace(self: *Runtime, facts: product_workspace.Facts) Error!void {
         try self.bindSkillWorkspace(facts.id);
-        if (facts.kind == .automatic)
-            try self.skill.setWorkspaceCatalogAuthorized(facts.id, facts.epoch, true, self.skillProjectionBudget());
+        try self.syncAutomaticCatalogAuthorization(facts);
     }
 
     /// One replaceable subscription per visible surface of the live connection.
@@ -4328,8 +3444,7 @@ pub const Runtime = struct {
             .project => |project| {
                 const workspace = self.workspace.facts(project.workspace_id) orelse
                     return error.UnknownWorkspace;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 if (project.expected_workspace_epoch == 0 or
                     project.expected_workspace_epoch != workspace.epoch)
@@ -4450,11 +3565,7 @@ pub const Runtime = struct {
         };
         var granted_skill_ids: std.ArrayList([]const u8) = .empty;
         errdefer granted_skill_ids.deinit(self.allocator);
-        for (authority.snapshot.skills) |skill|
-            if (skill.enabled) try granted_skill_ids.append(
-                self.allocator,
-                skill.skill_id,
-            );
+        try catalog_snapshot.grantsFor(authority.snapshot, self.allocator, &granted_skill_ids);
         return .{
             .snapshot = authority.snapshot,
             .lease = authority.lease,
@@ -4545,7 +3656,7 @@ pub const Runtime = struct {
         self.markTaskMcpRunStarting(task_id);
     }
 
-    fn syncMcpTaskRunsNoFail(self: *Runtime) bool {
+    pub fn syncMcpTaskRunsNoFail(self: *Runtime) bool {
         const mcp = if (self.mcp) |*value| value else return false;
         return mcp.syncTaskRuns(.{ .context = self, .running_fn = taskRunInProgress });
     }
@@ -4562,18 +3673,18 @@ pub const Runtime = struct {
     /// A working directory on an unreachable network share therefore holds
     /// this call until the file system answers; see
     /// `product-architecture.md` 2.9.
-    fn prepareRunInstructions(
+    pub fn prepareRunInstructions(
         self: *Runtime,
         task_id: u64,
         workspace: product_workspace.TaskAuthority,
         /// A scheduled occurrence's Run, which nobody may be watching.
         unattended: bool,
     ) std.mem.Allocator.Error!product_instructions.Preparation {
-        const project_root: ?[]const u8 = if (workspace.kind == .manual and workspace.trust == .explicitly_trusted)
-            workspace.canonical_root
-        else
-            null;
-        var paths = try product_instructions.resolvePaths(self.allocator, self.canonical_user_home, project_root);
+        var paths = try product_instructions.resolveTaskPaths(self.allocator, self.canonical_user_home, .{
+            .root = workspace.canonical_root,
+            .manual = workspace.kind == .manual,
+            .explicitly_trusted = workspace.trust == .explicitly_trusted,
+        });
         defer paths.deinit(self.allocator);
         const installed = if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
         return product_instructions.prepare(self.io, self.allocator, paths, installed, unattended);
@@ -4598,6 +3709,9 @@ pub const Runtime = struct {
         paths.global = null;
         errdefer self.allocator.free(path);
         const loaded = try instructions_file.load(self.io, self.allocator, path, self.instructionCredentialCheck());
+        // Only a read the system failed; the other reasons say themselves why
+        // the editor shows no text.
+        if (loaded.failure) |failure| self.recordInstructionsFailure(.read, failure.stage, failure.err, path);
         return .{ .path = path, .loaded = loaded };
     }
 
@@ -4611,8 +3725,59 @@ pub const Runtime = struct {
         var paths = try product_instructions.resolvePaths(self.allocator, self.canonical_user_home, null);
         defer paths.deinit(self.allocator);
         const path = paths.global orelse return null;
-        return try instructions_file.save(self.io, self.allocator, path, expected, text, self.instructionCredentialCheck());
+        const outcome = try instructions_file.save(self.io, self.allocator, path, expected, text, self.instructionCredentialCheck());
+        switch (outcome) {
+            .write_failed => |failure| self.recordInstructionsFailure(.save, failure.stage, failure.err, path),
+            // The editor's own answers: a newer file, text too long or not
+            // text, or text holding a credential.
+            .saved, .conflict, .too_large, .invalid_text, .contains_credential => {},
+        }
+        return outcome;
     }
+
+    /// The one record a read or save of the global instructions file leaves
+    /// when the system failed it. The path appears only as traits.
+    fn recordInstructionsFailure(self: *const Runtime, operation: enum { read, save }, stage: anytype, err: anyerror, path: []const u8) void {
+        const sink = self.log_sink orelse return;
+        sink.record(.@"error", .@"instructions.operation_failed", .{
+            .operation = operation,
+            .stage = stage,
+            .@"error" = err,
+            .origin = switch (err) {
+                // The user's own link names a file that is not there.
+                error.DanglingLink => product_log.Origin.user,
+                error.NoParentDirectory, error.OutOfMemory => .internal,
+                else => product_log.storageFailureOrigin(err),
+            },
+            .path = product_log.PathFeatures.init(path, .external, path.len >= std.Io.Dir.max_path_bytes),
+        });
+    }
+
+    /// The Automatic Workspace root became unavailable at start, before anyone
+    /// asked: Settings shows it as unavailable, and this is the record of why.
+    /// New Tasks still run in the Workspaces the user picks.
+    fn recordAutomaticRootFailure(self: *Runtime) void {
+        const failure = self.workspace.takeRootFailure() orelse return;
+        const sink = self.log_sink orelse return;
+        const root = self.workspace.automaticRootView(false).canonical_root;
+        sink.record(.warn, .@"workspace.operation_failed", .{
+            .operation = switch (failure.stage) {
+                .open => WorkspaceOperation.open_automatic_root,
+                .validate => .validate_automatic_root,
+            },
+            .@"error" = failure.err,
+            .origin = switch (failure.err) {
+                // The chosen root is not a directory MetaWork may use, or it
+                // holds or sits inside a Workspace the user added.
+                error.InvalidWorkspace, error.InvalidAutomaticRoot => product_log.Origin.user,
+                error.OutOfMemory => .internal,
+                else => product_log.storageFailureOrigin(failure.err),
+            },
+            .path = if (root) |path| product_log.PathFeatures.init(path, .external, path.len >= std.Io.Dir.max_path_bytes) else null,
+        });
+    }
+
+    const WorkspaceOperation = enum { open_automatic_root, validate_automatic_root };
 
     fn instructionCredentialCheck(self: *Runtime) instructions_file.CredentialCheck {
         return .{ .context = self, .contains_fn = containsKnownCredentialText };
@@ -4633,7 +3798,7 @@ pub const Runtime = struct {
     pub fn workspaceDirectoryForOpen(self: *const Runtime, workspace_id: u64, expected_epoch: u64) Error![]const u8 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace = self.workspace.facts(workspace_id) orelse return error.UnknownWorkspace;
-        if (workspace.kind != .manual or !workspace.visible or workspace.authorization != .available or workspace.projection_redacted)
+        if (!workspace.directoryManageable() or workspace.projection_redacted)
             return error.WorkspaceUnavailable;
         if (workspace.epoch != expected_epoch) return error.WorkspaceEpochMismatch;
         return workspace.canonical_root;
@@ -4735,10 +3900,7 @@ pub const Runtime = struct {
         self.updateBoundSkillWorkspace(workspace);
         self.bumpRevision();
         defer self.reapTaskInputResources();
-        if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, .{
-            .context = self,
-            .release_fn = releaseTaskRuntimeSession,
-        })) {
+        if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, self.taskRuntimeOperationEffects())) {
             self.workspace.failRemovalStart(workspace_id);
             const restored = self.workspace.facts(workspace_id) orelse unreachable;
             self.updateBoundSkillWorkspace(restored);
@@ -4752,7 +3914,35 @@ pub const Runtime = struct {
         }
     }
 
+    /// Records once a Task command refused because it failed. A refusal
+    /// that answers the request is not one, and an error with no reason is
+    /// the Bridge's to fail the command with and record.
+    fn recordCommandRejected(self: *const Runtime, command: task_rejection.Command, err: anyerror, task_id: u64) void {
+        if (!(task_rejection.failure(command, err) orelse return)) return;
+        const sink = self.log_sink orelse return;
+        switch (command) {
+            .run => writeCommandRejected(sink, command, task_rejection.runReason(err).?, err, task_id),
+            .set_approval_mode => writeCommandRejected(sink, command, task_rejection.approvalModeReason(err).?, err, task_id),
+            .select_model => writeCommandRejected(sink, command, task_rejection.modelSelectionReason(err).?, err, task_id),
+            .compact => writeCommandRejected(sink, command, task_rejection.compactReason(err).?, err, task_id),
+            .restore => writeCommandRejected(sink, command, task_rejection.restoreReason(err).?, err, task_id),
+        }
+    }
+
+    fn writeCommandRejected(sink: product_log.Sink, command: task_rejection.Command, reason: anytype, err: anyerror, task_id: u64) void {
+        sink.record(.@"error", .@"task.command_rejected", .{
+            .command = command,
+            .reason = reason,
+            .@"error" = err,
+            .origin = task_rejection.failureOrigin(err),
+            .task_id = task_id,
+        });
+    }
+
     fn recordCreateRejected(self: *Runtime, err: Error, entry: enum { ordinary, handoff }, kind: std.meta.Tag(TaskWorkspaceRequest), selection: NewTaskModelSelectionInput) void {
+        // An error with no reason fails the command, and the Bridge records
+        // it; a busy handoff is answered as history_unavailable.
+        if (task_rejection.createReason(err) == null and !(err == error.TaskBusy and entry == .handoff)) return;
         const sink = self.log_sink orelse return;
         const anticipated: ?product_log.Origin = switch (err) {
             error.TaskBusy => if (entry == .handoff) .internal else null,
@@ -4834,12 +4024,7 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        const remembered_mode: ?ApprovalMode = switch (permission) {
-            .interactive => |mode| mode orelse self.default_approval_mode,
-            .noninteractive => null,
-        };
-        const previous_default_mode = self.default_approval_mode;
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
         errdefer prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
@@ -4850,8 +4035,6 @@ pub const Runtime = struct {
             .workspace => workspace_id,
         };
         _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
-        if (remembered_mode) |mode| self.default_approval_mode = mode;
-        errdefer self.default_approval_mode = previous_default_mode;
         try self.history_writer.commitBestEffort();
         const task_id = prepared.complete(self);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
@@ -4904,8 +4087,7 @@ pub const Runtime = struct {
         try self.task_runtime.appendTaskIds(allocator, &tasks);
         var workspaces: std.ArrayList(u64) = .empty;
         errdefer workspaces.deinit(allocator);
-        var index: usize = 0;
-        while (index < self.workspace.records.len) : (index += 1)
+        for (0..self.workspace.slotCount()) |index|
             if (self.workspace.factsAt(index)) |facts| try workspaces.append(allocator, facts.id);
         std.mem.sort(u64, tasks.items, {}, std.sort.asc(u64));
         std.mem.sort(u64, workspaces.items, {}, std.sort.asc(u64));
@@ -4920,13 +4102,12 @@ pub const Runtime = struct {
     }
 
     fn checkHandoffAccount(self: *Runtime, binding: u64, account: []const u8) Error!void {
-        if (!self.inbox.accepts(binding) or self.inbox.state() == .reauthorize or self.inbox.account_scope == null or
-            !std.mem.eql(u8, &self.inbox.account_scope.?, account)) return error.HandoffConflict;
+        if (!self.inbox.handoffAccount(binding, account)) return error.HandoffConflict;
     }
 
     fn checkHandoffSource(self: *Runtime, source: HandoffSource) Error!void {
         try self.checkHandoffAccount(source.binding, source.account);
-        const detail = self.inbox.verified_task orelse return error.HandoffConflict;
+        const detail = self.inbox.verifiedTask() orelse return error.HandoffConflict;
         if (!detail.requested.eql(source.referenced) or !detail.canonical.eql(source.canonical) or
             self.containsKnownCredential(source.referenced) or self.containsKnownCredential(source.canonical)) return error.HandoffConflict;
     }
@@ -4966,7 +4147,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false, .handoff);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -4990,7 +4171,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn prepareTaskInWorkspaceInternal(
+    pub fn prepareTaskInWorkspaceInternal(
         self: *Runtime,
         workspace_id: u64,
         expected_workspace_epoch: u64,
@@ -4999,6 +4180,7 @@ pub const Runtime = struct {
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
+        entry: task_runtime.CreateEntry,
     ) Error!PreparedTaskCreate {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -5014,19 +4196,26 @@ pub const Runtime = struct {
         };
         var catalog_lease: ?*lifecycle.CatalogLease = null;
         const authority = if (self.skill.hasWorkspace(workspace_view.id)) try self.skill.workspaceCatalogAuthority(workspace_view.id, workspace_view.epoch) else .uninitialized;
+        const current: ?*const CatalogSnapshot = switch (authority) {
+            .ready, .degraded => |binding| binding.snapshot,
+            .loading, .uninitialized, .unavailable => null,
+        };
+        try catalog_snapshot.expectCatalog(
+            switch (authority) {
+                .ready => .ready,
+                .degraded => .degraded,
+                .loading => .loading,
+                .uninitialized => .uninitialized,
+                .unavailable => .unavailable,
+            },
+            if (current) |snapshot| snapshot.revision else "",
+            if (current) |snapshot| snapshot.selection_revision else null,
+            expected_skill_catalog_revision,
+            expected_skill_selection_revision,
+        );
         switch (authority) {
             .ready, .degraded => |binding| {
-                const current = binding.snapshot;
-                if (expected_skill_catalog_revision) |expected|
-                    if (!std.mem.eql(u8, expected, current.revision))
-                        return error.StaleCatalog;
-                if ((expected_skill_catalog_revision == null) !=
-                    (expected_skill_selection_revision == null))
-                    return error.StaleCatalog;
-                if (expected_skill_selection_revision) |expected|
-                    if (expected != current.selection_revision)
-                        return error.StaleCatalog;
-                pinned_catalog = try current.clone(
+                pinned_catalog = try binding.snapshot.clone(
                     self.allocator,
                     catalogSnapshotLimits(self.limits),
                     self.historyByteLimit() - self.projection_bytes,
@@ -5034,25 +4223,12 @@ pub const Runtime = struct {
                 self.projection_bytes += pinned_catalog.?.projected_bytes;
                 catalog_lease = binding.lease;
             },
-            .loading => if (expected_skill_catalog_revision != null)
-                return error.CatalogLoading,
-            .uninitialized, .unavailable => if (expected_skill_catalog_revision != null)
-                return error.CatalogUnavailable,
+            .loading, .uninitialized, .unavailable => {},
         }
-        if (expected_skill_catalog_revision == null and
-            expected_skill_selection_revision != null)
-            return error.StaleCatalog;
         var granted_skill_ids: std.ArrayList([]const u8) = .empty;
         defer granted_skill_ids.deinit(self.allocator);
-        if (pinned_catalog) |*snapshot| for (snapshot.skills) |skill|
-            if (skill.enabled) try granted_skill_ids.append(
-                self.allocator,
-                skill.skill_id,
-            );
-        var source = (self.custom_providers.resolveModel(model_selection.target, model_selection.expected_source_generation, model_selection.expected_catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        if (pinned_catalog) |*snapshot| try catalog_snapshot.grantsFor(snapshot, self.allocator, &granted_skill_ids);
+        var source = (try resolveError(self.custom_providers.resolveModel(model_selection.target, model_selection.expected_source_generation, model_selection.expected_catalog_generation))) orelse return error.ExecutionUnavailable;
         defer source.deinit();
         const credential_generation = source.input().credential_generation;
         const generation = self.nextExecutionGeneration(self.executionGeneration()) catch return error.ExecutionUnavailable;
@@ -5060,14 +4236,6 @@ pub const Runtime = struct {
         defer execution.deinit();
         const execution_input = execution.input();
         try self.prepareTaskCredential(execution_input.projectedKey());
-        const permission_profile: PermissionProfile = switch (permission) {
-            .interactive => |mode| (mode orelse self.default_approval_mode).profile(),
-            .noninteractive => |mode| mode.profile(),
-        };
-        const permission_interaction: PermissionInteraction = switch (permission) {
-            .interactive => .interactive,
-            .noninteractive => .noninteractive,
-        };
         var order_preparation = if (workspace_view.kind == .manual)
             try self.workspace.prepareOrder(workspace_view.id)
         else
@@ -5079,9 +4247,8 @@ pub const Runtime = struct {
             .preparation = &order_preparation,
         };
         const mcp_admission = try self.taskMcpTarget();
-        var mcp_authority = taskMcpAuthorityFor(mcp_admission);
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
-        var task_input: task_runtime.CreateTaskInput = .{
+        const task_input: task_runtime.CreateTaskInput = .{
             .agent_runtime = self.agent_runtime.*,
             .durable_budget = durable_budget,
             .execution = execution_input,
@@ -5090,12 +4257,8 @@ pub const Runtime = struct {
             .model_ref = model_selection.target,
             .source_generation = model_selection.expected_source_generation,
             .credential_generation = credential_generation,
-            .permission_profile = permission_profile,
-            .permission_review_delegated = switch (permission) {
-                .interactive => |mode| (mode orelse self.default_approval_mode) == .auto_review,
-                .noninteractive => |mode| mode == .auto_review,
-            },
-            .permission_interaction = permission_interaction,
+            .approval = permission,
+            .entry = entry,
             .workspace_id = workspace_id,
             .workspace_epoch = workspace_view.epoch,
             .workspace_root = workspace_view.canonical_root,
@@ -5107,8 +4270,12 @@ pub const Runtime = struct {
             .skill_catalog = catalog_lease,
             .granted_skill_ids = granted_skill_ids.items,
             .mcp_selection = mcp_admission.selection,
-            .mcp_authority = mcp_authority,
+            .mcp_authority = taskMcpAuthorityFor(mcp_admission),
             .mcp_digest = mcp_admission.digest,
+            .empty_mcp_digest = mcp_runtime.emptyMembershipDigest(),
+            .idle_release_open = self.history_writer.gate(.checkpoint_detach) == .open and self.checkpoint_store != null and
+                self.checkpoint_store_health.load(.acquire) == .ready,
+            .close_notifier = self.taskRuntimeOperationEffects().worker.notifier,
             .pinned_catalog = &pinned_catalog,
             .max_workspace_bytes = self.limits.max_workspace_bytes,
             .max_title_bytes = self.limits.max_task_title_bytes,
@@ -5129,26 +4296,16 @@ pub const Runtime = struct {
         const task_id = self.task_runtime.next_task_id;
         if (self.mcp) |*mcp| try mcp.retainTaskReference(task_id, task_input.mcp_selection);
         errdefer if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
-        const prepared = self.task_runtime.openTask(task_input) catch |err| switch (err) {
-            error.SessionCapacity => return self.sessionPressureError(null),
-            error.McpNotRefreshed, error.InvalidMcpSelection, error.StaleMcpSelection => retry: {
-                // Only an MCP-bearing candidate may lose its optional
-                // authority. A malformed null create is not recoverable here.
-                if (task_input.mcp_selection == null) return err;
-                self.recoverExpiredMcpCatalogNoFail();
-                if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
-                mcp_authority = .unavailable;
-                task_input.mcp_selection = null;
-                task_input.mcp_authority = mcp_authority;
-                task_input.mcp_digest = mcp_runtime.emptyMembershipDigest();
-                break :retry self.task_runtime.openTask(task_input) catch |retry_err| switch (retry_err) {
-                    error.SessionCapacity => return self.sessionPressureError(null),
-                    else => return retry_err,
-                };
-            },
-            else => return err,
-        };
-        return .{ .task = prepared, .order = order_preparation };
+        // Task decides what the create admits; Control executes what it
+        // reports, whether the create succeeded or not.
+        var report: task_runtime.CreateReport = .{};
+        const opened = self.task_runtime.openTask(task_input, &report);
+        if (report.mcp_dropped) {
+            self.recoverExpiredMcpCatalogNoFail();
+            if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
+        }
+        if (report.session_release_started) self.bumpRevision();
+        return .{ .task = try opened, .order = order_preparation };
     }
 
     fn createAutomaticTask(
@@ -5163,15 +4320,9 @@ pub const Runtime = struct {
         try self.validateNewTaskModelAdmission(model_selection);
         if ((expected_skill_catalog_revision == null) != (expected_skill_selection_revision == null))
             return error.StaleCatalog;
-        const personal_revision = if (expected_skill_catalog_revision) |expected| blk: {
+        const personal_revision = if (expected_skill_catalog_revision != null) blk: {
             const personal = self.skill.personalCatalogProjection();
-            switch (personal.availability) {
-                .ready, .degraded => {},
-                .loading => return error.CatalogLoading,
-                .uninitialized, .unavailable => return error.CatalogUnavailable,
-            }
-            if (!std.mem.eql(u8, personal.revision, expected) or personal.selection_revision != expected_skill_selection_revision)
-                return error.StaleCatalog;
+            try catalog_snapshot.expectCatalog(personal.availability, personal.revision, personal.selection_revision, expected_skill_catalog_revision, expected_skill_selection_revision);
             break :blk try self.allocator.dupe(u8, personal.revision);
         } else null;
         errdefer if (personal_revision) |revision| self.allocator.free(revision);
@@ -5186,99 +4337,14 @@ pub const Runtime = struct {
             self.task_runtime.installInitialPersonalCatalog(task_id, revision, expected_skill_selection_revision.?);
         self.workspace.setAutomaticOwner(workspace.id, task_id);
         automatic.complete(self);
-        _ = self.syncInitialAutomaticCatalogsNoFail();
+        _ = task_driver.driveInitialCatalogs(self);
         return task_id;
     }
 
-    fn prepareScheduledAdmission(
-        self: *Runtime,
-        input: product_schedule.TaskLaunch,
-    ) Error!PreparedScheduledAdmission {
-        if (!self.task_runtime.hasCapacity()) return error.TaskCapacity;
-        if (!self.workspace.automaticCapacityAvailable())
-            return error.WorkspaceCapacity;
-        var automatic = try self.prepareAutomaticWorkspace();
-        var automatic_live = true;
-        errdefer if (automatic_live) automatic.rollback(self);
-        const workspace = automatic.facts(self);
-        // The catalog generation the due-time judgment admitted, under the
-        // Task's own admission.
-        const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-        var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true);
-        var task_live = true;
-        errdefer if (task_live) task.rollback(self);
-        self.workspace.setAutomaticOwner(workspace.id, task.id());
-        const binding_epoch = self.task_runtime.taskBindingEpoch(task.id()) orelse
-            unreachable;
-        var binding = try self.prepareTaskBinding(task.id());
-        defer binding.deinit();
-        var run_effects = self.taskRuntimeOperationEffects();
-        const image_workspace = try self.workspace.taskRunAuthority(workspace.id, workspace.epoch);
-        var image = self.prepareRunImage(image_workspace);
-        defer if (image) |*value| value.deinit();
-        var delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(image_workspace) else null;
-        defer if (delivery) |*value| value.deinit();
-        run_effects.image_execution = &image;
-        run_effects.file_delivery = &delivery;
-        run_effects.file_readers = self.taskFileReaders(image_workspace.canonical_root);
-        run_effects.model_target = binding.modelTarget();
-        run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
-        // A scheduled Task always runs in its own Automatic Workspace, so only
-        // the global file applies. The occurrence's Run is unattended.
-        var instructions = try self.prepareRunInstructions(task.id(), image_workspace, true);
-        defer instructions.deinit();
-        run_effects.instructions = &instructions;
-        var run = try self.task_runtime.startOccurrence(
-            task.id(),
-            binding_epoch,
-            input.title,
-            self.limits.max_task_title_bytes,
-            .{ .text = input.input },
-            switch (input.source) {
-                .manual => .user,
-                .timer => .timer,
-            },
-            .{
-                .context = self,
-                .manual = false,
-                .recent_order = 0,
-                .apply_fn = ignoreTaskWorkspaceOrder,
-                .rollback_fn = ignoreTaskWorkspaceOrder,
-            },
-            run_effects,
-        );
-        errdefer run.rollback();
-        task_live = false;
-        automatic_live = false;
-        return .{
-            .control = self,
-            .workspace = automatic,
-            .task = task,
-            .run = run,
-        };
-    }
-
-    fn releaseIdleTaskSession(self: *Runtime, except_task_id: ?u64) Error!bool {
-        if (self.history_writer.gate(.checkpoint_detach) != .open or self.checkpoint_store == null or
-            self.checkpoint_store_health.load(.acquire) != .ready) return false;
-        return self.task_runtime.releaseIdleSession(except_task_id, self.taskRuntimeOperationEffects().worker.notifier);
-    }
-
-    /// Only a Task still owning a live/closing Session can block capacity.
+    /// The Task whose failed Session close blocks capacity, for the Bridge
+    /// to name with `SessionReleaseFailed`.
     pub fn sessionReleaseFailureTaskId(self: *const Runtime) ?u64 {
         return self.task_runtime.sessionCloseBlockers().close_failed;
-    }
-
-    fn sessionPressureError(self: *Runtime, except_task_id: ?u64) Error {
-        const started = self.releaseIdleTaskSession(except_task_id) catch |err| return err;
-        if (started) {
-            self.bumpRevision();
-            return error.SessionReleasing;
-        }
-        const blockers = self.task_runtime.sessionCloseBlockers();
-        if (blockers.closing != null) return error.SessionReleasing;
-        if (blockers.close_failed != null) return error.SessionReleaseFailed;
-        return error.SessionCapacity;
     }
 
     /// The capability filters a restore takes from what its Session
@@ -5339,12 +4405,11 @@ pub const Runtime = struct {
         const target_current: ?bool = if (scope.target) |target| current: {
             const facts = self.task_runtime.modelFacts(task_id) orelse break :current false;
             const intent = facts.intent orelse break :current false;
-            // Metask use requires a current Account authorization; `exact`
-            // answers for the generations.
-            if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id))
+            // Metask use requires a current Account authorization; Models
+            // answers for the generations and the wire dialect.
+            if (facts.uses_metask)
                 self.validateTaskMetaskAuthorization(task_id) catch break :current false;
-            const found = self.custom_providers.exact(intent.target, target.source_generation, target.catalog_generation) orelse break :current false;
-            break :current found.target.protocol == target.protocol;
+            break :current self.custom_providers.exactRoute(intent, .{ .source_generation = target.source_generation, .protocol = target.protocol }, target.catalog_generation) != null;
         } else null;
         return .{
             .shutting_down = self.shutting_down,
@@ -5455,6 +4520,17 @@ pub const Runtime = struct {
         task_id: u64,
         expected_binding_epoch: u64,
     ) Error!u64 {
+        return self.restoreTaskConversationUnrecorded(task_id, expected_binding_epoch) catch |err| {
+            self.recordCommandRejected(.restore, err, task_id);
+            return err;
+        };
+    }
+
+    fn restoreTaskConversationUnrecorded(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+    ) Error!u64 {
         if (self.task_runtime.userRestoreBlocker(task_id, self.shutting_down)) |err| return err;
         self.syncLifecycle();
         return switch (task_driver.driveRestore(self, task_id, expected_binding_epoch, .user)) {
@@ -5466,6 +4542,13 @@ pub const Runtime = struct {
 
     // guard: reentry-root
     pub fn setApprovalMode(self: *Runtime, task_id: u64, target: product_task.ApprovalMode, expected_binding_epoch: u64, expected_revision: u64) Error!u64 {
+        return self.setApprovalModeUnrecorded(task_id, target, expected_binding_epoch, expected_revision) catch |err| {
+            self.recordCommandRejected(.set_approval_mode, err, task_id);
+            return err;
+        };
+    }
+
+    fn setApprovalModeUnrecorded(self: *Runtime, task_id: u64, target: product_task.ApprovalMode, expected_binding_epoch: u64, expected_revision: u64) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
@@ -5475,7 +4558,7 @@ pub const Runtime = struct {
         // could be accepted. Cancellation never waits for that independent job.
         self.syncPermissionReviews();
         self.bumpRevision();
-        _ = self.history_writer.syncApproval();
+        _ = task_driver.driveApproval(self);
         self.history_writer.flushProjection();
         return revision;
     }
@@ -5498,45 +4581,11 @@ pub const Runtime = struct {
         return .{ .context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
     }
 
-    /// Transitional (PR 3 removes it with the approval callbacks): an
-    /// approval change's restore goes through Task's one admission.
-    fn startApprovalRecovery(context: *anyopaque, task_id: u64, binding_epoch: u64, revision: u64) task_runtime.ApprovalRecoveryOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.approvalRecoveryOutcome(task_driver.admitApprovalRestore(self, task_id, binding_epoch, revision));
-    }
-
-    fn approvalMcpApplyPending(context: *anyopaque) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// MCP is applying its configuration, or the Agent holds restores back
+    /// for it: a fact for Task's approval changes.
+    pub fn mcpApplying(self: *Runtime) bool {
         if (self.mcp) |*mcp| if (mcp.configurationApplyInProgress()) return true;
         return self.agent_runtime.restoreAdmission(null) == .mcp_busy;
-    }
-
-    pub fn approvalEffects(self: *Runtime) task_runtime.Runtime.ApprovalEffects {
-        return .{
-            .context = self,
-            .executor = self.approvalExecutor(),
-            .notifier = self.approvalNotifier(),
-            .persistence = self.task_persistence,
-            .recovery = .{ .context = self, .start_fn = startApprovalRecovery, .mcp_apply_pending_fn = approvalMcpApplyPending },
-            .shutting_down = self.shutting_down,
-            .operation_fn = approvalOperationEffects,
-            .history_blocked_fn = history_writer.blockedFor,
-            .capture_history_fn = history_writer.captureFor,
-            .projection_finished_fn = history_writer.projectionFinishedFor,
-            .history_health_fn = history_writer.laneHealthFor,
-            .publish_fn = publishApprovalChange,
-            .retire_fn = retireRecoveryCheckpoint,
-        };
-    }
-
-    fn approvalOperationEffects(context: *anyopaque) task_runtime.OperationEffects {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.taskRuntimeOperationEffects();
-    }
-
-    fn publishApprovalChange(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.bumpRevision();
     }
 
     // guard: command
@@ -5550,7 +4599,9 @@ pub const Runtime = struct {
         self.syncLifecycle();
         const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse
             return error.UnknownTask;
-        return commandRunId(try task_driver.driveCommand(self, task_id, binding_epoch, &input));
+        const result = try task_driver.driveCommand(self, task_id, binding_epoch, &input);
+        self.syncAutomaticTitleJobs();
+        return commandRunId(result);
     }
 
     /// What an explicit Run command reports: the Run, or why there is none.
@@ -5689,6 +4740,92 @@ pub const Runtime = struct {
                 break :blk .{ .multimodal = .{ .text = media.text, .attachment_ids = ids[0..media.attachments.len], .skill = media.skill } };
             },
         };
+    }
+
+    pub const OfficeAction = enum { install, repair, cancel, decline, @"continue" };
+
+    /// The user's answer on a Task's Office card, for the component
+    /// revision the card showed. `text` comes only with `continue`: the
+    /// Renderer's sentence in the interface language, which the Task takes
+    /// as an ordinary input. False when nothing was accepted; the Renderer
+    /// then waits for the next snapshot. The request is the Task's and the
+    /// component decides its own actions; this hands over and runs what the
+    /// component starts (office_requests.zig).
+    // guard: reentry-root
+    pub fn answerOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, revision: u32, action: OfficeAction, text: ?[]const u8) Error!bool {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        if ((action == .@"continue") != (text != null)) return error.InvalidInput;
+        const mcp_refresh_needed = self.syncLifecycleFacts();
+        defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+        const facts = office_requests.facts(self);
+        const accepted = switch (action) {
+            .install, .repair, .cancel => self.officeComponentAction(task_id, run_id, revision, action),
+            .decline => decline: {
+                if (try self.task_runtime.answerOfficeRequest(task_id, run_id, .decline, facts, self.inputOperationEffects(task_id)) != .declined) break :decline false;
+                // The Run that asked may still be running: its next call
+                // learns the answer instead of asking again.
+                self.office_handoff.decline(self.io, .{ .task_id = task_id, .run_id = run_id });
+                break :decline true;
+            },
+            .@"continue" => self.continueOfficeRequest(task_id, run_id, text.?, facts),
+        };
+        if (accepted) self.bumpRevision();
+        return accepted;
+    }
+
+    /// The Task says whether its request still stands; the component
+    /// decides whether it takes the action on the revision the user saw.
+    /// Its command runs on Application's installer, so none starts without
+    /// one.
+    fn officeComponentAction(self: *Runtime, task_id: u64, run_id: u64, revision: u32, action: OfficeAction) bool {
+        const jobs = self.office_jobs orelse return false;
+        const component_action: office_component.Action = switch (action) {
+            .install => .install,
+            .repair => .repair,
+            .cancel => .cancel,
+            .decline, .@"continue" => unreachable,
+        };
+        if (!self.office_python.offers(component_action)) return false;
+        if (!self.task_runtime.officeRequestStands(task_id, run_id)) return false;
+        const now_ms: u64 = @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds()));
+        const reply = officeComponentRequest(self, now_ms, revision, component_action);
+        if (reply.command) |command| jobs.run_fn(jobs.context, command);
+        return reply.accepted;
+    }
+
+    /// The Task takes the sentence with the checks a sent message meets and
+    /// marks its request continued in the same step. The operation is named
+    /// after the Run, so a request's one continuation has one identity. A
+    /// refusal is logged as a refused message is, and the projection says
+    /// why before the user tries (`continueBlocker`).
+    fn continueOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, text: []const u8, facts: task_runtime.OfficeFacts) bool {
+        var operation: [48]u8 = undefined;
+        const operation_id = std.fmt.bufPrint(&operation, "office-continue-{d}", .{run_id}) catch unreachable;
+        self.reapTaskInputResources();
+        const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse {
+            self.task_runtime.noteInputRejected(task_id, .office_continue, error.UnknownTask);
+            return false;
+        };
+        const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
+        _ = self.workspace.taskRunAuthority(workspace_id, workspace_epoch) catch |err| {
+            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
+            return false;
+        };
+        var effects = self.inputOperationEffects(task_id);
+        effects.input_catalog = self.workspaceCatalog(workspace_id) catch |err| {
+            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
+            return false;
+        };
+        const answer: task_runtime.OfficeAnswer = .{ .@"continue" = .{ .operation_id = operation_id, .text = text } };
+        const result = self.task_runtime.answerOfficeRequest(task_id, run_id, answer, facts, effects) catch |err| {
+            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
+            return false;
+        };
+        // A refusal of the request itself the Task logged with its reason.
+        if (result != .continued) return false;
+        self.advanceTaskInputs();
+        self.history_writer.commitProjection();
+        return true;
     }
 
     /// Measure the same representation the next binding will send, including a
@@ -5858,6 +4995,17 @@ pub const Runtime = struct {
         task_id: u64,
         input: TaskModelSelectionInput,
     ) Error!u64 {
+        return self.selectTaskModelUnrecorded(task_id, input) catch |err| {
+            self.recordCommandRejected(.select_model, err, task_id);
+            return err;
+        };
+    }
+
+    fn selectTaskModelUnrecorded(
+        self: *Runtime,
+        task_id: u64,
+        input: TaskModelSelectionInput,
+    ) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         if (!input.target.valid() or input.expected_source_generation == 0 or
@@ -5878,19 +5026,21 @@ pub const Runtime = struct {
         const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target);
         var rollback = true;
         defer if (rollback) {
-            _ = self.task_runtime.settleModelIntent(false);
+            _ = self.task_runtime.settleModelIntent(.failed);
         };
         switch (gate) {
             .not_configured => {},
             .unavailable => return error.TaskPersistenceUnavailable,
-            .open => self.history_writer.commitModelIntent() catch |err| {
-                // An unknown outcome keeps the prepared intent for the readback.
-                if (err == error.TaskPersistenceOutcomeUnknown) rollback = false;
-                return err;
+            .open => if (try self.history_writer.commitModelIntent()) |token| {
+                // An unknown outcome keeps the prepared intent, with its
+                // token, for the readback.
+                rollback = false;
+                _ = self.task_runtime.settleModelIntent(.{ .unknown = token });
+                return error.TaskPersistenceOutcomeUnknown;
             },
             .busy, .outcome_unknown => unreachable,
         }
-        const settled_task_id = self.task_runtime.settleModelIntent(true).?;
+        const settled_task_id = self.task_runtime.settleModelIntent(.committed).?;
         std.debug.assert(settled_task_id == task_id);
         rollback = false;
         self.rememberTaskModelPreference(task_id);
@@ -5912,15 +5062,9 @@ pub const Runtime = struct {
     }
 
     /// The effort Models remembers for the model a Task's next Run uses.
-    fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
+    pub fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        const target = if (facts.intent) |intent|
-            intent.target
-        else if (facts.installed) |installed|
-            installed.target orelse return null
-        else
-            return null;
-        return self.custom_providers.reasoningEffortToApply(target);
+        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
     }
 
     pub fn rememberTaskModelPreference(self: *Runtime, task_id: u64) void {
@@ -5931,7 +5075,8 @@ pub const Runtime = struct {
     /// Close admission before any Application shutdown drain can reconcile.
     pub fn beginShutdown(self: *Runtime) void {
         if (self.mcp) |*runtime| runtime.closeInstallation(self.io);
-        self.updates.stop();
+        self.office_handoff.close(self.io);
+        self.scheduled_task_requests.close(self.io);
         self.inbox.stop();
         self.file_actions.stopAdmission();
         self.cancelSnapshot();
@@ -5943,6 +5088,18 @@ pub const Runtime = struct {
     // guard: command
     // guard: reentry-root
     pub fn runTaskAtBinding(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+        input: TaskRunInput,
+    ) Error!u64 {
+        return self.runTaskAtBindingUnrecorded(task_id, expected_binding_epoch, input) catch |err| {
+            self.recordCommandRejected(.run, err, task_id);
+            return err;
+        };
+    }
+
+    fn runTaskAtBindingUnrecorded(
         self: *Runtime,
         task_id: u64,
         expected_binding_epoch: u64,
@@ -5972,19 +5129,17 @@ pub const Runtime = struct {
             } },
             .multimodal => |multimodal| input: {
                 staged.external = multimodal.acceptance;
-                if (multimodal.attachment_ids.len == 0 or
-                    multimodal.attachment_ids.len > self.limits.max_attachments_per_draft)
+                // How many attachments a message may carry is Attachment's
+                // to check when it lends them (`EmptyBatch`, `TooManyFiles`);
+                // this bound only keeps the reference scan within its parts.
+                if (multimodal.attachment_ids.len > self.limits.max_attachments_per_draft)
                     return error.TooManyFiles;
                 var referenced = [_]bool{false} ** lifecycle.multimodal_input_limits.max_parts;
-                for (self.reference_inputs) |slot| if (slot) |entry| {
-                    const id = entry.attachment_id orelse continue;
-                    if (std.mem.indexOfScalar(u64, multimodal.attachment_ids, id)) |index| {
-                        if (entry.task_id != task_id or !entry.current(self)) return error.UnknownAttachment;
-                        if (entry.source == .workspace and !self.referencedFilePresent(entry.source.workspace.location))
-                            return error.UnknownAttachment;
-                        referenced[index] = true;
-                    }
-                };
+                for (multimodal.attachment_ids, 0..) |id, index| {
+                    const source = self.attachments.draftSource(id) orelse continue;
+                    if (!source.holds(.{ .sent = task_id })) return error.UnknownAttachment;
+                    referenced[index] = true;
+                }
                 staged.borrow = if (retrying)
                     try self.attachments.borrowRetry(multimodal.attachment_ids, &staged.parts, &staged.indices, task_id)
                 else
@@ -6042,6 +5197,17 @@ pub const Runtime = struct {
     }
 
     pub fn compactTaskAtBinding(
+        self: *Runtime,
+        task_id: u64,
+        expected_binding_epoch: u64,
+    ) Error!u64 {
+        return self.compactTaskAtBindingUnrecorded(task_id, expected_binding_epoch) catch |err| {
+            self.recordCommandRejected(.compact, err, task_id);
+            return err;
+        };
+    }
+
+    fn compactTaskAtBindingUnrecorded(
         self: *Runtime,
         task_id: u64,
         expected_binding_epoch: u64,
@@ -6228,8 +5394,7 @@ pub const Runtime = struct {
 
     fn validateProject(self: *const Runtime, project_id: ?u64) Error!void {
         const id = project_id orelse return;
-        const project = self.workspace.facts(id) orelse return error.ProjectUnavailable;
-        if (project.kind != .manual or !project.visible or !project.project_entry) return error.ProjectUnavailable;
+        if (!self.workspace.projectAvailable(id)) return error.ProjectUnavailable;
     }
 
     pub fn taskProjectId(self: *const Runtime, task_id: u64) Error!?u64 {
@@ -6363,18 +5528,22 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         const authority = self.scheduleAuthority();
-        return self.schedule.runNow(
+        self.schedule.runNow(
             id,
             expected_epoch,
             authority.binding(),
             self.scheduleRedaction(),
             self.scheduleTaskEffects(),
-        ) catch |err| switch (err) {
+        ) catch |err| return switch (err) {
             error.PreviousTaskActive, error.ScheduleAdmissionWaiting => error.TaskBusy,
-            error.ScheduledTaskBindingWaiting => error.ExecutionUnavailable,
-            error.ScheduledTaskBindingGone => error.ExecutionGenerationMismatch,
-            else => return @errorCast(err),
+            error.ScheduledTaskBindingWaiting, error.ScheduledTaskPreflightUnavailable => error.ExecutionUnavailable,
+            error.ScheduledTaskBindingGone, error.ScheduledTaskExecutionChanged => error.ExecutionGenerationMismatch,
+            else => |other| other,
         };
+        // Claimed and registered: launched now that Schedule's call has
+        // returned.
+        defer self.syncAutomaticTitleJobs();
+        return schedule_bridge.launchPendingOccurrence(self, &authority);
     }
 
     pub fn onScheduledTaskTimer(self: *Runtime) void {
@@ -6401,7 +5570,7 @@ pub const Runtime = struct {
     /// Schedule and handed to Task by value: an unattended wait ends then at
     /// the latest, which its card shows. Display only, so memory pressure
     /// leaves the cards with the two-hour limit alone.
-    fn collectPlanDues(self: *Runtime, binding: product_schedule.ExecutionBinding) []const task_runtime.PlanDue {
+    pub fn collectPlanDues(self: *Runtime, binding: product_schedule.ExecutionBinding) []const task_runtime.PlanDue {
         self.plan_dues.clearRetainingCapacity();
         const capacity = self.limits.max_scheduled_tasks;
         self.schedule_dues.ensureTotalCapacity(self.allocator, capacity) catch return &.{};
@@ -6411,7 +5580,7 @@ pub const Runtime = struct {
         return self.plan_dues.items;
     }
 
-    fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
+    pub fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
         const timer = self.unattended_wait_timer;
         if (!timer.enabled) return;
         const due = if (self.shutting_down) null else self.task_runtime.earliestUnattendedExpiry();
@@ -6463,22 +5632,17 @@ pub const Runtime = struct {
         };
         self.reapTaskInputResources();
         if (self.task_runtime.taskWorkspaceId(task_id)) |id| {
-            if (self.workspace.facts(id)) |workspace| {
-                if (workspace.kind == .automatic)
-                    self.skill.setWorkspaceCatalogAuthorized(id, workspace.epoch, false, self.skillProjectionBudget()) catch unreachable;
-            }
+            if (self.workspace.facts(id)) |workspace|
+                self.syncAutomaticCatalogAuthorization(workspace) catch unreachable;
         }
 
-        const deletion = self.task_runtime.syncDeletions(
-            self.checkpoint_store_health.load(.acquire) != .unavailable,
-            self.taskRuntimeDeletionEffects(),
-        );
+        const deletion = task_driver.driveDeletions(self);
         if (requested or deletion.changed) self.bumpRevision();
-        if (deletion.failed_task_id == task_id) {
-            if (deletion.failed_commit == .outcome_unknown)
+        if (deletion.failed) |failure| if (failure.task_id == task_id) {
+            if (failure.write == .outcome_unknown)
                 return error.TaskPersistenceOutcomeUnknown;
             return error.TaskPersistenceFailed;
-        }
+        };
     }
 
     pub fn currentRevision(self: *const Runtime) u64 {
@@ -6523,11 +5687,11 @@ pub const Runtime = struct {
     }
 
     pub fn defaultPermissionProfile(self: *const Runtime) PermissionProfile {
-        return self.default_approval_mode.profile();
+        return self.defaultApprovalMode().profile();
     }
 
     pub fn defaultApprovalMode(self: *const Runtime) ApprovalMode {
-        return self.default_approval_mode;
+        return self.task_runtime.defaultApprovalMode();
     }
 
     pub fn taskApprovalMode(self: *Runtime, task_id: u64) Error!ApprovalMode {
@@ -6541,35 +5705,31 @@ pub const Runtime = struct {
         return workspace.epoch == identity.workspace_epoch and workspace.authorization == .available;
     }
 
-    fn syncPermissionReviews(self: *Runtime) void {
+    pub fn syncPermissionReviews(self: *Runtime) void {
         defer if (!self.shutting_down and self.task_runtime.noteReviewedUserWaits()) {
             self.history_writer.commitProjection();
             self.bumpRevision();
         };
-        for (&self.permission_jobs) |*slot| {
-            const job = slot.* orelse continue;
-            if (!self.permissionReviewAuthorized(job.prepared.identity)) job.cancel();
-            if (!job.done.load(.acquire)) continue;
-            job.thread.?.join();
-            job.thread = null;
+        for (self.permission_jobs.jobs) |entry| if (entry) |job|
+            if (!self.permissionReviewAuthorized(job.work.prepared.identity)) job.cancel();
+        while (self.permission_jobs.reap()) |job| {
+            defer permission_job.Jobs.destroy(job);
             // The watchdog also requests cancellation. Preserve its typed
             // failure (notably timeout), but never accept a cancelled vote.
-            if (self.permissionReviewAuthorized(job.prepared.identity) and
-                (!job.cancellation.isRequested() or job.outcome == .failure))
+            if (self.permissionReviewAuthorized(job.work.prepared.identity) and
+                (!job.cancellation.isRequested() or job.work.outcome == .failure))
             {
                 // A credential may have become known while the review ran.
-                switch (job.outcome) {
+                switch (job.work.outcome) {
                     .suggestion => |*suggestion| _ = self.redactWithKnownCredentialsNoFail(suggestion.reason.bytes[0..suggestion.reason.len]),
                     .failure => {},
                 }
-                _ = self.task_runtime.acceptPermissionReview(job.prepared.identity, job.outcome, .{
+                _ = self.task_runtime.acceptPermissionReview(job.work.prepared.identity, job.work.outcome, .{
                     .context = self,
                     .commit_fn = commitPermissionReviewCandidate,
                     .text = self.taskRuntimeTextProjection(),
-                }) catch false;
-            } else self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
-            job.deinit();
-            slot.* = null;
+                });
+            } else self.task_runtime.cancelPreparedPermissionReview(&job.work.prepared);
             self.bumpRevision();
         }
         if (self.shutting_down) return;
@@ -6579,50 +5739,51 @@ pub const Runtime = struct {
                 .clock = .awake,
             });
             var prepared = self.task_runtime.prepareNextPermissionReview(self.taskRuntimeTextProjection()) orelse break;
-            var vacant: ?*?*permission_job.Job = null;
-            for (&self.permission_jobs) |*slot| if (slot.* == null) {
-                vacant = slot;
-                break;
-            };
-            if (vacant == null or
-                !self.permissionReviewAuthorized(prepared.identity))
-            {
-                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = if (vacant == null) .capacity else .state_changed });
+            const full = self.permission_jobs.full();
+            if (full or !self.permissionReviewAuthorized(prepared.identity)) {
+                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = if (full) .capacity else .state_changed });
                 prepared.deinit();
                 self.bumpRevision();
                 continue;
             }
-            self.startPermissionReview(prepared, deadline, vacant.?) catch |err| {
-                _ = self.task_runtime.finishPermissionReview(prepared.identity, .{ .cause = switch (err) {
-                    error.OutOfMemory => .capacity,
-                    error.ReviewInputLimit, error.WriteFailed => .context_incomplete,
-                    else => .unavailable,
-                } });
+            self.startPermissionReview(prepared, deadline) catch |err| {
+                _ = self.task_runtime.failPermissionReviewPreparation(prepared.identity, permissionReviewPreparationFailure(err));
                 self.bumpRevision();
             };
         }
     }
 
-    fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp, slot: *?*permission_job.Job) !void {
+    /// What sanitizing a request for review came to, in the review
+    /// module's reasons.
+    fn permissionReviewPreparationFailure(err: anyerror) permission_review.PreparationFailure {
+        return switch (err) {
+            error.OutOfMemory => .capacity,
+            error.ReviewInputLimit, error.WriteFailed => .input_limit,
+            error.SensitiveArgumentKey, error.SensitiveArgumentNumber => .sensitive_arguments,
+            else => .unavailable,
+        };
+    }
+
+    fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp) !void {
         var prepared = value;
         errdefer prepared.deinit();
         for ([_][]const u8{ prepared.input.user_intent, prepared.input.context, prepared.input.request.tool_name, prepared.input.request.working_directory }) |field|
             _ = self.redactWithKnownCredentialsNoFail(@constCast(field));
         var scanner = std.json.Scanner.initCompleteInput(self.allocator, prepared.input.request.arguments_json);
         defer scanner.deinit();
-        while (try scanner.next() != .end_of_document) if (scanner.stackHeight() > 64) return error.ReviewInputLimit;
+        while (try scanner.next() != .end_of_document) if (scanner.stackHeight() > permission_review.max_arguments_depth) return error.ReviewInputLimit;
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, prepared.input.request.arguments_json, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false });
         defer {
             clearPermissionArguments(&parsed.value);
             parsed.deinit();
         }
         try self.scrubPermissionArguments(&parsed.value);
-        const arguments = try self.allocator.alloc(u8, 32 * 1024);
+        const arguments = try self.allocator.alloc(u8, permission_review.max_input_bytes);
         errdefer {
             std.crypto.secureZero(u8, arguments);
             self.allocator.free(arguments);
         }
-        var writer = std.Io.Writer.fixed(arguments[0 .. 16 * 1024]);
+        var writer = std.Io.Writer.fixed(arguments[0..permission_review.max_arguments_bytes]);
         try std.json.Stringify.value(parsed.value, .{}, &writer);
         prepared.input.request.arguments_json = writer.buffered();
         if (prepared.input.user_history_json.len > 0) {
@@ -6637,17 +5798,31 @@ pub const Runtime = struct {
             prepared.input.user_history_json = history_json.buffered();
         }
         const config = prepared.execution.input();
-        const owner = try self.completion_factory.create(self.allocator, .{
+        const owner = try self.auxiliaryCompletion(config);
+        errdefer owner.deinit();
+        _ = try self.permission_jobs.start(self.allocator, .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .prepared = prepared,
+            .arguments = arguments,
+            .owner = owner,
+            .can_disable_reasoning = config.target.declared().can_disable_reasoning,
+            .deadline = deadline,
+        }, owner.newCancellation(), self.auxiliaryWake());
+        self.bumpRevision();
+    }
+
+    /// The Completion an auxiliary call of a Task goes to: the model and the
+    /// credential its caller froze on the Task's execution.
+    fn auxiliaryCompletion(self: *Runtime, config: models_contract.ConfigInput) !*lifecycle.Completion {
+        return self.completion_factory.create(self.allocator, .{
             .target = .{ .provider_id = config.target.provider_id, .protocol = agent_protocol.toAgent(config.target.protocol), .base_url = config.target.base_url, .model = config.target.model },
             .credential = config.api_key,
         });
-        errdefer owner.deinit();
-        const job = try self.allocator.create(permission_job.Job);
-        errdefer self.allocator.destroy(job);
-        job.* = .{ .allocator = self.allocator, .io = self.io, .prepared = prepared, .arguments = arguments, .owner = owner, .cancellation = owner.newCancellation(), .deadline = deadline, .notify_context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
-        try job.start();
-        slot.* = job;
-        self.bumpRevision();
+    }
+
+    fn auxiliaryWake(self: *Runtime) lifecycle.auxiliary.Wake {
+        return .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake };
     }
 
     fn scrubPermissionArguments(self: *Runtime, value: *std.json.Value) !void {
@@ -6693,189 +5868,92 @@ pub const Runtime = struct {
     }
 
     fn shutdownPermissionReviews(self: *Runtime) void {
-        for (self.permission_jobs) |entry| if (entry) |job| job.cancel();
-        for (&self.permission_jobs) |*slot| if (slot.*) |job| {
-            self.task_runtime.cancelPreparedPermissionReview(&job.prepared);
-            job.deinit();
-            slot.* = null;
-        };
+        for (self.permission_jobs.jobs) |entry| if (entry) |job| job.cancel();
+        while (self.permission_jobs.stop()) |job| {
+            self.task_runtime.cancelPreparedPermissionReview(&job.work.prepared);
+            permission_job.Jobs.destroy(job);
+        }
+    }
+
+    /// Requests the automatic titles admitted first Runs ask for, and
+    /// settles the ones that are done or no longer wanted. Each runs beside
+    /// its Run as an auxiliary call of its own, holding nothing of the Task's.
+    pub fn syncAutomaticTitleJobs(self: *Runtime) void {
+        for (self.automatic_title_jobs.jobs) |entry| if (entry) |job|
+            if (self.shutting_down or !self.task_runtime.automaticTitleCurrent(job.work.prepared.identity)) job.cancel();
+        while (self.automatic_title_jobs.reap()) |job| {
+            defer title_job.Jobs.destroy(job);
+            // A request no longer wanted, or out of time, leaves the
+            // provisional title; Task checks a taken answer again.
+            if (job.cancellation.isRequested())
+                self.task_runtime.abandonAutomaticTitle(job.work.prepared.identity)
+            else
+                self.task_runtime.acceptAutomaticTitle(job.work.prepared.identity, &job.work.generated);
+        }
+        if (self.shutting_down) return;
+        while (!self.automatic_title_jobs.full()) {
+            const prepared = self.task_runtime.prepareNextAutomaticTitle() orelse break;
+            const identity = prepared.identity;
+            self.startAutomaticTitle(prepared) catch self.task_runtime.abandonAutomaticTitle(identity);
+        }
+    }
+
+    fn startAutomaticTitle(self: *Runtime, value: product_task.PreparedAutomaticTitle) !void {
+        var prepared = value;
+        errdefer prepared.deinit();
+        const config = prepared.route();
+        const owner = try self.auxiliaryCompletion(config);
+        errdefer owner.deinit();
+        _ = try self.automatic_title_jobs.start(self.allocator, .{
+            .io = self.io,
+            .prepared = prepared,
+            .owner = owner,
+            .can_disable_reasoning = config.target.declared().can_disable_reasoning,
+        }, owner.newCancellation(), self.auxiliaryWake());
+    }
+
+    fn shutdownAutomaticTitleJobs(self: *Runtime) void {
+        while (self.automatic_title_jobs.stop()) |job| {
+            self.task_runtime.abandonAutomaticTitle(job.work.prepared.identity);
+            title_job.Jobs.destroy(job);
+        }
     }
 
     pub fn checkpointStoreHealth(self: *const Runtime) checkpoint_store.Health {
         return self.checkpoint_store_health.load(.acquire);
     }
 
-    /// Reconciles worker-owned lifecycle state into the main-thread product
-    /// projection, then schedules/reaps independently owned permission reviews.
     // guard: reentry-root
     pub fn syncLifecycle(self: *Runtime) void {
-        self.syncLifecycleWithScheduleTimer(false);
+        return lifecycle_sync.syncLifecycle(self);
     }
 
     // guard: reentry-root
     fn syncLifecycleWithScheduleTimer(self: *Runtime, timer_elapsed: bool) void {
-        const mcp_refresh_needed = self.syncLifecycleFactsWithScheduleTimer(timer_elapsed);
-        self.advanceTaskInputs();
-        self.history_writer.flushProjection();
-        self.syncPermissionReviews();
-        // A request the reviewer just handed to a person waits on one from
-        // now: its clock starts here, not on whatever wakes the next pass.
-        if (self.task_runtime.startUnattendedWaits(self.run_clock.nowUnixMs())) self.bumpRevision();
-        self.rearmUnattendedWaitTimerNoFail();
-        self.retireQuiescentCredentials();
-        if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+        return lifecycle_sync.syncLifecycleWithScheduleTimer(self, timer_elapsed);
     }
 
-    /// Lifecycle facts alone never accept or start a reviewer decision. The
-    /// manual-response entry point uses this before Task's acceptance boundary.
     // guard: reentry-root
     fn syncLifecycleFacts(self: *Runtime) bool {
-        return self.syncLifecycleFactsWithScheduleTimer(false);
-    }
-
-    // guard: reentry-root
-    fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) bool {
-        self.scrubPublishedTerminalData();
-        var changed = self.syncSkillCatalogsNoFail();
-        changed = self.commitMcpRefreshJobNoFail() or changed;
-        changed = self.syncMcpHealthNoFail() or changed;
-        // A completed history writer can confirm a restore candidate. Consume
-        // it before Task reconciliation so this wake also installs/rejects the
-        // candidate; snapshot reads never supply another lifecycle turn.
-        changed = self.history_writer.syncApproval() or changed;
-        // Restore attempts whose jobs finished settle first, so this wake
-        // also installs or rejects their candidates.
-        var recovery = task_driver.driveRecovery(self);
-        // One Account sample serves this pass's plan due times, reconcile
-        // and timer alike.
-        const schedule_authority = self.scheduleAuthority();
-        const task_sync = self.task_runtime.reconcileLifecycle(.{
-            .now_ms = self.run_clock.now(),
-            .now_unix_ms = self.run_clock.nowUnixMs(),
-            .successor_due = self.successor_due_tasks.items,
-            .plan_dues = self.collectPlanDues(schedule_authority.binding()),
-            .events = self.eventDrainStatus(),
-            .join_rebind_closes = self.shutting_down and self.executor_shutdown,
-            .max_title_bytes = self.limits.max_task_title_bytes,
-            .text = self.taskRuntimeTextProjection(),
-            .release = self.taskRuntimeReleaseEffects(),
-            .checkpoint = self.taskRuntimeCheckpointEffects(),
-            .notifier = .{
-                .context = self.change_notifier.context,
-                .notify_fn = self.change_notifier.wake,
-            },
-        });
-        // A rebind's settled close lets its restore go on in this turn.
-        if (task_sync.rebind_close_settled) recovery.include(task_driver.driveRecovery(self));
-        changed = task_sync.changed or recovery.changed or changed;
-        self.successor_due_tasks.clearRetainingCapacity();
-        // A member only an ended Run kept can now be released.
-        changed = self.syncMcpTaskRunsNoFail() or changed;
-        changed = self.syncInitialAutomaticCatalogsNoFail() or changed;
-        // Reconciled Task facts can in turn unblock an approval transition.
-        changed = self.history_writer.syncApproval() or changed;
-        var durable_changed = task_sync.durable_changed or recovery.durable_changed;
-        if (self.finalizeWorkspaceRemovalsNoFail()) {
-            changed = true;
-            durable_changed = true;
-        }
-        var pending_continuations = self.task_runtime.continuations(false);
-        while (pending_continuations.next()) |task_id| {
-            if (self.schedule.hasPendingSubmittedOccurrence(task_id)) self.task_runtime.gateScheduledContinuation(task_id);
-        }
-        if (self.schedule.reconcileNoFail(
-            schedule_authority.binding(),
-            self.scheduleRedaction(),
-            self.scheduleTaskEffects(),
-        )) changed = true;
-        var gated_continuations = self.task_runtime.continuations(true);
-        while (gated_continuations.next()) |task_id| {
-            changed = self.task_runtime.settleScheduledContinuation(task_id, scheduleContinuationConfirmation(&self.schedule, task_id)) or changed;
-        }
-        if (durable_changed) self.history_writer.noteDurableChange();
-        if (self.task_runtime.syncDeletions(
-            self.checkpoint_store_health.load(.acquire) != .unavailable,
-            self.taskRuntimeDeletionEffects(),
-        ).changed) changed = true;
-        const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
-            !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
-        if (!self.shutting_down and (timer_elapsed or schedule_was_waiting)) {
-            self.schedule.onTimer(
-                schedule_authority.binding(),
-                self.scheduleRedaction(),
-                self.scheduleTaskEffects(),
-            );
-        }
-        if (self.schedule.takeChanged()) changed = true;
-        // Every owner's facts have settled by here, so each observation is of
-        // a published state: a Run that is terminal stays terminal, and the
-        // scheduled-task notifications for this wake have already gone out.
-        self.task_runtime.notifyRunAttention(
-            self.run_notifier,
-            &self.schedule,
-            scheduleOwnsTerminalNotification,
-        );
-        self.rearmUnattendedWaitTimerNoFail();
-        // Required history commits get this wake before an opportunistic projection.
-        // A confirmed full snapshot already includes the ordinary lifecycle facts.
-        if (durable_changed and self.history_writer.dirty) self.history_writer.commitProjection();
-        for (0..self.skill.catalogScopeCount()) |index| {
-            if (self.skill.retainedScopeAt(index)) |scope| self.releaseUnusedSkillScope(scope);
-        }
-        self.history_writer.flushProjection();
-        if (changed) self.bumpRevision();
-        return task_sync.mcp_refresh_needed or recovery.mcp_refresh_needed;
-    }
-
-    fn scheduleOwnsTerminalNotification(context: *const anyopaque, task_id: u64) bool {
-        const schedule: *const product_schedule.Runtime = @ptrCast(@alignCast(context));
-        return schedule.ownsTerminalNotification(task_id);
-    }
-
-    fn scheduleContinuationConfirmation(schedule: *const product_schedule.Runtime, task_id: u64) task_runtime.Runtime.ScheduleConfirmation {
-        return switch (schedule.continuationConfirmation(task_id)) {
-            .confirmed => .confirmed,
-            .pending => .pending,
-            .failed => .failed,
-        };
+        return lifecycle_sync.syncLifecycleFacts(self);
     }
 
     // guard: reentry-root
     fn advanceTaskInputs(self: *Runtime) void {
-        defer self.reapTaskInputResources();
-        task_driver.drive(self);
+        return lifecycle_sync.advanceTaskInputs(self);
     }
 
     fn reapTaskInputResources(self: *Runtime) void {
-        while (self.task_runtime.takeInputResourceSettlement()) |settlement|
-            self.settleTaskInputResource(settlement.task_id, settlement.resource_id, settlement.disposition);
-        self.pruneInputRetries();
+        return lifecycle_sync.reapTaskInputResources(self);
     }
 
-    fn pruneInputRetries(self: *Runtime) void {
-        var changed = false;
-        var cursor: task_runtime.Runtime.RetryCursor = .{};
-        while (self.task_runtime.nextRetryAttachment(&cursor)) |kept| {
-            if (self.attachments.hasRetryInput(kept.resource_id, kept.task_id)) continue;
-            changed = self.task_runtime.dropRetryInput(kept.task_id, kept.resource_id, self.taskRuntimeReleaseEffects()) or changed;
-        }
-        if (changed) self.bumpRevision();
+    pub fn pruneInputRetries(self: *Runtime) void {
+        return lifecycle_sync.pruneInputRetries(self);
     }
 
     fn discardRetryAttachment(context: *anyopaque, task_id: u64, resource_id: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.attachments.discardRetryInput(resource_id, task_id);
-    }
-
-    fn settleTaskInputResource(self: *Runtime, task_id: u64, resource_id: u64, disposition: task_runtime.Runtime.InputResourceDisposition) void {
-        if (disposition == .retain_for_retry) {
-            _ = self.attachments.retainTaskInputForRetry(resource_id, task_id, disposition.retain_for_retry);
-            return;
-        }
-        self.attachments.settleTaskInput(resource_id, task_id, disposition == .keep_original) catch |err| switch (err) {
-            error.CleanupFailed => self.bumpRevision(),
-            else => @panic("Task attachment ownership invariant violated"),
-        };
     }
 
     /// Consumes the canonical Agent event stream and owns the complete product
@@ -6893,6 +5971,9 @@ pub const Runtime = struct {
         self.markTerminalRunsBeforeEventDrain();
         self.drainAgentEventPass(&first_projection_error, &remaining, started);
         self.finalizeMarkedTerminalRunsAfterEventDrain();
+        // Runs' ManageScheduledTasks calls, answered through the entries the
+        // Scheduled Tasks page uses; their callbacks never wait for this.
+        scheduled_task_requests.serve(self);
         // Agent readiness is a Product lifecycle wake, not a Renderer wake.
         // Reconcile even when no Renderer is connected so background Runs can
         // request termination and Schedules can consume their terminal facts.
@@ -6941,7 +6022,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn taskEventEffects(self: *Runtime) task_runtime.EventEffects {
+    pub fn taskEventEffects(self: *Runtime) task_runtime.EventEffects {
         return .{
             .now_ms = self.run_clock.now(),
             .unix_ms = self.run_clock.nowUnixMs(),
@@ -7040,7 +6121,7 @@ pub const Runtime = struct {
         _ = self.task_runtime.markTerminalRunsBeforeEventDrain();
     }
 
-    fn scrubPublishedTerminalData(self: *Runtime) void {
+    pub fn scrubPublishedTerminalData(self: *Runtime) void {
         self.task_runtime.scrubPublishedTerminalData(self, redactTerminalText);
     }
 
@@ -7085,15 +6166,47 @@ pub const Runtime = struct {
         if (self.sanitizeMcpInstallation(learned)) self.publishMcpRuntimeChanges();
     }
 
-    fn syncMcpHealthNoFail(self: *Runtime) bool {
+    pub fn syncMcpHealthNoFail(self: *Runtime) bool {
         const runtime = if (self.mcp) |*value| value else return false;
         var changed = runtime.takeInstallation(self.io);
         changed = self.sanitizeMcpInstallation(null) or changed;
-        return runtime.syncInitialHealth() or changed;
+        changed = self.removeRequestedMcpServerNoFail() or changed;
+        changed = runtime.syncInitialHealth() or changed;
+        self.publishMcpDirectoryNoFail();
+        return changed;
     }
-    fn publishMcpRuntimeChanges(self: *Runtime) void {
+    pub fn publishMcpRuntimeChanges(self: *Runtime) void {
         const runtime = if (self.mcp) |*value| value else return;
         if (runtime.takeChanged()) self.bumpRevision();
+        self.publishMcpDirectoryNoFail();
+    }
+
+    /// The servers and list ManageMcp callbacks answer from, as the MCP page
+    /// would show them now.
+    fn publishMcpDirectoryNoFail(self: *Runtime) void {
+        const runtime = if (self.mcp) |*value| value else return;
+        const text = self.liveViewText();
+        runtime.publishDirectory(self.io, .{ .context = &text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback });
+    }
+
+    /// Carries out the removal a Run asked ManageMcp for, as the MCP page's
+    /// Delete does. One that cannot be carried out is shown under its Run.
+    fn removeRequestedMcpServerNoFail(self: *Runtime) bool {
+        const runtime = if (self.mcp) |*value| value else return false;
+        const removal = runtime.pendingRemoval(self.io) orelse return false;
+        // A catalog refresh holds the boundary; its completion wakes us.
+        if (runtime.hasRefreshJob()) return false;
+        const done = done: {
+            if (!self.task_runtime.mcpInstallationSourceAvailable(removal.task_id, removal.run_id)) break :done false;
+            if (self.mcpServerOperationBusy(removal.server_id)) break :done false;
+            const inspection = self.inspectMcpDesiredConfiguration() orelse break :done false;
+            const generation = inspection.desired_generation orelse break :done false;
+            const outcome = self.removeMcpServer(generation, removal.server_id) catch break :done false;
+            break :done outcome == .saved or outcome == .saved_recovery_required or outcome == .unchanged;
+        };
+        runtime.endRemoval(done);
+        self.publishMcpRuntimeChanges();
+        return true;
     }
 
     pub fn pendingMcpInstallation(self: *Runtime) ?control_ports.McpInstallIngress {
@@ -7103,16 +6216,28 @@ pub const Runtime = struct {
         return .{ .id = pending.id, .task_id = pending.task_id, .run_id = pending.run_id, .json = pending.json };
     }
 
-    pub fn startMcpInstallation(self: *Runtime, id: u64, existing: ?[]const u8) Error!mcp_configuration.CreateResult {
+    pub fn startMcpInstallation(self: *Runtime, id: u64) control_ports.McpManagementError!mcp_configuration.CreateResult {
         self.reconcileMcpInstallation(null);
         const runtime = if (self.mcp) |*value| value else return .{ .outcome = .rejected };
         if (runtime.hasRefreshJob()) return error.McpManagementBusy;
         const pending = runtime.pendingInstallation() orelse return .{ .outcome = .rejected };
         if (pending.id != id or !self.task_runtime.mcpInstallationSourceAvailable(pending.task_id, pending.run_id)) return .{ .outcome = .rejected };
-        var parsed = lifecycle.parseMcpInstallRequest(self.allocator, pending.json) catch return .{ .outcome = .rejected };
+        var problem: lifecycle.mcp_manage.Problem = .malformed;
+        var parsed = lifecycle.parseMcpManage(self.allocator, pending.json, &problem) catch return .{ .outcome = .rejected };
         defer parsed.deinit();
+        const add = switch (parsed.request) {
+            .add => |value| value,
+            else => return .{ .outcome = .rejected },
+        };
+        // The Run's callback checked the name against the published servers;
+        // Product checks again against the current ones.
+        const existing: ?[mcp_configuration.created_identity_bytes]u8 = switch (runtime.installationTarget(add)) {
+            .new => null,
+            .repair => |server_id| server_id,
+            .refused => return .{ .outcome = .rejected },
+        };
         defer self.publishMcpRuntimeChanges();
-        return runtime.startPendingInstallation(id, parsed.parsed.value, existing) catch |err| return @errorCast(err);
+        return runtime.startPendingInstallation(id, add, if (existing) |*server_id| server_id else null) catch |err| return err;
     }
 
     pub fn observeMcpInstallation(self: *Runtime, id: ?[]const u8) ?control_ports.McpInstallObservation {
@@ -7122,37 +6247,26 @@ pub const Runtime = struct {
         return observed;
     }
 
-    pub fn updateMcpInstallation(self: *Runtime, generation: u64, input: mcp_configuration.InstallationUpdate) Error!mcp_configuration.ManagementOutcome {
+    pub fn updateMcpInstallation(self: *Runtime, generation: u64, input: mcp_configuration.InstallationUpdate) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateInstallation(generation, input) catch |err| return @errorCast(err);
+        return runtime.updateInstallation(generation, input) catch |err| return err;
     }
-    pub fn captureMcpInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, manual: bool, secret: []u8) Error!mcp_configuration.ManagementOutcome {
+    pub fn captureMcpInstallationCredential(self: *Runtime, generation: u64, server_id: []const u8, name: []const u8, secret: []u8) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         defer std.crypto.secureZero(u8, secret);
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureInstallationCredential(generation, server_id, name, manual, secret) catch |err| return @errorCast(err);
+        return runtime.captureInstallationCredential(generation, server_id, name, secret) catch |err| return err;
     }
-    pub fn replaceMcpInstallation(self: *Runtime, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) Error!mcp_configuration.ManagementOutcome {
-        const observed = self.observeMcpInstallation(id) orelse return .rejected;
-        if (!observed.source_available or observed.revision != revision or observed.generation != generation or !observed.can_replace)
-            return .rejected;
-        return switch (connection) {
-            .http => |value| try self.updateMcpHttpConnection(generation, .{ .server_id = id, .display_name = value.display_name, .negotiation = value.negotiation, .timeout_ms = value.timeout_ms, .url = value.url, .sensitive_endpoint = true, .endpoint_parts = value.endpoint_parts, .auth_mode = value.auth_mode, .header_names = value.header_names }),
-            .oauth => |value| try self.updateMcpOauthHttpConnection(generation, .{ .server_id = id, .display_name = value.display_name, .negotiation = value.negotiation, .timeout_ms = value.timeout_ms, .url = value.url, .sensitive_endpoint = true, .endpoint_parts = value.endpoint_parts, .client = value.client }),
-            .stdio => |value| try self.updateMcpStdioConnection(generation, .{ .server_id = id, .display_name = value.display_name, .negotiation = value.negotiation, .timeout_ms = value.timeout_ms, .command = value.command, .arguments = value.arguments, .cwd = value.cwd, .auth_mode = value.auth_mode, .environment_names = value.environment_names }),
-        };
-    }
-
-    pub fn finishMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64, elapsed: u32) Error!mcp_configuration.ManagementOutcome {
+    pub fn finishMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64, elapsed: u32) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.finishInstallation(server_id, revision, elapsed) catch |err| return @errorCast(err);
+        return runtime.finishInstallation(server_id, revision, elapsed) catch |err| return err;
     }
-    pub fn cancelMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64) Error!mcp_configuration.ManagementOutcome {
+    pub fn cancelMcpInstallation(self: *Runtime, server_id: []const u8, revision: u64) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.cancelInstallation(server_id, revision) catch |err| return @errorCast(err);
+        return runtime.cancelInstallation(server_id, revision) catch |err| return err;
     }
 
     pub fn inspectMcpDesiredConfiguration(
@@ -7168,7 +6282,7 @@ pub const Runtime = struct {
         self: *const Runtime,
         expected_generation: u64,
         output: []u8,
-    ) Error![]const u8 {
+    ) control_ports.McpManagementError![]const u8 {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.writeDesiredConfiguration(expected_generation, output) catch |err|
             return @errorCast(err);
@@ -7177,17 +6291,17 @@ pub const Runtime = struct {
     pub fn beginMcpConnectionTest(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!void {
+    ) control_ports.McpManagementError!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
-        _ = runtime.beginConnectionTest(server_id) catch |err| return @errorCast(err);
+        _ = runtime.beginConnectionTest(server_id) catch |err| return err;
         self.bumpRevision();
     }
 
     pub fn beginMcpConfigurationApply(
         self: *Runtime,
         expected_generation: u64,
-    ) Error!void {
+    ) control_ports.McpManagementError!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         _ = runtime.beginConfigurationApply(expected_generation) catch |err|
@@ -7195,7 +6309,7 @@ pub const Runtime = struct {
         self.bumpRevision();
     }
 
-    pub fn prepareMcpConfigurationStep(self: *Runtime, generation: u64, intent: mcp_configuration.RuntimeApplyIntent) Error!?mcp_configuration.RuntimeApplyStep {
+    pub fn prepareMcpConfigurationStep(self: *Runtime, generation: u64, intent: mcp_configuration.RuntimeApplyIntent) control_ports.McpManagementError!?mcp_configuration.RuntimeApplyStep {
         const mcp = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         defer self.publishMcpRuntimeChanges();
         return mcp.prepareConfigurationStep(generation, intent);
@@ -7204,16 +6318,16 @@ pub const Runtime = struct {
     /// Installs the exact Runtime preparation and authority produced by one
     /// successful declarative AgentCore apply. Every pointer remains owned by
     /// the caller when the generation no longer matches.
-    pub fn observeMcpProcess(self: *Runtime, observation: mcp_configuration.ProcessObservation) Error!bool {
+    pub fn observeMcpProcess(self: *Runtime, observation: mcp_configuration.ProcessObservation) control_ports.McpManagementError!bool {
         const runtime = if (self.mcp) |*value| value else return false;
-        const changed = runtime.observeProcess(observation) catch |err| return @errorCast(err);
+        const changed = runtime.observeProcess(observation) catch |err| return err;
         if (changed) self.bumpRevision();
         return changed;
     }
 
-    pub fn observeMcpConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) Error!bool {
+    pub fn observeMcpConnectionLoss(self: *Runtime, server_id: []const u8, source: [32]u8) control_ports.McpManagementError!bool {
         const runtime = if (self.mcp) |*value| value else return false;
-        const changed = runtime.observeConnectionLoss(server_id, source) catch |err| return @errorCast(err);
+        const changed = runtime.observeConnectionLoss(server_id, source) catch |err| return err;
         if (changed) self.bumpRevision();
         return changed;
     }
@@ -7283,35 +6397,22 @@ pub const Runtime = struct {
     pub fn requireMcpOauthReauthorization(
         self: *Runtime,
         failure: McpRuntimeAuthorizationFailure,
-    ) Error!McpRuntimeAuthorizationFailureOutcome {
+    ) control_ports.McpManagementError!McpRuntimeAuthorizationFailureOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.requireOauthReauthorization(failure) catch |err| return @errorCast(err);
+        return runtime.requireOauthReauthorization(failure) catch |err| return err;
     }
 
     pub fn beginMcpAuthorization(
         self: *Runtime,
         expected_generation: u64,
         server_id: []const u8,
-    ) Error!?McpAuthorizationStart {
+    ) control_ports.McpManagementError!?McpAuthorizationStart {
         if (self.shutting_down) return null;
         const runtime = if (self.mcp) |*value| value else return null;
         if (!runtime.canBeginAuthorization(expected_generation, server_id)) return null;
-        var entropy: [16]u8 = undefined;
-        std.Io.randomSecure(self.io, &entropy) catch return null;
-        const hex = std.fmt.bytesToHex(entropy, .lower);
-        var operation_storage: [25]u8 = undefined;
-        const operation_id = std.fmt.bufPrint(
-            &operation_storage,
-            "mcp-auth-{s}",
-            .{hex[0..16]},
-        ) catch unreachable;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginAuthorization(
-            expected_generation,
-            server_id,
-            operation_id,
-        ) catch |err| return @errorCast(err);
+        return runtime.beginAuthorizationOperation(self.io, expected_generation, server_id) catch |err| return err;
     }
 
     pub fn advanceMcpAuthorization(
@@ -7340,7 +6441,7 @@ pub const Runtime = struct {
         expected_generation: u64,
         server_id: []const u8,
         output: []u8,
-    ) ![]const u8 {
+    ) control_ports.McpManagementError![]const u8 {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.writeConnectionApprovalDetails(
             expected_generation,
@@ -7354,7 +6455,7 @@ pub const Runtime = struct {
         expected_generation: u64,
         server_id: []const u8,
         target: McpSecretCaptureTarget,
-    ) !void {
+    ) control_ports.McpManagementError!void {
         const runtime = if (self.mcp) |*value| value else return error.McpManagementUnavailable;
         return runtime.validateSecretCapture(
             expected_generation,
@@ -7371,53 +6472,53 @@ pub const Runtime = struct {
     pub fn authorizeMcpOauth(
         self: *Runtime,
         plan: McpOauthAuthorizationPlan,
-    ) Error!McpOauthAuthorizationOutcome {
+    ) control_ports.McpManagementError!McpOauthAuthorizationOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.authorizeOauth(plan) catch |err| return @errorCast(err);
+        return runtime.authorizeOauth(plan) catch |err| return err;
     }
 
     pub fn beginMcpOauthDynamicRegistration(
         self: *Runtime,
         consent: mcp_configuration.OauthConsentInput,
-    ) Error!McpOauthOperationBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthOperationBeginOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthDynamicRegistration(consent) catch |err| return @errorCast(err);
+        return runtime.beginOauthDynamicRegistration(consent) catch |err| return err;
     }
 
     pub fn completeMcpOauthDynamicRegistration(
         self: *Runtime,
         input: mcp_configuration.CompleteDynamicRegistrationInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             if (input.client_secret) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthDynamicRegistration(input) catch |err| return @errorCast(err);
+        return runtime.completeOauthDynamicRegistration(input) catch |err| return err;
     }
 
     pub fn beginMcpOauthCodeExchange(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!McpOauthCodeExchangeBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthCodeExchangeBeginOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthCodeExchange(server_id) catch |err| return @errorCast(err);
+        return runtime.beginOauthCodeExchange(server_id) catch |err| return err;
     }
 
     pub fn completeMcpOauthCodeExchange(
         self: *Runtime,
         input: mcp_configuration.CompleteCodeExchangeInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.access_token);
             if (input.refresh_token) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthCodeExchange(input) catch |err| return @errorCast(err);
+        return runtime.completeOauthCodeExchange(input) catch |err| return err;
     }
 
     /// Borrowed until the next Product MCP mutation. Application stores only
@@ -7430,43 +6531,43 @@ pub const Runtime = struct {
     pub fn beginMcpOauthRefresh(
         self: *Runtime,
         server_id: []const u8,
-    ) Error!McpOauthRefreshBeginOutcome {
+    ) control_ports.McpManagementError!McpOauthRefreshBeginOutcome {
         self.syncLifecycle();
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.beginOauthRefresh(server_id) catch |err| return @errorCast(err);
+        return runtime.beginOauthRefresh(server_id) catch |err| return err;
     }
 
     pub fn completeMcpOauthRefresh(
         self: *Runtime,
         input: mcp_configuration.CompleteRefreshInput,
         runtime_commit: McpOauthRuntimeCommit,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.access_token);
             if (input.refresh_token) |secret| std.crypto.secureZero(u8, secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.completeOauthRefresh(input, runtime_commit) catch |err| return @errorCast(err);
+        return runtime.completeOauthRefresh(input, runtime_commit) catch |err| return err;
     }
 
     pub fn clearMcpOauthOperation(
         self: *Runtime,
         operation_id: []const u8,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.clearOauthOperation(operation_id) catch |err| return @errorCast(err);
+        return runtime.clearOauthOperation(operation_id) catch |err| return err;
     }
 
     pub fn recoverMcpOauthOperation(
         self: *Runtime,
         operation_id: []const u8,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.recoverOauthOperation(operation_id) catch |err| return @errorCast(err);
+        return runtime.recoverOauthOperation(operation_id) catch |err| return err;
     }
     pub fn prepareMcpHttpDraft(self: *Runtime, expected_generation: u64, display_name: []const u8, endpoint: []const u8) Error!?mcp_configuration.Preparation {
         const input: mcp_configuration.CreateHttpServerInput = .{ .display_name = display_name, .url = endpoint };
@@ -7487,8 +6588,8 @@ pub const Runtime = struct {
         return runtime.prepareHttpDraftCreate(generation, name, endpoint, headers) catch |err| return @errorCast(err);
     }
 
-    fn controlMcpCommitHttpDraft(context: *anyopaque, generation: u64, draft: *mcp_configuration.MutationPreparation) anyerror!mcp_configuration.CreateResult {
-        const self = controlOwner(context);
+    pub fn controlMcpCommitHttpDraft(context: *anyopaque, generation: u64, draft: *mcp_configuration.MutationPreparation) control_ports.McpManagementError!mcp_configuration.CreateResult {
+        const self = coordinator_ports.controlOwner(context);
         const runtime = if (self.mcp) |*value| value else {
             draft.deinit();
             return .{ .outcome = .rejected };
@@ -7537,53 +6638,44 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateHttpConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateHttpConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateHttpConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn updateMcpOauthHttpConnection(
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateOauthHttpConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateOauthHttpConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateOauthHttpConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn updateMcpStdioConnection(
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.UpdateStdioConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.updateStdioConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.updateStdioConnection(expected_generation, input) catch |err| return err;
     }
 
+    /// Which of a server write's fields are public text is MCP's; which
+    /// texts are credentials is the composition's.
     fn mcpPublicInputContainsSensitive(self: *const Runtime, input: anytype) bool {
-        if (self.containsKnownCredential(input.display_name) or self.containsKnownCredential(input.negotiation)) return true;
-        if (@hasField(@TypeOf(input), "command")) {
-            if (self.containsKnownCredential(input.command)) return true;
-            if (input.cwd) |cwd| if (self.containsKnownCredential(cwd)) return true;
-            for (input.arguments) |value| if (self.containsKnownCredential(value)) return true;
-            for (input.environment_names) |value| if (self.containsKnownCredential(value)) return true;
-        } else {
-            const private_endpoint = if (@hasField(@TypeOf(input), "sensitive_endpoint")) input.sensitive_endpoint else false;
-            if (!private_endpoint and self.containsKnownCredential(input.url)) return true;
-            if (@hasField(@TypeOf(input), "header_names")) {
-                for (input.header_names) |value| if (self.containsKnownCredential(value)) return true;
-            } else switch (input.client) {
-                .pre_registered => |client| if (self.containsKnownCredential(client.client_id) or self.containsKnownCredential(client.token_endpoint_auth_method)) return true,
-                .dynamic_registration => {},
-            }
-        }
-        return false;
+        return mcp_configuration.publicTextContains(input, .{ .context = self, .contains_fn = knownCredentialIn });
+    }
+
+    fn knownCredentialIn(context: *const anyopaque, value: []const u8) bool {
+        const self: *const Runtime = @ptrCast(@alignCast(context));
+        return self.containsKnownCredential(value);
     }
 
     /// Accepts the Host-owned copy of a manually entered secret forwarded by
@@ -7593,13 +6685,13 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.CaptureStaticSecretInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureStaticSecret(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureStaticSecret(expected_generation, input) catch |err| return err;
     }
 
     /// The same owned-copy boundary for a manually entered, pre-registered OAuth
@@ -7608,20 +6700,20 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.CaptureOauthClientSecretInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else {
             std.crypto.secureZero(u8, input.secret);
             return .rejected;
         };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureOauthClientSecret(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureOauthClientSecret(expected_generation, input) catch |err| return err;
     }
 
-    pub fn captureMcpOauthResource(self: *Runtime, expected_generation: u64, input: mcp_configuration.CaptureOauthResourceInput) Error!mcp_configuration.CaptureOauthResourceResult {
+    pub fn captureMcpOauthResource(self: *Runtime, expected_generation: u64, input: mcp_configuration.CaptureOauthResourceInput) control_ports.McpManagementError!mcp_configuration.CaptureOauthResourceResult {
         defer std.crypto.secureZero(u8, input.resource);
         const runtime = if (self.mcp) |*value| value else return .{ .outcome = .rejected };
         defer self.publishMcpRuntimeChanges();
-        return runtime.captureOauthResource(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.captureOauthResource(expected_generation, input) catch |err| return err;
     }
 
     pub fn renameMcpServer(
@@ -7629,6 +6721,8 @@ pub const Runtime = struct {
         expected_generation: u64,
         input: mcp_configuration.RenameServerInput,
     ) Error!mcp_configuration.ManagementOutcome {
+        // A rename's display name is public text like every other write's.
+        if (self.mcpPublicInputContainsSensitive(input)) return .rejected;
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
         return runtime.renameServer(expected_generation, input) catch |err| return @errorCast(err);
@@ -7638,10 +6732,10 @@ pub const Runtime = struct {
         self: *Runtime,
         expected_generation: u64,
         input: mcp_configuration.ApproveConnectionInput,
-    ) Error!mcp_configuration.ManagementOutcome {
+    ) control_ports.McpManagementError!mcp_configuration.ManagementOutcome {
         const runtime = if (self.mcp) |*value| value else return .rejected;
         defer self.publishMcpRuntimeChanges();
-        return runtime.approveConnection(expected_generation, input) catch |err| return @errorCast(err);
+        return runtime.approveConnection(expected_generation, input) catch |err| return err;
     }
 
     pub fn setMcpServerEnabled(
@@ -7687,7 +6781,7 @@ pub const Runtime = struct {
         if (self.mcp) |*runtime| runtime.rearmRefreshTimer();
     }
 
-    fn writeMcpProjection(
+    pub fn writeMcpProjection(
         self: *Runtime,
         writer: *std.Io.Writer,
         text: *const view_read.Text,
@@ -7709,7 +6803,7 @@ pub const Runtime = struct {
         self.finalizeTerminalRunsAfterDrain(self.eventDrainStatus());
     }
 
-    fn eventDrainStatus(self: *Runtime) task_runtime.EventDrainStatus {
+    pub fn eventDrainStatus(self: *Runtime) task_runtime.EventDrainStatus {
         return .{ .context = self.agent_runtime, .pending_fn = pendingAgentEvents };
     }
 
@@ -7748,7 +6842,7 @@ pub const Runtime = struct {
     pub const writeAggregateFixture = if (builtin.is_test) TestSupport.writeAggregateFixture else {};
     pub const writeViewFixture = if (builtin.is_test) TestSupport.writeViewFixture else {};
 
-    fn writeLiveContextFields(self: *Runtime, writer: *std.Io.Writer, include_revision: bool, text: *const view_read.Text) Error!void {
+    pub fn writeLiveContextFields(self: *Runtime, writer: *std.Io.Writer, include_revision: bool, text: *const view_read.Text) Error!void {
         const schedule_persistence_ready =
             self.schedule.persistenceHealth() == .ready;
         const task_persistence_ready = self.history_writer.health.operational();
@@ -7767,8 +6861,7 @@ pub const Runtime = struct {
             self.task_runtime.retainedTaskCount(),
             permission_profiles_available,
             self.automaticWorkspacesAvailable(),
-            self.schedule.timerEnabled() and schedule_persistence_ready and
-                background_schedule_wake,
+            self.schedule.canRun(),
             schedule_persistence_ready,
             @tagName(self.schedule.persistenceHealth()),
             self.scheduledTaskRecoveryAvailable(),
@@ -7798,12 +6891,10 @@ pub const Runtime = struct {
         else
             writer.writeAll("[]") catch return error.SnapshotTooLarge;
         writer.print(",\"defaultProfile\":\"{s}\",\"availableModes\":[\"manual\",\"auto_review\",\"full_access\"],\"defaultMode\":\"{s}\"}},\"account\":", .{
-            @tagName(self.default_approval_mode.profile()),
-            @tagName(self.default_approval_mode),
+            @tagName(self.defaultApprovalMode().profile()),
+            @tagName(self.defaultApprovalMode()),
         }) catch return error.SnapshotTooLarge;
         try self.writeAccount(writer, text);
-        writer.writeAll(",\"updates\":") catch return error.SnapshotTooLarge;
-        std.json.Stringify.value(self.updates.view(), .{}, writer) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"inbox\":") catch return error.SnapshotTooLarge;
         std.json.Stringify.value(self.inbox.view(), .{}, writer) catch return error.SnapshotTooLarge;
         writer.writeAll(",\"models\":") catch return error.SnapshotTooLarge;
@@ -7817,127 +6908,28 @@ pub const Runtime = struct {
         try self.writeAutomaticWorkspaceRootConfiguration(writer, text);
         writer.writeAll(",\"mcpInstallation\":") catch return error.SnapshotTooLarge;
         if (self.mcp) |*runtime| try runtime.writeInstallation(writer, .{ .context = text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback }) else writer.writeAll("{\"operations\":[],\"notice\":null}") catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"officeComponent\":") catch return error.SnapshotTooLarge;
+        office_requests.writeComponent(self, writer) catch return error.SnapshotTooLarge;
     }
 
     pub fn writeSnapshot(self: *Runtime, output: []u8, request_input: ViewRequest) (Error || error{InvalidViewRequest})!SnapshotRead {
-        self.cancelSnapshot();
-        errdefer self.cancelSnapshot();
-        try request_input.validate();
-        if (self.projection_security_epoch == 0 or self.projection_history_epoch == 0 or self.task_runtime.searchRevision() == 0) return error.InvalidViewRequest;
-        const storage = self.snapshotStorage();
-        const request = try self.snapshot.begin(self.allocator, request_input, self.projection_security_epoch);
-        const credentials = self.snapshot.credentialCollector();
-        try self.visitOwnerCredentials(credentials, ProjectionCredentials.visit);
-        try self.task_runtime.visitExecutionCredentials(credentials, ProjectionCredentials.visit);
-        const text = self.snapshot.rootText(storage);
-        if (builtin.is_test) self.assembling_snapshot = true;
-        defer if (builtin.is_test) {
-            self.assembling_snapshot = false;
-        };
-        for (request.receipts) |query| if (text.contains(query.operation_id)) return error.InvalidViewRequest;
-        if (text.contains(request.search_query)) return error.InvalidViewRequest;
-        var writer = std.Io.Writer.fixed(output);
-        writer.print("{{\"revision\":\"{d}\",\"securityEpoch\":\"{d}\",\"historyEpoch\":\"{d}\",\"scope\":{{\"taskId\":", .{ self.revision, self.projection_security_epoch, self.projection_history_epoch }) catch return error.SnapshotTooLarge;
-        if (request.task_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"beforeRunId\":") catch return error.SnapshotTooLarge;
-        if (request.before_run_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"runLimit\":{d},\"management\":\"{s}\",\"search\":{}", .{ request.run_limit, @tagName(request.management), request.search }) catch return error.SnapshotTooLarge;
-        // Query is bounded and copied into this frozen scope; no Bridge borrow survives.
-        writer.writeAll(",\"searchQuery\":") catch return error.SnapshotTooLarge;
-        try text.writeJson(&writer, request.search_query);
-        writer.writeAll(",\"searchCursor\":") catch return error.SnapshotTooLarge;
-        try product_task.writeSearchCursor(&writer, request.search_cursor);
-        writer.writeAll(",\"receipts\":") catch return error.SnapshotTooLarge;
-        try self.writeViewReceipts(&writer, request.receipts, false, &text);
-        writer.writeByte('}') catch return error.SnapshotTooLarge;
-        // Time-dependent execution fields are sampled even without a new CoreEvent.
-        if (request.task_id) |id| if (self.task_runtime.taskHasActiveOperation(id)) {
-            self.encoded_views.invalidate(.taskPage);
-        };
-        if (request.management == .mcp) if (self.mcp) |*mcp|
-            if (mcp.admissionExpired() or mcp.catalogObservationExpired()) self.encoded_views.invalidate(.management);
-        try self.snapshot.captureBlocks(storage, &writer, request, &text, self, writeViewBlock);
-        var tail_storage: [16 * 1024]u8 = undefined;
-        var tail_writer = std.Io.Writer.fixed(&tail_storage);
-        const tail_text = self.snapshot.tailText(storage);
-        tail_writer.writeAll(",\"receipts\":") catch return error.SnapshotTooLarge;
-        try self.writeViewReceipts(&tail_writer, request.receipts, true, &tail_text);
-        tail_writer.writeByte('}') catch return error.SnapshotTooLarge;
-        try self.snapshot.sealTail(storage, tail_writer.buffered());
-        return self.snapshot.status();
-    }
-
-    fn snapshotStorage(self: *Runtime) view_read.Storage {
-        return .{ .allocator = self.allocator, .max_bytes = self.limits.max_snapshot_bytes, .cache = &self.encoded_views };
+        return snapshot_view.writeSnapshot(self, output, request_input);
     }
 
     pub fn continueSnapshot(self: *Runtime, read_id: u64, output: []u8) Error!SnapshotRead {
-        return self.snapshot.prepareNext(self.snapshotStorage(), self.projection_security_epoch, read_id, output);
+        return snapshot_view.continueSnapshot(self, read_id, output);
     }
 
     pub fn cancelSnapshotRead(self: *Runtime, read_id: u64) void {
-        self.snapshot.cancelId(self.snapshotStorage(), read_id);
+        return snapshot_view.cancelSnapshotRead(self, read_id);
     }
 
     pub fn cancelSnapshot(self: *Runtime) void {
-        self.snapshot.cancel(self.snapshotStorage());
+        return snapshot_view.cancelSnapshot(self);
     }
 
     pub fn writeSnapshotRange(self: *Runtime, read_id: u64, output: []u8, offset: usize, length: usize) Error!void {
-        return self.snapshot.writeRange(self.snapshotStorage(), self.io, self.projection_security_epoch, read_id, output, offset, length);
-    }
-
-    // guard: control-internal
-    fn writeViewBlock(self: *Runtime, writer: *std.Io.Writer, request: ViewRequest, kind: view_cache.Kind, text: *const view_read.Text) (Error || error{InvalidViewRequest})!void {
-        const workspace_context: WorkspaceViewContext = .{ .runtime = self, .text = text };
-        switch (kind) {
-            .context => {
-                try self.writeLiveContextFields(writer, false, text);
-                writer.writeByte('}') catch return error.SnapshotTooLarge;
-            },
-            .workspaces => product_workspace.writeProjectionList(writer, &self.workspace, workspaceViewProvider(&workspace_context)) catch return error.SnapshotTooLarge,
-            .taskIndex => {
-                writer.writeByte('[') catch return error.SnapshotTooLarge;
-                try self.task_runtime.writeSummaryList(writer, self.taskRuntimeProjectionEffects(text).text);
-                writer.writeByte(']') catch return error.SnapshotTooLarge;
-            },
-            .taskPage => {
-                if (request.task_id) |id| try self.task_runtime.writeProjectionPage(writer, self.taskRuntimeProjectionEffects(text), id, null, request.run_limit) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            },
-            .historyPage => {
-                if (request.before_run_id) |cursor| try self.task_runtime.writeHistoryPage(writer, self.taskRuntimeProjectionEffects(text), request.task_id.?, cursor, request.run_limit) else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            },
-            .management => {
-                writer.print("{{\"kind\":\"{s}\",\"value\":", .{@tagName(request.management)}) catch return error.SnapshotTooLarge;
-                switch (request.management) {
-                    .none => writer.writeAll("null") catch return error.SnapshotTooLarge,
-                    .skills => try self.writeSkillManagement(writer, text, null),
-                    .mcp => try self.writeMcpProjection(writer, text),
-                    .schedules => {
-                        const authority = self.scheduleAuthority();
-                        self.schedule.writeProjection(writer, .{ .context = text, .write_json_fn = view_read.Text.writeCallback }, authority.binding(), self.scheduleTaskEffects()) catch return error.SnapshotTooLarge;
-                    },
-                }
-                writer.writeByte('}') catch return error.SnapshotTooLarge;
-            },
-            .searchIndex => {
-                if (request.search) {
-                    try self.task_runtime.writeSearchProjection(writer, self.taskRuntimeProjectionEffects(text).text, request.search_query, request.search_cursor, self.task_runtime.searchRevision(), self.projection_security_epoch);
-                } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-            },
-        }
-    }
-
-    fn writeViewReceipts(self: *const Runtime, writer: *std.Io.Writer, queries: []const ViewReceiptQuery, results: bool, text: *const view_read.Text) Error!void {
-        writer.writeByte('[') catch return error.SnapshotTooLarge;
-        for (queries, 0..) |query, index| {
-            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            writer.print("{{\"taskId\":\"{d}\",\"operationId\":", .{query.task_id}) catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, query.operation_id);
-            if (results) writer.print(",\"observed\":{}", .{self.task_runtime.hasInputReceipt(query.task_id, query.operation_id)}) catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeByte(']') catch return error.SnapshotTooLarge;
+        return snapshot_view.writeSnapshotRange(self, read_id, output, offset, length);
     }
 
     fn writeAutomaticWorkspaceRootConfiguration(
@@ -7945,71 +6937,11 @@ pub const Runtime = struct {
         writer: *std.Io.Writer,
         text: *const view_read.Text,
     ) Error!void {
-        const view = self.automaticWorkspaceRootConfiguration();
-        const redacted = if (view.canonical_root) |root|
-            text.contains(root)
-        else
-            false;
-        writer.print(
-            "{{\"generation\":\"{d}\",\"mode\":",
-            .{view.generation},
-        ) catch return error.SnapshotTooLarge;
-        if (view.mode) |mode|
-            writer.print("\"{s}\"", .{@tagName(mode)}) catch
-                return error.SnapshotTooLarge
-        else
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"canonicalRoot\":") catch
-            return error.SnapshotTooLarge;
-        if (view.canonical_root) |root|
-            try text.writeJson(writer, root)
-        else
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"health\":\"{s}\",\"redacted\":{},\"canChoose\":{},\"canReset\":{},\"canRetry\":{}}}", .{
-            @tagName(view.health),
-            redacted,
-            view.can_choose,
-            view.can_reset,
-            view.can_retry,
-        }) catch return error.SnapshotTooLarge;
+        return snapshot_view.writeAutomaticWorkspaceRootConfiguration(self, writer, text);
     }
 
     fn writeModelMetadata(writer: *std.Io.Writer, metadata: models_contract.ModelMetadata) Error!void {
-        var input_buffer: [20]u8 = undefined;
-        var output_buffer: [20]u8 = undefined;
-        const input: ?[]const u8 = if (metadata.max_input_tokens) |limit|
-            std.fmt.bufPrint(&input_buffer, "{d}", .{limit}) catch unreachable
-        else
-            null;
-        const output: ?[]const u8 = if (metadata.max_output_tokens) |limit|
-            std.fmt.bufPrint(&output_buffer, "{d}", .{limit}) catch unreachable
-        else
-            null;
-        const caps = metadata.capabilities;
-        std.json.Stringify.value(.{
-            .maxInputTokens = input,
-            .maxOutputTokens = output,
-            .capabilities = .{
-                .textInput = caps.text_input,
-                .audioInput = caps.audio_input,
-                .videoInput = caps.video_input,
-                .output = caps.output,
-                .imageInput = caps.image_input,
-                .pdfInput = caps.pdf_input,
-                .batch = caps.batch,
-                .citations = caps.citations,
-                .codeExecution = caps.code_execution,
-                .structuredOutputs = caps.structured_outputs,
-                .thinking = caps.thinking,
-                .effort = caps.effort,
-                .contextManagement = .{
-                    .supported = caps.context_management.supported,
-                    .clearThinking20251015 = caps.context_management.clear_thinking_20251015,
-                    .clearToolUses20250919 = caps.context_management.clear_tool_uses_20250919,
-                    .compact20260112 = caps.context_management.compact_20260112,
-                },
-            },
-        }, .{}, writer) catch return error.SnapshotTooLarge;
+        return snapshot_view.writeModelMetadata(writer, metadata);
     }
 
     fn writeAccount(
@@ -8017,290 +6949,21 @@ pub const Runtime = struct {
         writer: *std.Io.Writer,
         text: *const view_read.Text,
     ) Error!void {
-        const view = self.accountView();
-        const actions = view.actions;
-        writer.print(
-            "{{\"state\":\"{s}\",\"actions\":{{\"cancel\":{},\"retry\":{},\"login\":{},\"logout\":{},\"clear\":{}}},\"unreachable\":{},\"attempt\":",
-            .{ @tagName(view.state), actions.cancel, actions.retry, actions.login, actions.logout, actions.clear, view.cannot_reach },
-        ) catch return error.SnapshotTooLarge;
-        if (view.attempt) |attempt| {
-            writer.print("{{\"id\":\"{d}\",\"action\":\"{s}\",\"outcome\":", .{ attempt.id, @tagName(attempt.action) }) catch
-                return error.SnapshotTooLarge;
-            if (attempt.outcome) |outcome|
-                writer.print("\"{s}\"", .{@tagName(outcome)}) catch return error.SnapshotTooLarge
-            else
-                writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.print(",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{@tagName(attempt.error_code)}) catch
-                return error.SnapshotTooLarge;
-            try text.writeJson(writer, attempt.safe_diagnostic);
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.writeAll(",\"accountId\":") catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.account_id);
-        writer.writeAll(",\"displayName\":") catch
-            return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.display_name);
-        writer.writeAll(",\"emailHint\":") catch
-            return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.email_hint);
-        writer.writeAll(",\"phoneHint\":") catch
-            return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.phone_hint);
-        writer.print(",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{
-            @tagName(view.error_code),
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, view.safe_diagnostic);
-        const summary = view.summary;
-        writer.print(",\"summary\":{{\"operation\":\"{s}\",\"usageEligibility\":\"{s}\",\"history\":{{\"availability\":\"{s}\",\"startDate\":", .{
-            @tagName(summary.operation),
-            @tagName(summary.usage_eligibility),
-            @tagName(summary.history.availability),
-        }) catch return error.SnapshotTooLarge;
-        try writeNullableProjectedJsonValue(writer, summary.history.start_date, text);
-        writer.writeAll(",\"endDate\":") catch return error.SnapshotTooLarge;
-        try writeNullableProjectedJsonValue(writer, summary.history.end_date, text);
-        writer.writeAll(",\"days\":[") catch return error.SnapshotTooLarge;
-        for (summary.history.days, 0..) |day, index| {
-            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            writer.writeAll("{\"date\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.date);
-            writer.writeAll(",\"inputTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.input_tokens);
-            writer.writeAll(",\"outputTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.output_tokens);
-            writer.writeAll(",\"cacheCreationTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.cache_creation_tokens);
-            writer.writeAll(",\"cacheReadTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.cache_read_tokens);
-            writer.writeAll(",\"totalTokens\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.total_tokens);
-            writer.writeAll(",\"actualCostU\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, day.actual_cost_u);
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeAll("],\"syncedAt\":") catch return error.SnapshotTooLarge;
-        try writeNullableProjectedJsonValue(writer, summary.history.synced_at_unix_ms, text);
-        writer.print(",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{@tagName(summary.history.error_code)}) catch
-            return error.SnapshotTooLarge;
-        try text.writeJson(writer, summary.history.safe_diagnostic);
-        writer.writeAll("}}}") catch return error.SnapshotTooLarge;
-    }
-
-    fn writeNullableProjectedJsonValue(
-        writer: *std.Io.Writer,
-        value: []const u8,
-        text: *const view_read.Text,
-    ) Error!void {
-        if (value.len == 0) {
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        } else {
-            try text.writeJson(writer, value);
-        }
+        return snapshot_view.writeAccount(self, writer, text);
     }
 
     fn writeModels(self: *Runtime, writer: *std.Io.Writer, text: *const view_read.Text) Error!void {
-        const view = self.modelsView();
-        writer.print(
-            "{{\"availability\":\"{s}\",\"persistenceHealth\":\"{s}\",\"providers\":[",
-            .{ @tagName(view.availability), @tagName(view.persistence_health) },
-        ) catch return error.SnapshotTooLarge;
-        for (view.providers, 0..) |provider, provider_index| {
-            if (provider_index != 0) writer.writeByte(',') catch
-                return error.SnapshotTooLarge;
-            writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.id);
-            writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.display_name);
-            writer.print(",\"recommended\":{},\"catalogState\":\"{s}\",\"principalRef\":", .{
-                provider.recommended,
-                @tagName(provider.catalog_state),
-            }) catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.principal_ref);
-            writer.writeAll(",\"models\":") catch return error.SnapshotTooLarge;
-            try writeCatalogModels(writer, provider.models, text);
-            writer.print(",\"catalogGeneration\":\"{d}\",\"sourceGeneration\":\"{d}\",\"errorCode\":\"{s}\",\"safeDiagnostic\":", .{
-                provider.catalog_generation,
-                provider.source_generation,
-                @tagName(provider.error_code),
-            }) catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.safe_diagnostic);
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeAll("],\"defaultSelection\":") catch return error.SnapshotTooLarge;
-        try writeOptionalModelRef(writer, view.default_selection, text);
-        writer.writeAll(",\"defaultSelectionDisplayName\":") catch return error.SnapshotTooLarge;
-        if (view.default_selection_display_name) |name| {
-            try text.writeJson(writer, name);
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"selectionRevision\":\"{d}\",\"operation\":\"{s}\",\"errorCode\":\"{s}\",\"builtinProviderPresets\":[", .{
-            view.selection_revision,
-            @tagName(view.operation),
-            @tagName(view.error_code),
-        }) catch return error.SnapshotTooLarge;
-        for (view.builtin_provider_presets, 0..) |preset, index| {
-            if (index != 0) writer.writeByte(',') catch
-                return error.SnapshotTooLarge;
-            writer.print("{{\"id\":\"{s}\",\"displayName\":", .{@tagName(preset.id)}) catch
-                return error.SnapshotTooLarge;
-            try text.writeJson(writer, preset.display_name);
-            writer.print(",\"protocol\":\"{s}\",\"defaultBaseUrl\":", .{@tagName(preset.protocol)}) catch
-                return error.SnapshotTooLarge;
-            try text.writeJson(writer, preset.default_base_url);
-            writer.writeAll(",\"apiKeyUrl\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, preset.api_key_url);
-            writer.writeAll(",\"documentationUrl\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, preset.documentation_url);
-            writer.writeAll(",\"modelIds\":[") catch return error.SnapshotTooLarge;
-            for (preset.model_ids, 0..) |model_id, model_index| {
-                if (model_index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-                try text.writeJson(writer, model_id);
-            }
-            writer.writeByte(']') catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeAll("],\"customProviders\":[") catch return error.SnapshotTooLarge;
-        try writeCustomProviders(writer, view.custom_providers, text);
-        writer.writeAll("]}") catch return error.SnapshotTooLarge;
-    }
-
-    fn writeOptionalModelRef(
-        writer: *std.Io.Writer,
-        value: ?models_contract.ModelRef,
-        text: *const view_read.Text,
-    ) Error!void {
-        if (value) |model_ref| {
-            writer.writeAll("{\"sourceId\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, model_ref.source_id);
-            writer.writeAll(",\"modelId\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, model_ref.model_id);
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    }
-
-    fn writeCatalogModels(writer: *std.Io.Writer, models: []const models_contract.ModelView, text: *const view_read.Text) Error!void {
-        writer.writeByte('[') catch return error.SnapshotTooLarge;
-        for (models, 0..) |model, index| {
-            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, model.id);
-            writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, model.display_name);
-            writer.writeAll(",\"metadata\":") catch return error.SnapshotTooLarge;
-            try writeModelMetadata(writer, model.metadata);
-            writer.print(",\"metadataProvenance\":\"{s}\",\"reasoningEffort\":", .{@tagName(model.metadata_provenance)}) catch return error.SnapshotTooLarge;
-            writeReasoningEffort(writer, model.reasoning_effort) catch return error.SnapshotTooLarge;
-            writer.writeByte('}') catch return error.SnapshotTooLarge;
-        }
-        writer.writeByte(']') catch return error.SnapshotTooLarge;
-    }
-
-    fn writeReasoningEffort(writer: *std.Io.Writer, value: ?models_contract.ReasoningEffortView) std.Io.Writer.Error!void {
-        const view = value orelse return writer.writeAll("null");
-        try writer.writeAll("{\"efforts\":[");
-        for (view.efforts, 0..) |effort, index| {
-            if (index != 0) try writer.writeByte(',');
-            try writer.print("\"{s}\"", .{@tagName(effort)});
-        }
-        try writer.writeAll("],\"selected\":");
-        if (view.selected) |effort| try writer.print("\"{s}\"", .{@tagName(effort)}) else try writer.writeAll("null");
-        try writer.writeByte('}');
-    }
-
-    fn writeCustomProviders(
-        writer: *std.Io.Writer,
-        providers: []const models_contract.CustomProviderView,
-        text: *const view_read.Text,
-    ) Error!void {
-        for (providers, 0..) |provider, index| {
-            if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.id);
-            writer.writeAll(",\"builtinProviderId\":") catch return error.SnapshotTooLarge;
-            if (provider.builtin_provider_id) |provider_id|
-                writer.print("\"{s}\"", .{@tagName(provider_id)}) catch
-                    return error.SnapshotTooLarge
-            else
-                writer.writeAll("null") catch return error.SnapshotTooLarge;
-            writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.display_name);
-            writer.print(",\"protocol\":\"{s}\",\"normalizedBaseUrl\":", .{@tagName(provider.protocol)}) catch
-                return error.SnapshotTooLarge;
-            try text.writeJson(writer, provider.normalized_base_url);
-            writer.print(",\"state\":\"{s}\",\"credentialStatus\":\"{s}\",\"enabled\":{},\"providerRevision\":\"{d}\",\"sourceGeneration\":\"{d}\",\"catalogGeneration\":\"{d}\",\"models\":[", .{
-                @tagName(provider.state),
-                @tagName(provider.credential_status),
-                provider.enabled,
-                provider.provider_revision,
-                provider.source_generation,
-                provider.catalog_generation,
-            }) catch return error.SnapshotTooLarge;
-            for (provider.models, 0..) |model, model_index| {
-                if (model_index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-                writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-                try text.writeJson(writer, model.id);
-                writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
-                try text.writeJson(writer, model.display_name);
-                writer.writeAll(",\"metadata\":") catch return error.SnapshotTooLarge;
-                try writeModelMetadata(writer, model.metadata);
-                writer.print(",\"metadataProvenance\":\"{s}\",\"testStatus\":\"{s}\",\"ready\":{}", .{
-                    @tagName(model.metadata_provenance),
-                    @tagName(model.test_status),
-                    model.ready,
-                }) catch return error.SnapshotTooLarge;
-                writer.writeByte('}') catch return error.SnapshotTooLarge;
-            }
-            writer.writeAll("]}") catch return error.SnapshotTooLarge;
-        }
+        return snapshot_view.writeModels(self, writer, text);
     }
 
     fn writeNewTaskAdmission(self: *Runtime, writer: *std.Io.Writer) Error!void {
-        const value = self.newTaskAdmissionView();
-        writer.print("{{\"available\":{},\"reason\":\"{s}\",\"metask\":\"{s}\"}}", .{ value.available, @tagName(value.reason), @tagName(value.metask) }) catch return error.SnapshotTooLarge;
+        return snapshot_view.writeNewTaskAdmission(self, writer);
     }
 
-    const WorkspaceViewContext = struct {
-        runtime: *const Runtime,
-        text: *const view_read.Text,
-    };
-
-    fn workspaceViewSignals(
-        context: *const anyopaque,
-        workspace_id: u64,
-    ) WorkspaceSignals {
-        const view: *const WorkspaceViewContext = @ptrCast(@alignCast(context));
-        const facts = view.runtime.task_runtime.workspaceSignals(workspace_id);
-        return .{
-            .running = facts.running,
-            .attention = facts.attention,
-            .failed_or_interrupted = facts.failed_or_interrupted,
-        };
-    }
-
-    fn workspaceViewContainsSensitive(
-        context: *const anyopaque,
-        value: []const u8,
-    ) bool {
-        const view: *const WorkspaceViewContext = @ptrCast(@alignCast(context));
-        return view.text.contains(value);
-    }
-
-    fn workspaceViewWriteJson(
-        context: *const anyopaque,
-        writer: *std.Io.Writer,
-        value: []const u8,
-    ) product_workspace.ViewError!void {
-        const view: *const WorkspaceViewContext = @ptrCast(@alignCast(context));
-        view.text.writeJson(writer, value) catch
-            return error.SnapshotTooLarge;
-    }
+    const WorkspaceViewContext = snapshot_view.WorkspaceViewContext;
 
     fn workspaceViewProvider(context: *const WorkspaceViewContext) product_workspace.ViewProvider {
-        return .{
-            .context = context,
-            .signals_fn = workspaceViewSignals,
-            .contains_sensitive_fn = workspaceViewContainsSensitive,
-            .write_json_fn = workspaceViewWriteJson,
-        };
+        return snapshot_view.workspaceViewProvider(context);
     }
 
     pub fn deinit(self: *Runtime) void {
@@ -8317,10 +6980,10 @@ pub const Runtime = struct {
         if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.history_writer.cancelTimer();
         self.inbox.deinit();
+        self.scheduled_task_requests.deinit();
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
-        for (&self.reference_inputs) |*slot| if (slot.*) |*entry| entry.deinit(self.allocator);
         self.attachments.deinit();
         for (0..self.workspace.slotCount()) |index| {
             const workspace = self.workspace.factsAt(index) orelse continue;
@@ -8386,6 +7049,7 @@ pub const Runtime = struct {
     pub fn shutdownExecutor(self: *Runtime) void {
         self.beginShutdown();
         self.shutdownPermissionReviews();
+        self.shutdownAutomaticTitleJobs();
         self.shutdownAttachmentStagingExecutor();
         self.shutdownFilePreviewExecutor();
         self.shutdownFileChangeExecutor();
@@ -8423,7 +7087,7 @@ pub const Runtime = struct {
         self.executor_shutdown = true;
         // Adopt confirmed history and release approval leases after join,
         // before the final event/checkpoint barrier. No new work is admitted.
-        _ = self.history_writer.syncApproval();
+        _ = task_driver.driveApproval(self);
         self.skill.finishShutdownAfterExecutorJoin(
             self.skillProjectionBudget(),
             catalogSnapshotLimits(self.limits),
@@ -8543,22 +7207,22 @@ pub const Runtime = struct {
             },
             .authority_stable = !self.shutting_down and
                 self.canonical_user_home != null and workspace.exists,
-            .model_selection_availability = self.taskModelSelectionAvailability(query),
+            .model_selection_availability = self.taskModelSelectionAvailability(query, self.metaskGate(metask_use)),
             .model_rebind_required = model_rebind_required,
             .metask_gate = self.metaskGate(metask_use),
         };
     }
 
-    fn taskModelSelectionAvailability(self: *Runtime, query: task_runtime.ProjectionAuthorityQuery) product_task.ModelSelectionAvailability {
-        if (self.shutting_down) return .task_unavailable;
-        const intent_source = switch (self.task_runtime.modelSelectionScope(query.task_id)) {
-            .unavailable => return .task_unavailable,
-            .editable => |source| source,
-        };
-        return switch (models_aggregate.Runtime.selectionCatalogAvailability(self.custom_providers.view(), intent_source)) {
+    /// `gate`: the Metask facts of the same Account sample the projection
+    /// reads.
+    fn taskModelSelectionAvailability(self: *Runtime, query: task_runtime.ProjectionAuthorityQuery, gate: ?MetaskGate) product_task.ModelSelectionAvailability {
+        if (self.shutting_down or self.task_runtime.modelSelectionScope(query.task_id) == .unavailable) return .task_unavailable;
+        return switch (models_aggregate.Runtime.selectionCatalogAvailability(self.custom_providers.view())) {
             .available => .available,
             .catalog_loading => .catalog_loading,
-            .catalog_unavailable => .catalog_unavailable,
+            // Wait for the signed-in account's first catalog only if
+            // no other source can already offer a model.
+            .catalog_unavailable => if (gate != null and gate.? == .absent) .catalog_loading else .catalog_unavailable,
         };
     }
 
@@ -8572,9 +7236,9 @@ pub const Runtime = struct {
     /// unknown Task.
     pub fn taskBindingFacts(self: *Runtime, task_id: u64, use: ?account_contract.Authorization.Use) ?task_runtime.Runtime.BindingFacts {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        const credential_generation = if (usesMetask(facts)) self.admittedMetaskGeneration(use) orelse
+        const credential_generation = if (facts.uses_metask) self.admittedMetaskGeneration(use) orelse
             return .{ .authorized = false } else 0;
-        const target = if (facts.intent) |intent| switch (self.custom_providers.lookup(intent.target, .current)) {
+        const target = if (facts.intent) |intent| switch (self.custom_providers.lookup(intent, .current)) {
             .present => |found| found.target,
             .source_changed, .not_ready, .missing => null,
         } else null;
@@ -8592,44 +7256,43 @@ pub const Runtime = struct {
         const facts = self.task_runtime.modelFacts(task_id) orelse return error.UnknownTask;
         const intent = facts.intent orelse return error.ExecutionUnavailable;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
-        var candidate = (self.custom_providers.resolveModel(intent.target, authority.source_generation, authority.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        var candidate = (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
         errdefer candidate.deinit();
         try self.registerTaskCredential(candidate.input().projectedKey());
         return candidate;
     }
 
-    fn usesMetask(facts: task_runtime.Runtime.ModelFacts) bool {
-        if (facts.intent) |intent| return std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id);
-        return if (facts.installed) |installed| installed.is_metask else false;
-    }
-
+    /// Whether a Task's installed binding may go on: Models still serves
+    /// its model on the route it was bound to.
     fn installedModelAvailable(self: *Runtime, facts: task_runtime.Runtime.ModelFacts) bool {
         const installed = facts.installed orelse return false;
-        const target = installed.target orelse return false;
-        return switch (self.custom_providers.lookup(target, .{ .bound = installed.source_generation })) {
-            .present => |found| found.target.protocol == installed.protocol,
-            .source_changed, .not_ready, .missing => false,
+        return self.custom_providers.lookupBound(installed) == .present;
+    }
+
+    /// What resolving a model reports: an allocation failure, or the model
+    /// is not available now. Every Models error is named.
+    pub fn resolveError(result: models_aggregate.ResolveError!?models_contract.OwnedSourceCandidate) Error!?models_contract.OwnedSourceCandidate {
+        return result catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidProvider, error.CredentialStoreUnavailable, error.ProtocolChanged => error.ExecutionUnavailable,
         };
     }
 
-    fn taskModelIntentAuthority(self: *Runtime, task_id: u64) ?task_runtime.ModelIntentAuthority {
+    pub fn taskModelIntentAuthority(self: *Runtime, task_id: u64) ?task_runtime.ModelIntentAuthority {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
         const intent = facts.intent orelse return null;
         // Metask use requires a current Account authorization.
         // Independent Custom Providers do not inherit that Account gate.
-        if (std.mem.eql(u8, intent.target.source_id, models_contract.metask_source_id)) {
+        if (facts.uses_metask) {
             self.validateTaskMetaskAuthorization(task_id) catch return null;
         }
-        const found = switch (self.custom_providers.lookup(intent.target, .current)) {
+        const found = switch (self.custom_providers.lookup(intent, .current)) {
             .present => |value| value,
             .source_changed, .not_ready, .missing => return null,
         };
         return .{
-            .source_id = intent.target.source_id,
-            .selection_revision = intent.revision,
+            .source_id = found.target.source_id,
+            .selection_revision = facts.intent_revision,
             .source_generation = found.target.source_generation,
             .catalog_generation = found.catalog_generation,
         };
@@ -8641,53 +7304,40 @@ pub const Runtime = struct {
         plan: task_runtime.Runtime.BindingPlan,
         candidate: ?models_contract.OwnedSourceCandidate = null,
 
-        fn deinit(self: *PreparedBinding) void {
+        pub fn deinit(self: *PreparedBinding) void {
             if (self.candidate) |*value| value.deinit();
         }
 
-        fn modelTarget(self: *const PreparedBinding) ?models_contract.SourceCandidateInput {
+        pub fn modelTarget(self: *const PreparedBinding) ?models_contract.SourceCandidateInput {
             return if (self.candidate) |*value| value.input() else null;
         }
     };
 
-    fn prepareTaskBinding(self: *Runtime, task_id: u64) Error!PreparedBinding {
+    pub fn prepareTaskBinding(self: *Runtime, task_id: u64) Error!PreparedBinding {
         const plan = self.taskBindingPlan(task_id, self.metaskUse());
-        const renew = switch (plan) {
+        switch (plan) {
             .blocked => |reason| return switch (reason) {
                 .unknown_task => error.UnknownTask,
                 .intent_unconfirmed => error.TaskPersistenceOutcomeUnknown,
                 .authorization, .model_unavailable => error.ExecutionUnavailable,
             },
             .keep => return .{ .plan = plan },
-            .renew => true,
-            .set_model => |change| change.renew,
-            .rebind, .restore => false,
-        };
+            .renew, .set_model, .rebind, .restore => {},
+        }
         const intent = self.task_runtime.modelFacts(task_id).?.intent.?;
         const authority = self.taskModelIntentAuthority(task_id) orelse return error.ExecutionUnavailable;
-        var candidate = (self.custom_providers.resolveModel(intent.target, authority.source_generation, authority.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
+        var candidate = (try resolveError(self.custom_providers.resolveModel(intent, authority.source_generation, authority.catalog_generation))) orelse return error.ExecutionUnavailable;
         errdefer candidate.deinit();
         const input = candidate.input();
         try self.prepareTaskCredential(input.projectedKey());
-        if (renew) {
-            const renewal = self.task_runtime.renewMetaskCredential(task_id, input.credential_generation, input.api_key, .admission) catch |err| {
-                self.task_runtime.failMetaskCredentialUpdate(task_id, input.credential_generation, err, self.taskRuntimeOperationEffects());
-                return if (err == error.OutOfMemory) error.OutOfMemory else error.ExecutionUnavailable;
-            };
-            switch (renewal) {
-                .unrelated => return error.ExecutionUnavailable,
-                .deferred => return error.TaskBusy,
-                .updated, .unchanged => {},
-            }
+        // Renewing and its failure are Task's to decide and account for.
+        switch (try self.task_runtime.adoptBindingCandidate(task_id, plan, input, self.taskRuntimeOperationEffects())) {
+            .keep => {
+                candidate.deinit();
+                return .{ .plan = .keep };
+            },
+            .install => return .{ .plan = plan, .candidate = candidate },
         }
-        if (plan == .renew) {
-            candidate.deinit();
-            return .{ .plan = .keep };
-        }
-        return .{ .plan = plan, .candidate = candidate };
     }
 
     fn writeTaskCatalogProjection(
@@ -8703,7 +7353,7 @@ pub const Runtime = struct {
         ) catch return error.SnapshotTooLarge;
     }
 
-    fn taskRuntimeProjectionEffects(self: *Runtime, text: *const view_read.Text) task_runtime.ProjectionEffects {
+    pub fn taskRuntimeProjectionEffects(self: *Runtime, text: *const view_read.Text) task_runtime.ProjectionEffects {
         return .{
             .now_ms = self.run_clock.now(),
             .checkpoint_health = self.checkpoint_store_health.load(.acquire),
@@ -8718,6 +7368,7 @@ pub const Runtime = struct {
                 .write_fn = writeTaskCatalogProjection,
             },
             .max_pending_ui_json_bytes = self.limits.max_pending_ui_json_bytes,
+            .office = office_requests.facts(self),
         };
     }
 
@@ -8735,7 +7386,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn writeSkillManagement(
+    pub fn writeSkillManagement(
         self: *Runtime,
         writer: *std.Io.Writer,
         text: *const view_read.Text,
@@ -8755,7 +7406,7 @@ pub const Runtime = struct {
 
     /// A submitted choice exactly as Models has it now; the generations are
     /// Models' to judge, the shape of the request is Control's.
-    fn exactSelection(self: *Runtime, selection: NewTaskModelSelectionInput) ?models_aggregate.Present {
+    pub fn exactSelection(self: *Runtime, selection: NewTaskModelSelectionInput) ?models_aggregate.Present {
         if (!selection.target.valid()) return null;
         return self.custom_providers.exact(selection.target, selection.expected_source_generation, selection.expected_catalog_generation);
     }
@@ -8770,270 +7421,26 @@ pub const Runtime = struct {
             return error.ExecutionUnavailable;
     }
 
-    /// One Account sample for one Schedule call: every definition it judges,
-    /// the timer it arms and the projection it writes see the same
-    /// authorization. A run then meets the Task's own admission, which reads
-    /// the Account again.
-    const ScheduleAuthority = struct {
-        control: *Runtime,
-        use: ?account_contract.Authorization.Use,
+    pub const ScheduleAuthority = schedule_bridge.ScheduleAuthority;
 
-        fn binding(self: *const ScheduleAuthority) product_schedule.ExecutionBinding {
-            return .{
-                .available = !self.control.shutting_down and self.control.skill.identitySourceTrusted(),
-                .automatic_workspace_available = self.control.automaticWorkspacesAvailable(),
-                .context = self,
-                .admit_fn = admit,
-            };
-        }
-
-        fn admit(context: ?*const anyopaque, binding_value: product_schedule.ModelBinding) product_schedule.Admission {
-            const self: *const ScheduleAuthority = @ptrCast(@alignCast(context.?));
-            return self.control.scheduleAdmission(self.use, binding_value);
-        }
-    };
-
-    fn scheduleAuthority(self: *Runtime) ScheduleAuthority {
-        return .{ .control = self, .use = self.metaskUse() };
+    pub fn scheduleAuthority(self: *Runtime) ScheduleAuthority {
+        return schedule_bridge.scheduleAuthority(self);
     }
 
-    /// What one Scheduled Task binding allows now. Reads only `Use`, so the
-    /// Account states behind it are mapped in one place, `Authorization.use`.
-    fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Use, binding: product_schedule.ModelBinding) product_schedule.Admission {
-        const metask = std.mem.eql(u8, binding.model_ref.source_id, models_contract.metask_source_id);
-        if (metask) {
-            switch (use orelse account_contract.Authorization.Use{ .ready = 0 }) {
-                .stop => return .{ .hold = .signed_out },
-                .wait => return .wait,
-                .ready => {},
-            }
-            // Without a catalog for this account its content says nothing
-            // yet; a renewal leaves the catalog as it is.
-            _ = self.admittedMetaskGeneration(use) orelse return .catalog_loading;
-        }
-        return switch (self.custom_providers.lookup(binding.model_ref, .{ .bound = binding.source_generation })) {
-            .not_ready => .catalog_loading,
-            // A Metask source is one account: another account's catalog is
-            // current. A Custom Provider's new key or endpoint never returns.
-            .source_changed => if (metask) .{ .hold = .other_account } else .stop,
-            .missing => .skip,
-            .present => |found| if (found.target.protocol != binding.protocol)
-                .skip
-            else
-                .{ .run = found.catalog_generation },
-        };
+    pub fn scheduleAdmission(self: *Runtime, use: ?account_contract.Authorization.Use, binding: product_schedule.ModelBinding) product_schedule.Admission {
+        return schedule_bridge.scheduleAdmission(self, use, binding);
     }
 
-    /// The launch resolves what the due-time judgment admitted, without
-    /// judging again.
-    fn validateScheduledLaunch(self: *Runtime, input: product_schedule.TaskLaunch) Error!void {
-        var candidate = (self.custom_providers.resolveModel(input.model_ref, input.source_generation, input.catalog_generation) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ExecutionUnavailable,
-        }) orelse return error.ExecutionUnavailable;
-        defer candidate.deinit();
-        if (candidate.input().target.protocol != input.protocol) return error.ExecutionGenerationMismatch;
+    pub fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
+        return schedule_bridge.scheduleTaskEffects(self);
     }
 
-    fn scheduleTaskEffects(self: *Runtime) product_schedule.TaskEffects {
-        return .{
-            .context = self,
-            .has_active_fn = scheduleTaskHasActive,
-            .preflight_fn = scheduleTaskPreflight,
-            .launch_fn = scheduleTaskLaunch,
-            .observe_fn = scheduleTaskObservation,
-            .unattended_run_fn = scheduleTaskUnattendedRun,
-            .awaiting_approval_fn = scheduleTaskAwaitingApproval,
-            .waiting_on_user_fn = scheduleTaskWaitingOnUser,
-            .successor_due_fn = scheduleTaskSuccessorDue,
-        };
+    pub fn scheduleRedaction(self: *Runtime) product_schedule.Redaction {
+        return schedule_bridge.scheduleRedaction(self);
     }
 
-    // guard: owner-callback
-    fn scheduleTaskUnattendedRun(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.unattendedRunActive(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskAwaitingApproval(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.awaitingUnattendedApproval(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskWaitingOnUser(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.unattendedWaitingOnUser(task_id);
-    }
-
-    /// Called inside Schedule's trigger transaction: it registers the fact
-    /// and wakes the composition, and never changes the Task here. Task
-    /// takes it in the next lifecycle pass. A registration lost to memory
-    /// pressure comes again with Schedule's next retry.
-    // guard: owner-callback
-    fn scheduleTaskSuccessorDue(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (std.mem.indexOfScalar(u64, self.successor_due_tasks.items, task_id) == null)
-            self.successor_due_tasks.append(self.allocator, task_id) catch return;
-        _ = self.change_notifier.notify();
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskHasActive(context: *anyopaque, task_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.task_runtime.taskHasActiveOperation(task_id);
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskPreflight(context: *anyopaque, input: product_schedule.TaskLaunch) product_schedule.TaskPreflight {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.history_writer.requiredBlocked()) return .wait;
-        if (self.shutting_down or !self.skill.identitySourceTrusted()) return .{ .retry = error.ExecutionUnavailable };
-        self.validateScheduledLaunch(input) catch |err| return switch (err) {
-            error.ExecutionUnavailable, error.ExecutionInUse, error.ExecutionGenerationMismatch => .{ .retry = err },
-            else => .{ .rejected = err },
-        };
-        return .ready;
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskLaunch(
-        context: *anyopaque,
-        input: product_schedule.TaskLaunch,
-    ) product_schedule.TaskLaunchOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        // The same main-thread occurrence already resolved its exact Models
-        // authority in preflight, before Schedule committed its claim.
-        var prepared = self.prepareScheduledAdmission(input) catch |err| return .{ .rejected = .{
-            .cause = err,
-            .reason = scheduledFailure(err),
-            .task_id = 0,
-        } };
-        const task_id = prepared.taskId();
-        switch (self.commitPreparedScheduleCandidate()) {
-            .committed => {},
-            .failed => {
-                prepared.rollback();
-                return .{ .rejected = .{
-                    .cause = error.TaskPersistenceFailed,
-                    .reason = .task_start_failed,
-                    .task_id = 0,
-                } };
-            },
-            .outcome_unknown => {
-                // The canonical replace may already reference this automatic
-                // directory. Roll back only the in-memory candidate and
-                // preserve the physical root until recovery proves its fate.
-                prepared.abandon();
-                return .{ .rejected = .{
-                    .cause = error.TaskPersistenceOutcomeUnknown,
-                    .reason = .task_start_failed,
-                    .task_id = 0,
-                } };
-            },
-        }
-        _ = prepared.submit() catch |err| {
-            self.history_writer.commitProjection();
-            self.bumpRevision();
-            return .{ .rejected = .{
-                .cause = err,
-                .reason = scheduledFailure(err),
-                .task_id = task_id,
-            } };
-        };
-        self.bumpRevision();
-        return .{ .submitted = task_id };
-    }
-
-    // guard: owner-callback
-    fn scheduleTaskObservation(
-        context: *anyopaque,
-        task_id: u64,
-    ) product_schedule.TaskObservation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (!self.task_runtime.taskExists(task_id)) return .unavailable;
-        const terminal = self.task_runtime.initialRunTerminalSummary(task_id) orelse
-            return .pending;
-        return .{ .terminal = .{
-            .outcome = scheduledTaskOutcome(terminal.outcome),
-            .cause = if (terminal.cause) |cause| scheduledTaskCause(cause) else null,
-            .unapproved_steps = terminal.unapproved_steps,
-        } };
-    }
-
-    fn scheduleRedaction(self: *Runtime) product_schedule.Redaction {
-        return .{
-            .context = self,
-            .redact_fn = redactScheduleProjection,
-            .contains_fn = scheduleProjectionContainsCredential,
-        };
-    }
-
-    fn redactScheduleProjection(
-        context: *anyopaque,
-        projection: product_schedule.MutableProjection,
-        additional_credential: []const u8,
-    ) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        var changed = false;
-        const title_changed = self.redactWithKnownCredentialsNoFail(projection.title);
-        const model_changed = self.redactWithKnownCredentialsNoFail(projection.binding_model);
-        const input_changed = self.redactWithKnownCredentialsNoFail(projection.input);
-        projection.title_redacted.* = projection.title_redacted.* or title_changed;
-        projection.input_redacted.* = projection.input_redacted.* or input_changed;
-        changed = changed or title_changed or model_changed or input_changed;
-        if (additional_credential.len != 0) {
-            const additional_title_changed = redactFixedWidthNoFail(
-                projection.title,
-                additional_credential,
-            );
-            const additional_model_changed = redactFixedWidthNoFail(
-                projection.binding_model,
-                additional_credential,
-            );
-            const additional_input_changed = redactFixedWidthNoFail(
-                projection.input,
-                additional_credential,
-            );
-            projection.title_redacted.* = projection.title_redacted.* or
-                additional_title_changed;
-            projection.input_redacted.* = projection.input_redacted.* or
-                additional_input_changed;
-            changed = changed or additional_title_changed or
-                additional_model_changed or additional_input_changed;
-        }
-        return changed;
-    }
-
-    fn scheduleProjectionContainsCredential(
-        context: *anyopaque,
-        bytes: []const u8,
-    ) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.containsKnownCredential(bytes);
-    }
-
-    fn scheduledTaskDefinition(
-        self: *Runtime,
-        input: ScheduledTaskDefinitionInput,
-        retained: ?ScheduledTaskBindingInput,
-        id: ?u64,
-    ) Error!product_schedule.Definition {
-        const binding: ScheduledTaskBindingInput = if (input.model_selection) |selection| selected: {
-            const found = self.exactSelection(selection) orelse return error.ModelSelectionChanged;
-            try self.checkMetaskAuthorization(selection.target.source_id);
-            break :selected .{ .model_ref = selection.target, .source_generation = selection.expected_source_generation, .protocol = found.target.protocol };
-        } else retained orelse return error.InvalidScheduledTaskInput;
-        const title = try product_schedule.Definition.normalizedTitle(input.title, self.limits.max_task_title_bytes);
-        if (!self.workspace.automaticRootAvailable()) return error.WorkspaceUnavailable;
-        const recurrence = if (input.local_recurrence) |local| resolved: {
-            if (input.recurrence != null) return error.InvalidSchedule;
-            break :resolved try self.schedule.resolveLocalRecurrence(local, id);
-        } else input.recurrence orelse return error.InvalidSchedule;
-        try recurrence.validate();
-        const instruction = try product_schedule.Definition.normalizedInstruction(input.input, self.limits.max_user_message_bytes);
-        return .{ .title = title, .binding = binding, .permission_profile = scheduledPermissionProfile(input.approval_mode), .input = instruction, .recurrence = recurrence, .timezone = input.timezone };
+    fn scheduledTaskDefinition(self: *Runtime, input: ScheduledTaskDefinitionInput, retained: ?ScheduledTaskBindingInput, id: ?u64) Error!product_schedule.Definition {
+        return schedule_bridge.scheduledTaskDefinition(self, input, retained, id);
     }
 
     pub fn taskPersistenceLimits(self: *const Runtime) task_persistence.Limits {
@@ -9046,7 +7453,6 @@ pub const Runtime = struct {
             .allocator = self.allocator,
             .limits = self.taskPersistenceLimits(),
             .copy_fn = copyRestoredTaskText,
-            .copy_receipt_fn = copyRestoredReceiptText,
             .alloc_fn = allocRestoredTaskText,
             .append_text_fn = appendRestoredTaskText,
             .free_fn = freeRestoredTaskText,
@@ -9063,11 +7469,6 @@ pub const Runtime = struct {
     ) task_persistence.ProjectionError![]u8 {
         const self: *Runtime = @ptrCast(@alignCast(context));
         return self.copyBounded(value, max) catch |err| return @errorCast(err);
-    }
-
-    fn copyRestoredReceiptText(context: *anyopaque, value: []const u8, max: usize) task_persistence.ProjectionError![]u8 {
-        const projected = try projectTaskReceiptText(context, value, max, &.{});
-        return projected.value;
     }
 
     fn allocRestoredTaskText(
@@ -9108,7 +7509,7 @@ pub const Runtime = struct {
         // Defaults are a preference, not history; an unreadable value falls
         // back instead of discarding every restorable record.
         const defaults = task_persistence.recoveredDefaults(recovered.value);
-        self.default_approval_mode = defaults.mode;
+        self.task_runtime.restoreApprovalDefault(defaults.mode);
         recovered.degraded = recovered.degraded or defaults.degraded;
         for (recovered.value.failures) |failure|
             try self.recordTaskFailure(failure.task_id, failure.recent_order, failure.reason);
@@ -9317,8 +7718,8 @@ pub const Runtime = struct {
                 .retained = task_frames.retained,
             },
             .state = .{
-                .default_permission_profile = @tagName(self.default_approval_mode.profile()),
-                .default_approval_mode = @tagName(self.default_approval_mode),
+                .default_permission_profile = @tagName(ApprovalMode.profile(task_frames.default_approval_mode)),
+                .default_approval_mode = @tagName(task_frames.default_approval_mode),
                 .next_workspace_id = identity.next_id,
                 .next_workspace_recent_order = identity.next_recent_order,
                 .next_task_id = task_frames.next_task_id,
@@ -9354,12 +7755,6 @@ pub const Runtime = struct {
             .truncated = projected.truncated,
             .redacted = projected.redacted,
         };
-    }
-
-    fn projectTaskReceiptText(context: *anyopaque, value: []const u8, max: usize, sensitive: []const []const u8) (std.mem.Allocator.Error || error{ProjectionCapacity})!task_runtime.ProjectedText {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const projected = self.copySanitizedText(value, max, sensitive, .receipt) catch |err| return @errorCast(err);
-        return .{ .value = projected.value, .truncated = projected.truncated, .redacted = projected.redacted };
     }
 
     fn freeTaskRuntimeText(context: *anyopaque, value: []u8) void {
@@ -9401,11 +7796,10 @@ pub const Runtime = struct {
         self.projection_bytes -= bytes;
     }
 
-    fn taskRuntimeTextProjection(self: *Runtime) task_runtime.TextProjection {
+    pub fn taskRuntimeTextProjection(self: *Runtime) task_runtime.TextProjection {
         return .{
             .context = self,
             .project_fn = projectTaskRuntimeText,
-            .project_receipt_fn = projectTaskReceiptText,
             .discard_candidate_fn = freeTaskRuntimeText,
             .discard_previous_fn = discardPreviousTaskRuntimeText,
             .restore_previous_fn = restorePreviousTaskRuntimeText,
@@ -9413,14 +7807,6 @@ pub const Runtime = struct {
             .reserve_bytes_fn = reserveTaskRuntimeBytes,
             .release_bytes_fn = releaseTaskRuntimeBytes,
         };
-    }
-
-    fn commitPreparedScheduleCandidate(self: *Runtime) task_runtime.DurableCommit {
-        self.history_writer.commitWith(null, .required) catch |err| return switch (err) {
-            error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
-            else => .failed,
-        };
-        return .committed;
     }
 
     fn commitTaskRuntimeCheckpoint(
@@ -9443,7 +7829,7 @@ pub const Runtime = struct {
         if (self.checkpoint_store) |store| store.delete(identity);
     }
 
-    fn taskRuntimeCheckpointEffects(self: *Runtime) task_runtime.CheckpointEffects {
+    pub fn taskRuntimeCheckpointEffects(self: *Runtime) task_runtime.CheckpointEffects {
         return .{
             .context = self,
             .commit_fn = commitTaskRuntimeCheckpoint,
@@ -9451,29 +7837,16 @@ pub const Runtime = struct {
         };
     }
 
-    fn releaseTaskRuntimeSession(
-        context: *anyopaque,
-        task_id: u64,
-    ) task_runtime.SessionReleaseOutcome {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const started = self.task_runtime.beginDetach(
-            task_id,
-            self.taskRuntimeOperationEffects(),
-        ) catch return .failed;
-        return if (started) .started else .unchanged;
-    }
-
-    fn commitTaskRuntimeWithoutTask(
-        context: *anyopaque,
-        workspace_id: u64,
-    ) error{TaskBusy}!task_runtime.DurableCommit {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// `commit_removal`, for the execution table: the required history
+    /// write without a deleting Task's record, with its Automatic Workspace
+    /// and that Workspace's Skill registration when the write committed.
+    pub fn commitTaskRemoval(self: *Runtime, workspace_id: u64) task_runtime.protocol.RemovalResult {
         var removed_workspace = self.workspace.takeAutomatic(workspace_id);
-        const outcome: task_runtime.DurableCommit = outcome: {
+        const outcome: task_runtime.protocol.RemovalResult = outcome: {
             self.history_writer.commitIfConfigured(.required) catch |err| break :outcome switch (err) {
                 error.TaskBusy => {
                     if (removed_workspace) |*removed| self.workspace.rollbackAutomatic(removed);
-                    return error.TaskBusy;
+                    return .writer_busy;
                 },
                 error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
                 else => .failed,
@@ -9495,51 +7868,31 @@ pub const Runtime = struct {
                 if (removed_workspace) |*removed|
                     self.workspace.rollbackAutomatic(removed);
             },
+            .writer_busy => unreachable,
         }
         return outcome;
     }
 
-    fn deleteTaskRuntimeCheckpointTask(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.checkpoint_store) |store| store.deleteTask(task_id);
-    }
-
-    fn deleteTaskRuntimeFileChanges(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.file_change_store) |store| store.deleteTask(task_id);
-    }
-
-    fn deleteTaskRuntimeAttachments(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.attachments.deleteTaskFiles(task_id);
-    }
-
-    fn taskResourcesQuiescent(context: *anyopaque, task_id: u64, workspace_id: u64) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const workspace = self.workspace.facts(workspace_id) orelse return false;
-        return (workspace.kind != .automatic or !self.skill.hasWorkspaceJob(workspace_id)) and
-            (if (self.file_change_lane) |lane| !lane.hasTaskJob(task_id) else true);
-    }
-
-    fn taskRecordDeleted(context: *anyopaque, task_id: u64) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+    /// Leaf effect `task_removed`: what other owners held for a deleted Task.
+    pub fn releaseRemovedTask(self: *Runtime, task_id: u64) void {
         if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
         // The history no longer has the Task, so nothing reaches its draft.
         if (self.drafts_port) |port| port.remove_task_fn(port.context, task_id);
     }
 
-    fn taskRuntimeDeletionEffects(self: *Runtime) task_runtime.DeletionEffects {
-        return .{
-            .context = self,
-            .release_session_fn = releaseTaskRuntimeSession,
-            .commit_without_task_fn = commitTaskRuntimeWithoutTask,
-            .resources_quiescent_fn = taskResourcesQuiescent,
-            .task_deleted_fn = taskRecordDeleted,
-            .delete_checkpoint_task_fn = deleteTaskRuntimeCheckpointTask,
-            .delete_file_change_task_fn = deleteTaskRuntimeFileChanges,
-            .delete_attachment_task_fn = deleteTaskRuntimeAttachments,
-            .release = self.taskRuntimeReleaseEffects(),
-        };
+    /// Leaf effect `delete_task_storage`: the deleted Task's blobs.
+    pub fn deleteRemovedTaskStorage(self: *Runtime, task_id: u64) void {
+        if (self.checkpoint_store) |store| store.deleteTask(task_id);
+        if (self.file_change_store) |store| store.deleteTask(task_id);
+        self.attachments.deleteTaskFiles(task_id);
+    }
+
+    /// What a deletion waits on outside Task: the catalog job of its
+    /// Automatic Workspace and the file change lane's jobs for it.
+    pub fn taskRemovalQuiescent(self: *const Runtime, task_id: u64, workspace_id: u64) bool {
+        const workspace = self.workspace.facts(workspace_id) orelse return false;
+        return (workspace.kind != .automatic or !self.skill.hasWorkspaceJob(workspace_id)) and
+            (if (self.file_change_lane) |lane| !lane.hasTaskJob(task_id) else true);
     }
 
     fn cancelTaskRuntimeExecutor(context: *anyopaque, identity: *anyopaque) bool {
@@ -9578,7 +7931,7 @@ pub const Runtime = struct {
     }
 
     // guard: owner-callback
-    fn ignoreTaskWorkspaceOrder(_: *anyopaque, _: u64) void {}
+    pub fn ignoreTaskWorkspaceOrder(_: *anyopaque, _: u64) void {}
 
     pub fn ignoredWorkspaceOrder(self: *Runtime) task_runtime.WorkspaceOrderEffect {
         return .{ .context = self, .manual = false, .recent_order = 0, .apply_fn = ignoreTaskWorkspaceOrder, .rollback_fn = ignoreTaskWorkspaceOrder };
@@ -9694,7 +8047,8 @@ pub const Runtime = struct {
 
     pub fn taskRuntimeOperationEffects(self: *Runtime) task_runtime.OperationEffects {
         return .{
-            .mcp_installation = if (self.mcp) |*runtime| runtime.installationInput(self.io) else null,
+            .mcp_manage = if (self.mcp) |*runtime| runtime.manageInput(self.io) else null,
+            .schedule_tool = self.scheduled_task_requests.input(self.io),
             .run_clock = self.run_clock,
             .text = self.taskRuntimeTextProjection(),
             .release = self.taskRuntimeReleaseEffects(),
@@ -9709,10 +8063,6 @@ pub const Runtime = struct {
                     .notify_fn = self.change_notifier.wake,
                 },
                 .run_trace = self.run_trace,
-                .completion_factory = .{
-                    .context = self.completion_factory.context,
-                    .create_fn = self.completion_factory.create_fn,
-                },
                 .checkpoint = .{
                     .allocator = self.allocator,
                     .io = self.io,
@@ -9737,9 +8087,10 @@ pub const Runtime = struct {
         };
     }
 
-    fn redactTaskRuntimeProducts(context: *anyopaque, credential: []const u8) void {
+    // guard: owner-callback
+    fn retireTaskRuntimeCredentialOutside(context: *anyopaque, credential: []const u8, scrubbed: task_runtime.protocol.CredentialsScrubbed) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        self.retireProjectionCredential(credential);
+        self.retireCredentialOutsideTask(credential, scrubbed);
     }
 
     // guard: owner-callback
@@ -9749,32 +8100,27 @@ pub const Runtime = struct {
         self.projection_bytes -= bytes;
     }
 
-    fn taskRuntimeReleaseEffects(self: *Runtime) task_runtime.ReleaseEffects {
+    pub fn taskRuntimeReleaseEffects(self: *Runtime) task_runtime.ReleaseEffects {
         return .{
             .context = self,
             .prepare_credential_release_fn = prepareTaskRuntimeCredentialRelease,
-            .redact_all_fn = redactTaskRuntimeProducts,
+            .retire_outside_task_fn = retireTaskRuntimeCredentialOutside,
             .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
             .discard_retry_attachment_fn = discardRetryAttachment,
+            .redaction = self.taskRedactionEffects(),
         };
     }
 
+    // guard: owner-callback
     fn prepareTaskRuntimeCredentialRelease(context: *anyopaque, credential: []const u8) bool {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        defer self.publishScheduleChangesNoFail();
+        defer self.publishScheduleChangesOutsideTask();
         return self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
-    }
-
-    fn retireRecoveryCheckpoint(context: *anyopaque, identity: checkpoint_store.Identity) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return;
-        if (self.checkpoint_store) |store|
-            self.task_runtime.retireCheckpoint(store, identity, self.approvalExecutor(), self.approvalNotifier());
     }
 
     const HistoryWritePurpose = history_writer.HistoryWritePurpose;
 
-    fn prepareAutomaticWorkspace(self: *Runtime) Error!PreparedAutomaticBinding {
+    pub fn prepareAutomaticWorkspace(self: *Runtime) Error!PreparedAutomaticBinding {
         const had_root = self.workspace.automaticRootAvailable();
         var preparation = self.workspace.prepareAutomatic(
             "",
@@ -9851,8 +8197,7 @@ pub const Runtime = struct {
                     return error.UnknownWorkspace;
                 if (workspace.epoch != project.workspace_epoch)
                     return error.WorkspaceEpochMismatch;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 if (self.task_runtime.hasActiveOperation(project.workspace_id))
                     return error.TaskBusy;
@@ -9873,8 +8218,7 @@ pub const Runtime = struct {
                     return error.UnknownWorkspace;
                 if (workspace.epoch != project.workspace_epoch)
                     return error.WorkspaceEpochMismatch;
-                if (workspace.kind != .manual or !workspace.visible or
-                    workspace.authorization != .available)
+                if (!workspace.directoryManageable())
                     return error.WorkspaceUnavailable;
                 try self.bindSkillWorkspace(project.workspace_id);
             },
@@ -9898,7 +8242,7 @@ pub const Runtime = struct {
         self.publishSkillManagementChanges(previous_health);
     }
 
-    fn commitMcpRefreshJobNoFail(self: *Runtime) bool {
+    pub fn commitMcpRefreshJobNoFail(self: *Runtime) bool {
         const runtime = if (self.mcp) |*value| value else return false;
         const changed = runtime.syncRefreshJob();
         return runtime.syncFreshness() or changed;
@@ -9911,18 +8255,17 @@ pub const Runtime = struct {
     /// Completes the second phase of Workspace removal only after every Task
     /// Session in that Workspace has reached a stable terminal owner state.
     /// A close failure restores admission so the user can retry explicitly.
-    fn finalizeWorkspaceRemovalsNoFail(self: *Runtime) bool {
+    pub fn finalizeWorkspaceRemovalsNoFail(self: *Runtime) bool {
         var changed = false;
         for (0..self.workspace.slotCount()) |index| {
-            const workspace = self.workspace.factsAt(index) orelse continue;
-            if (!workspace.visible or workspace.authorization != .removing) continue;
-            const state: product_workspace.RemovalState = switch (self.task_runtime.workspaceRemovalState(workspace.id)) {
+            const id = self.workspace.removingAt(index) orelse continue;
+            const state: product_workspace.RemovalState = switch (self.task_runtime.workspaceRemovalState(id)) {
                 .close_failed => .close_failed,
                 .pending => .pending,
                 .ready => .ready,
             };
-            if (self.workspace.applyRemovalState(workspace.id, state)) {
-                const updated = self.workspace.facts(workspace.id) orelse unreachable;
+            if (self.workspace.applyRemovalState(id, state)) {
+                const updated = self.workspace.facts(id) orelse unreachable;
                 self.updateBoundSkillWorkspace(updated);
                 changed = true;
             }
@@ -9961,24 +8304,29 @@ pub const Runtime = struct {
         self.syncHistoryCredentials(&.{}, null);
     }
 
+    /// Every projection is scrubbed of Account's tokens: outside Task as
+    /// Account's walk visits each one, then every Task scrubs itself on its
+    /// own walk over the same tokens.
     fn scrubAccountTokens(self: *Runtime, source: account_contract.AccessTokenProjection) bool {
         const Scrub = struct {
             control: *Runtime,
             rewrote: bool = false,
-            fn scrubAccountToken(context: *anyopaque, token: []const u8) std.mem.Allocator.Error!void {
+            fn scrubOutsideTask(context: *anyopaque, token: []const u8) std.mem.Allocator.Error!void {
                 const scrub: *@This() = @ptrCast(@alignCast(context));
-                scrub.rewrote = scrub.control.redactAllProductProjectionsNoFail(token) or scrub.rewrote;
+                scrub.rewrote = scrub.control.redactProductProjectionsOutsideTaskNoFail(token) or scrub.rewrote;
             }
         };
         var scrub: Scrub = .{ .control = self };
-        source.visit(&scrub, Scrub.scrubAccountToken) catch unreachable;
-        return scrub.rewrote;
+        source.visit(&scrub, Scrub.scrubOutsideTask) catch unreachable;
+        const tasks = self.task_runtime.noteCredentialsLearned(.{ .source = .{ .context = source.context, .visit_fn = source.visit_fn } }, self.taskRedactionEffects());
+        if (tasks.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        return scrub.rewrote or tasks.rewrote;
     }
 
     /// The credentials Host owners hold, which the projection masks and
     /// refuses on; a Task reports its own through the Task runtime. Each value
     /// is borrowed for the duration of its callback only.
-    fn visitOwnerCredentials(
+    pub fn visitOwnerCredentials(
         self: *const Runtime,
         context: *anyopaque,
         visit_fn: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void,
@@ -9997,33 +8345,85 @@ pub const Runtime = struct {
             control: *Runtime,
             admitted: bool = false,
             unknown: bool = false,
+            /// Whether retiring a key rewrote a projection outside Task.
+            retired_rewrote: bool = false,
+            /// Copies of the keys the walk admitted and retired: Models lends
+            /// each only for its callback, and every Task scrubs itself of
+            /// them once the walk is over, on Control's own stack.
+            learned: std.ArrayList([]u8) = .empty,
+            retired: std.ArrayList([]u8) = .empty,
+
+            /// False when no copy can be made: the key is refused or held
+            /// for now, as when Schedule cannot scrub it.
+            fn keep(batch: *@This(), list: *std.ArrayList([]u8), value: []const u8) bool {
+                const allocator = batch.control.allocator;
+                const copy = allocator.dupe(u8, value) catch return false;
+                list.append(allocator, copy) catch {
+                    std.crypto.secureZero(u8, copy);
+                    allocator.free(copy);
+                    return false;
+                };
+                return true;
+            }
+
+            fn forgetLast(batch: *@This(), list: *std.ArrayList([]u8)) void {
+                const copy = list.pop().?;
+                std.crypto.secureZero(u8, copy);
+                batch.control.allocator.free(copy);
+            }
+
+            fn deinit(batch: *@This()) void {
+                for ([_]*std.ArrayList([]u8){ &batch.learned, &batch.retired }) |list| {
+                    for (list.items) |copy| {
+                        std.crypto.secureZero(u8, copy);
+                        batch.control.allocator.free(copy);
+                    }
+                    list.deinit(batch.control.allocator);
+                }
+            }
 
             // The same steps as any credential learned
-            // (`registerProjectionCredential`), with what was shown revoked
-            // and the history store told once for the batch.
+            // (`registerProjectionCredential`); every Task scrubs itself
+            // after the walk, what was shown is revoked and the history
+            // store told once for the batch.
             fn admitProviderKey(context: *anyopaque, value: []const u8) bool {
                 const batch: *@This() = @ptrCast(@alignCast(context));
                 const control = batch.control;
-                _ = control.schedule.prepareCredentialRedaction(value, control.scheduleRedaction()) catch return false;
+                if (!batch.keep(&batch.learned, value)) return false;
+                _ = control.schedule.prepareCredentialRedaction(value, control.scheduleRedaction()) catch {
+                    batch.forgetLast(&batch.learned);
+                    return false;
+                };
                 if (control.registerProjectionCredential(value)) batch.unknown = true;
-                _ = control.scrubTasksOfCredentials(&.{value});
                 batch.admitted = true;
                 return true;
             }
 
-            fn retire(context: *anyopaque, value: []const u8) bool {
-                const control = @as(*@This(), @ptrCast(@alignCast(context))).control;
+            fn retireProviderKey(context: *anyopaque, value: []const u8) bool {
+                const batch: *@This() = @ptrCast(@alignCast(context));
+                const control = batch.control;
                 // Nothing is shown after shutdown; a Task's copy is released
                 // with the Task.
                 if (control.shutting_down or control.task_runtime.retainsCredential(value)) return true;
-                if (!control.schedule.prepareCredentialRelease(value, control.scheduleRedaction())) return false;
-                control.retireProjectionCredential(value);
+                if (!batch.keep(&batch.retired, value)) return false;
+                if (!control.schedule.prepareCredentialRelease(value, control.scheduleRedaction())) {
+                    batch.forgetLast(&batch.retired);
+                    return false;
+                }
+                if (value.len != 0) batch.retired_rewrote = control.redactProductProjectionsOutsideTaskNoFail(value) or batch.retired_rewrote;
                 return true;
             }
         };
         var batch: Batch = .{ .control = self };
-        self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admitProviderKey, .retire_fn = Batch.retire });
+        defer batch.deinit();
+        self.custom_providers.syncResidentCredentials(.{ .context = &batch, .admit_fn = Batch.admitProviderKey, .retire_fn = Batch.retireProviderKey });
+        if (batch.retired.items.len != 0) {
+            const tasks = self.scrubTasksOfCredentials(batch.retired.items);
+            if (tasks or batch.retired_rewrote) self.invalidateProjectionSecurity();
+            self.syncHistoryCredentials(&.{}, null);
+        }
         if (!batch.admitted) return;
+        _ = self.scrubTasksOfCredentials(batch.learned.items);
         if (batch.unknown) self.invalidateProjectionSecurity();
         self.syncHistoryCredentials(&.{}, null);
     }
@@ -10046,7 +8446,7 @@ pub const Runtime = struct {
         }
     };
 
-    fn ownerCredentialQuery(self: *const Runtime, query: OwnerCredentialQuery) OwnerCredentialQuery {
+    pub fn ownerCredentialQuery(self: *const Runtime, query: OwnerCredentialQuery) OwnerCredentialQuery {
         var result = query;
         self.visitOwnerCredentials(&result, OwnerCredentialQuery.visit) catch unreachable;
         return result;
@@ -10101,7 +8501,7 @@ pub const Runtime = struct {
 
     /// Step 2: every Task. True when a projection was rewritten.
     fn scrubTasksOfCredentials(self: *Runtime, credentials: []const []const u8) bool {
-        const scrubbed = self.task_runtime.noteCredentialsLearned(credentials, self.taskRedactionEffects());
+        const scrubbed = self.task_runtime.noteCredentialsLearned(.{ .values = credentials }, self.taskRedactionEffects());
         if (scrubbed.history_write_failed) self.history_writer.markWriteFailed(.unknown);
         return scrubbed.rewrote;
     }
@@ -10133,6 +8533,32 @@ pub const Runtime = struct {
         if (credentials.len == 0) return;
         self.task_driver.schedule_changed = true;
         if (self.finishLearningCredentials(credentials)) self.bumpRevision();
+    }
+
+    /// A credential Task let go, scrubbed from every Task by Task itself:
+    /// the rest of the retirement, outside Task.
+    fn retireCredentialOutsideTask(self: *Runtime, credential: []const u8, scrubbed: task_runtime.protocol.CredentialsScrubbed) void {
+        if (credential.len == 0) return;
+        if (scrubbed.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        if (self.redactProductProjectionsOutsideTaskNoFail(credential) or scrubbed.rewrote) self.invalidateProjectionSecurity();
+        self.syncHistoryCredentials(&.{}, credential.ptr);
+    }
+
+    /// `retire_credential`, for the execution table: Schedule prepares to
+    /// let the credential go, then every projection outside Task is
+    /// scrubbed. A Schedule change is published when the driver's pass ends.
+    pub fn retireTaskCredentialOutside(self: *Runtime, credential: []const u8) task_runtime.protocol.RetirementResult {
+        const prepared = self.schedule.prepareCredentialRelease(credential, self.scheduleRedaction());
+        self.task_driver.schedule_changed = true;
+        if (!prepared) return .deferred;
+        return .{ .scrubbed_outside_task = .{ .rewrote = credential.len != 0 and self.redactProductProjectionsOutsideTaskNoFail(credential) } };
+    }
+
+    /// Leaf effect `credential_retired`: Task scrubbed and released it.
+    pub fn finishCredentialRetirement(self: *Runtime, retired: task_runtime.protocol.CredentialRetired) void {
+        if (retired.history_write_failed) self.history_writer.markWriteFailed(.unknown);
+        if (retired.rewrote) self.invalidateProjectionSecurity();
+        self.syncHistoryCredentials(&.{}, null);
     }
 
     /// What was shown was masked by more than will be known from here on, so
@@ -10168,7 +8594,7 @@ pub const Runtime = struct {
         self.task_runtime.visitExecutionCredentials(&collected, Collection.visit) catch {
             complete = false;
         };
-        const status = self.task_persistence.credentials(collected.values.items, complete, .{ .context = self, .apply_fn = scrubPreservedHistory });
+        const status = self.task_persistence.credentials(collected.values.items, complete, .{ .context = &self.task_runtime, .apply_fn = task_runtime.scrubPreservedHistory });
         self.task_persistence.security_epoch = status.epoch;
         // A write or readback holds the store: it runs this maintenance
         // before it releases, and the next sync reads what it found.
@@ -10216,7 +8642,28 @@ pub const Runtime = struct {
 
     /// A Run's file readers under `root`, lent to Task with its leaves.
     pub fn taskFileReaders(self: *Runtime, root: []const u8) task_runtime.FileReaderPreparation {
-        return .{ .context = self, .workspace_root = root, .prepare_fn = @import("file_readers.zig").prepare };
+        return .{ .context = self, .workspace_root = root, .prepare_fn = prepareTaskFileReaders };
+    }
+
+    /// A Run's file readers, prepared from what Control gathers for them
+    /// (S12): the readers never hold Control.
+    // guard: owner-callback
+    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, interaction: task_runtime.PermissionInteraction) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        const effects = self.file_readers orelse return null;
+        return @import("file_readers.zig").prepare(.{
+            .allocator = self.allocator,
+            .io = self.io,
+            .effects = effects,
+            .vision = self.custom_providers.visionTarget(execution.input().target),
+            .attachments = &self.attachments,
+            .cursor_secret = &self.office_cursor_secret,
+            .relocations = self.data_root_relocations.items,
+            .office_python = &self.office_python,
+            .office_jobs = self.office_jobs,
+            .office_handoff = &self.office_handoff,
+            .notifier = .{ .context = self.change_notifier.context, .wake = self.change_notifier.wake },
+        }, root, record, execution, input, interaction);
     }
 
     pub fn taskRedactionEffects(self: *Runtime) task_runtime.RedactionEffects {
@@ -10462,11 +8909,10 @@ pub const Runtime = struct {
         max: usize,
         credentials: []const []const u8,
     ) Error!ProjectedCopy {
-        return self.copySanitizedText(value, max, credentials, .display);
+        return self.copySanitizedText(value, max, credentials);
     }
 
-    const TextRetention = enum { display, receipt };
-    fn copySanitizedText(self: *Runtime, value: []const u8, max: usize, credentials: []const []const u8, retention: TextRetention) Error!ProjectedCopy {
+    fn copySanitizedText(self: *Runtime, value: []const u8, max: usize, credentials: []const []const u8) Error!ProjectedCopy {
         // Synchronous main-thread preparation may borrow these values. Include
         // every live owner, so another Task's old token is sanitized before it
         // becomes product history, including matches across the truncation edge.
@@ -10495,10 +8941,7 @@ pub const Runtime = struct {
             known.values.items,
         );
         return .{
-            .value = switch (retention) {
-                .display => try self.copyBounded(scratch[0..result.len], max),
-                .receipt => try self.allocator.dupe(u8, scratch[0..result.len]),
-            },
+            .value = try self.copyBounded(scratch[0..result.len], max),
             .truncated = result.truncated,
             .redacted = result.redacted,
         };
@@ -10571,7 +9014,7 @@ pub const Runtime = struct {
         return redacted;
     }
 
-    fn liveViewText(self: *const Runtime) view_read.Text {
+    pub fn liveViewText(self: *const Runtime) view_read.Text {
         return .{
             .allocator = self.allocator,
             .source = .{ .live = .{
@@ -10607,16 +9050,10 @@ pub const Runtime = struct {
         return self.knownCredentialEndAtCodepoint(value, start);
     }
 
-    fn containsKnownCredential(self: *const Runtime, value: []const u8) bool {
+    pub fn containsKnownCredential(self: *const Runtime, value: []const u8) bool {
         if (builtin.is_test and self.assembling_snapshot) @panic("snapshot assembly used live text projection");
         if (self.ownerCredentialQuery(.{ .value = value, .kind = .contains }).matched != 0) return true;
         return self.task_runtime.containsExecutionCredential(value);
-    }
-
-    fn scrubPreservedHistory(context: ?*anyopaque, credential: []const u8) bool {
-        const self: *Runtime = @ptrCast(@alignCast(context.?));
-        self.task_runtime.redactPreservedHistory(credential) catch return false;
-        return true;
     }
 
     pub fn containsKnownHistoryCredential(self: *Runtime, state: task_persistence.StateWire, preserved: task_persistence.PreservedFrames) bool {
@@ -10631,7 +9068,7 @@ pub const Runtime = struct {
         return false;
     }
 
-    fn redactWithKnownCredentialsNoFail(
+    pub fn redactWithKnownCredentialsNoFail(
         self: *const Runtime,
         value: []u8,
     ) bool {
@@ -10655,7 +9092,7 @@ pub const Runtime = struct {
         return longest;
     }
 
-    fn knownCredentialEndAtCodepoint(
+    pub fn knownCredentialEndAtCodepoint(
         self: *const Runtime,
         value: []const u8,
         codepoint_start: usize,
@@ -10835,11 +9272,7 @@ pub const Runtime = struct {
     }
 
     pub fn accountCommitSink(self: *Runtime) control_ports.AccountCommitSink {
-        return .{
-            .context = self,
-            .commit_fn = controlCommitAccountChange,
-            .settle_fn = controlSettleAccountChange,
-        };
+        return coordinator_ports.accountCommitSink(self);
     }
 
     pub fn setAccountAuthorization(self: *Runtime, query: account_contract.AuthorizationQuery) void {
@@ -10908,14 +9341,18 @@ pub const Runtime = struct {
         self.retireProjectionCredential(token);
     }
 
-    fn retireQuiescentCredentials(self: *Runtime) void {
-        self.task_runtime.retireQuiescentCredentials(self.taskRuntimeReleaseEffects(), taskHasPendingReview);
+    pub fn retireQuiescentCredentials(self: *Runtime) void {
+        task_driver.driveRetirements(self);
     }
 
-    fn taskHasPendingReview(context: *anyopaque, task_id: u64) bool {
-        const self: *const Runtime = @ptrCast(@alignCast(context));
-        for (self.permission_jobs) |entry| if (entry) |job| {
-            if (job.prepared.identity.task_id == task_id) return true;
+    /// A permission review or an automatic title of the Task is in its job
+    /// lane: what it borrows stays held.
+    pub fn taskAuxiliaryCallPending(self: *const Runtime, task_id: u64) bool {
+        for (self.permission_jobs.jobs) |entry| if (entry) |job| {
+            if (job.work.prepared.identity.task_id == task_id) return true;
+        };
+        for (self.automatic_title_jobs.jobs) |entry| if (entry) |job| {
+            if (job.work.prepared.identity.task_id == task_id) return true;
         };
         return false;
     }
@@ -10925,7 +9362,7 @@ pub const Runtime = struct {
     const MetaskGate = product_task.protocol.MetaskGate;
 
     /// Null only when no Account governs the use.
-    fn metaskGate(self: *Runtime, use: ?account_contract.Authorization.Use) ?MetaskGate {
+    pub fn metaskGate(self: *Runtime, use: ?account_contract.Authorization.Use) ?MetaskGate {
         return switch (use orelse return null) {
             .wait => |epoch| .{ .account_wait = epoch },
             .stop => .stop,
@@ -10938,7 +9375,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn checkMetaskAuthorization(self: *Runtime, provider_id: []const u8) Error!void {
+    pub fn checkMetaskAuthorization(self: *Runtime, provider_id: []const u8) Error!void {
         if (!std.mem.eql(u8, provider_id, models_contract.metask_source_id)) return;
         _ = self.admittedMetaskGeneration(self.metaskUse()) orelse return error.ExecutionUnavailable;
     }
@@ -10964,7 +9401,7 @@ pub const Runtime = struct {
     /// A Task is not bound to a login: any current login admits it.
     fn validateTaskMetaskAuthorization(self: *Runtime, task_id: u64) Error!void {
         const facts = self.task_runtime.modelFacts(task_id) orelse return error.UnknownTask;
-        if (usesMetask(facts)) try self.checkMetaskAuthorization(models_contract.metask_source_id);
+        if (facts.uses_metask) try self.checkMetaskAuthorization(models_contract.metask_source_id);
     }
 
     pub fn setImageRunPreparation(self: *Runtime, preparation: ?control_ports.ImageRunPreparation) void {
@@ -10973,7 +9410,7 @@ pub const Runtime = struct {
 
     /// Where Models reads the Metask credential of the moment when it resolves.
     pub fn setMetaskCredentials(self: *Runtime, credentials: ?models_ports.MetaskCredentials) void {
-        self.custom_providers.metask_credentials = credentials;
+        self.custom_providers.setMetaskCredentials(credentials);
     }
 
     pub fn setVideoRunPreparation(self: *Runtime, preparation: ?control_ports.VideoRunPreparation) void {
@@ -10984,7 +9421,7 @@ pub const Runtime = struct {
         self.file_delivery_preparation = preparation;
     }
 
-    fn prepareRunImage(self: *Runtime, workspace: product_workspace.TaskAuthority) ?product_task.OwnedImageExecution {
+    pub fn prepareRunImage(self: *Runtime, workspace: product_workspace.TaskAuthority) ?product_task.OwnedImageExecution {
         const preparation = self.image_run_preparation orelse return null;
         var image = preparation.prepare(workspace) orelse return null;
         // Scrub facts written before this newly acquired credential was known.
@@ -10996,96 +9433,37 @@ pub const Runtime = struct {
     }
 
     pub fn modelsManagement(self: *Runtime) control_ports.ModelsManagement {
-        return .{
-            .context = self,
-            .prepare_media_candidate_fn = controlPrepareMediaCandidate,
-            .start_custom_providers_fn = controlStartCustomProviders,
-            .start_custom_providers_unavailable_fn = controlStartCustomProvidersUnavailable,
-            .stop_custom_providers_fn = controlStopCustomProviders,
-            .reset_model_store_fn = controlResetModelStore,
-            .create_custom_provider_fn = controlCreateCustomProvider,
-            .create_builtin_provider_fn = controlCreateBuiltinProvider,
-            .update_builtin_provider_base_url_fn = controlUpdateBuiltinProviderBaseUrl,
-            .replace_custom_provider_credential_fn = controlReplaceCustomProviderCredential,
-            .submit_custom_provider_fn = controlSubmitCustomProvider,
-            .begin_custom_provider_probe_fn = controlBeginCustomProviderProbe,
-            .complete_custom_model_test_fn = controlCompleteCustomModelTest,
-            .follow_metask_principal_fn = controlFollowMetaskPrincipal,
-            .set_metask_catalog_active_fn = controlSetMetaskCatalogActive,
-            .metask_catalog_next_fn = controlMetaskCatalogNext,
-            .metask_catalog_due_fn = controlMetaskCatalogDue,
-            .begin_metask_catalog_request_fn = controlBeginMetaskCatalogRequest,
-            .join_metask_catalog_request_fn = controlJoinMetaskCatalogRequest,
-            .complete_metask_catalog_request_fn = controlCompleteMetaskCatalogRequest,
-            .fail_metask_catalog_request_fn = controlFailMetaskCatalogRequest,
-        };
+        return coordinator_ports.modelsManagement(self);
     }
 
     pub fn agentEventConsumer(self: *Runtime) control_ports.AgentEventConsumer {
-        return .{ .context = self, .drain_fn = controlDrainAgentEvents };
+        return coordinator_ports.agentEventConsumer(self);
     }
 
     pub fn mcpManagementPort(self: *Runtime) control_ports.McpManagementPort {
-        return .{
-            .context = self,
-            .installation_request_fn = controlMcpInstallationRequest,
-            .start_installation_fn = controlMcpStartInstallation,
-            .observe_installation_fn = controlMcpObserveInstallation,
-            .next_installation_retry_candidate_fn = controlMcpNextInstallationRetryCandidate,
-            .update_installation_fn = controlMcpUpdateInstallation,
-            .capture_installation_fn = controlMcpCaptureInstallation,
-            .replace_installation_fn = controlMcpReplaceInstallation,
-            .finish_installation_fn = controlMcpFinishInstallation,
-            .cancel_installation_fn = controlMcpCancelInstallation,
-            .release_installation_fn = controlMcpReleaseInstallation,
-            .observe_process_fn = controlMcpObserveProcess,
-            .observe_connection_loss_fn = controlMcpObserveConnectionLoss,
-            .inspect_fn = controlMcpInspect,
-            .write_desired_fn = controlMcpWriteDesired,
-            .commit_http_draft_fn = controlMcpCommitHttpDraft,
-            .begin_connection_test_fn = controlMcpBeginConnectionTest,
-            .complete_connection_test_fn = controlMcpCompleteConnectionTest,
-            .begin_apply_fn = controlMcpBeginApply,
-            .prepare_apply_fn = controlMcpPrepareApply,
-            .complete_apply_fn = controlMcpCompleteApply,
-            .fail_apply_fn = controlMcpFailApply,
-            .authorization_operation_fn = controlMcpAuthorizationOperation,
-            .begin_authorization_fn = controlMcpBeginAuthorization,
-            .advance_authorization_fn = controlMcpAdvanceAuthorization,
-            .finish_authorization_fn = controlMcpFinishAuthorization,
-            .write_approval_fn = controlMcpWriteApproval,
-            .approve_connection_fn = controlMcpApproveConnection,
-            .validate_secret_capture_fn = controlMcpValidateSecretCapture,
-            .capture_static_secret_fn = controlMcpCaptureStaticSecret,
-            .capture_oauth_client_secret_fn = controlMcpCaptureOauthClientSecret,
-            .capture_oauth_resource_fn = controlMcpCaptureOauthResource,
-            .begin_dynamic_registration_fn = controlMcpBeginDynamicRegistration,
-            .complete_dynamic_registration_fn = controlMcpCompleteDynamicRegistration,
-            .begin_code_exchange_fn = controlMcpBeginCodeExchange,
-            .complete_code_exchange_fn = controlMcpCompleteCodeExchange,
-            .authorize_oauth_fn = controlMcpAuthorizeOauth,
-            .clear_oauth_operation_fn = controlMcpClearOauthOperation,
-            .recover_oauth_operation_fn = controlMcpRecoverOauthOperation,
-        };
+        return coordinator_ports.mcpManagementPort(self);
     }
 
     pub fn mcpOauthPort(self: *Runtime) control_ports.McpOauthPort {
-        return .{
-            .context = self,
-            .next_expiry_fn = controlMcpNextOauthExpiry,
-            .begin_refresh_fn = controlMcpBeginOauthRefresh,
-            .complete_refresh_fn = controlMcpCompleteOauthRefresh,
-            .require_reauthorization_fn = controlMcpRequireReauthorization,
-            .clear_operation_fn = controlMcpClearOauthOperation,
-            .recover_operation_fn = controlMcpRecoverOauthOperation,
-        };
+        return coordinator_ports.mcpOauthPort(self);
     }
 
     pub fn scheduleHost(self: *Runtime) control_ports.ScheduleHost {
-        return .{
-            .context = self,
-            .set_background_available_fn = controlSetScheduleBackgroundAvailable,
-        };
+        return coordinator_ports.scheduleHost(self);
+    }
+
+    /// A Schedule change from inside another owner's transition (a release
+    /// leaf Task is lent): published now, and Task's plan dues refreshed
+    /// when the driver's pass ends.
+    fn publishScheduleChangesOutsideTask(self: *Runtime) void {
+        if (!self.schedule.takeChanged()) return;
+        self.task_driver.plan_dues_stale = true;
+        self.bumpRevision();
+    }
+
+    /// Task's waiting cards take the plan due times Schedule answers now.
+    pub fn refreshTaskPlanDues(self: *Runtime) void {
+        _ = self.task_runtime.notePlanDues(self.collectPlanDues(self.scheduleAuthority().binding()));
     }
 
     pub fn publishScheduleChangesNoFail(self: *Runtime) void {
@@ -11097,89 +9475,11 @@ pub const Runtime = struct {
         }
     }
 
-    pub fn updateManagement(self: *Runtime) update.Management {
-        return .{ .context = self, .start_fn = updateStart, .next_check_fn = updateNextCheck, .begin_check_fn = updateBeginCheck, .complete_check_fn = updateCompleteCheck, .begin_download_fn = updateBeginDownload, .complete_download_fn = updateCompleteDownload, .browser_result_fn = updateBrowserResult, .cancel_download_fn = updateCancelDownload, .engine_install_fn = updateEngineInstall, .begin_install_fn = updateBeginInstall, .complete_install_fn = updateCompleteInstall, .begin_launch_fn = updateBeginLaunch, .launch_result_fn = updateLaunchResult, .stop_fn = updateStop };
-    }
-
-    fn updateStart(context: *anyopaque, now_ms: u64, automatic: bool) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return;
-        self.updates.start(now_ms, automatic);
-        self.updateChanged();
-    }
-    fn updateNextCheck(context: *anyopaque) ?u64 {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        return if (self.shutting_down) null else self.updates.next_check_ms;
-    }
-    fn updateBeginCheck(context: *anyopaque) ?update.CheckPreparation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return null;
-        const id = self.updates.beginCheck() orelse return null;
-        self.updateChanged();
-        return .{ .id = id, .target = self.updates.target };
-    }
-    fn updateCompleteCheck(context: *anyopaque, now_ms: u64, id: u64, completion: update.CheckCompletion) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.updates.completeCheck(now_ms, id, completion)) self.updateChanged();
-    }
-    fn updateBeginDownload(context: *anyopaque, expected_version: []const u8) ?update.DownloadPreparation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return null;
-        const result = self.updates.beginDownload(expected_version);
-        self.updateChanged();
-        return result;
-    }
-    fn updateCompleteDownload(context: *anyopaque, id: u64, result: update.HeadResult) ?update.Url {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        const url = self.updates.completeDownload(id, result);
-        self.updateChanged();
-        return url;
-    }
-    fn updateBrowserResult(context: *anyopaque, opened: bool) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.browserResult(opened);
-        self.updateChanged();
-    }
-    fn updateCancelDownload(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.cancelDownload();
-        self.updateChanged();
-    }
-    fn updateEngineInstall(context: *anyopaque, status: update.EngineInstall) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return;
-        self.updates.engineInstall(status);
-        self.updateChanged();
-    }
-
-    fn updateBeginInstall(context: *anyopaque, expected_version: []const u8) ?update.InstallPreparation {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return null;
-        const result = self.updates.beginInstall(expected_version);
-        self.updateChanged();
-        return result;
-    }
-    fn updateCompleteInstall(context: *anyopaque, id: u64, result: update.InstallResult) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.completeInstall(id, result);
-        self.updateChanged();
-    }
-    fn updateBeginLaunch(context: *anyopaque, expected_version: []const u8) ?update.Version {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.shutting_down) return null;
-        const result = self.updates.beginLaunch(expected_version);
-        self.updateChanged();
-        return result;
-    }
-    fn updateLaunchResult(context: *anyopaque, started: bool) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.launchResult(started);
-        self.updateChanged();
-    }
-    fn updateStop(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        self.updates.stop();
-        self.updateChanged();
+    /// Application's installer for the component, or null when it goes.
+    pub fn attachOfficeComponentJobs(self: *Runtime, jobs: ?office_component.Jobs) void {
+        self.office_jobs = jobs;
+        // What the card offers depends on it.
+        self.bumpRevision();
     }
 
     pub fn officeComponentManagement(self: *Runtime) office_component.Management {
@@ -11189,31 +9489,44 @@ pub const Runtime = struct {
     fn officeComponentRecover(context: *anyopaque, description: office_component.Description) ?office_component.Command {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down) return null;
+        defer self.bumpRevision(); // the locked version and sizes are known now
         return self.office_python.recover(description);
     }
     fn officeComponentRequest(context: *anyopaque, now_ms: u64, revision: u32, action: office_component.Action) office_component.Answer {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (self.shutting_down and action != .cancel) return .{ .accepted = false };
         const before = self.office_python.snapshot();
-        const answer = self.office_python.request(revision, action);
+        const answer = self.office_python.requestAt(now_ms, revision, action);
         if (answer.accepted) if (self.log_sink) |sink| sink.record(.info, .@"component.requested", .{
             .component = product_log.literal("office-python"),
             .target = product_log.literal(office_component.target),
             .version = product_log.Version.init(before.version),
             .action = action,
         });
-        if (answer.command) |command| if (command == .install) {
-            self.office_python_started_ms = now_ms;
-        };
-        self.recordOfficeComponentChange(before, now_ms);
+        self.recordOfficeComponentChange(before, now_ms, null);
         return answer;
     }
-    fn officeComponentReport(context: *anyopaque, now_ms: u64, job: office_component.Job, event: office_component.Event) void {
+    fn officeComponentReport(context: *anyopaque, now_ms: u64, job: office_component.Job, event: office_component.Event, cause: ?office_component.Cause) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         const before = self.office_python.snapshot();
-        if (self.office_python.report(job, event)) self.recordOfficeComponentChange(before, now_ms);
+        if (self.office_python.report(job, event)) self.recordOfficeComponentChange(before, now_ms, cause);
     }
-    fn recordOfficeComponentChange(self: *Runtime, before: office_component.Snapshot, now_ms: u64) void {
+    /// Publishes a change of the component. Progress changes only its own
+    /// block; a new phase also changes what each Task's card allows.
+    fn publishOfficeComponentChange(self: *Runtime, before: office_component.Snapshot) void {
+        const after = self.office_python.snapshot();
+        const moved = after.phase != before.phase or after.reason != before.reason or after.revision != before.revision;
+        if (!moved and after.received == before.received) return;
+        if (moved) self.bumpRevision() else {
+            self.encoded_views.invalidate(.context);
+            self.snapshot.markChanged();
+            if (self.revision != std.math.maxInt(u64)) self.revision += 1;
+        }
+        _ = self.change_notifier.notify();
+    }
+    /// `cause` is the error behind a failure the installer reported.
+    fn recordOfficeComponentChange(self: *Runtime, before: office_component.Snapshot, now_ms: u64, cause: ?office_component.Cause) void {
+        self.publishOfficeComponentChange(before);
         const after = self.office_python.snapshot();
         if (after.phase == before.phase and after.reason == before.reason) return;
         if (after.phase == .not_installed) return; // nothing was ever installed
@@ -11223,13 +9536,14 @@ pub const Runtime = struct {
             .target = product_log.literal(office_component.target),
             .version = product_log.Version.init(after.version),
             .stage = after.phase,
-            .elapsed_ms = if (self.office_python_started_ms) |started| @as(i64, @intCast(now_ms -| started)) else @as(i64, 0),
-            .origin = if (after.reason) |why| @as(product_log.Origin, switch (why) {
-                .network, .archive => .external_service,
-                .checksum => if (after.phase == .repair_required) .environment else .external_service,
-                .no_space, .storage, .imports, .blocked, .timeout => .environment,
-            }) else @as(?product_log.Origin, null),
+            .elapsed_ms = self.office_python.installElapsedMs(now_ms),
+            .origin = if (after.failureSource()) |source| @as(?product_log.Origin, switch (source) {
+                .service => .external_service,
+                .environment => .environment,
+            }) else null,
             .reason = after.reason,
+            .@"error" = @as(?anyerror, if (after.reason == null) null else if (cause) |known| known.err else null),
+            .http_status = @as(?u16, if (after.reason == null) null else if (cause) |known| known.http_status else null),
             .bytes = after.received,
         });
     }
@@ -11242,24 +9556,19 @@ pub const Runtime = struct {
         return @ptrCast(@alignCast(context));
     }
     /// One inbox call. Nothing runs while shutting down: every answer stays
-    /// as the caller set it. A projection that cannot be rebuilt for lack of
-    /// memory is cleared rather than left describing an older binding.
+    /// as the caller set it.
     fn inboxCall(context: *anyopaque, call: inbox.Call) void {
         const self = inboxOwner(context);
         if (self.shutting_down and call != .stop) return;
-        const changed = self.inbox.dispatch(call) catch blk: {
-            self.inbox.stop();
-            break :blk true;
-        };
-        if (changed) self.updateChanged();
+        if (self.inbox.dispatchOrStop(call)) self.updateChanged();
     }
     fn inboxRecordDetail(context: *anyopaque, binding: u64, requested: inbox.Id, canonical: ?inbox.Id) bool {
         const self = inboxOwner(context);
         if (self.shutting_down or !self.inbox.recordDetail(binding, requested, canonical)) return false;
-        const scope = self.inbox.account_scope.?;
+        const scope = self.inbox.boundAccountScope().?;
         const source: HandoffSource = .{ .binding = binding, .account = &scope, .referenced = requested.slice(), .canonical = canonical.?.slice() };
         self.changeHandoff(source, .observe, null) catch {
-            self.inbox.verified_task = null;
+            self.inbox.forgetVerifiedTask();
             return false;
         };
         return true;
@@ -11297,6 +9606,130 @@ pub const Runtime = struct {
     }
 };
 
+test "an Office request reaches its Task through the handoff, and its card's component actions reach Application's jobs" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const Jobs = struct {
+        commands: [4]office_component.Command = undefined,
+        count: usize = 0,
+        fn run(context: *anyopaque, command: office_component.Command) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.commands[self.count] = command;
+            self.count += 1;
+        }
+        fn interpreter(_: *anyopaque, _: office_component.Generation, _: []u8) ?[]const u8 {
+            return null;
+        }
+    };
+    var jobs: Jobs = .{};
+    control.attachOfficeComponentJobs(.{ .context = &jobs, .run_fn = Jobs.run, .interpreter_fn = Jobs.interpreter });
+    const management = control.officeComponentManagement();
+    const recovery = management.recover_fn(management.context, .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 }).?;
+    management.report_fn(management.context, 1, recovery.recover, .{ .finished = .absent }, null);
+    const revision = control.office_python.snapshot().revision;
+    var snapshot: [256 * 1024]u8 = undefined;
+
+    // Without a request the card offers nothing, and nothing starts.
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .install, null));
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
+    // The Run's tool callback hands its request over; the next pass gives
+    // it to the Task.
+    try std.testing.expectEqual(office_handoff.Ask.kept, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
+    _ = control.syncLifecycleFacts();
+    var json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":true,\"canContinue\":false,\"continueBlocker\":null}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeComponent\":{\"phase\":\"not_installed\",\"reason\":null,\"revision\":1,\"version\":\"2026.12.12\",\"python\":\"3.14.11\",\"bytes\":\"100\",\"installedBytes\":\"400\",\"received\":\"0\",\"cancelledStage\":null,\"actions\":[\"install\"]}") != null);
+    // Another Run's card, an older revision and an action the component
+    // does not offer start nothing.
+    try std.testing.expect(!try control.answerOfficeRequest(3, 6, revision, .install, null));
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .install, null));
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .repair, null));
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .cancel, null));
+    try std.testing.expectEqual(@as(usize, 0), jobs.count);
+    // The card's download starts the component's one installation.
+    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision, .install, null));
+    try std.testing.expectEqual(@as(usize, 1), jobs.count);
+    try std.testing.expect(jobs.commands[0] == .install);
+    // A second download while it runs is not offered, and starts nothing.
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .install, null));
+    try std.testing.expectEqual(@as(usize, 1), jobs.count);
+    // Progress reaches the context block the snapshot already encoded.
+    _ = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .progress = 50 }, null);
+    json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"received\":\"50\"") != null);
+    // Declining waits while it runs; continuing waits for ready.
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"canDecline\":false,\"canContinue\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"actions\":[\"cancel\"]") != null);
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .@"continue", "continue"));
+    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision +% 1, .cancel, null));
+    try std.testing.expectEqual(@as(usize, 2), jobs.count);
+    try std.testing.expect(jobs.commands[1] == .cancel);
+    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .finished = .cancelled }, null);
+    // Cancelled: the card offers a retry and says how far it got, and no
+    // longer offers to skip a download the user started.
+    json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"cancelledStage\":\"downloading\",\"actions\":[\"install\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"canDecline\":false") != null);
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
+    // Back to not installed, the card can be declined; it goes, stays gone
+    // for that Run, and that Run's next call is told so.
+    _ = control.office_python.report(control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 }).recover, .{ .finished = .absent });
+    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
+    try std.testing.expectEqual(office_handoff.Ask.declined, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
+    _ = control.syncLifecycleFacts();
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .install, null));
+    try std.testing.expectEqual(@as(usize, 2), jobs.count);
+    // Without Application's installer the component offers nothing.
+    control.attachOfficeComponentJobs(null);
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"cancelledStage\":null,\"actions\":[]") != null);
+    // The text comes with continue and only with it.
+    try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .install, "text"));
+    try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .@"continue", null));
+}
+
+test "a refused Office answer is logged with its reason, a refused continuation as a refused message, and the card says why first" {
+    var refused: TestRunLog = .{ .only = .@"office.request_refused" };
+    {
+        var control = try testRuntimeWith(.{ .log_sink = refused.sink() });
+        defer control.deinit();
+        try fixtureOfficeRequest(&control);
+        // Not ready: the Task refuses the continuation and says why.
+        try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "continue"));
+        try std.testing.expectEqual(@as(usize, 1), refused.count);
+        try refused.expect(0, .@"office.request_refused", .info, .{ .task_id = 3, .run_id = 7, .action = "continue", .reason = "component_not_ready", .origin = "user" });
+    }
+    var rejected: TestRunLog = .{ .only = .@"input.rejected" };
+    var control = try testRuntimeWith(.{ .log_sink = rejected.sink() });
+    defer control.deinit();
+    try fixtureOfficeRequest(&control);
+    const recovery = control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 41943040, .installed_bytes = 167772160 });
+    try std.testing.expect(control.office_python.report(recovery.recover, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }));
+    // The Run that asked completed.
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_publication.store(.published, .release);
+    run.terminal_observed = true;
+    run.event_stream_finalized = true;
+    var snapshot: [256 * 1024]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":true,\"continueBlocker\":null}") != null);
+    // While the Task would refuse the sentence, the card says why with the
+    // Composer's reason instead of offering to continue.
+    control.shutting_down = true;
+    control.bumpRevision();
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":false,\"continueBlocker\":\"shutting_down\"}") != null);
+    control.shutting_down = false;
+    control.bumpRevision();
+    // Ready, and the Task would take it, but not this sentence: the
+    // message the Task refuses is logged as a refused message.
+    try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "   "));
+    try std.testing.expectEqual(@as(usize, 1), rejected.count);
+    try rejected.expect(0, .@"input.rejected", .info, .{ .task_id = 3, .action = "office_continue", .reason = "missing_instruction", .origin = "user" });
+}
+
 test "Office component state lives in Control and is logged as it changes" {
     var records: TestRunLog = .{ .only = .@"component.state_changed" };
     var control = try testRuntimeWith(.{ .log_sink = records.sink() });
@@ -11305,10 +9738,12 @@ test "Office component state lives in Control and is logged as it changes" {
     const description: office_component.Description = .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 };
     const recovery = management.recover_fn(management.context, description).?.recover;
     try std.testing.expectEqual(office_component.Phase.verifying, control.office_python.snapshot().phase);
-    management.report_fn(management.context, 10, recovery, .{ .finished = .{ .repair = .checksum } });
+    // A failure carries the error the installer met.
+    management.report_fn(management.context, 10, recovery, .{ .finished = .{ .repair = .checksum } }, .{ .err = error.AccessDenied });
     try records.expect(0, .@"component.state_changed", .warn, .{
         .stage = "repair_required",
         .reason = "checksum",
+        .@"error" = "AccessDenied",
         .origin = "environment",
         .version = "2026.12.12",
         .component = "office-python",
@@ -11317,13 +9752,27 @@ test "Office component state lives in Control and is logged as it changes" {
     const answer = management.request_fn(management.context, 20, control.office_python.snapshot().revision, .repair);
     try std.testing.expect(answer.accepted);
     const job = answer.command.?.install.job;
-    management.report_fn(management.context, 25, job + 1, .{ .finished = .ready }); // not the current job
+    management.report_fn(management.context, 25, job + 1, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }, null); // not the current job
     try std.testing.expectEqual(office_component.Phase.downloading, control.office_python.snapshot().phase);
-    management.report_fn(management.context, 520, job, .{ .finished = .ready });
+    management.report_fn(management.context, 520, job, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }, null);
     try std.testing.expectEqual(office_component.Phase.ready, control.office_python.snapshot().phase);
     try records.expect(2, .@"component.state_changed", .info, .{
         .stage = "ready",
         .elapsed_ms = @as(i64, 500),
+        .version = "2026.12.12",
+        .component = "office-python",
+        .target = office_component.target,
+    });
+    // A download the service refused carries its status.
+    const reinstall = management.request_fn(management.context, 600, control.office_python.snapshot().revision, .reinstall);
+    try std.testing.expect(reinstall.accepted);
+    management.report_fn(management.context, 700, reinstall.command.?.install.job, .{ .finished = .{ .failed = .network } }, .{ .err = error.Network, .http_status = 503 });
+    try records.expect(records.count - 1, .@"component.state_changed", .warn, .{
+        .stage = "failed",
+        .reason = "network",
+        .@"error" = "Network",
+        .http_status = @as(i64, 503),
+        .origin = "external_service",
         .version = "2026.12.12",
         .component = "office-python",
         .target = office_component.target,
@@ -11333,57 +9782,16 @@ test "Office component state lives in Control and is logged as it changes" {
     try std.testing.expectEqual(@as(?office_component.Command, null), management.recover_fn(management.context, description));
 }
 
-test "updates Control publishes committed facts through the canonical live context" {
-    var control = try testRuntime();
-    defer control.deinit();
-    const management = control.updateManagement();
-    const initial = control.currentRevision();
-    management.start_fn(management.context, 1, true);
-    const check = management.begin_check_fn(management.context).?;
-    try std.testing.expect(management.begin_check_fn(management.context) == null);
-    management.complete_check_fn(management.context, 30_001, check.id, .{ .release = .{
-        .version = try update.Version.parse("999.0.0"),
-        .download = null,
-    } });
-    try std.testing.expect(control.currentRevision() > initial);
-    var buffer: [96 * 1024]u8 = undefined;
-    const raw = try control.writeViewFixture(&buffer, .{});
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
-    defer parsed.deinit();
-    const view = parsed.value.object.get("context").?.object.get("updates").?.object;
-    try std.testing.expectEqualStrings("succeeded", view.get("checkState").?.string);
-    try std.testing.expectEqualStrings("999.0.0", view.get("latestVersion").?.string);
-    try std.testing.expect(view.get("updateAvailable").?.bool);
-    try std.testing.expect(!view.get("downloadAvailable").?.bool);
-    try std.testing.expectEqual(@as(usize, 11), view.count());
-    try std.testing.expect(!view.get("installAvailable").?.bool);
-    try std.testing.expectEqual(std.json.Value.null, view.get("checkDiagnostic").?);
-    const failed = management.begin_check_fn(management.context).?;
-    management.complete_check_fn(management.context, 50_000, failed.id, .{ .failed = .{
-        .kind = .timeout,
-        .diagnostic = .{ .phase = .head, .cause = .deadline_exceeded, .elapsed = .under_15s },
-    } });
-    try std.testing.expect(control.updates.view().updateAvailable);
-    try std.testing.expectEqual(update.Elapsed.under_15s, control.updates.view().checkDiagnostic.?.elapsed);
-    control.beginShutdown();
-    try std.testing.expect(management.begin_check_fn(management.context) == null);
-}
-
 pub const TestSupport = if (builtin.is_test) struct {
     /// One need through the Task driver's execution table, outside a pass.
     pub fn executeTaskNeed(control: *Runtime, need: product_task.protocol.Need) product_task.protocol.Outcome {
         return task_driver.testExecute(control, need);
     }
 
-    /// An approval change's restore through the driver, as its callback asks
-    /// for it.
-    pub fn admitApprovalRestore(control: *Runtime, task_id: u64, binding_epoch: u64, revision: u64) product_task.CommandResult {
-        return task_driver.admitApprovalRestore(control, task_id, binding_epoch, revision);
-    }
-
     pub const RunLog = TestRunLog;
     pub const visionWorkspaceRead = @import("file_readers.zig").testWorkspaceRead;
     pub const visionRelocatedRead = @import("file_readers.zig").testRelocatedRead;
+    pub const officeOpen = @import("file_readers.zig").testOfficeOpen;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
 
@@ -11769,227 +10177,6 @@ pub const TestSupport = if (builtin.is_test) struct {
     }
 } else struct {};
 
-fn controlOwner(context: *anyopaque) *Runtime {
-    return @ptrCast(@alignCast(context));
-}
-
-fn controlCommitAccountChange(
-    context: *anyopaque,
-    commit: control_ports.AccountCommit,
-) void {
-    controlOwner(context).commitAccountChangeNoFail(commit);
-}
-fn controlSettleAccountChange(context: *anyopaque) void {
-    controlOwner(context).publishAdmissionChangesNoFail();
-}
-fn controlStartCustomProviders(context: *anyopaque, directory: []const u8, vault: models_ports.CredentialVault) anyerror!void {
-    try controlOwner(context).startCustomProviders(directory, vault);
-}
-fn controlStartCustomProvidersUnavailable(context: *anyopaque) void {
-    controlOwner(context).startCustomProvidersUnavailable();
-}
-fn controlStopCustomProviders(context: *anyopaque) void {
-    controlOwner(context).stopCustomProviders();
-}
-fn controlResetModelStore(context: *anyopaque, expected_revision: u64) models_contract.CommandResult {
-    return controlOwner(context).resetModelsStore(expected_revision);
-}
-fn controlPrepareMediaCandidate(context: *anyopaque, kind: models_contract.MediaKind) models_contract.MediaPreparation {
-    return controlOwner(context).custom_providers.prepareMediaCandidate(kind);
-}
-fn controlCreateCustomProvider(context: *anyopaque, secret: []const u8, spec: models_contract.CustomProviderSpec) models_contract.CommandResult {
-    return controlOwner(context).createCustomProviderWithCredential(secret, spec);
-}
-fn controlCreateBuiltinProvider(context: *anyopaque, secret: []const u8, provider_id: models_contract.BuiltinProviderId, base_url: []const u8, initial_model: ?models_contract.CustomModelInput) models_contract.CommandResult {
-    return controlOwner(context).createBuiltinProviderWithCredential(secret, provider_id, base_url, initial_model);
-}
-fn controlUpdateBuiltinProviderBaseUrl(context: *anyopaque, selection: models_contract.CustomProviderSelectionCommand, base_url: []const u8) models_contract.CommandResult {
-    return controlOwner(context).updateBuiltinProviderBaseUrl(selection, base_url);
-}
-fn controlReplaceCustomProviderCredential(context: *anyopaque, secret: []const u8, selection: models_contract.CustomProviderSelectionCommand) models_contract.CommandResult {
-    return controlOwner(context).replaceCustomProviderCredential(secret, selection);
-}
-fn controlSubmitCustomProvider(context: *anyopaque, command: models_contract.CustomProviderCommand) models_contract.CommandResult {
-    return controlOwner(context).submitCustomProviderCommand(command);
-}
-fn controlBeginCustomProviderProbe(context: *anyopaque, command: models_contract.CustomModelTestCommand) models_contract.Preparation {
-    return controlOwner(context).beginCustomProviderProbe(command);
-}
-fn controlCompleteCustomModelTest(context: *anyopaque, command: models_contract.CustomModelTestCommand, succeeded: bool) models_contract.CommandResult {
-    return controlOwner(context).completeCustomModelTest(command, succeeded);
-}
-fn controlFollowMetaskPrincipal(context: *anyopaque, principal_ref: ?[]const u8, generation: u64) models_contract.MetaskFollow {
-    return controlOwner(context).followMetaskPrincipal(principal_ref, generation);
-}
-fn controlSetMetaskCatalogActive(context: *anyopaque, active: bool) void {
-    controlOwner(context).setMetaskCatalogActive(active);
-}
-fn controlMetaskCatalogNext(context: *anyopaque) ?u64 {
-    return controlOwner(context).metaskCatalogNext();
-}
-fn controlMetaskCatalogDue(context: *anyopaque, now_ms: u64) bool {
-    return controlOwner(context).metaskCatalogDue(now_ms);
-}
-fn controlBeginMetaskCatalogRequest(context: *anyopaque, kind: models_contract.CatalogRequestKind, credential: models_contract.CatalogCredential, now_ms: u64) models_contract.CatalogRequestStart {
-    return controlOwner(context).beginMetaskCatalogRequest(kind, credential, now_ms);
-}
-fn controlJoinMetaskCatalogRequest(context: *anyopaque) bool {
-    return controlOwner(context).joinMetaskCatalogRequest();
-}
-fn controlCompleteMetaskCatalogRequest(context: *anyopaque, id: u64, completion: *models_ports.OwnedCatalogCompletion, now_ms: u64) bool {
-    return controlOwner(context).completeMetaskCatalogRequest(id, completion, now_ms);
-}
-fn controlFailMetaskCatalogRequest(context: *anyopaque, id: u64, failure: models_contract.CatalogFailure, now_ms: u64) bool {
-    return controlOwner(context).failMetaskCatalogRequest(id, failure, now_ms);
-}
-fn controlDrainAgentEvents(context: *anyopaque) anyerror!void {
-    return controlOwner(context).drainAgentEvents();
-}
-
-fn controlMcpInstallationRequest(context: *anyopaque) ?control_ports.McpInstallIngress {
-    return controlOwner(context).pendingMcpInstallation();
-}
-fn controlMcpStartInstallation(context: *anyopaque, id: u64, existing: ?[]const u8) !mcp_configuration.CreateResult {
-    return controlOwner(context).startMcpInstallation(id, existing);
-}
-fn controlMcpObserveInstallation(context: *anyopaque, id: ?[]const u8) ?control_ports.McpInstallObservation {
-    return controlOwner(context).observeMcpInstallation(id);
-}
-fn controlMcpNextInstallationRetryCandidate(context: *anyopaque, task_id: u64, index: *usize) !?product_mcp.InstallationRetryCandidate {
-    const self = controlOwner(context);
-    const runtime = if (self.mcp) |*value| value else return null;
-    return runtime.nextInstallationRetryCandidate(task_id, index);
-}
-fn controlMcpUpdateInstallation(context: *anyopaque, generation: u64, input: mcp_configuration.InstallationUpdate) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).updateMcpInstallation(generation, input);
-}
-fn controlMcpCaptureInstallation(context: *anyopaque, generation: u64, id: []const u8, name: []const u8, manual: bool, secret: []u8) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).captureMcpInstallationCredential(generation, id, name, manual, secret);
-}
-fn controlMcpReplaceInstallation(context: *anyopaque, generation: u64, id: []const u8, revision: u64, connection: mcp_configuration.InstallationConnection) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).replaceMcpInstallation(generation, id, revision, connection);
-}
-fn controlMcpFinishInstallation(context: *anyopaque, id: []const u8, revision: u64, elapsed: u32) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).finishMcpInstallation(id, revision, elapsed);
-}
-fn controlMcpCancelInstallation(context: *anyopaque, id: []const u8, revision: u64) !mcp_configuration.ManagementOutcome {
-    return controlOwner(context).cancelMcpInstallation(id, revision);
-}
-fn controlMcpReleaseInstallation(context: *anyopaque, id: u64) void {
-    const owner = controlOwner(context);
-    const runtime = if (owner.mcp) |*value| value else return;
-    const pending = runtime.pendingInstallation() orelse return;
-    if (pending.id != id) return;
-    var exists = false;
-    if (runtime.state.management) |*management| if (management.desiredRegistry()) |registry| for (registry.servers) |server| {
-        if (server.installation) |operation| if (operation.task_id == pending.task_id and operation.run_id == pending.run_id) {
-            exists = true;
-            break;
-        };
-    };
-    _ = runtime.dismissInstallation(owner.io, id, !exists);
-    owner.publishMcpRuntimeChanges();
-}
-
-fn controlMcpInspect(context: *anyopaque) ?mcp_configuration.ManagementInspection {
-    return controlOwner(context).inspectMcpDesiredConfiguration();
-}
-fn controlMcpWriteDesired(context: *anyopaque, generation: u64, output: []u8) anyerror![]const u8 {
-    return controlOwner(context).writeMcpDesiredConfiguration(generation, output);
-}
-fn controlMcpBeginConnectionTest(context: *anyopaque, server_id: []const u8) anyerror!void {
-    return controlOwner(context).beginMcpConnectionTest(server_id);
-}
-fn controlMcpCompleteConnectionTest(context: *anyopaque, server_id: []const u8, outcome: McpConnectionTestOutcome, tools: u32, issues: u32) void {
-    controlOwner(context).completeMcpConnectionTest(server_id, outcome, tools, issues);
-}
-fn controlMcpBeginApply(context: *anyopaque, generation: u64) anyerror!void {
-    return controlOwner(context).beginMcpConfigurationApply(generation);
-}
-fn controlMcpPrepareApply(context: *anyopaque, generation: u64, intent: mcp_configuration.RuntimeApplyIntent) anyerror!?mcp_configuration.RuntimeApplyStep {
-    return controlOwner(context).prepareMcpConfigurationStep(generation, intent);
-}
-fn controlMcpObserveProcess(context: *anyopaque, observation: mcp_configuration.ProcessObservation) !bool {
-    return controlOwner(context).observeMcpProcess(observation);
-}
-fn controlMcpObserveConnectionLoss(context: *anyopaque, server_id: []const u8, source: [32]u8) !bool {
-    return controlOwner(context).observeMcpConnectionLoss(server_id, source);
-}
-fn controlMcpCompleteApply(context: *anyopaque, generation: u64, preparation: *mcp_configuration.Preparation, manifest: *mcp_configuration.RuntimeManifest, activation: ?*lifecycle.McpActivation, selection: ?*lifecycle.McpSelection, activation_failed: bool) bool {
-    return controlOwner(context).completeMcpConfigurationApply(generation, preparation, manifest, activation, selection, activation_failed);
-}
-fn controlMcpFailApply(context: *anyopaque, generation: u64, reason: mcp_configuration.RuntimeApplyFailure) void {
-    controlOwner(context).failMcpConfigurationApply(generation, reason);
-}
-fn controlMcpAuthorizationOperation(context: *anyopaque) ?McpAuthorizationOperationView {
-    return controlOwner(context).mcpAuthorizationOperation();
-}
-fn controlMcpBeginAuthorization(context: *anyopaque, generation: u64, server_id: []const u8) anyerror!?McpAuthorizationStart {
-    return controlOwner(context).beginMcpAuthorization(generation, server_id);
-}
-fn controlMcpAdvanceAuthorization(context: *anyopaque, operation_id: []const u8, phase: McpAuthorizationPhase) bool {
-    return controlOwner(context).advanceMcpAuthorization(operation_id, phase);
-}
-fn controlMcpFinishAuthorization(context: *anyopaque, operation_id: []const u8, failure: ?McpAuthorizationFailure) bool {
-    return controlOwner(context).finishMcpAuthorization(operation_id, failure);
-}
-fn controlMcpWriteApproval(context: *anyopaque, generation: u64, server_id: []const u8, output: []u8) anyerror![]const u8 {
-    return controlOwner(context).writeMcpConnectionApprovalDetails(generation, server_id, output);
-}
-fn controlMcpApproveConnection(context: *anyopaque, generation: u64, input: mcp_configuration.ApproveConnectionInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).approveMcpConnection(generation, input);
-}
-fn controlMcpValidateSecretCapture(context: *anyopaque, generation: u64, server_id: []const u8, target: McpSecretCaptureTarget) anyerror!void {
-    return controlOwner(context).validateMcpSecretCapture(generation, server_id, target);
-}
-fn controlMcpCaptureStaticSecret(context: *anyopaque, generation: u64, input: mcp_configuration.CaptureStaticSecretInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).captureMcpStaticSecret(generation, input);
-}
-fn controlMcpCaptureOauthClientSecret(context: *anyopaque, generation: u64, input: mcp_configuration.CaptureOauthClientSecretInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).captureMcpOauthClientSecret(generation, input);
-}
-fn controlMcpCaptureOauthResource(context: *anyopaque, generation: u64, input: mcp_configuration.CaptureOauthResourceInput) anyerror!mcp_configuration.CaptureOauthResourceResult {
-    return controlOwner(context).captureMcpOauthResource(generation, input);
-}
-fn controlMcpBeginDynamicRegistration(context: *anyopaque, input: mcp_configuration.OauthConsentInput) anyerror!McpOauthOperationBeginOutcome {
-    return controlOwner(context).beginMcpOauthDynamicRegistration(input);
-}
-fn controlMcpCompleteDynamicRegistration(context: *anyopaque, input: mcp_configuration.CompleteDynamicRegistrationInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).completeMcpOauthDynamicRegistration(input);
-}
-fn controlMcpBeginCodeExchange(context: *anyopaque, server_id: []const u8) anyerror!McpOauthCodeExchangeBeginOutcome {
-    return controlOwner(context).beginMcpOauthCodeExchange(server_id);
-}
-fn controlMcpCompleteCodeExchange(context: *anyopaque, input: mcp_configuration.CompleteCodeExchangeInput) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).completeMcpOauthCodeExchange(input);
-}
-fn controlMcpAuthorizeOauth(context: *anyopaque, plan: McpOauthAuthorizationPlan) anyerror!McpOauthAuthorizationOutcome {
-    return controlOwner(context).authorizeMcpOauth(plan);
-}
-fn controlMcpClearOauthOperation(context: *anyopaque, operation_id: []const u8) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).clearMcpOauthOperation(operation_id);
-}
-fn controlMcpRecoverOauthOperation(context: *anyopaque, operation_id: []const u8) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).recoverMcpOauthOperation(operation_id);
-}
-
-fn controlMcpNextOauthExpiry(context: *anyopaque) ?McpOauthExpiry {
-    return controlOwner(context).nextMcpOauthExpiry();
-}
-fn controlMcpBeginOauthRefresh(context: *anyopaque, server_id: []const u8) anyerror!McpOauthRefreshBeginOutcome {
-    return controlOwner(context).beginMcpOauthRefresh(server_id);
-}
-fn controlMcpCompleteOauthRefresh(context: *anyopaque, input: mcp_configuration.CompleteRefreshInput, commit: McpOauthRuntimeCommit) anyerror!mcp_configuration.ManagementOutcome {
-    return controlOwner(context).completeMcpOauthRefresh(input, commit);
-}
-fn controlMcpRequireReauthorization(context: *anyopaque, failure: McpRuntimeAuthorizationFailure) anyerror!McpRuntimeAuthorizationFailureOutcome {
-    return controlOwner(context).requireMcpOauthReauthorization(failure);
-}
-
-fn controlSetScheduleBackgroundAvailable(context: *anyopaque, available: bool) void {
-    controlOwner(context).setScheduleBackgroundAvailableNoFail(available);
-}
-
 const cancelPreparedRunOrPanic = taskWorkerCancelPreparedRun;
 const cancelPreparedCompactOrPanic = taskWorkerCancelPreparedCompact;
 fn taskWorkerCancelPreparedRun(
@@ -12040,66 +10227,6 @@ fn commitCompactProductTerminal(
 
 fn noChangeNotification(_: ?*anyopaque) bool {
     return true;
-}
-
-fn scheduledPermissionProfile(
-    mode: ApprovalMode,
-) product_schedule.PermissionProfile {
-    return switch (mode) {
-        .manual => .approval_required,
-        .auto_review => .auto_review,
-        .full_access => .full_access,
-    };
-}
-
-fn taskModeFromSchedule(
-    profile: product_schedule.PermissionProfile,
-) ApprovalMode {
-    return switch (profile) {
-        .approval_required => .manual,
-        .auto_review => .auto_review,
-        .full_access => .full_access,
-    };
-}
-
-fn scheduledTaskOutcome(
-    outcome: RunOutcome,
-) product_schedule.TaskOutcome {
-    return switch (outcome) {
-        .completed => .completed,
-        .stopped => .stopped,
-        .cancelled => .cancelled,
-        .interrupted => .interrupted,
-        .failed => .failed,
-        .dependency_contract_failure => .dependency_contract_failure,
-    };
-}
-
-/// Schedule keeps its own copy of the Task causes; each maps by name, so a
-/// Task cause Schedule does not name fails to compile.
-fn scheduledTaskCause(cause: product_task.RunCause) product_schedule.TaskCause {
-    return switch (cause) {
-        inline else => |tag| @field(product_schedule.TaskCause, @tagName(tag)),
-    };
-}
-
-fn scheduledFailure(err: anyerror) product_schedule.FailureReason {
-    return switch (err) {
-        error.ExecutionGenerationMismatch,
-        => .execution_changed,
-        error.UnknownWorkspace,
-        error.WorkspaceUnavailable,
-        error.WorkspaceRemovalInProgress,
-        => .workspace_unavailable,
-        error.TaskCapacity,
-        error.WorkspaceCapacity,
-        error.RunCapacity,
-        error.CompactCapacity,
-        error.ExecutorShuttingDown,
-        error.QueueFull,
-        => .capacity_reached,
-        else => .task_start_failed,
-    };
 }
 
 fn sameModelRef(
@@ -12316,7 +10443,7 @@ fn redactWorkspaceBytesNoFail(
 }
 
 // guard: owner-callback
-fn redactFixedWidthNoFail(storage: []u8, credential: []const u8) bool {
+pub fn redactFixedWidthNoFail(storage: []u8, credential: []const u8) bool {
     if (credential.len == 0 or storage.len < credential.len) return false;
     var cursor: usize = 0;
     var redacted = false;
@@ -12391,283 +10518,11 @@ fn findToolByRouteDigest(
     return null;
 }
 
-fn catalogSnapshotLimits(limits: Limits) catalog_snapshot.Limits {
-    return .{
-        .max_catalog_skills = limits.max_catalog_skills,
-        .max_catalog_issues = limits.max_catalog_issues,
-        .max_skill_arguments = limits.max_skill_arguments,
-        .max_catalog_projection_bytes = limits.max_catalog_projection_bytes,
-    };
-}
-
 fn takeActivityOrder(run: *TestRunRecord) u64 {
     const result = run.next_activity_order;
     std.debug.assert(result != std.math.maxInt(u64));
     run.next_activity_order += 1;
     return result;
-}
-
-fn accountFileChangeSnapshotTier(
-    total: *usize,
-    remaining_slots: *usize,
-    remaining_projection: *usize,
-    tier_capacity: usize,
-    id_bytes: usize,
-) bool {
-    const projected_bytes = std.math.add(
-        usize,
-        id_bytes,
-        file_change_min_display_path_bytes,
-    ) catch return false;
-    const count = @min(
-        remaining_slots.*,
-        @min(tier_capacity, remaining_projection.* / projected_bytes),
-    );
-    const id_escape_overestimate = std.math.mul(
-        usize,
-        id_bytes,
-        json_string_expansion - 1,
-    ) catch return false;
-    if (id_escape_overestimate > file_change_record_snapshot_overhead)
-        return false;
-    total.* = std.math.add(
-        usize,
-        total.*,
-        std.math.mul(
-            usize,
-            count,
-            file_change_record_snapshot_overhead - id_escape_overestimate,
-        ) catch return false,
-    ) catch return false;
-    remaining_slots.* -= count;
-    remaining_projection.* -= count * projected_bytes;
-    return true;
-}
-
-fn fileChangeSnapshotAdditionalBytes(limits: Limits) ?usize {
-    const runs = std.math.mul(
-        usize,
-        limits.max_tasks,
-        limits.max_runs_per_task,
-    ) catch return null;
-    var remaining_slots = std.math.mul(
-        usize,
-        runs,
-        limits.max_file_changes_per_run,
-    ) catch return null;
-    // Tool records no longer enter any snapshot, so no Tool text is set aside
-    // here; every projected byte may belong to a File Change instead.
-    var remaining_projection = limits.max_projection_bytes;
-    var total = std.math.mul(
-        usize,
-        runs,
-        file_change_collection_snapshot_overhead,
-    ) catch return null;
-
-    // File change ids are exactly change-{task}-{generation}-{order}. Across
-    // all live records only 9^3 ids can use three one-digit components, and
-    // only 3*90*9^2 more can have exactly one two-digit component. All other
-    // ids are at least two bytes longer than the absolute minimum. Restore
-    // validates the same canonical identity before admitting persisted state.
-    if (!accountFileChangeSnapshotTier(
-        &total,
-        &remaining_slots,
-        &remaining_projection,
-        file_change_min_id_capacity,
-        file_change_id_min_bytes,
-    )) return null;
-    if (!accountFileChangeSnapshotTier(
-        &total,
-        &remaining_slots,
-        &remaining_projection,
-        file_change_next_id_capacity,
-        file_change_id_next_bytes,
-    )) return null;
-    if (!accountFileChangeSnapshotTier(
-        &total,
-        &remaining_slots,
-        &remaining_projection,
-        remaining_slots,
-        file_change_id_remaining_bytes,
-    )) return null;
-    return total;
-}
-
-fn pendingUiSnapshotBytes(limits: Limits) ?usize {
-    return std.math.add(usize, limits.max_pending_ui_json_bytes, pending_ui_snapshot_overhead) catch null;
-}
-
-// Size the internal reserve for newly admitted collections. Restore preserves
-// eligible historical records beyond these admission quotas. The scoped view
-// writer checks the actual encoded size of every restored view.
-fn admittedSnapshotBudgetBytes(limits: Limits) ?usize {
-    // The 6x bound also covers raw + readable Bash text: readable fields are
-    // emitted only from valid JSON. Its raw re-encoding and selected decoded
-    // strings each fit 3x source bytes (including the "***" redaction marker).
-    // JSON control escapes already occupy bytes in that source; they cannot
-    // independently incur another 6x expansion in the decoded representation.
-    var total = std.math.mul(usize, limits.max_projection_bytes, json_string_expansion) catch return null;
-    // MCP management and installation cards project the same bounded registry.
-    // Count their shared strings in the registry expansion below, rather than
-    // reserving another full registry for the secret-free installation subset.
-    // The extra allowance is for the installation envelope and notice.
-    total = std.math.add(usize, total, 4096) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            mcp_configuration.max_store_bytes,
-            json_string_expansion,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            limits.max_scheduled_task_projection_bytes,
-            json_string_expansion,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(usize, total, root_snapshot_overhead) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            account_snapshot_text_bytes,
-            json_string_expansion,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(usize, total, account_snapshot_overhead) catch
-        return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            custom_provider_snapshot_text_bytes,
-            json_string_expansion,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(usize, total, custom_provider_snapshot_overhead) catch
-        return null;
-    total = std.math.add(usize, total, limits.max_workspace_list_bytes) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, limits.max_tasks, task_snapshot_overhead) catch return null,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            limits.max_scheduled_tasks,
-            scheduled_task_snapshot_overhead,
-        ) catch return null,
-    ) catch return null;
-    const catalog_skill_structure = std.math.add(
-        usize,
-        catalog_skill_snapshot_overhead,
-        std.math.mul(
-            usize,
-            limits.max_skill_arguments,
-            catalog_argument_snapshot_overhead,
-        ) catch return null,
-    ) catch return null;
-    const catalog_structure = std.math.add(
-        usize,
-        catalog_snapshot_overhead,
-        std.math.add(
-            usize,
-            std.math.mul(
-                usize,
-                limits.max_catalog_skills,
-                catalog_skill_structure,
-            ) catch return null,
-            std.math.mul(
-                usize,
-                limits.max_catalog_issues,
-                catalog_issue_snapshot_overhead,
-            ) catch return null,
-        ) catch return null,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            limits.max_tasks,
-            catalog_structure,
-        ) catch return null,
-    ) catch return null;
-    const runs = std.math.mul(usize, limits.max_tasks, limits.max_runs_per_task) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, runs, run_snapshot_overhead) catch return null,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        fileChangeSnapshotAdditionalBytes(limits) orelse return null,
-    ) catch return null;
-    const commentary_segments = std.math.mul(
-        usize,
-        runs,
-        limits.max_commentary_segments_per_run,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(
-            usize,
-            commentary_segments,
-            commentary_segment_snapshot_overhead,
-        ) catch return null,
-    ) catch return null;
-    const compacts = std.math.mul(
-        usize,
-        limits.max_tasks,
-        limits.max_compacts_per_task,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, compacts, compact_snapshot_overhead) catch return null,
-    ) catch return null;
-    // A Run carries only its fixed-size Tool summary; the running Tool name is
-    // projected text already paid for above. Range pages add each Run's file
-    // reference index, bounded per page by the block limit, never here.
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, runs, tool_log_snapshot_overhead) catch return null,
-    ) catch return null;
-    const pending_ui = pendingUiSnapshotBytes(limits) orelse return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, limits.max_pending_ui_requests, pending_ui) catch return null,
-    ) catch return null;
-    const ui_record = std.math.add(
-        usize,
-        std.math.mul(usize, ui_record_detail_capacity, json_string_expansion) catch return null,
-        ui_record_snapshot_overhead,
-    ) catch return null;
-    const ui_records = std.math.mul(
-        usize,
-        limits.max_tasks,
-        limits.max_ui_history_per_task,
-    ) catch return null;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, ui_records, ui_record) catch return null,
-    ) catch return null;
-    return total;
 }
 
 /// No Control test in this file drives the Agent: they exercise projection,
@@ -12910,12 +10765,16 @@ fn testRuntimeWithLimits(limits: Limits, configuration: Configuration) !Runtime 
 }
 
 fn initTestRuntimeWithLimits(control: *Runtime, limits: Limits, configuration: Configuration) !void {
+    // Control's wakes are counted for `beginTestControlWait` unless the test
+    // wires its own notifier.
+    var counted = configuration;
+    if (counted.change_notifier.wake == &noChangeNotification) counted.change_notifier = test_control_wakes.notifier();
     control.* = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
         test_agent_port,
         limits,
-        configuration,
+        counted,
     );
     try installTestExecution(control);
     var task_execution = try TestSupport.cloneFixtureExecution(control, control.allocator);
@@ -13309,6 +11168,17 @@ fn detachTaskForTest(control: *Runtime, task: *TestTask) void {
     }
 }
 
+fn testOutputReceipt(id: u8, path: []const u8, size: u64, kind: lifecycle.OutputKind) !lifecycle.OutputReceipt {
+    return lifecycle.OutputReceipt.init(@splat(id), path, .{ .size_bytes = size, .sha256 = @splat(id), .kind = kind, .modified_ns = 0 });
+}
+
+/// The receipts an Agent attaches to a file tool's successful result.
+fn attachTestReceipts(envelope: *lifecycle.OwnedCoreEvent, receipts: []const lifecycle.OutputReceipt) !void {
+    envelope.allocator.free(envelope.output_receipts);
+    envelope.output_receipts = &.{};
+    envelope.output_receipts = try envelope.allocator.dupe(lifecycle.OutputReceipt, receipts);
+}
+
 fn testEnvelope(session_id: u64, run_id: u64, encoded: []const u8) !lifecycle.OwnedCoreEvent {
     const allocator = std.testing.allocator;
     return .{
@@ -13356,7 +11226,7 @@ test "run.finished records the final provider failure after drain exactly once" 
         .category = .payment_required,
         .http_status = 402,
         .code = "insufficient_balance",
-        .message = "private-log-sentinel",
+        .message = "Insufficient balance: private-log-sentinel",
         .type = "private-log-sentinel",
         .request_id = "req-balance-42",
         .attempts = 3,
@@ -13384,6 +11254,13 @@ test "run.finished records the final provider failure after drain exactly once" 
         .run_id = run.id,
         .origin = "external_service",
         .model_error_category = "payment_required",
+        .model_error_code = "insufficient_balance",
+        .model_error_type = null,
+        .model_error_message = "Insufficient balance",
+        .model_error_message_redacted = true,
+        .model_error_message_truncated = false,
+        .model_error_message_bytes = "Insufficient balance: private-log-sentinel".len,
+        .model_error_retry_after_ms = null,
         .model_error_http_status = 402,
         .model_error_request_id = "req-balance-42",
         .model_error_attempts = 3,
@@ -13551,7 +11428,7 @@ const TestEventQueue = struct {
     /// Rejected by Task as a pipeline failure, not a capacity loss.
     fn pushRejected(self: *TestEventQueue) !void {
         try self.push("{\"text_chunk\":\"x\"}");
-        self.events.items[self.events.items.len - 1].delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "out.docx", 1, @splat(2));
+        try attachTestReceipts(&self.events.items[self.events.items.len - 1], &.{try testOutputReceipt(1, "out.docx", 1, .file)});
     }
 
     fn take(context: ?*anyopaque) ?lifecycle.OwnedCoreEvent {
@@ -14136,6 +12013,57 @@ test "automatic Workspace root bootstrap restores a committed custom root" {
     try std.testing.expectEqualStrings(custom_storage[0..custom_len], view.canonical_root.?);
 }
 
+test "automatic Workspace root that cannot be opened at start is recorded once with the system's error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "default", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "custom", .default_dir);
+    var default_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var custom_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const default_len = try tmp.dir.realPathFile(std.testing.io, "default", &default_storage);
+    const custom_len = try tmp.dir.realPathFile(std.testing.io, "custom", &custom_storage);
+    const custom = custom_storage[0..custom_len];
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{
+        .io = std.testing.io,
+        .dir = tmp.dir,
+    };
+    var configuration = try product_workspace.AutomaticRootConfiguration.custom(std.testing.allocator, custom);
+    defer configuration.deinit();
+    var encoded_storage: [product_workspace.automatic_root_configuration.max_store_bytes]u8 = undefined;
+    try store.commit(try product_workspace.automatic_root_configuration.encode(&encoded_storage, &configuration));
+    // The chosen folder is gone by the next start.
+    try tmp.dir.deleteDir(std.testing.io, "custom");
+
+    var records: TestRunLog = .{ .only = .@"workspace.operation_failed" };
+    var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
+        .directories = .{
+            .automatic_workspace_system_root = default_storage[0..default_len],
+            .automatic_workspace_configuration_store = &store,
+        },
+        .log_sink = records.sink(),
+    });
+    defer control.deinit();
+    try std.testing.expectEqual(
+        product_workspace.AutomaticRootConfigurationHealth.path_unavailable,
+        control.automaticWorkspaceRootConfiguration().health,
+    );
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"workspace.operation_failed", .warn, .{
+        .operation = "open_automatic_root",
+        .@"error" = "FileNotFound",
+        .origin = "environment",
+        .path = .{
+            .bytes = custom.len,
+            .non_ascii = for (custom) |byte| {
+                if (!std.ascii.isAscii(byte)) break true;
+            } else false,
+            .spaces = std.mem.indexOfScalar(u8, custom, ' ') != null,
+            .location = "external",
+            .over_limit = false,
+        },
+    });
+}
+
 test "Workspace registry owns empty selection recent use authorization and capacity" {
     const root_path = try std.Io.Dir.cwd().realPathFileAlloc(
         std.testing.io,
@@ -14283,7 +12211,7 @@ test "Workspace upsert unknown outcome stays usable and heals once the writer re
         std.testing.io,
         test_agent_port,
         testLimits(),
-        .{ .task_persistence = persistence.capability(null) },
+        .{ .task_persistence = persistence.capability(null), .change_notifier = test_control_wakes.notifier() },
     );
     defer control.deinit();
     _ = try control.openWorkspace(.{
@@ -14584,6 +12512,26 @@ test "Workspace projection derives aggregate Task signals and removal preserves 
     try std.testing.expectError(error.TaskClosing, control.runTask(3, .{ .text = "continue" }));
 }
 
+/// The shared Renderer fixtures carry a real Office request: the component
+/// recovered to not installed with Application's installer attached, so it
+/// offers install, and Task 3's Run 7 raised a request through the handoff
+/// a tool call uses.
+const FixtureOfficeJobs = struct {
+    var context: u8 = 0;
+    fn run(_: *anyopaque, _: office_component.Command) void {}
+    fn interpreter(_: *anyopaque, _: office_component.Generation, _: []u8) ?[]const u8 {
+        return null;
+    }
+};
+
+fn fixtureOfficeRequest(control: *Runtime) !void {
+    control.attachOfficeComponentJobs(.{ .context = &FixtureOfficeJobs.context, .run_fn = FixtureOfficeJobs.run, .interpreter_fn = FixtureOfficeJobs.interpreter });
+    const recovery = control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 41943040, .installed_bytes = 167772160 });
+    try std.testing.expect(control.office_python.report(recovery.recover, .{ .finished = .absent }));
+    try std.testing.expectEqual(office_handoff.Ask.kept, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
+    try std.testing.expect(office_requests.takeRaised(control));
+}
+
 test "Automatic Workspace snapshot exposes unavailable Skill authority with no query authorization" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -14596,6 +12544,7 @@ test "Automatic Workspace snapshot exposes unavailable Skill authority with no q
     product_workspace.testing.makeAutomatic(&control.workspace, 1, 3);
     control.testTaskSlots()[0].?.durable.project_id = null;
     try control.skill.setWorkspaceCatalogAuthorized(1, 1, false, control.skillProjectionBudget());
+    try fixtureOfficeRequest(&control);
 
     var fixture = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, contract_fixture.snapshot, .{});
     defer fixture.deinit();
@@ -14658,6 +12607,7 @@ test "Product Control snapshot serializer matches the Renderer contract fixture"
         CatalogAvailability.uninitialized,
         (try control.taskCatalog(3)).availability,
     );
+    try fixtureOfficeRequest(&control);
     var storage: [contract_fixture.snapshot.len + 1024]u8 = undefined;
     const snapshot = try control.writeAggregateFixture(&storage);
     const fixture = std.mem.trimEnd(
@@ -15380,6 +13330,20 @@ test "Task persistence restore failure remains diagnostic while product mutation
     try std.testing.expectEqual(TaskPersistenceHealth.read_failed, control.history_writer.health);
 }
 
+test "a Task history recovery the store refused is recorded once" {
+    const persistence_storage = try std.testing.allocator.alloc(u8, task_persistence.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence = TestTaskPersistence{ .storage = persistence_storage, .result = .failed };
+    var records: TestRunLog = .{ .only = .@"storage.recovery_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.task_persistence = persistence.capability(null);
+    control.history_writer.health = .corrupt;
+    try std.testing.expectEqual(PersistenceRecoveryOutcome.failed, control.recoverTaskHistory(control.currentRevision()));
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "history", .stage = "store", .origin = "unknown" });
+}
+
 test "explicit Task history recovery is revision bound and preserves live Product state" {
     const persistence_storage = try std.testing.allocator.alloc(
         u8,
@@ -15619,17 +13583,83 @@ const TestUnknownHistory = struct {
 
 /// Lifecycle passes until no history job runs; the job itself runs on the
 /// approval executor.
+/// Runs lifecycle passes until no history job is left on the approval lane,
+/// waiting for Control's next wake between passes: a job publishes its result
+/// before it wakes Control, and a pass that leaves work for the next one
+/// must wake it, so a lost wake fails the wait instead of being polled past.
 fn settleTestHistoryWriter(control: *Runtime) !void {
-    for (0..2000) |_| {
+    var wait = beginTestControlWait(control);
+    while (true) : (try wait.next()) {
         control.syncLifecycle();
         if (!control.task_runtime.approvalHistoryWorkerActive()) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
-    return error.TestUnexpectedResult;
+}
+
+/// Product Control's wakes from work off its thread (its change notifier),
+/// counted for Control's own tests, which run Control's passes themselves:
+/// what `ControlWakes` in tests/support/lifecycle_fixture.zig is for the
+/// lifecycle tests, which these cannot import. Every test Control wires it
+/// unless the test brings its own notifier. Write a wait as
+/// `var wait = beginTestControlWait(&control); while (true) : (try wait.next()) { pass; if (done) break; }`,
+/// with the wait begun before the first pass.
+const TestControlWakes = struct {
+    count: std.atomic.Value(u32) = .init(0),
+
+    fn changed(context: ?*anyopaque) bool {
+        const self: *TestControlWakes = @ptrCast(@alignCast(context.?));
+        _ = self.count.fetchAdd(1, .release);
+        std.testing.io.futexWake(u32, &self.count.raw, std.math.maxInt(u32));
+        return true;
+    }
+
+    fn notifier(self: *TestControlWakes) ChangeNotifier {
+        return .{ .context = self, .wake = changed };
+    }
+
+    const Wait = struct {
+        count: *std.atomic.Value(u32),
+        /// Wakes counted before the pass that just ran began.
+        seen: u32,
+        deadline: std.Io.Clock.Timestamp,
+
+        /// One deadline bounds a whole wait, for a lost wake only.
+        const limit: std.Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
+
+        /// The pass that just ran left the condition false. Returns once a
+        /// wake has come since that pass began.
+        fn next(self: *Wait) error{NoWakeBeforeDeadline}!void {
+            while (true) {
+                if (std.Io.Clock.Timestamp.now(std.testing.io, .awake).compare(.gte, self.deadline))
+                    return error.NoWakeBeforeDeadline;
+                const count = self.count.load(.acquire);
+                if (count != self.seen) {
+                    self.seen = count;
+                    return;
+                }
+                std.testing.io.futexWaitTimeout(u32, &self.count.raw, count, .{ .deadline = self.deadline }) catch {};
+            }
+        }
+    };
+};
+
+/// Tests in one process run one at a time; a wake a previous test's worker
+/// sends late only costs a pass.
+var test_control_wakes: TestControlWakes = .{};
+
+fn beginTestControlWait(control: *const Runtime) TestControlWakes.Wait {
+    const notifier = control.change_notifier;
+    if (notifier.wake != &TestControlWakes.changed)
+        @panic("a wait on Product Control needs its wakes counted: keep the test's default change notifier");
+    const wakes: *TestControlWakes = @ptrCast(@alignCast(notifier.context.?));
+    return .{
+        .count = &wakes.count,
+        .seen = wakes.count.load(.acquire),
+        .deadline = .fromNow(std.testing.io, TestControlWakes.Wait.limit),
+    };
 }
 
 // What the history writer does after each kind of write ends with an unknown
-// outcome (docs/plans/product-owner-architecture.md §1.5), pinned before S1
+// outcome (docs/product-architecture.md §4.1), pinned before S1
 // moves the writer into its own component. A row that changes is an intended
 // behavior change and is listed in that PR.
 const history_unknown_dispositions = struct {
@@ -16012,7 +14042,8 @@ test "Task persistence failure rolls back deletion before physical release" {
         .storage = persistence_storage,
         .result = .failed,
     };
-    var control = try testRuntime();
+    var records: TestRunLog = .{ .only = .@"task.delete_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
     defer control.deinit();
 
     const task = control.testTaskSlots()[0].?;
@@ -16027,6 +14058,10 @@ test "Task persistence failure rolls back deletion before physical release" {
     const tracked_before_delete = control.projection_bytes;
 
     try std.testing.expectError(error.TaskPersistenceFailed, control.deleteTask(3));
+    // Recorded once by Product, with the step; the Bridge leaves this
+    // answer to it.
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"task.delete_failed", .@"error", .{ .task_id = 3, .stage = "write", .write = "failed", .origin = "unknown" });
     try std.testing.expect(control.testTask(3) != null);
     try std.testing.expectEqual(tracked_before_delete, control.projection_bytes);
     try std.testing.expectEqual(TaskPersistenceHealth.write_failed, control.history_writer.health);
@@ -16139,6 +14174,7 @@ test "pending Task deletion waits for the background readback of an earlier ordi
     var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
         .task_persistence = persistence.capability(restored),
         .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now },
+        .change_notifier = test_control_wakes.notifier(),
     });
     defer control.deinit();
 
@@ -16296,7 +14332,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     var control = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, .{
         .max_tasks = 1,
         .max_runs_per_task = 1,
-    }, .{});
+    }, .{ .change_notifier = test_control_wakes.notifier() });
     defer control.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16449,6 +14485,132 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     try std.testing.expectEqual(before_claim + 2, persistence.commits);
 }
 
+test "ManageScheduledTasks creates, lists, changes, pauses and deletes through the page's entries" {
+    const tool = scheduled_task_requests.tool;
+    var control = try testRuntime();
+    defer control.deinit();
+    var automatic_tmp = std.testing.tmpDir(.{});
+    defer automatic_tmp.cleanup();
+    var automatic_root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const automatic_root_len = try automatic_tmp.dir.realPath(std.testing.io, &automatic_root_storage);
+    var automatic_root = try product_workspace.AutomaticRoot.open(std.testing.io, std.testing.allocator, automatic_root_storage[0..automatic_root_len]);
+    defer automatic_root.deinit();
+    product_workspace.testing.installAutomaticRoot(&control.workspace, &automatic_root);
+    // 2026-12-16 13:46:40 in Shanghai.
+    var clock: TestScheduleClock = .{ .now = 1_797_400_000 };
+    const persistence_storage = try std.testing.allocator.alloc(u8, product_schedule.testing.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence: TestSchedulePersistence = .{ .storage = persistence_storage };
+    product_schedule.testing.configure(&control.schedule, clock.timer(), persistence.capability(), .ready);
+    defer product_schedule.testing.configure(&control.schedule, .{}, .{}, .unavailable);
+    const Zones = struct {
+        var name: ?[]const u8 = "Asia/Shanghai";
+        fn read(_: ?*anyopaque, buffer: []u8) ?[]const u8 {
+            const value = name orelse return null;
+            @memcpy(buffer[0..value.len], value);
+            return buffer[0..value.len];
+        }
+    };
+    control.system_time_zone = .{ .read_fn = Zones.read };
+    const binding = TestSupport.scheduledBinding(&control);
+    const run: task_runtime.Runtime.ScheduledTasksRun = .{
+        .interactive = true,
+        .stopping = false,
+        .cap = .auto_review,
+        .source_id = binding.model_ref.source_id,
+        .model_id = binding.model_ref.model_id,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Call = struct {
+        fn request(allocator: std.mem.Allocator, json: []const u8) !tool.Request {
+            var problem: tool.Problem = .malformed;
+            return (try tool.parse(allocator, json, &problem)).request;
+        }
+    };
+
+    const created = try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"News","instruction":"Summarize AI news.","schedule":{"kind":"daily","time":"09:00"}}
+    ));
+    const task = created.created;
+    try std.testing.expectEqual(tool.ApprovalMode.auto_review, task.approval_mode);
+    try std.testing.expectEqualStrings("Asia/Shanghai", task.timezone.?);
+    try std.testing.expectEqual(tool.LocalTime{ .date = .{ .year = 2026, .month = 12, .day = 17 }, .minute = 540, .offset_seconds = 8 * 3600 }, task.next_run.?);
+    try std.testing.expect(task.editable_here);
+    const stored = product_schedule.testing.item(&control.schedule, task.id).?;
+    try std.testing.expectEqual(@as(?u64, 1_797_469_200), stored.next_run_at_unix_seconds);
+    try std.testing.expectEqual(product_schedule.PermissionProfile.auto_review, control.schedule.itemView(task.id).?.permission_profile);
+
+    const listed = try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"));
+    try std.testing.expectEqual(@as(usize, 1), listed.listed.len);
+
+    const moved_json = try std.fmt.allocPrint(a, "{{\"action\":\"update\",\"id\":\"{d}\",\"revision\":\"{d}\",\"schedule\":{{\"kind\":\"daily\",\"time\":\"10:00\"}}}}", .{ task.id, task.revision });
+    var card: std.Io.Writer.Allocating = .init(a);
+    var facts: std.Io.Writer.Allocating = .init(a);
+    try scheduled_task_requests.writePlanPreview(&control, a, run, try Call.request(a, moved_json), &card.writer, &facts.writer);
+    try std.testing.expect(std.mem.indexOf(u8, card.written(), "\"action\":\"update\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card.written(), "\"after\":{\"schedule\":{\"kind\":\"daily\",\"time\":\"10:00\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, facts.written(), "It changes scheduled task #") != null);
+    try std.testing.expect(std.mem.indexOf(u8, facts.written(), "schedule from daily at 09:00 (Asia/Shanghai) to daily at 10:00 (Asia/Shanghai)") != null);
+    const moved = (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).updated;
+    try std.testing.expect(moved.changed.schedule and !moved.changed.title);
+    try std.testing.expectEqual(@as(?u16, 540), moved.before.schedule.?.minute);
+    try std.testing.expectEqual(@as(?u16, 600), moved.task.schedule.minute);
+    try std.testing.expectEqual(task.revision + 1, moved.task.revision);
+    try std.testing.expectEqual(@as(?u64, 1_797_472_800), product_schedule.testing.item(&control.schedule, task.id).?.next_run_at_unix_seconds);
+    // The same call again names a revision that is gone.
+    try std.testing.expectEqual(tool.Refusal.changed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).refused.reason);
+    try std.testing.expectEqual(tool.Refusal.not_found, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"delete\",\"id\":\"99\",\"revision\":\"1\"}"))).refused.reason);
+
+    // A plan wider than this conversation's mode: its content and resuming
+    // are refused, pausing and deleting are not.
+    const wide = try control.createScheduledTask(.{
+        .title = "Backups",
+        .model_selection = try TestSupport.scheduledSelection(&control, binding),
+        .approval_mode = .full_access,
+        .input = "Check backups",
+        .local_recurrence = .{ .timezone = .@"Asia/Shanghai", .minute = 120, .frequency = .daily, .days = 0 },
+    });
+    const wide_epoch = try control.scheduledTaskEpoch(wide);
+    const wide_listed = (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"))).listed;
+    try std.testing.expect(!wide_listed[1].editable_here);
+    const retitle = try std.fmt.allocPrint(a, "{{\"action\":\"update\",\"id\":\"{d}\",\"revision\":\"{d}\",\"title\":\"x\"}}", .{ wide, wide_epoch });
+    try std.testing.expectEqual(tool.Refusal.too_wide, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, retitle))).refused.reason);
+    const pause = try std.fmt.allocPrint(a, "{{\"action\":\"update\",\"id\":\"{d}\",\"revision\":\"{d}\",\"paused\":true}}", .{ wide, wide_epoch });
+    const paused = (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, pause))).updated;
+    try std.testing.expectEqual(tool.State.paused, paused.task.state);
+    const resume_json = try std.fmt.allocPrint(a, "{{\"action\":\"update\",\"id\":\"{d}\",\"revision\":\"{d}\",\"paused\":false}}", .{ wide, paused.task.revision });
+    try std.testing.expectEqual(tool.Refusal.too_wide, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, resume_json))).refused.reason);
+    const delete_json = try std.fmt.allocPrint(a, "{{\"action\":\"delete\",\"id\":\"{d}\",\"revision\":\"{d}\"}}", .{ wide, paused.task.revision });
+    try std.testing.expectEqualStrings("Backups", (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, delete_json))).deleted.title);
+    try std.testing.expect(control.schedule.itemView(wide) == null);
+
+    // Times that cannot be.
+    try std.testing.expectEqual(tool.Refusal.passed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"t","instruction":"i","schedule":{"kind":"once","date":"2026-12-16","time":"09:00"}}
+    ))).refused.reason);
+    try std.testing.expectEqual(tool.Refusal.no_such_time, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"t","instruction":"i","schedule":{"kind":"once","date":"2027-03-14","time":"02:30"},"timezone":"America/New_York"}
+    ))).refused.reason);
+    try std.testing.expectEqual(tool.Problem.timezone, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"t","instruction":"i","schedule":{"kind":"daily","time":"09:00"},"timezone":"Mars/Base"}
+    ))).invalid);
+    Zones.name = null;
+    defer Zones.name = "Asia/Shanghai";
+    try std.testing.expectEqual(tool.Refusal.timezone_unknown, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a,
+        \\{"action":"create","title":"t","instruction":"i","schedule":{"kind":"daily","time":"09:00"}}
+    ))).refused.reason);
+    // A conversation in manual mode makes a manual plan.
+    var manual_run = run;
+    manual_run.cap = .manual;
+    const manual = (try scheduled_task_requests.perform(&control, a, manual_run, try Call.request(a,
+        \\{"action":"create","title":"Report","instruction":"Write the report.","schedule":{"kind":"interval","everySeconds":7200},"timezone":"Asia/Shanghai"}
+    ))).created;
+    try std.testing.expectEqual(tool.ApprovalMode.manual, manual.approval_mode);
+    try std.testing.expectEqual(@as(u64, 7200), manual.schedule.every_seconds);
+}
+
 test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
     var control = try testRuntime();
     defer control.deinit();
@@ -16572,6 +14734,121 @@ test "Scheduled Task admission is bounded redacted and arms the Runtime clock" {
         SchedulePersistenceHealth.write_failed,
         control.schedule.persistenceHealth(),
     );
+}
+
+// What a Scheduled Task's definition is checked against on create and
+// update, what is stored for it, and which error a request with several
+// faults reports. Pinned before PR 5 (S10) moves the rule and its limits
+// into Schedule's Store.
+test "Product ownership: a Scheduled Task definition's checks and their order on create and update (S10 table)" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var automatic_tmp = std.testing.tmpDir(.{});
+    defer automatic_tmp.cleanup();
+    var automatic_root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const automatic_root_len = try automatic_tmp.dir.realPath(std.testing.io, &automatic_root_storage);
+    var automatic_root = try product_workspace.AutomaticRoot.open(std.testing.io, std.testing.allocator, automatic_root_storage[0..automatic_root_len]);
+    defer automatic_root.deinit();
+    var clock: TestScheduleClock = .{ .now = 1_000 };
+    const persistence_storage = try std.testing.allocator.alloc(u8, product_schedule.testing.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence: TestSchedulePersistence = .{ .storage = persistence_storage };
+    product_schedule.testing.configure(&control.schedule, clock.timer(), persistence.capability(), .ready);
+    defer product_schedule.testing.configure(&control.schedule, .{}, .{}, .unavailable);
+    const selection = try TestSupport.scheduledSelection(&control, TestSupport.scheduledBinding(&control));
+    const long_title = try std.testing.allocator.alloc(u8, control.limits.max_task_title_bytes + 1);
+    defer std.testing.allocator.free(long_title);
+    @memset(long_title, 't');
+    const long_input = try std.testing.allocator.alloc(u8, control.limits.max_user_message_bytes + 1);
+    defer std.testing.allocator.free(long_input);
+    @memset(long_input, 'i');
+    const once: ScheduledTaskRecurrence = .{ .once = .{ .at_unix_seconds = 2_000 } };
+    const too_often: ScheduledTaskRecurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 30 } };
+    const local: ScheduledTaskLocalRecurrence = .{ .timezone = .@"America/New_York", .minute = 540, .frequency = .daily, .days = 0 };
+    const Row = struct {
+        title: []const u8 = "Review",
+        input: []const u8 = "Check status",
+        recurrence: ?ScheduledTaskRecurrence = once,
+        local: ?ScheduledTaskLocalRecurrence = null,
+        selection: bool = true,
+        expect: ?anyerror = null,
+        stored_title: []const u8 = "Review",
+        stored_input: []const u8 = "Check status",
+    };
+    // Without the Automatic Workspace root: the title is checked before the
+    // root, the recurrence and the instruction after it.
+    const rootless = [_]Row{
+        .{ .title = "   ", .expect = error.InvalidTaskTitle },
+        .{ .recurrence = too_often, .expect = error.WorkspaceUnavailable },
+        .{ .input = " ", .expect = error.WorkspaceUnavailable },
+        .{ .selection = false, .title = "   ", .expect = error.InvalidScheduledTaskInput },
+    };
+    const rows = [_]Row{
+        .{ .title = "  Padded title \t", .input = "  Check status\n ", .stored_title = "Padded title" },
+        .{ .input = "line one\x01\nline two", .stored_input = "line one\x01\nline two" },
+        .{ .title = "   ", .expect = error.InvalidTaskTitle },
+        .{ .title = "Bell\x07", .expect = error.InvalidTaskTitle },
+        .{ .title = long_title, .expect = error.InvalidTaskTitle },
+        .{ .title = long_title[0..control.limits.max_task_title_bytes], .stored_title = long_title[0..control.limits.max_task_title_bytes] },
+        .{ .input = " \n ", .expect = error.InvalidScheduledTaskInput },
+        .{ .input = long_input, .expect = error.InvalidScheduledTaskInput },
+        .{ .recurrence = once, .local = local, .expect = error.InvalidSchedule },
+        .{ .recurrence = null, .expect = error.InvalidSchedule },
+        .{ .recurrence = too_often, .expect = error.InvalidSchedule },
+        .{ .selection = false, .expect = error.InvalidScheduledTaskInput },
+        // Several faults: the title, then the recurrence, then the instruction.
+        .{ .title = "   ", .input = " ", .recurrence = too_often, .expect = error.InvalidTaskTitle },
+        .{ .input = " ", .recurrence = too_often, .expect = error.InvalidSchedule },
+    };
+    inline for (.{ rootless, rows }, 0..) |table, pass| {
+        if (pass == 1) product_workspace.testing.installAutomaticRoot(&control.workspace, &automatic_root);
+        for (table) |row| {
+            const commits = persistence.commits;
+            const definition: ScheduledTaskDefinitionInput = .{
+                .title = row.title,
+                .model_selection = if (row.selection) selection else null,
+                .approval_mode = .manual,
+                .input = row.input,
+                .recurrence = row.recurrence,
+                .local_recurrence = row.local,
+            };
+            const created = control.createScheduledTask(definition);
+            if (row.expect) |expected| {
+                try std.testing.expectError(expected, created);
+                try std.testing.expectEqual(commits, persistence.commits);
+                continue;
+            }
+            const id = try created;
+            const item = product_schedule.testing.item(&control.schedule, id).?;
+            try std.testing.expectEqualStrings(row.stored_title, item.title);
+            try std.testing.expectEqualStrings(row.stored_input, item.input);
+            try control.deleteScheduledTask(id, item.epoch);
+        }
+    }
+    // An update checks the same; without a selection it keeps its binding.
+    const id = try control.createScheduledTask(.{ .title = "Review", .model_selection = selection, .approval_mode = .manual, .input = "Check status", .recurrence = once });
+    for (rows ++ [_]Row{.{ .selection = false }}) |row| {
+        if (!row.selection and row.expect != null) continue;
+        const epoch = product_schedule.testing.item(&control.schedule, id).?.epoch;
+        const commits = persistence.commits;
+        const updated = control.updateScheduledTask(id, epoch, .{
+            .title = row.title,
+            .model_selection = if (row.selection) selection else null,
+            .approval_mode = .manual,
+            .input = row.input,
+            .recurrence = row.recurrence,
+            .local_recurrence = row.local,
+        });
+        if (row.expect) |expected| {
+            try std.testing.expectError(expected, updated);
+            try std.testing.expectEqual(commits, persistence.commits);
+            continue;
+        }
+        try updated;
+        const item = product_schedule.testing.item(&control.schedule, id).?;
+        try std.testing.expectEqualStrings(row.stored_title, item.title);
+        try std.testing.expectEqualStrings(row.stored_input, item.input);
+    }
 }
 
 test "Scheduled Task ignores Product binding generation drift for stable source authority" {
@@ -18052,7 +16329,7 @@ fn createReadyTestCustomProvider(
         .rejected => return error.TestUnexpectedResult,
     };
     defer probe.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe_command, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe_command, .connected).accepted);
     return selection;
 }
 
@@ -18151,6 +16428,47 @@ test "a configured Custom Provider key is known from the moment it is stored" {
     try std.testing.expect(control.submitCustomProviderCommand(.{ .remove = .{ .source_id = removed.id, .expected_provider_revision = removed.provider_revision } }).accepted);
     try std.testing.expect(!control.containsKnownCredential("first-configured-key-0001"));
     try std.testing.expect(control.containsKnownCredential("second-configured-key-02"));
+}
+
+test "Product ownership: a quiescent Task's retired credential leaves the Workspace and Schedule projections before its release (S8)" {
+    // Schedule's refusal to let it go is pinned in Task's own test: here the
+    // credential is known, so Schedule's reconcile has already masked its
+    // in-memory store and its release preparation has nothing to refuse.
+    var fixture: MetaskScheduleFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.loadCatalog("token-a");
+    const control = &fixture.control;
+    const retiring = "rotated-key-01";
+    // Shown in a Schedule definition before anyone knew it.
+    const id = try control.createScheduledTask(.{
+        .title = "Review current work",
+        .model_selection = try TestSupport.fixtureModelSelection(control),
+        .approval_mode = .manual,
+        .input = "Use rotated-key-01 here",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    // The Task takes it, then retires it for the next one.
+    try TestSupport.installFixtureCredential(control, retiring);
+    try TestSupport.installFixtureCredential(control, "rotated-key-02");
+    // Shown in the Workspace projection too.
+    product_workspace.testing.overwriteProjectedRoot(&control.workspace, 1, retiring);
+    try std.testing.expect(control.containsKnownCredential(retiring));
+    // The Task's Run ends and its events drain: nothing borrows the retired
+    // credentials, and the lifecycle pass retires them.
+    const task = control.testTaskSlots()[0].?;
+    const run = &task.durable.runs[0].?;
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    task.runtime.active_operation = .none;
+    task.runtime.active_run_id = 0;
+    finalizeTestTerminalEvents(control);
+    try std.testing.expectEqual(@as(usize, 0), task.runtime.executionConst().?.retired_credentials.items.len);
+    try std.testing.expect(!control.containsKnownCredential(retiring));
+    try std.testing.expect(control.containsKnownCredential("rotated-key-02"));
+    const workspace_projection = product_workspace.testing.projectedRoot(&control.workspace, 1);
+    try std.testing.expect(workspace_projection.redacted);
+    try std.testing.expect(std.mem.indexOf(u8, workspace_projection.value, retiring) == null);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.stored(id).input, retiring) == null);
 }
 
 test "a configured key joining scrubs the durable Schedule store" {
@@ -18383,7 +16701,6 @@ test "Product Control publishes Task model selection availability from cross-own
     control.stopCustomProviders();
     try control.startCustomProviders(directory_storage[0..directory_len], vault.port());
     defer control.stopCustomProviders();
-    const custom = try createReadyTestCustomProvider(&control);
     try TestSupport.configureMetaskSource(&control, 17);
 
     const task = control.testTaskSlots()[0].?;
@@ -18400,14 +16717,14 @@ test "Product Control publishes Task model selection availability from cross-own
     };
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
 
     // A request with content in hand is out of sight; only a load is seen.
     const background = control.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = "account-1", .generation = 17 } }, 0).outcome.started;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     _ = control.failMetaskCatalogRequest(background, .{ .code = .catalog_unavailable, .retryable = true }, 0);
     // Without content the account's load is what a selection waits for.
@@ -18416,41 +16733,52 @@ test "Product Control publishes Task model selection availability from cross-own
     const load = control.beginMetaskCatalogRequest(.due, .{ .ready = .{ .principal_ref = "account-1", .generation = 17 } }, 0).outcome.started;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.catalog_loading,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     var snapshot_storage: [96 * 1024]u8 = undefined;
     const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"modelSelectionAvailability\":\"catalog_loading\"") != null);
+    // Adding a ready source opens the menu even before Metask has a
+    // catalog. The existing Task keeps its choice until explicitly changed.
+    const custom = try createReadyTestCustomProvider(&control);
+    try std.testing.expectEqualStrings(models_contract.metask_source_id, task.durable.model_intent.?.source_id);
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, .absent));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
+    const refreshed = try control.writeAggregateFixture(&snapshot_storage);
+    try std.testing.expect(std.mem.indexOf(u8, refreshed, "\"modelSelectionAvailability\":\"available\"") != null);
     _ = control.failMetaskCatalogRequest(load, .{ .code = .catalog_unavailable, .retryable = false }, 0);
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
+    control.custom_providers.store_healthy = false;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.catalog_unavailable,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
+    control.custom_providers.store_healthy = true;
 
     const ready_models = [_]models_contract.ModelView{.{ .id = "fixture-model", .display_name = "Fixture model" }};
     try TestSupport.replaceMetaskCatalog(&control, &ready_models, "fixture-model");
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
 
     query.runtime_attached = false;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     query.runtime_attached = true;
     query.execution_generation += 1;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     query.execution_generation -= 1;
 
     models_aggregate.TestSupport.clearFixturePreference(&control.custom_providers);
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.available,
-        control.taskModelSelectionAvailability(query),
+        control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
     const provider = control.modelsView().custom_providers[0];
     _ = try control.selectTaskModel(task.durable.id, .{
@@ -18459,10 +16787,9 @@ test "Product Control publishes Task model selection availability from cross-own
         .expected_source_generation = provider.source_generation,
         .expected_catalog_generation = provider.catalog_generation,
     });
-    // Its Custom Provider stands on models.json; while that cannot be
-    // trusted the menu waits, and Metask is not this intent's source.
+    // Metask stays selectable when the chosen Custom Provider is unavailable.
     control.custom_providers.store_healthy = false;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.catalog_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.custom_providers.store_healthy = true;
     try std.testing.expect(control.submitCustomProviderCommand(.{ .update = .{
         .selection = .{ .source_id = custom.source_id, .expected_provider_revision = provider.provider_revision },
@@ -18474,25 +16801,23 @@ test "Product Control publishes Task model selection availability from cross-own
     } }).accepted);
     const configuring = control.modelsView().custom_providers[0];
     try std.testing.expectEqual(models_contract.CustomProviderCredentialStatus.ready, configuring.credential_status);
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.catalog_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     try std.testing.expect(control.submitCustomProviderCommand(.{ .remove = .{
         .source_id = custom.source_id,
         .expected_provider_revision = configuring.provider_revision,
     } }).accepted);
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query));
-    // The removed source scopes nothing, so the menu is every source's, and
-    // Metask has no say from models.json.
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.custom_providers.store_healthy = false;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.custom_providers.store_healthy = true;
     task.durable.archived = true;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     task.durable.archived = false;
     task.runtime.close_requested = true;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     task.runtime.close_requested = false;
     control.shutting_down = true;
-    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query));
+    try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     control.shutting_down = false;
 }
 
@@ -18513,16 +16838,16 @@ test "Task model selection unknown commit resolves the original candidate before
         try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.selectTaskModel(3, testTaskModelSelectionInput(&control, 0, "fixture-model-2")));
         try std.testing.expect(task.model_intent_prepared);
         try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
-        const witness = control.history_writer.background_unknown.?;
+        const witness = control.task_runtime.modelIntentUnknown().?;
         const digest = std.crypto.hash.sha2.Sha256.hash;
         var original_digest: [32]u8 = undefined;
         digest(&witness, &original_digest, .{});
         try std.testing.expectError(error.TaskBusy, control.selectTaskModel(3, testTaskModelSelectionInput(&control, 1, "fixture-model")));
         try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.runTask(3, .{ .text = "must not use an unconfirmed selection" }));
         try control.renameTask(3, "later title");
-        try std.testing.expectEqualSlices(u8, &witness, &control.history_writer.background_unknown.?);
+        try std.testing.expectEqualSlices(u8, &witness, &control.task_runtime.modelIntentUnknown().?);
         var retained_digest: [32]u8 = undefined;
-        digest(&control.history_writer.background_unknown.?, &retained_digest, .{});
+        digest(&control.task_runtime.modelIntentUnknown().?, &retained_digest, .{});
         try std.testing.expectEqualSlices(u8, &original_digest, &retained_digest);
         var snapshot_bytes: [16 * 1024]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&snapshot_bytes), "\"state\":\"outcome_unknown\"") != null);
@@ -18531,20 +16856,15 @@ test "Task model selection unknown commit resolves the original candidate before
         try settleTestHistoryWriter(&control);
         try std.testing.expectEqual(@as(usize, 1), history.resolutions);
         try std.testing.expect(task.model_intent_prepared);
-        try std.testing.expectEqualSlices(u8, &witness, &control.history_writer.background_unknown.?);
+        try std.testing.expectEqualSlices(u8, &witness, &control.task_runtime.modelIntentUnknown().?);
         history.result = .committed;
         history.resolution_result = resolution;
+        var wait = beginTestControlWait(&control);
         try std.testing.expectEqual(PersistenceRecoveryOutcome.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
-        var settled = false;
-        for (0..100_000) |_| {
+        while (true) : (try wait.next()) {
             control.syncLifecycle();
-            if (!control.task_runtime.modelIntentPending()) {
-                settled = true;
-                break;
-            }
-            std.Thread.yield() catch {};
+            if (!control.task_runtime.modelIntentPending()) break;
         }
-        try std.testing.expect(settled);
         try std.testing.expect(history.resolutions > 0);
         try std.testing.expect(!task.model_intent_prepared);
         try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
@@ -20831,7 +19151,8 @@ test "approval unknown commit is read back by the writer without retrying or qua
     defer std.testing.allocator.free(storage);
     for ([_]TaskPersistenceCommit{ .committed, .failed }) |final| {
         var history = TestTaskPersistence{ .storage = storage };
-        var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
+        var records: TestRunLog = .{ .only = .@"task.approval_change_failed" };
+        var control = try testRuntimeWith(.{ .task_persistence = history.capability(null), .log_sink = records.sink() });
         defer control.deinit();
         control.canonical_user_home = try control.allocator.dupe(u8, home);
         control.skill.ports.catalog.query_fn = Catalog.query;
@@ -20901,6 +19222,9 @@ test "approval unknown commit is read back by the writer without retrying or qua
         try std.testing.expectEqual(final == .committed, task.durable.permission_review_delegated);
         try std.testing.expectEqual(@as(u64, if (final == .committed) 2 else 1), task.durable.approval_revision);
         try std.testing.expectEqual(@as(@TypeOf(task.approval_result.?.outcome), if (final == .committed) .completed else .failed), task.approval_result.?.outcome);
+        // A change the history refused is recorded once; one that committed is not.
+        try std.testing.expectEqual(@as(usize, if (final == .committed) 0 else 1), records.count);
+        if (final != .committed) try records.expect(0, .@"task.approval_change_failed", .@"error", .{ .task_id = 3, .reason = "persistence_failed", .first_reason = "outcome_unknown", .origin = "unknown" });
         try std.testing.expect(!task.runtime.worker_leases.hasLive());
     }
 }
@@ -21782,13 +20106,14 @@ test "permission pending projection follows responses and candidate scope" {
         1,
         with_candidate,
         // The Task runtime judged a remembered allow statable.
-        .{ .remember_allow = true },
+        .{ .remember_allow = .available },
     );
     const candidate_json = candidate_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_tool") == null);
     try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_tool") == null);
-    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "allow_session") != null);
-    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") != null);
+    // Core offers both Session choices; the card offers only the remembered allow.
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, candidate_json, "deny_session") == null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         candidate_json,
@@ -21815,13 +20140,19 @@ test "permission pending projection follows responses and candidate scope" {
         "\"candidate\":{\"ruleId\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\"}",
     ) != null);
 
+    // An allow the Task runtime cannot state leaves nothing to remember.
+    var unstated_storage: [4096]u8 = undefined;
+    var unstated_writer = std.Io.Writer.fixed(&unstated_storage);
+    try task_test_view.writePendingUi(&unstated_writer, control.liveViewText().task(), 1, 1, 1, with_candidate, .{});
+    try std.testing.expect(std.mem.indexOf(u8, unstated_writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+
     var file_request = with_candidate;
     file_request.tool.name = "Write";
     file_request.candidate.?.scope = .file_target;
     file_request.candidate.?.target = "C:/work/output.txt";
     var file_storage: [4096]u8 = undefined;
     var file_writer = std.Io.Writer.fixed(&file_storage);
-    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, .{ .remember_allow = true });
+    try task_test_view.writePendingUi(&file_writer, control.liveViewText().task(), 1, 7, 1, file_request, .{ .remember_allow = .available });
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.permission_file_target, "\r\n"), file_writer.buffered());
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "\"scope\":\"file_target\",\"target\":\"C:/work/output.txt\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_writer.buffered(), "allow_session") != null);
@@ -21831,7 +20162,7 @@ test "permission pending projection follows responses and candidate scope" {
     var private_writer = std.Io.Writer.fixed(&private_storage);
     // A target the card hides takes the Session choices with it, whatever
     // the Task runtime judged.
-    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, .{ .remember_allow = true });
+    try task_test_view.writePendingUi(&private_writer, control.liveViewText().task(), 1, 1, 1, file_request, .{ .remember_allow = .available });
     const private_json = private_writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, private_json, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, private_json, "allow_session") == null);
@@ -21855,6 +20186,79 @@ test "permission pending projection follows responses and candidate scope" {
     try std.testing.expect(std.mem.indexOf(u8, once_json, "allow_session") == null);
     try std.testing.expect(std.mem.indexOf(u8, once_json, "deny_session") == null);
     try std.testing.expect(std.mem.indexOf(u8, once_json, "\"candidate\":null") != null);
+}
+
+test "a card that would remember an allow but may not says why, and no other card does" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var request = testPermissionRequest("Bash", "{\"command\":\"python build.py\",\"description\":\"Build\"}");
+    request.responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session, .deny_tool, .allow_tool };
+    request.candidate = .{
+        .rule_id = "2222222222222222222222222222222222222222222222222222222222222222",
+        .scope = .exact_arguments,
+        .target = null,
+    };
+    var storage: [4096]u8 = undefined;
+    for ([_]task_test_view.RememberAllow{ .reviewer_denied, .hidden_content, .runs_code }) |judged| {
+        var writer = std.Io.Writer.fixed(&storage);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = judged });
+        const json = writer.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        var expected: [64]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, json, try std.fmt.bufPrint(&expected, "\"remember\":null,\"onceOnly\":\"{s}\"", .{@tagName(judged)})) != null);
+    }
+    // A card that offers the remembered allow states no reason.
+    var writer = std.Io.Writer.fixed(&storage);
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .available });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    // Arguments the judgement could not read: once only, with no reason.
+    writer = std.Io.Writer.fixed(&storage);
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .unstated });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    // A card that would not remember anyway gives no reason of the judgement:
+    // nothing to remember for the Task, a request raised under the previous
+    // policy, or a Core that offered no Session choice; nor does one that
+    // does not allow once.
+    const all_choices: []const lifecycle.PermissionChoice = request.responses;
+    for ([_]struct { remember: bool, previous_policy: bool, responses: []const lifecycle.PermissionChoice }{
+        .{ .remember = false, .previous_policy = false, .responses = all_choices },
+        .{ .remember = true, .previous_policy = true, .responses = all_choices },
+        .{ .remember = true, .previous_policy = false, .responses = &.{ .deny_once, .allow_once } },
+        .{ .remember = true, .previous_policy = false, .responses = &.{ .deny_once, .deny_session, .allow_session } },
+    }) |case| {
+        var narrowed = request;
+        narrowed.responses = case.responses;
+        writer = std.Io.Writer.fixed(&storage);
+        try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, narrowed, .{
+            .remember = case.remember,
+            .previous_policy = case.previous_policy,
+            .remember_allow = .runs_code,
+        });
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"onceOnly\":null") != null);
+    }
+}
+
+test "a command card shows the command only as the Host projects it, with known credentials hidden" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var request = testPermissionRequest("Bash", "{\"command\":\"curl -H 'Authorization: SECRET-KEY' https://example.test\",\"description\":\"Fetch the page\"}");
+    request.responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session };
+    request.candidate = .{
+        .rule_id = "2222222222222222222222222222222222222222222222222222222222222222",
+        .scope = .exact_arguments,
+        .target = null,
+    };
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    // What the Task runtime judges a request whose text the card hides.
+    try task_test_view.writePendingUi(&writer, control.liveViewText().task(), 1, 1, 1, request, .{ .remember_allow = .hidden_content });
+    const json = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, json, "SECRET-KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"redacted\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"presentation\":{\"kind\":\"command\",\"command\":\"curl -H 'Authorization: ***' https://example.test\",\"description\":\"Fetch the page\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"onceOnly\":\"hidden_content\"") != null);
 }
 
 test "permission provenance projection keeps typed fields bounded and non-persistent" {
@@ -22073,7 +20477,7 @@ test "task page carries the Tool summary and file references, never the records"
     }
     var image = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"image\",\"name\":\"GenerateImage\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
     defer image.deinit();
-    image.generated_image_path = try std.testing.allocator.dupe(u8, "generated-images/one.png");
+    try attachTestReceipts(&image, &.{try testOutputReceipt(9, "generated-images/one.png", 3, .image)});
     try control.applyEvent(&image);
     var running = try testEnvelope(3, 7, "{\"tool_start\":{\"id\":\"live\",\"name\":\"Bash\",\"input\":\"{}\"}}");
     defer running.deinit();
@@ -22090,9 +20494,9 @@ test "task page carries the Tool summary and file references, never the records"
     try std.testing.expectEqualStrings("4", log.get("count").?.string);
     try std.testing.expect(log.get("runningName") == null);
     const references = run.get("fileReferences").?.object;
-    const media = references.get("media").?.array.items;
-    try std.testing.expectEqual(@as(usize, 1), media.len);
-    try std.testing.expect(media[0].object.get("generatedImage").?.bool);
+    // A generated image is an output of the Run, not a reference set apart.
+    try std.testing.expect(references.get("media") == null);
+    try std.testing.expectEqualStrings("image", run.get("outputs").?.array.items[0].object.get("kind").?.string);
     // One link per display path, the newest kept, newest first.
     const links = references.get("links").?.array.items;
     try std.testing.expect(references.get("linksComplete").?.bool);
@@ -22687,8 +21091,10 @@ test "Runtime stores credential-safe file change diffs outside task history" {
         root_storage[0..root_len],
     );
     defer store.deinit();
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
     var control = try testRuntimeWith(.{
         .file_change_store = .{ .file_store = &store },
+        .log_sink = records.sink(),
     });
     defer control.deinit();
 
@@ -22853,6 +21259,10 @@ test "Runtime stores credential-safe file change diffs outside task history" {
     }
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
     try std.testing.expectEqual(FileChangeDiffReason.not_recorded, capture.unavailable.?);
+    // Only the stored change that could not be read is a failure; a missing
+    // one and one no longer recorded are what the view says they are.
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "diff", .stage = "read", .state = "corrupt", .@"error" = "BlobMismatch", .origin = "unknown", .completion_id = 11, .task_id = 3 });
 }
 
 test "Runtime re-scrubs file change diffs with credentials learned after write" {
@@ -23356,12 +21766,20 @@ const PreviewTestCapture = struct {
     state: FilePreviewState = .failed,
     image: ?FilePreviewMedia = null,
     description: ?FileDescription = null,
+    /// A thumbnail's facts; its bytes are only lent for the callback.
+    thumbnail: ?MediaThumbnail = null,
+    thumbnail_jpeg: bool = false,
     fn receive(context: *anyopaque, result: FilePreviewResult) void {
         const self: *@This() = @ptrCast(@alignCast(context));
         self.calls += 1;
         self.state = result.state;
         self.image = result.media;
         self.description = result.description;
+        self.thumbnail = result.thumbnail;
+        if (result.thumbnail) |value| {
+            self.thumbnail_jpeg = std.mem.startsWith(u8, value.bytes, "\xff\xd8\xff");
+            self.thumbnail.?.bytes = &.{};
+        }
         std.debug.assert(result.content.len == 0);
     }
     fn sink(self: *@This()) FilePreviewSink {
@@ -23378,7 +21796,7 @@ const PreviewTestCapture = struct {
     }
 };
 
-test "file preview opens the trusted generated MP4 reference and rejects malformed files and foreign Runs" {
+test "file preview plays a generated MP4 output by its content and rejects malformed files and foreign Runs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -23396,17 +21814,12 @@ test "file preview opens the trusted generated MP4 reference and rejects malform
     defer control.deinit();
     var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"generated-video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
-    envelope.generated_video_path = try std.testing.allocator.dupe(u8, path);
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(5, path, bytes.len, .video)});
     try control.applyEvent(&envelope);
-    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-    const id = found: for (run.tools) |entry| {
-        if (entry) |tool| if (tool.file_refs) |refs| {
-            for (refs) |ref| if (ref) |value| if (value.generated_video) break :found value.id;
-        };
-    } else return error.MissingGeneratedVideo;
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginFilePreview(1, testReference(8, id)));
+    const id: [16]u8 = @splat(5);
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginFilePreview(1, .{ .output = .{ .task_id = 3, .run_id = 8, .id = id } }));
 
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(2, testReference(7, id)));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(2, testOutput(id)));
     var capture: PreviewTestCapture = .{};
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.ready, capture.state);
@@ -23420,16 +21833,44 @@ test "file preview opens the trusted generated MP4 reference and rejects malform
     bytes[4] = 'b';
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
     capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(3, testReference(7, id)));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(3, testOutput(id)));
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.unsupported, capture.state);
     try std.testing.expect(capture.image == null);
     try tmp.dir.deleteFile(io, path);
     capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(4, testReference(7, id)));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(4, testOutput(id)));
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.missing, capture.state);
     try std.testing.expect(!control.hasFilePreviews());
+}
+
+test "file preview records a Workspace root it cannot open, and not a file that is gone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "preview root" });
+    defer std.testing.allocator.free(root);
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try testImagePreviewRuntime(control, root);
+    defer control.deinit();
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    control.log_sink = records.sink();
+    const target: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "notes.txt") };
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(1, target));
+    var capture: PreviewTestCapture = .{};
+    try capture.wait(control);
+    try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
+    try tmp.dir.createDir(std.testing.io, "preview root", .default_dir);
+    capture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(2, target));
+    try capture.wait(control);
+    try std.testing.expectEqual(FilePreviewState.missing, capture.state);
+
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "preview", .stage = "open_root", .state = "restricted", .@"error" = "FileNotFound", .origin = "environment", .completion_id = 1, .task_id = 3, .workspace_id = 2, .path = .{ .bytes = "notes.txt".len, .non_ascii = false, .spaces = false, .location = "workspace", .over_limit = false } });
 }
 
 test "file preview delivers nothing when the same target resolves to another file at completion" {
@@ -23587,6 +22028,66 @@ test "file preview scans all original bytes including a credential across the sc
     try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
     try std.testing.expect(capture.image == null);
     try std.testing.expect(!control.hasFilePreviews());
+}
+
+test "file preview derives a thumbnail and fits an original past the limits, scanning only what it delivers" {
+    // A 6016 by 6016 JPEG whose container trailer holds a known credential.
+    // The derived images are new pixels without that trailer, so they are
+    // shown; the original itself would be refused.
+    const Decoder = struct {
+        fn decode(_: ?*anyopaque, _: []const u8, buffer: []u8, max_pixels: usize) anyerror!@import("metawork_image_pixels").Size {
+            const size = (@import("metawork_image_pixels").Size{ .width = 6016, .height = 6016 }).fit(max_pixels);
+            @memset(buffer[0..@intCast(size.pixels() * 4)], 0xff);
+            return size;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9".*;
+    std.mem.writeInt(u16, jpeg[7..9], 6016, .big);
+    std.mem.writeInt(u16, jpeg[9..11], 6016, .big);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &jpeg ++ "trailer SECRET-KEY" });
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try initTestRuntimeWithLimits(control, testLimits(), .{ .attachment_images = .{ .decode_fn = Decoder.decode } });
+    defer control.deinit();
+    try bindTestImageWorkspace(control, root);
+
+    var thumbnail: PreviewTestCapture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileThumbnail(81, testReference(7, "file-3-1-1-1")));
+    try thumbnail.wait(control);
+    try std.testing.expectEqual(FilePreviewState.ready, thumbnail.state);
+    const reduced = thumbnail.thumbnail.?;
+    try std.testing.expectEqual(@as(u32, 1024), reduced.width);
+    try std.testing.expectEqual(@as(u32, 1024), reduced.height);
+    try std.testing.expectEqualStrings("image/jpeg", reduced.media_type);
+    try std.testing.expect(thumbnail.thumbnail_jpeg);
+    try std.testing.expectEqual(@as(u32, 6016), reduced.source.?.width);
+    // A thumbnail holds nothing once it is answered.
+    try std.testing.expect(!control.hasFilePreviews());
+
+    var viewer: PreviewTestCapture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(82, testReference(7, "file-3-1-1-1")));
+    try viewer.wait(control);
+    try std.testing.expectEqual(FilePreviewState.ready, viewer.state);
+    const fit = viewer.image.?;
+    try std.testing.expectEqual(@as(u32, 2880), fit.width);
+    try std.testing.expectEqual(@as(u32, 2880), fit.height);
+    try std.testing.expectEqual(@as(u32, 6016), fit.original.?.width);
+    try std.testing.expectEqualStrings("image/jpeg", fit.media_type);
+    const first = try control.readFilePreviewMedia(fit.id, 0);
+    try std.testing.expect(std.mem.startsWith(u8, first, "\xff\xd8\xff"));
+    try std.testing.expect(control.releaseFilePreview(fit.id));
+
+    // Text has no thumbnail.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "now it is text" });
+    var text: PreviewTestCapture = .{};
+    _ = control.beginFileThumbnail(83, testReference(7, "file-3-1-1-1"));
+    try text.wait(control);
+    try std.testing.expectEqual(FilePreviewState.unsupported, text.state);
+    try std.testing.expect(text.thumbnail == null);
 }
 
 test "file preview immutable original transfer is sequential and revoked by security epoch" {
@@ -23979,6 +22480,18 @@ test "a Workspace attachment reference refuses under a new epoch once its author
     try std.testing.expect(control.mediaThumbnail(.{ .draft_attachment = plain }, &thumbnail_scratch) == .ready);
 }
 
+// A message with an empty attachment list (S12 table): Attachment refuses
+// it as an empty batch when it would lend it (`EmptyBatch`, PR 6); before,
+// Control refused it with `TooManyFiles`. The wire says `too_many_files`
+// for both. Nothing is borrowed or started.
+test "Product ownership: a message with no attachments is refused before anything is borrowed (S12 table)" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var staged: Runtime.StagedTaskInput = .{};
+    try std.testing.expectError(error.EmptyBatch, control.borrowTaskInput(3, .{ .multimodal = .{ .text = "no files", .attachment_ids = &.{} } }, &staged, false));
+    try std.testing.expect(staged.borrow == null);
+}
+
 test "a conversation attachment reference that loses authority while staging releases its copy" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -24000,7 +22513,9 @@ test "a conversation attachment reference that loses authority while staging rel
     try std.testing.expectEqual(@as(?attachment_staging.Rejection, .stale_transfer), capture.rejection);
     try std.testing.expectEqual(@as(usize, 0), control.attachments.used_bytes);
     for (control.attachments.slots) |slot| try std.testing.expect(slot == null);
-    for (control.reference_inputs) |slot| try std.testing.expect(slot == null);
+    // The reference's source went with its copy; the testing allocator
+    // reports it if it did not.
+    try std.testing.expect(!control.attachments.sourcePending());
 }
 
 test "a cancelled conversation attachment reference frees its slot" {
@@ -24022,7 +22537,7 @@ test "a cancelled conversation attachment reference frees its slot" {
     var capture: ReferenceTestCapture = .{};
     try capture.wait(control);
     try std.testing.expect(capture.cancelled);
-    for (control.reference_inputs) |slot| try std.testing.expect(slot == null);
+    try std.testing.expect(!control.attachments.sourcePending());
     for (control.attachments.slots) |slot| try std.testing.expect(slot == null);
     try std.testing.expect(try stageTestConversationReference(control, target) != 0);
 }
@@ -24042,10 +22557,10 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
             count.* += 1;
             return product_attachment.testing.decode(null, bytes, buffer, budget);
         }
-        fn render(context: *anyopaque, work: *product_attachment.image.Work) product_attachment.Error!void {
+        fn render(context: *anyopaque, work: *product_attachment.image.Work, decoder: product_attachment.ImagePreparation) product_attachment.Error!void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.renders += 1;
-            return self.worker.render_fn(self.worker.context, work);
+            return self.worker.render_fn(self.worker.context, work, decoder);
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -24716,12 +23231,14 @@ test "generated media receipts take their own slots after many ordinary records"
         defer std.testing.allocator.free(encoded);
         var image = try testEnvelope(3, 7, encoded);
         defer image.deinit();
-        image.generated_image_path = try std.fmt.allocPrint(std.testing.allocator, "generated-images/{s}.png", .{name});
+        const path = try std.fmt.allocPrint(std.testing.allocator, "generated-images/{s}.png", .{name});
+        defer std.testing.allocator.free(path);
+        try attachTestReceipts(&image, &.{try testOutputReceipt(name[1], path, 3, .image)});
         try control.applyEvent(&image);
     }
     var video = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer video.deinit();
-    video.generated_video_path = try std.testing.allocator.dupe(u8, "generated-videos/clip.mp4");
+    try attachTestReceipts(&video, &.{try testOutputReceipt(1, "generated-videos/clip.mp4", 9, .video)});
     try control.applyEvent(&video);
 
     var records = try readTestToolRecords(&control, 3, 7);
@@ -24734,21 +23251,112 @@ test "generated media receipts take their own slots after many ordinary records"
     try std.testing.expectEqual(@as(usize, 100), ordinary);
     try std.testing.expect(control.testTask(3).?.durable.runs[0].?.event_projection_failure == null);
 
-    // Every receipt keeps its reading anchor in the task page.
+    // Every output keeps its place in the task page.
     const view_storage = try std.testing.allocator.alloc(u8, 512 * 1024);
     defer std.testing.allocator.free(view_storage);
     const view = try control.writeViewFixture(view_storage, .{ .task_id = 3 });
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
     defer parsed.deinit();
     const run = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object;
-    const media = run.get("fileReferences").?.object.get("media").?.array.items;
-    try std.testing.expectEqual(@as(usize, 4), media.len);
+    const outputs = run.get("outputs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), outputs.len);
     var videos: usize = 0;
-    for (media) |reference| {
-        try std.testing.expect(reference.object.get("presentationAnchor").? != .null);
-        if (reference.object.get("generatedVideo") != null) videos += 1;
+    for (outputs) |output| {
+        try std.testing.expect(output.object.get("anchor").? != .null);
+        if (std.mem.eql(u8, output.object.get("kind").?.string, "video")) videos += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), videos);
+}
+
+/// A Host generation tool's result carrying the receipt of what it saved.
+fn applyTestGeneratedMedia(control: *Runtime, id: u8, name: []const u8, kind: lifecycle.OutputKind) !void {
+    const encoded = try std.fmt.allocPrint(std.testing.allocator, "{{\"tool_result\":{{\"id\":\"{s}\",\"name\":\"{s}\",\"input\":\"{{}}\",\"content\":\"{{}}\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{ name, if (kind == .image) "GenerateImage" else "GenerateVideo" });
+    defer std.testing.allocator.free(encoded);
+    var envelope = try testEnvelope(3, 7, encoded);
+    defer envelope.deinit();
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ if (kind == .image) "generated-images" else "generated-videos", name });
+    defer std.testing.allocator.free(path);
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(id, path, 3, kind)});
+    try control.applyEvent(&envelope);
+}
+
+/// The Task page with its conversation outputs.
+fn readTestConversationOutputs(control: *Runtime, request: ViewRequest) !std.json.Parsed(std.json.Value) {
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    const view = try control.writeViewFixture(storage, request);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    errdefer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("taskPage").?.object.get("task").?.object.get("conversationOutputs") != null);
+    return parsed;
+}
+
+fn testConversationOutputs(parsed: *const std.json.Parsed(std.json.Value)) []std.json.Value {
+    return parsed.value.object.get("taskPage").?.object.get("task").?.object.get("conversationOutputs").?.array.items;
+}
+
+test "every output of a Run is one conversation output per path, whatever made it" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    harness.bind(&control);
+    try applyTestGeneratedMedia(&control, 1, "one.jpg", .image);
+    try applyTestGeneratedMedia(&control, 2, "two.png", .image);
+    try applyTestGeneratedMedia(&control, 3, "clip.mp4", .video);
+
+    {
+        var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
+        defer parsed.deinit();
+        const outputs = testConversationOutputs(&parsed);
+        try std.testing.expectEqual(@as(usize, 3), outputs.len);
+        for (outputs, [_][]const u8{ "generated-images/one.jpg", "generated-images/two.png", "generated-videos/clip.mp4" }, [_][]const u8{ "image", "image", "video" }) |output, path, kind| {
+            const fields = output.object;
+            try std.testing.expectEqual(@as(usize, if (fields.get("open") != null) 8 else 7), fields.count());
+            try std.testing.expectEqualStrings(kind, fields.get("kind").?.string);
+            try std.testing.expectEqualStrings("7", fields.get("runId").?.string);
+            try std.testing.expectEqualStrings(path, fields.get("displayPath").?.string);
+            try std.testing.expectEqualStrings("3", fields.get("sizeBytes").?.string);
+            try std.testing.expect(fields.get("anchor").? == .object);
+            try std.testing.expect(!fields.get("redacted").?.bool);
+            // Nothing says how it became an output.
+            try std.testing.expect(fields.get("generated") == null and fields.get("fileReferenceId") == null);
+        }
+        // `open` is the Host's one answer, whatever made the output.
+        try std.testing.expectEqualStrings("default_app", outputs[0].object.get("open").?.string);
+        try std.testing.expect(outputs[1].object.get("open") == null);
+        // The entry is an output identity the Host resolves whether or not
+        // the Renderer holds that Run.
+        var scratch: [file_target.max_path_bytes]u8 = undefined;
+        const location = try control.resolveFileTarget(testOutput(@splat(1)), &scratch);
+        try std.testing.expectEqualStrings("generated-images/one.jpg", location.relative);
+        try std.testing.expectEqual(@as(u64, 3), location.delivered.?.size_bytes);
+    }
+
+    // Presenting the same path in the same Run updates its one record in place.
+    try recordTestOutput(&control, @splat(4), "generated-images/two.png");
+    {
+        var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
+        defer parsed.deinit();
+        const outputs = testConversationOutputs(&parsed);
+        try std.testing.expectEqual(@as(usize, 3), outputs.len);
+        try std.testing.expectEqualStrings("02020202020202020202020202020202", outputs[1].object.get("id").?.string);
+        try std.testing.expectEqualStrings("generated-images/two.png", outputs[1].object.get("displayPath").?.string);
+        try std.testing.expectEqualStrings("42", outputs[1].object.get("sizeBytes").?.string);
+    }
+
+    // A path that turns out to hold a credential is listed with nothing to act on.
+    try applyTestGeneratedMedia(&control, 5, "SECRET-KEY.jpg", .image);
+    control.learnProjectionCredential("SECRET-KEY");
+    {
+        var parsed = try readTestConversationOutputs(&control, .{ .task_id = 3 });
+        defer parsed.deinit();
+        const outputs = testConversationOutputs(&parsed);
+        try std.testing.expectEqual(@as(usize, 4), outputs.len);
+        const hidden = outputs[3].object;
+        try std.testing.expect(hidden.get("redacted").?.bool);
+        try std.testing.expectEqualStrings("", hidden.get("displayPath").?.string);
+        try std.testing.expect(hidden.get("open") == null);
+    }
 }
 
 test "a full global budget leaves a recording gap, refuses a new Run, restores whole and frees on delete" {
@@ -25779,18 +24387,20 @@ test "MCP pending installation rejects newly known credentials and stale sources
     const Submit = struct {
         fn proposal(control: *Runtime, task_id: u64, json: []const u8) !u64 {
             const mcp = &control.mcp.?;
-            const input = mcp.installation_mailbox.input(control.io);
-            var draft: lifecycle.McpInstallationRequest = .{
+            // No Desired registry here: publish an empty directory by hand.
+            mcp.manage_mailbox.publish(control.io, .{});
+            const input = mcp.manage_mailbox.input(control.io);
+            var draft: lifecycle.McpManageSubmission = .{ .add = .{
                 .allocator = control.allocator,
-                .json = try control.allocator.dupe(u8, json),
-            };
-            const result = input.try_put_fn(input.context, task_id, 7, 1, draft);
-            if (result != .submitted) {
+                .bytes = try control.allocator.dupe(u8, json),
+            } };
+            const answer = input.submit_fn(input.context, .{ .task_id = task_id, .run_id = 7, .generation = 1 }, draft);
+            if (answer != .accepted) {
                 draft.deinit();
                 return error.InstallationSlotUnavailable;
             }
             try std.testing.expect(mcp.takeInstallation(control.io));
-            return result.submitted;
+            return mcp.pendingInstallation().?.id;
         }
     };
     var control = try testRuntime();
@@ -25818,19 +24428,124 @@ test "MCP pending installation rejects newly known credentials and stale sources
         .host_capabilities = .{},
     });
 
-    const learned = try Submit.proposal(&control, 3, "{\"name\":\"\\u006cate-credential\"}");
+    const learned = try Submit.proposal(&control, 3, "{\"action\":\"add\",\"name\":\"\\u006cate-credential\",\"command\":\"node\"}");
     try std.testing.expectEqual(learned, control.pendingMcpInstallation().?.id);
     try std.testing.expect(!control.containsKnownCredential("late-credential"));
     control.learnProjectionCredential("late-credential");
     try std.testing.expect(control.mcp.?.pendingInstallation() == null);
-    try std.testing.expectEqual(.rejected, (try control.startMcpInstallation(learned, null)).outcome);
+    try std.testing.expectEqual(.rejected, (try control.startMcpInstallation(learned)).outcome);
 
-    _ = try Submit.proposal(&control, 3, "{\"name\":\"SECRET-KEY\"}");
+    _ = try Submit.proposal(&control, 3, "{\"action\":\"add\",\"name\":\"x\",\"command\":\"node\",\"env\":[{\"name\":\"KEY\",\"value\":\"SECRET-KEY\"}]}");
     try std.testing.expect(control.pendingMcpInstallation() == null);
-    _ = try Submit.proposal(&control, 99, "{}");
+    _ = try Submit.proposal(&control, 99, "{\"action\":\"add\",\"name\":\"x\",\"command\":\"node\"}");
     try std.testing.expect(control.pendingMcpInstallation() == null);
-    _ = try Submit.proposal(&control, 3, "{}");
+    _ = try Submit.proposal(&control, 3, "{\"action\":\"add\",\"name\":\"x\",\"command\":\"node\"}");
     try std.testing.expect(control.pendingMcpInstallation() != null);
+}
+
+// A rename's display name against the credentials Product knows (S11 table):
+// like every other write path, a rename refuses a public text holding one
+// (PR 5); before, it did not look and saved it.
+test "Product ownership: a rename's display name and the known credentials (S11 table)" {
+    const ManagementEffects = struct {
+        fn journal(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn registry(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn clear(_: ?*anyopaque) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn probe(_: ?*anyopaque, _: []const u8) mcp_configuration.CredentialPresence {
+            return .missing;
+        }
+        fn create(_: ?*anyopaque, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+        fn delete(_: ?*anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn fill(_: ?*anyopaque, output: *[16]u8) bool {
+            @memset(output, 0xcd);
+            return true;
+        }
+    };
+    var preparation = try mcp_configuration.prepare(
+        std.testing.allocator,
+        null,
+        true,
+        false,
+        .{},
+        .{
+            .max_servers = 8,
+            .max_tools_per_server = 32,
+            .max_namespace_bytes = 128,
+            .max_credential_locators = 64,
+            .max_runtime_secrets_per_server = 128,
+            .max_runtime_secret_bytes_per_server = 16 * 1024,
+        },
+    );
+    var preparation_owned = true;
+    defer if (preparation_owned) preparation.deinit();
+    var runtime_manifest = (try mcp_configuration.RuntimeManifest.candidate(
+        std.testing.allocator,
+        &preparation,
+    )).?;
+    var runtime_manifest_owned = true;
+    defer if (runtime_manifest_owned) runtime_manifest.deinit();
+    var control: Runtime = undefined;
+    try initTestRuntimeWithLimits(
+        &control,
+        testLimits(),
+        .{ .mcp = .{
+            .preparation = &preparation,
+            .management = .{
+                .persistence = .{
+                    .available = true,
+                    .commit_journal_fn = ManagementEffects.journal,
+                    .commit_registry_fn = ManagementEffects.registry,
+                    .clear_journal_fn = ManagementEffects.clear,
+                },
+                .credentials = .{
+                    .available = true,
+                    .probe_fn = ManagementEffects.probe,
+                    .create_fn = ManagementEffects.create,
+                    .delete_fn = ManagementEffects.delete,
+                },
+                .identity_generator = .{
+                    .available = true,
+                    .fill_fn = ManagementEffects.fill,
+                },
+                .limits = .{
+                    .max_servers = 8,
+                    .max_tools_per_server = 32,
+                    .max_namespace_bytes = 128,
+                    .max_credential_locators = 64,
+                    .max_runtime_secrets_per_server = 128,
+                    .max_runtime_secret_bytes_per_server = 16 * 1024,
+                },
+                .runtime_manifest = &runtime_manifest,
+            },
+        } },
+    );
+    preparation_owned = false;
+    runtime_manifest_owned = false;
+    defer control.deinit();
+    const created = try control.createMcpHttpServer(0, .{ .display_name = "Remote", .url = "https://mcp.example.test/rpc" });
+    try std.testing.expectEqual(.saved, created.outcome);
+    const created_id = created.server_id.?;
+    const Credential = struct {
+        fn visit(_: *anyopaque, context: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+            try callback(context, "SYNTHETIC-MCP-CREDENTIAL");
+        }
+    };
+    control.account_credentials = .{ .context = &control, .visit_fn = Credential.visit };
+    defer control.account_credentials = null;
+    try std.testing.expectEqual(.rejected, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "SYNTHETIC-MCP-CREDENTIAL" }));
+    try std.testing.expectEqualStrings("Remote", mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].display_name);
+    // A name holding none is saved as before.
+    try std.testing.expectEqual(.saved, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "Renamed" }));
 }
 
 test "empty MCP startup commits a proven manageable runtime" {
@@ -26525,20 +25240,22 @@ test "full approval lane keeps confirmation pending and retires confirmed blob a
 
     const task = control.testTask(3).?;
     task.approval_change = .{ .revision = 2, .target = .auto_review, .phase = .mode_commit };
-    Runtime.retireRecoveryCheckpoint(&control, retired);
+    control.task_runtime.retireCheckpoint(&store, retired, control.approvalExecutor(), control.approvalNotifier());
     try store.verify(retired);
     try std.testing.expectEqual(retired, task.pending_checkpoint_retirements[0].?);
     try std.testing.expectError(error.QueueFull, control.history_writer.queueProjection());
-    _ = control.history_writer.syncApproval();
+    _ = task_driver.driveApproval(&control);
     try std.testing.expectEqual(.mode_commit, task.approval_change.?.phase);
     try std.testing.expect(task.approval_result == null);
     try std.testing.expectEqual(@as(usize, 0), history.commits);
 
+    // The held jobs end and wake Control; each approval pass then takes what
+    // the lane finished and goes on with the change.
+    var wait = beginTestControlWait(&control);
     for (&held) |*job| job.finish();
-    for (0..2000) |_| {
-        _ = control.history_writer.syncApproval();
+    while (true) : (try wait.next()) {
+        _ = task_driver.driveApproval(&control);
         if (task.approval_result != null) break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
     try std.testing.expect(task.pending_checkpoint_retirements[0] == null);
@@ -27538,60 +26255,73 @@ test "Product view partial encoded cache fill is discarded on cancellation inval
     }
 }
 
-test "Outputs require trusted delivery sideband and reject conflicting or excessive receipts" {
+test "Outputs come only from receipts on a file tool's successful result, one record per path" {
     var control = try testRuntime();
     defer control.deinit();
-    const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}";
+    const encoded = "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}";
     var envelope = try testEnvelope(3, 7, encoded);
     defer envelope.deinit();
     try control.applyEvent(&envelope);
     const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-    try std.testing.expect(run.outputs[0] == null);
+    try std.testing.expectEqual(@as(usize, 0), run.outputs.items.len);
     const baseline_bytes = control.projection_bytes;
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "成果/final.docx", 42, @splat(2));
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(1, "成果/final.docx", 42, .file)});
     try control.applyEvent(&envelope);
-    try std.testing.expectEqualStrings("成果/final.docx", run.outputs[0].?.locator);
-    try std.testing.expectEqual(@as(u64, 42), run.outputs[0].?.size_bytes);
+    try std.testing.expectEqualStrings("成果/final.docx", run.outputs.items[0].locator);
+    try std.testing.expectEqual(@as(u64, 42), run.outputs.items[0].digest.?.size_bytes);
+    try std.testing.expectEqual(lifecycle.OutputKind.file, run.outputs.items[0].kind.?);
+    try std.testing.expect(run.outputs.items[0].anchor != null);
+    // The path is projected text, inside the bounded projection.
     const admitted_bytes = control.projection_bytes;
-    try std.testing.expectEqual(baseline_bytes, admitted_bytes);
+    try std.testing.expect(admitted_bytes > baseline_bytes);
+    // The same receipt again names no new showing.
     try control.applyEvent(&envelope);
     try std.testing.expectEqual(admitted_bytes, control.projection_bytes);
-    try std.testing.expect(run.outputs[1] == null);
-    envelope.delivered_file.?.size_bytes += 1;
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    // One identity never names two facts, and an invalid receipt is refused.
+    envelope.output_receipts[0].size_bytes += 1;
     try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&envelope));
-    envelope.delivered_file.?.size_bytes -= 1;
-    envelope.delivered_file.?.path_len = 513;
+    envelope.output_receipts[0].size_bytes -= 1;
+    envelope.output_receipts[0].path_len = 513;
     try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&envelope));
-    for (1..lifecycle.max_file_deliveries_per_run) |index| {
-        envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(@intCast(index + 1)), "next.xlsx", index, @splat(3));
-        try control.applyEvent(&envelope);
-    }
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(99), "overflow.pptx", 1, @splat(4));
-    try std.testing.expectError(error.ToolCapacity, control.applyEvent(&envelope));
+    // The path shown again in the Run updates its one record in place.
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(2, "成果/final.docx", 50, .file)});
+    try control.applyEvent(&envelope);
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(1))), &run.outputs.items[0].id);
+    try std.testing.expectEqual(@as(u64, 50), run.outputs.items[0].digest.?.size_bytes);
+    // Receipts ride only on a file tool's successful result.
     var wrong_tool = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"read-1\",\"name\":\"Read\",\"input\":\"{}\",\"content\":\"file\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer wrong_tool.deinit();
-    wrong_tool.delivered_file = envelope.delivered_file;
+    try attachTestReceipts(&wrong_tool, &.{try testOutputReceipt(3, "other.docx", 1, .file)});
     try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&wrong_tool));
+    var failed = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-2\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"missing\",\"is_error\":true,\"elapsed_ms\":1}}");
+    defer failed.deinit();
+    try attachTestReceipts(&failed, &.{try testOutputReceipt(4, "other.docx", 1, .file)});
+    try std.testing.expectError(error.InvalidDeliveryReceipt, control.applyEvent(&failed));
 }
 
-test "terminal receipt tail is adopted before completion and deduplicates queued delivery" {
+test "terminal receipt tail is adopted at the end of the reply before completion" {
     var control = try testRuntime();
     defer control.deinit();
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
-    const receipt = try lifecycle.FileDeliveryReceipt.init(@splat(7), "outputs/tail.docx", 17, @splat(8));
-    var queued = try testEnvelope(task.runtime.routeId(), run.id, "{\"tool_result\":{\"id\":\"queued-delivery\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
+    const receipt = try testOutputReceipt(7, "outputs/tail.docx", 17, .file);
+    var queued = try testEnvelope(task.runtime.routeId(), run.id, "{\"tool_result\":{\"id\":\"queued-delivery\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
     defer queued.deinit();
-    queued.delivered_file = receipt;
+    try attachTestReceipts(&queued, &.{receipt});
     try control.applyEvent(&queued);
     try std.testing.expect(run.execution != null);
-    run.execution.?.terminal_receipts.delivered_files[0] = receipt;
-    run.execution.?.terminal_receipts.generated_images[0] = .{
-        .tool_route_digest = lifecycle.toolRouteDigest("tail-generated"),
-        .receipt = try lifecycle.ImageGenerationReceipt.init("generated-images/tail.png", 32, .png),
-    };
+    const execution = run.execution.?;
+    // The queued receipt again, and an image whose event never came.
+    try execution.terminal_receipts.unsent.appendSlice(execution.allocator, &.{ receipt, try testOutputReceipt(8, "generated-images/tail.png", 32, .image) });
+    // The document as the worker read it again once the Run ended.
+    var refreshed = receipt;
+    refreshed.size_bytes = 19;
+    refreshed.sha256 = @splat(9);
+    try execution.terminal_receipts.shown.append(execution.allocator, refreshed);
+    const placed = run.outputs.items[0].anchor.?;
     _ = task_test_state.recordEventProjectionFailure(run);
-    control.limits.max_projection_bytes = control.projection_bytes;
     try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
     control.markTerminalRunsBeforeEventDrain();
     try std.testing.expect(!task_test_state.finalizeMarkedTerminalRunAfterEventDrain(task, run, null, null));
@@ -27600,19 +26330,25 @@ test "terminal receipt tail is adopted before completion and deduplicates queued
     try std.testing.expect(run.execution.?.terminal_receipts.isEmpty());
     try std.testing.expect(run.event_stream_finalized);
     try std.testing.expectEqual(.completed, productTerminalFacts(run).?.outcome);
-    try std.testing.expectEqualStrings(receipt.pathView(), run.outputs[0].?.locator);
-    try std.testing.expect(run.outputs[1] == null);
-    const image_tool = for (run.tools) |entry| {
-        if (entry) |tool| if (tool.receipt_metadata) break tool;
-    } else return error.MissingGeneratedImage;
-    try std.testing.expectEqualStrings("generated-images/tail.png", image_tool.file_refs.?[0].?.locator);
+    try std.testing.expectEqual(@as(usize, 2), run.outputs.items.len);
+    try std.testing.expectEqualStrings(receipt.pathView(), run.outputs.items[0].locator);
+    // It holds what the file was when the turn ended, where it was shown.
+    try std.testing.expectEqual(@as(u64, 19), run.outputs.items[0].digest.?.size_bytes);
+    try std.testing.expectEqualSlices(u8, &refreshed.sha256, &run.outputs.items[0].digest.?.sha256);
+    try std.testing.expectEqual(placed, run.outputs.items[0].anchor.?);
+    const tail = run.outputs.items[1];
+    try std.testing.expectEqualStrings("generated-images/tail.png", tail.locator);
+    try std.testing.expectEqual(lifecycle.OutputKind.image, tail.kind.?);
+    // At the end of the reply: after every part, after every other place.
+    try std.testing.expectEqual(run.outputPartCount(), tail.anchor.?.after_output_count);
+    try std.testing.expect(tail.anchor.?.presentation_order > run.outputs.items[0].anchor.?.presentation_order);
     const order = task.durable.next_presentation_order;
     finalizeTestTerminalDrain(&control);
     try std.testing.expectEqual(order, task.durable.next_presentation_order);
     try std.testing.expect(control.projection_bytes <= control.limits.max_projection_bytes);
 }
 
-test "trusted delivery and image metadata survive full display capacity beside every record" {
+test "an output keeps its receipt when the Tool record's optional details hit the display capacity" {
     for ([_]bool{ false, true }) |generated| {
         var storage: [256 * 1024]u8 = undefined;
         var history = TestTaskPersistence{ .storage = &storage };
@@ -27635,33 +26371,18 @@ test "trusted delivery and image metadata survive full display capacity beside e
         try std.testing.expect(control.encoded_views.get(key) != null);
         const commits = history.commits;
         const revision = control.revision;
-        control.limits.max_projection_bytes = control.projection_bytes;
+        // Room for the output's path, and nothing more.
+        const path = if (generated) "generated-images/kept.png" else "outputs/kept.docx";
+        control.limits.max_projection_bytes = control.projection_bytes + path.len;
         var result = try testEnvelope(task.runtime.routeId(), run.id, if (generated)
             "{\"tool_result\":{\"id\":\"image\",\"name\":\"GenerateImage\",\"input\":\"optional generation parameters exceed remaining display capacity\",\"content\":\"\",\"is_error\":false}}"
         else
-            "{\"tool_result\":{\"id\":\"delivery\",\"name\":\"DeliverFile\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
+            "{\"tool_result\":{\"id\":\"delivery\",\"name\":\"PresentFiles\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
         defer result.deinit();
-        if (generated) {
-            result.generated_image_path = try std.testing.allocator.dupe(u8, "generated-images/kept.png");
-            try control.applyEvent(&result);
-            const protected = for (run.tools) |entry| {
-                if (entry) |tool| if (tool.receipt_metadata) break tool;
-            } else return error.MissingGeneratedImage;
-            try std.testing.expectEqualStrings("generated-images/kept.png", protected.file_refs.?[0].?.locator);
-            try std.testing.expect(protected.file_refs.?[0].?.generated_image);
-            try std.testing.expectEqual(@as(usize, 0), protected.input.len);
-            try std.testing.expectEqual(.consumer_rejected, run.event_projection_failure.?);
-            // The receipt takes a slot of its own; no ordinary record leaves.
-            var kept: usize = 0;
-            for (run.tools) |entry| if (entry != null) {
-                kept += 1;
-            };
-            try std.testing.expectEqual(@as(usize, 3), kept);
-        } else {
-            result.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(3), "outputs/kept.docx", 12, @splat(4));
-            try control.applyEvent(&result);
-            try std.testing.expectEqualStrings("outputs/kept.docx", run.outputs[0].?.locator);
-        }
+        try attachTestReceipts(&result, &.{try testOutputReceipt(3, path, 12, if (generated) .image else .file)});
+        try control.applyEvent(&result);
+        try std.testing.expectEqualStrings(path, run.outputs.items[0].locator);
+        try std.testing.expectEqual(.consumer_rejected, run.event_projection_failure.?);
         try std.testing.expectEqual(commits + 1, history.commits);
         try std.testing.expectEqual(revision + 1, control.revision);
         try std.testing.expect(control.encoded_views.get(key) == null);
@@ -27670,18 +26391,8 @@ test "trusted delivery and image metadata survive full display capacity beside e
         var saved = try task_persistence.decode(std.testing.allocator, storage[0..history.len], testTaskPersistenceLimits());
         defer saved.deinit();
         const wire_run = saved.value.tasks[0].runs[0];
-        if (generated) {
-            const reference = found: {
-                for (wire_run.tools) |tool| if (tool.file_refs) |refs| {
-                    for (refs) |ref| if (ref.generated_image) break :found ref;
-                };
-                return error.MissingSavedGeneratedImage;
-            };
-            try std.testing.expectEqualStrings("generated-images/kept.png", reference.locator);
-        } else {
-            try std.testing.expectEqual(@as(usize, 1), wire_run.outputs.len);
-            try std.testing.expectEqualStrings("outputs/kept.docx", wire_run.outputs[0].locator);
-        }
+        try std.testing.expectEqual(@as(usize, 1), wire_run.outputs.len);
+        try std.testing.expectEqualStrings(path, wire_run.outputs[0].locator);
         try std.testing.expect(control.projection_bytes <= control.limits.max_projection_bytes);
     }
 }
@@ -27692,17 +26403,17 @@ test "Outputs persist through real history restore and sanitized locators lose f
     {
         var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
         defer control.deinit();
-        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
         defer envelope.deinit();
-        envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "成果/final.docx", 42, @splat(2));
+        try attachTestReceipts(&envelope, &.{try testOutputReceipt(1, "成果/final.docx", 42, .file)});
         try control.applyEvent(&envelope);
-        envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(3), "SECRET-KEY/final.xlsx", 100, @splat(4));
+        try attachTestReceipts(&envelope, &.{try testOutputReceipt(3, "SECRET-KEY/final.xlsx", 100, .file)});
         try control.applyEvent(&envelope);
         const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-        try std.testing.expect(run.outputs[1].?.redacted);
+        try std.testing.expect(run.outputs.items[1].redacted);
         var image = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"image-receipt\",\"name\":\"GenerateImage\",\"input\":\"\",\"content\":\"\",\"is_error\":false}}");
         defer image.deinit();
-        image.generated_image_path = try std.testing.allocator.dupe(u8, "generated-images/restored.png");
+        try attachTestReceipts(&image, &.{try testOutputReceipt(5, "generated-images/restored.png", 7, .image)});
         try control.applyEvent(&image);
         try TestSupport.commitTaskHistory(&control);
         try std.testing.expect(history.len > 0);
@@ -27716,16 +26427,20 @@ test "Outputs persist through real history restore and sanitized locators lose f
     });
     defer restored.deinit();
     const run = &restored.testTask(3).?.durable.runs[0].?;
-    try std.testing.expectEqualStrings("成果/final.docx", run.outputs[0].?.locator);
-    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(2))), &run.outputs[0].?.sha256);
-    try std.testing.expect(run.outputs[1].?.redacted);
-    try std.testing.expectEqualStrings("", run.outputs[1].?.locator);
-    try std.testing.expect(run.outputs[2] == null);
-    const image = for (run.tools) |entry| {
-        if (entry) |tool| if (tool.receipt_metadata) break tool;
-    } else return error.MissingGeneratedImage;
-    try std.testing.expect(image.file_refs.?[0].?.generated_image);
-    try std.testing.expectEqualStrings("generated-images/restored.png", image.file_refs.?[0].?.locator);
+    try std.testing.expectEqual(@as(usize, 3), run.outputs.items.len);
+    try std.testing.expectEqualStrings("成果/final.docx", run.outputs.items[0].locator);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(1))), &run.outputs.items[0].digest.?.sha256);
+    try std.testing.expect(run.outputs.items[1].redacted);
+    try std.testing.expectEqualStrings("", run.outputs.items[1].locator);
+    const image = run.outputs.items[2];
+    try std.testing.expectEqualStrings("generated-images/restored.png", image.locator);
+    try std.testing.expectEqual(lifecycle.OutputKind.image, image.kind.?);
+    try std.testing.expect(image.anchor != null);
+    // The generation Tool keeps an ordinary reference to what it saved.
+    const tool = for (run.tools) |entry| {
+        if (entry) |value| if (std.mem.eql(u8, value.name, "GenerateImage")) break value;
+    } else return error.MissingGenerationTool;
+    try std.testing.expectEqualStrings("generated-images/restored.png", tool.file_refs.?[0].?.locator);
 }
 
 test "late credential discovery revokes Output locators in current and durable projections" {
@@ -27733,34 +26448,34 @@ test "late credential discovery revokes Output locators in current and durable p
     var history = TestTaskPersistence{ .storage = &storage };
     var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
     defer control.deinit();
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(1), "late-secret/report.docx", 42, @splat(2));
+    try attachTestReceipts(&envelope, &.{try testOutputReceipt(1, "late-secret/report.docx", 42, .file)});
     try control.applyEvent(&envelope);
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
-    try std.testing.expect(!run.outputs[0].?.redacted);
+    try std.testing.expect(!run.outputs.items[0].redacted);
     _ = control.redactAllProductProjectionsNoFail("late-secret");
-    try std.testing.expect(run.outputs[0].?.redacted);
+    try std.testing.expect(run.outputs.items[0].redacted);
     try TestSupport.commitTaskHistory(&control);
     var decoded = try task_persistence.decode(std.testing.allocator, storage[0..history.len], testTaskPersistenceLimits());
     defer decoded.deinit();
     try std.testing.expectEqualStrings("", decoded.value.tasks[0].runs[0].outputs[0].locator);
 }
 
-test "delivered Output projection matches the strict Renderer fixture without exposing file authority" {
+test "Output projection matches the strict Renderer fixture without exposing file authority" {
     var control = try testRuntime();
     defer control.deinit();
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
     harness.bind(&control);
-    var expected = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, contract_fixture.delivered_output, .{});
+    var expected = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, contract_fixture.run_output, .{});
     defer expected.deinit();
     const row = expected.value.object;
     var id: [16]u8 = undefined;
     _ = try std.fmt.hexToBytes(&id, row.get("id").?.string);
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-1\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(id, row.get("displayPath").?.string, 42, @splat(2));
+    try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(id, row.get("displayPath").?.string, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
     try control.applyEvent(&envelope);
     var storage: [96 * 1024]u8 = undefined;
     const raw = try control.writeViewFixture(&storage, .{ .task_id = 3 });
@@ -27769,12 +26484,12 @@ test "delivered Output projection matches the strict Renderer fixture without ex
     const output = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("outputs").?.array.items[0];
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, output, .{});
     defer std.testing.allocator.free(encoded);
-    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.delivered_output, " \r\n\t"), encoded);
-    try std.testing.expectEqual(@as(usize, 5), output.object.count());
+    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.run_output, " \r\n\t"), encoded);
+    try std.testing.expectEqual(@as(usize, 7), output.object.count());
     try std.testing.expect(output.object.get("locator") == null);
     try std.testing.expect(output.object.get("sha256") == null);
     // Even an inconsistent stale flag must not expose a newly known credential.
-    const record = &control.testTaskSlots()[0].?.durable.runs[0].?.outputs[0].?;
+    const record = &control.testTaskSlots()[0].?.durable.runs[0].?.outputs.items[0];
     @memcpy(record.locator[0.."SECRET-KEY/".len], "SECRET-KEY/");
     try std.testing.expect(!record.redacted);
     const safe = try control.writeAggregateFixture(&storage);
@@ -27787,9 +26502,9 @@ test "delivered Output projection matches the strict Renderer fixture without ex
 }
 
 fn recordTestOutput(control: *Runtime, id: [16]u8, path: []const u8) !void {
-    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-authority\",\"name\":\"DeliverFile\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
+    var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver-authority\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
-    envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(id, path, 42, @splat(2));
+    try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(id, path, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
     try control.applyEvent(&envelope);
 }
 
@@ -27822,7 +26537,7 @@ test "Output file target requires an explicit receipt in the exact owning Task a
     try std.testing.expectError(error.UnknownFile, testFileInput(&control, testOutput(@splat(4))));
 
     const task = control.testTaskSlots()[0].?;
-    const record = &task.durable.runs[0].?.outputs[0].?;
+    const record = &task.durable.runs[0].?.outputs.items[0];
     try std.testing.expect(target.location.relative.ptr != record.locator.ptr);
     try std.testing.expect(target.location.root.ptr != task.durable.workspace_root.ptr);
     // The worker keeps stable input, while completion must reject changed facts.
@@ -27830,12 +26545,12 @@ test "Output file target requires an explicit receipt in the exact owning Task a
     try std.testing.expectEqualStrings("results/年度报告.docx", target.location.relative);
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
     record.locator[0] = 'r';
-    record.sha256[0] ^= 1;
+    record.digest.?.sha256[0] ^= 1;
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
-    record.sha256[0] ^= 1;
-    record.size_bytes += 1;
+    record.digest.?.sha256[0] ^= 1;
+    record.digest.?.size_bytes += 1;
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
-    record.size_bytes -= 1;
+    record.digest.?.size_bytes -= 1;
     task.durable.workspace_epoch += 1;
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
     task.durable.workspace_epoch -= 1;
@@ -27849,7 +26564,7 @@ test "Output file target rechecks revocation deletion redaction and security bef
     var target = try testFileInput(&control, testOutput(@splat(3)));
     defer target.deinit();
     const task = control.testTaskSlots()[0].?;
-    const record = &task.durable.runs[0].?.outputs[0].?;
+    const record = &task.durable.runs[0].?.outputs.items[0];
     product_workspace.testing.setAuthorization(&control.workspace, 1, .removing);
     try std.testing.expectError(error.RestrictedFile, control.revalidateFileAction(&target));
     try std.testing.expectError(error.RestrictedFile, testFileInput(&control, testOutput(@splat(3))));
@@ -27905,7 +26620,7 @@ const FileActionHarness = struct {
     main_thread_id: std.Thread.Id,
     workspace_id: u64 = 1,
     relative: []const u8 = "results/年度报告.docx",
-    outcome: lifecycle.FileDeliveryInspection = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2) } },
+    outcome: lifecycle.FileDeliveryInspection = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } },
     locate_error: ?anyerror = null,
     entered: std.atomic.Value(bool) = .init(false),
     blocked: std.atomic.Value(bool) = .init(false),
@@ -27920,6 +26635,8 @@ const FileActionHarness = struct {
     reveals: usize = 0,
     copies: usize = 0,
     copy_error: ?anyerror = null,
+    /// The error the delivery reports behind a failed inspection.
+    delivery_error: ?anyerror = null,
     opens: usize = 0,
     results: [32]?FileActionResult = @splat(null),
     count: usize = 0,
@@ -27929,7 +26646,12 @@ const FileActionHarness = struct {
         std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id);
         std.debug.assert(workspace.id == self.workspace_id and workspace.epoch == 1);
         self.prepares += 1;
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError };
+    }
+
+    fn lastError(context: *anyopaque) ?anyerror {
+        const self: *FileActionHarness = @ptrCast(@alignCast(context));
+        return self.delivery_error;
     }
 
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) lifecycle.FileDeliveryInspection {
@@ -28042,9 +26764,9 @@ test "Output check worker distinguishes current bytes from changed or unavailabl
     harness.bind(&control);
     const Case = struct { outcome: lifecycle.FileDeliveryInspection, expected: FileActionState };
     const cases = [_]Case{
-        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2) } }, .expected = .ready },
-        .{ .outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(2) } }, .expected = .changed },
-        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(4) } }, .expected = .changed },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } }, .expected = .ready },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 } }, .expected = .changed },
+        .{ .outcome = .{ .verified = .{ .size_bytes = 42, .sha256 = @splat(4), .kind = .file, .modified_ns = 0 } }, .expected = .changed },
         .{ .outcome = .{ .failed = .missing }, .expected = .missing },
         .{ .outcome = .{ .failed = .restricted }, .expected = .restricted },
         .{ .outcome = .{ .failed = .too_large }, .expected = .too_large },
@@ -28060,7 +26782,7 @@ test "Output check worker distinguishes current bytes from changed or unavailabl
     }
     try std.testing.expectEqual(cases.len, harness.inspections.load(.acquire));
     // Only `check` compares with the delivery, and only it reads the content.
-    harness.outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(4) } };
+    harness.outcome = .{ .verified = .{ .size_bytes = 43, .sha256 = @splat(4), .kind = .file, .modified_ns = 0 } };
     try std.testing.expect(control.beginFileAction(cases.len + 1, testOutput(@splat(3)), .check_current) == .queued);
     try harness.drainAll(&control);
     try std.testing.expectEqual(FileActionState.ready, harness.results[cases.len].?.state);
@@ -28073,7 +26795,7 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
             if (!std.mem.eql(u8, path, "results/年度报告.docx")) return error.InvalidOutputPath;
         }
     };
-    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .outcome = .{ .verified = .{ .size_bytes = 51, .sha256 = @splat(9) } } };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .outcome = .{ .verified = .{ .size_bytes = 51, .sha256 = @splat(9), .kind = .file, .modified_ns = 0 } } };
     var storage: [256 * 1024]u8 = undefined;
     var history = TestTaskPersistence{ .storage = &storage };
     var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
@@ -28096,16 +26818,19 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
         try harness.drainAll(&control);
         try std.testing.expectEqual(FileActionState.registered, harness.results[index].?.state);
     }
-    try std.testing.expect(run.outputs[0] != null and run.outputs[1] == null);
-    const id = run.outputs[0].?.id;
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    const id = run.outputs.items[0].id;
+    // The user's addition takes the kind the check read and the end of the reply.
+    try std.testing.expectEqual(lifecycle.OutputKind.file, run.outputs.items[0].kind.?);
+    try std.testing.expectEqual(run.outputPartCount(), run.outputs.items[0].anchor.?.after_output_count);
     var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
         .task_persistence = history.capability(storage[0..history.len]),
     });
     defer restored.deinit();
     const output = restored.task_runtime.outputFileReference(3, 7, id).?;
     try std.testing.expectEqualStrings("results/年度报告.docx", output.locator);
-    try std.testing.expectEqual(@as(u64, 51), output.size_bytes);
-    try std.testing.expectEqual(@as([32]u8, @splat(9)), output.sha256);
+    try std.testing.expectEqual(@as(u64, 51), output.size_bytes.?);
+    try std.testing.expectEqual(@as([32]u8, @splat(9)), output.sha256.?);
 }
 
 test "Output check cancellation bounds active and queued work without retaining effects" {
@@ -28284,9 +27009,9 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     };
     for (delivered, 1..) |entry, index| {
         var buffer: [256]u8 = undefined;
-        var envelope = try testEnvelope(3, 7, try std.fmt.bufPrint(&buffer, "{{\"tool_result\":{{\"id\":\"deliver-{d}\",\"name\":\"DeliverFile\",\"input\":\"{{}}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{index}));
+        var envelope = try testEnvelope(3, 7, try std.fmt.bufPrint(&buffer, "{{\"tool_result\":{{\"id\":\"deliver-{d}\",\"name\":\"PresentFiles\",\"input\":\"{{}}\",\"content\":\"delivered\",\"is_error\":false,\"elapsed_ms\":1}}}}", .{index}));
         defer envelope.deinit();
-        envelope.delivered_file = try lifecycle.FileDeliveryReceipt.init(@splat(@intCast(index)), entry.path, 42, @splat(2));
+        try attachTestReceipts(&envelope, &.{try lifecycle.OutputReceipt.init(@splat(@intCast(index)), entry.path, .{ .size_bytes = 42, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })});
         try control.applyEvent(&envelope);
     }
     const task = control.testTaskSlots()[0].?;
@@ -28323,7 +27048,7 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     task.durable.workspace_epoch += 1;
     inline for (.{ .run, .conversation }) |list| for (try Projected.opens(&control, list)) |open| try std.testing.expect(open == null);
     task.durable.workspace_epoch -= 1;
-    const record = &task.durable.runs[0].?.outputs[0].?;
+    const record = &task.durable.runs[0].?.outputs.items[0];
     record.redacted = true;
     try std.testing.expect((try Projected.opens(&control, .run))[0] == null);
     try std.testing.expect((try Projected.opens(&control, .run))[1] != null);
@@ -28421,6 +27146,9 @@ const FileSaveHarness = struct {
     completion: ?*const FileSavePort.Completion = null,
     operation: u64 = 0,
     publish_error: bool = false,
+    /// Errors the copy and the replacement return instead of succeeding.
+    stage_failure: ?anyerror = null,
+    publish_failure: ?anyerror = null,
     fn prepare(context: *anyopaque, input: control_ports.FileSaveInput) !?control_ports.OwnedFileSave {
         const self: *FileSaveHarness = @ptrCast(@alignCast(context));
         try std.testing.expectEqual(self.main_thread_id, std.Thread.getCurrentId());
@@ -28432,6 +27160,7 @@ const FileSaveHarness = struct {
         const self: *FileSaveHarness = @ptrCast(@alignCast(context));
         try std.testing.expect(std.Thread.getCurrentId() != self.main_thread_id);
         if (cancelled.load(.acquire)) return error.Cancelled;
+        if (self.stage_failure) |err| return err;
         self.stage_entered.store(true, .release);
     }
     fn publish(context: *anyopaque) !void {
@@ -28440,6 +27169,7 @@ const FileSaveHarness = struct {
         self.publish_entered.store(true, .release);
         while (self.publishing_blocked.load(.acquire)) std.Thread.yield() catch {};
         if (self.publish_error) return error.AccessDenied;
+        if (self.publish_failure) |err| return err;
         _ = self.published.fetchAdd(1, .acq_rel);
     }
     fn discard(context: *anyopaque) !void {
@@ -28605,9 +27335,128 @@ test "Save As picker cancellation deadline and shutdown preserve the pre-publica
     try std.testing.expectEqual(@as(usize, 2), save.releases);
 }
 
+test "global instructions record a save the system refused, and not the editor's own answers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var records: TestRunLog = .{ .only = .@"instructions.operation_failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.canonical_user_home = try control.allocator.dupe(u8, home);
+    // A file where the instructions directory belongs.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".metawork", .data = "" });
+    const refused = (try control.saveGlobalInstructions(.absent, "Use tabs.")).?;
+    try std.testing.expect(refused == .write_failed);
+    try std.testing.expectEqual(instructions_file.SaveStage.directory, refused.write_failed.stage);
+    // Text too long to keep is the editor's answer, not a failure.
+    const long = try std.testing.allocator.alloc(u8, instructions_file.max_text_bytes + 1);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'a');
+    try std.testing.expect((try control.saveGlobalInstructions(.absent, long)).? == .too_large);
+
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, records.entries[0].fields.json(), .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try std.testing.expectEqual(product_log.Level.@"error", records.entries[0].level);
+    try std.testing.expectEqualStrings("save", fields.get("operation").?.string);
+    try std.testing.expectEqualStrings("directory", fields.get("stage").?.string);
+    // The platform's own error for the blocked directory (NotDir or
+    // PathAlreadyExists), as the save returned it.
+    try std.testing.expectEqualStrings(@errorName(refused.write_failed.err), fields.get("error").?.string);
+    try std.testing.expectEqualStrings("environment", fields.get("origin").?.string);
+    try std.testing.expectEqualStrings("external", fields.get("path").?.object.get("location").?.string);
+}
+
+/// The traits the log may keep of the delivered output the save tests use.
+const test_output_path_features = .{ .bytes = "results/年度报告.docx".len, .non_ascii = true, .spaces = false, .location = "workspace", .over_limit = false };
+
+test "Save As records each failure once with the stage and error, and nothing for a cancelled save" {
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    var requester: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var save: FileSaveHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "results/年度报告.docx");
+    save.bind(&control);
+    // The same state, three stages: the dialog, writing the copy, and
+    // replacing the target. Each request is its own record.
+    try std.testing.expect(control.beginFileAction(1, testOutput(@splat(3)), .save) == .choosing);
+    try std.testing.expectEqual(FileActionState.save_failed, control.completeFileSave(1, .{ .failed = error.DialogFailed }).immediate);
+    save.stage_failure = error.NoSpaceLeft;
+    try std.testing.expect((try save.begin(&control, 2)) == .queued);
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.save_failed, requester.lastState());
+    save.stage_failure = null;
+    save.publish_failure = error.FileBusy;
+    try std.testing.expect((try save.begin(&control, 3)) == .queued);
+    try FileSaveHarness.waitApproval(&control);
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.save_failed, requester.lastState());
+    save.publish_failure = null;
+    // The user cancels in the dialog, and while the copy waits.
+    try std.testing.expect(control.beginFileAction(4, testOutput(@splat(3)), .save) == .choosing);
+    try std.testing.expectEqual(FileActionState.cancelled, control.completeFileSave(4, .cancelled).immediate);
+    try std.testing.expect((try save.begin(&control, 5)) == .queued);
+    try FileSaveHarness.waitApproval(&control);
+    try std.testing.expectEqual(FileActionCancel.job_cancelling, control.cancelFileAction(5));
+    try requester.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.cancelled, requester.lastState());
+
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "dialog", .state = "save_failed", .@"error" = "DialogFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });
+    try records.expect(1, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "stage", .state = "save_failed", .@"error" = "NoSpaceLeft", .origin = "environment", .completion_id = 2, .path = test_output_path_features });
+    try records.expect(2, .@"file.operation_failed", .@"error", .{ .operation = "save", .stage = "publish", .state = "save_failed", .@"error" = "FileBusy", .origin = "environment", .completion_id = 3, .path = test_output_path_features });
+}
+
+test "File actions record what the system refused, and not what Product's rule or the user decided" {
+    var records: TestRunLog = .{ .only = .@"file.operation_failed" };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "results/年度报告.docx");
+    harness.bind(&control);
+    const target = testOutput(@splat(3));
+    // The clipboard refused the path.
+    harness.copy_error = error.ClipboardWriteFailed;
+    try std.testing.expect(control.beginFileAction(1, target, .copy_path) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.copy_failed, harness.lastState());
+    harness.copy_error = null;
+    // The system denied access; a link is refused by Product's own rule.
+    harness.locate_error = error.AccessDenied;
+    try std.testing.expect(control.beginFileAction(2, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.restricted, harness.lastState());
+    harness.locate_error = error.SymLinkLoop;
+    try std.testing.expect(control.beginFileAction(3, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.restricted, harness.lastState());
+    harness.locate_error = error.Cancelled;
+    try std.testing.expect(control.beginFileAction(4, target, .reveal) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.cancelled, harness.lastState());
+    harness.locate_error = null;
+    // A check whose read failed names the error behind it.
+    harness.outcome = .{ .failed = .read_failed };
+    harness.delivery_error = error.InputOutput;
+    try std.testing.expect(control.beginFileAction(5, target, .check) == .queued);
+    try harness.drainAll(&control);
+    try std.testing.expectEqual(FileActionState.failed, harness.lastState());
+
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "copy_path", .stage = "perform", .state = "copy_failed", .@"error" = "ClipboardWriteFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });
+    try records.expect(1, .@"file.operation_failed", .@"error", .{ .operation = "reveal", .stage = "inspect", .state = "restricted", .@"error" = "AccessDenied", .origin = "environment", .completion_id = 2, .path = test_output_path_features });
+    try records.expect(2, .@"file.operation_failed", .@"error", .{ .operation = "check", .stage = "inspect", .state = "failed", .@"error" = "InputOutput", .origin = "environment", .completion_id = 5, .path = test_output_path_features });
+}
+
 test {
     _ = file_action;
+    _ = control_limits;
+    _ = scheduled_task_requests;
     _ = @import("file_readers.zig");
+    _ = office_handoff;
     _ = @import("ownership.zig");
 }
 
@@ -28723,26 +27572,58 @@ test "Product logs task and input admission failures at the caller boundary" {
     records.only = .@"task.create_rejected";
     control.task_runtime.next_task_id = std.math.maxInt(u64);
     try std.testing.expectError(error.TaskIdentityExhausted, control.createTaskInWorkspace(1, 1, try TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null }));
-    try records.expect(0, .@"task.create_rejected", .@"error", .{ .workspace_kind = "manual", .reason = "TaskIdentityExhausted", .origin = "internal" });
+    // No reason answers it: the Bridge fails the command and records it,
+    // so Product does not record it a second time.
+    try std.testing.expectEqual(0, records.count);
     records.only = .@"input.rejected";
     const input: TaskRunInput = .{ .multimodal = .{ .text = "private-log-sentinel", .attachment_ids = &.{} } };
     const sent = try control.sendInput("private-log-sentinel", 3, input);
     try std.testing.expectEqual(.admission_failed, sent.reason.?);
-    try records.expect(1, .@"input.rejected", .@"error", .{ .task_id = 3, .action = "send", .reason = "admission_failed", .origin = "internal" });
+    try records.expect(0, .@"input.rejected", .@"error", .{ .task_id = 3, .action = "send", .reason = "admission_failed", .origin = "internal" });
     _ = try control.editTaskInput("edit", 3, 7, input);
-    try records.expect(2, .@"input.rejected", .@"error", .{ .action = "edit", .reason = "admission_failed", .origin = "internal" });
+    try records.expect(1, .@"input.rejected", .@"error", .{ .action = "edit", .reason = "admission_failed", .origin = "internal" });
     _ = try control.retryTaskInput(3, "absent", "retry");
-    try records.expect(3, .@"input.rejected", .info, .{ .action = "retry", .reason = "invalid_input", .origin = "user" });
+    try records.expect(2, .@"input.rejected", .info, .{ .action = "retry", .reason = "invalid_input", .origin = "user" });
     const selection = try TestSupport.fixtureModelSelection(&control);
     control.shutting_down = true;
     defer control.shutting_down = false;
     const stopped = try control.sendInput("shutdown", 3, .{ .text = "private-log-sentinel" });
     try std.testing.expectEqual(.shutting_down, stopped.reason.?);
-    try records.expect(4, .@"input.rejected", .info, .{ .action = "send", .reason = "shutting_down", .origin = "user" });
+    try records.expect(3, .@"input.rejected", .info, .{ .action = "send", .reason = "shutting_down", .origin = "user" });
     records.only = .@"task.create_rejected";
     try std.testing.expectError(error.ExecutorShuttingDown, control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null }));
-    try records.expect(5, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "ExecutorShuttingDown", .origin = "user" });
-    try std.testing.expectEqual(6, records.count);
+    try records.expect(4, .@"task.create_rejected", .info, .{ .workspace_kind = "manual", .reason = "ExecutorShuttingDown", .origin = "user" });
+    try std.testing.expectEqual(5, records.count);
+}
+
+test "a refused Task command is recorded once when it failed, and not when it answered or the Bridge records it" {
+    var records: TestRunLog = .{ .only = .@"task.command_rejected" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    // The state answered: not a failure.
+    control.recordCommandRejected(.run, error.TaskBusy, 3);
+    control.recordCommandRejected(.compact, error.SessionReleasing, 3);
+    control.recordCommandRejected(.select_model, error.TaskPersistenceUnavailable, 3);
+    // A Session that failed to close was recorded when it failed.
+    control.recordCommandRejected(.restore, error.SessionReleaseFailed, 4);
+    control.recordCommandRejected(.compact, error.SessionReleaseFailed, 4);
+    // No reason: the Bridge fails the command and records it.
+    control.recordCommandRejected(.run, error.RestoreBusy, 3);
+    try std.testing.expectEqual(0, records.count);
+    control.recordCommandRejected(.run, error.QueueFull, 3);
+    control.recordCommandRejected(.restore, error.RestoreAttemptExhausted, 4);
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"task.command_rejected", .@"error", .{ .command = "run", .reason = "capacity_reached", .@"error" = "QueueFull", .origin = "internal", .task_id = 3 });
+    try records.expect(1, .@"task.command_rejected", .@"error", .{ .command = "restore", .reason = "capacity_reached", .@"error" = "RestoreAttemptExhausted", .origin = "internal", .task_id = 4 });
+}
+
+test "a message that could not continue the Run is recorded with the error behind its reason" {
+    var records: TestRunLog = .{ .only = .@"input.failed" };
+    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    defer control.deinit();
+    control.task_runtime.recordContinuationFailed(3, .{ .reason = .capacity_reached, .cause = error.OutOfMemory });
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"input.failed", .@"error", .{ .task_id = 3, .kind = "additional", .reason = "capacity_reached", .@"error" = "OutOfMemory", .origin = "internal" });
 }
 
 test "sendInput distinguishes allocation failure from a product capacity limit" {

@@ -2,7 +2,7 @@ import {
   imageClipboardAvailable,
   writeImageClipboard,
 } from "../platform/clipboard.ts";
-import type { FileMenuOutcome } from "./FileMenu.tsx";
+import type { FileMenuOutcome, MenuFile } from "./FileMenu.tsx";
 import type { PreviewImageResource } from "./PreviewImageView.tsx";
 
 /** An image that also knows whether what it was checked under still holds. */
@@ -10,18 +10,101 @@ export interface CopyableImage extends PreviewImageResource {
   current: () => boolean;
 }
 
+/** What a file menu says about copying an image. */
+export type ImageCopy = Pick<MenuFile, "copyImage" | "copyImageNote">;
+
+const tooLarge: ImageCopy = {
+  copyImage: null,
+  copyImageNote: "outputs.copy_image_too_large",
+};
+
+/** The WebView limits an original is delivered within (Bridge contract). */
+function withinWebView(size: { width: number; height: number }) {
+  return (
+    Math.max(size.width, size.height) <= 8192 &&
+    size.width * size.height <= 16777216
+  );
+}
+
 /**
  * Copies a displayed image: what the Host checked and handed over, as the
- * WebView decodes it, in its own resolution. Undefined where the runtime has
- * no such clipboard, null while there is no decoded image.
+ * WebView decodes it, in its own resolution. A copy is of the original's
+ * resolution, so the Host's fit of an original past the WebView limits is
+ * not copied; it says why instead. Undefined where the runtime has no such
+ * clipboard, null while there is no decoded image.
  */
 export function previewImageCopy(
   image: CopyableImage | null | undefined,
   decoded: boolean,
-): ((signal: AbortSignal) => Promise<FileMenuOutcome>) | null | undefined {
-  if (!imageClipboardAvailable()) return undefined;
-  if (!image || !decoded) return null;
-  return (signal) => copyPreviewImage(image, signal);
+): ImageCopy {
+  if (!imageClipboardAvailable()) return { copyImage: undefined };
+  if (image?.original) return tooLarge;
+  if (!image || !decoded) return { copyImage: null };
+  return { copyImage: (signal) => copyPreviewImage(image, signal) };
+}
+
+/** The viewer tier's answer for one image, as the copy below reads it. */
+export type OriginalRead = (signal: AbortSignal) => Promise<{
+  state: string;
+  image?: CopyableImage;
+  release?: () => void;
+}>;
+
+/**
+ * Copies the original of a picture shown reduced: the shown pixels are not
+ * the original's, so the original is read through the viewer tier within the
+ * click and copied at its own resolution. An original known to be past the
+ * WebView limits is not offered, and one found to be past them says so.
+ * `source` is the original's size where the reduced answer gave it.
+ */
+export function originalImageCopy(
+  read: OriginalRead | undefined,
+  decoded: boolean,
+  source: { width: number; height: number } | null | undefined,
+): ImageCopy {
+  if (!imageClipboardAvailable()) return { copyImage: undefined };
+  if (source && !withinWebView(source)) return tooLarge;
+  if (!read || !decoded) return { copyImage: null };
+  return { copyImage: (signal) => copyOriginalImage(read, signal) };
+}
+
+async function copyOriginalImage(
+  read: OriginalRead,
+  signal: AbortSignal,
+): Promise<FileMenuOutcome> {
+  let release: (() => void) | undefined;
+  let image: CopyableImage | undefined;
+  let fitted = false;
+  try {
+    await writeImageClipboard(async () => {
+      const original = await read(signal);
+      release = original.release;
+      if (original.state !== "ready" || !original.image)
+        throw new Error("The original is not available");
+      if (original.image.original) {
+        fitted = true;
+        throw new Error("The original is past the WebView limits");
+      }
+      image = original.image;
+      const png = await encodePng(image.src);
+      signal.throwIfAborted();
+      if (!image.current())
+        throw new Error("The image is not authorized any more");
+      return png;
+    });
+    return null;
+  } catch {
+    if (signal.aborted) return null;
+    if (fitted) return { message: "outputs.copy_image_too_large" };
+    return {
+      message:
+        !image || image.current()
+          ? "outputs.state.copy_failed"
+          : "outputs.state.stale_security",
+    };
+  } finally {
+    release?.();
+  }
 }
 
 async function copyPreviewImage(

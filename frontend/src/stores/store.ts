@@ -43,18 +43,17 @@ export const initialAppState: AppState = {
   snapshot: {
     revision: "0",
     mcpInstallation: { operations: [], notice: null },
-    updates: {
-      checkState: "unavailable",
-      checkError: "none",
-      checkDiagnostic: null,
-      latestVersion: null,
-      updateAvailable: false,
-      downloadAvailable: false,
-      downloadState: "idle",
-      downloadError: "none",
-      installAvailable: false,
-      installState: "idle",
-      installError: "none",
+    officeComponent: {
+      phase: "verifying",
+      reason: null,
+      revision: 0,
+      version: "",
+      python: "",
+      bytes: "0",
+      installedBytes: "0",
+      received: "0",
+      cancelledStage: null,
+      actions: [],
     },
     inbox: {
       accountScope: null,
@@ -294,6 +293,18 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         previous && state.snapshot.mcpInstallation,
         snapshot.mcpInstallation,
       ),
+      officeComponent: reuseSnapshotValue(
+        previous && state.snapshot.officeComponent,
+        snapshot.officeComponent,
+      ),
+      // So is the Task's Office card: the slot keeps its callback.
+      taskPage: {
+        ...page,
+        officeRequest: reuseSnapshotValue(
+          previous && state.snapshot.taskPage?.officeRequest,
+          page.officeRequest,
+        ),
+      },
       tasks: [
         {
           ...page.task,

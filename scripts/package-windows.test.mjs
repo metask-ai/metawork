@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -13,8 +15,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readNativePackageManifest } from "./package-metadata.mjs";
+import { updateTestManifestName } from "./update-config.mjs";
 
 import {
+  buildWindowsInstaller,
   defaultWindowsTimestampUrl,
   parseWindowsPackageArguments,
   readPortableExecutableMachine,
@@ -24,6 +28,7 @@ import {
   stageWindowsWindowIcon,
   verifyWindowsInstaller,
   verifyWindowsRuntimeStage,
+  verifyWindowsUpdateKeys,
   windowsDistributionForArchitecture,
   windowsSignArguments,
   windowsSigningConfiguration,
@@ -57,6 +62,17 @@ test("Windows distributions derive exact target and artifact identities", () => 
     `${artifactStem}-windows-x86_64-setup.exe`,
   );
   assert.equal(x64.installerArtifactName, `${artifactStem}-windows-x64.exe`);
+  // The SDK's update archive is renamed to the download host's name for it.
+  assert.equal(
+    x64.sdkUpdateArchiveName,
+    `${artifactStem}-windows-x86_64-update.zip`,
+  );
+  assert.equal(x64.updateArchiveName, `${artifactStem}-windows-x64.zip`);
+  assert.equal(
+    arm64.sdkUpdateArchiveName,
+    `${artifactStem}-windows-aarch64-update.zip`,
+  );
+  assert.equal(arm64.updateArchiveName, `${artifactStem}-windows-arm64.zip`);
   assert.equal(arm64.targetId, "aarch64-windows-msvc");
   assert.equal(arm64.peMachine, 0xaa64);
   assert.equal(
@@ -90,18 +106,42 @@ test("Native package declares the shared PNG and prebuilt Windows icon", () => {
   assert.deepEqual(ico.subarray(0, 4), Buffer.from([0, 0, 1, 0]));
 });
 
-test("Windows application icon is embedded and assigned to installed shortcuts", () => {
+test("Windows executable resources come from the Native SDK", () => {
+  // The SDK embeds the first .ico that app.zon lists, with version
+  // information built from app.zon. A resource script of ours would define
+  // ICON 1 again and fail the link with duplicate resources.
   const build = readFileSync(new URL("../build.zig", import.meta.url), "utf8");
-  assert.match(build, /addWin32ResourceFile/u);
-  assert.match(build, /packaging\/windows\/metawork\.rc/u);
-  assert.match(build, /include_paths = &\.\{b\.path\("assets\/icons"\)\}/u);
+  assert.doesNotMatch(build, /addWin32ResourceFile|\.rc"/u);
+  assert.ok(
+    !existsSync(new URL("../packaging/windows/metawork.rc", import.meta.url)),
+  );
+  const manifest = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
+  const icons = manifest.match(/\.icons = \.\{(?<icons>[\s\S]*?)\n\s*\},/u)
+    ?.groups?.icons;
+  assert.ok(icons);
+  assert.equal(
+    [...icons.matchAll(/"([^"]+\.ico)"/gu)][0]?.[1],
+    "assets/icons/app-icon.ico",
+  );
+});
 
-  const resource = readFileSync(
-    new URL("../packaging/windows/metawork.rc", import.meta.url),
+test("the Native SDK writes the publisher, the one the retirement checks signatures against", () => {
+  // app.zon's .publisher becomes the uninstall entry's Publisher and the
+  // executables' CompanyName; MW_PUBLISHER stays for the identity retirement,
+  // which checks an old uninstaller's signature against it. Both name the
+  // code signing certificate's organization.
+  const manifest = readFileSync(new URL("../app.zon", import.meta.url), "utf8");
+  const publisher = manifest.match(/^\s*\.publisher = "([^"]+)",$/mu)?.[1];
+  assert.equal(publisher, "Hangzhou Yuan Renwu Technology Co., Ltd.");
+  const migration = readFileSync(
+    new URL("../packaging/windows/migration.nsh", import.meta.url),
     "utf8",
   );
-  assert.match(resource, /^#define IDI_METAWORK 1$/mu);
-  assert.match(resource, /^IDI_METAWORK ICON "app-icon\.ico"$/mu);
+  assert.equal(
+    migration.match(/^!define MW_PUBLISHER "([^"]+)"$/mu)?.[1],
+    publisher,
+  );
+  assert.doesNotMatch(migration, /WriteRegStr[^\n]*"Publisher"/u);
 });
 
 test("installer hooks start Windows PowerShell without an inherited module path", () => {
@@ -156,6 +196,38 @@ test("installer hooks start Windows PowerShell without an inherited module path"
       `${script} resets PSModulePath before it defines anything`,
     );
   }
+});
+
+test("installer scripts pass a string comparison as the enum, never by name", () => {
+  // Windows PowerShell 5.1, which runs these scripts, binds
+  // IndexOf(string, 'OrdinalIgnoreCase') to IndexOf(string, int) and throws.
+  // The Inno migration's running check did so whenever any WebView2 process
+  // ran. The enum binds the intended overload in every method.
+  const byName =
+    /(['"])(?:Ordinal|OrdinalIgnoreCase|CurrentCulture|CurrentCultureIgnoreCase|InvariantCulture|InvariantCultureIgnoreCase)\1/u;
+  const named = (source) =>
+    source.split(/\r?\n/u).filter((line) => byName.test(line));
+  for (const sample of [
+    "$process.CommandLine.IndexOf($Profile, 'OrdinalIgnoreCase') -ge 0",
+    '$path.StartsWith($prefix, "OrdinalIgnoreCase")',
+    "$link.EndsWith('.lnk', 'InvariantCultureIgnoreCase')",
+  ])
+    assert.notDeepEqual(named(sample), [], sample);
+  assert.deepEqual(
+    named(
+      "$process.CommandLine.IndexOf($Profile, [StringComparison]::OrdinalIgnoreCase) -ge 0",
+    ),
+    [],
+  );
+  const folder = new URL("../packaging/windows/", import.meta.url);
+  const scripts = readdirSync(folder).filter((name) => name.endsWith(".ps1"));
+  assert.deepEqual(scripts.sort(), ["identity-retire.ps1", "migration.ps1"]);
+  for (const script of scripts)
+    assert.deepEqual(
+      named(readFileSync(new URL(script, folder), "utf8")),
+      [],
+      `${script} names a StringComparison as a string`,
+    );
 });
 
 test("Windows packaging stages the canonical tray icon at its runtime path", () => {
@@ -213,18 +285,21 @@ test("signed packaging is explicit and fail closed", () => {
   assert.deepEqual(parseWindowsPackageArguments([]), {
     architecture: "x64",
     signing: "none",
+    updateTestKey: null,
   });
   assert.deepEqual(parseWindowsPackageArguments(["arm64"]), {
     architecture: "arm64",
     signing: "none",
+    updateTestKey: null,
   });
   assert.deepEqual(parseWindowsPackageArguments(["--signing", "required"]), {
     architecture: "x64",
     signing: "required",
+    updateTestKey: null,
   });
   assert.deepEqual(
     parseWindowsPackageArguments(["arm64", "--signing=required"]),
-    { architecture: "arm64", signing: "required" },
+    { architecture: "arm64", signing: "required", updateTestKey: null },
   );
   assert.throws(
     () => parseWindowsPackageArguments(["--signing", "auto"]),
@@ -339,6 +414,18 @@ test("Windows runtime gate requires the Native release package and GUI executabl
     writeFileSync(path.join(root, "app-icon.ico"), "icon");
     stageWindowsTrayIcon(root);
     stageWindowsWindowIcon(root);
+    const officeSkill = path.join(
+      root,
+      "resources",
+      "skills",
+      "office",
+      "SKILL.md",
+    );
+    mkdirSync(path.dirname(officeSkill), { recursive: true });
+    copyFileSync(
+      new URL("../src/product/skill/builtin/office/SKILL.md", import.meta.url),
+      officeSkill,
+    );
     writeFileSync(
       path.join(root, "resources", "frontend", "dist", "index.html"),
       "<main></main>",
@@ -394,6 +481,20 @@ test("Windows runtime gate requires the Native release package and GUI executabl
       /missing .*assets.*app-icon\.ico/u,
     );
     stageWindowsWindowIcon(root);
+    const shippedSkill = readFileSync(officeSkill);
+    writeFileSync(officeSkill, "changed");
+    assert.throws(
+      () => verifyWindowsRuntimeStage(root, distribution, manifest),
+      /built-in Skill differs from source: office\/SKILL\.md/u,
+    );
+    writeFileSync(officeSkill, shippedSkill);
+    writeFileSync(path.join(path.dirname(officeSkill), "extra.md"), "extra");
+    assert.throws(
+      () => verifyWindowsRuntimeStage(root, distribution, manifest),
+      /Unexpected built-in Skill resources/u,
+    );
+    rmSync(path.join(path.dirname(officeSkill), "extra.md"));
+    verifyWindowsRuntimeStage(root, distribution, manifest);
     writeFileSync(
       path.join(root, "bin", "WebView2Loader.dll"),
       guiExecutableBytes(512, 0xaa64),
@@ -421,4 +522,91 @@ test("standalone installer gate requires a nontrivial PE artifact", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("an acceptance package names its files *-updatetest, packages from the derived manifest and checks its keys", async (t) => {
+  const key = Buffer.alloc(32, 9).toString("base64");
+  assert.equal(
+    parseWindowsPackageArguments(["--update-test-key", key]).updateTestKey,
+    key,
+  );
+  // Signing stays allowed: the names keep the files out of any release.
+  assert.deepEqual(
+    parseWindowsPackageArguments([
+      "arm64",
+      `--update-test-key=${key}`,
+      "--signing=required",
+    ]),
+    { architecture: "arm64", signing: "required", updateTestKey: key },
+  );
+  assert.throws(
+    () =>
+      parseWindowsPackageArguments([
+        "--update-test-key",
+        key,
+        "--update-test-key",
+        key,
+      ]),
+    /only be specified once/u,
+  );
+
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const manifest = readNativePackageManifest(root);
+  const release = windowsDistributionForArchitecture("x64", root, manifest);
+  const acceptance = windowsDistributionForArchitecture("x64", root, manifest, {
+    updateTest: true,
+  });
+  const stem = `${manifest.identity.executableName}-${manifest.metadata.version}-windows-x64`;
+  assert.equal(release.installerArtifactName, `${stem}.exe`);
+  assert.equal(release.updateArchiveName, `${stem}.zip`);
+  assert.equal(acceptance.installerArtifactName, `${stem}-updatetest.exe`);
+  assert.equal(acceptance.updateArchiveName, `${stem}-updatetest.zip`);
+  assert.equal(
+    path.basename(acceptance.updateArchivePath),
+    `${stem}-updatetest.zip`,
+  );
+  // The SDK's own output names do not change.
+  assert.equal(acceptance.sdkInstallerName, release.sdkInstallerName);
+
+  const calls = [];
+  const capture = (command, args) => calls.push(args);
+  await buildWindowsInstaller(
+    root,
+    {
+      signing: "none",
+      runtimeStagePath: "stage",
+      releaseExecutablePath: "exe",
+    },
+    capture,
+  );
+  await buildWindowsInstaller(
+    root,
+    {
+      signing: "none",
+      runtimeStagePath: "stage",
+      releaseExecutablePath: "exe",
+      manifestPath: path.join(root, updateTestManifestName),
+    },
+    capture,
+  );
+  const manifestArgument = (args) => args[args.indexOf("--manifest") + 1];
+  assert.equal(manifestArgument(calls[0]), path.join(root, "app.zon"));
+  // Beside app.zon, so the SDK resolves its paths the same way.
+  assert.equal(
+    path.dirname(manifestArgument(calls[1])),
+    path.dirname(path.join(root, "app.zon")),
+  );
+
+  const stage = mkdtempSync(path.join(tmpdir(), "metawork-update-keys-"));
+  t.after(() => rmSync(stage, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(stage, "native-install.json"),
+    JSON.stringify({ update_public_keys: `${key},other` }),
+  );
+  verifyWindowsUpdateKeys(stage, [key, "other"]);
+  for (const keys of [[key], ["other", key], []])
+    assert.throws(
+      () => verifyWindowsUpdateKeys(stage, keys),
+      /does not trust exactly this package's update keys/u,
+    );
 });

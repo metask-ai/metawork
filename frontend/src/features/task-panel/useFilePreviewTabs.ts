@@ -7,7 +7,9 @@ import type {
 } from "../../contracts/contracts.ts";
 import {
   createTaskPanelPreviewTab,
-  createTaskPanelWorkspaceTab,
+  taskPanelFileTarget,
+  type TaskPanelOutputTab,
+  type TaskPanelWorkspaceTab,
 } from "./task-panel-state.ts";
 type FilePreviewIdentity = {
   tabId: string;
@@ -169,38 +171,17 @@ export function useFilePreviewTabs(
       return next;
     });
   }
-  function openWorkspace(
-    taskId: string,
-    workspaceId: string,
-    workspaceEpoch: string,
-    path: string,
-  ) {
-    const { tabId } = createTaskPanelWorkspaceTab(
-      taskId,
-      workspaceId,
-      workspaceEpoch,
-      path,
-    );
-    if (!resourcesRef.current[tabId])
-      refreshWorkspace(taskId, workspaceId, workspaceEpoch, path);
+  function openFile(tab: TaskPanelWorkspaceTab | TaskPanelOutputTab) {
+    if (!resourcesRef.current[tab.tabId]) refreshFile(tab);
   }
-  function refreshWorkspace(
-    taskId: string,
-    workspaceId: string,
-    workspaceEpoch: string,
-    path: string,
-  ) {
-    const tab = createTaskPanelWorkspaceTab(
-      taskId,
-      workspaceId,
-      workspaceEpoch,
-      path,
-    );
-    request(
-      tab.tabId,
-      { kind: "workspace", taskId, workspaceId, workspaceEpoch, path },
-      { id: path, title: tab.title, displayPath: path },
-    );
+  function refreshFile(tab: TaskPanelWorkspaceTab | TaskPanelOutputTab) {
+    const target = taskPanelFileTarget(tab);
+    if (!target) return;
+    request(tab.tabId, target, {
+      id: tab.kind === "output" ? tab.outputId : tab.path,
+      title: tab.title,
+      displayPath: tab.displayPath,
+    });
   }
   function clear() {
     for (const controller of controllers.current.values()) controller.abort();
@@ -227,8 +208,8 @@ export function useFilePreviewTabs(
   return {
     resources,
     open,
-    openWorkspace,
-    refreshWorkspace,
+    openFile,
+    refreshFile,
     refresh,
     close,
     clear,

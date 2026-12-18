@@ -851,12 +851,12 @@ test("a sent image chip reserves the same box and keeps the rest static", () => 
       text: "Inspect these files",
       attachments: [
         attachment({}),
-        // Above the published viewer ceiling: the chip still shows what was
-        // attached but offers no entry that is certain to fail.
+        // Above the published derivation ceiling: the chip still shows what
+        // was attached but offers no entry that is certain to fail.
         attachment({
           displayName: "huge.jpg",
           format: "jpeg",
-          sizeBytes: String(10 * 1024 * 1024 + 1),
+          sizeBytes: String(64 * 1024 * 1024 + 1),
         }),
         // No media to ask for, a redacted record, and a plain file each keep
         // the static chip.
@@ -1173,6 +1173,14 @@ test("image chips reserve a thumbnail box and only offer a viewer within the Hos
         format: "jpeg",
         token: "b".repeat(48),
         displayName: "huge.jpg",
+        sizeBytes: String(64 * 1024 * 1024 + 1),
+      },
+      // Past the WebView limits the viewer shows a fit of it, so it opens.
+      {
+        kind: "image",
+        format: "png",
+        token: "d".repeat(48),
+        displayName: "large.png",
         sizeBytes: String(10 * 1024 * 1024 + 1),
       },
       {
@@ -1188,14 +1196,14 @@ test("image chips reserve a thumbnail box and only offer a viewer within the Hos
     attachmentsEnabled: true,
     onOpenAttachment: () => {},
   });
-  // Both images reserve the box; a plain file keeps the generic icon.
-  assert.equal(markup.match(/class="attachment-thumbnail"/g)?.length, 2);
+  // Every image reserves the box; a plain file keeps the generic icon.
+  assert.equal(markup.match(/class="attachment-thumbnail"/g)?.length, 3);
   assert.match(markup, /small\.png/);
   assert.match(markup, /huge\.jpg/);
   assert.match(markup, /lucide-file-text/);
   // The viewer entry depends on the original alone: present before any
-  // thumbnail decoded, and never for the oversized original.
-  assert.equal(markup.match(/attachment-thumbnail-open/g)?.length, 1);
+  // thumbnail decoded, and never for an original past the derivation limit.
+  assert.equal(markup.match(/attachment-thumbnail-open/g)?.length, 2);
   assert.match(
     markup,
     /attachment-thumbnail-open[^>]*aria-label="[^"]*small\.png"/,
@@ -1599,7 +1607,7 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
   assert.match(projects, /Archived tasks are hidden/);
   assert.match(projects, /No tasks in this project yet/);
   assert.equal((markup.match(/aria-current="page"/g) ?? []).length, 2);
-  assert.equal((markup.match(/aria-label="Attention"/g) ?? []).length, 2);
+  assert.equal((markup.match(/aria-label="Needs approval"/g) ?? []).length, 2);
   assert.equal((markup.match(/task-notification-dot/g) ?? []).length, 2);
 
   const suppressed = renderTaskList(tasks, {
@@ -1609,7 +1617,7 @@ test("Manual projects repeat their tasks while automatic tasks stay global", () 
   });
   assert.doesNotMatch(
     suppressed,
-    /task-notification-dot|aria-label="Attention"|aria-label="Running"/,
+    /task-notification-dot|aria-label="Needs approval"|aria-label="Running"/,
   );
 });
 
@@ -1639,18 +1647,41 @@ test("Task list states how many saved Tasks this version kept unopened", () => {
   );
 });
 
-test("Sidebar typography reserves bold weight for the product identity", async () => {
+test("Navigation and task titles share the reading size without bold selection", async () => {
   const stylesheet = await readFile(
     new URL("../frontend/src/index.css", import.meta.url),
     "utf8",
   );
-  assert.match(stylesheet, /\.sidebar-action\s*\{[^}]*font-weight: 500/s);
+  const tokens = await readFile(
+    new URL("../frontend/src/styles/metask-tokens.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(tokens, /--metask-text-reading: 14px;/);
+  assert.match(tokens, /--text-reading: var\(--metask-text-reading\);/);
+  for (const selector of [
+    ".primary-navigation-label",
+    ".sidebar-action",
+    ".workspace-sidebar .section-label",
+    ".task-project-heading",
+    ".task-list-title",
+  ]) {
+    const rules = stylesheet
+      .split(selector + " {")
+      .map((block) => block.split("}")[0])
+      .slice(1);
+    assert.ok(
+      rules.some(
+        (block) =>
+          block.includes("font-size: var(--text-reading);") &&
+          block.includes("font-weight: 400;"),
+      ),
+      selector,
+    );
+  }
   assert.doesNotMatch(stylesheet, /\.task-group/);
-  assert.match(stylesheet, /\.section-label\s*\{[^}]*font-weight: 500/s);
-  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*font-weight: 400/s);
-  assert.match(
+  assert.doesNotMatch(
     stylesheet,
-    /\.task-list-item\[aria-current="page"\] \.task-list-title\s*\{[^}]*font-weight: 500/s,
+    /\.task-list-item\[aria-current="page"\] \.task-list-title\s*\{[^}]*font-weight:/,
   );
 });
 
@@ -1672,6 +1703,14 @@ test("Account identity and its menu stay compact without shrinking the hit targe
     stylesheet,
     /\.account-menu\s*\{[^}]*width: min\(224px, calc\(100vw - 24px\)\);/s,
   );
+  assert.match(
+    stylesheet,
+    /\.account-menu-heading\s*\{[^}]*padding: 8px 9px;/s,
+  );
+  assert.match(
+    stylesheet,
+    /\.account-menu-heading \.account-avatar\s*\{[^}]*width: 36px;[^}]*height: 36px;/s,
+  );
 });
 
 test("Task list keeps compact row density without group-owned spacing", async () => {
@@ -1685,7 +1724,7 @@ test("Task list keeps compact row density without group-owned spacing", async ()
     stylesheet,
     /\.task-list-heading \+ \.task-list-entry\s*\{[^}]*margin-top: 4px;/s,
   );
-  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*line-height: 18px;/s);
+  assert.match(stylesheet, /\.task-list-title\s*\{[^}]*line-height: 20px;/s);
   assert.doesNotMatch(stylesheet, /\.task-group/);
 });
 
@@ -1763,6 +1802,8 @@ test("Task shows only explicit delivered Output records and hides redacted paths
   const output = {
     id: "01".repeat(16),
     displayPath: "results/年度报告.docx",
+    kind: "file",
+    anchor: null,
     sizeBytes: "42",
     redacted: false,
   };

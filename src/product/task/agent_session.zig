@@ -275,12 +275,30 @@ pub const Access = struct {
         input: agent.RunInput,
         image: ?agent.ImageGenerationRunInput,
         delivery: ?agent.FileDeliveryInput,
-        mcp: ?agent.McpInstallationInput,
+        mcp: ?agent.McpManageInput,
         video: ?agent.VideoGenerationRunInput,
         vision: ?agent.view_image.Input,
         office: ?agent.read_office.Input,
     ) !u64 {
         return self.get().prepareRunWithReaders(input, image, delivery, mcp, video, vision, office);
+    }
+
+    pub fn prepareRunWithSchedule(
+        self: *Access,
+        input: agent.RunInput,
+        image: ?agent.ImageGenerationRunInput,
+        delivery: ?agent.FileDeliveryInput,
+        mcp: ?agent.McpManageInput,
+        video: ?agent.VideoGenerationRunInput,
+        vision: ?agent.view_image.Input,
+        office: ?agent.read_office.Input,
+        scheduled: ?agent.ScheduledTasksInput,
+    ) !u64 {
+        return self.get().prepareRunWithSchedule(input, image, delivery, mcp, video, vision, office, scheduled);
+    }
+
+    pub fn answerScheduledTasks(self: *Access, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) !void {
+        return self.get().answerScheduledTasks(run_id, request_id, succeeded, bytes);
     }
 
     pub fn beginRunOutcome(self: *Access, run_id: u64) agent.BeginRunOutcome {

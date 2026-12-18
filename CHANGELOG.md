@@ -1,22 +1,66 @@
 # Changelog
 
-本文记录 MetaWork 各版本显著的开发、架构、依赖与验证变更，不作为面向用户的发布说明。
+本文记录 MetaWork 各版本的发布说明，读者是使用 MetaWork 的人和团队成员；GitHub Release 的正文取自对应版本的那一节。
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)，真源是 `app.zon`。当前能力边界与验证状态以 [docs/validation.md](docs/validation.md) 为准。
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-16
+
 ### Changed
 
-- `ReadOffice` 按单位返回：XLSX 每行一个以列字母为键的对象，跳过空单元格，附合并区域和共享公式范围，日期格式的数值显示为日期；DOCX 返回非空段落和表格行，带标题与列表层级；PPTX 每页一条，含标题、表格、隐藏状态和讲者备注。第一页附工作表清单、标题大纲或幻灯片数。
-- `ReadOffice` 新增 `sheet`、`range`、`find`，`limit` 改为行、段落或幻灯片数并默认填满一页；按整个结果的字节分页，游标绑定这些参数；失败结果附固定的下一步说明。工具说明、Office Skill 的 `EXECUTION.md` 和附件提示写明何时改用 xlsx Skill 的私有 Python。
-- 执行链路修订号从 11 升到 12；没有新的历史库迁移。
-- Office 资源生成器只要求 Node 24，不再锁定 Node 和 zlib 的精确版本，也不再要求 gzip 字节可复现；包内容仍由 `--check` 逐字节比对解压后的 tar。运行时下载的私有 Node 和 Python 不变。
-- Windows 卸载项写入发布者 `Hangzhou Yuan Renwu Technology Co., Ltd.`，与代码签名证书的组织名一致（Native SDK 没有这项配置）。安装钩子改从 `app.zon` 读取安装包的 app_id，Inno 迁移不再写死 `com.metask.metawork.dev`。
-- macOS 图标预检移到 `scripts/macos-icon-preflight.mjs`，不再登记为 Native SDK 兼容能力：从 0.3.5 起图标就由 Native SDK 编译，剩下的源结构和 actool build 检查是 MetaWork 自己的打包检查。高层架构补登记 `system_ui_language`（系统首选界面语言的读取），并把收件箱打开文件列为 `external_link_handoff` 的消费者。
-- 内置 Office 资源发布和 MCP 配置隔离改走 Foundation fs 的排他移动（客户端 `office_resources`、`mcp_quarantine`），删除 `native_sdk_compat` 里的 `office_resource_publish.macos` 和 `mcp_quarantine.macos`：排他改名缺的是 std 的能力，不是 Native SDK 的。两个平台现在走同一条路径，Windows 由 `renamePreserve` 换成不替换、写穿的改名，macOS 改名前后都按 `F_FULLFSYNC` 落盘。MCP 隔离的 Product 端口 `QuarantineMove` 增加 `context`。
-- 打开 HTML 成果改用 Native SDK 的 `Runtime.defaultApp("https")` 和 `Runtime.openPath`，删除兼容能力 `output_browser_handoff`。Windows 不再自己解析可执行文件，而是按 ProgId 交给系统，打包版浏览器也能打开。为此运行时授予 `filesystem` 权限；architecture guard 锁定运行时权限只有这一项、SDK 内置 bridge 和 JavaScript window API 关闭、全仓不使用 SDK Effects。
-- Windows 安装器加入退役 `com.metask.metawork.dev` 安装的过渡代码（`packaging/windows/identity-retire.nsh`），只编进正式版身份的安装包；CI 的 Windows 打包任务新增从开发身份安装升级的场景 `scripts/ci/windows-identity-retire.ps1`。
+- 改用正式版身份 `com.metask.metawork`：本版要下载安装包手动安装，第一次启动时自动迁移旧版的数据和凭据，macOS 上要重新登录 Metask、重新授权 OAuth 连接器。
+- 新任务默认「自动审批」，升级时新任务默认的「人工审批」会一次性改为「自动审批」。
+- 审批卡去掉「始终拒绝」，只能允许一次时说明原因并直接显示命令，自动审核不再替你拒绝而是交给你决定。
+- 内置的三个 Office Skill 合为默认开启的 `office`，处理文件统一用 MetaWork 自带的 Python，`ReadOffice` 还能读 CSV、TSV 和启用宏的文件；0.3.8 装过的 Office 组件要重新下载一次。
+- 生图默认不带水印，生视频默认用 `seedance-2.0-fast`，视频下载失败会自动重试。
+- 品牌标志统一为紫色 ∞，桌面端字号和对话布局更统一。
+- 更多操作失败时会在日志里记录原因。
+
+### Added
+
+- 应用内更新：之后的新版本可以在应用里下载，重启即完成更新。
+- 可以在对话里让 MetaWork 管理定时任务和 MCP 服务。
+- 生成的图片和视频自动算作成果，对话里的多张图片、多段视频可以单击放大查看或播放。
+- U 币余额不足导致任务失败时，提示去充值，当前对话保留。
+
+### Fixed
+
+- 打开用过 MCP 管理的任务不再让所有任务停止同步，macOS 新建任务页的标志一打开就显示，放大的图片点空白处可以关闭。
+
+## [0.3.8] - 2026-12-14
+
+### Added
+
+- 自动审核在后台进行，只有需要人决定时才弹出审批卡；对话里记下审核的结论、理由和用时，自动放行的步骤收成「自动处理了 N 项」；左栏显示有几个任务在等你确认。
+- 定时任务遇到需要确认的步骤时，最多等 2 小时或等到下一次触发；没人回答就跳过这一步继续，结果里写明哪些步骤没有执行。
+- 已有任务可以改选任何来源的模型，下一轮生效；可以直接在对话的模型菜单里添加并测试自定义模型。
+- 模型菜单显示厂商图标，悬停时可以预览推理强度。
+- 「立即运行」后直接打开这次开始的任务。
+
+### Changed
+
+- 读取 `.ssh`、浏览器资料、凭据库等敏感位置时，任何审批模式都先问你；网页抓取按站点授权。「始终允许」只在卡片说得清范围时提供，命令和参数收进「请求信息」。
+- 失败的那一轮直接显示脱敏后的服务端错误，可以从「…」菜单反馈；从任务发起的反馈默认带上完整会话，发送前可以预览。
+- 设置和输入框草稿改由应用保存，升级时自动导入原来的设置。
+- `ReadOffice` 按行、段落或幻灯片返回，可以按工作表、范围或关键字读取。
+- Windows 上照片按拍摄方向转正，过大的照片转成 JPEG 再发送。
+- 技能页按宽度在单列和双列之间切换；更新 GLM、混元、MiniMax 的模型建议；Windows 任务栏图标恢复为透明底的紫色图标，卸载项显示发布者。
+- AgentCore 升至 `0.22.0-fork.1`，Native SDK 升至 `0.11.1-fork.9`。
+- 历史库 schema 从 22 升到 28（迁移 0023–0028），执行链路修订号从 11 升到 14。
+- 正式版身份的迁移代码已合入，但本版仍是开发身份，升级时不迁移身份。
+- Renderer 按功能拆分、Product owner 重构、Foundation 新增 fs 与图片模块，行为不变。
+
+### Fixed
+
+- 模型因为一张图片返回 400 后，同一任务后面的运行不再因为这张图失败。
+- 模型目录还在加载时，消息等目录加载完再发送，不再提示「请登录 Metask」。
+- 切换审批模式不再卡住；无人值守运行里没人回答的请求，重启后不再被当成你的回答。
+- 运行交给内核后立即开始，不再偶尔要等下一次唤醒。
+- 从 0.3.0–0.3.4（Inno）升级时，有别的应用在用 WebView2（新版 Teams、Outlook、Windows 11 小组件等）也不再卡在「迁移未完成」。
+- Windows 上激活应用不再强制还原主窗口，任务栏最小化和托盘菜单不再被打断。
+- 恢复和清理时，无法确认是孤儿的数据一律保留。
 
 ## [0.3.7] - 2026-12-10
 
@@ -73,38 +117,24 @@
 
 ### Added
 
-- 图片大图改为沉浸式查看层，附件和右侧栏图片共用。深色背景，不显示文件名（文件名只作为无障碍名称）。底部工具条可缩小、放大，并在「适应窗口」和「1:1」之间切换；滚轮以光标为中心缩放，放大后可拖动，双击图片切换显示模式，键盘支持 `+`、`-`、`0`。右侧栏生成图片的大图另有复制图片、另存为、在默认应用打开、打开文件夹，沿用文件菜单的命令和可用规则；附件大图只提供缩放。
-- 对话中的生成图片：单击约 300 ms 后打开右侧栏，双击只打开大图，按 Enter 立即打开右侧栏。
-- Windows 交互式安装和卸载遇到正在运行的 MetaWork 时，先征求确认，确认后请求应用正常退出。15 秒内没有退出，就强制结束安装目录中剩余的进程；仍被占用时，提示从系统托盘退出后重试。新版布局和 Inno 旧布局都适用；静默模式（`/S`）检测到应用运行时仍以退出码 2 结束。
+- 图片大图改为沉浸式查看层，附件和右侧栏图片都可缩放、拖动，并在「适应窗口」和「1:1」间切换；右侧栏的生成图片还能复制、另存为、在默认应用打开和打开文件夹。
+- 对话中的生成图片单击在右侧栏打开，双击直接看大图。
+- Windows 上交互式安装、卸载时如果 MetaWork 还在运行，会先征求确认再让它退出，迟迟不退就强制结束；仍被占用时提示从系统托盘退出后重试。
 
 ### Changed
 
-- Windows 安装包改由 Native SDK 生成 NSIS 安装器，仍按当前用户安装到 `%LOCALAPPDATA%\Programs\MetaWork`。从 Inno 版本升级时自动迁移：
-  - 向导预选旧目录；
-  - 先保护旧版 WebView2 配置，再卸载 Inno 版本，任务数据保持原位；
-  - 迁移脚本在后台运行，不显示控制台窗口。
-  
-  签名命令写入 `app.zon`；发布构建需要 NSIS 3.08 或更高版本。
-- macOS 正式包改由 Native SDK 完成签名、公证和 DMG 制作。打包前检查登录钥匙串已解锁，并且只有一个有效的 Developer ID Application 身份。
-- Native SDK 升级至 `0.11.1-fork.8`：
-  - Windows 上 WebView2 浏览器进程正常退出后，界面自动重载，不再一直白屏；
-  - 安装中断后，可以重新装回同一目录；
-  - 应用自己的对话框打开、关闭时，不再误报失活和激活；
-  - DMG 排版不再依赖 Finder。
-- 主视图引擎退出后的恢复由应用负责，并在日志中记录处理结果；连续退出时不再停在白屏。
-- 生图默认使用 `qwen-image-3.0-pro`（目录中没有时沿用第一个合格模型），并对 Metask 请求显式要求可见水印。
-- 文字选区使用独立的主题配色，浅色和深色主题都与界面协调；首页标题可以选中复制。左侧任务栏默认宽度改为 240 px，已保存的宽度偏好继续沿用。
+- Windows 换用新的安装包，仍按当前用户安装；从旧版升级时在后台自动迁移，预选原安装目录，原有任务数据和本地配置保留。
+- 生图默认使用 `qwen-image-3.0-pro`，经 Metask 生图时要求加可见水印。
+- 文字选区配色与浅色、深色主题协调，首页标题可以选中复制，左侧任务栏默认宽度调整（已保存的宽度不变）。
 
 ### Fixed
 
-- AgentCore 升级至 `0.20.0-fork.1`（ABI revision 31）。中文 Windows 的 Bash 代码页文本可直接显示，完整内联输出不再引导模型读取缺失的 artifact。
-- 没有归到左侧栏项目的任务（自动工作目录），读取和刷新 Skill 时不再要求会话已恢复：重启后打开历史任务，发第一条消息前就能在 `/` 和「＋ → 添加技能」里选择 Skill，发送时先恢复会话再绑定。任务进入删除流程后不可读。
-- 安装或卸载个人 Skill 后，输入框当前订阅的范围自动重新查询，不用重启或重开会话就能选用新 Skill。
-- 输入框暂时读不到 Skill 时显示为不可用，不再提示「读取 Skill 失败」，也不再显示错误名。
-- 斜杠菜单用方向键选择时，列表跟随滚动，让选中项完整可见；鼠标悬停改变选中项时不滚动。
-- 左栏任务只在用户开始新一轮或 Agent 有结果时置顶；停止任务、按运行状态都不再改变它的位置。
-- 新建任务的工作目录选择器只列出左栏项目，菜单的图标、分隔线和状态提示恢复正常。
-- 选择菜单在触发按钮旁弹出，不再盖住按钮。
+- 界面引擎退出后会自动恢复，连续退出时也不再停在白屏。
+- 安装中断后，可以重新装回同一目录。
+- 中文 Windows 上 Bash 的代码页文本可以直接显示，模型也不再去读不存在的输出文件。
+- 重启后打开未归到项目的历史任务，发第一条消息前就能选技能；装卸个人技能后输入框自动更新，不用重启就能选用新装的技能；暂时读不到技能时显示为不可用，不再报错。
+- 左栏任务只在开始新一轮或 Agent 有结果时移到顶部，停止任务或运行状态变化不再改变它的位置。
+- 斜杠菜单用键盘选择时选中项始终可见，选择菜单不再盖住按钮，新建任务的工作目录菜单只列左栏项目，图标、分隔线和状态提示恢复正常。
 
 ## [0.3.4] - 2026-12-06
 
@@ -861,7 +891,9 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.7...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.9...HEAD
+[0.3.9]: https://github.com/metask-ai/metawork/compare/v0.3.8...v0.3.9
+[0.3.8]: https://github.com/metask-ai/metawork/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/metask-ai/metawork/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/metask-ai/metawork/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/metask-ai/metawork/compare/v0.3.4...v0.3.5

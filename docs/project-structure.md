@@ -30,7 +30,6 @@
 | `src/bridge.zig`、`src/bridge/`                                             | Bridge                                     | Renderer command authority、wire decode 与 ProductDelivery transport                                                                                                                                                                                                                                                                 |
 | `src/foundation/`                                                           | Foundation                                 | 基础服务层，按服务族分子目录（`log/`、`http/`、`oauth/`、`storage/`、`image/`、`fs/`），不属于任何族的成员位于顶层。每个成员是独立可 import 的模块根，不发布 `src/foundation.zig`、族根文件、barrel 或统一 facade；纯合同成员任何 owner 都可消费，引擎成员只有 Application 可消费                                                                                     |
 | `src/automation.zig`、`src/automation/`                                     | Automation capability                      | compile-time authority selection，不形成产品 owner                                                                                                                                                                                                                                                                                   |
-| `src/native_sdk_compat/`                                                    | Application                                | 已登记 Native SDK 缺口的窄 compatibility seam，不形成通用平台层                                                                                                                                                                                                                                                                      |
 
 `src/product/models.zig` 是 Product Control 构造并持有 Models aggregate 的 runtime root，只发布 `Runtime`、启动错误等 aggregate API；Product Control 可按需要同时精确导入该 root、`src/product/models/contract.zig` 的纯模型合同和 `src/product/models/ports.zig` 的窄 effect port。Application adapter消费 Models contract/port与 Metask provider transport leaf，Task与 Schedule只消费 contract，三条路线不经 root转发。`src/product/account/contract.zig`只发布 Account identity/authorization合同；Account root及内部 module不得导入任何 Models module。`src/product/agent_protocol_adapter.zig`只拥有 Product到 Agent的穷举协议映射，不能承载模型执行配置、推断或通用转换。它们都不是新的顶层产品 owner。`src/product/`只是 Account、Product Control及其 aggregate的目录归属，不发布统一 Product facade。
 
@@ -38,7 +37,7 @@
 
 Foundation 的 `log/contract.zig` 定义可移植的诊断记录与隐私字段，`log/engine.zig` 拥有异步写入和文件保留。Application 安装引擎，其他 owner 可消费纯合同。语义见[日志合同](logging.md)。
 
-Foundation 的 `image/` 族只有纯合同：从有界的编码图片读出元数据（格式、编码尺寸、动画、Exif 方向及编码图片在文件里的结束位置）；按面积缩放、按 Exif 方向旋转翻转 RGBA 像素；把 RGBA 像素写成 PNG 或 baseline JPEG。它不解码像素，也不执行平台 effect。族为调用方分配的结果归调用方所有，族自己分配又不交出去的缓冲在释放前清零。格式准入、尺寸与字节预算及尾部政策由 Agent 与 Product 各自拥有，像素解码由 Application 组合 Native SDK 完成。
+Foundation 的 `image/` 族只有纯合同：从有界的编码图片读出元数据（格式、编码尺寸、动画、Exif 方向及编码图片在文件里的结束位置）；按最长边或像素总数等比算出目标尺寸，按面积缩放、按 Exif 方向旋转翻转 RGBA 像素；把 RGBA 像素写成 PNG 或 baseline JPEG，并能在调用方给的尺寸与字节上限内编码：超出字节上限就按超出比例等比缩小再编码。它不解码像素，也不执行平台 effect，只定义平台解码器的调用形状：解成 RGBA、按 Exif 转正、按像素预算等比缩小，任意线程可并发调用。族为调用方分配的结果归调用方所有，族自己分配又不交出去的缓冲在释放前清零。格式准入、尺寸与字节预算及尾部政策由 Agent 与 Product 各自拥有，像素解码由 Application 组合 Native SDK 完成。
 
 Foundation 的 `fs/` 族补 std 没有或不能跨平台保证的文件系统能力：持久化的原子替换、独占发布与独占改名、流式写入后提交、目录项落盘、临时文件的命名与清扫、不跟随链接的打开、目录独占锁和单级名字校验。`fs/contract.zig` 定义名字与临时名规则、全为枚举的失败事实和 `Files` 端口；`fs/engine.zig` 实现端口，平台差异只在它的 `windows.zig`、`macos.zig` 中，其他目标在编译期拒绝。Application 组合引擎，其他 owner 只消费合同与注入的端口；文件格式、隔离与恢复政策仍归各存储 owner。语义见[文件系统合同](filesystem.md)。
 
@@ -60,7 +59,7 @@ Foundation 的 `fs/` 族补 std 没有或不能跨平台保证的文件系统能
 | `frontend/src/i18n/`           | Renderer localization     | message catalog、formatter 与 locale runtime                                                                                                               |
 | `frontend/src/platform/`       | Renderer-local capability | browser-side 本地偏好与已登记的标准 WebView Clipboard 写入；不拥有 Product 或通用原生平台能力                                                              |
 
-React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、解析 AgentCore raw data 或拥有 Host lifecycle。feature 可以消费 `stores/` selector、`contracts/` 与 `services/` 的 typed surface、`useHostSession`，以及共享 component，不得导入其他 feature 的内部文件。Host client（`useHostClient`，或值导入 `services/client.ts`）只给 feature 的 `hooks.ts` 或 `hooks/` 与 `app/provider.tsx`；迁移期间 `app/` 里仍受 `client.` 棘轮约束的文件暂时除外。连接句柄 `useHostConnection`（挂快照接纳中枢、设视图范围）和 `HostProvider` 只给 `app/`。功能的 Host 命令和按需读取经 `services/react` 的 `useHostCommand`、`useHostRead`，由它们按代次丢弃旧结果；会挡住别的功能的进行中状态用 `useHostCommandPending` 按 key 观察；它们用的当前代次、进行中登记和命令栏端口在 `services/react/runtime.ts`，只给 `services/react/` 自己。store 的写入口 `stores/*-writer.ts` 只给 `app/`；store 自己的读模块 `stores/<name>.ts` 从写入口只取读面 `<name>Source`；app 为功能实现的 Context（`NavigationProvider`）只由 `app/` 提供。`components/ai/` 可以向下依赖 Foundation UI 和共享 Renderer 工具，不得反向导入 `features/`、`stores/`、`contracts/`、`services/` 或 `app/`。
+React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、解析 AgentCore raw data 或拥有 Host lifecycle。feature 可以消费 `stores/` selector、`contracts/` 与 `services/` 的 typed surface、`useHostSession`，以及共享 component，不得导入其他 feature 的内部文件。Host client（`useHostClient`，或值导入 `services/client.ts`）只给 feature 的 `hooks.ts` 或 `hooks/` 与 `app/provider.tsx`；`app/` 里登记在 `client.` 上限表（R10）里的文件也是 Host 访问点：`App.tsx` 管外壳自己的（原生事件、通知文案、外链、文件菜单），另外几项是 provider 级资源和登记过的过渡导入，每个文件能碰到几个 client 成员由上限管住，表外的 `app/` 文件一个也不能碰。连接句柄 `useHostConnection`（挂快照接纳中枢、设视图范围）和 `HostProvider` 只给 `app/`。功能的 Host 命令和按需读取经 `services/react` 的 `useHostCommand`、`useHostRead`，由它们按代次丢弃旧结果；会挡住别的功能的进行中状态用 `useHostCommandPending` 按 key 观察；它们用的当前代次、进行中登记和命令栏端口在 `services/react/runtime.ts`，只给 `services/react/` 自己。store 的写入口 `stores/*-writer.ts` 只给 `app/`；store 自己的读模块 `stores/<name>.ts` 从写入口只取读面 `<name>Source`；app 为功能实现的 Context（`NavigationProvider`）只由 `app/` 提供。`components/ai/` 可以向下依赖 Foundation UI 和共享 Renderer 工具，不得反向导入 `features/`、`stores/`、`contracts/`、`services/` 或 `app/`。
 
 ### 支撑根
 
@@ -84,7 +83,6 @@ React component 不得直接访问 `window.zero`、拼装 Bridge wire payload、
 ```text
 main -> application
 application -> account, models capabilities, product control, agent, bridge, automation, Native SDK
-application -> native_sdk_compat
 application -> product identity
 application -> foundation engines
 application, account, product control, agent, bridge -> foundation contracts
@@ -108,7 +106,7 @@ Product Control 可以消费 Agent、Account 与 Models 的纯合同，并可构
 
 Foundation 的 OAuth 族不发布统一 OAuth flow 或业务 policy，其 loopback 引擎只由 Application 组合。RFC 6749 授权请求、token 请求体、token 响应与 error 响应的协议层编解码属于 OAuth 合同。Account 与 Application MCP OAuth 可以消费 OAuth 合同，但必须各自拥有 endpoint、client 身份、scope、必需字段、callback path、redirect/issuer/resource 接受规则、大小上限和 invalid-request budget、时间单位、用户响应与错误映射；MCP 不得导入 Account 私有 OAuth 或 loopback policy。
 
-`src/native_sdk_compat/` 中每项 seam 必须由 Application 显式组装，只暴露对应缺口所需的窄 capability。它不得成为 Native SDK adapter、Desktop Interface、通用 facade 或下层 owner 的反向依赖入口；SDK 提供等价正式能力并完成验收后，应删除对应 seam、allowlist 和专用验证。
+Native SDK 没有提供的系统调用由需要它的 owner 在自己的模块里实现，不设 compatibility 目录或 Native SDK adapter 层，见[高层架构](architecture.md#35-native-sdk)。
 
 精确 module imports 由 `build.zig` 强制，本文不复制内部 leaf graph。跨 owner import 必须符合上述方向，并只消费发布者显式暴露且由 build graph 具名注入的 root、contract、port 或窄 leaf；具名 leaf 不因此取得新的 owner 身份。
 
@@ -119,7 +117,7 @@ Product Control 的 history schema 位于其 persistence 子模块，只提供�
 - 类型和状态跟随拥有其不变量与生命周期的 owner；effect interface 由需要该 effect 的 owner 定义，由 Application 绑定具体平台实现。
 - 只有形成独立 owner、公开边界或可单独测试的不变量时才拆 module；不为行数、命名整齐或未来 capability 创建空层。
 - 不建立无 owner 的 `models`、`common`、`helpers`、`services` 或 `managers` 聚合目录；真正跨 owner 的纯合同必须有明确发布者和消费者。
-- feature、aggregate 和 compatibility seam 不得借目录位置升级为新的顶层 owner，也不得建立平行协议或统一 facade。
+- feature 和 aggregate 不得借目录位置升级为新的顶层 owner，也不得建立平行协议或统一 facade。
 - 测试优先与实现共置；external test 进入对应 owner root，只有跨 owner 失败模式进入 `tests/integration/`。测试目录不能反向决定产品 owner。
 - 删除 owner 或 public root 时，同步删除 build graph、allowlist、测试入口和规范引用；不把失去职责的实现移动到 active archive。
 - 目录搬迁不得顺带改变领域合同。若同时改变 owner、public surface 或依赖方向，必须按对应真源与验证 Gate 一并收口。
@@ -131,7 +129,6 @@ Product Control 的 history schema 位于其 persistence 子模块，只提供�
 - 新增、删除或重命名稳定 owner/module root；
 - 目录转移到不同 owner；
 - public module 的封装责任发生变化；
-- 顶层允许或禁止的依赖方向发生变化；
-- 新增或删除正式 compatibility seam 根。
+- 顶层允许或禁止的依赖方向发生变化。
 
 以下变化不需要更新本文：同一 owner 内的文件增删改名、内部 helper 或 leaf module 调整、测试文件变化、build command 变化、artifact refresh、实现进度和 capability 状态变化。它们分别由代码、构建清单、测试或对应领域真源承担。

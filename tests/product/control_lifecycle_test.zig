@@ -227,7 +227,7 @@ test "recording gaps continue execution while later retention or Host failures r
             },
             .receipt => {
                 var envelope = try fixture.pumpEnvelope(route, run.id, "{\"tool_progress\":{\"id\":\"retained-0\",\"text\":\"not a delivery\"}}");
-                envelope.delivered_file = std.mem.zeroes(lifecycle.FileDeliveryReceipt);
+                envelope.output_receipts = try envelope.allocator.dupe(lifecycle.OutputReceipt, &.{std.mem.zeroes(lifecycle.OutputReceipt)});
                 try scenario.runtime.events.enqueue(envelope);
                 try std.testing.expectError(error.InvalidDeliveryReceipt, control.drainAgentEvents());
                 try std.testing.expectEqual(error.InvalidDeliveryReceipt, run.first_event_rejection.?.failure);
@@ -733,7 +733,7 @@ fn waitReviewerJobDone(control: *product_control.Runtime) !void {
     // before it wakes Control.
     var wait = beginControlWait(control);
     while (true) : (try wait.next()) {
-        for (control.permission_jobs) |entry| if (entry) |job| {
+        for (control.permission_jobs.jobs) |entry| if (entry) |job| {
             if (job.done.load(.acquire)) return;
         };
     }
@@ -780,6 +780,98 @@ test "Task recent order advances once for a completed or failed Run" {
         try std.testing.expectEqual(running + 1, finished);
         try control.drainAgentEvents();
         try std.testing.expectEqual(finished, task.durable.recent_order);
+    }
+}
+
+/// Records a wake a worker sends Control while the Run it watches is handed
+/// to Core.
+const RunHandoffWakeProbe = struct {
+    const Handoff = @FieldType(task_state.RunRecord, "agent_handoff");
+
+    control_thread: std.Thread.Id,
+    handoff: std.atomic.Value(?*const Handoff) = .init(null),
+    woke_running: std.atomic.Value(bool) = .init(false),
+
+    fn wake(context: ?*anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() == self.control_thread) return true;
+        const handoff = self.handoff.load(.acquire) orelse return true;
+        if (handoff.load(.acquire) == .running) self.woke_running.store(true, .release);
+        return true;
+    }
+};
+
+test "a Run whose Core reports nothing shows running: its worker wakes Control after the handoff" {
+    // Control takes a Run's phase from its worker's handoff on a pass. The
+    // Session wakes Control as the Run begins, before the worker hands the
+    // Run to Core, and this Core says nothing until it is released. The
+    // first Task's Run holds the one worker, so the second Task's Run is
+    // watched from before its worker begins.
+    fake_core.reset();
+    var probe: RunHandoffWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = RunHandoffWakeProbe.wake } };
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 2,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 2,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    defer fake_core.releaseControlled();
+    try installControlExecution(&control);
+
+    var gate = fixture.CallbackSignal{};
+    gate.arm();
+    fake_core.lock();
+    fake_core.admission_gate = &gate;
+    fake_core.unlock();
+    defer {
+        fake_core.lock();
+        fake_core.admission_gate = null;
+        fake_core.unlock();
+        gate.markFinished();
+    }
+    const holder = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, holder, .{ .text = "hold the worker" });
+    gate.waitUntilEntered();
+    fake_core.lock();
+    fake_core.admission_gate = null;
+    fake_core.unlock();
+
+    fake_core.setNextPlan(.controlled);
+    const quiet = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const run_id = try runPreparedTask(&control, quiet, .{ .text = "Core stays quiet" });
+    const task = control.testTask(quiet).?;
+    probe.handoff.store(&task_state.findRun(task.durable.runs, run_id).?.agent_handoff, .release);
+    gate.markFinished();
+
+    var handed = wakes.begin();
+    while (true) : (try handed.next()) {
+        // Read before the pass, so the pass that ends the wait began after
+        // the wake: it shows the Run running.
+        const woke = probe.woke_running.load(.acquire);
+        try control.drainAgentEvents();
+        if (woke) break;
+    }
+    try std.testing.expectEqual(task_state.RunPhase.running, task_policy.currentRunPhase(task).?);
+
+    fake_core.releaseControlled();
+    var ended = wakes.begin();
+    while (true) : (try ended.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
     }
 }
 
@@ -874,6 +966,159 @@ test "Task recent order counts a submitted message once through queued Run admis
     fake_core.releaseControlled();
     try settleInputScenario(scenario);
     try std.testing.expectEqual(previous + 2, task.durable.recent_order);
+}
+
+/// Holds a Task's automatic title request until the test lets it answer,
+/// and marks when the request sees its cancellation.
+const TitleTransport = struct {
+    entered: fixture.Reached = .{},
+    cancelled: fixture.Reached = .{},
+    released: std.atomic.Value(bool) = .init(false),
+    calls: std.atomic.Value(usize) = .init(0),
+
+    const title = "Generated title";
+
+    fn create(context: ?*anyopaque, allocator: std.mem.Allocator, binding: lifecycle.ModelBinding) anyerror!*lifecycle.Completion {
+        return lifecycle.Completion.init(allocator, .{ .context = context, .perform_fn = perform }, binding);
+    }
+
+    fn perform(context: ?*anyopaque, _: lifecycle.CompletionHttpRequest, cancellation: *const lifecycle.CompletionCancellation, buffer: []u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        self.entered.mark();
+        while (!self.released.load(.acquire)) {
+            if (cancellation.isRequested()) {
+                self.cancelled.mark();
+                return error.Cancelled;
+            }
+            @constCast(cancellation).event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
+        }
+        var writer = std.Io.Writer.fixed(buffer);
+        std.json.Stringify.value(.{
+            .type = "message",
+            .content = .{.{ .type = "text", .text = title }},
+            .stop_reason = "end_turn",
+            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
+        }, .{}, &writer) catch return error.ResponseTooLarge;
+        return .{ .status = 200, .body = writer.buffered() };
+    }
+
+    /// Runs Control's passes until `reached` is marked; the request's own
+    /// thread wakes nobody, so marking ends the wait itself.
+    fn runUntil(control: *product_control.Runtime, reached: *fixture.Reached) !void {
+        var wait = beginControlWait(control);
+        reached.alsoEnds(&wait);
+        while (true) : (try wait.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (reached.isMarked()) return;
+        }
+    }
+
+    /// The held first Run, its Task title request in flight.
+    fn scenario(self: *@This()) !*ReviewScenario {
+        var configuration = productControlConfiguration();
+        configuration.completion_factory = .{ .context = self, .create_fn = create };
+        const value = try ReviewScenario.initConfigured(configuration, 2, .controlled, true);
+        errdefer value.deinit();
+        try runUntil(&value.control, &self.entered);
+        return value;
+    }
+};
+
+fn waitTitleJobsReaped(control: *product_control.Runtime) !void {
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        const live = for (control.automatic_title_jobs.jobs) |entry| {
+            if (entry != null) break true;
+        } else false;
+        if (!live) return;
+    }
+}
+
+test "the automatic title is asked when the first Run is admitted and lands while that Run still runs" {
+    var transport: TitleTransport = .{};
+    const scenario = try transport.scenario();
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run = &task.durable.runs[0].?;
+    // Held by the fixture Core: the request went out beside the Run, not
+    // after it.
+    try std.testing.expect(task_state.terminalPayload(run) == null);
+    try std.testing.expect(!std.mem.eql(u8, TitleTransport.title, task.durable.title));
+    transport.released.store(true, .release);
+    var landed = beginControlWait(&scenario.control);
+    while (true) : (try landed.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (std.mem.eql(u8, task.durable.title, TitleTransport.title)) break;
+    }
+    try std.testing.expect(task_state.terminalPayload(run) == null);
+    try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
+}
+
+test "stopping the first Run leaves its title request to finish and replace the provisional title" {
+    var transport: TitleTransport = .{};
+    const scenario = try transport.scenario();
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run = &task.durable.runs[0].?;
+    try scenario.control.stopTask(scenario.task_id);
+    // The Run settles stopped while its title request is still held.
+    var stopped = beginControlWait(&scenario.control);
+    while (true) : (try stopped.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (task_state.terminalPayload(run) != null) break;
+    }
+    try std.testing.expect(!transport.cancelled.isMarked());
+    transport.released.store(true, .release);
+    var landed = beginControlWait(&scenario.control);
+    while (true) : (try landed.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (std.mem.eql(u8, task.durable.title, TitleTransport.title)) break;
+    }
+    try std.testing.expect(!transport.cancelled.isMarked());
+    try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
+}
+
+test "a name the person gives while the title is asked is never replaced" {
+    var transport: TitleTransport = .{};
+    const scenario = try transport.scenario();
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try scenario.control.renameTask(scenario.task_id, "Named by hand");
+    // The answer could no longer be used: the request is cancelled.
+    try TitleTransport.runUntil(&scenario.control, &transport.cancelled);
+    try waitTitleJobsReaped(&scenario.control);
+    try std.testing.expectEqualStrings("Named by hand", task.durable.title);
+}
+
+test "deleting the Task cancels its title request and drops its answer" {
+    var transport: TitleTransport = .{};
+    const scenario = try transport.scenario();
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    defer transport.released.store(true, .release);
+    try scenario.control.deleteTask(scenario.task_id);
+    try TitleTransport.runUntil(&scenario.control, &transport.cancelled);
+    fake_core.releaseControlled();
+    var released = beginControlWait(&scenario.control);
+    while (true) : (try released.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (scenario.control.task_runtime.taskWorkspaceId(scenario.task_id) == null) break;
+    }
+    try waitTitleJobsReaped(&scenario.control);
 }
 
 test "Control permission reviewer keeps repeated manual and full-access requests idle" {
@@ -1034,9 +1279,9 @@ test "Control permission reviewer preserves cancelled timeout facts without acce
         try transport.awaitEntered(&scenario.control);
         transport.released.store(true, .release);
         try waitReviewerJobDone(&scenario.control);
-        for (scenario.control.permission_jobs) |entry| if (entry) |job| {
+        for (scenario.control.permission_jobs.jobs) |entry| if (entry) |job| {
             job.cancellation.request();
-            if (timeout) job.outcome = .{ .failure = .{ .timeout = null } };
+            if (timeout) job.work.outcome = .{ .failure = .{ .timeout = null } };
         };
         scenario.control.syncLifecycle();
         const task = scenario.control.testTask(scenario.task_id).?;
@@ -1051,7 +1296,7 @@ test "Control permission reviewer preserves cancelled timeout facts without acce
     }
 }
 
-test "Control permission reviewer commits once-only decisions and projects audit" {
+test "Control permission reviewer commits only a once-only allow, hands a deny to a person, and projects audit" {
     for ([_][]const u8{
         "{\"decision\":\"allow_once\",\"reason\":\"Matches the user request\"}",
         "{\"decision\":\"deny\",\"reason\":\"Outside the user request\"}",
@@ -1089,22 +1334,36 @@ test "Control permission reviewer commits once-only decisions and projects audit
         try std.testing.expectEqual(@as(u32, 0), reviewing_signals.attention);
         const before = persistence.commits;
         transport.released.store(true, .release);
-        if (index < 2) {
+        if (index == 0) {
             try waitControlSnapshot(&control, "\"answeredBy\":\"reviewer\"");
             const task = control.testTask(task_id).?;
             try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
-            try std.testing.expectEqualStrings(if (index == 0) "allowed_once" else "denied", @tagName(task.durable.ui_history[0].?.state));
+            try std.testing.expectEqualStrings("allowed_once", @tagName(task.durable.ui_history[0].?.state));
             try std.testing.expect(persistence.commits > before);
         } else {
+            // A deny is the reviewer's verdict, not its answer: the person
+            // decides, as for every other result.
             try waitControlSnapshot(&control, "\"permissionReviewState\":\"needs_user\"");
             try std.testing.expect(control.testTask(task_id).?.durable.recent_order > sent);
             const manual_signals = control.task_runtime.workspaceSignals(control.testTask(task_id).?.durable.workspace_id);
             const cause = control.testTask(task_id).?.runtime.permission_review.cause;
             try std.testing.expectEqual(@as(@TypeOf(cause), switch (index) {
-                2 => .reviewer_concern,
+                1, 2 => .reviewer_concern,
                 3 => .invalid_response,
                 else => .call_failed,
             }), cause);
+            if (index == 1) {
+                try waitControlSnapshot(&control, "\"permissionReviewExplanation\":{\"cause\":\"reviewer_concern\",\"reason\":\"Outside the user request\"}");
+                // The Task list and the Task view the Renderer reads both
+                // say a person is needed, and the card is there.
+                var output: [512 * 1024]u8 = undefined;
+                const index_view = try control.writeViewFixture(&output, .{});
+                try std.testing.expect(std.mem.indexOf(u8, index_view, "\"taskIndex\":[{") != null);
+                try std.testing.expect(std.mem.indexOf(u8, index_view, "\"permissionReviewState\":\"needs_user\"") != null);
+                const task_view = try control.writeViewFixture(&output, .{ .task_id = task_id });
+                try std.testing.expect(std.mem.indexOf(u8, task_view, "\"permissionReviewState\":\"needs_user\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, task_view, "\"pendingUi\":{") != null);
+            }
             try std.testing.expectEqual(@as(u32, 0), manual_signals.running);
             try std.testing.expectEqual(@as(u32, 1), manual_signals.attention);
             try std.testing.expectEqual(@as(usize, 0), control.testTask(task_id).?.durable.ui_history_count);
@@ -1113,8 +1372,9 @@ test "Control permission reviewer commits once-only decisions and projects audit
         try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
         try std.testing.expect(!transport.invalid.load(.acquire));
         try std.testing.expectEqual(1, records.count);
+        // The log keeps the reviewer's verdict; a deny went to a person.
         const outcomes = [_][]const u8{ "allow_once", "deny", "needs_user", "failed", "failed" };
-        const causes = [_]?[]const u8{ null, null, "reviewer_concern", "invalid_response", "call_failed" };
+        const causes = [_]?[]const u8{ null, "reviewer_concern", "reviewer_concern", "invalid_response", "call_failed" };
         try records.expect(0, .@"permission.review_finished", if (index < 3) .info else .warn, .{
             .task_id = task_id,
             .run_id = control.testTask(task_id).?.durable.runs[0].?.id,
@@ -1125,13 +1385,13 @@ test "Control permission reviewer commits once-only decisions and projects audit
             .sub_reason = null,
             .tool_namespace = "builtin",
         });
-        if (index < 2) {
+        if (index == 0) {
             const answered = control.testTask(task_id).?.durable.recent_order;
             records.only = .@"run.finished";
             fake_core.releaseControlled();
             try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
             try std.testing.expectEqual(sent, answered);
-            try records.expect(1, .@"run.finished", .info, .{ .outcome = "completed", .interruption = "none", .permission_asks = 1, .permission_auto_allowed = @intFromBool(index == 0) });
+            try records.expect(1, .@"run.finished", .info, .{ .outcome = "completed", .interruption = "none", .permission_asks = 1, .permission_auto_allowed = 1 });
         }
     }
 }
@@ -1145,8 +1405,9 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
             1 => "mcp",
             else => "host",
         };
+        // A Host tool MetaWork still asks about: GenerateImage is routine.
         if (case == 2) {
-            fake_core.permission_tool_name = "GenerateImage";
+            fake_core.permission_tool_name = "GenerateVideo";
             fake_core.permission_session_choices = false;
         }
         fake_core.setNextPlan(.ui_wait);
@@ -1173,6 +1434,48 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
         try waitControlSnapshot(&control, "\"answeredBy\":\"reviewer\"");
         try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.acquire));
     }
+}
+
+// S13 table (docs/product-architecture.md §2.2): a request
+// whose arguments name a known credential where it cannot be redacted (a
+// key) is never sent to the reviewer, and goes to the person. Since PR 6
+// its review log tells it apart from an unavailable reviewer
+// (`sub_reason`); the person sees the same cause.
+test "Product ownership: a review whose arguments name a known credential is not sent (S13 table)" {
+    fake_core.reset();
+    // Escaped, so only the decoded key names it: the projection's text
+    // redaction does not see it, and a key cannot be redacted in place.
+    fake_core.permission_arguments_json = "{\"fixture\\u002dsecret\":1}";
+    fake_core.setNextPlan(.ui_wait);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var transport: ReviewerTransport = .{};
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.review_finished" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.approval_mode = .auto_review;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "Inspect the local operation" });
+    try waitControlSnapshot(&control, "\"permissionReviewState\":\"needs_user\"");
+    try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
+    try records.expect(0, .@"permission.review_finished", .warn, .{
+        .task_id = task_id,
+        .run_id = control.testTask(task_id).?.durable.runs[0].?.id,
+        .outcome = "failed",
+        .cause = "unavailable",
+        .origin = "unknown",
+        .http_status = null,
+        .sub_reason = "sensitive_arguments",
+        .tool_namespace = "builtin",
+    });
 }
 
 test "queued input skips permission review and keeps the request available for the user" {
@@ -1218,7 +1521,7 @@ test "Control stopping a Run during permission review abandons the review withou
     var reaped = beginControlWait(&scenario.control);
     while (true) : (try reaped.next()) {
         scenario.control.syncLifecycle();
-        if (scenario.control.permission_jobs[0] == null) break;
+        if (scenario.control.permission_jobs.jobs[0] == null) break;
     }
     var abandoned: usize = 0;
     for (records.entries[0..records.count], 0..) |entry, index| {
@@ -1459,7 +1762,7 @@ test "Task permission review prepares detached owned data using the Run model an
     try std.testing.expect(try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, false));
     try std.testing.expect(std.mem.indexOf(u8, preparation.input.user_intent, "bounded operation") != null);
     var commit = ReviewCommit{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
     try std.testing.expectEqual(@as(usize, 0), commit.calls);
 }
 
@@ -1483,51 +1786,100 @@ test "Task permission review carries earlier user authorization into a continuat
     try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
 }
 
-test "Task permission review submits only once decisions and sanitizes reviewer attribution" {
-    for ([_]bool{ false, true }) |denied| {
-        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
-        var configuration = productControlConfiguration();
-        configuration.log_sink = records.sink();
-        configuration.run_clock.now_ms_fn = operationLogClock;
-        const scenario = try ReviewScenario.initWithConfiguration(configuration);
-        defer scenario.deinit();
-        var preparation = try scenario.prepare();
-        defer preparation.deinit();
-        var commit = ReviewCommit{};
-        try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(if (denied) .deny else .allow_once, "bounded fixture-secret operation"), commit.effects(scenario)));
-        try std.testing.expectEqual(@as(usize, 1), commit.calls);
-        const task = scenario.control.testTask(scenario.task_id).?;
-        const record = &task.durable.ui_history[0].?;
-        try std.testing.expectEqual(.reviewer, record.answered_by.?);
-        try std.testing.expectEqual(@as(product_task.testing.state_module.UiRecordState, if (denied) .denied else .allowed_once), record.state);
-        try std.testing.expectEqualStrings("bounded *** operation", record.reviewReason().?);
-        try std.testing.expect(record.redacted);
-        try records.expect(0, .@"permission.answered", .info, .{ .task_id = scenario.task_id, .run_id = preparation.identity.run_id, .answered_by = "reviewer", .choice = if (denied) @as([]const u8, "deny_once") else "allow_once", .tool_namespace = "builtin" });
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
-        try std.testing.expectEqual(@as(usize, 1), commit.calls);
-    }
-}
-
-test "in an unattended Run the reviewer never denies: a step it would refuse waits on a person with its reason" {
-    const scenario = try ReviewScenario.init();
+test "Task permission review submits only a once-only allow and sanitizes reviewer attribution" {
+    var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+    var configuration = productControlConfiguration();
+    configuration.log_sink = records.sink();
+    configuration.run_clock.now_ms_fn = operationLogClock;
+    const scenario = try ReviewScenario.initWithConfiguration(configuration);
     defer scenario.deinit();
-    const task = scenario.control.testTask(scenario.task_id).?;
-    // What a scheduled occurrence's Run is; the Task's own value only says
-    // who created it.
-    const run = product_task.testing.state_module.findRun(task.durable.runs, task.runtime.active_run_id).?;
-    run.permission_interaction = .noninteractive;
     var preparation = try scenario.prepare();
     defer preparation.deinit();
     var commit = ReviewCommit{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.deny, "Sends fixture-secret data out."), commit.effects(scenario)));
-    try std.testing.expectEqual(@as(usize, 0), commit.calls);
-    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
-    try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
-    try std.testing.expect(task.runtime.pending_ui_request_id != 0);
-    try waitControlSnapshot(&scenario.control, "\"permissionReviewExplanation\":{\"cause\":\"reviewer_concern\"");
-    fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_answered_callbacks);
-    fake_core.unlock();
+    try std.testing.expect(scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "bounded fixture-secret operation"), commit.effects(scenario)));
+    try std.testing.expectEqual(@as(usize, 1), commit.calls);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const record = &task.durable.ui_history[0].?;
+    try std.testing.expectEqual(.reviewer, record.answered_by.?);
+    try std.testing.expectEqual(product_task.testing.state_module.UiRecordState.allowed_once, record.state);
+    try std.testing.expectEqualStrings("bounded *** operation", record.reviewReason().?);
+    try std.testing.expect(record.redacted);
+    try records.expect(0, .@"permission.answered", .info, .{ .task_id = scenario.task_id, .run_id = preparation.identity.run_id, .answered_by = "reviewer", .choice = "allow_once", .tool_namespace = "builtin" });
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
+    try std.testing.expectEqual(@as(usize, 1), commit.calls);
+}
+
+test "the reviewer never denies: a step it would refuse goes to a person with its reason, who may allow it once but not for the Task" {
+    const Answer = enum { allow_once, deny_once };
+    for ([_]product_task.testing.state_module.PermissionInteraction{ .interactive, .noninteractive }) |interaction| for (std.enums.values(Answer)) |answer| {
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.review_finished" };
+        var configuration = productControlConfiguration();
+        configuration.log_sink = records.sink();
+        const scenario = try ReviewScenario.initWithConfiguration(configuration);
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        // What a scheduled occurrence's Run is; the Task's own value says a
+        // schedule created it, as only such a Task holds an unattended Run.
+        const run = product_task.testing.state_module.findRun(task.durable.runs, task.runtime.active_run_id).?;
+        run.permission_interaction = interaction;
+        task.durable.permission_interaction = interaction;
+        const run_id = run.id;
+        const request_id = task.runtime.pending_ui_request_id;
+        // Without a review the card offers to remember the allow.
+        var output: [512 * 1024]u8 = undefined;
+        var view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
+        var preparation = try scenario.prepare();
+        defer preparation.deinit();
+        var commit = ReviewCommit{};
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.deny, "Sends fixture-secret data out."), commit.effects(scenario)));
+        try std.testing.expectEqual(@as(usize, 0), commit.calls);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+        try std.testing.expectEqual(request_id, task.runtime.pending_ui_request_id);
+        // The card shows at once, with the reviewer's reason, and offers
+        // nothing to remember.
+        try waitControlSnapshot(&scenario.control, "\"permissionReviewExplanation\":{\"cause\":\"reviewer_concern\",\"reason\":\"Sends *** data out.\"}");
+        view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"permissionReviewState\":\"needs_user\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"onceOnly\":\"reviewer_denied\"") != null);
+        try std.testing.expectEqual(@as(usize, 0), uiAnsweredCallbacks());
+        // The same judgement refuses a remembered allow, however it arrives.
+        try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = switch (answer) {
+            .allow_once => .allow_once,
+            .deny_once => .deny_once,
+        } });
+        const record = &task.durable.ui_history[0].?;
+        try std.testing.expectEqual(.user, record.answered_by.?);
+        try std.testing.expectEqual(@as(task_state.UiRecordState, switch (answer) {
+            .allow_once => .allowed_once,
+            .deny_once => .denied,
+        }), record.state);
+        try std.testing.expect(record.reviewReason() == null);
+        // The audit keeps the reviewer's verdict; the person's answer is
+        // the record's own, and no step was allowed automatically.
+        const review = record.review.?;
+        try std.testing.expectEqual(.deny, review.outcome);
+        try std.testing.expectEqual(.reviewer_concern, review.cause.?);
+        try std.testing.expectEqualStrings("Sends *** data out.", review.reasonText().?);
+        try std.testing.expectEqual(@as(u32, 0), run.permission_auto_allowed);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.permission_grants.items.items.len);
+        // Product's own history accepts it (the shared fixture's shape is
+        // checked where a clock times the review).
+        var scratch = try scenario.control.buildTaskStateWire();
+        defer scratch.deinit();
+        try std.testing.expect(product_task.history.validateCandidate(&scratch.state, scenario.control.taskPersistenceLimits()) == null);
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"permission.review_finished", .info, .{ .outcome = "deny", .cause = "reviewer_concern", .origin = null, .sub_reason = null, .tool_namespace = "builtin" });
+        // Core takes the answer on its own thread, after `respondUi` has
+        // returned: it counts the callback, then decodes the answer and
+        // reports its provenance, which wakes Control.
+        try waitPermissionAnswers(&scenario.control, 1);
+        try std.testing.expectEqual(@as(usize, 1), uiAnsweredCallbacks());
+    };
 }
 
 test "Task permission review failures and needs-user retain the original manual wait without retry" {
@@ -1552,7 +1904,7 @@ test "Task permission review failures and needs-user retain the original manual 
         var preparation = try scenario.prepare();
         defer preparation.deinit();
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario)));
         try std.testing.expectEqual(@as(usize, 0), commit.calls);
         try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
         const task = scenario.control.testTask(scenario.task_id).?;
@@ -1647,8 +1999,8 @@ test "automatic review keeps how long each decision took and what its model repo
             .late_timeout => .{ .failure = .{ .timeout = .{ .input_tokens = 11, .output_tokens = 7, .cache_read_input_tokens = 3, .cache_creation_input_tokens = 2 } } },
         };
         var commit = ReviewCommit{};
-        const answered = try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario));
-        try std.testing.expectEqual(case == .allow_once or case == .deny, answered);
+        const answered = scenario.control.task_runtime.acceptPermissionReview(preparation.identity, outcome, commit.effects(scenario));
+        try std.testing.expectEqual(case == .allow_once, answered);
         const task = scenario.control.testTask(scenario.task_id).?;
         if (!answered) {
             // Handed to a person; their answer carries what the review spent.
@@ -1696,7 +2048,7 @@ test "a person answering while the reviewer holds the request supersedes the rev
         try std.testing.expectEqual(@as(?u64, 1_500), review.duration_ms);
         // The reviewer's result arrives after the answer and changes nothing.
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Too late."), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Too late."), commit.effects(scenario)));
         try std.testing.expectEqual(@as(usize, 0), commit.calls);
         try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
         try std.testing.expectEqualStrings("superseded", @tagName(task.durable.ui_history[0].?.review.?.outcome));
@@ -1707,15 +2059,15 @@ test "a person answering while the reviewer holds the request supersedes the rev
 }
 
 test "a card offers to remember an allow only when it can state everything that allow lets through" {
-    const Case = struct { command: []const u8, allow: bool };
+    const Case = struct { command: []const u8, allow: bool, once_only: []const u8 = "null" };
     for ([_]Case{
         .{ .command = "{\"command\":\"git status\"}", .allow = true },
         // The same text runs whatever build.py becomes.
-        .{ .command = "{\"command\":\"python build.py\"}", .allow = false },
-        .{ .command = "{\"command\":\"git pull && npm ci\"}", .allow = false },
-        .{ .command = "{\"command\":\".\\\\deploy.ps1\"}", .allow = false },
+        .{ .command = "{\"command\":\"python build.py\"}", .allow = false, .once_only = "\"runs_code\"" },
+        .{ .command = "{\"command\":\"git pull && npm ci\"}", .allow = false, .once_only = "\"runs_code\"" },
+        .{ .command = "{\"command\":\".\\\\deploy.ps1\"}", .allow = false, .once_only = "\"runs_code\"" },
         // A credential the card hides.
-        .{ .command = "{\"command\":\"echo fixture-secret\"}", .allow = false },
+        .{ .command = "{\"command\":\"echo fixture-secret\"}", .allow = false, .once_only = "\"hidden_content\"" },
     }) |case| {
         const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .arguments_json = case.command });
         defer scenario.deinit();
@@ -1725,14 +2077,18 @@ test "a card offers to remember an allow only when it can state everything that 
         var output: [512 * 1024]u8 = undefined;
         const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
         try std.testing.expect(std.mem.indexOf(u8, view, if (case.allow)
-            "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"]"
+            "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]"
         else
-            "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+            "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        // The card says why it allows only once.
+        var once_only: [64]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, view, try std.fmt.bufPrint(&once_only, "\"onceOnly\":{s}", .{case.once_only})) != null);
         if (case.allow) continue;
         // The same judgement refuses an allow the card never offered.
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
-        // A remembered denial only narrows: still offered and accepted.
+        // No card offers a remembered denial; one that still arrives is
+        // accepted, as it only narrows.
         try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .deny_session });
         try std.testing.expectEqual(task_state.PermissionGrant.Effect.deny, task.durable.permission_grants.items.items[0].effect);
     }
@@ -1745,6 +2101,7 @@ const AuditShape = struct {
     phase: []const u8,
     state: []const u8,
     answeredBy: ?[]const u8,
+    policyBasis: ?[]const u8,
     review: ?ReviewShape,
 
     const ReviewShape = struct {
@@ -1761,6 +2118,7 @@ const AuditShape = struct {
             .phase = phase,
             .state = @tagName(record.state),
             .answeredBy = if (record.answered_by) |source| @tagName(source) else null,
+            .policyBasis = if (record.policy_basis) |basis| @tagName(basis) else null,
             .review = if (record.review) |*review| .{
                 .outcome = @tagName(review.outcome),
                 .cause = if (review.cause) |cause| @tagName(cause) else null,
@@ -1794,7 +2152,7 @@ fn expectAuditAccepted(control: *product_control.Runtime, shape: AuditShape) !vo
 }
 
 const AuditPath = enum { user_answer, reviewer_answer, stop, close };
-const AuditPhase = enum { never, reviewing, handed_concern, handed_failure, handed_limit, not_started, decided_allow, decided_deny };
+const AuditPhase = enum { never, reviewing, handed_concern, handed_deny, handed_failure, not_started, decided_allow };
 
 const sensitive_read_arguments = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
 
@@ -1819,23 +2177,20 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
             _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
             try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
         },
-        .reviewing, .handed_concern, .handed_failure, .handed_limit, .decided_allow, .decided_deny => {
+        .reviewing, .handed_concern, .handed_deny, .handed_failure, .decided_allow => {
             var preparation = try scenario.prepare();
             defer preparation.deinit();
             clock.ms += 1_500;
             const accepted = switch (phase) {
                 .reviewing => false,
-                .handed_concern => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)),
-                .handed_failure => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, .{ .failure = .{ .timeout = null } }, commit.effects(scenario)),
-                .handed_limit => limit: {
-                    task.runtime.permission_review.consecutive_denials = task_attachment_review_limit - 1;
-                    break :limit try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Sends data out."), commit.effects(scenario));
-                },
-                .decided_allow => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.allow_once, "Matches the request."), commit.effects(scenario)),
-                .decided_deny => try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Sends data out."), commit.effects(scenario)),
+                .handed_concern => scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)),
+                // The reviewer's deny goes to a person, like its concern.
+                .handed_deny => scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.deny, "Sends data out."), commit.effects(scenario)),
+                .handed_failure => scenario.control.task_runtime.acceptPermissionReview(preparation.identity, .{ .failure = .{ .timeout = null } }, commit.effects(scenario)),
+                .decided_allow => scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.allow_once, "Matches the request."), commit.effects(scenario)),
                 .never, .not_started => unreachable,
             };
-            try std.testing.expectEqual(phase == .decided_allow or phase == .decided_deny, accepted);
+            try std.testing.expectEqual(phase == .decided_allow, accepted);
         },
     }
     switch (path) {
@@ -1847,8 +2202,6 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
     try std.testing.expectEqual(request_id, lastUiRecord(task).request_id);
     try expectAuditAccepted(&scenario.control, AuditShape.of(@tagName(path), @tagName(phase), lastUiRecord(task)));
 }
-
-const task_attachment_review_limit = product_task.testing.attachment_module.PermissionReviewState.rejection_limit;
 
 /// A Task in the automatic review mode whose request Control's reviewer
 /// holds, or has handed to a person, 2 s after review began; then the mode
@@ -1930,7 +2283,10 @@ fn driveModeSwitchAudit(phase: AuditPhase) !task_state.UiRecord {
 /// A scheduled Task in the auto-review mode whose occurrence Run's request
 /// the reviewer holds, or has handed to a person; then nobody answers.
 fn driveUnattendedAudit(phase: AuditPhase) !void {
-    var transport: ReviewerTransport = .{ .result = "{\"decision\":\"needs_user\",\"reason\":\"Needs the user's word.\"}" };
+    var transport: ReviewerTransport = .{ .result = if (phase == .handed_deny)
+        "{\"decision\":\"deny\",\"reason\":\"Sends data out.\"}"
+    else
+        "{\"decision\":\"needs_user\",\"reason\":\"Needs the user's word.\"}" };
     var scenario: ScheduledApproval = undefined;
     try scenario.init(.{ .reviewer = &transport });
     defer scenario.deinit();
@@ -1962,8 +2318,9 @@ fn driveUnattendedAudit(phase: AuditPhase) !void {
             scenario.schedule_support.now = 5_600;
             scenario.control.onScheduledTaskTimer();
         },
-        // The reviewer hands it to a person, and nobody answers in time.
-        .handed_concern => {
+        // The reviewer hands it to a person, or would deny it and a person
+        // decides all the same; nobody answers in time.
+        .handed_concern, .handed_deny => {
             transport.released.store(true, .release);
             var handed = scenario.wakes.begin();
             while (true) : (try handed.next()) {
@@ -1988,14 +2345,14 @@ test "every way Product ends a request writes a review audit its own history and
         .{ .user_answer, .never },
         .{ .user_answer, .reviewing },
         .{ .user_answer, .handed_concern },
+        .{ .user_answer, .handed_deny },
         .{ .user_answer, .handed_failure },
-        .{ .user_answer, .handed_limit },
         .{ .user_answer, .not_started },
         .{ .reviewer_answer, .decided_allow },
-        .{ .reviewer_answer, .decided_deny },
         .{ .stop, .never },
         .{ .stop, .reviewing },
         .{ .stop, .handed_concern },
+        .{ .stop, .handed_deny },
         .{ .close, .reviewing },
     };
     for (interactive) |entry| driveInteractiveAudit(entry[0], entry[1]) catch |err| {
@@ -2007,6 +2364,8 @@ test "every way Product ends a request writes a review audit its own history and
             std.debug.print("review audit path mode_switch_answer at phase {t}\n", .{phase});
             return err;
         };
+    }
+    for ([_]AuditPhase{ .reviewing, .handed_concern, .handed_deny }) |phase| {
         driveUnattendedAudit(phase) catch |err| {
             std.debug.print("review audit path unattended_release at phase {t}\n", .{phase});
             return err;
@@ -2031,7 +2390,7 @@ test "every way Product ends a request writes a review audit its own history and
     // Every entry of the fixture was produced above.
     const expected = try std.json.parseFromSlice([]const AuditShape, std.testing.allocator, @import("review_audit_fixture").permission_review_audits, .{});
     defer expected.deinit();
-    try std.testing.expectEqual(interactive.len + 2 + 2 + 1, expected.value.len);
+    try std.testing.expectEqual(interactive.len + 2 + 3 + 1, expected.value.len);
 }
 
 test "a request handed straight to a person never shows an earlier request's review" {
@@ -2050,7 +2409,7 @@ test "a request handed straight to a person never shows an earlier request's rev
         defer preparation.deinit();
         clock.ms += 3_000;
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSpending(.needs_user, "Needs the user's word."), commit.effects(scenario)));
     }
     // The second asks to read a sensitive place: no review, straight to a person.
     fake_core.lock();
@@ -2101,10 +2460,11 @@ test "a remembered allow refused by the card is refused when answered, for a cre
         const request_id = task.runtime.pending_ui_request_id;
         var output: [512 * 1024]u8 = undefined;
         const view = try scenario.control.writeViewFixture(&output, .{ .task_id = scenario.task_id });
-        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"deny_session\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"availableChoices\":[\"deny_once\",\"allow_once\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"onceOnly\":\"hidden_content\"") != null);
         try std.testing.expectError(error.InvalidUiResponse, scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session }));
         try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
-        // A remembered denial is still offered and accepted.
+        // A remembered denial is no longer offered, and still accepted.
         try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .deny_session });
     }
 }
@@ -2133,7 +2493,7 @@ test "Task permission review rejects persistence failure before delivering and p
         var preparation = try scenario.prepare();
         defer preparation.deinit();
         var commit = ReviewCommit{ .outcome = failure };
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
         try std.testing.expectEqual(1, records.count);
         try records.expect(0, .@"permission.review_finished", .@"error", .{ .outcome = "failed", .cause = "unavailable", .origin = "internal", .sub_reason = if (failure == .failed) @as([]const u8, "commit_failed") else "commit_outcome_unknown", .tool_namespace = "builtin" });
         const task = scenario.control.testTask(scenario.task_id).?;
@@ -2153,7 +2513,7 @@ test "Task permission review preserves the first Host-accepted decision" {
         defer preparation.deinit();
         var commit = ReviewCommit{};
         if (automatic_first) {
-            try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
+            try std.testing.expect(scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "ok"), commit.effects(scenario)));
             if (scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .deny_once })) |_| {
                 return error.TestUnexpectedResult;
             } else |err| {
@@ -2161,7 +2521,7 @@ test "Task permission review preserves the first Host-accepted decision" {
             }
         } else {
             try scenario.control.respondUi(scenario.task_id, preparation.identity.run_id, preparation.identity.request_id, .{ .permission = .deny_session });
-            try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
+            try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
         }
         const task = scenario.control.testTask(scenario.task_id).?;
         try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
@@ -2184,6 +2544,8 @@ fn waitPermissionAnswers(control: *product_control.Runtime, count: usize) !void 
 }
 
 test "a remembered answer stays with the Task: Core answers once and the next identical request needs no card" {
+    // A remembered denial is what a card offered before it stopped doing so:
+    // it still answers the next identical request.
     for ([_]product_control.PermissionChoice{ .allow_session, .deny_session }) |choice| {
         var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
         var configuration = productControlConfiguration();
@@ -2287,6 +2649,15 @@ fn lastPermissionAnswer() ?fixture.sdk.protocol.PermissionChoice {
     return fake_core.last_permission_choice;
 }
 
+/// Read under the fixture Core's lock and asserted after it is released. An
+/// assertion that fails while holding the lock leaves Core's thread blocked
+/// on it, and the cleanup that waits for that thread never returns.
+fn uiAnsweredCallbacks() usize {
+    fake_core.lock();
+    defer fake_core.unlock();
+    return fake_core.ui_answered_callbacks;
+}
+
 test "a routine read is answered at adoption with no card and no record" {
     var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
     var configuration = configurationWithPlaces();
@@ -2299,6 +2670,44 @@ test "a routine read is answered at adoption with no card and no record" {
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
     try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
     try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_asks);
+}
+
+test "MetaWork's routine tools are answered at adoption in manual and automatic review: no card, no record, no review" {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage" }) |name| {
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
+        var transport: ReviewerTransport = .{};
+        var configuration = productControlConfiguration();
+        // Answers the history does not record are logged at debug.
+        var sink = records.sink();
+        sink.include_debug = true;
+        configuration.log_sink = sink;
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, mode, "\"currentRunPhase\"", .{ .tool_name = name, .tool_namespace = "host", .arguments_json = "{\"paths\":[\"report.pdf\"]}" });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try waitPermissionAnswers(&scenario.control, 1);
+        try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+        try std.testing.expectEqual(@as(u32, 0), task.durable.runs[0].?.permission_asks);
+        try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
+        try records.expect(0, .@"permission.answered", .debug, .{ .answered_by = "policy", .choice = "allow_once", .tool_namespace = "host", .policy_basis = "routine_host_tool" });
+    };
+}
+
+test "GenerateVideo, and a same-named tool outside the Host, still go to a person" {
+    for ([_]struct { namespace: []const u8, name: []const u8 }{
+        .{ .namespace = "host", .name = "GenerateVideo" },
+        .{ .namespace = "mcp", .name = "GenerateImage" },
+        .{ .namespace = "builtin", .name = "PresentFiles" },
+    }) |case| {
+        const scenario = try ReviewScenario.initPermission(productControlConfiguration(), 2, .ui_wait, false, .manual, null, .{ .tool_name = case.name, .tool_namespace = case.namespace });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try std.testing.expect(task.runtime.pending_ui_request_id != 0);
+        try std.testing.expectEqual(@as(?fixture.sdk.protocol.PermissionChoice, null), lastPermissionAnswer());
+        try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .deny_once });
+    }
 }
 
 test "a sensitive read goes to a person with its place, and a remembered location answers the next read" {
@@ -2314,7 +2723,7 @@ test "a sensitive read goes to a person with its place, and a remembered locatio
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"remember\":{\"kind\":\"sensitive_read\",\"place\":\"ssh\"") != null);
     // MetaWork offers its own scope; Core is answered once.
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\",\"deny_session\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"availableChoices\":[\"deny_once\",\"allow_once\",\"allow_session\"]") != null);
     try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_session });
     try waitPermissionAnswers(&scenario.control, 2);
     try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
@@ -2414,8 +2823,8 @@ test "Task permission review redelegation never reuses an earlier result" {
     defer current.deinit();
     try std.testing.expect(current.identity.delegation_generation > previous.identity.delegation_generation);
     var commit = ReviewCommit{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(previous.identity, reviewSuggestion(.allow_once, "old"), commit.effects(scenario)));
-    try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(current.identity, reviewSuggestion(.allow_once, "new"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(previous.identity, reviewSuggestion(.allow_once, "old"), commit.effects(scenario)));
+    try std.testing.expect(scenario.control.task_runtime.acceptPermissionReview(current.identity, reviewSuggestion(.allow_once, "new"), commit.effects(scenario)));
     try std.testing.expectEqual(@as(usize, 1), commit.calls);
 }
 
@@ -2428,10 +2837,10 @@ test "Task permission review rejects every mismatched identity field without dis
     inline for (std.meta.fields(product_task.PermissionReviewIdentity)) |field| {
         var stale = preparation.identity;
         @field(stale, field.name) += 1;
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(stale, reviewSuggestion(.allow_once, "stale"), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(stale, reviewSuggestion(.allow_once, "stale"), commit.effects(scenario)));
     }
     try std.testing.expectEqual(@as(usize, 0), commit.calls);
-    try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "current"), commit.effects(scenario)));
+    try std.testing.expect(scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "current"), commit.effects(scenario)));
 }
 
 test "Task permission review capacity rejection and invalid reasons leave a manual wait" {
@@ -2445,7 +2854,7 @@ test "Task permission review capacity rejection and invalid reasons leave a manu
         defer preparation.deinit();
         var commit = ReviewCommit{};
         if (reason) |value| {
-            try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, value), commit.effects(scenario)));
+            try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, value), commit.effects(scenario)));
             try records.expect(0, .@"permission.review_finished", .@"error", .{ .outcome = "failed", .cause = "unavailable", .origin = "internal", .sub_reason = "invalid_reason", .tool_namespace = "builtin" });
         } else {
             try std.testing.expect(scenario.control.task_runtime.finishPermissionReview(preparation.identity, .{}));
@@ -2474,7 +2883,7 @@ test "Task permission review logs an expired SDK request once with its elapsed t
     try std.testing.expect(access.pendingUiObservation() == null);
     ms += 37;
     var commit: ReviewCommit = .{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(prepared.identity, reviewSuggestion(.allow_once, "private-log-sentinel"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(prepared.identity, reviewSuggestion(.allow_once, "private-log-sentinel"), commit.effects(scenario)));
     try std.testing.expectEqual(0, commit.calls);
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"permission.review_finished", .@"error", .{ .task_id = scenario.task_id, .run_id = prepared.identity.run_id, .outcome = "failed", .cause = "unavailable", .origin = "internal", .sub_reason = "stale_request", .tool_namespace = "builtin", .duration_ms = 37 });
@@ -2499,7 +2908,7 @@ test "Task permission review prepared data survives cancellation deletion and sh
         try std.testing.expectEqualStrings("fixture-secret", preparation.execution.secret);
         try std.testing.expect(std.mem.indexOf(u8, preparation.input.user_intent, "bounded operation") != null);
         var commit = ReviewCommit{};
-        try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
+        try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.allow_once, "late"), commit.effects(scenario)));
         try std.testing.expectEqual(@as(usize, 0), commit.calls);
     }
 }
@@ -3097,6 +3506,65 @@ test "Automatic catalog refresh uses personal discovery before and after restart
     }
 }
 
+// What an Automatic Task's first Skill catalog comes to, by what Product
+// Control has for it: no user home, the Workspace query still running, and
+// the query done. Pinned before PR 6 (S12) makes the first catalog a unit
+// of Task's protocol.
+test "Product ownership: what an Automatic Task's first catalog comes to (S12 table)" {
+    const Row = struct { home: bool, hold: bool, first: product_control.CatalogAvailability, settled: product_control.CatalogAvailability };
+    const rows = [_]Row{
+        .{ .home = false, .hold = false, .first = .unavailable, .settled = .unavailable },
+        .{ .home = true, .hold = true, .first = .loading, .settled = .ready },
+        .{ .home = true, .hold = false, .first = .loading, .settled = .ready },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("first catalog row home={} hold={}\n", .{ row.home, row.hold });
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(home);
+        var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+        defer automatic_root.deinit();
+        var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
+        defer enablement_store.deinit();
+        var probe: WorkspaceSkillQueryProbe = .{};
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 1,
+        }, .{
+            .change_notifier = default_change_notifier,
+            .directories = .{ .canonical_user_home = if (row.home) home else null, .testing_automatic_workspace_root = &automatic_root },
+            .skill_enablement = .{ .file_store = &enablement_store },
+        });
+        defer control.deinit();
+        probe.attach(&control);
+        defer probe.hold_queries.store(false, .release);
+        probe.hold_queries.store(row.hold, .release);
+        try installControlExecution(&control);
+        const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
+        if (row.hold) try probe.queried.wait();
+        const first = (try control.taskCatalog(task_id)).availability;
+        if (row.first == .loading) {
+            try std.testing.expect(first == .loading or first == row.settled);
+        } else try std.testing.expectEqual(row.first, first);
+        if (first == .loading) try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "wait for the first catalog" }));
+        probe.hold_queries.store(false, .release);
+        try waitInitialTaskCatalog(&control, task_id);
+        const settled = (try control.taskCatalog(task_id)).availability;
+        if (row.settled == .ready) {
+            try std.testing.expect(settled == .ready or settled == .degraded);
+        } else try std.testing.expectEqual(row.settled, settled);
+    }
+}
+
 test "Automatic deletion retains Workspace authority until the catalog worker drains" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
@@ -3500,7 +3968,7 @@ test "new Task model selection uses the full custom connection with or without a
         .rejected => return error.TestUnexpectedResult,
     };
     probe.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe_command, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe_command, .connected).accepted);
     const ready = control.modelsView().custom_providers[0];
     const selection: product_control.NewTaskModelSelectionInput = .{ .target = probe_command.model, .expected_source_generation = ready.source_generation, .expected_catalog_generation = ready.catalog_generation };
     const workspace_id = try control.openWorkspace(productControlTaskInput());
@@ -3579,7 +4047,7 @@ test "a Custom Provider placeholder key is sent but never masked, refused or scr
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, .connected).accepted);
     const ready = control.modelsView().custom_providers[0];
     const task_id = try control.createTaskInWorkspace(workspace_id, epoch, .{ .target = probe.model, .expected_source_generation = ready.source_generation, .expected_catalog_generation = ready.catalog_generation }, null, null, .{ .interactive = null });
     const task = control.testTask(task_id).?;
@@ -3634,7 +4102,7 @@ fn configureTaskRebindTarget(control: *product_control.Runtime) !models_contract
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, .connected).accepted);
     return probe;
 }
 
@@ -3662,7 +4130,7 @@ fn configureTaskRebindModel(control: *product_control.Runtime, model_id: []const
         .rejected => return error.TestUnexpectedResult,
     };
     preparation.deinit();
-    try std.testing.expect(control.completeCustomModelTest(probe, true).accepted);
+    try std.testing.expect(control.completeCustomModelTest(probe, .connected).accepted);
     return probe;
 }
 
@@ -5346,6 +5814,10 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
         "\"logical_session_id\":\"000000000000000000000001\"",
     ) != null);
 
+    // The checkpoint is committed while the Run's worker still holds the
+    // Task's leases; with a checkpoint store, compaction waits for them.
+    // Compact once the Task offers it.
+    try waitControlSnapshot(&control, "\"compactBlocker\":null");
     fake_core.setCheckpointGeneration(1);
     _ = try control.compactTaskAtBinding(
         task_id,
@@ -5365,6 +5837,14 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
     try checkpoint_store.verify(compact_identity);
     try std.testing.expectError(error.BlobMissing, checkpoint_store.verify(identity));
 
+    // So is the compaction's terminal, and a Run waits for the same leases
+    // (a pending checkpoint mutation).
+    const task = control.testTask(task_id).?;
+    var released = beginControlWait(&control);
+    while (true) : (try released.next()) {
+        try control.drainAgentEvents();
+        if (!task.runtime.worker_leases.hasLive()) break;
+    }
     fake_core.setCheckpointGeneration(2);
     _ = try runPreparedTask(&control, task_id, .{ .text = "checkpoint after compact" });
     try waitHistoryNeedle(
@@ -5777,10 +6257,10 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 16), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 18), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
-    for (restored_tools) |name| {
-        if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), "ViewImage")) break;
+    for ([_][]const u8{ "ViewImage", "LoadPythonRuntime" }) |expected| for (restored_tools) |name| {
+        if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), expected)) break;
     } else return error.TestExpectedEqual;
 
     _ = try runPreparedTask(&restored, task_id, .{ .text = "continue after restart" });
@@ -6710,9 +7190,9 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
         if (!control.history_writer.blocked()) break;
     }
     try control.renameTask(task_id, "Saved after retry");
-    // The first Run's worker still has work after its descriptor, the
-    // automatic title, and holds the Task's leases until it is done; a new
-    // Run is refused until then. Its last wake comes after it lets them go.
+    // The first Run's worker still has work after its descriptor and holds
+    // the Task's leases until it is done; a new Run is refused until then.
+    // Its last wake comes after it lets them go.
     var first_run_done = wakes.begin();
     while (true) : (try first_run_done.next()) {
         try control.drainAgentEvents();
@@ -7445,6 +7925,111 @@ const ScheduledApproval = struct {
         }
     }
 };
+
+// What a scheduled occurrence's trigger answers and records for each launch
+// outcome, run by hand and by the timer. Pinned before PR 5 (S10) makes the
+// trigger two steps: Schedule claims and registers the launch, Control
+// launches once Schedule has returned and settles the result back.
+test "Product ownership: what a scheduled trigger answers and records for each launch outcome (S10 table)" {
+    const Setup = enum { none, sessions_full, history_fails, previous_running };
+    const Row = struct {
+        timer: bool,
+        setup: Setup,
+        expect: ?anyerror = null,
+        result: []const u8,
+        reason: ?[]const u8 = null,
+        /// The occurrence's Task: the one this trigger started, the one still
+        /// running before it, or none.
+        task: enum { started, previous, none },
+        health: []const u8 = "ready",
+    };
+    const rows = [_]Row{
+        .{ .timer = false, .setup = .none, .result = "submitted", .task = .started },
+        .{ .timer = false, .setup = .sessions_full, .expect = error.SessionCapacity, .result = "rejected", .reason = "task_start_failed", .task = .none, .health = "needs_attention" },
+        .{ .timer = false, .setup = .history_fails, .expect = error.TaskPersistenceFailed, .result = "rejected", .reason = "task_start_failed", .task = .none, .health = "needs_attention" },
+        .{ .timer = false, .setup = .previous_running, .expect = error.TaskBusy, .result = "submitted", .task = .previous },
+        .{ .timer = true, .setup = .none, .result = "submitted", .task = .started },
+        .{ .timer = true, .setup = .sessions_full, .result = "rejected", .reason = "task_start_failed", .task = .none, .health = "needs_attention" },
+        .{ .timer = true, .setup = .history_fails, .result = "rejected", .reason = "task_start_failed", .task = .none, .health = "needs_attention" },
+        .{ .timer = true, .setup = .previous_running, .result = "skipped", .reason = "previous_task_running", .task = .previous },
+    };
+    for (rows) |row| {
+        var scenario: ScheduledApproval = undefined;
+        try scenario.init(.{ .plan = .controlled });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        scenario.control.setScheduleBackgroundAvailableNoFail(true);
+        const schedule_id = try scenario.control.createScheduledTask(.{
+            .title = "Hourly",
+            .model_selection = try product_control.TestSupport.fixtureModelSelection(&scenario.control),
+            .approval_mode = .manual,
+            .input = "Summarize current work",
+            .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 3_600 } },
+        });
+        var previous_task: u64 = 0;
+        switch (row.setup) {
+            .none => {},
+            // Two Tasks hold both Sessions the composition has.
+            .sessions_full => for (0..2) |_| {
+                _ = try scenario.control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&scenario.control), null, null, .{ .interactive = null });
+            },
+            .history_fails => scenario.task_persistence.result = .failed,
+            .previous_running => {
+                if (row.timer) {
+                    scenario.schedule_support.now = 2_000;
+                    scenario.control.onScheduledTaskTimer();
+                    previous_task = scenario.control.schedule.store.find(schedule_id).?.last_occurrence.?.task_id;
+                } else previous_task = try scenario.control.runScheduledTaskNow(schedule_id, 1);
+                try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+            },
+        }
+        var started: u64 = 0;
+        if (row.timer) {
+            scenario.schedule_support.now = if (row.setup == .previous_running) 5_600 else 2_000;
+            scenario.control.onScheduledTaskTimer();
+            started = scenario.control.schedule.store.find(schedule_id).?.last_occurrence.?.task_id;
+        } else if (row.expect) |expected| {
+            try std.testing.expectError(expected, scenario.control.runScheduledTaskNow(schedule_id, 1));
+        } else started = try scenario.control.runScheduledTaskNow(schedule_id, 1);
+        const item = scenario.control.schedule.store.find(schedule_id).?;
+        const occurrence = item.last_occurrence.?;
+        try std.testing.expectEqualStrings(if (row.timer) "timer" else "manual", @tagName(occurrence.source));
+        try std.testing.expectEqualStrings(row.result, @tagName(occurrence.result));
+        if (row.reason) |reason| try std.testing.expectEqualStrings(reason, @tagName(occurrence.reason.?)) else try std.testing.expect(occurrence.reason == null);
+        switch (row.task) {
+            .started => {
+                try std.testing.expect(started != 0);
+                try std.testing.expectEqual(started, occurrence.task_id);
+                try std.testing.expect(scenario.control.testTask(started) != null);
+            },
+            .previous => try std.testing.expectEqual(previous_task, occurrence.task_id),
+            .none => try std.testing.expectEqual(@as(u64, 0), occurrence.task_id),
+        }
+        try std.testing.expectEqualStrings(row.health, @tagName(item.health));
+    }
+}
+
+test "an unattended Run's routine MetaWork tool runs at once: nobody is waited on" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{});
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.permission_tool_namespace = "host";
+    fake_core.permission_tool_name = "GenerateImage";
+    fake_core.permission_arguments_json = "{\"prompt\":\"a forest\"}";
+    const task_id = try scenario.runNow(.manual);
+    const task = scenario.control.testTask(task_id).?;
+    try waitPermissionAnswers(&scenario.control, 1);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    const run = task_state.findRun(task.durable.runs, task.runtime.active_run_id).?;
+    try std.testing.expectEqual(task_state.PermissionInteraction.noninteractive, run.permission_interaction);
+    try std.testing.expect(task.unattended_wait == null);
+    try std.testing.expectEqual(@as(?u64, null), scenario.clock.armed_at);
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(usize, 0), scenario.approvals_announced);
+    try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
+}
 
 test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {
     var scenario: ScheduledApproval = undefined;
@@ -14399,7 +14984,7 @@ test "active input accepted during review prevents automatic allow but not manua
     const result = try scenario.control.testSendInput("review-interjection", scenario.task_id, task.durable.binding_epoch, .{ .run = task.runtime.active_run_id }, .{ .text = "do not delete that directory" });
     try std.testing.expectEqual(.submitted, result.outcome);
     var commit: ReviewCommit = .{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(review.identity, reviewSuggestion(.allow_once, "bounded operation"), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(review.identity, reviewSuggestion(.allow_once, "bounded operation"), commit.effects(scenario)));
     try std.testing.expectEqual(@as(usize, 0), commit.calls);
     try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
     _ = try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, review.identity.request_id, .{ .permission = .deny_once });
@@ -14421,7 +15006,7 @@ test "active input accepted during review prevents automatic allow but not manua
     try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
 }
 
-test "active input before review preparation stays manual and automatic deny remains valid" {
+test "active input before review preparation stays manual, and a reviewer's deny still goes to a person" {
     for ([_]bool{ false, true }) |review_started| {
         const scenario = try ReviewScenario.initForInput(.ui_wait);
         defer scenario.deinit();
@@ -14431,8 +15016,10 @@ test "active input before review preparation stays manual and automatic deny rem
         _ = try scenario.control.testSendInput("constraint", scenario.task_id, task.durable.binding_epoch, .{ .run = task.runtime.active_run_id }, .{ .text = "do not delete" });
         if (prepared) |review| {
             var commit: ReviewCommit = .{};
-            try std.testing.expect(try scenario.control.task_runtime.acceptPermissionReview(review.identity, reviewSuggestion(.deny, "forbidden operation"), commit.effects(scenario)));
-            try std.testing.expectEqual(@as(usize, 1), commit.calls);
+            try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(review.identity, reviewSuggestion(.deny, "forbidden operation"), commit.effects(scenario)));
+            try std.testing.expectEqual(@as(usize, 0), commit.calls);
+            try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+            try std.testing.expectEqual(.deny, task.runtime.permission_review.audit.?.outcome);
         } else {
             _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
             try std.testing.expect(try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text()) == null);
@@ -15512,32 +16099,39 @@ test "Task message acceptance synchronously submits ready text without duplicati
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
 }
 
-test "Task message acceptance during title cleanup remains stoppable and preserves input after stop" {
+test "Task message acceptance while the Run's worker finishes its checkpoint remains stoppable and preserves input after stop" {
     var configuration = productControlConfiguration();
-    configuration.completion_factory = .{ .create_fn = fixture.createCompletion };
     const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
     defer std.testing.allocator.free(storage);
     var history: TaskPersistenceProbe = .{ .storage = storage };
     configuration.task_persistence = history.capability();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, root_storage[0..root_len]);
+    defer checkpoint_store.deinit();
+    configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     const scenario = try ReviewScenario.initConfigured(configuration, 2, .controlled, true);
     defer scenario.deinit();
-    fake_core.setCompletionTitle("Generated task title");
-    fake_core.controlNextCompletion();
-    var title_released = false;
-    defer if (!title_released) fake_core.releaseCompletion();
+    // The Run's worker keeps the Task's leases after its terminal while it
+    // exports the checkpoint.
+    fake_core.controlNextCheckpointExport();
+    var checkpoint_released = false;
+    defer if (!checkpoint_released) fake_core.releaseCheckpointExport();
     fake_core.releaseControlled();
-    fake_core.waitCompletionEntered();
+    fake_core.waitCheckpointExportEntered();
     try waitControlSnapshot(&scenario.control, "\"terminal\":{\"outcome\":\"completed\"");
     const task = scenario.control.testTask(scenario.task_id).?;
     try std.testing.expect(task.runtime.active_operation == .none);
     try std.testing.expect(task.runtime.worker_leases.hasLive());
     try std.testing.expect(task.durable.runs[0].?.execution != null);
-    var result = try scenario.control.sendInput("during-title", scenario.task_id, .{ .text = "cancel this pending message" });
+    var result = try scenario.control.sendInput("during-checkpoint", scenario.task_id, .{ .text = "cancel this pending message" });
     try std.testing.expectEqual(.accepted, result.outcome);
     try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
     try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
-    try waitHistoryNeedle(&scenario.control, &history, "during-title");
+    try waitHistoryNeedle(&scenario.control, &history, "during-checkpoint");
     {
         const saved_bytes = try std.testing.allocator.dupe(u8, storage[0..history.len]);
         defer std.testing.allocator.free(saved_bytes);
@@ -15550,7 +16144,7 @@ test "Task message acceptance during title cleanup remains stoppable and preserv
         const record = saved_task.input_submissions.items[0];
         try std.testing.expectEqual(.interrupted, record.state);
         try std.testing.expect(record.payload == null and record.reason == null);
-        try std.testing.expectEqualStrings("during-title", record.submission.operationId());
+        try std.testing.expectEqualStrings("during-checkpoint", record.submission.operationId());
     }
     try scenario.control.stopTask(scenario.task_id);
     try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
@@ -15561,8 +16155,8 @@ test "Task message acceptance during title cleanup remains stoppable and preserv
     try std.testing.expectEqual(.accepted, result.outcome);
     try std.testing.expectEqual(.waiting, task.input_submissions.items[1].state);
     fake_core.expected_run_text = "preserve this new intent";
-    fake_core.releaseCompletion();
-    title_released = true;
+    fake_core.releaseCheckpointExport();
+    checkpoint_released = true;
     try settleInputScenario(scenario);
     var executions_released = beginControlWait(&scenario.control);
     while (true) : (try executions_released.next()) {
@@ -15886,10 +16480,11 @@ const PoisonedFrees = struct {
     }
 };
 
-test "a credential an approval change's restore learns reaches Schedule before the restore's entry returns" {
-    // The approval sync asks the driver for its restore. Resolving the
-    // binding learns a credential nothing in Product knew; the Schedule
-    // change that scrubbing it made is published before the sync goes on.
+test "a credential an approval change's restore learns reaches Schedule before the approval pass returns" {
+    // A detached Task's approval change admits its restore in Control's
+    // approval pass. Resolving the binding learns a credential nothing in
+    // Product knew; the Schedule change that scrubbing it made is published
+    // before the pass returns.
     const secret = "approval-restore-secret";
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
@@ -15904,9 +16499,14 @@ test "a credential an approval change's restore learns reaches Schedule before t
     var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, root);
     defer automatic_root.deinit();
     var schedule_support: TestScheduleSupport = .{};
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, root);
+    defer checkpoints.deinit();
+    var history: TaskPersistenceProbe = .{};
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = root;
     configuration.directories.testing_automatic_workspace_root = &automatic_root;
+    configuration.checkpoint_store = .{ .file_store = &checkpoints };
+    configuration.task_persistence = history.capability();
     configuration.schedule_timer = schedule_support.timer();
     configuration.schedule_persistence = schedule_support.persistence();
     configuration.schedule_notifier = schedule_support.notifier();
@@ -15930,16 +16530,24 @@ test "a credential an approval change's restore learns reaches Schedule before t
     });
     control.syncLifecycle();
     try std.testing.expect(!control.schedule.takeChanged());
-    const schedule_commits = schedule_support.commits;
-    // Models now resolves the Task's model with that credential, and the
-    // Task's binding is asked for again.
-    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    // The Task's Session is gone; Models now resolves the Task's model with
+    // that credential.
     const task = control.testTask(task_id).?;
     try std.testing.expect(task.durable.model_intent != null);
-    task.runtime.execution().?.model_intent_revision = 0;
-    _ = product_control.TestSupport.admitApprovalRestore(&control, task_id, task.durable.binding_epoch, 1);
+    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
+    var detached = beginControlWait(&control);
+    while (true) : (try detached.next()) {
+        control.syncLifecycle();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+    }
+    const schedule_commits = schedule_support.commits;
+    try product_control.TestSupport.configureMetaskSourceWithCredential(&control, 2, secret);
+    const target: product_task.ApprovalMode = if (try control.taskApprovalMode(task_id) == .auto_review) .manual else .auto_review;
+    _ = try control.setApprovalMode(task_id, target, task.durable.binding_epoch, 1);
+    // The change admitted its restore: its binding was resolved.
+    try std.testing.expect(task.approval_change.?.recovery_attempt_id != null);
     // The plan's durable instructions were scrubbed, and that change was
-    // published before the entry returned.
+    // published before the pass returned.
     try std.testing.expect(schedule_support.commits > schedule_commits);
     try std.testing.expect(std.mem.indexOf(u8, control.schedule.store.find(plan).?.input.value, secret) == null);
     try std.testing.expect(!control.schedule.takeChanged());
@@ -16089,11 +16697,12 @@ test "MCP applying between a pass's facts and its restore reaches Task as MCP's 
     try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, policy.dispose(.queued_restore, policy.admissionError(error.McpRestoreBusy)).wait.?);
 }
 
-test "image permission review carries Host cost facts without trusting a same-named tool" {
+test "video permission review carries Host cost facts without trusting a same-named tool" {
+    // GenerateImage is routine and never reviewed; GenerateVideo still is.
     const cases = .{
-        .{ "host", "GenerateImage", true },
-        .{ "builtin", "GenerateImage", false },
-        .{ "mcp", "GenerateImage", false },
+        .{ "host", "GenerateVideo", true },
+        .{ "builtin", "GenerateVideo", false },
+        .{ "mcp", "GenerateVideo", false },
         .{ "host", "OtherTool", false },
     };
     inline for (cases) |case| {
@@ -16122,8 +16731,8 @@ test "image permission review carries Host cost facts without trusting a same-na
         var prepared = (try control.task_runtime.preparePermissionReview(task_id, product_control.TestSupport.taskPermissionReviewText(&control))).?;
         defer prepared.deinit();
         try std.testing.expectEqualStrings(case[1], prepared.input.request.tool_name);
-        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "may be charged") != null);
-        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "do not automatically retry") != null);
+        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "be charged") != null);
+        try std.testing.expectEqual(case[2], std.mem.indexOf(u8, prepared.input.host.constraints, "Do not automatically submit another generation") != null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.host.constraints, "Never create Session grants") != null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.request.arguments_json, image.secret) == null);
         try std.testing.expect(std.mem.indexOf(u8, prepared.input.user_intent, image.secret) == null);
@@ -16754,6 +17363,103 @@ fn expectCloseAdmitsNoApprovalHistory(readback: bool) !void {
     try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(closing_id));
 }
 
+// What an approval mode change comes to for each outcome of its confirmed
+// write, and of the readback an unknown one waits for, pinned before PR 3
+// (S5 of the Product owner refactor) moves the approval
+// switch onto Task's protocol. A row that changes is an intended behavior
+// change and is listed in that PR.
+const approval_write_dispositions = struct {
+    const Commit = product_task.history.Commit;
+    const Row = struct {
+        /// What the approval lane's confirmed write of the new mode returns.
+        write: Commit,
+        /// For an unknown write: what the user's "recover history" reads back
+        /// once the writer's own readback stayed unknown.
+        readback: ?Commit = null,
+        outcome: @FieldType(task_state.ApprovalResult, "outcome"),
+        reason: ?task_state.ApprovalFailureReason = null,
+        /// The Task's committed approval revision and review delegation after.
+        revision: u64,
+        delegated: bool,
+        /// The history writer's health after.
+        health: product_task.history.Health,
+    };
+    const rows = [_]Row{
+        .{ .write = .committed, .outcome = .completed, .revision = 2, .delegated = true, .health = .ready },
+        .{ .write = .failed, .outcome = .failed, .reason = .persistence_failed, .revision = 1, .delegated = false, .health = .ready },
+        .{ .write = .outcome_unknown, .readback = .committed, .outcome = .completed, .revision = 2, .delegated = true, .health = .ready },
+        .{ .write = .outcome_unknown, .readback = .failed, .outcome = .failed, .reason = .persistence_failed, .revision = 1, .delegated = false, .health = .ready },
+    };
+};
+
+test "Product ownership: approval mode outcomes by confirmed write are pinned (S5 table)" {
+    for (approval_write_dispositions.rows) |row| {
+        errdefer std.debug.print("approval write row {s} readback {?}\n", .{ @tagName(row.write), row.readback });
+        fake_core.reset();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(home);
+        var history: TaskPersistenceProbe = .{ .main_thread = std.Thread.getCurrentId() };
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = home;
+        configuration.task_persistence = history.capability();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        var input = productControlTaskInput();
+        input.workspace_root = home;
+        input.trust = .explicitly_trusted;
+        input.approval_mode = .manual;
+        const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        try waitInitialTaskCatalog(&control, task_id);
+        const task = control.testTask(task_id).?;
+        // Review delegation keeps the Session's profile: the change's only
+        // job is the confirmed write of the new mode.
+        history.result = row.write;
+        const main_commits = history.main_commits;
+        try std.testing.expectEqual(@as(u64, 2), try control.setApprovalMode(task_id, .auto_review, task.durable.binding_epoch, 1));
+        var written = beginControlWait(&control);
+        while (true) : (try written.next()) {
+            control.syncLifecycle();
+            const change = task.approval_change orelse break;
+            if (change.phase == .outcome_unknown and history.readbacks.load(.acquire) == 1 and
+                !control.task_runtime.approvalHistoryWorkerActive()) break;
+        }
+        if (row.readback) |readback| {
+            // The writer read the write back once by itself and it stayed
+            // unknown; the user's "recover history" reads it back again.
+            try std.testing.expect(task.approval_change.?.unknown_history != null);
+            history.result = readback;
+            history.store_on_outcome_unknown = readback == .committed;
+            try std.testing.expectEqual(.outcome_unknown, control.recoverTaskHistory(control.currentRevision()));
+            var decided = beginControlWait(&control);
+            while (true) : (try decided.next()) {
+                control.syncLifecycle();
+                if (task.approval_change == null and !control.task_runtime.approvalHistoryWorkerActive()) break;
+            }
+            try std.testing.expectEqual(@as(usize, 2), history.readbacks.load(.acquire));
+        } else try std.testing.expectEqual(@as(usize, 0), history.readbacks.load(.acquire));
+        try std.testing.expectEqual(row.outcome, task.approval_result.?.outcome);
+        try std.testing.expectEqual(row.reason, task.approval_result.?.reason);
+        try std.testing.expectEqual(row.revision, task.durable.approval_revision);
+        try std.testing.expectEqual(row.delegated, task.durable.permission_review_delegated);
+        try std.testing.expectEqual(row.health, control.history_writer.health);
+        // Only the approval lane wrote the change's confirmed record.
+        try std.testing.expectEqual(main_commits, history.main_commits);
+        try std.testing.expect(!task.runtime.worker_leases.hasLive());
+    }
+}
+
 test "Session pressure never cancels busy work or automatically retries a failed close" {
     fake_core.reset();
     fake_core.setCheckpointGeneration(1);
@@ -16919,7 +17625,7 @@ test "Task permission handoff reason is copied before cancellation invalidates t
     var preparation = try scenario.prepare();
     defer preparation.deinit();
     var commit = ReviewCommit{};
-    try std.testing.expect(!try scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.needs_user, "Confirm this publication."), commit.effects(scenario)));
+    try std.testing.expect(!scenario.control.task_runtime.acceptPermissionReview(preparation.identity, reviewSuggestion(.needs_user, "Confirm this publication."), commit.effects(scenario)));
     const task = scenario.control.testTask(scenario.task_id).?;
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
     try scenario.control.cancel(scenario.task_id, preparation.identity.run_id);
@@ -16931,52 +17637,69 @@ test "Task permission handoff reason is copied before cancellation invalidates t
     try std.testing.expectEqualStrings("Confirm this publication.", record.review.?.reasonText().?);
 }
 
-test "Control third consecutive denial keeps only current request manual then resumes automatic review" {
-    for ([_]product_control.PermissionChoice{ .allow_once, .deny_once }) |answer| {
-        fake_core.reset();
-        fake_core.repeated_permission_count = 4;
-        fake_core.setNextPlan(.ui_wait_repeated);
-        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
-        defer {
-            shutdownTestComposition(runtime) catch unreachable;
-            deinitTestComposition(runtime);
-        }
-        var transport = ReviewerTransport{ .result = "{\"decision\":\"deny\",\"reason\":\"This effect needs confirmation.\"}" };
-        transport.released.store(true, .release);
-        var persistence = TaskPersistenceProbe{};
-        var configuration = productControlConfiguration();
-        configuration.task_persistence = persistence.capability();
-        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
-        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 2 }, configuration);
-        defer control.deinit();
-        try installControlExecution(&control);
-        var input = productControlTaskInput();
-        input.approval_mode = .auto_review;
-        const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
-        try waitInitialTaskCatalog(&control, task_id);
-        try settleWorkspaceSkillQueries(&control, try control.taskWorkspaceId(task_id));
-        _ = try runPreparedTask(&control, task_id, .{ .text = "Perform the bounded operation" });
-        try waitControlSnapshot(&control, "\"cause\":\"rejection_limit\"");
-        const task = control.testTask(task_id).?;
-        try std.testing.expectEqual(@as(usize, 3), transport.calls.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
-        try std.testing.expectEqualStrings("This effect needs confirmation.", task.runtime.permission_review.reason[0..task.runtime.permission_review.reason_len]);
-        const request_id = task.runtime.pending_ui_request_id;
-        try std.testing.expect(request_id != 0);
-        transport.result = "{\"decision\":\"allow_once\",\"reason\":\"Ordinary task implementation.\"}";
-        try control.respondUi(task_id, task.runtime.active_run_id, request_id, .{ .permission = answer });
-        try waitControlSnapshot(&control, "\"review\":{\"outcome\":\"allow_once\"");
-        try std.testing.expectEqual(@as(usize, 4), transport.calls.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 4), task.durable.ui_history_count);
-        try std.testing.expectEqual(.user, task.durable.ui_history[2].?.answered_by.?);
-        try std.testing.expectEqual(.deny, task.durable.ui_history[2].?.review.?.outcome);
-        try std.testing.expectEqual(.rejection_limit, task.durable.ui_history[2].?.review.?.cause.?);
-        try std.testing.expect(task.durable.ui_history[2].?.reviewReason() == null);
-        try std.testing.expectEqual(.reviewer, task.durable.ui_history[3].?.answered_by.?);
-        try std.testing.expectEqual(.allowed_once, task.durable.ui_history[3].?.state);
-        try std.testing.expectEqual(@as(u8, 0), task.runtime.permission_review.consecutive_denials);
-        try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(task_id));
+test "each step a reviewer would deny in one Run reaches the person in turn, with its reason, and review goes on" {
+    fake_core.reset();
+    fake_core.repeated_permission_count = 3;
+    fake_core.setNextPlan(.ui_wait_repeated);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
     }
+    var transport = ReviewerTransport{ .result = "{\"decision\":\"deny\",\"reason\":\"This effect needs confirmation.\"}" };
+    transport.released.store(true, .release);
+    var persistence = TaskPersistenceProbe{};
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = persistence.capability();
+    configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 2 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    var input = productControlTaskInput();
+    input.approval_mode = .auto_review;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    try waitInitialTaskCatalog(&control, task_id);
+    try settleWorkspaceSkillQueries(&control, try control.taskWorkspaceId(task_id));
+    const run_id = try runPreparedTask(&control, task_id, .{ .text = "Perform the bounded operation" });
+    const task = control.testTask(task_id).?;
+    const answers = [_]product_control.PermissionChoice{ .allow_once, .deny_once, .allow_once };
+    var previous: u64 = 0;
+    for (answers, 0..) |answer, step| {
+        // The next request is reviewed, then handed over: never answered
+        // for the person, and never left waiting on a review.
+        var handed = beginControlWait(&control);
+        while (true) : (try handed.next()) {
+            try control.drainAgentEvents();
+            if (task.runtime.pending_ui_request_id > previous and task.permissionReviewPhase() == .needs_user) break;
+        }
+        const request_id = task.runtime.pending_ui_request_id;
+        try std.testing.expectEqual(step + 1, transport.calls.load(.acquire));
+        try std.testing.expectEqual(step, task.durable.ui_history_count);
+        try std.testing.expectEqual(.reviewer_concern, task.runtime.permission_review.cause);
+        try std.testing.expectEqualStrings("This effect needs confirmation.", task.runtime.permission_review.reason[0..task.runtime.permission_review.reason_len]);
+        try control.respondUi(task_id, run_id, request_id, .{ .permission = answer });
+        previous = request_id;
+    }
+    fake_core.releaseControlled();
+    try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+    try std.testing.expectEqual(answers.len, transport.calls.load(.acquire));
+    try std.testing.expectEqual(answers.len, task.durable.ui_history_count);
+    // Each record is the person's answer to its own request, in order, and
+    // keeps the reviewer's deny.
+    var last: u64 = 0;
+    for (answers, 0..) |answer, index| {
+        const record = &task.durable.ui_history[index].?;
+        try std.testing.expect(record.request_id > last);
+        last = record.request_id;
+        try std.testing.expectEqual(.user, record.answered_by.?);
+        try std.testing.expectEqual(@as(task_state.UiRecordState, if (answer == .allow_once) .allowed_once else .denied), record.state);
+        try std.testing.expectEqual(.deny, record.review.?.outcome);
+        try std.testing.expectEqual(.reviewer_concern, record.review.?.cause.?);
+        try std.testing.expectEqualStrings("This effect needs confirmation.", record.review.?.reasonText().?);
+    }
+    try std.testing.expectEqual(@as(u32, 0), task_state.findRun(task.durable.runs, run_id).?.permission_auto_allowed);
+    try std.testing.expectEqual(answers.len, uiAnsweredCallbacks());
+    try std.testing.expectEqual(.auto_review, try control.taskApprovalMode(task_id));
 }
 
 // #34: the user's instruction files reach a Run's Session before it starts.
@@ -17318,7 +18041,7 @@ test "a lost Session fails only that turn, a busy one defers it, and later turns
 
 // ---------------------------------------------------------------- PA §4.6
 // Recovery as a transaction: one test for each transaction the owner plan
-// names for PR 2b (docs/plans/product-owner-architecture.md §4.2, the
+// names for PR 2b of the Product owner refactor (the
 // recovery transactions), against `docs/product-architecture.md` §4.6. Each
 // pins what Product does today; where that departs from the contract the
 // test says so.
@@ -18109,4 +18832,221 @@ test "recovery contract: a failure before the target is confirmed keeps the inte
     try std.testing.expectEqual(epoch + 1, task.durable.binding_epoch);
     try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
     try std.testing.expect(task.durable.runs[2] == null);
+}
+
+/// S7 of the Product owner refactor (PR 4): what a
+/// creation request becomes, in the order the rows run, so each row's
+/// default is what the rows before it left. A person's new Task remembers
+/// its mode; a noninteractive create (a scheduled occurrence's) neither
+/// reads nor writes the remembered default.
+const creation_admissions = struct {
+    const Request = union(enum) {
+        /// `createTaskInWorkspace` from the new-Task flow.
+        manual: product_control.TaskPermissionRequest,
+        /// `createTaskForWorkspace(.automatic)`.
+        automatic: product_control.TaskPermissionRequest,
+    };
+    const Row = struct {
+        request: Request,
+        mode: product_control.ApprovalMode,
+        profile: product_control.PermissionProfile,
+        interaction: product_control.PermissionInteraction,
+        default_after: product_control.ApprovalMode,
+    };
+    const rows = [_]Row{
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .auto_review, .profile = .approval_required, .interaction = .interactive, .default_after = .auto_review },
+        .{ .request = .{ .manual = .{ .interactive = .manual } }, .mode = .manual, .profile = .approval_required, .interaction = .interactive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .manual, .profile = .approval_required, .interaction = .interactive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .noninteractive = .full_access } }, .mode = .full_access, .profile = .full_access, .interaction = .noninteractive, .default_after = .manual },
+        .{ .request = .{ .manual = .{ .noninteractive = .auto_review } }, .mode = .auto_review, .profile = .approval_required, .interaction = .noninteractive, .default_after = .manual },
+        .{ .request = .{ .automatic = .{ .interactive = .full_access } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .manual = .{ .interactive = null } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .automatic = .{ .interactive = null } }, .mode = .full_access, .profile = .full_access, .interaction = .interactive, .default_after = .full_access },
+        .{ .request = .{ .manual = .{ .interactive = .auto_review } }, .mode = .auto_review, .profile = .approval_required, .interaction = .interactive, .default_after = .auto_review },
+    };
+};
+
+test "Product ownership: Task creation admission by request is pinned (S7 table)" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = creation_admissions.rows.len });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
+    defer automatic_root.deinit();
+    var configuration = productControlConfiguration();
+    configuration.directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = creation_admissions.rows.len + 1,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const workspace = try control.openWorkspace(productControlTaskInput());
+    try std.testing.expectEqual(.auto_review, control.defaultApprovalMode());
+    for (creation_admissions.rows, 0..) |row, index| {
+        errdefer std.debug.print("creation row {d}\n", .{index});
+        const selection = try product_control.TestSupport.fixtureModelSelection(&control);
+        const task_id = switch (row.request) {
+            .manual => |permission| try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), selection, null, null, permission),
+            .automatic => |permission| try control.createTaskForWorkspace(.automatic, null, selection, null, null, permission),
+        };
+        try std.testing.expectEqual(row.mode, try control.taskApprovalMode(task_id));
+        try std.testing.expectEqual(row.profile, try control.taskPermissionProfile(task_id));
+        try std.testing.expectEqual(row.interaction, try control.taskPermissionInteraction(task_id));
+        try std.testing.expectEqual(row.default_after, control.defaultApprovalMode());
+        try std.testing.expectEqual(row.default_after.profile(), control.defaultPermissionProfile());
+    }
+    // A create Session capacity refuses (no checkpoint store, so no idle
+    // Session is released) leaves the default as it was.
+    try std.testing.expectError(error.SessionCapacity, control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = .full_access }));
+    try std.testing.expectEqual(.auto_review, control.defaultApprovalMode());
+}
+
+/// S8 of the Product owner refactor (PR 4): what a Task's
+/// deletion leaves for each outcome of the history write that removes its
+/// record. The first deletion releases the Session and commits once the
+/// close settles; a failed deletion is asked again with the Session gone, so
+/// the command itself reports the write.
+const deletion_commits = struct {
+    const Row = struct {
+        write: product_task.history.Commit,
+        /// What asking again with the Session gone does: the command reports
+        /// the write, or the deletion waits while the writer is blocked on
+        /// the unknown write.
+        retry: union(enum) { none, reports: anyerror, waits },
+    };
+    const rows = [_]Row{
+        .{ .write = .committed, .retry = .none },
+        .{ .write = .failed, .retry = .{ .reports = error.TaskPersistenceFailed } },
+        .{ .write = .outcome_unknown, .retry = .waits },
+    };
+    const Drafts = struct {
+        removed: [4]u64 = @splat(0),
+        count: usize = 0,
+        fn remove(context: *anyopaque, task_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.removed[self.count] = task_id;
+            self.count += 1;
+        }
+    };
+};
+
+test "Product ownership: what a Task's deletion leaves by its history write is pinned (S8 table)" {
+    for (deletion_commits.rows) |row| {
+        errdefer std.debug.print("deletion write {s}\n", .{@tagName(row.write)});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+        defer std.testing.allocator.free(storage);
+        var persistence = TaskPersistenceProbe{ .storage = storage };
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 1,
+            .max_runs_per_task = 1,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        var drafts: deletion_commits.Drafts = .{};
+        control.setDraftsPort(.{ .context = &drafts, .remove_task_fn = deletion_commits.Drafts.remove });
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        persistence.result = row.write;
+        // The Session is attached: the command only starts its release.
+        try control.deleteTask(task_id);
+        var settled = beginControlWait(&control);
+        while (true) : (try settled.next()) {
+            control.syncLifecycle();
+            if (control.testTask(task_id) == null) break;
+            if (control.task_runtime.taskDeletionState(task_id) == .failed) break;
+        }
+        try std.testing.expectEqual(@as(usize, 1), fake_core.session_destroyed);
+        switch (row.retry) {
+            .none => {},
+            .reports => |failure| {
+                try std.testing.expect(!control.testTask(task_id).?.durable.archived);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                try std.testing.expectError(failure, control.deleteTask(task_id));
+                try std.testing.expectEqual(.failed, control.task_runtime.taskDeletionState(task_id).?);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                persistence.result = .committed;
+                try control.deleteTask(task_id);
+            },
+            .waits => {
+                try std.testing.expect(!control.testTask(task_id).?.durable.archived);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                try control.deleteTask(task_id);
+                try std.testing.expectEqual(.deleting, control.task_runtime.taskDeletionState(task_id).?);
+                try std.testing.expectEqual(@as(usize, 0), drafts.count);
+                // The writer's readback timer is Application's; none runs
+                // here, so the deletion still waits when the row ends.
+                continue;
+            },
+        }
+        try std.testing.expect(control.testTask(task_id) == null);
+        try std.testing.expectEqual(@as(usize, 1), drafts.count);
+        try std.testing.expectEqual(task_id, drafts.removed[0]);
+    }
+}
+
+test "Product ownership: a handoff's create keeps its own mode and never the default, created or rolled back (S7 table)" {
+    const a = std.testing.allocator;
+    const bytes = try a.alloc(u8, 1024 * 1024);
+    defer a.free(bytes);
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 3 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var persistence: TaskPersistenceProbe = .{ .storage = bytes };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = persistence.capability();
+    var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const wid = try control.openWorkspace(productControlTaskInput());
+    const epoch = try control.workspaceEpoch(wid);
+    const model = try product_control.TestSupport.fixtureModelSelection(&control);
+    // A person's new Task leaves manual as the default.
+    _ = try control.createTaskInWorkspace(wid, epoch, model, null, null, .{ .interactive = .manual });
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
+    const Identity = struct {
+        fn get(_: ?*anyopaque) ?[32]u8 {
+            return @splat('c');
+        }
+    };
+    control.task_persistence.instance_fn = Identity.get;
+    control.history_writer.health = .ready;
+    control.inbox.start(true);
+    _ = try control.inbox.bind(0, .{ .server_id = "s", .service = @splat(3), .fingerprint = @splat('a') });
+    const binding = control.inbox.binding;
+    _ = try control.inbox.confirmMember(binding, try .init("member"));
+    const source: product_control.HandoffSource = .{ .binding = binding, .account = &control.inbox.account_scope.?, .referenced = "101", .canonical = "104" };
+    try std.testing.expect(control.inbox.recordDetail(binding, try .init(source.referenced), try .init(source.canonical)));
+    const workspace: product_control.TaskWorkspaceRequest = .{ .manual = .{ .workspace_id = wid, .expected_epoch = epoch } };
+    const instance = try control.handoffInstance();
+    // Its confirmed write fails: the prepared Task is rolled back.
+    persistence.result = .failed;
+    try std.testing.expectError(error.TaskPersistenceFailed, control.createHandoffTask(source, &instance, "create-1", workspace, null, model, null, null, .full_access));
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
+    // Created: the Task takes the handed-over mode, the default stays.
+    persistence.result = .committed;
+    const created = try control.createHandoffTask(source, &instance, "create-2", workspace, null, model, null, null, .full_access);
+    try std.testing.expect(!created.existing);
+    try std.testing.expectEqual(.full_access, try control.taskApprovalMode(created.id));
+    try std.testing.expectEqual(.interactive, try control.taskPermissionInteraction(created.id));
+    try std.testing.expectEqual(.manual, control.defaultApprovalMode());
 }

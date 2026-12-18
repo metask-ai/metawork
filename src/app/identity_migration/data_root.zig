@@ -11,9 +11,10 @@
 //! resolves the data root as it always does.
 const std = @import("std");
 const fs = @import("metawork_fs_contract");
-const single_instance = @import("../single_instance_coordinator.zig");
+const instance_lease = @import("../instance_lease.zig");
 const record_api = @import("record.zig");
 const faults_api = @import("faults.zig");
+const settings_directory_name = @import("../settings.zig").directory_name;
 
 pub const Layout = struct {
     /// The absolute directory both roots live in:
@@ -80,7 +81,7 @@ pub const Leases = struct {
 };
 
 pub const SystemLeases = struct {
-    held: ?single_instance.DirectoryLease = null,
+    held: ?instance_lease.Lease = null,
 
     pub fn leases(self: *SystemLeases) Leases {
         return .{ .context = self, .acquire_fn = acquire, .release_fn = release };
@@ -88,13 +89,13 @@ pub const SystemLeases = struct {
 
     fn acquire(context: *anyopaque, io: std.Io, root: []const u8) anyerror!bool {
         const self: *SystemLeases = @ptrCast(@alignCast(context));
-        self.held = (try single_instance.tryLeaseDirectory(io, root)) orelse return false;
+        self.held = (try instance_lease.tryAcquire(io, root)) orelse return false;
         return true;
     }
 
     fn release(context: *anyopaque) void {
         const self: *SystemLeases = @ptrCast(@alignCast(context));
-        if (self.held) |*lease| lease.release();
+        if (self.held) |*lease| lease.deinit();
         self.held = null;
     }
 };
@@ -212,6 +213,13 @@ fn moveHeld(
         if (record.old_root == null) {
             record.old_root = canonical_legacy;
             record.paths = .pending;
+            // Every release that keeps the user settings in the Host makes
+            // this directory at launch; only here is the root still as the
+            // old release left it. A directory that cannot be examined does
+            // not hold up the move: only what the user has not decided gets
+            // filled in.
+            const kept = isDirectory(io, legacy_dir, settings_directory_name) catch false;
+            record.settings = if (kept) .not_needed else .pending;
             record.completed = false;
             try record_api.write(allocator, io, files, legacy_dir, record, faults);
         }

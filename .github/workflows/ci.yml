@@ -140,6 +140,7 @@ jobs:
       native: ${{ steps.select.outputs.native }}
       packaging: ${{ steps.select.outputs.packaging }}
       migration: ${{ steps.select.outputs.migration }}
+      updates: ${{ steps.select.outputs.updates }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -228,8 +229,7 @@ jobs:
       )
     name: Unsigned package (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
-    # Twice the 10 minutes the Windows installer measures on this image. The
-    # release job allows 45 because it also signs and notarizes.
+    # Twice the 10 minutes the Windows installer measures on this image.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -293,15 +293,25 @@ jobs:
         run: |
           npm run "$PACKAGE_SCRIPT" -- "$ARCHITECTURE" --signing none 2>&1 | tee package.log
 
+      # The archive the SDK updater installs from must pass the SDK's own
+      # signing checks before a release depends on it. A key made for this
+      # check signs it and is thrown away; no release key is ever here.
+      - name: Check the update archive against the SDK signer
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: node scripts/ci/check-update-archive.mjs "$ARCHITECTURE"
+
       - name: Verify Windows x64 installation and migration
         if: runner.os == 'Windows' && (needs.pr-check-plan.outputs.migration == 'true' || github.event.label.name == 'unsigned-package')
         shell: pwsh
         run: ./scripts/ci/windows-migration.ps1
 
-      # Transition T2 (packaging/windows/identity-retire.nsh): a release-identity
-      # installer upgrading an NSIS installation of the retired identity. It
-      # builds the other identity's installer from the image staged above, so
-      # it runs here only, not in release.yml. Remove with T2.
+      # Transition T2 (packaging/windows/identity-retire.nsh): the release
+      # installer upgrading NSIS installations of the retired identity, both
+      # one built from the image staged above and the released 0.3.7 and
+      # 0.3.8. release.yml runs it too. Remove with T2.
       - name: Verify Windows x64 retirement of the 0.3.x installation
         if: runner.os == 'Windows' && (needs.pr-check-plan.outputs.migration == 'true' || github.event.label.name == 'unsigned-package')
         shell: pwsh
@@ -319,11 +329,49 @@ jobs:
         run: |
           {
             printf '### %s\n\n' "$LEG"
-            line=$(grep -E '^built unsigned ' package.log 2>/dev/null | tail -1 || true)
-            if [[ -n "$line" ]]; then
-              printf -- '- %s\n' "${line#built }"
+            lines=$(grep -E '^built unsigned ' package.log 2>/dev/null || true)
+            if [[ -n "$lines" ]]; then
+              while IFS= read -r line; do printf -- '- %s\n' "${line#built }"; done <<< "$lines"
             else
               printf -- '- No packaging result was produced; the run did not reach the end.\n'
             fi
             printf -- '- Unsigned and unnotarized: a verification artifact, never a release artifact.\n'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Two acceptance builds (*-updatetest) trusting a key made for this run:
+  # the older one installed, then updated to the newer one from a loopback
+  # feed, through the failures a feed or network can hand it (scripts/ci/
+  # windows-update-acceptance.ps1). Only for changes on that path, since it
+  # packages twice.
+  update-acceptance:
+    needs: pr-check-plan
+    if: >-
+      !cancelled() && (
+        (github.event.action == 'labeled' && github.event.label.name == 'unsigned-package') ||
+        (needs.pr-check-plan.result == 'success' && needs.pr-check-plan.outputs.updates == 'true')
+      )
+    name: Update acceptance (Windows x64)
+    runs-on: windows-2022
+    # Two packaging runs of up to 10 minutes each, then the scenarios.
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *setup-node
+      - *setup-zig
+      - *cache-zig-packages
+      - *prepare-zig-cache
+      - *cache-node-modules
+      - *npm-ci
+
+      - name: Install the pinned NSIS compiler
+        shell: pwsh
+        run: ./scripts/ci/install-nsis.ps1
+
+      - name: Build two acceptance packages and their test feeds
+        shell: bash
+        run: |
+          node scripts/ci/prepare-update-acceptance.mjs "$RUNNER_TEMP/update-acceptance" 18765 2>&1 | tee prepare.log
+
+      - name: Update an installed acceptance build from a loopback feed
+        shell: pwsh
+        run: ./scripts/ci/windows-update-acceptance.ps1 -Work (Join-Path $env:RUNNER_TEMP 'update-acceptance')

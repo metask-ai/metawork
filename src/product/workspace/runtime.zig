@@ -73,6 +73,21 @@ pub const Facts = struct {
     project_entry: bool = false,
     /// The user pinned this project. Only a project entry can hold it.
     project_pinned: bool = false,
+
+    /// A Workspace whose directory the user manages here: a manual one
+    /// they can see, not being removed and not waiting for authorization.
+    /// Managing its Skills, serving its Skill catalog and opening its
+    /// directory ask this; each checks the epoch it was asked for in its
+    /// own order.
+    pub fn directoryManageable(fact: Facts) bool {
+        return fact.kind == .manual and fact.visible and fact.authorization == .available;
+    }
+
+    /// A Workspace a Task can be filed under: a manual one the user can
+    /// see that is a project entry.
+    pub fn projectAvailable(fact: Facts) bool {
+        return fact.kind == .manual and fact.visible and fact.project_entry;
+    }
 };
 
 pub const Binding = struct {
@@ -309,6 +324,18 @@ pub const Runtime = struct {
     automatic_root_store: ?root_configuration.Persistence,
     next_id: u64 = 1,
     next_recent_order: u64 = 1,
+    /// Why the Automatic Workspace root became unavailable without anyone
+    /// asking, for Product Control to record once.
+    root_failure: ?RootFailure = null,
+
+    /// Opening the root at start, or checking it against the restored
+    /// Workspaces, and the error that stopped it.
+    pub const RootFailure = struct { stage: enum { open, validate }, err: anyerror };
+
+    pub fn takeRootFailure(self: *Runtime) ?RootFailure {
+        defer self.root_failure = null;
+        return self.root_failure;
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -387,12 +414,16 @@ pub const Runtime = struct {
     fn openInitialAutomaticRoot(self: *Runtime) void {
         const settings = &self.automatic_root_configuration;
         const path = settings.effectiveRoot(self.automatic_root_system_path) orelse {
-            if (settings.configuration != null and (settings.health == .ready or settings.health == .write_failed))
+            if (settings.configuration != null and (settings.health == .ready or settings.health == .write_failed)) {
                 settings.health = .path_unavailable;
+                self.root_failure = .{ .stage = .open, .err = error.NoAutomaticRootPath };
+            }
             return;
         };
-        var root = self.openAutomaticRoot(path, settings.configuration.?.mode) catch {
+        var cause: ?anyerror = null;
+        var root = self.openAutomaticRoot(path, settings.configuration.?.mode, &cause) catch |err| {
             settings.health = .path_unavailable;
+            self.root_failure = .{ .stage = .open, .err = cause orelse err };
             return;
         };
         defer root.deinit();
@@ -401,14 +432,16 @@ pub const Runtime = struct {
 
     pub fn validateRestoredAutomaticRoot(self: *Runtime) void {
         const path = self.automaticRootPath() orelse return;
-        self.validateAutomaticRootCandidate(path) catch self.markAutomaticRootUnavailable();
+        self.validateAutomaticRootCandidate(path) catch |err| {
+            self.root_failure = .{ .stage = .validate, .err = err };
+            self.markAutomaticRootUnavailable();
+        };
     }
 
-    fn openAutomaticRoot(self: *const Runtime, path: []const u8, mode: root_configuration.Mode) Error!AutomaticRoot {
-        var root = switch (mode) {
-            .system_default => AutomaticRoot.open(self.io, self.allocator, path),
-            .custom => AutomaticRoot.openExisting(self.io, self.allocator, path),
-        } catch return error.WorkspaceUnavailable;
+    /// `cause` receives the system's error behind an unavailable root, for a
+    /// caller that records it.
+    fn openAutomaticRoot(self: *const Runtime, path: []const u8, mode: root_configuration.Mode, cause: ?*?anyerror) Error!AutomaticRoot {
+        var root = AutomaticRoot.openWithCause(self.io, self.allocator, path, mode == .system_default, cause) catch return error.WorkspaceUnavailable;
         errdefer root.deinit();
         if (mode == .custom and !automatic_root.pathEqual(path, root.canonicalPath()))
             return error.InvalidWorkspace;
@@ -458,7 +491,7 @@ pub const Runtime = struct {
             .retry => {
                 if (settings.health != .path_unavailable) return error.WorkspaceUnavailable;
                 const path = settings.committedRoot(self.automatic_root_system_path) orelse return error.WorkspaceUnavailable;
-                var root = try self.openAutomaticRoot(path, settings.configuration.?.mode);
+                var root = try self.openAutomaticRoot(path, settings.configuration.?.mode, null);
                 defer root.deinit();
                 try self.validateAutomaticRootCandidate(root.canonicalPath());
                 self.replaceAutomaticRoot(&root);
@@ -470,7 +503,7 @@ pub const Runtime = struct {
 
     fn commitAutomaticRoot(self: *Runtime, configuration: *const root_configuration.Configuration, path: []const u8) Error!void {
         const store = self.automatic_root_store orelse return error.AutomaticWorkspaceRootPersistenceUnavailable;
-        var root = try self.openAutomaticRoot(path, configuration.mode);
+        var root = try self.openAutomaticRoot(path, configuration.mode, null);
         defer root.deinit();
         try self.validateAutomaticRootCandidate(root.canonicalPath());
         var encoded_storage: [root_configuration.max_store_bytes]u8 = undefined;
@@ -590,6 +623,24 @@ pub const Runtime = struct {
 
     pub fn slotCount(self: *const Runtime) usize {
         return self.records.len;
+    }
+
+    /// Whether a Workspace of this id is one a Task can be filed under.
+    pub fn projectAvailable(self: *const Runtime, id: u64) bool {
+        const fact = self.facts(id) orelse return false;
+        return fact.projectAvailable();
+    }
+
+    /// The Workspace in this slot while its removal waits on its Tasks:
+    /// the ones `applyRemovalState` takes.
+    pub fn removingAt(self: *const Runtime, index: usize) ?u64 {
+        if (index >= self.records.len) return null;
+        const record = &(self.records[index] orelse return null);
+        return if (removalPending(record)) record.id else null;
+    }
+
+    fn removalPending(record: *const Record) bool {
+        return record.visible and record.authorization == .removing;
     }
 
     pub fn count(self: *const Runtime, kind: Kind) usize {
@@ -1068,7 +1119,7 @@ pub const Runtime = struct {
     pub fn applyRemovalState(self: *Runtime, id: u64, state: RemovalState) bool {
         const index = self.findIndex(id) orelse return false;
         const record = &self.records[index].?;
-        if (!record.visible or record.authorization != .removing) return false;
+        if (!removalPending(record)) return false;
         switch (state) {
             .pending => return false,
             .close_failed => {

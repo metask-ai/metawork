@@ -15,12 +15,6 @@ pub const window_chrome_control = "metawork.host.windowChrome.control";
 pub const window_chrome_disconnect = "metawork.host.windowChrome.disconnect";
 pub const open_external_link = "metawork.host.links.openExternal";
 pub const register_notification_text = "metawork.host.notifications.registerText";
-pub const updates_check = "metawork.updates.check";
-pub const updates_open_download = "metawork.updates.openDownload";
-pub const updates_open_website = "metawork.updates.openWebsite";
-pub const updates_prepare_install = "metawork.updates.prepareInstall";
-pub const updates_cancel_install = "metawork.updates.cancelInstall";
-pub const updates_restart_to_install = "metawork.updates.restartToInstall";
 pub const inbox_retry = "metawork.inbox.retry";
 pub const inbox_load_earlier = "metawork.inbox.loadEarlier";
 pub const inbox_mark_read = "metawork.inbox.markRead";
@@ -67,6 +61,7 @@ pub const retry_skill = "metawork.skills.retry";
 pub const export_skill = "metawork.skills.export";
 pub const skill_detail = "metawork.skills.detail";
 pub const mcp_cancel_installation = "metawork.mcp.cancelInstallation";
+pub const office_answer_request = "metawork.office.answerRequest";
 pub const mcp_create_stdio_server = "metawork.mcp.createStdioServer";
 pub const mcp_create_http_server = "metawork.mcp.createHttpServer";
 pub const mcp_probe_http_draft = "metawork.mcp.probeHttpDraft";
@@ -171,12 +166,6 @@ pub const product = [_][]const u8{
     window_chrome_disconnect,
     open_external_link,
     register_notification_text,
-    updates_check,
-    updates_open_download,
-    updates_open_website,
-    updates_prepare_install,
-    updates_cancel_install,
-    updates_restart_to_install,
     inbox_retry,
     inbox_load_earlier,
     inbox_mark_read,
@@ -226,6 +215,7 @@ pub const product = [_][]const u8{
     mcp_probe_http_draft,
     mcp_verify_add_http_draft,
     mcp_cancel_installation,
+    office_answer_request,
     mcp_update_stdio_connection,
     mcp_update_http_connection,
     mcp_rename_server,

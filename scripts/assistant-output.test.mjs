@@ -75,6 +75,131 @@ test("a denied operation keeps its output slot before later commentary and tools
   );
 });
 
+test("a handled step reads under the process group whose range holds its order", () => {
+  const segments = [
+    { firstOrder: "1", lastOrder: "1", afterOutputCount: 0, firstTool: null },
+    {
+      firstOrder: "3",
+      lastOrder: "5",
+      afterOutputCount: 0,
+      firstTool: { kind: "bash" },
+    },
+    {
+      firstOrder: "8",
+      lastOrder: "10",
+      afterOutputCount: 1,
+      firstTool: { kind: "write" },
+    },
+  ];
+  const handled = ["2", "4", "6", "12"].map((order) => ({
+    requestId: `request-${order}`,
+    order,
+  }));
+  const flow = deriveRunReadingFlow(
+    "7",
+    output({ commentary: ["Before", "Between"] }),
+    [],
+    [],
+    [],
+    [],
+    segments,
+    [],
+    null,
+    handled,
+  );
+  const groups = flow.filter((entry) => entry.kind === "group");
+  assert.deepEqual(
+    groups.map((group) => group.handled.map((item) => item.order)),
+    // In its group's range; before its group's first tool; between groups,
+    // under the next; after every group, under the last.
+    [
+      ["2", "4"],
+      ["6", "12"],
+    ],
+  );
+  assert.equal(
+    flow.some((entry) => entry.kind === "permission-handled"),
+    false,
+  );
+  // A Run whose process shows no group still shows them, on one line.
+  const loose = deriveRunReadingFlow(
+    "7",
+    output({ commentary: ["Only text"] }),
+    [],
+    [],
+    [],
+    [],
+    [segments[0]],
+    [],
+    null,
+    handled,
+  );
+  assert.deepEqual(
+    loose
+      .filter((entry) => entry.kind === "permission-handled")
+      .map((entry) => entry.handled.length),
+    [4],
+  );
+});
+
+test("the reading plan shows what review and MetaWork's rules decided, and leaves a person's own allow out", () => {
+  const record = (index, fields) => ({
+    requestId: `request-${index}`,
+    runId: "7",
+    order: String(index),
+    kind: "permission",
+    answeredBy: "user",
+    review: null,
+    reviewReason: null,
+    agentRequestId: `agent-${index}`,
+    permission: { toolName: "Bash" },
+    detail: "{}",
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...fields,
+  });
+  const reviewed = (outcome) => ({
+    outcome,
+    cause: null,
+    reason: null,
+    durationMs: "1000",
+    usage: null,
+  });
+  const plan = deriveTaskReadingPlan({
+    runs: [projectedRun("7", { output: output() })],
+    uiHistory: [
+      record(1, { state: "denied", answeredBy: "reviewer" }),
+      record(2, { state: "denied", answeredBy: "policy" }),
+      record(3, { state: "denied_session", answeredBy: "user" }),
+      record(4, { state: "allowed_once", answeredBy: "reviewer" }),
+      record(5, { state: "allowed_once", answeredBy: "policy" }),
+      record(6, {
+        state: "allowed_once",
+        review: reviewed("needs_user"),
+      }),
+      record(7, { state: "allowed_once", review: reviewed("superseded") }),
+      // A person's own answers: never reviewed, or no review at all.
+      record(8, { state: "allowed_once", review: reviewed("not_started") }),
+      record(9, { state: "allowed_always" }),
+      record(10, { state: "cancelled", answeredBy: null }),
+    ],
+    inputSubmissions: [],
+  });
+  assert.deepEqual(
+    plan.runs[0].denials.map((denial) => [denial.order, denial.answeredBy]),
+    [
+      ["1", "reviewer"],
+      ["2", "policy"],
+      ["3", "user"],
+    ],
+  );
+  assert.deepEqual(
+    plan.runs[0].handled.map((item) => item.order),
+    ["4", "5", "6", "7"],
+  );
+});
+
 test("discarded tails and decreasing anchors cannot reverse user submissions", () => {
   const inputs = [input("1", 1), input("2", 0), input("3", 257)];
   assert.deepEqual(readingOrder(output(), inputs), [
@@ -243,13 +368,15 @@ function positionedInput(id, anchor, order) {
   };
   return value;
 }
+// An image output of the Run, placed where the reply had reached.
 function image(id, anchor, order) {
   return {
     id,
-    title: "",
     displayPath: `${id}.png`,
-    generatedImage: true,
-    presentationAnchor: { afterOutputCount: anchor, presentationOrder: order },
+    kind: "image",
+    anchor: { afterOutputCount: anchor, presentationOrder: order },
+    sizeBytes: "1",
+    redacted: false,
   };
 }
 function flowLabels(flow) {
@@ -257,9 +384,9 @@ function flowLabels(flow) {
     entry.kind === "assistant"
       ? entry.parts.map((part) => part.ordinal)
       : entry.kind === "image"
-        ? `image:${entry.reference.id}`
+        ? `image:${entry.output.id}`
         : entry.kind === "video"
-          ? `video:${entry.reference.id}`
+          ? `video:${entry.output.id}`
           : entry.kind === "input"
             ? `user:${entry.input.id}`
             : entry.kind,
@@ -279,7 +406,7 @@ function projectedRun(id, overrides = {}) {
     output: output({ response: "done", responseKind: "final" }),
     ...overrides,
   });
-  if (overrides.media) view.fileReferences.media = overrides.media;
+  if (overrides.media) view.outputs = overrides.media;
   return view;
 }
 
@@ -321,10 +448,11 @@ test("generated media follows its assistant text in streaming and terminal Runs"
   const picture = image("picture", 0, "1");
   const video = {
     id: "clip",
-    title: "",
     displayPath: "clip.mp4",
-    generatedVideo: true,
-    presentationAnchor: { afterOutputCount: 0, presentationOrder: "2" },
+    kind: "video",
+    anchor: { afterOutputCount: 0, presentationOrder: "2" },
+    sizeBytes: "1",
+    redacted: false,
   };
   const previews = [video, picture];
   const commentary = ["Generating"];
@@ -432,7 +560,7 @@ test("terminal supplements precede trailing messages and missing anchor pages ca
 test("legacy images follow Run text and precede details and old or new continuation messages", () => {
   const pictures = ["old-a", "old-b"].map((id) => ({
     ...image(id, 0, "1"),
-    presentationAnchor: null,
+    anchor: null,
   }));
   for (const presentationOrder of [null, "1"]) {
     const previous = projectedRun("7", {
@@ -589,7 +717,7 @@ test("legacy image-only Runs place the image and details before trailing input",
       projectedRun("7", {
         output: output(),
         additionalInputs: [input("1", 0)],
-        media: [{ ...image("old", 0, "1"), presentationAnchor: null }],
+        media: [{ ...image("old", 0, "1"), anchor: null }],
       }),
     ],
   });

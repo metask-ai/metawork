@@ -8,6 +8,10 @@ pub const TimeZone = calendar.Zone;
 pub const CalendarFrequency = calendar.Frequency;
 pub const calendarDayMask = calendar.dayMask;
 pub const localMinute = calendar.localMinute;
+pub const LocalParts = calendar.LocalParts;
+pub const localInstant = calendar.localInstant;
+pub const localParts = calendar.localParts;
+pub const daysInMonth = calendar.daysInMonth;
 
 pub const minimum_interval_seconds: u64 = 60;
 pub const max_occurrence_history: usize = 16;
@@ -21,6 +25,8 @@ pub const Error = std.mem.Allocator.Error || error{
     ScheduledOccurrenceCapacity,
     InvalidSchedule,
     InvalidScheduledTaskRestore,
+    InvalidTaskTitle,
+    InvalidScheduledTaskInput,
     ProjectionCapacity,
 };
 
@@ -373,12 +379,18 @@ pub const RestoredItem = struct {
 pub const Limits = struct {
     max_items: usize,
     max_projection_bytes: usize,
+    /// A definition's title and instruction, as `Definition` normalizes
+    /// them. Product Control sets both from its own limits.
+    max_title_bytes: usize = std.math.maxInt(usize),
+    max_input_bytes: usize = std.math.maxInt(usize),
 };
 
 pub const Store = struct {
     allocator: std.mem.Allocator,
     items: []?Item,
     max_projection_bytes: usize,
+    max_title_bytes: usize,
+    max_input_bytes: usize,
     projection_bytes: usize = 0,
     next_id: u64 = 1,
 
@@ -394,6 +406,8 @@ pub const Store = struct {
             .allocator = allocator,
             .items = items,
             .max_projection_bytes = limits.max_projection_bytes,
+            .max_title_bytes = limits.max_title_bytes,
+            .max_input_bytes = limits.max_input_bytes,
         };
     }
 
@@ -414,6 +428,8 @@ pub const Store = struct {
         var result = try Store.init(allocator, .{
             .max_items = self.items.len,
             .max_projection_bytes = self.max_projection_bytes,
+            .max_title_bytes = self.max_title_bytes,
+            .max_input_bytes = self.max_input_bytes,
         });
         errdefer result.deinit();
         for (self.items) |entry| {
@@ -456,7 +472,7 @@ pub const Store = struct {
             restored.occurrences.len > max_occurrence_history or
             self.find(restored.id) != null)
             return error.InvalidScheduledTaskRestore;
-        if (!validDefinition(restored.definition))
+        if (!validDefinition(restored.definition) or !self.keeps(restored.definition))
             return error.InvalidScheduledTaskRestore;
         try restored.definition.recurrence.validate();
         if (!validRestoredState(restored))
@@ -521,6 +537,25 @@ pub const Store = struct {
         }
     }
 
+    /// Whether a restored definition is one the Store's rule admits: its
+    /// title and instruction pass `normalized` within this store's limits.
+    /// White space around them is left as it was written.
+    fn keeps(self: *const Store, definition: Definition) bool {
+        _ = Definition.normalizedTitle(definition.title, self.max_title_bytes) catch return false;
+        _ = Definition.normalizedInstruction(definition.input, self.max_input_bytes) catch return false;
+        return true;
+    }
+
+    /// A definition as this store keeps it: the title and the instruction
+    /// normalized within its limits, the recurrence valid.
+    fn normalized(self: *const Store, input: Definition) Error!Definition {
+        var definition = input;
+        definition.title = try Definition.normalizedTitle(input.title, self.max_title_bytes);
+        definition.input = try Definition.normalizedInstruction(input.input, self.max_input_bytes);
+        try definition.recurrence.validate();
+        return definition;
+    }
+
     pub fn restoreNextId(self: *Store, next_id: u64) Error!void {
         if (next_id == 0 or next_id < self.next_id)
             return error.InvalidScheduledTaskRestore;
@@ -529,12 +564,13 @@ pub const Store = struct {
 
     pub fn create(
         self: *Store,
-        definition: Definition,
+        input: Definition,
         now_unix_seconds: u64,
     ) Error!u64 {
         const slot = self.emptySlot() orelse return error.ScheduledTaskCapacity;
         if (self.next_id == 0 or self.next_id == std.math.maxInt(u64))
             return error.ScheduledTaskIdentityExhausted;
+        const definition = try self.normalized(input);
         if (!validDefinition(definition)) return error.InvalidSchedule;
         const next_run = (try definition.recurrence.firstAtOrAfter(
             now_unix_seconds,
@@ -560,7 +596,7 @@ pub const Store = struct {
         self: *Store,
         id: u64,
         expected_epoch: u64,
-        definition: Definition,
+        input: Definition,
         now_unix_seconds: u64,
     ) Error!void {
         const slot = self.findIndex(id) orelse return error.UnknownScheduledTask;
@@ -569,6 +605,7 @@ pub const Store = struct {
             return error.ScheduledTaskEpochMismatch;
         if (current.epoch == std.math.maxInt(u64))
             return error.ScheduledTaskIdentityExhausted;
+        const definition = try self.normalized(input);
         if (!validDefinition(definition)) return error.InvalidSchedule;
         const preserve_paused = current.health == .paused;
         const next_run = try nextUnconsumedAtOrAfter(current, definition.recurrence, now_unix_seconds);
@@ -1177,6 +1214,30 @@ test "daily calendar recurrence skips DST gaps and selects the first fold instan
     try std.testing.expectEqual(@as(?u64, 1_793_511_000), try autumn.lastAtOrBefore(1_793_514_600));
     // During the second 01:10, today's first 01:30 is already in the past.
     try std.testing.expectEqual(@as(?u64, 1_793_511_000), try autumn.lastAtOrBefore(1_793_513_400));
+}
+
+test "a local date and time resolves in its zone, skipping gaps and taking the earlier fold" {
+    try std.testing.expectEqual(@as(?u64, 1_797_469_200), localInstant(.@"Asia/Shanghai", 2026, 12, 17, 9 * 60));
+    try std.testing.expectEqual(@as(?u64, 1_772_868_600), localInstant(.@"America/New_York", 2026, 3, 7, 150));
+    // 02:30 does not exist on the day the clock springs forward.
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"America/New_York", 2026, 3, 8, 150));
+    try std.testing.expectEqual(@as(?u64, 1_773_037_800), localInstant(.@"America/New_York", 2026, 3, 9, 150));
+    try std.testing.expectEqual(@as(?u64, 1_793_511_000), localInstant(.@"America/New_York", 2026, 11, 1, 90));
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"Asia/Shanghai", 2027, 2, 29, 0));
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"Asia/Shanghai", 2026, 13, 1, 0));
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"Asia/Shanghai", 2026, 1, 1, 1440));
+    try std.testing.expectEqual(@as(?u64, null), localInstant(.@"Asia/Shanghai", 1969, 12, 31, 0));
+    try std.testing.expect(localInstant(.@"Asia/Shanghai", 2028, 2, 29, 0) != null);
+    try std.testing.expectEqual(@as(u8, 29), daysInMonth(2000, 2));
+    try std.testing.expectEqual(@as(u8, 28), daysInMonth(1900, 2));
+
+    try std.testing.expectEqual(LocalParts{ .year = 2026, .month = 12, .day = 17, .minute = 540, .offset_seconds = 8 * 3600 }, localParts(.@"Asia/Shanghai", 1_797_469_200));
+    try std.testing.expectEqual(LocalParts{ .year = 2026, .month = 11, .day = 1, .minute = 90, .offset_seconds = -4 * 3600 }, localParts(.@"America/New_York", 1_793_511_000));
+    try std.testing.expectEqual(LocalParts{ .year = 2026, .month = 11, .day = 1, .minute = 90, .offset_seconds = -5 * 3600 }, localParts(.@"America/New_York", 1_793_511_000 + 3600));
+    for ([_]u64{ 34_560_000, 951_782_400, 1_797_469_200, 4_107_542_400 }) |instant| {
+        const parts = localParts(.@"Europe/London", instant);
+        try std.testing.expectEqual(@as(?u64, instant - instant % 60), localInstant(.@"Europe/London", parts.year, parts.month, parts.day, parts.minute));
+    }
 }
 
 test "calendar rules survive date-line gaps and use future POSIX transitions" {

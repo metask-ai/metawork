@@ -26,11 +26,10 @@
 //   5. a child that stops answering is given up within the liveness
 //      deadline, the window answers meanwhile, and the next message is
 //      served by a new child;
-//   6. a Run asks to install an MCP server with the `InstallMcpServer`
-//      tool: the tool runs in the child, and the window takes the request
-//      and asks for the user's confirmation in a native dialog. Native
-//      dialogs are answered by a person, never synthetically, so the
-//      installation is then cancelled through the Bridge and must end;
+//   6. a Run adds an MCP server with the `ManageMcp` tool: the tool runs in
+//      the child, the window takes the request and installs the server,
+//      whose process belongs to the window; a later Run removes it, its
+//      card offers nothing to remember, and the process exits;
 //   7. a normal quit leaves no child behind, and no MCP server;
 // and on a baseline build:
 //   8. no child ever exists, and a Task completes as before.
@@ -537,10 +536,10 @@ async function verifyMcp({
   };
 }
 
-/// A Run asks the Host to install a stdio MCP server. The tool call runs in
-/// the execution process; the installation and its confirmation belong to
-/// the window. The confirmation is a native dialog, which only a person
-/// answers, so the installation is cancelled once it waits on it.
+/// A Run adds a stdio MCP server with ManageMcp, and a later Run removes it.
+/// Each tool call runs in the execution process; the Host's card, the saved
+/// server and its process belong to the window. Every card is answered
+/// through the Bridge; a remove offers nothing to remember.
 async function verifyMcpInstall({
   invoke,
   snapshot,
@@ -575,147 +574,155 @@ async function verifyMcpInstall({
   const taskId = created.taskId;
   await invoke("metawork.tasks.rename", {
     taskId,
-    title: "Execution link MCP installation",
+    title: "Execution link ManageMcp",
   });
-  const seen = {};
-  provider.enqueue(
-    (payload) => {
-      seen.offered = payload.tools.some(
-        (tool) => tool.name === "InstallMcpServer",
-      );
-      assert.equal(seen.offered, true, "InstallMcpServer is offered");
-      return toolSse("install", "install-call", "InstallMcpServer", {
-        sourceUrl: "https://mcp.example.test/execution-link-fixture",
-        connection: {
-          displayName,
-          transport: "stdio",
-          command: process.execPath,
-          arguments: [
-            path.join(repositoryRoot, "tests/fixtures/mcp_server.mjs"),
-            "--transport",
-            "stdio",
-            "--protocol",
-            "2026-07-28",
-            "--ttl-ms",
-            "60000",
-            "--trace",
-            tracePath,
-          ],
-          authMode: "none",
-        },
-      });
-    },
-    (payload) => {
-      const results = payload.messages
-        .at(-1)
-        .content.filter((part) => part.type === "tool_result");
-      assert.equal(results.length, 1);
-      seen.toolResult = results[0];
-      return textSse("install-done", "MCP server installed");
-    },
-  );
-  const sent = await invoke("metawork.tasks.sendInput", {
-    taskId,
-    operationId: "link-mcp-install",
-    input: { kind: "text", text: "Install the fixture MCP server" },
-  });
-  assert.equal(sent.outcome, "accepted", JSON.stringify(sent));
   const steps = [];
-  let lastSeen = null;
-  // The installation the tool submitted, as the window reports it.
-  const followInstallation = async () => {
-    const scoped = await snapshot({ mcpOnly: true });
-    const operation = scoped.mcpInstallation?.operations.find(
-      (item) => item.taskId === taskId,
+  // One Run that makes one ManageMcp call and answers each card.
+  const runCall = async (operationId, text, call) => {
+    const seen = {};
+    provider.enqueue(
+      (payload) => {
+        seen.offered = payload.tools.some((tool) => tool.name === "ManageMcp");
+        assert.equal(seen.offered, true, "ManageMcp is offered");
+        return toolSse(operationId, `${operationId}-call`, "ManageMcp", call);
+      },
+      (payload) => {
+        const results = payload.messages
+          .at(-1)
+          .content.filter((part) => part.type === "tool_result");
+        assert.equal(results.length, 1);
+        seen.toolResult = results[0];
+        return textSse(`${operationId}-done`, "ManageMcp request submitted");
+      },
     );
-    lastSeen = {
-      installation: scoped.mcpInstallation,
-      servers: scoped.mcp.servers.map((item) => ({
-        displayName: item.displayName,
-        runtimeStatus: item.runtimeStatus,
-      })),
-    };
-    if (operation && steps.at(-1)?.phase !== operation.phase)
-      steps.push({ phase: operation.phase, failure: operation.failure });
-    return operation;
-  };
-  const finished = await poll(
-    async () => {
-      const current = (await snapshot()).tasks.find(
-        (task) => task.id === taskId,
-      );
-      const run = current?.runs.at(-1);
-      if (run?.terminal && !current.activeOperation) return run;
-      if (current?.pendingUi?.kind === "permission") {
-        const answer = await invoke("metawork.tasks.respondUi", {
-          taskId,
-          runId: current.pendingUi.runId,
-          requestId: current.pendingUi.requestId,
-          kind: "permission",
-          permission: "allow_once",
-        });
-        steps.push({ permission: answer.answered });
+    const sent = await invoke("metawork.tasks.sendInput", {
+      taskId,
+      operationId,
+      input: { kind: "text", text },
+    });
+    assert.equal(sent.outcome, "accepted", JSON.stringify(sent));
+    const finished = await poll(
+      async () => {
+        const current = (await snapshot()).tasks.find(
+          (task) => task.id === taskId,
+        );
+        const run = current?.runs.at(-1);
+        if (run?.terminal && !current.activeOperation) return run;
+        if (current?.pendingUi?.kind === "permission") {
+          steps.push({
+            operationId,
+            card: current.pendingUi.availableChoices ?? null,
+          });
+          const answer = await invoke("metawork.tasks.respondUi", {
+            taskId,
+            runId: current.pendingUi.runId,
+            requestId: current.pendingUi.requestId,
+            kind: "permission",
+            permission: "allow_once",
+          });
+          steps.push({ permission: answer.answered });
+        }
         return null;
-      }
-      await followInstallation();
-      return null;
-    },
-    runTimeoutMs,
-    "the installing Run reached its terminal",
-  );
-  assert.equal(
-    finished.terminal.outcome,
-    "completed",
-    JSON.stringify({ terminal: finished.terminal, steps }),
-  );
-  assert.equal(
-    seen.toolResult.is_error ?? false,
-    false,
-    JSON.stringify(seen.toolResult),
-  );
-  const diagnose = (error) => {
+      },
+      runTimeoutMs,
+      `the ${operationId} Run reached its terminal`,
+    );
+    assert.equal(
+      finished.terminal.outcome,
+      "completed",
+      JSON.stringify({ terminal: finished.terminal, steps }),
+    );
+    assert.equal(
+      seen.toolResult.is_error ?? false,
+      false,
+      JSON.stringify(seen.toolResult),
+    );
+    return seen.toolResult;
+  };
+  const diagnose = async (error) => {
     throw new Error(
-      `${error.message}: ${JSON.stringify({ steps, lastSeen, toolResult: seen.toolResult })}`,
+      `${error.message}: ${JSON.stringify({ steps, view: await mcpView() })}`,
     );
   };
-  // The window took the request from the child and asks the user.
-  const waiting = await poll(
-    async () => {
-      const operation = await followInstallation();
-      return operation?.phase === "needs_authorization" ? operation : null;
-    },
-    runTimeoutMs,
-    "the installation waits on the user's confirmation",
-  ).catch(diagnose);
-  assert.equal(waiting.canCancel, true, JSON.stringify(waiting));
-  const cancelled = await invoke("metawork.mcp.cancelInstallation", {
-    serverId: waiting.serverId,
-    installationRevision: waiting.revision,
+
+  const added = await runCall("link-mcp-add", "Add the fixture MCP server", {
+    action: "add",
+    name: displayName,
+    command: process.execPath,
+    args: [
+      path.join(repositoryRoot, "tests/fixtures/mcp_server.mjs"),
+      "--transport",
+      "stdio",
+      "--protocol",
+      "2026-07-28",
+      "--ttl-ms",
+      "60000",
+      "--trace",
+      tracePath,
+    ],
   });
-  steps.push({ cancel: cancelled.outcome });
-  const ended = await poll(
+  // The window took the request from the child and installs the server.
+  const ready = await poll(
     async () => {
-      const operation = await followInstallation();
-      if (operation === undefined) return { phase: "removed" };
-      return ["cancelled", "failed"].includes(operation.phase)
-        ? operation
-        : null;
+      const scoped = await snapshot({ mcpOnly: true });
+      const operation = scoped.mcpInstallation?.operations.find(
+        (item) => item.taskId === taskId,
+      );
+      if (operation && steps.at(-1)?.phase !== operation.phase)
+        steps.push({ phase: operation.phase, failure: operation.failure });
+      return operation?.phase === "ready" ? operation : null;
     },
     runTimeoutMs,
-    "the cancelled installation ended",
+    "the added server is ready",
   ).catch(diagnose);
-  assert.notEqual(ended.phase, "failed", JSON.stringify({ ended, steps }));
-  // Nothing was started for a server that was never confirmed.
-  const servers = await processesMentioning(marker);
-  assert.deepEqual(servers, [], JSON.stringify(servers));
+  assert.equal(ready.command, process.execPath, JSON.stringify(ready));
+  // Its process is the window's, started by the window's transport.
+  const servers = await poll(
+    async () => {
+      const found = await processesMentioning(marker);
+      return found.length === 1 ? found : null;
+    },
+    runTimeoutMs,
+    "the added server's process runs",
+  ).catch(diagnose);
+  assert.equal(servers[0].parentPid, appPid, JSON.stringify(servers));
+
+  const removed = await runCall(
+    "link-mcp-remove",
+    "Remove the fixture MCP server",
+    { action: "remove", name: displayName },
+  );
+  // A remove's card offers nothing to remember.
+  const removeCard = steps.find(
+    (step) => step.operationId === "link-mcp-remove" && step.card !== undefined,
+  );
+  assert.ok(removeCard, JSON.stringify(steps));
+  if (removeCard.card !== null)
+    assert.equal(removeCard.card.includes("allow_session"), false);
+  await poll(
+    async () =>
+      (await mcpView()).servers.some(
+        (server) => server.displayName === displayName,
+      )
+        ? null
+        : true,
+    runTimeoutMs,
+    "the removed server left the MCP settings",
+  ).catch(diagnose);
+  await poll(
+    async () =>
+      (await processesMentioning(marker)).length === 0 ? true : null,
+    runTimeoutMs,
+    "the removed server's process exited",
+  ).catch(diagnose);
   const facts = {
     taskId,
     steps,
-    toolResult: seen.toolResult.content,
-    serverId: waiting.serverId,
-    ended: ended.phase,
+    added: added.content,
+    removed: removed.content,
+    serverPids: servers.map((server) => server.pid),
   };
-  record("mcp installation asked for by a Run", facts);
+  record("mcp server added and removed by Runs", facts);
   return { ...facts, serverPids: [] };
 }
 

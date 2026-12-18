@@ -1,13 +1,12 @@
 import { sameSnapshotValue } from "../../stores/snapshot-value.ts";
 import type {
   AdditionalInputView,
-  DeliveredOutputView,
+  OutputView,
   RunOutput,
   RunFileChanges,
   RunProcess,
   UiRecord,
   WaitingInputView,
-  FileReferenceView,
   TaskView,
   RunView,
 } from "../../contracts/contracts.ts";
@@ -44,22 +43,62 @@ export type ReadingSubmission = WaitingInputView & {
 };
 
 export type ProcessSegment = RunProcess["segments"][number];
-type DeniedOperation = Pick<
+/**
+ * A step that did not run, as its record says: denied by the user, the
+ * reviewer or MetaWork's rules, or left unanswered. Each reads on its own
+ * line, where the Host split the Run's process for it.
+ */
+export type DeniedOperation = Pick<
   UiRecord,
-  "runId" | "requestId" | "order" | "afterOutputCount"
+  | "runId"
+  | "requestId"
+  | "order"
+  | "afterOutputCount"
+  | "answeredBy"
+  | "review"
+  | "reviewReason"
+  | "policyBasis"
 > & {
   toolName: string | null;
-  /** Nobody answered a scheduled run's request in time; else the user denied it. */
+  /** Nobody answered a scheduled run's request in time; else it was denied. */
   unanswered: boolean;
 };
+/**
+ * A step that ran after someone other than a person alone allowed it: the
+ * reviewer, MetaWork's rules, or a person once the review handed it over.
+ * These read together under the process group they belong to.
+ */
+export type HandledOperation = Pick<
+  UiRecord,
+  | "requestId"
+  | "order"
+  | "state"
+  | "answeredBy"
+  | "review"
+  | "reviewReason"
+  | "policyBasis"
+  | "detail"
+  | "detailTruncated"
+  | "redacted"
+> & { toolName: string | null };
 
 export type RunReadingEntry =
-  | { kind: "group"; identity: string; segment: ProcessSegment }
+  | {
+      kind: "group";
+      identity: string;
+      segment: ProcessSegment;
+      handled: readonly HandledOperation[];
+    }
   | {
       kind: "permission-denied";
       identity: string;
-      toolName: string | null;
-      unanswered: boolean;
+      denial: DeniedOperation;
+    }
+  /** Handled steps of a Run that shows no process group to hold them. */
+  | {
+      kind: "permission-handled";
+      identity: string;
+      handled: readonly HandledOperation[];
     }
   | { kind: "pending"; identity: string }
   | {
@@ -70,9 +109,9 @@ export type RunReadingEntry =
     }
   | { kind: "input"; identity: string; input: AdditionalInputView }
   | { kind: "submission"; identity: string; input: ReadingSubmission }
-  | { kind: "image"; identity: string; reference: FileReferenceView }
-  | { kind: "video"; identity: string; reference: FileReferenceView }
-  | { kind: "files"; identity: string; outputs: DeliveredOutputView[] }
+  | { kind: "image"; identity: string; output: OutputView }
+  | { kind: "video"; identity: string; output: OutputView }
+  | { kind: "files"; identity: string; outputs: OutputView[] }
   | { kind: "local"; identity: string; operationId: string }
   | { kind: "supplement"; identity: string };
 
@@ -98,8 +137,8 @@ export function localReadingAnchor(
     frontier = maxOrder(frontier, record.submission?.presentationOrder);
     for (const input of record.additionalInputs)
       frontier = maxOrder(frontier, input.submission?.presentationOrder);
-    for (const ref of record.fileReferences?.media ?? [])
-      frontier = maxOrder(frontier, ref.presentationAnchor?.presentationOrder);
+    for (const output of record.outputs)
+      frontier = maxOrder(frontier, output.anchor?.presentationOrder);
   }
   return {
     anchorRunId: run?.id ?? null,
@@ -126,6 +165,7 @@ function runPlan(
   local: readonly LocalReadingInput[],
   showRoot: boolean,
   denials: readonly DeniedOperation[],
+  handled: readonly HandledOperation[],
   pendingOrder: string | null,
 ) {
   const presentation = deriveRunPresentation(run);
@@ -134,11 +174,12 @@ function runPlan(
     run.output,
     run.additionalInputs,
     submissions,
-    run.fileReferences?.media ?? [],
+    mediaOutputs(run.outputs),
     local,
     run.process.segments,
     denials,
     pendingOrder,
+    handled,
   );
   const boundary = presentation.active
     ? entries.length
@@ -148,7 +189,8 @@ function runPlan(
           entry.kind === "image" ||
           entry.kind === "video" ||
           entry.kind === "group" ||
-          entry.kind === "permission-denied"
+          entry.kind === "permission-denied" ||
+          entry.kind === "permission-handled"
             ? index + 1
             : last,
         0,
@@ -173,6 +215,7 @@ function runPlan(
     submissions,
     local,
     denials,
+    handled,
     pendingOrder,
   };
 }
@@ -335,6 +378,53 @@ function groupAtRun<T>(
   return groups;
 }
 const noDenials: readonly DeniedOperation[] = [];
+const noHandled: readonly HandledOperation[] = [];
+
+/**
+ * The step a record allowed, when someone other than a person alone allowed
+ * it: the reviewer, MetaWork's rules, or a person after the review handed
+ * the request over (a request never reviewed was a person's alone).
+ */
+function handledOperation(record: UiRecord): HandledOperation | null {
+  // Older test objects may lack these; the Host always sends them.
+  const review = record.review ?? null;
+  const reviewReason = record.reviewReason ?? null;
+  const policyBasis = record.policyBasis ?? null;
+  if (record.state !== "allowed_once" && record.state !== "allowed_always")
+    return null;
+  if (
+    record.answeredBy !== "reviewer" &&
+    record.answeredBy !== "policy" &&
+    !(
+      record.answeredBy === "user" &&
+      review !== null &&
+      review.outcome !== "not_started"
+    )
+  )
+    return null;
+  const {
+    requestId,
+    order,
+    state,
+    answeredBy,
+    detail,
+    detailTruncated,
+    redacted,
+  } = record;
+  return {
+    requestId,
+    order,
+    state,
+    answeredBy,
+    review,
+    reviewReason,
+    policyBasis,
+    detail,
+    detailTruncated,
+    redacted,
+    toolName: record.permission?.toolName || null,
+  };
+}
 const noSubmissions: readonly ReadingSubmission[] = [];
 const noLocal: readonly LocalReadingInput[] = [];
 
@@ -435,17 +525,25 @@ export function deriveTaskReadingPlan(
       const unanswered = record.state === "unanswered";
       if (
         !unanswered &&
-        (record.answeredBy !== "user" ||
+        (record.answeredBy === null ||
           (record.state !== "denied" && record.state !== "denied_session"))
       )
         return [];
-      const { runId, requestId, order, afterOutputCount } = record;
+      const { runId, requestId, order, afterOutputCount, answeredBy } = record;
+      // Older test objects may lack these; the Host always sends them.
+      const review = record.review ?? null;
+      const reviewReason = record.reviewReason ?? null;
+      const policyBasis = record.policyBasis ?? null;
       return [
         {
           runId,
           requestId,
           order,
           afterOutputCount,
+          answeredBy,
+          review,
+          reviewReason,
+          policyBasis,
           toolName: record.permission?.toolName || null,
           unanswered,
         },
@@ -453,10 +551,23 @@ export function deriveTaskReadingPlan(
     }),
     (record) => record.runId,
   );
+  const handledByRun = groupAtRun(
+    (task.uiHistory ?? []).flatMap((record) =>
+      handledOperation(record)
+        ? [{ runId: record.runId, operation: handledOperation(record)! }]
+        : [],
+    ),
+    (item) => item.runId,
+  );
   const runs = task.runs.map((run) => {
     const denials = denialsByRun.get(run.id) ?? noDenials;
+    const handled =
+      handledByRun.get(run.id)?.map((item) => item.operation) ?? noHandled;
     const pendingOrder =
-      task.pendingUi?.runId === run.id ? task.pendingUi.order : null;
+      task.permissionReviewState !== "reviewing" &&
+      task.pendingUi?.runId === run.id
+        ? task.pendingUi.order
+        : null;
     const anchored = byRun.get(run.id) ?? noSubmissions;
     const localInputs = localByRun.get(run.id) ?? noLocal;
     const showRoot =
@@ -469,6 +580,7 @@ export function deriveTaskReadingPlan(
       previous.showRoot === showRoot &&
       previous.pendingOrder === pendingOrder &&
       sameMembers(previous.denials, denials, sameSnapshotValue) &&
+      sameMembers(previous.handled, handled, sameSnapshotValue) &&
       sameMembers(previous.submissions, anchored, sameSnapshotValue) &&
       sameMembers(previous.local, localInputs)
     )
@@ -479,6 +591,7 @@ export function deriveTaskReadingPlan(
       localInputs,
       showRoot,
       denials,
+      handled,
       pendingOrder,
     );
     cache?.set(run, next);
@@ -488,24 +601,30 @@ export function deriveTaskReadingPlan(
 }
 
 /**
- * The outputs of a reply that its own reading flow does not already show. What
- * is shown is an image or a video of this reply at the same path; a link in
- * the text is a mention, not the file. A hidden path matches nothing.
+ * The outputs a reply shows where they happened: its images and videos with a
+ * path left to show. An earlier output this Run only updated has no place in
+ * it, and shows with the reply's other files.
  */
+export function mediaOutputs(outputs: readonly OutputView[]): OutputView[] {
+  return outputs.filter(
+    (output) =>
+      (output.kind === "image" || output.kind === "video") &&
+      !output.redacted &&
+      !(output.updated && output.anchor === null),
+  );
+}
+
+/** The outputs of a reply that its own reading flow does not already show. */
 export function undisplayedOutputs(
-  outputs: readonly DeliveredOutputView[],
+  outputs: readonly OutputView[],
   entries: readonly RunReadingEntry[],
-): DeliveredOutputView[] {
+): OutputView[] {
   const displayed = new Set(
     entries.flatMap((entry) =>
-      entry.kind === "image" || entry.kind === "video"
-        ? [entry.reference.displayPath]
-        : [],
+      entry.kind === "image" || entry.kind === "video" ? [entry.output.id] : [],
     ),
   );
-  return outputs.filter(
-    (output) => output.redacted || !displayed.has(output.displayPath),
-  );
+  return outputs.filter((output) => !displayed.has(output.id));
 }
 
 /** Order belongs to received facts; output slots remain canonical, including empty ones. */
@@ -514,14 +633,35 @@ export function deriveRunReadingFlow(
   output: RunOutput,
   inputs: readonly AdditionalInputView[],
   submissions: readonly WaitingInputView[] = [],
-  media: readonly FileReferenceView[] = [],
+  media: readonly OutputView[] = [],
   local: readonly LocalReadingInput[] = [],
   segments: readonly ProcessSegment[] = [],
   denials: readonly DeniedOperation[] = [],
   pendingOrder: string | null = null,
+  handled: readonly HandledOperation[] = [],
 ): RunReadingEntry[] {
   const parts = deriveAssistantOutputParts(runId, output);
   const toolSegments = segments.filter((segment) => segment.firstTool);
+  // A handled step reads under the process group whose range holds its
+  // order; a request before its group's first tool reads under that group,
+  // and one after every group under the last.
+  const handledBySegment = toolSegments.map((): HandledOperation[] => []);
+  const looseHandled: HandledOperation[] = [];
+  for (const operation of handled) {
+    const order = BigInt(operation.order);
+    let index = toolSegments.findIndex(
+      (segment) =>
+        BigInt(segment.firstOrder) <= order &&
+        order <= BigInt(segment.lastOrder),
+    );
+    if (index < 0)
+      index = toolSegments.findIndex(
+        (segment) => BigInt(segment.firstOrder) > order,
+      );
+    if (index < 0) index = toolSegments.length - 1;
+    if (index < 0) looseHandled.push(operation);
+    else handledBySegment[index]!.push(operation);
+  }
   const entries: RunReadingEntry[] = [];
   let start = 0,
     prefixMax = 0;
@@ -569,6 +709,9 @@ export function deriveRunReadingFlow(
         kind: "group" as const,
         identity: runId + ":group:" + segment.firstOrder,
         segment,
+        handled: handledBySegment[index]!.length
+          ? handledBySegment[index]!
+          : noHandled,
       },
     })),
     ...denials.map((denial, index) => ({
@@ -586,10 +729,28 @@ export function deriveRunReadingFlow(
       entry: {
         kind: "permission-denied" as const,
         identity: runId + ":permission-denied:" + denial.requestId,
-        toolName: denial.toolName,
-        unanswered: denial.unanswered,
+        denial,
       },
     })),
+    ...(looseHandled.length === 0
+      ? []
+      : [
+          {
+            anchor:
+              segments.find(
+                (segment) =>
+                  BigInt(segment.firstOrder) > BigInt(looseHandled[0]!.order),
+              )?.afterOutputCount ?? output.commentary.length,
+            order: BigInt(looseHandled[0]!.order),
+            localSequence: 0,
+            index: 0,
+            entry: {
+              kind: "permission-handled" as const,
+              identity: runId + ":permission-handled",
+              handled: looseHandled,
+            },
+          },
+        ]),
     ...(pendingOrder === null
       ? []
       : [
@@ -630,18 +791,17 @@ export function deriveRunReadingFlow(
       },
     })),
     ...media
-      .filter((reference) => reference.presentationAnchor != null)
-      .map((reference, index) => ({
-        anchor: reference.presentationAnchor?.afterOutputCount ?? parts.length,
-        order: BigInt(reference.presentationAnchor?.presentationOrder ?? 0),
+      .filter((output) => output.anchor != null)
+      .map((output, index) => ({
+        anchor: output.anchor?.afterOutputCount ?? parts.length,
+        order: BigInt(output.anchor?.presentationOrder ?? 0),
         localSequence: 0,
         index: inputs.length + submissions.length + index,
         entry: {
-          kind: reference.generatedVideo
-            ? ("video" as const)
-            : ("image" as const),
-          identity: `${runId}:${reference.generatedVideo ? "video" : "image"}:${reference.id}`,
-          reference,
+          kind:
+            output.kind === "video" ? ("video" as const) : ("image" as const),
+          identity: `${runId}:${output.kind === "video" ? "video" : "image"}:${output.id}`,
+          output,
         },
       })),
     ...local.map((input, index) => ({
@@ -692,8 +852,7 @@ export function deriveRunReadingFlow(
   // Legacy images have no precise anchor: keep their historical Assistant block
   // after this Run's output, before its trailing user messages.
   const legacyImages = media.filter(
-    (reference) =>
-      !reference.generatedVideo && reference.presentationAnchor == null,
+    (output) => output.kind === "image" && output.anchor == null,
   );
   const legacyBoundary = entries.reduce(
     (last, entry, index) =>
@@ -707,10 +866,10 @@ export function deriveRunReadingFlow(
   entries.splice(
     legacyBoundary,
     0,
-    ...legacyImages.map((reference) => ({
+    ...legacyImages.map((output) => ({
       kind: "image" as const,
-      identity: `${runId}:image:${reference.id}`,
-      reference,
+      identity: `${runId}:image:${output.id}`,
+      output,
     })),
   );
   return entries;

@@ -1,7 +1,9 @@
 type JsonObject = Record<string, unknown>;
 
+export class WireDecodeError extends Error {}
+
 export function fail(path: string, message: string): never {
-  throw new Error(`Invalid Host contract at ${path}: ${message}`);
+  throw new WireDecodeError(`Invalid Host contract at ${path}: ${message}`);
 }
 
 export function record(value: unknown, path: string): JsonObject {

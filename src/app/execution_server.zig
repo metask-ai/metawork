@@ -287,9 +287,12 @@ const Entry = struct {
     /// control is the Session's control block plus the Run's identity, so
     /// one value serves every Run of the Session.
     control: ?contract.port.RunControl = null,
-    /// What a Run of this Session hands the Host an MCP installation
-    /// through, by calling back. Lives as long as the Session.
-    installation: Installation = undefined,
+    /// What a Run of this Session reaches the Host's MCP settings through,
+    /// by calling back. Lives as long as the Session.
+    mcp_manage: McpManage = undefined,
+    /// What a Run someone is there to answer reaches the Host's scheduled
+    /// tasks through, by calling back. Lives as long as the Session.
+    scheduled_tasks: ScheduledTasks = undefined,
     /// The file delivery and media stand-ins of prepared Runs, until the Run
     /// is over. Under the registry's lock.
     effects: std.AutoHashMapUnmanaged(u64, *RunEffects) = .empty,
@@ -297,52 +300,106 @@ const Entry = struct {
     removed: bool = false,
 };
 
-/// The MCP installation capability a Run is given, standing in for the
-/// Host's: a request goes to the UI half, which owns the capability.
-const Installation = struct {
+/// The ManageMcp capability a Run is given, standing in for the Host's: each
+/// call goes to the UI half, which owns the capability.
+const McpManage = struct {
     server: *Server,
     handle: u64,
 
-    fn input(self: *Installation, task_id: u64) contract.McpInstallationInput {
+    fn input(self: *McpManage, task_id: u64) contract.McpManageInput {
         return .{
             .context = self,
             .allocator = self.server.allocator,
             .task_id = task_id,
-            .try_put_fn = tryPut,
+            .submit_fn = submit,
+            .list_fn = list,
             .wake_fn = wake,
         };
     }
 
-    fn tryPut(
+    fn submit(
         context: *anyopaque,
-        task_id: u64,
-        run_id: u64,
-        generation: u64,
-        draft: contract.McpInstallationRequest,
-    ) contract.McpInstallationResult {
-        const self: *Installation = @ptrCast(@alignCast(context));
-        var answer = callBack(self.server, .mcp_install_put, self.handle, .{
-            .task_id = task_id,
-            .run_id = run_id,
-            .generation = generation,
-            .json = draft.json,
-        }, null) orelse return .unavailable;
+        run: contract.McpManageRunIdentity,
+        submission: contract.McpManageSubmission,
+    ) contract.McpManageAnswer {
+        const self: *McpManage = @ptrCast(@alignCast(context));
+        const call: rpc.McpManageCall = switch (submission) {
+            .add => |owned| .{ .add = .{ .task_id = run.task_id, .run_id = run.run_id, .generation = run.generation, .json = owned.bytes } },
+            .remove => |owned| .{ .remove = .{ .task_id = run.task_id, .run_id = run.run_id, .generation = run.generation, .name = owned.bytes } },
+        };
+        var answer = callBack(self.server, .mcp_manage, self.handle, call, null) orelse return .{ .refused = .unavailable };
         defer answer.deinit();
-        // Submitted, the request is the Host's now, as its own copy; this
-        // one is released here, since the caller no longer holds it.
-        if (answer.value == .submitted) {
-            var sent = draft;
+        const value: contract.McpManageAnswer = switch (answer.value) {
+            .answer => |value| value,
+            .list => .{ .refused = .unavailable },
+        };
+        // Accepted, the request is the Host's now, as its own copy; this one
+        // is released here, since the caller no longer holds it.
+        if (value == .accepted) {
+            var sent = submission;
             sent.deinit();
         }
-        return answer.value;
+        return value;
+    }
+
+    fn list(context: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
+        const self: *McpManage = @ptrCast(@alignCast(context));
+        var answer = callBack(self.server, .mcp_manage, self.handle, rpc.McpManageCall{ .list = .{} }, null) orelse return null;
+        defer answer.deinit();
+        const bytes = switch (answer.value) {
+            .list => |value| value orelse return null,
+            .answer => return null,
+        };
+        return allocator.dupe(u8, bytes) catch null;
     }
 
     fn wake(context: *anyopaque) void {
-        const self: *Installation = @ptrCast(@alignCast(context));
-        if (callBack(self.server, .mcp_install_wake, self.handle, .{}, null)) |answer| {
+        const self: *McpManage = @ptrCast(@alignCast(context));
+        if (callBack(self.server, .mcp_manage_wake, self.handle, .{}, null)) |answer| {
             var value = answer;
             value.deinit();
         }
+    }
+};
+
+/// The ManageScheduledTasks capability a Run is given, standing in for the
+/// Host's: each call goes to the UI half, which queues it for its main
+/// thread; the answer comes back as `answer_scheduled_tasks`.
+const ScheduledTasks = struct {
+    server: *Server,
+    handle: u64,
+
+    fn input(self: *ScheduledTasks, task_id: u64) contract.ScheduledTasksInput {
+        return .{
+            .context = self,
+            .allocator = self.server.allocator,
+            .task_id = task_id,
+            .submit_fn = submit,
+        };
+    }
+
+    fn submit(
+        context: *anyopaque,
+        run: contract.scheduled_tasks.RunIdentity,
+        submission: contract.scheduled_tasks.Submission,
+    ) contract.scheduled_tasks.Submitted {
+        const self: *ScheduledTasks = @ptrCast(@alignCast(context));
+        const answer = callBack(self.server, .scheduled_tasks, self.handle, .{
+            .task_id = run.task_id,
+            .run_id = run.run_id,
+            .generation = run.generation,
+            .request_id = submission.request_id,
+            .arguments = submission.arguments.bytes,
+        }, null) orelse return .unavailable;
+        var value = answer;
+        defer value.deinit();
+        // Queued, the call is the Host's now, as its own copy; this one is
+        // released here, since the caller no longer holds it.
+        if (value.value == .queued) {
+            var sent = submission.arguments;
+            sent.deinit();
+        }
+        return value.value;
     }
 };
 
@@ -366,7 +423,8 @@ const Registry = struct {
         defer self.mutex.unlock(self.io);
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         self.next += 1;
-        entry.installation = .{ .server = half, .handle = self.next };
+        entry.mcp_manage = .{ .server = half, .handle = self.next };
+        entry.scheduled_tasks = .{ .server = half, .handle = self.next };
         self.entries.putAssumeCapacity(self.next, entry);
         return self.next;
     }
@@ -850,25 +908,30 @@ fn answerSession(
         .update_credential => reply(self, method, session.updateCredential(request.credential)),
         .request_termination => reply(self, method, session.requestTermination(request.run_id, request.signal)),
         .prepare_run => prepared: {
-            const installation: ?contract.McpInstallationInput = if (request.mcp_installation) |value|
-                entry.installation.input(value.task_id)
+            const mcp_manage: ?contract.McpManageInput = if (request.mcp_manage) |value|
+                entry.mcp_manage.input(value.task_id)
+            else
+                null;
+            const scheduled_tasks: ?contract.ScheduledTasksInput = if (request.scheduled_tasks) |value|
+                entry.scheduled_tasks.input(value.task_id)
             else
                 null;
             if (request.image == null and request.video == null and !request.delivery and request.vision == null and !request.office) {
-                break :prepared reply(self, method, if (installation) |value|
-                    session.prepareRunWithTools(request.input, null, null, value, null)
+                break :prepared reply(self, method, if (mcp_manage != null or scheduled_tasks != null)
+                    session.prepareRunWithSchedule(request.input, null, null, mcp_manage, null, null, null, scheduled_tasks)
                 else
                     session.prepareRun(request.input));
             }
             const effects = RunEffects.create(self, entry, request.image, request.video, request.vision) catch self.fail(.resource_unavailable);
-            const run_id = session.prepareRunWithReaders(
+            const run_id = session.prepareRunWithSchedule(
                 request.input,
                 if (request.image != null) effects.imageInput() else null,
                 if (request.delivery) effects.deliveryInput() else null,
-                installation,
+                mcp_manage,
                 if (request.video != null) effects.videoInput() else null,
                 if (request.vision != null) effects.visionInput() else null,
-                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice } else null,
+                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .python_runtime_fn = RunEffects.loadPythonRuntime } else null,
+                scheduled_tasks,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -887,6 +950,7 @@ fn answerSession(
         .request_compact_cancellation => reply(self, method, session.requestCompactCancellation(request.operation_id, request.interruption)),
         .respond_permission => reply(self, method, session.respondPermission(request.run_id, request.request_id, request.choice)),
         .release_ui_unanswered => reply(self, method, session.releaseUiUnanswered(request.run_id, request.request_id)),
+        .answer_scheduled_tasks => reply(self, method, session.answerScheduledTasks(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),
         .pending_ui_observation => unreachable, // answered on the forwarder
         .capture_restore_inputs => captured: {
@@ -1361,7 +1425,7 @@ const RunEffects = struct {
     fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun, vision: ?rpc.VisionRun) std.mem.Allocator.Error!*RunEffects {
         const self = try half.allocator.create(RunEffects);
         errdefer half.allocator.destroy(self);
-        self.* = .{ .server = half, .handle = entry.installation.handle, .arena = .init(half.allocator) };
+        self.* = .{ .server = half, .handle = entry.mcp_manage.handle, .arena = .init(half.allocator) };
         errdefer self.arena.deinit();
         self.image_side.effects = self;
         self.video_side.effects = self;
@@ -1434,7 +1498,21 @@ const RunEffects = struct {
         defer answer.deinit();
         return switch (answer.value) {
             .failed => answer.value,
-            .page => |page| if (page.len <= 32768) .{ .page = allocator.dupe(u8, page) catch return .{ .failed = .capacity } } else .{ .failed = .size_limit },
+            .page => |page| if (page.len <= 32768) .{ .page = allocator.dupe(u8, page) catch return .{ .failed = .out_of_memory } } else .{ .failed = .size_limit },
+        };
+    }
+
+    /// The Host froze the answer when the Run started; it is read back here.
+    fn loadPythonRuntime(ctx: *anyopaque, allocator: std.mem.Allocator, _: u64) ?contract.load_python_runtime.Outcome {
+        const self: *RunEffects = @ptrCast(@alignCast(ctx));
+        var answer = callBack(self.server, .python_runtime, self.handle, .{ .run_id = self.run_id }, null) orelse return null;
+        defer answer.deinit();
+        const outcome = answer.value orelse return null;
+        return .{
+            .status = outcome.status,
+            .reason = outcome.reason,
+            .python = if (outcome.python) |path| allocator.dupe(u8, path) catch return null else null,
+            .version = if (outcome.version) |version| allocator.dupe(u8, version) catch return null else null,
         };
     }
 
@@ -1663,9 +1741,7 @@ fn sendEvent(self: *Server, event: *contract.OwnedCoreEvent) void {
         .run_id = event.run_id,
         .encoded_bytes = event.encoded_bytes,
         .json = event.json,
-        .generated_image_path = event.generated_image_path,
-        .generated_video_path = event.generated_video_path,
-        .delivered_file = event.delivered_file,
+        .output_receipts = event.output_receipts,
     }) catch self.fail(.resource_unavailable);
     event.deinit();
     defer self.allocator.free(bytes);

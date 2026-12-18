@@ -60,6 +60,8 @@ pub const Work = union(enum) {
 
 pub const Failure = struct {
     reason: FailureReason,
+    /// The step and error behind the reason, where one was met.
+    cause: ?state.ApprovalFailureCause = null,
     /// True requires closing the attachment and restoring the confirmed
     /// baseline. A failed reverse mutation cannot reconstruct revoked grants.
     restore_required: bool,
@@ -156,6 +158,10 @@ pub const Job = struct {
         return .{ .failure = .{ .reason = reason, .restore_required = restore_required } };
     }
 
+    fn failWith(reason: FailureReason, restore_required: bool, cause: state.ApprovalFailureCause) Outcome {
+        return .{ .failure = .{ .reason = reason, .restore_required = restore_required, .cause = cause } };
+    }
+
     fn run(self: *Job) Outcome {
         if (self.cancelled.load(.acquire)) return fail(.cancelled, false);
         switch (self.work) {
@@ -182,18 +188,18 @@ pub const Job = struct {
 /// retains Access ownership and confirms the returned record separately.
 pub fn exportCheckpoint(allocator: std.mem.Allocator, cancelled: *const std.atomic.Value(bool), work: *CheckpointWork) Outcome {
     if (work.store_health.load(.acquire) != .ready) return Job.fail(.checkpoint_failed, false);
-    var writer = work.store.begin(work.task_id, work.limits.hard_bytes) catch return Job.fail(.checkpoint_failed, false);
+    var writer = work.store.begin(work.task_id, work.limits.hard_bytes) catch |err| return Job.failWith(.checkpoint_failed, false, .{ .stage = .store_begin, .err = err });
     defer writer.deinit();
     var mutated = false;
     var generation: ?u64 = null;
     if (work.mutate) {
         const result = work.access.updatePermissionMode(work.expected_mode, work.target_mode) catch |err| {
             const poisoned = work.access.sessionState() == .poisoned;
-            return Job.fail(switch (err) {
-                error.PermissionModeBudgetRequired => .budget_required,
-                error.SessionNotIdle => .busy,
-                else => .mode_update_failed,
-            }, poisoned);
+            return switch (err) {
+                error.PermissionModeBudgetRequired => Job.fail(.budget_required, poisoned),
+                error.SessionNotIdle => Job.fail(.busy, poisoned),
+                else => Job.failWith(.mode_update_failed, poisoned, .{ .stage = .mode_update, .err = err }),
+            };
         };
         mutated = result.changed;
         generation = result.policy_generation;
@@ -207,7 +213,7 @@ pub fn exportCheckpoint(allocator: std.mem.Allocator, cancelled: *const std.atom
         work.last_run_id,
         work.last_compact_id,
         work.model,
-    ) catch return Job.fail(.checkpoint_failed, mutated or work.access.sessionState() == .poisoned);
+    ) catch |err| return Job.failWith(.checkpoint_failed, mutated or work.access.sessionState() == .poisoned, .{ .stage = .@"export", .err = err });
     defer outcome.deinit();
     if (outcome == .failure) return Job.fail(
         if (outcome.failure.reason == .busy) .busy else .checkpoint_failed,
@@ -242,16 +248,16 @@ pub fn exportCheckpoint(allocator: std.mem.Allocator, cancelled: *const std.atom
         if (err == error.BlobAlreadyExists) {
             // Identical exports may use an existing immutable blob,
             // but only after the canonical reader verifies it.
-            var existing = work.store.openVerified(record.blob, cancelled) catch {
+            var existing = work.store.openVerified(record.blob, cancelled) catch |verify_err| {
                 record.deinit(allocator);
-                return Job.fail(.checkpoint_failed, mutated);
+                return Job.failWith(.checkpoint_failed, mutated, .{ .stage = .verify, .err = verify_err });
             };
             existing.deinit();
             return .{ .checkpoint = record };
         }
         if (err == error.PersistenceOutcomeUnknown) work.store_health.store(.outcome_unknown, .release);
         record.deinit(allocator);
-        return Job.fail(if (err == error.PersistenceOutcomeUnknown) .outcome_unknown else .checkpoint_failed, mutated);
+        return Job.failWith(if (err == error.PersistenceOutcomeUnknown) .outcome_unknown else .checkpoint_failed, mutated, .{ .stage = .commit, .err = err });
     };
     return .{ .checkpoint = record };
 }

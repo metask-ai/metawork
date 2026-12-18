@@ -6,19 +6,20 @@ import {
 import type { NativeSdkJson } from "@native-sdk/cli";
 import { maxPreviewVideoBytes } from "../contracts/contracts.ts";
 import type {
-  AttachmentThumbnailResult,
   FileDescriptionResult,
   FilePreview,
   FilePreviewLoadOptions,
   FilePreviewResponse,
   FileTarget,
   MediaTarget,
+  MediaThumbnailResult,
   FilePreviewVideo,
+  ThumbnailTarget,
   WorkspaceDirectory,
 } from "../contracts/contracts.ts";
 import { commands } from "../contracts/commands.ts";
 import {
-  decodeAttachmentThumbnail,
+  decodeMediaThumbnail,
   decodeFileDescription,
   decodeFilePreview,
   decodePreviewChunk,
@@ -52,7 +53,7 @@ type MediaDescriptor = NonNullable<FilePreviewResponse["video" | "image"]>;
 type PreviewKey = { generation: string; previewId: string };
 /// A stable per-window key for one target's decoded resource. Its parts are
 /// already the identity the Host resolves, so no two targets collide.
-function mediaKey(target: MediaTarget): string {
+function mediaKey(target: ThumbnailTarget): string {
   switch (target.kind) {
     case "draftAttachment":
       return `draft:${target.token}`;
@@ -62,6 +63,12 @@ function mediaKey(target: MediaTarget): string {
         message.kind === "submission" ? message.operationId : message.runId;
       return `message:${target.taskId}:${message.kind}:${id}:${target.index}`;
     }
+    case "reference":
+      return `reference:${target.taskId}:${target.runId}:${target.fileReferenceId}`;
+    case "output":
+      return `output:${target.taskId}:${target.runId}:${target.outputId}`;
+    case "workspace":
+      return `workspace:${target.taskId}:${target.workspaceId}:${target.workspaceEpoch}:${target.path}`;
   }
 }
 
@@ -151,13 +158,15 @@ export class FilePreviewLoader {
   ): Promise<FilePreview> {
     return this.loadTarget(commands.mediaPreview, target, options);
   }
-  /// The thumbnail tier: one request, one response, no Host grant to release.
-  /// The derived pixels register in the same image pool, so the security epoch
-  /// and the window's decoded-image budget keep governing them.
+  /// The thumbnail tier: one request, one whole answer, no Host grant to
+  /// release. A Workspace image's is derived on demand, so a request still
+  /// being derived is withdrawn with its caller and asked again while the
+  /// Host is busy. The derived pixels register in the same image pool, so
+  /// the security epoch and the window's decoded-image budget govern them.
   async loadThumbnail(
-    target: MediaTarget,
+    target: ThumbnailTarget,
     options: FilePreviewLoadOptions = {},
-  ): Promise<AttachmentThumbnailResult> {
+  ): Promise<MediaThumbnailResult> {
     const controller = new AbortController();
     const sessionSignal = this.session.signal;
     const abort = () => controller.abort();
@@ -171,21 +180,46 @@ export class FilePreviewLoader {
       const generation = this.generation();
       if (!generation) throw abortError();
       let securityRetry = false;
+      let busy = 0;
+      let backoff = 0;
       for (;;) {
+        // A busy Host is asked again later, without holding a slot meanwhile.
+        if (backoff) await delay(backoff, signal);
         check(signal);
         const observed = this.epoch;
         const release = await this.thumbnails.acquire(signal, priority);
         let reservation: { release: () => void } | undefined;
+        const previewId = String(this.nextId++);
+        // Withdraws a derivation still under way; an answered one has
+        // nothing left to release.
+        const cancel = () => {
+          void this.invoke(commands.releasePreview, {
+            generation,
+            previewId,
+          }).catch(() => {});
+        };
+        signal.addEventListener("abort", cancel, { once: true });
         try {
           check(signal);
           if (generation !== this.generation()) throw abortError();
-          const response = decodeAttachmentThumbnail(
+          const response = decodeMediaThumbnail(
             await this.invoke(commands.mediaThumbnail, {
               generation,
+              previewId,
               target,
             }),
           );
+          signal.removeEventListener("abort", cancel);
           check(signal);
+          if (response.state === "busy") {
+            backoff = Math.min(1000, 100 * 2 ** Math.min(busy++, 4));
+            continue;
+          }
+          backoff = 0;
+          if (response.state === "unsupported")
+            return response.reason
+              ? { state: response.state, reason: response.reason }
+              : { state: response.state };
           if (response.state !== "ready") return { state: response.state };
           const descriptor = response.thumbnail;
           if (this.epoch === null) this.epoch = descriptor.securityEpoch;
@@ -203,6 +237,7 @@ export class FilePreviewLoader {
           return {
             state: "ready",
             image: reserved.image,
+            source: descriptor.source,
             release: reserved.release,
           };
         } catch (error) {
@@ -214,6 +249,7 @@ export class FilePreviewLoader {
           if (error instanceof Capacity) return { state: "capacity" };
           throw error;
         } finally {
+          signal.removeEventListener("abort", cancel);
           reservation?.release();
           release();
         }
@@ -444,6 +480,8 @@ export class FilePreviewLoader {
             },
             priority,
           );
+          // A fit of an original past the WebView limits says so: the
+          // original's size travels with it.
           const { image, release: dispose } = reservation;
           disposeReservation = dispose;
           const releaseReceipt = await this.images.receive(signal, priority);

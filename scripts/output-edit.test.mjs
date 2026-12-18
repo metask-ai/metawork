@@ -35,7 +35,6 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
         { id: "o", displayPath: "reports/quote.xlsx", redacted: false },
       ],
       fileReferences: {
-        media: [],
         links: [{ id: "r", displayPath: "reports/quote.xlsx" }],
       },
     };
@@ -63,6 +62,57 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
   ];
   assert.equal(conversationFiles(task).filter((f) => !f.available).length, 1);
   assert.equal(conversationFiles(task).length, 3);
+});
+test("the picker offers an output of a Run outside the loaded history by its identity", () => {
+  const output = (id, displayPath, kind, redacted = false) => ({
+    id,
+    runId: "5",
+    displayPath,
+    kind,
+    anchor: null,
+    sizeBytes: "1",
+    redacted,
+  });
+  const task = {
+    id: "3",
+    inputSubmissions: [],
+    runs: [],
+    conversationOutputs: [
+      output("0a".repeat(16), "generated-images/early.png", "image"),
+      output("0b".repeat(16), "", "video", true),
+    ],
+  };
+  const files = conversationFiles(task);
+  assert.deepEqual(
+    files.map((f) => [f.path, f.source.target]),
+    [
+      [
+        "generated-images/early.png",
+        {
+          kind: "output",
+          taskId: "3",
+          runId: "5",
+          outputId: "0a".repeat(16),
+        },
+      ],
+    ],
+  );
+  const draft = {
+    allowed: true,
+    task,
+    workspaces: [],
+    current: true,
+    scope: "task:3",
+  };
+  assert.equal(conversationFileReferable(files[0], draft), true);
+  // Once the Host no longer lists it, the offer is gone.
+  assert.equal(
+    conversationFileReferable(files[0], {
+      ...draft,
+      task: { ...task, conversationOutputs: [] },
+    }),
+    false,
+  );
 });
 test("referencing a file adds the same attachment input as picking one and preserves the instruction", () => {
   const file = {

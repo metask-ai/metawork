@@ -18,10 +18,8 @@ import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
-import {
-  sidePanelFocusReturnTarget,
-  shouldDismissSidePanelForEscape,
-} from "../frontend/src/app/side-panel-interaction.ts";
+import { shouldDismissSidePanelForEscape } from "../frontend/src/app/side-panel-interaction.ts";
+import { sidePanelFocusReturnTarget } from "../frontend/src/features/task-panel/focus-return.ts";
 import {
   closeTaskPanelTab,
   createTaskPanelPreviewTab,
@@ -79,6 +77,39 @@ const { SkillRequests } = await vite.ssrLoadModule(
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
 );
+const { FileRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/files.ts",
+);
+const { MediaRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/media.ts",
+);
+
+/**
+ * A picture in place shows the Host's reduced image of the file. These
+ * fixtures answer it with the image a preview of the same file gives.
+ */
+function reducedFrom(preview) {
+  if (preview.state === "ready" && preview.image)
+    return {
+      state: "ready",
+      image: preview.image,
+      source: null,
+      release: preview.release ?? (() => {}),
+    };
+  if (preview.reason === "capacity") return { state: "capacity" };
+  if (preview.state === "ready") return { state: "unsupported" };
+  return preview.reason
+    ? { state: preview.state, reason: preview.reason }
+    : { state: preview.state };
+}
+const thumbnailFrom =
+  (load) =>
+  async (...request) =>
+    reducedFrom(await load(...request));
+const fileKinds = new Set(["reference", "output", "workspace"]);
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
+);
 const { ToolDetailView } = await vite.ssrLoadModule(
   "/src/features/tasks/ToolDetailView.tsx",
 );
@@ -126,7 +157,7 @@ const { TaskPanel, taskPanelTabLabels } = await vite.ssrLoadModule(
   "/src/features/task-panel/TaskPanel.tsx",
 );
 const { WorkspaceFileTree, useWorkspaceFileTree } = await vite.ssrLoadModule(
-  "/src/features/workspaces/WorkspaceFileTree.tsx",
+  "/src/features/task-panel/WorkspaceFileTree.tsx",
 );
 const {
   RunProcess: ProcessGroup,
@@ -825,7 +856,7 @@ function renderTaskContent(value, locale = "en-US", props = {}) {
   );
 }
 
-test("Run process distinguishes automatic review from manual attention in both locales", () => {
+test("Run process stays silent until a person is needed in both locales", () => {
   const waiting = run({
     phase: "waiting_ui",
     activity: { kind: "waiting_user" },
@@ -840,11 +871,12 @@ test("Run process distinguishes automatic review from manual attention in both l
   });
   for (const [locale, automatic, manual] of [
     ["en-US", "Automatic review", "Needs attention"],
-    ["zh-CN", "自动评审中", "需要处理"],
+    ["zh-CN", "自动审核中", "需要处理"],
   ]) {
     const reviewing = renderTaskContent(value, locale);
-    assert.ok(reviewing.includes(automatic));
+    assert.ok(!reviewing.includes(automatic));
     assert.ok(!reviewing.includes(manual));
+    assert.ok(!reviewing.includes('class="run-process run-stage"'));
     const fallback = renderTaskContent(
       { ...value, permissionReviewState: "needs_user" },
       locale,
@@ -859,7 +891,7 @@ test("Run process distinguishes automatic review from manual attention in both l
   }
 });
 
-test("Task only renders a permission card when the current request needs a user", () => {
+test("Task only mounts the permission card for a human decision", () => {
   const waiting = run({
     phase: "waiting_ui",
     activity: { kind: "waiting_user" },
@@ -931,15 +963,7 @@ test("Task only renders a permission card when the current request needs a user"
       );
       assert.ok(document.body.textContent.includes(pendingUi.args));
     }
-    if (!visible) {
-      assert.ok(screen.getByText("Automatic review"));
-      assert.equal(
-        document
-          .querySelector(".run-process-heading")
-          .getAttribute("aria-live"),
-        "polite",
-      );
-    }
+    assert.equal(screen.queryByText(/Automatic review in progress/), null);
     cleanup();
   }
 });
@@ -1013,7 +1037,7 @@ test("an unattended scheduled run's card says when its step is skipped; an atten
   }
 });
 
-test("resolved approval history is hidden and only manual denial effects are displayed", () => {
+test("every step that did not run reads on its own line; the reviewed ones that ran fold into one", () => {
   const waiting = run({ phase: "running", terminal: null });
   const records = [
     {
@@ -1080,29 +1104,366 @@ test("resolved approval history is hidden and only manual denial effects are dis
       screen.getAllByRole("note").map((item) => item.textContent),
       locale === "zh-CN"
         ? [
+            // A record kept before reviews were audited: its reason only.
+            "自动审核拒绝了 Bash，本次未执行。理由：Denied by reviewer.",
             "你拒绝了授权，本次 Write 未执行。",
             "你拒绝了授权，本次操作未执行。",
             "没人确认，本次 Bash 已跳过。",
             "没人确认，这一步已跳过。",
           ]
         : [
+            "Automatic review denied Bash, so it did not run.Reason: Denied by reviewer.",
             "Write did not run because you denied permission.",
             "The operation did not run because you denied permission.",
             "Nobody answered, so Bash was skipped.",
             "Nobody answered, so this step was skipped.",
           ],
     );
+    // The reviewer's allow and the person's allow after review ran: one
+    // closed line. A person's own allow and cancelled requests read nowhere.
+    const handled = screen.getByRole("button", {
+      name:
+        locale === "zh-CN"
+          ? "自动处理了 1 项，你允许了 1 项"
+          : "1 handled automatically, you allowed 1",
+    });
+    assert.equal(handled.getAttribute("aria-expanded"), "false");
     assert.doesNotMatch(
       view.container.textContent,
-      /审批记录|approval record|(?:Approved|Denied) by reviewer\.|Confirm this operation|could not continue|无法继续/i,
+      /审批记录|approval record|Approved by reviewer\.|Confirm this operation|could not continue|无法继续/i,
     );
     assert.ok(
       !view.container.textContent.includes(
         "permission-arguments-must-not-be-replayed",
       ),
     );
+    fireEvent.click(handled);
+    const items = within(
+      document.getElementById(handled.getAttribute("aria-controls")),
+    )
+      .getAllByRole("listitem")
+      .map((item) => item.textContent);
+    assert.deepEqual(
+      items,
+      locale === "zh-CN"
+        ? [
+            "Bashpermission-arguments-must-not-be-replayed自动审核允许了这一次理由：Approved by reviewer.",
+            "Bashpermission-arguments-must-not-be-replayed你允许了一次审核意见：Confirm this operation.",
+          ]
+        : [
+            "Bashpermission-arguments-must-not-be-replayedAutomatic review allowed it onceReason: Approved by reviewer.",
+            "Bashpermission-arguments-must-not-be-replayedYou allowed it onceReview's concern: Confirm this operation.",
+          ],
+    );
     cleanup();
   }
+});
+
+test("a step's review reads as its record keeps it: reason, time, tokens, and a failure that judged nothing", () => {
+  const waiting = run({ phase: "running", terminal: null });
+  const usage = {
+    input: "900",
+    output: "250",
+    cacheRead: "50",
+    cacheCreation: "0",
+  };
+  const records = [
+    {
+      state: "denied",
+      answeredBy: "reviewer",
+      permission: { toolName: "Write" },
+      reviewReason: "Writes outside the task.",
+      review: {
+        outcome: "deny",
+        cause: null,
+        reason: "Writes outside the task.",
+        durationMs: "3200",
+        usage,
+      },
+    },
+    {
+      state: "denied",
+      answeredBy: "user",
+      permission: { toolName: "Write" },
+      review: {
+        outcome: "failed",
+        cause: "timeout",
+        reason: null,
+        durationMs: "30000",
+        usage: null,
+      },
+    },
+    {
+      state: "denied",
+      answeredBy: "policy",
+      policyBasis: "hard_limit",
+      permission: { toolName: "Write" },
+    },
+    { state: "denied", answeredBy: "policy", policyBasis: "grant" },
+    {
+      state: "allowed_once",
+      answeredBy: "user",
+      review: {
+        outcome: "superseded",
+        cause: null,
+        reason: null,
+        durationMs: "1500",
+        usage: null,
+      },
+    },
+    {
+      state: "allowed_once",
+      answeredBy: "policy",
+      policyBasis: "user_named_host",
+      permission: { toolName: "WebFetch" },
+      detail: '{"url":"https://example.com/a"}',
+    },
+  ].map((record, index) => ({
+    requestId: `request-audit-${index}`,
+    runId: waiting.id,
+    order: String(index + 1),
+    kind: "permission",
+    review: null,
+    reviewReason: null,
+    agentRequestId: `agent-audit-${index}`,
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...record,
+  }));
+  for (const [locale, notes, toggle, items] of [
+    [
+      "en-US",
+      [
+        "Automatic review denied Write, so it did not run.Reason: Writes outside the task.Reviewed in 3.2s · 1.2K tokens",
+        "Write did not run because you denied permission.Automatic review timed out and made no judgment. That doesn't mean the operation is unsafe.Reviewed in 30s · cost unknown",
+        "MetaWork doesn't allow writing to its own data folder, so Write did not run.",
+        "Bash did not run: this task remembers to deny it.",
+      ],
+      "1 handled automatically, you allowed 1",
+      [
+        "Bashgit statusYou allowed it onceYou decided before automatic review finished; it had run 1.5s.",
+        "WebFetchhttps://example.com/aAllowed: you named this site in this task",
+      ],
+    ],
+    [
+      "zh-CN",
+      [
+        "自动审核拒绝了 Write，本次未执行。理由：Writes outside the task.审核用时 3.2 秒 · 1200 tokens",
+        "你拒绝了授权，本次 Write 未执行。自动审核超时，未作判断，这不代表操作不安全。审核用时 30 秒 · 花费未知",
+        "MetaWork 不允许写入自己的数据目录，本次 Write 未执行。",
+        "按本任务记住的选择，本次 Bash 未执行。",
+      ],
+      "自动处理了 1 项，你允许了 1 项",
+      [
+        "Bashgit status你允许了一次你在自动审核完成前作了决定，审核当时已进行 1.5 秒。",
+        "WebFetchhttps://example.com/a你在本任务里写过这个网站，直接允许",
+      ],
+    ],
+  ]) {
+    render(
+      taskContentElement(
+        task({
+          approvalMode: "auto_review",
+          runs: [waiting],
+          uiHistory: records,
+        }),
+        "1",
+        {},
+        locale,
+      ),
+    );
+    assert.deepEqual(
+      screen.getAllByRole("note").map((note) => note.textContent),
+      notes,
+    );
+    const button = screen.getByRole("button", { name: toggle });
+    fireEvent.click(button);
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(
+      within(document.getElementById(button.getAttribute("aria-controls")))
+        .getAllByRole("listitem")
+        .map((listItem) => listItem.textContent),
+      items,
+    );
+    cleanup();
+  }
+});
+
+test("a step handed over by review reads as the reviewer's concern, whoever then answered", () => {
+  const waiting = run({ phase: "running", terminal: null });
+  const usage = {
+    input: "900",
+    output: "250",
+    cacheRead: "50",
+    cacheCreation: "0",
+  };
+  // What Product writes when the third denial in a row goes to a person.
+  const limit = {
+    outcome: "deny",
+    cause: "rejection_limit",
+    reason: "Third denial.",
+    durationMs: "2000",
+    usage,
+  };
+  const failed = (cause) => ({
+    outcome: "failed",
+    cause,
+    reason: null,
+    durationMs: "500",
+    usage: null,
+  });
+  const records = [
+    { state: "denied", permission: { toolName: "Write" }, review: limit },
+    { state: "allowed_once", review: limit },
+    { state: "denied", review: failed("state_changed") },
+    { state: "denied", review: failed("input_changed") },
+    { state: "denied", review: failed(null) },
+    // A decision with no cause under a person's answer: a shape the decoder
+    // accepts though no path writes it today. Still the reviewer's words.
+    {
+      state: "denied",
+      review: {
+        outcome: "deny",
+        cause: null,
+        reason: "Writes outside.",
+        durationMs: "800",
+        usage,
+      },
+    },
+    {
+      state: "allowed_always",
+      review: {
+        outcome: "needs_user",
+        cause: "reviewer_concern",
+        reason: "Check it.",
+        durationMs: "1200",
+        usage,
+      },
+    },
+  ].map((record, index) => ({
+    requestId: `request-limit-${index}`,
+    runId: waiting.id,
+    order: String(index + 1),
+    kind: "permission",
+    answeredBy: "user",
+    reviewReason: null,
+    agentRequestId: `agent-limit-${index}`,
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+    ...record,
+  }));
+  for (const [locale, notes, toggle, items] of [
+    [
+      "en-US",
+      [
+        "Write did not run because you denied permission.Automatic review disagreed three times in a row, so this one was yours to decide.Review's concern: Third denial.Reviewed in 2s · 1.2K tokens",
+        "Bash did not run because you denied permission.Permission settings changed, so this review no longer counted.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Automatic review hadn't yet considered your new instructions.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Automatic review reached no decision.Reviewed in 0.5s · cost unknown",
+        "Bash did not run because you denied permission.Review's concern: Writes outside.Reviewed in 0.8s · 1.2K tokens",
+      ],
+      "You allowed 2",
+      [
+        "Bashgit statusYou allowed it onceAutomatic review disagreed three times in a row, so this one was yours to decide.Review's concern: Third denial.Reviewed in 2s · 1.2K tokens",
+        "Bashgit statusYou allowed it, and this task remembers the choiceReview's concern: Check it.Reviewed in 1.2s · 1.2K tokens",
+      ],
+    ],
+    [
+      "zh-CN",
+      [
+        "你拒绝了授权，本次 Write 未执行。自动审核已连续三次不同意，这一次交给了你。审核意见：Third denial.审核用时 2 秒 · 1200 tokens",
+        "你拒绝了授权，本次 Bash 未执行。授权设置变了，这次审核不再作数。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。自动审核当时还没考虑你的新指令。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。自动审核没有给出结论。审核用时 0.5 秒 · 花费未知",
+        "你拒绝了授权，本次 Bash 未执行。审核意见：Writes outside.审核用时 0.8 秒 · 1200 tokens",
+      ],
+      "你允许了 2 项",
+      [
+        "Bashgit status你允许了一次自动审核已连续三次不同意，这一次交给了你。审核意见：Third denial.审核用时 2 秒 · 1200 tokens",
+        "Bashgit status你允许了，并为本任务记住了这个选择审核意见：Check it.审核用时 1.2 秒 · 1200 tokens",
+      ],
+    ],
+  ]) {
+    render(
+      taskContentElement(
+        task({
+          approvalMode: "auto_review",
+          runs: [waiting],
+          uiHistory: records,
+        }),
+        "1",
+        {},
+        locale,
+      ),
+    );
+    const shown = screen.getAllByRole("note").map((note) => note.textContent);
+    assert.deepEqual(shown, notes);
+    // The reviewer's reason is never presented as the person's.
+    assert.ok(shown.every((note) => !/Reason:|理由：/.test(note)));
+    const button = screen.getByRole("button", { name: toggle });
+    fireEvent.click(button);
+    assert.deepEqual(
+      within(document.getElementById(button.getAttribute("aria-controls")))
+        .getAllByRole("listitem")
+        .map((listItem) => listItem.textContent),
+      items,
+    );
+    cleanup();
+  }
+});
+
+test("a handled step arriving under a live group keeps the group mounted and its header focused", () => {
+  const live = run({
+    phase: "running",
+    activity: { kind: "executing_tools", inFlight: "0" },
+    terminal: null,
+    tools: [technicalTool({ id: "bash-1", name: "Bash", state: "completed" })],
+  });
+  const handled = {
+    requestId: "request-handled",
+    runId: live.id,
+    order: "0",
+    kind: "permission",
+    state: "allowed_once",
+    answeredBy: "reviewer",
+    policyBasis: null,
+    reviewReason: "Within the task.",
+    review: null,
+    agentRequestId: "agent-handled",
+    permission: { toolName: "Bash" },
+    detail: '{"command":"git status"}',
+    itemCount: 1,
+    detailTruncated: false,
+    redacted: false,
+  };
+  const value = (uiHistory) =>
+    task({
+      runs: [live],
+      currentRunId: live.id,
+      currentRunPhase: "running",
+      uiHistory,
+    });
+  const view = render(taskContentElement(value([]), "1"));
+  const header = document.querySelector(".run-process-header");
+  assert.ok(header, "the live group has a header");
+  assert.equal(header.closest(".run-reading-flow").dataset.active, "true");
+  header.focus();
+  view.rerender(taskContentElement(value([handled]), "2"));
+  assert.ok(
+    screen.getByRole("button", { name: "1 handled automatically" }),
+    "the handled step reads under the group",
+  );
+  assert.equal(document.querySelector(".run-process-header"), header);
+  assert.ok(document.activeElement === header, "the header keeps focus");
+  view.rerender(taskContentElement(value([]), "3"));
+  assert.equal(document.querySelector(".run-process-header"), header);
+  assert.ok(document.activeElement === header, "the header keeps focus");
 });
 
 test("a run terminated for missing permission explains that it cannot continue", () => {
@@ -2725,6 +3086,7 @@ test("completed mixed groups summarize successful calls and keep the failure rea
   assert.equal(view.container.querySelector(".run-process-group"), null);
   fireEvent.click(screen.getByRole("button", { name: /^Completed/ }));
   const group = view.container.querySelector(".run-process-group");
+  assert.equal(group.closest(".run-reading-flow").dataset.active, "false");
   assert.ok(within(group).getByText("2 calls · 1 failed"));
   assert.ok(within(group).getByText("Could not access build output"));
   assert.equal(group.querySelectorAll(".run-process-tools > li").length, 1);
@@ -2888,6 +3250,43 @@ test("terminal transition preserves an explicitly expanded failure detail", asyn
   assert.ok(screen.getByRole("region", { name: "Details for Read" }));
 });
 
+test("reply typography targets only final and partial Markdown and preserves its structure", () => {
+  const response = [
+    "已完成 **Report**。",
+    "## 结果",
+    "**说明**",
+    "| 名称 | 描述 |\n| --- | --- |\n| A | B |",
+    "1. Parent\n   - Child with `code`",
+  ].join("\n\n");
+  for (const responseKind of ["final", "partial"]) {
+    const output = {
+      ...run().output,
+      commentary: ["## Progress"],
+      response,
+      responseKind,
+    };
+    const view = render(taskContentElement(task({ runs: [run({ output })] })));
+    const replies = view.container.querySelectorAll(
+      ".run-assistant-output .ai-markdown.agent-response",
+    );
+    assert.equal(replies.length, 1);
+    const reply = replies[0];
+    assert.equal(reply.dataset.outputDisposition, responseKind);
+    assert.equal(
+      reply.querySelector(":scope > p:first-child").textContent,
+      "已完成 Report。",
+    );
+    assert.equal(reply.querySelector(":scope > h2").textContent, "结果");
+    assert.ok(reply.querySelector(":scope > p + table th"));
+    assert.equal(
+      reply.querySelector(":scope > ol > li > ul > li code").textContent,
+      "code",
+    );
+    assert.equal(reply.querySelector(".message-info-bar"), null);
+    cleanup();
+  }
+});
+
 test("reply metadata stays with its response before a later user interjection", () => {
   for (const responseKind of ["final", "partial"]) {
     const value = task({
@@ -2996,6 +3395,66 @@ test("inline reply files precede the lightweight all-outputs link and reply meta
     "fixture-model",
   );
   assert.equal(metadata.querySelector(".message-info-copy"), null);
+});
+
+test("a reply whose only outputs are images links the Host's list, and one the list does not name does not", () => {
+  const picture = (id, presentationOrder) => ({
+    id: Buffer.from(id).toString("hex").padEnd(32, "0"),
+    displayPath: `generated-images/${id}.png`,
+    kind: "image",
+    anchor: { afterOutputCount: 1, presentationOrder },
+    sizeBytes: "16",
+    redacted: false,
+  });
+  const media = (output) => ({
+    outputs: [output],
+    tools: [
+      technicalTool({
+        name: "GenerateImage",
+        fileRefs: [
+          { id: output.id, title: "", displayPath: output.displayPath },
+        ],
+      }),
+    ],
+  });
+  const sky = picture("sky", "1");
+  const sea = picture("sea", "2");
+  const first = run({ id: "1", ...media(sky) });
+  const second = run({ id: "2", ...media(sea) });
+  const listed = (runId, output) => ({ ...output, runId });
+  const options = { outputsEnabled: true, onShowOutputs() {} };
+  const view = render(
+    taskContentElement(
+      task({
+        runs: [first, second],
+        conversationOutputs: [listed(first.id, sky), listed(second.id, sea)],
+      }),
+      "1",
+      options,
+    ),
+  );
+  const links = () =>
+    Array.from(
+      view.container.querySelectorAll(".run-outputs-link"),
+      (link) => link.closest("[data-run-id]")?.dataset.runId,
+    );
+  assert.deepEqual(links(), ["1", "2"]);
+  assert.equal(
+    view.container.querySelector(".run-outputs-link").textContent,
+    "View all outputs (2)",
+  );
+  // A reply with no output of its own links nothing.
+  view.rerender(
+    taskContentElement(
+      task({
+        runs: [{ ...first, outputs: [] }, second],
+        conversationOutputs: [listed(second.id, sea)],
+      }),
+      "2",
+      options,
+    ),
+  );
+  assert.deepEqual(links(), ["2"]);
 });
 
 test("failed runs without a response show recorded finish time and model below the notice", () => {
@@ -4168,24 +4627,20 @@ test("completed replies do not add a menu only to report a problem", () => {
   assert.equal(screen.queryByText("Report a problem"), null);
 });
 
-async function openRunDiagnostics(user) {
+async function reportRunError(user) {
   await user.click(screen.getByRole("button", { name: "Run actions" }));
-  await user.click(
-    await screen.findByRole("menuitem", { name: "View run details" }),
+  const report = await screen.findByRole("menuitem", {
+    name: "Report this error",
+  });
+  assert.equal(
+    screen.queryByRole("menuitem", { name: "View run details" }),
+    null,
   );
-  const dialog = screen.getByRole("dialog");
-  assert.equal(dialog.querySelector("details").open, false);
-  return dialog;
+  await user.click(report);
+  assert.equal(screen.queryByRole("dialog"), null);
 }
 
-async function expandTechnicalDetails(user, dialog) {
-  const disclosure = dialog.querySelector("details");
-  await user.click(within(dialog).getByText("Technical details"));
-  await waitFor(() => assert.ok(disclosure.querySelector("dl")));
-  assert.equal(disclosure.open, true);
-}
-
-test("provider failure details open for the exact historical Run", async () => {
+test("the Run menu reports the exact historical failure without a details dialog", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const historical = run({
     id: "8",
@@ -4208,30 +4663,30 @@ test("provider failure details open for the exact historical Run", async () => {
   const current = run({ id: "9" });
   const value = task({ runs: [historical, current] });
 
-  render(taskContentElement(value));
-  const menu = screen.getByRole("button", { name: "Run actions" });
-  assert.ok(screen.queryByText("View run details") === null);
-  assert.equal(screen.queryByRole("dialog"), null);
-  const historicalInfo = screen
-    .getByText("historical-model")
-    .closest(".message-info-bar");
-  assert.equal(historicalInfo?.dataset.latest, "false");
-  await user.click(menu);
-  await user.click(
-    await screen.findByRole("menuitem", { name: "View run details" }),
+  const reports = [];
+  render(
+    taskContentElement(value, "1", {
+      onReport: (request) => reports.push(request),
+    }),
   );
-  const diagnostics = screen.getByRole("dialog");
-  assert.doesNotMatch(diagnostics.textContent, /cannot be shown here/);
-  await expandTechnicalDetails(user, diagnostics);
-  assert.match(diagnostics.textContent, /cannot be shown here/);
-  assert.match(diagnostics.textContent, /historical-model/);
-  assert.match(diagnostics.textContent, /OpenAI Responses/);
-  assert.match(diagnostics.textContent, /provider_failure/);
-  assert.doesNotMatch(diagnostics.textContent, /fixture-model/);
-  await user.click(screen.getByRole("button", { name: "Close" }));
-  assert.equal(screen.queryByRole("dialog"), null);
-  await waitFor(() => assert.ok(document.activeElement === menu));
-  assert.equal(translate("zh-CN", "inspector.diagnostic_run"), "运行 ID");
+  assert.ok(screen.getByText("Model service request failed"));
+  assert.equal(
+    screen.getByText("historical-model").closest(".message-info-bar")?.dataset
+      .latest,
+    "false",
+  );
+  await reportRunError(user);
+  assert.deepEqual(reports, [
+    {
+      kind: "error",
+      taskId: "3",
+      sessions: ["3"],
+      runId: "8",
+      model: "historical-model",
+      errorSummary: "Model service request failed",
+      diagnostics: { source: "run", category: "provider_failure" },
+    },
+  ]);
 });
 
 test("tool-loop feedback offers input preparation only while eligible", () => {
@@ -4303,7 +4758,7 @@ test("tool-loop feedback offers input preparation only while eligible", () => {
   assert.equal(prepared.length, 1);
 });
 
-test("model error notices keep service text in technical details and leave settings and retry explicit", async () => {
+test("model error notices show service text literally and keep settings and retry explicit", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const detail = JSON.parse(
     await readFile(
@@ -4343,7 +4798,7 @@ test("model error notices keep service text in technical details and leave setti
     screen.getByText("The model service could not verify your credentials."),
   );
   const notice = document.querySelector(".run-terminal-activity");
-  assert.equal(screen.queryByText(detail.message), null);
+  assert.ok(within(notice).getByText(detail.message));
   assert.ok(notice.querySelector("img") === null);
   assert.ok(notice.querySelector("a") === null);
   await user.click(
@@ -4351,27 +4806,7 @@ test("model error notices keep service text in technical details and leave setti
   );
   assert.deepEqual(opened, ["account"]);
   assert.equal(prepared.length, 0);
-  await user.click(screen.getByRole("button", { name: "Run actions" }));
-  await user.click(
-    await screen.findByRole("menuitem", { name: "View run details" }),
-  );
-  const dialog = screen.getByRole("dialog");
-  assert.equal(within(dialog).queryByText(detail.message), null);
-  await expandTechnicalDetails(user, dialog);
-  assert.ok(within(dialog).getByText(detail.message));
-  assert.equal(screen.getByRole("dialog").querySelector("img"), null);
-  assert.ok(screen.getByText("future-code"));
-  assert.ok(screen.getByText("18446744073709551615 ms"));
-  assert.ok(
-    screen.getByText("MetaWork removed sensitive content from this detail."),
-  );
-  assert.equal(
-    screen.queryByText("No additional technical details were provided."),
-    null,
-  );
-  await user.click(screen.getByRole("button", { name: "Close" }));
-  assert.ok(screen.queryByRole("dialog") === null);
-  assert.equal(screen.queryByText(detail.message), null);
+  assert.equal(screen.queryByRole("dialog"), null);
   await user.click(screen.getByRole("button", { name: "Run actions" }));
   await user.click(
     await screen.findByRole("menuitem", { name: "Copy to input box" }),
@@ -4379,7 +4814,7 @@ test("model error notices keep service text in technical details and leave setti
   assert.equal(prepared.length, 1);
 });
 
-test("model error categories explain the failure in both locales without service text", async () => {
+test("both locales show the original service message below the localized reason", async () => {
   const detail = JSON.parse(
     await readFile(
       new URL("../src/product/control/model_error.fixture", import.meta.url),
@@ -4440,12 +4875,13 @@ test("model error categories explain the failure in both locales without service
         ),
       );
       assert.equal(notice.querySelectorAll(".ai-activity-copy > p").length, 1);
-      assert.doesNotMatch(container.textContent, /Upstream said/);
-      assert.equal(notice.querySelector("b"), null);
       assert.equal(
-        notice.querySelectorAll(".run-terminal-detail > span").length,
-        0,
+        notice.querySelector(
+          ".ai-activity-copy > p + span .run-service-message",
+        ).textContent,
+        "Upstream said: quota <b>1</b>",
       );
+      assert.equal(notice.querySelector("b"), null);
     }
   }
 });
@@ -4668,7 +5104,7 @@ function failedRunWithError(id, modelError, feedback, partial = false) {
   });
 }
 
-test("Bridge-valid Metask busy, balance and Custom 401 failures share their card summary and copy only Run diagnostics", async () => {
+test("busy, balance and Custom 401 errors show recovery inline and report the selected Run", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const balance = await metaskBalanceSample();
   const requestId = "req-" + "a".repeat(96);
@@ -4735,12 +5171,14 @@ test("Bridge-valid Metask busy, balance and Custom 401 failures share their card
     });
     sourceRun.input.text = "Private task input";
     sourceRun.output.commentary = ["Private response text"];
+    const reports = [];
     const value = decodeProductStateFixture(state).tasks[0];
     const view = render(
       taskContentElement(value, "1", {
         retryAvailable: true,
         onOpenSettings() {},
         recharge: { available: true, busy: false, onOpen() {} },
+        onReport: (request) => reports.push(request),
       }),
     );
     const card = view.container.querySelector(".run-terminal-activity");
@@ -4754,47 +5192,18 @@ test("Bridge-valid Metask busy, balance and Custom 401 failures share their card
       assert.ok(
         within(card).getByText(translate("en-US", "run.guidance.wait")),
       );
-    assert.equal(screen.queryByText(error.message), null);
-    const dialog = await openRunDiagnostics(user);
-    assert.ok(within(dialog).getByText(summary));
-    assert.equal(within(dialog).queryByText(error.message), null);
-    const id = within(dialog).queryByText("Service request ID");
-    if (error.requestId)
-      assert.equal(
-        id.nextElementSibling.querySelector("code").textContent,
-        error.requestId,
-      );
-    else assert.equal(id, null);
-    const finished =
-      within(dialog).getByText("Finished at").nextElementSibling.textContent;
-    assert.ok(finished && finished !== "Not recorded");
-    await user.click(
-      within(dialog).getByRole("button", { name: "Copy diagnostics" }),
-    );
-    const copied = await navigator.clipboard.readText();
-    await expandTechnicalDetails(user, dialog);
-    assert.ok(within(dialog).getByText(error.message));
-    assert.ok(
-      within(dialog).getByText(
-        translate("en-US", "run.model_error.kind." + error.category),
-      ),
-    );
-    const lines = [...dialog.querySelectorAll("dt")].map(
-      (dt) => dt.textContent + ": " + dt.nextElementSibling.textContent,
-    );
-    assert.deepEqual(copied.split("\n"), lines);
-    assert.ok(lines.includes("HTTP status: " + error.httpStatus));
-    assert.ok(
-      lines.includes("Model for this run: " + sourceRun.execution.model),
-    );
-    assert.doesNotMatch(copied, /Private task input|Private response text/);
-    await user.click(within(dialog).getByText("Technical details"));
-    await waitFor(() =>
-      assert.equal(within(dialog).queryByText(error.message), null),
-    );
-    assert.equal(
-      document.activeElement,
-      within(dialog).getByText("Technical details"),
+    assert.ok(within(card).getByText(error.message));
+    await reportRunError(user);
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].errorSummary, summary);
+    assert.equal(reports[0].runId, sourceRun.id);
+    assert.equal(reports[0].model, sourceRun.execution.model);
+    assert.equal(reports[0].diagnostics.requestId, error.requestId);
+    assert.equal(reports[0].diagnostics.httpStatus, error.httpStatus);
+    assert.equal("message" in reports[0].diagnostics, false);
+    assert.doesNotMatch(
+      JSON.stringify(reports[0]),
+      /Private task input|Private response text/,
     );
     view.unmount();
   }
@@ -4851,7 +5260,7 @@ test("Metask balance failures name the first-party reason and recharge only with
               translate(locale, "run.model_error.category.payment_required"),
             ),
           );
-          assert.ok(!notice.textContent.includes(sample.modelError.message));
+          assert.ok(notice.textContent.includes(sample.modelError.message));
           const buttons = [...notice.querySelectorAll("button")];
           assert.equal(buttons.length, 1);
           const [action] = buttons;
@@ -5024,7 +5433,7 @@ test("recharge stays unavailable while disconnected or an Account command is in 
   }
 });
 
-test("other sources omit service text and open model settings only for a Custom credential", async () => {
+test("other sources show service text and open model settings only for a Custom credential", async () => {
   const sample = await metaskBalanceSample();
   for (const source of ["custom_provider", null]) {
     for (const category of ["payment_required", "authentication"]) {
@@ -5065,7 +5474,7 @@ test("other sources omit service text and open model settings only for a Custom 
           translate("en-US", `run.model_error.category.${category}`),
         ),
       );
-      assert.equal(screen.queryByText(sample.modelError.message), null);
+      assert.ok(within(notice).getByText(sample.modelError.message));
       assert.ok(screen.queryByRole("button", { name: "Recharge" }) === null);
       assert.ok(
         screen.queryByRole("button", { name: "Open account settings" }) ===
@@ -5083,16 +5492,10 @@ test("other sources omit service text and open model settings only for a Custom 
   }
 });
 
-test("empty and fully cleaned service text uses the privacy placeholder in details; retained text stays plain", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
+test("partial replies omit empty or fully masked messages and preserve recovery advice", async () => {
   const sample = await metaskBalanceSample();
   const long = "Upstream https://example.test/x ".repeat(32).trim();
-  for (const [message, hidden] of [
-    ["", true],
-    ["**** ****", true],
-    ["**** quota", false],
-    [long, false],
-  ]) {
+  for (const message of ["", "**** ****", "**** quota", long]) {
     const error = {
       ...sample.modelError,
       category: "rate_limited",
@@ -5115,23 +5518,16 @@ test("empty and fully cleaned service text uses the privacy placeholder in detai
     });
     assert.ok(screen.getByText(reason));
     assert.ok(screen.getByText(translate("en-US", "run.guidance.wait")));
-    if (message) assert.equal(screen.queryByText(message), null);
-    const dialog = await openRunDiagnostics(user);
-    assert.ok(within(dialog).getByText(reason));
-    await expandTechnicalDetails(user, dialog);
-    const value =
-      within(dialog).getByText("Service message").nextElementSibling;
+    const service = view.container.querySelector(".run-service-message");
     assert.equal(
-      value.textContent,
-      hidden ? translate("en-US", "run.model_error.message_hidden") : message,
+      service?.textContent,
+      message === "" || message === "**** ****" ? undefined : message,
     );
-    assert.equal(value.childElementCount, 0);
-    if (message === long)
-      assert.ok(
-        within(dialog).getByText(
-          translate("en-US", "run.model_error.upstream_truncated"),
-        ),
-      );
+    assert.equal(
+      view.container.querySelector(".run-terminal-activity a"),
+      null,
+    );
+    assert.equal(screen.queryByRole("dialog"), null);
     view.unmount();
   }
 });
@@ -5210,9 +5606,11 @@ test("supplemental model errors retain the primary failure and do not offer acco
       }),
     ],
   });
+  const reports = [];
   render(
     taskContentElement(value, "1", {
       synchronized: true,
+      onReport: (request) => reports.push(request),
       onOpenSettings() {
         throw new Error("must not recover a supplemental error");
       },
@@ -5224,24 +5622,15 @@ test("supplemental model errors retain the primary failure and do not offer acco
     screen.queryByRole("button", { name: "Open account settings" }),
     null,
   );
-  await user.click(screen.getByRole("button", { name: "Run actions" }));
-  await user.click(
-    await screen.findByRole("menuitem", { name: "View run details" }),
-  );
-  const dialog = screen.getByRole("dialog");
-  assert.ok(within(dialog).getByText("The run did not complete normally."));
-  assert.equal(screen.queryByText(detail.message), null);
-  await expandTechnicalDetails(user, dialog);
-  assert.ok(
-    screen.getByText(
-      "The following model error also occurred. The main reason this request ended is shown above.",
-    ),
-  );
-  assert.ok(screen.getByText(detail.message));
+  await reportRunError(user);
+  assert.deepEqual(reports[0].diagnostics, {
+    source: "run",
+    category: "event_pipeline_failure",
+  });
+  assert.equal(reports[0].errorSummary, "The run did not complete normally.");
 });
 
-test("inline diagnostics stay absent for other failures and preserve safe exact Run facts", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
+test("the run menu stays absent without a report or retry action and the model label stays plain text", () => {
   const value = task({
     runs: [
       run({
@@ -5256,38 +5645,11 @@ test("inline diagnostics stay absent for other failures and preserve safe exact 
     ],
   });
   render(taskContentElement(value));
-  const menu = screen.getByRole("button", { name: "Run actions" });
+  assert.equal(screen.queryByRole("button", { name: "Run actions" }), null);
   const model = document.querySelector(".message-info-model");
   assert.equal(model.textContent, "<img src=x onerror=alert(1)>");
   assert.equal(model.querySelector("img"), null);
   assert.ok(screen.queryByRole("dialog") === null);
-  menu.focus();
-  await user.click(menu);
-  await user.click(
-    await screen.findByRole("menuitem", { name: "View run details" }),
-  );
-  const details = screen.getByRole("dialog");
-  await expandTechnicalDetails(user, details);
-  assert.equal(
-    screen.queryByText("No additional technical details are available."),
-    null,
-  );
-  assert.ok(within(details).getByText("<img src=x onerror=alert(1)>"));
-  assert.ok(details.querySelector("img") === null);
-  await user.click(screen.getByRole("button", { name: "Close" }));
-  await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
-  cleanup();
-  for (const cause of [null, "tool_failure"]) {
-    render(
-      taskContentElement(
-        task({
-          runs: [run({ phase: "failed", terminal: terminal("failed", cause) })],
-        }),
-      ),
-    );
-    assert.ok(screen.queryByText("View run details") === null);
-    cleanup();
-  }
 });
 
 test("typed Run activity uses safe localized labels", () => {
@@ -5386,32 +5748,27 @@ test("typed Run activity uses safe localized labels", () => {
 
 test("tool activity describes open calls without inferring execution from Tool records", () => {
   const cases = [
-    ["1", ["Read"], "Inspecting the workspace", "正在检查工作区"],
-    ["1", ["Edit"], "Updating content", "正在更新内容"],
-    ["1", ["Bash"], "Running an operation", "正在运行操作"],
-    ["1", ["GenerateImage"], "Processing 1 tool call", "正在处理 1 项工具调用"],
+    ["1", ["Read"], "Reading", "正在读取"],
+    ["1", ["Edit"], "Editing", "正在编辑"],
+    ["1", ["Bash"], "Running", "正在运行"],
+    ["1", ["GenerateImage"], "Generating an image", "正在生成图片"],
+    ["1", ["ManageMcp"], "Managing MCP server", "正在管理 MCP 服务"],
     [
       "1",
-      ["mcp__demo__fetch_web"],
-      "Processing 1 tool call",
-      "正在处理 1 项工具调用",
+      ["ManageScheduledTasks"],
+      "Managing scheduled tasks",
+      "正在管理定时任务",
     ],
+    ["1", ["mcp__demo__fetch_web"], "Calling", "正在调用"],
     ["1", [], "Processing 1 tool call", "正在处理 1 项工具调用"],
-    ["1", ["Read", "Bash"], "Processing 1 tool call", "正在处理 1 项工具调用"],
-    ["2", ["Read", "Bash"], "Processing 2 tool calls", "正在处理 2 项工具调用"],
-    ["2", ["Read"], "Processing 2 tool calls", "正在处理 2 项工具调用"],
+    ["1", ["Read", "Bash"], "Reading", "正在读取"],
+    ["2", ["Read", "Bash"], "Reading", "正在读取"],
+    ["2", ["Read"], "Reading", "正在读取"],
     ["2", [], "Processing 2 tool calls", "正在处理 2 项工具调用"],
     ["12345", [], "Processing 12,345 tool calls", "正在处理 12,345 项工具调用"],
-    [null, ["Read"], "Processing tool calls", "正在处理工具调用"],
+    [null, ["Read"], "Reading", "正在读取"],
     [null, [], "Processing tool calls", "正在处理工具调用"],
   ];
-  function groupLabel(names, locale) {
-    const kind = names[0].startsWith("mcp__")
-      ? "mcp"
-      : names[0].replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
-    const title = translate(locale, "process." + kind + ".running");
-    return title;
-  }
   for (const [inFlight, names, english, chinese] of cases) {
     const value = run({
       phase: "running",
@@ -5444,7 +5801,7 @@ test("tool activity describes open calls without inferring execution from Tool r
       assert.equal(
         view.container.querySelector(".run-stage .run-process-heading strong")
           .textContent,
-        names.length ? groupLabel(names, locale) : expected,
+        expected,
       );
       view.rerender(
         localizedView(
@@ -5466,6 +5823,38 @@ test("tool activity describes open calls without inferring execution from Tool r
       view.unmount();
     }
   }
+});
+
+test("an expanded group distinguishes MCP management from calling a server tool", () => {
+  const value = run({
+    phase: "running",
+    activity: { kind: "waiting_model" },
+    terminal: null,
+    tools: [
+      technicalTool({ name: "ManageMcp" }),
+      technicalTool({ id: "tool-2", order: "2", name: "mcp__demo__lookup" }),
+    ],
+  });
+  const view = render(
+    localizedView(
+      createElement(RunProcess, {
+        ...runProcessProps(value),
+        expanded: true,
+        onExpandedChange() {},
+      }),
+      "zh-CN",
+    ),
+  );
+  assert.equal(
+    view.container.querySelector(".run-process-group strong").textContent,
+    "已执行 1 次 MCP 管理操作 · 已调用 1 次",
+  );
+  assert.deepEqual(
+    [...view.container.querySelectorAll(".run-process-tool-name")].map(
+      (row) => row.textContent,
+    ),
+    ["已管理 MCP 服务", "已调用"],
+  );
 });
 
 test("Work process does not duplicate Tool file references", () => {
@@ -6533,6 +6922,46 @@ test("Markdown preview renders documents, switches to source, and preserves mode
   assert.ok(screen.getByRole("heading", { name: "Updated" }));
 });
 
+test("CSV opens as a table with a source view, while incomplete or invalid data stays in source", () => {
+  const content = 'City,Sales\n"Shanghai, CN",12\n';
+  const preview = {
+    state: "ready",
+    content,
+    redacted: false,
+    truncated: false,
+  };
+  const element = (values = {}) =>
+    filePreviewElement({
+      selected: { id: "sales", displayPath: "sales.csv", title: "sales.csv" },
+      phase: "settled",
+      preview: { ...preview, ...values },
+    });
+  const view = render(element());
+  const table = screen.getByRole("table");
+  assert.ok(within(table).getByRole("cell", { name: "Shanghai, CN" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Source" }));
+  assert.equal(screen.queryByRole("table"), null);
+  assert.equal(
+    document.querySelector(".task-panel-code-source code").textContent,
+    content,
+  );
+  fireEvent.click(screen.getByRole("tab", { name: "Preview" }));
+  assert.ok(screen.getByRole("table"));
+  for (const values of [
+    { truncated: true },
+    { redacted: true },
+    { content: 'City,Sales\n"unfinished,12' },
+  ]) {
+    view.rerender(element(values));
+    assert.equal(screen.queryByRole("table"), null);
+    assert.equal(screen.queryByRole("tablist"), null);
+    assert.equal(
+      document.querySelector(".task-panel-code-source code").textContent,
+      values.content ?? content,
+    );
+  }
+});
+
 test("HTML and scripts appear only as inert source in the task panel", async () => {
   for (const path of ["notes.txt", "script.js", "page.html", "page.HTM"]) {
     const content =
@@ -6660,11 +7089,19 @@ test("manual and fallback permission cards keep keyboard-driven decisions usable
     } else {
       assert.equal(screen.queryByRole("status"), null);
     }
-    assert.equal(screen.queryByText(/could not finish/), null);
+    assert.equal(
+      screen.queryByText(/couldn't finish and made no judgment/),
+      null,
+    );
     const user = userEvent.setup({ document: dom.window.document });
     screen.getByRole("button", { name: "Request information" }).focus();
     await user.keyboard("{Enter}");
-    if (state === "needs_user") assert.ok(screen.getByText(/could not finish/));
+    if (state === "needs_user")
+      assert.ok(
+        screen.getByText(
+          /couldn't finish and made no judgment. That doesn't mean the operation is unsafe/,
+        ),
+      );
     assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
     assert.equal(
       screen.getByRole("button", { name: "Allow once" }).disabled,
@@ -6689,15 +7126,9 @@ test("permission actions expose all and only Host choices without granting on re
   const labels = {
     deny_once: "Deny",
     allow_once: "Allow once",
-    allow_session: "Allow future identical operations",
-    deny_session: "Deny future identical operations",
+    allow_session: "Always allow",
   };
-  for (const sessionChoices of [
-    [],
-    ["allow_session"],
-    ["deny_session"],
-    ["allow_session", "deny_session"],
-  ]) {
+  for (const sessionChoices of [[], ["allow_session"]]) {
     const responses = [];
     const availableChoices = ["deny_once", "allow_once", ...sessionChoices];
     const view = render(
@@ -6762,8 +7193,9 @@ test("permission actions expose all and only Host choices without granting on re
           translate("en-US", "approval.scope_session_available"),
         ),
       );
-      assert.ok(
-        screen.getByText(translate("en-US", "approval.session_expiry")),
+      assert.equal(
+        view.container.querySelectorAll(".approval-session-scope p").length,
+        1,
       );
     }
     assert.equal(
@@ -6774,7 +7206,56 @@ test("permission actions expose all and only Host choices without granting on re
   }
 });
 
-test("permission actions withhold Session choices without a valid candidate", () => {
+test("the card offers exactly the choices the Host publishes, and judges none itself", () => {
+  // The Host hides a remembered allow the card cannot state; the card does
+  // not second-guess what it publishes.
+  for (const [candidate, availableChoices] of [
+    [
+      { ruleId: "rule-1", scope: "exact_arguments" },
+      ["deny_once", "allow_once"],
+    ],
+    [
+      { ruleId: "rule-1", scope: "exact_arguments" },
+      ["deny_once", "allow_once", "allow_session"],
+    ],
+    // Whatever the request carries, the Host's choices are the card's.
+    [null, ["deny_once", "allow_once", "allow_session"]],
+  ]) {
+    const view = render(
+      localizedView(
+        createElement(ApprovalPanel, {
+          pending: {
+            requestId: "host-choices",
+            tool: "GenerateImage",
+            presentation: null,
+            args: "{}",
+            candidate,
+            availableChoices,
+          },
+          task: {
+            uiHistory: [],
+            restorePermission: null,
+            permissionReviewState: "idle",
+          },
+          busy: false,
+          responsePhase: "idle",
+          respond() {},
+        }),
+      ),
+    );
+    assert.deepEqual(
+      Array.from(
+        view.container.querySelectorAll("button.approval-choice"),
+        (button) => button.dataset.choice,
+      ).sort(),
+      [...availableChoices].sort(),
+    );
+    assert.equal(
+      view.container.querySelector(".approval-session-scope") !== null,
+      availableChoices.includes("allow_session"),
+    );
+    cleanup();
+  }
   for (const candidate of [null, undefined]) {
     const responses = [];
     const view = render(
@@ -6786,12 +7267,7 @@ test("permission actions withhold Session choices without a valid candidate", ()
             presentation: null,
             args: "{}",
             candidate,
-            availableChoices: [
-              "deny_once",
-              "allow_once",
-              "deny_session",
-              "allow_session",
-            ],
+            availableChoices: ["deny_once", "allow_once"],
           },
           task: {
             uiHistory: [],
@@ -6808,10 +7284,7 @@ test("permission actions withhold Session choices without a valid candidate", ()
       view.container.querySelectorAll("button.approval-choice").length,
       2,
     );
-    assert.equal(
-      screen.queryByRole("button", { name: /future identical operations/ }),
-      null,
-    );
+    assert.equal(screen.queryByRole("button", { name: /^Always / }), null);
     assert.equal(view.container.querySelector(".approval-session-scope"), null);
     assert.equal(
       screen
@@ -6858,8 +7331,8 @@ test("permission actions remeasure card width and option text without changing t
     tool: "GenerateImage",
     presentation: null,
     args: "",
-    candidate: null,
-    availableChoices: ["deny_once", "allow_once"],
+    candidate: { ruleId: "image-rule", scope: "exact_arguments" },
+    availableChoices: ["deny_once", "allow_once", "allow_session"],
   };
   const element = (args = "") =>
     localizedView(
@@ -6879,6 +7352,13 @@ test("permission actions remeasure card width and option text without changing t
     const view = render(element());
     const frame = view.container.querySelector(".approval-frame");
     assert.equal(frame.dataset.layout, "compact");
+    assert.equal(frame.querySelector("pre"), null);
+    const choices = () =>
+      Array.from(
+        frame.querySelectorAll("button.approval-choice"),
+        (button) => button.dataset.choice,
+      );
+    assert.deepEqual(choices(), ["allow_once", "deny_once", "allow_session"]);
     assert.notEqual(
       document.activeElement,
       view.container.querySelector(".approval-primary"),
@@ -6886,11 +7366,15 @@ test("permission actions remeasure card width and option text without changing t
     availableWidth = 360;
     await act(async () => resize());
     assert.equal(frame.dataset.layout, "vertical");
+    assert.deepEqual(choices(), ["allow_session", "allow_once", "deny_once"]);
     availableWidth = 650;
     await act(async () => resize());
     assert.equal(frame.dataset.layout, "compact");
     view.rerender(element('{"prompt":"Starry sky"}'));
-    assert.equal(frame.dataset.layout, "horizontal");
+    assert.equal(frame.dataset.layout, "compact");
+    assert.deepEqual(choices(), ["allow_once", "deny_once", "allow_session"]);
+    assert.doesNotMatch(frame.textContent, /Starry sky/);
+    assert.ok(frame.querySelector(".approval-session-scope"));
     optionWidth = 360;
     await act(async () => resize());
     assert.equal(
@@ -6900,7 +7384,7 @@ test("permission actions remeasure card width and option text without changing t
     );
     optionWidth = 90;
     await act(async () => resize());
-    assert.equal(frame.dataset.layout, "horizontal");
+    assert.equal(frame.dataset.layout, "compact");
     assert.deepEqual(
       decisions,
       [],
@@ -6924,25 +7408,77 @@ test("permission actions remeasure card width and option text without changing t
   }
 });
 
-test("ApprovalPanel does not expose an intervention during automatic review", () => {
-  const markup = renderToStaticMarkup(
-    localizedView(
-      createElement(ApprovalPanel, {
-        pending: {},
-        task: {
-          uiHistory: [],
-          restorePermission: null,
-          permissionReviewState: "reviewing",
+test("the same request can pass silently to a person and return to background review", () => {
+  const waiting = run({
+    id: "7",
+    phase: "waiting_ui",
+    activity: { kind: "waiting_user" },
+    terminal: null,
+  });
+  const pending = {
+    requestId: "request-review",
+    runId: "7",
+    order: "1",
+    redacted: false,
+    kind: "permission",
+    toolNamespace: "builtin",
+    tool: "Bash",
+    toolBinding: "builtin:Bash",
+    presentation: { kind: "command", command: "git status", description: "" },
+    args: '{"command":"git status"}',
+    policyGeneration: "1",
+    canonicalArgumentsDigest: "digest-review",
+    candidate: null,
+    availableChoices: ["deny_once", "allow_once"],
+    unattendedDeadlineUnixMs: null,
+  };
+  for (const [locale, allow, review] of [
+    ["en-US", "Allow once", /Automatic review/i],
+    ["zh-CN", "允许一次", /自动审核中/],
+  ]) {
+    const responses = [];
+    const content = (state, revision) =>
+      taskContentElement(
+        task({
+          currentRunId: waiting.id,
+          currentRunPhase: "waiting_ui",
+          runs: [waiting],
+          pendingUi: pending,
+          approvalMode: "auto_review",
+          permissionReviewState: state,
+          permissionReviewStartedAtUnixMs:
+            state === "reviewing" ? "1765000000000" : null,
+        }),
+        revision,
+        {
+          renderPendingUi: (props) =>
+            createElement(ApprovalPanel, { ...props, responsePhase: "idle" }),
+          onRespond: (payload) => responses.push(payload),
         },
-        busy: false,
-        responsePhase: "idle",
-        respond() {
-          assert.fail("automatic review must not render manual actions");
-        },
-      }),
-    ),
-  );
-  assert.equal(markup, "");
+        locale,
+      );
+    const view = render(content("reviewing", "1"));
+    const assertSilent = () => {
+      assert.doesNotMatch(view.container.textContent, review);
+      assert.equal(
+        view.container.querySelector(".ai-exchange-intervention, .run-stage"),
+        null,
+      );
+      assert.equal(screen.queryByRole("button", { name: allow }), null);
+    };
+    assertSilent();
+    view.rerender(content("needs_user", "2"));
+    assert.ok(screen.getByRole("button", { name: allow }));
+    view.rerender(content("reviewing", "3"));
+    assertSilent();
+    assert.deepEqual(responses, []);
+    view.rerender(content("needs_user", "4"));
+    fireEvent.click(screen.getByRole("button", { name: allow }));
+    assert.deepEqual(responses, [
+      { kind: "permission", permission: "allow_once" },
+    ]);
+    cleanup();
+  }
 });
 
 test("permission intervention never exposes internal Run identity", () => {
@@ -6988,10 +7524,7 @@ test("permission intervention never exposes internal Run identity", () => {
   assert.match(markup, /class="ai-intervention approval-panel"/);
   assert.match(markup, /data-kind="permission"/);
   assert.match(markup, /Allow this command to run/);
-  assert.doesNotMatch(
-    markup,
-    /Your confirmation|detail-field-label|Only this operation|npm test/,
-  );
+  assert.doesNotMatch(markup, /Your confirmation|detail-field-label|npm test/);
   assert.equal((markup.match(/approval-primary/g) ?? []).length, 1);
   assert.doesNotMatch(markup, /8472|work item/i);
 });
@@ -7013,12 +7546,7 @@ test("permission intervention exposes Session scope before deciding and explains
     policyGeneration: "1",
     canonicalArgumentsDigest: "digest-1",
     candidate: { ruleId: "rule-1", scope: "exact_arguments" },
-    availableChoices: [
-      "deny_once",
-      "deny_session",
-      "allow_once",
-      "allow_session",
-    ],
+    availableChoices: ["deny_once", "allow_once", "allow_session"],
     unattendedDeadlineUnixMs: null,
   };
   const previous = {
@@ -7026,7 +7554,7 @@ test("permission intervention exposes Session scope before deciding and explains
     runId: "8472",
     order: "1",
     kind: "permission",
-    state: "allowed_always",
+    state: "allowed_once",
     agentRequestId: "agent-request-1",
     permission: {
       requestId: "request-1",
@@ -7073,29 +7601,19 @@ test("permission intervention exposes Session scope before deciding and explains
 
   assert.ok(screen.getByRole("button", { name: "Deny" }));
   assert.ok(screen.getByRole("button", { name: "Allow once" }));
+  assert.ok(screen.getByRole("button", { name: "Always allow" }));
   assert.ok(
-    screen.getByRole("button", { name: "Allow future identical operations" }),
+    screen.getByText(translate("en-US", "approval.scope_command_session")),
   );
-  assert.ok(
-    screen.getByRole("button", { name: "Deny future identical operations" }),
-  );
-  assert.ok(
-    screen.getByText(translate("en-US", "approval.scope_session_available")),
-  );
-  assert.ok(screen.getByText(translate("en-US", "approval.session_expiry")));
   assert.equal(screen.queryByRole("note"), null);
   await user.click(screen.getByRole("button", { name: "Request information" }));
   assert.match(
     screen.getByRole("note").textContent,
-    /matches the previous session rule/,
+    /previous approval applied only to that request/,
   );
-  assert.match(
-    screen.getByText(/The full operation details must match/).textContent,
-    /match this request exactly/,
-  );
-
   const sessionAllow = screen.getByRole("button", {
-    name: "Allow future identical operations",
+    name: "Always allow",
+    description: translate("en-US", "approval.scope_command_session"),
   });
   await user.click(sessionAllow);
   assert.deepEqual(responses, [
@@ -7122,12 +7640,7 @@ test("permission actions disable every decision while sending or awaiting Host c
             presentation: null,
             args: "{}",
             candidate: { ruleId: "image-rule", scope: "exact_arguments" },
-            availableChoices: [
-              "deny_once",
-              "allow_once",
-              "allow_session",
-              "deny_session",
-            ],
+            availableChoices: ["deny_once", "allow_once", "allow_session"],
           },
           task: {
             uiHistory: [],
@@ -7143,12 +7656,12 @@ test("permission actions disable every decision while sending or awaiting Host c
     const buttons = [
       ...view.container.querySelectorAll("button.approval-choice"),
     ];
-    assert.equal(buttons.length, 4);
+    assert.equal(buttons.length, 3);
     for (const button of buttons) {
       assert.equal(button.disabled, disabled);
       fireEvent.click(button);
     }
-    assert.equal(responses.length, disabled ? 0 : 4);
+    assert.equal(responses.length, disabled ? 0 : 3);
     cleanup();
   }
 });
@@ -7740,7 +8253,7 @@ test("task information uses a keyboard-accessible icon and retains creation MCP 
     assert.equal(screen.queryByRole("combobox"), null);
     assert.match(
       document.body.textContent,
-      /current mode of this conversation.*Change it in the composer/,
+      /this task's current mode.*Change it in the composer/,
     );
     assert.match(document.body.textContent, /not current connection status/);
     await user.keyboard("{Escape}");
@@ -8455,13 +8968,26 @@ async function renderAppFixture(
       if (snapshotFailure) throw new Error("fixture synchronization failure");
       return productStateFixture(snapshot, scope);
     },
-    previewFile: (target, options) =>
+    "files.preview": (target, options) =>
       new Promise((resolve, reject) =>
         previews.push({ target, options, resolve, reject }),
       ),
-    fileChangeDiff: (...ids) =>
+    // A file's picture in place asks for the Host's reduced image; it is
+    // answered here like a preview, so a test resolves either the same way.
+    "media.thumbnail": (target, options) =>
+      fileKinds.has(target.kind)
+        ? new Promise((resolve, reject) =>
+            previews.push({
+              target,
+              options,
+              resolve: (value) => resolve(reducedFrom(value)),
+              reject,
+            }),
+          )
+        : Promise.resolve({ state: "missing" }),
+    "files.diff": (...ids) =>
       new Promise((resolve, reject) => diffs.push({ ids, resolve, reject })),
-    readRunProcess: (taskId, runId, afterOrder) =>
+    "tasks.process": (taskId, runId, afterOrder) =>
       runToolsLoaderFor(
         snapshot.tasks.find((task) => task.id === taskId)?.runs ?? [],
         snapshot.securityEpoch ?? "1",
@@ -8480,6 +9006,12 @@ async function renderAppFixture(
         name.slice("workspaces.".length),
         fn,
       );
+    else if (name.startsWith("files."))
+      ctx.mock.method(FileRequests.prototype, name.slice("files.".length), fn);
+    else if (name.startsWith("media."))
+      ctx.mock.method(MediaRequests.prototype, name.slice("media.".length), fn);
+    else if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -8624,7 +9156,7 @@ test("App compact errors stay local and their diagnostics survive dismissing the
     1440,
     {},
     {
-      compact: async () => {
+      "tasks.compact": async () => {
         throw new Error("safe-compact-diagnostic");
       },
       "workspaces.refreshSkillCatalog": async () => ({
@@ -8687,7 +9219,7 @@ test("App opens unreferenced workspace files in preview tabs and revokes them wi
     1440,
     {},
     {
-      listWorkspaceDirectory: async (...args) => {
+      "files.listDirectory": async (...args) => {
         listings.push(args);
         return {
           state: "ready",
@@ -8742,18 +9274,129 @@ test("App opens unreferenced workspace files in preview tabs and revokes them wi
   assert.equal(screen.queryByRole("treeitem"), null);
 });
 
-test("the conversation outputs link opens a persistent output tab beside file previews and the internal tree", async (ctx) => {
+test("reply cards open workspace results directly and reuse the same tabs as the delivery list", async (ctx) => {
+  const outputs = ["results/notes.md", "results/report.docx"].map(
+    (displayPath, index) => ({
+      id: (index === 0 ? "01" : "02").repeat(16),
+      displayPath,
+      redacted: false,
+      sizeBytes: "42",
+    }),
+  );
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    { outputs },
+    {
+      "files.describe": async (target) => ({
+        state: "ready",
+        file: {
+          kind: "file",
+          sizeBytes: "42",
+          previewable: target.outputId === outputs[0].id,
+        },
+      }),
+    },
+  );
+  const task = fixture.snapshot.tasks[0];
+  fixture.snapshot.capabilities.typedOutputs = true;
+  task.conversationOutputs = outputs.map((output) => ({
+    ...output,
+    runId: task.runs[0].id,
+  }));
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  const notes = await screen.findByRole("button", {
+    name: "Preview notes.md, 42 B",
+  });
+  const report = screen.getByRole("button", {
+    name: "Preview report.docx, 42 B",
+  });
+  assertTaskPanelShellHidden();
+  assert.equal(fixture.previews.length, 0);
+  await user.click(notes);
+  const panel = within(document.getElementById("task-panel"));
+  assert.ok(panel.getByRole("tab", { name: "notes.md", selected: true }));
+  assert.ok(!panel.queryByRole("tab", { name: "Delivered files" }));
+  assert.deepEqual(
+    fixture.previews[0].target,
+    workspaceTarget("results/notes.md"),
+  );
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "# Results",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  assert.ok(panel.getByRole("heading", { name: "Results" }));
+  await user.click(panel.getByRole("tab", { name: "Source" }));
+  assert.ok(!panel.queryByRole("heading", { name: "Results" }));
+  await user.click(notes);
+  assert.ok(panel.getByRole("tab", { name: "Preview", selected: true }));
+  assert.ok(panel.getByRole("heading", { name: "Results" }));
+  assert.equal(fixture.previews.length, 1);
+
+  await user.click(report);
+  assert.ok(panel.getByRole("tab", { name: "report.docx", selected: true }));
+  assert.ok(!panel.queryByRole("tab", { name: "Delivered files" }));
+  assert.deepEqual(
+    fixture.previews[1].target,
+    workspaceTarget("results/report.docx"),
+  );
+  await act(async () =>
+    fixture.previews[1].resolve({
+      state: "unsupported",
+      content: "",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  const details = within(panel.getByRole("tabpanel", { name: "report.docx" }));
+  assert.ok(details.getByText("report.docx"));
+  assert.ok(details.getByText("This file cannot be previewed"));
+  await user.click(details.getByRole("button", { name: "More file actions" }));
+  const menu = await screen.findByRole("menu", { name: "File actions" });
+  assert.ok(within(menu).getByRole("menuitem", { name: "Open folder" }));
+  await user.keyboard("{Escape}");
+  await user.click(
+    screen.getByRole("button", { name: "View all outputs (2)" }),
+  );
+  await user.click(await panel.findByRole("button", { name: "report.docx" }));
+  assert.ok(panel.getByRole("tab", { name: "report.docx", selected: true }));
+  assert.ok(panel.getByText("This file cannot be previewed"));
+  assert.equal(fixture.previews.length, 2);
+
+  fixture.snapshot.workspaces[0].authorization = "unavailable";
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.ok(!panel.queryByRole("tab", { name: "report.docx" })),
+  );
+  assert.ok(!panel.queryByRole("tab", { name: "notes.md" }));
+  assert.ok(screen.getByRole("group", { name: "report.docx, 42 B" }));
+});
+
+function assertOutputsWithoutTabs(panel) {
+  assert.ok(panel.getByRole("searchbox", { name: "Search files" }));
+  assert.ok(!panel.queryByRole("tablist", { hidden: true }));
+  assert.ok(!panel.queryByRole("tab", { hidden: true }));
+  assert.ok(!panel.queryByRole("button", { name: "Close Delivered files" }));
+}
+
+test("the conversation outputs link shows the file list without tabs until a preview opens", async (ctx) => {
   let listings = 0;
   const fixture = await renderAppFixture(
     ctx,
     1440,
     {},
     {
-      describeFile: async () => ({
+      "files.describe": async () => ({
         state: "ready",
         file: { kind: "file", sizeBytes: "12", previewable: true },
       }),
-      listWorkspaceDirectory: async () => {
+      "files.listDirectory": async () => {
         listings++;
         return {
           state: "ready",
@@ -8783,13 +9426,13 @@ test("the conversation outputs link opens a persistent output tab beside file pr
     null,
   );
   fireEvent.click(screen.getByRole("button", { name: "View all outputs (1)" }));
-  assert.ok(screen.getByRole("tab", { name: "Delivered files" }));
+  const panel = within(document.getElementById("task-panel"));
+  assertOutputsWithoutTabs(panel);
   assert.equal(listings, 0);
-  fireEvent.click(
-    await within(document.querySelector("#task-panel")).findByRole("button", {
-      name: "report.txt",
-    }),
-  );
+  fireEvent.click(panel.getByRole("button", { name: "Show file tree" }));
+  await panel.findByRole("treeitem", { name: "source.md" });
+  assert.equal(listings, 1);
+  fireEvent.click(await panel.findByRole("button", { name: "report.txt" }));
   await act(async () =>
     fixture.previews[0].resolve({
       state: "ready",
@@ -8798,27 +9441,99 @@ test("the conversation outputs link opens a persistent output tab beside file pr
       redacted: false,
     }),
   );
-  assert.equal(
-    screen
-      .getByRole("tab", { name: "report.txt" })
-      .getAttribute("aria-selected"),
-    "true",
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
-  await screen.findByRole("treeitem", { name: "source.md" });
-  assert.equal(listings, 1);
-  fireEvent.click(screen.getByRole("tab", { name: "Delivered files" }));
-  assert.equal(screen.queryByText("Delivered report"), null);
-  fireEvent.click(screen.getByRole("tab", { name: "report.txt" }));
-  assert.ok(screen.getByText("Delivered report"));
+  const tabs = within(panel.getByRole("tablist", { name: "Open items" }));
+  assert.ok(tabs.getByRole("tab", { name: "report.txt", selected: true }));
+  const back = tabs.getByRole("tab", {
+    name: "Delivered files",
+    selected: false,
+  });
+  assert.equal(back.getAttribute("aria-label"), "Delivered files");
+  assert.equal(back.textContent.trim(), "");
+  assert.ok(back.querySelector("svg"));
+  assert.ok(!tabs.queryByRole("button", { name: "Close Delivered files" }));
+  fireEvent.click(back);
+  assert.ok(tabs.getByRole("tab", { name: "Delivered files", selected: true }));
+  assert.ok(panel.getByRole("searchbox", { name: "Search files" }));
+  assert.ok(!panel.queryByText("Delivered report"));
+  fireEvent.click(tabs.getByRole("tab", { name: "report.txt" }));
+  assert.ok(panel.getByText("Delivered report"));
   assert.equal(fixture.previews.length, 1);
-  fireEvent.click(screen.getByRole("button", { name: "Close report.txt" }));
-  assert.equal(
-    screen
-      .getByRole("tab", { name: "Delivered files" })
-      .getAttribute("aria-selected"),
-    "true",
+  fireEvent.click(tabs.getByRole("button", { name: "Close report.txt" }));
+  assertOutputsWithoutTabs(panel);
+  assert.ok(await panel.findByRole("button", { name: "report.txt" }));
+});
+
+test("the Delivered files tab restores filters after opening a file from the default side panel", async (ctx) => {
+  const outputs = ["Report.csv", "Notes.md", "Report.md"].map(
+    (displayPath, index) => ({
+      id: String(index + 1).padStart(32, "0"),
+      displayPath,
+      sizeBytes: "42",
+      redacted: false,
+    }),
   );
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    { outputs },
+    {
+      "files.describe": async () => ({
+        state: "ready",
+        file: { kind: "file", sizeBytes: "42", previewable: true },
+      }),
+    },
+  );
+  const task = fixture.snapshot.tasks[0];
+  fixture.snapshot.capabilities.typedOutputs = true;
+  task.conversationOutputs = outputs.map((output) => ({
+    ...output,
+    runId: task.runs[0].id,
+  }));
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  assert.ok(
+    await screen.findByRole("button", { name: "View all outputs (3)" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Open side panel" }));
+  const panel = within(document.getElementById("task-panel"));
+  assertOutputsWithoutTabs(panel);
+  const search = () => panel.getByRole("searchbox", { name: "Search files" });
+  await user.click(panel.getByRole("button", { name: "Documents" }));
+  await user.type(search(), "report");
+  await user.click(await panel.findByRole("button", { name: "Report.md" }));
+  assert.ok(panel.getByRole("tab", { name: "Report.md", selected: true }));
+  assert.deepEqual(fixture.previews[0].target, workspaceTarget("Report.md"));
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "# Report",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  await user.click(panel.getByRole("tab", { name: "Delivered files" }));
+  assert.equal(search().value, "report");
+  assert.ok(panel.getByRole("button", { name: "Documents", pressed: true }));
+  assert.ok(await panel.findByRole("button", { name: "Report.md" }));
+  assert.ok(!panel.queryByRole("button", { name: "Notes.md" }));
+  assert.ok(!panel.queryByRole("button", { name: "Report.csv" }));
+  // A pointer-opened menu may still have focus on the trigger when Escape arrives.
+  const more = panel.getByRole("button", { name: "More file actions" });
+  await user.click(more);
+  await screen.findByRole("menu", { name: "File actions" });
+  fireEvent.keyDown(more, { key: "Escape" });
+  await waitFor(() => assert.equal(screen.queryByRole("menu"), null));
+  assert.equal(
+    document.getElementById("task-panel").getAttribute("aria-hidden"),
+    "false",
+  );
+  assert.equal(search().value, "report");
+  await user.click(search());
+  await user.keyboard("{Escape}");
+  assert.equal(search().value, "");
+  assert.ok(panel.getByRole("button", { name: "Notes.md" }));
+  assert.ok(!panel.queryByRole("button", { name: "Report.csv" }));
 });
 
 test("App opens conversation Markdown file links through Workspace authority", async (ctx) => {
@@ -8924,7 +9639,7 @@ test("App stop request remains bound to its Task and never fabricates a terminal
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let resolveStop, rejectStop;
   const calls = [];
-  ctx.mock.method(BridgeClient.prototype, "stopTask", (...ids) => {
+  ctx.mock.method(TaskRequests.prototype, "stop", (...ids) => {
     calls.push(ids);
     return new Promise((resolve, reject) => {
       resolveStop = resolve;
@@ -8978,8 +9693,8 @@ test("security refresh retains the in-flight stop and its accepted awaiting stat
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   const stops = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "stopTask",
+    TaskRequests.prototype,
+    "stop",
     () => new Promise((resolve) => stops.push(resolve)),
   );
   await selectRecentTask(/First task/);
@@ -9012,7 +9727,7 @@ test("App stop uncertainty survives successful reads and a new Run until its tar
     "/src/services/client.ts",
   );
   let calls = 0;
-  ctx.mock.method(BridgeClient.prototype, "stopTask", async () => {
+  ctx.mock.method(TaskRequests.prototype, "stop", async () => {
     calls++;
     throw new BridgeCommandTimeoutError("metawork.tasks.stop", 10000);
   });
@@ -9098,7 +9813,7 @@ function setRepeatedPermissionSource(source) {
   ];
 }
 
-test("permission restore counts remain a qualified supplement in both locales", () => {
+test("a repeat after a remembered allow is not explained by AgentCore's Session rules, nor by restore counts", () => {
   const source = { runs: [run()], currentRunId: "7" };
   setRepeatedPermissionSource(source);
   source.uiHistory[0].state = "allowed_always";
@@ -9129,17 +9844,10 @@ test("permission restore counts remain a qualified supplement in both locales", 
         name: translate(locale, "approval.full_request"),
       }),
     );
-    const note = screen.getByRole("note").textContent;
-    assert.ok(
-      note.includes(translate(locale, "approval.reason_session_grant_missed")),
-    );
-    assert.ok(
-      note.includes(translate(locale, "approval.restore_rules_invalidated")),
-    );
-    assert.doesNotMatch(
-      note,
-      /The previous session rule could not be restored|上次会话规则未能恢复/,
-    );
+    // MetaWork remembers choices itself, as Task grants the Host applies
+    // before asking: the old Session-rule notes would be wrong.
+    assert.equal(screen.queryByRole("note"), null);
+    assert.doesNotMatch(document.body.textContent, /session rule|会话规则/i);
     cleanup();
   }
 });
@@ -9148,6 +9856,296 @@ async function publishAppFixture(fixture) {
   fixture.snapshot.revision = String(BigInt(fixture.snapshot.revision) + 1n);
   await act(async () => fixture.publish());
 }
+
+test("The balance prompt requires the current live run, the first-party reason and the recharge guidance", async () => {
+  const { BalanceRechargePrompt } = await vite.ssrLoadModule(
+    "/src/features/tasks/BalanceRechargePrompt.tsx",
+  );
+  const { modelError, feedback } = await metaskBalanceSample();
+  const prompt = (...runs) =>
+    localizedView(
+      createElement(BalanceRechargePrompt, {
+        task: { currentRunId: runs.at(-1).id, runs },
+        covered: false,
+        busy: false,
+        returnFocus: { current: null },
+        onOpenRecharge: () => assert.fail("No checkout without a click"),
+      }),
+      "zh-CN",
+    );
+  const live = (id) => run({ id, phase: "running", terminal: null });
+  const failed = (id, extra) =>
+    failedRunWithError(id, modelError, { ...feedback, ...extra });
+  const view = render(prompt(live("1")));
+  view.rerender(prompt(failed("1", { reason: null })));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  view.rerender(prompt(live("2")));
+  view.rerender(prompt(failed("2", { guidance: "account_settings" })));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  view.rerender(prompt(live("3")));
+  view.rerender(prompt(failed("3"), live("4")));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  view.rerender(prompt(failed("4")));
+  const dialog = await screen.findByRole("dialog", { name: "U 币余额不足" });
+  assert.ok(within(dialog).getByRole("button", { name: "去充值" }));
+  fireEvent.click(
+    within(dialog).getByRole("button", {
+      name: translate("zh-CN", "common.close"),
+    }),
+  );
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
+  view.rerender(prompt(failed("4")));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+});
+
+async function publishBalanceFailure(fixture, index = 0) {
+  const source = fixture.snapshot.tasks[index];
+  const { modelError, feedback } = await metaskBalanceSample();
+  Object.assign(source.runs[0], {
+    phase: "failed",
+    activity: null,
+    terminal: {
+      ...terminal("failed", "provider_failure"),
+      modelError,
+      feedback,
+    },
+  });
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  await publishAppFixture(fixture);
+}
+
+test("App balance prompt opens the account checkout once and leaves the original draft in place", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  const { AccountRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/account.ts",
+  );
+  const requests = ctx.mock.method(
+    AccountRequests.prototype,
+    "openRecharge",
+    async () => ({
+      accepted: true,
+      errorCode: "none",
+      attemptId: null,
+    }),
+  );
+  const user = userEvent.setup({ document });
+  await selectRecentTask(/First task/);
+  const composer = screen.getByRole("combobox", { name: "" });
+  await user.click(composer);
+  fireEvent.change(composer, { target: { value: "Keep my unsent draft" } });
+  await publishBalanceFailure(fixture);
+  const dialog = await screen.findByRole("dialog", {
+    name: "Insufficient U credit balance",
+  });
+  await waitFor(() =>
+    assert.ok(
+      document.activeElement ===
+        within(dialog).getByRole("button", { name: "Not now" }),
+    ),
+  );
+  assert.equal(requests.mock.callCount(), 0);
+  await user.click(within(dialog).getByRole("button", { name: "Top up" }));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
+  assert.equal(requests.mock.callCount(), 1);
+  assert.deepEqual(requests.mock.calls[0].arguments, []);
+  fireEvent(window, new window.Event("blur"));
+  fireEvent(window, new window.Event("focus"));
+  await publishAppFixture(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  assert.ok(screen.getByRole("combobox", { name: "" }) === composer);
+  await waitFor(() => assert.ok(document.activeElement === composer));
+  assert.equal(composer.value, "Keep my unsent draft");
+  assert.match(
+    document.querySelector(".commandbar-task").textContent,
+    /First task/,
+  );
+  assert.ok(screen.getByRole("button", { name: "Recharge" }));
+  assert.equal(requests.mock.callCount(), 1);
+});
+
+test("App balance prompt never replays a historical failure and respects an in-flight account request", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  const { AccountRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/account.ts",
+  );
+  const pending = Promise.withResolvers();
+  const requests = ctx.mock.method(
+    AccountRequests.prototype,
+    "openRecharge",
+    () => pending.promise,
+  );
+  await publishBalanceFailure(fixture);
+  await selectRecentTask(/First task/);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  fireEvent.click(screen.getByRole("button", { name: "Recharge" }));
+  assert.equal(requests.mock.callCount(), 1);
+  await selectRecentTask(/Second task/);
+  await publishBalanceFailure(fixture, 1);
+  const dialog = await screen.findByRole("dialog", {
+    name: "Insufficient U credit balance",
+  });
+  const topUp = within(dialog).getByRole("button", { name: "Top up" });
+  assert.equal(topUp.disabled, true);
+  fireEvent.click(topUp);
+  assert.equal(requests.mock.callCount(), 1);
+  await act(async () => pending.reject(new Error("Checkout unavailable")));
+  await waitFor(() => assert.equal(topUp.disabled, false));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Not now" }));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
+  await publishAppFixture(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  assert.ok(screen.getByRole("button", { name: "Recharge" }));
+  assert.match(
+    document.querySelector(".commandbar-alert").textContent,
+    /View account operation result/,
+  );
+  assert.equal(requests.mock.callCount(), 1);
+});
+
+test("App balance prompt stays closed when the task failed behind another page", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Plugins" }));
+  await publishBalanceFailure(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  fireEvent.click(screen.getByRole("button", { name: "Workbench" }));
+  assert.ok(await screen.findByRole("button", { name: "Recharge" }));
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+});
+
+test("The balance prompt waits under a cover and asks nothing about an end it did not see", async (ctx) => {
+  const { BalanceRechargePrompt } = await vite.ssrLoadModule(
+    "/src/features/tasks/BalanceRechargePrompt.tsx",
+  );
+  const { modelError, feedback } = await metaskBalanceSample();
+  const composer = document.createElement("textarea");
+  document.body.append(composer);
+  ctx.after(() => composer.remove());
+  const prompt = (covered, ...runs) =>
+    localizedView(
+      createElement(BalanceRechargePrompt, {
+        task: { currentRunId: runs.at(-1).id, runs },
+        covered,
+        busy: false,
+        returnFocus: { current: composer },
+        onOpenRecharge: () => assert.fail("No checkout without a click"),
+      }),
+      "en-US",
+    );
+  const live = (id) => run({ id, phase: "running", terminal: null });
+  const failed = (id) => failedRunWithError(id, modelError, feedback);
+  const title = { name: "Insufficient U credit balance" };
+  // A Run that ends while something covers the conversation never asks.
+  const view = render(prompt(false, live("1")));
+  view.rerender(prompt(true, failed("1")));
+  view.rerender(prompt(false, failed("1")));
+  assert.ok(
+    screen.queryByRole("dialog", title) === null,
+    "the dialog is shown",
+  );
+  // A prompt already asking waits under a cover and shows again after it.
+  view.rerender(prompt(false, failed("1"), live("2")));
+  view.rerender(prompt(false, failed("1"), failed("2")));
+  assert.ok(await screen.findByRole("dialog", title));
+  view.rerender(prompt(true, failed("1"), failed("2")));
+  await waitFor(() =>
+    assert.ok(
+      screen.queryByRole("dialog", title) === null,
+      "the dialog is shown",
+    ),
+  );
+  // Hidden under a cover, it leaves focus to what covers it.
+  assert.ok(document.activeElement !== composer, "focus went to the Composer");
+  view.rerender(prompt(false, failed("1"), failed("2")));
+  assert.ok(await screen.findByRole("dialog", title));
+  // A newer Run becoming current closes it unanswered.
+  view.rerender(prompt(false, failed("1"), failed("2"), live("3")));
+  await waitFor(() =>
+    assert.ok(
+      screen.queryByRole("dialog", title) === null,
+      "the dialog is shown",
+    ),
+  );
+  // Closed in front of the person, it gives focus back to the Composer.
+  await waitFor(() =>
+    assert.ok(document.activeElement === composer, "focus is not back"),
+  );
+});
+
+test("App balance prompt asks about a Run the view first lists already failed", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  const source = fixture.snapshot.tasks[0];
+  Object.assign(source.runs[0], {
+    phase: "completed",
+    activity: null,
+    terminal: terminal(),
+  });
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  await publishAppFixture(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  // The next Run started and failed between two snapshots: the view never
+  // saw it in flight, and it still ended in front of the person.
+  const { modelError, feedback } = await metaskBalanceSample();
+  const next = structuredClone(source.runs[0]);
+  Object.assign(next, {
+    id: String(Number(source.runs[0].id) + 1),
+    phase: "failed",
+    terminal: {
+      ...terminal("failed", "provider_failure"),
+      modelError,
+      feedback,
+    },
+  });
+  source.runs.push(next);
+  source.currentRunId = next.id;
+  await publishAppFixture(fixture);
+  assert.ok(
+    await screen.findByRole("dialog", {
+      name: "Insufficient U credit balance",
+    }),
+  );
+});
+
+test("App balance prompt stays closed when a dialog the App composes covers the conversation", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  const user = userEvent.setup({ document });
+  await selectRecentTask(/First task/);
+  fireEvent.contextMenu(recentTaskButton(/First task/));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Rename", exact: true }),
+  );
+  const rename = await screen.findByRole("dialog", { name: "Rename task" });
+  await publishBalanceFailure(fixture);
+  // The failure is in the view, behind the rename.
+  await waitFor(() =>
+    assert.ok(
+      screen.queryAllByRole("button", { name: "Recharge", hidden: true })
+        .length === 1,
+      "the failure is not shown yet",
+    ),
+  );
+  assert.ok(
+    screen.queryByRole("dialog", { name: "Insufficient U credit balance" }) ===
+      null,
+    "the dialog is shown",
+  );
+  fireEvent.click(within(rename).getByRole("button", { name: "Cancel" }));
+  await waitFor(() =>
+    assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown"),
+  );
+  await publishAppFixture(fixture);
+  assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
+  assert.ok(screen.getByRole("button", { name: "Recharge" }));
+});
 
 test("App switches the current Task only after Host commits and preserves its draft and history", async (ctx) => {
   const fixture = await renderAppFixture(ctx);
@@ -9172,8 +10170,13 @@ test("App switches the current Task only after Host commits and preserves its dr
       };
     },
   );
-  for (const method of ["createTask", "cancel", "restoreTask", "run"])
-    ctx.mock.method(BridgeClient.prototype, method, () => {
+  for (const [requests, method] of [
+    [TaskRequests.prototype, "create"],
+    [BridgeClient.prototype, "cancel"],
+    [BridgeClient.prototype, "restoreTask"],
+    [BridgeClient.prototype, "run"],
+  ])
+    ctx.mock.method(requests, method, () => {
       assert.fail(
         "Renderer must let Host own switching and must not replay an input",
       );
@@ -9712,7 +10715,7 @@ for (const width of [1000, 1440]) {
       width,
       {},
       {
-        describeFile: async (target) => ({
+        "files.describe": async (target) => ({
           state: "ready",
           file:
             target.outputId === "01".repeat(16)
@@ -10414,14 +11417,13 @@ test("App attention only locates the original approval in docked and overlay lay
     snapshot.tasks[0].permissionReviewState = "reviewing";
     snapshot.revision = String(BigInt(snapshot.revision) + 1n);
     await act(async () => publish());
-    await screen.findAllByText("Automatic review");
+    assert.equal(screen.queryByText(/Automatic review/i), null);
     assert.equal(screen.queryByText("Your confirmation"), null);
     assert.equal(
       screen.queryByRole("button", { name: "Needs your attention" }),
       null,
     );
     assert.equal(document.querySelector("#ui-request-request-1"), null);
-    assert.equal(document.querySelector(".ai-exchange-intervention"), null);
     assert.equal(screen.queryByRole("button", { name: "Deny" }), null);
     assert.equal(screen.queryByRole("button", { name: "Allow once" }), null);
     assertTaskPanelShellHidden();
@@ -10546,7 +11548,7 @@ test("App Escape returns to the opener, or the permanent toggle when that opener
   cleanup();
 });
 
-test("permission cards distinguish Agent purpose from the visible command and actual review cause", () => {
+test("permission cards show the command, then the Agent purpose and review concerns", () => {
   for (const locale of ["en-US", "zh-CN"]) {
     const source = task({
       approvalMode: "auto_review",
@@ -10607,15 +11609,30 @@ test("permission cards distinguish Agent purpose from the visible command and ac
         .getByRole("status")
         .textContent.includes(translate(locale, "approval.reviewer_note")),
     );
+    // The command is on the card as the Host sent it; the Agent's words
+    // follow it.
+    const shown = view.container.querySelector(".approval-command pre");
+    assert.ok(shown !== null, "the command is not on the card");
+    assert.equal(shown.textContent, command);
     assert.equal(
-      screen.getByText(command).closest(".approval-request-details"),
-      null,
+      shown.getAttribute("aria-label"),
+      translate(locale, "approval.command"),
     );
-    assert.equal(
+    assert.ok(
+      shown.compareDocumentPosition(
+        view.container.querySelector(".approval-purpose"),
+      ) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+      "the Agent purpose comes before the command",
+    );
+    assert.ok(
+      view.container.querySelector(".approval-command-toggle") === null,
+      "a short command offers to expand",
+    );
+    assert.ok(
       screen.queryByRole("region", {
         name: translate(locale, "approval.full_request"),
-      }),
-      null,
+      }) === null,
+      "request information is open before it is asked for",
     );
     assert.equal(screen.queryByText(source.pendingUi.args), null);
     const toggle = screen.getByRole("button", {
@@ -10624,6 +11641,8 @@ test("permission cards distinguish Agent purpose from the visible command and ac
     assert.equal(toggle.getAttribute("aria-expanded"), "false");
     fireEvent.click(toggle);
     assert.ok(screen.getByText(source.pendingUi.args));
+    // Request information does not repeat the command the card shows.
+    assert.equal(screen.getAllByText(command).length, 1);
     assert.ok(screen.getByText(translate(locale, "approval.command_effects")));
     // A new request cannot inherit the previous request's opened disclosure.
     source.pendingUi = { ...source.pendingUi, requestId: "next-request" };
@@ -10657,6 +11676,10 @@ test("permission cards distinguish Agent purpose from the visible command and ac
     // Missing projection does not prove whether a purpose was supplied.
     assert.equal(view.container.querySelector(".approval-purpose"), null);
     assert.ok(
+      view.container.querySelector(".approval-command") === null,
+      "a command the Host did not project is shown",
+    );
+    assert.ok(
       screen.getByText(translate(locale, "approval.command_unavailable")),
     );
     assert.equal(screen.queryByText(source.pendingUi.args), null);
@@ -10678,7 +11701,7 @@ test("permission cards distinguish Agent purpose from the visible command and ac
   }
 });
 
-test("long manual approval requests keep literal previews and disclose the complete operation", () => {
+test("a long command shows its first part on the card and opens in full; tool arguments stay in request information", () => {
   for (const locale of ["en-US", "zh-CN"]) {
     for (const tool of ["Bash", "send_message"]) {
       const source = task({
@@ -10712,21 +11735,35 @@ test("long manual approval requests keep literal previews and disclose the compl
         ),
       );
       assert.equal(view.container.querySelector(".approval-purpose"), null);
-      const preview = view.container.querySelector(
-        ".approval-operation-preview",
-      );
-      assert.ok(
-        preview.textContent.startsWith(
-          tool === "Bash" ? 'python "' : '{"command":',
-        ),
-      );
-      assert.ok(preview.textContent.includes("external"));
-      assert.ok(preview.textContent.includes("\n…\n"));
-      assert.ok(Array.from(preview.textContent).length <= 243);
-      assert.ok(
-        screen.getByText(translate(locale, "approval.partial_preview")),
-      );
-      assert.equal(screen.queryByText(content), null);
+      if (tool === "Bash") {
+        const shown = view.container.querySelector(".approval-command pre");
+        assert.ok(shown !== null, "the command is not on the card");
+        assert.ok(shown.textContent.startsWith('python "目录/'));
+        assert.ok(shown.textContent.endsWith(" …"));
+        assert.doesNotMatch(shown.textContent, /send_report|external/);
+        const expand = screen.getByRole("button", {
+          name: translate(locale, "approval.command_expand"),
+        });
+        assert.equal(expand.getAttribute("aria-expanded"), "false");
+        assert.equal(expand.getAttribute("aria-controls"), shown.id);
+        fireEvent.click(expand);
+        assert.equal(shown.textContent, content);
+        const collapse = screen.getByRole("button", {
+          name: translate(locale, "approval.command_collapse"),
+        });
+        assert.equal(collapse.getAttribute("aria-expanded"), "true");
+        fireEvent.click(collapse);
+        assert.doesNotMatch(shown.textContent, /send_report/);
+      } else {
+        assert.ok(
+          view.container.querySelector("pre") === null,
+          "tool arguments are on the card",
+        );
+        assert.doesNotMatch(
+          view.container.textContent,
+          /python|send_report|external/,
+        );
+      }
       fireEvent.click(
         screen.getByRole("button", {
           name: translate(locale, "approval.full_request"),
@@ -10736,10 +11773,6 @@ test("long manual approval requests keep literal previews and disclose the compl
         name: translate(locale, "approval.full_request"),
       });
       assert.ok(details.textContent.includes(source.pendingUi.args));
-      if (tool === "Bash")
-        assert.ok(
-          screen.getByText(content).closest(".approval-request-details"),
-        );
       fireEvent.click(
         screen.getByRole("button", {
           name: translate(locale, "approval.allow_once"),
@@ -10753,7 +11786,7 @@ test("long manual approval requests keep literal previews and disclose the compl
   }
 });
 
-test("multiline approval previews keep literal request content despite blank boundary lines", () => {
+test("a multiline command keeps its blank lines on the card", () => {
   const source = task({
     approvalMode: "manual",
     permissionReviewState: "idle",
@@ -10778,19 +11811,16 @@ test("multiline approval previews keep literal request content despite blank bou
       }),
     ),
   );
-  const preview = view.container.querySelector(".approval-operation-preview");
-  assert.ok(preview.textContent.startsWith("python verify.py"));
-  assert.ok(preview.textContent.endsWith("rm report.tmp"));
-  assert.ok(screen.getByText(translate("en-US", "approval.partial_preview")));
+  const shown = view.container.querySelector(".approval-command pre");
+  assert.ok(shown !== null, "the command is not on the card");
+  // Six lines: the first four show until the person opens it.
+  assert.equal(shown.textContent, "\n\npython verify.py\nrm report.tmp …");
   fireEvent.click(
     screen.getByRole("button", {
-      name: translate("en-US", "approval.full_request"),
+      name: translate("en-US", "approval.command_expand"),
     }),
   );
-  assert.equal(
-    view.container.querySelector(".approval-request-details pre").textContent,
-    command,
-  );
+  assert.equal(shown.textContent, command);
   cleanup();
 });
 
@@ -10889,7 +11919,12 @@ test("automatic handoffs explain the actual cause before the user decides", () =
       screen.getByText(reason).closest(".approval-request-details"),
       null,
     );
-    assert.ok(screen.getByText("npm test"));
+    // The command is on the card before the person decides.
+    assert.ok(
+      screen.getByText("npm test").closest(".approval-command") !== null,
+      "the command is not on the card",
+    );
+    assert.ok(screen.getByText(/Run the project tests/));
     fireEvent.click(
       screen.getByRole("button", { name: "Request information" }),
     );
@@ -10899,7 +11934,7 @@ test("automatic handoffs explain the actual cause before the user decides", () =
   }
 });
 
-test("unprojected tools expose only supplied redacted arguments before approval", () => {
+test("unprojected tools keep redacted arguments in request information", () => {
   for (const [toolNamespace, tool] of [
     ["mcp", "send_message"],
     ["host", "send_message"],
@@ -10943,13 +11978,7 @@ test("unprojected tools expose only supplied redacted arguments before approval"
           }),
         ),
       );
-      const args = screen.getByText(source.pendingUi.args);
-      assert.equal(args.closest(".approval-request-details"), null);
-      assert.equal(
-        args.getAttribute("aria-label"),
-        translate(locale, "approval.arguments"),
-      );
-      assert.equal(args.tabIndex, 0);
+      assert.equal(screen.queryByText(source.pendingUi.args), null);
       assert.equal(view.container.querySelector(".approval-purpose"), null);
       assert.equal(view.container.querySelector(".approval-unavailable"), null);
       assert.equal(screen.queryByRole("status"), null);
@@ -10958,6 +11987,13 @@ test("unprojected tools expose only supplied redacted arguments before approval"
           name: translate(locale, "approval.full_request"),
         }),
       );
+      const args = screen.getByText(source.pendingUi.args);
+      assert.ok(args.closest(".approval-request-details"));
+      assert.equal(
+        args.getAttribute("aria-label"),
+        translate(locale, "approval.arguments"),
+      );
+      assert.equal(args.tabIndex, 0);
       assert.equal(screen.getAllByText(source.pendingUi.args).length, 1);
       assert.ok(
         screen.getByText(translate(locale, "privacy.sensitive_hidden")),
@@ -10975,7 +12011,7 @@ test("unprojected tools expose only supplied redacted arguments before approval"
   }
 });
 
-test("Bash omits absent or blank purpose without hiding the command", () => {
+test("Bash omits a blank purpose and shows the command on the card", () => {
   for (const description of [null, "", "   "]) {
     const source = task({
       approvalMode: "manual",
@@ -11001,10 +12037,141 @@ test("Bash omits absent or blank purpose without hiding the command", () => {
       ),
     );
     assert.equal(view.container.querySelector(".approval-purpose"), null);
-    assert.ok(screen.getByText("npm test"));
-    assert.equal(screen.queryByRole("status"), null);
+    assert.ok(
+      screen.getByText("npm test").closest(".approval-command") !== null,
+      "the command is not on the card",
+    );
+    assert.ok(screen.queryByRole("status") === null, "a status is shown");
     cleanup();
   }
+});
+
+test("a card that allows only once says why, in both locales, and only then", () => {
+  const sentences = {
+    "zh-CN": {
+      runs_code: "这条命令会执行脚本或文件里的代码，只能允许一次。",
+      reviewer_denied: "自动审核判断这一步不该执行，只能由你决定这一次。",
+      hidden_content: "卡片无法完整显示这次请求的内容，只能允许一次。",
+    },
+    "en-US": {
+      runs_code:
+        "This command runs code from a script or file, so it can only be allowed once.",
+      reviewer_denied:
+        "Automatic review judged that this step should not run, so you can only decide on it this once.",
+      hidden_content:
+        "This card can’t show everything in the request, so it can only be allowed once.",
+    },
+  };
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const onceOnly of ["runs_code", "reviewer_denied", "hidden_content"]) {
+      const source = task({
+        approvalMode: "manual",
+        permissionReviewState: "idle",
+        runs: [run()],
+        currentRunId: "7",
+      });
+      setRepeatedPermissionSource(source);
+      Object.assign(source.pendingUi, {
+        presentation: {
+          kind: "command",
+          command: "python build.py",
+          description: null,
+        },
+        args: '{"command":"python build.py"}',
+        availableChoices: ["deny_once", "allow_once"],
+        remember: null,
+        onceOnly,
+      });
+      const view = renderPermissionCard(locale, source);
+      assert.equal(
+        translate(locale, `approval.once_only.${onceOnly}`),
+        sentences[locale][onceOnly],
+      );
+      const line = view.container.querySelector(".approval-once-only");
+      assert.ok(line !== null, `no reason for ${onceOnly}`);
+      assert.equal(line.textContent, sentences[locale][onceOnly]);
+      assert.equal(line.getAttribute("role"), "note");
+      // It names only choices the card shows, and sits above them.
+      assert.ok(
+        line.compareDocumentPosition(
+          view.container.querySelector(".approval-actions"),
+        ) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+        "the reason is below the choices",
+      );
+      assert.ok(
+        view.container.querySelector(".approval-session-scope") === null,
+        "a card that remembers nothing names a scope",
+      );
+      cleanup();
+    }
+    // A card that offers the remembered allow says no reason, whatever an
+    // older object carries; nor does a card with none to give.
+    for (const [availableChoices, onceOnly] of [
+      [["deny_once", "allow_once", "allow_session"], "runs_code"],
+      [["deny_once", "allow_once"], null],
+      [["deny_once", "allow_once"], undefined],
+    ]) {
+      const source = task({
+        approvalMode: "manual",
+        permissionReviewState: "idle",
+        runs: [run()],
+        currentRunId: "7",
+      });
+      setRepeatedPermissionSource(source);
+      Object.assign(source.pendingUi, { availableChoices, onceOnly });
+      const view = renderPermissionCard(locale, source);
+      assert.ok(
+        view.container.querySelector(".approval-once-only") === null,
+        "a card that may remember, or has no reason, says why it allows once",
+      );
+      cleanup();
+    }
+  }
+});
+
+test("a command card shows the command only as the Host projected it, with known credentials still hidden", () => {
+  const source = task({
+    approvalMode: "manual",
+    permissionReviewState: "idle",
+    runs: [run()],
+    currentRunId: "7",
+  });
+  setRepeatedPermissionSource(source);
+  Object.assign(source.pendingUi, {
+    redacted: true,
+    // The Host hides the credential in the command and withholds the
+    // arguments whole.
+    presentation: {
+      kind: "command",
+      command: "curl -H 'Authorization: ***' https://example.test",
+      description: "Fetch the page",
+    },
+    args: "***",
+    availableChoices: ["deny_once", "allow_once"],
+    remember: null,
+    onceOnly: "hidden_content",
+  });
+  const view = renderPermissionCard("en-US", source);
+  const shown = view.container.querySelector(".approval-command pre");
+  assert.ok(shown !== null, "the command is not on the card");
+  assert.equal(
+    shown.textContent,
+    "curl -H 'Authorization: ***' https://example.test",
+  );
+  assert.ok(
+    view.container.textContent.includes(
+      translate("en-US", "approval.once_only.hidden_content"),
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Request information" }));
+  assert.ok(screen.getByText(translate("en-US", "privacy.sensitive_hidden")));
+  // Nothing on the card or in request information holds more than the Host
+  // sent: the arguments stay withheld.
+  assert.ok(
+    !view.container.textContent.includes("Authorization: S"),
+    "the card shows more of the credential than the Host sent",
+  );
+  cleanup();
 });
 
 test("file Session approval names the tool and target in both locales and submits only a choice", async () => {
@@ -11023,12 +12190,7 @@ test("file Session approval names the tool and target in both locales and submit
         scope: "file_target",
         target: "C:/work/long-folder/output.txt",
       },
-      availableChoices: [
-        "deny_once",
-        "deny_session",
-        "allow_once",
-        "allow_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
     });
     const decisions = [];
     render(
@@ -11060,24 +12222,14 @@ test("file Session approval names the tool and target in both locales and submit
         translate(locale, "approval.scope_file_session", { tool: "Write" }),
       ),
     );
-    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.allow_session_file"),
+        name: translate(locale, "approval.allow_session"),
       }),
     );
     assert.deepEqual(decisions, [
       { kind: "permission", permission: "allow_session" },
     ]);
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(locale, "approval.deny_session_file"),
-      }),
-    );
-    assert.deepEqual(decisions[1], {
-      kind: "permission",
-      permission: "deny_session",
-    });
     cleanup();
   }
 });
@@ -11093,7 +12245,6 @@ test("same-operation Session approval says on the card that it stays with this t
     source.uiHistory = [];
     source.pendingUi.availableChoices = [
       "deny_once",
-      "deny_session",
       "allow_once",
       "allow_session",
     ];
@@ -11117,15 +12268,86 @@ test("same-operation Session approval says on the card that it stays with this t
       ),
     );
     assert.ok(
-      screen.getByText(translate(locale, "approval.scope_session_available")),
+      screen.getByText(translate(locale, "approval.scope_command_session")),
     );
-    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     assert.ok(
       screen.getByRole("button", {
         name: translate(locale, "approval.allow_session"),
       }),
     );
     cleanup();
+  }
+});
+
+test("short and long requests use one scope sentence for the same operation", () => {
+  const long = Array.from({ length: 6 }, (_, line) => `line ${line}`).join(
+    "\n",
+  );
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const [tool, presentation, args, sentence] of [
+      [
+        "Bash",
+        { kind: "command", command: "git status", description: "" },
+        '{"command":"git status"}',
+        "approval.scope_command_session",
+      ],
+      [
+        "Bash",
+        { kind: "command", command: long, description: "" },
+        JSON.stringify({ command: long }),
+        "approval.scope_command_session",
+      ],
+      [
+        "mcp__notes__save",
+        null,
+        '{"title":"a"}',
+        "approval.scope_session_available",
+      ],
+      ["mcp__notes__save", null, long, "approval.scope_session_available"],
+    ]) {
+      const view = render(
+        localizedView(
+          createElement(ApprovalPanel, {
+            pending: {
+              requestId: "scope",
+              toolNamespace: tool === "Bash" ? "builtin" : "mcp",
+              tool,
+              presentation,
+              args,
+              candidate: { ruleId: "rule-1", scope: "exact_arguments" },
+              availableChoices: ["deny_once", "allow_once", "allow_session"],
+            },
+            task: {
+              uiHistory: [],
+              restorePermission: null,
+              permissionReviewState: "idle",
+            },
+            busy: false,
+            responsePhase: "idle",
+            respond() {},
+          }),
+          locale,
+        ),
+      );
+      const scope = view.container.querySelector(".approval-session-scope");
+      assert.equal(scope.textContent, translate(locale, sentence));
+      assert.match(
+        scope.textContent,
+        locale === "zh-CN" ? /当前任务/ : /this task/,
+      );
+      assert.ok(
+        (view.container.querySelector(".approval-command pre") !== null) ===
+          (tool === "Bash"),
+        "only a command shows on the card",
+      );
+      assert.ok(
+        screen.getByRole("button", {
+          name: locale === "zh-CN" ? "始终允许" : "Always allow",
+          description: scope.textContent,
+        }),
+      );
+      cleanup();
+    }
   }
 });
 
@@ -11168,12 +12390,7 @@ test("a sensitive read names the place and remembers only that location for the 
     const source = sensitivePermissionSource({
       tool: "Read",
       presentation: { kind: "read", target: "~/.ssh/config" },
-      availableChoices: [
-        "deny_once",
-        "allow_once",
-        "allow_session",
-        "deny_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
       remember: {
         kind: "sensitive_read",
         place: "ssh",
@@ -11192,24 +12409,17 @@ test("a sensitive read names the place and remembers only that location for the 
     );
     assert.ok(screen.getByText(translate(locale, "approval.scope_place_read")));
     assert.ok(screen.getByText("C:/Users/me/.ssh/config"));
-    assert.ok(screen.getByText(translate(locale, "approval.session_expiry")));
     assert.equal(
       screen.queryByText(translate(locale, "approval.scope_session_available")),
       null,
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.allow_session_place"),
-      }),
-    );
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(locale, "approval.deny_session_place"),
+        name: translate(locale, "approval.allow_session"),
       }),
     );
     assert.deepEqual(decisions, [
       { kind: "permission", permission: "allow_session" },
-      { kind: "permission", permission: "deny_session" },
     ]);
     cleanup();
   }
@@ -11226,12 +12436,7 @@ test("a remembered location says whether it covers listing names or searching co
         sensitivePermissionSource({
           tool,
           args: '{"pattern":"*","path":"C:/Users/me/.ssh"}',
-          availableChoices: [
-            "deny_once",
-            "allow_once",
-            "allow_session",
-            "deny_session",
-          ],
+          availableChoices: ["deny_once", "allow_once", "allow_session"],
           remember: {
             kind: "sensitive_read",
             place: "ssh",
@@ -11304,10 +12509,7 @@ test("a search reaching a sensitive place and a command naming one say so, in bo
         }),
       );
       assert.ok(screen.getByText(translate(locale, `approval.note.${kind}`)));
-      assert.equal(
-        screen.queryByText(translate(locale, "approval.session_expiry")),
-        null,
-      );
+      assert.equal(document.querySelector(".approval-session-scope"), null);
       cleanup();
     }
   }
@@ -11318,12 +12520,7 @@ test("a fetch remembers its host for the task and says the host's redirects come
     const source = sensitivePermissionSource({
       tool: "WebFetch",
       presentation: { kind: "web_fetch", target: "https://docs.example.com/a" },
-      availableChoices: [
-        "deny_once",
-        "allow_once",
-        "allow_session",
-        "deny_session",
-      ],
+      availableChoices: ["deny_once", "allow_once", "allow_session"],
       remember: { kind: "domain", host: "docs.example.com" },
       reason: null,
     });
@@ -11338,9 +12535,7 @@ test("a fetch remembers its host for the task and says the host's redirects come
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: translate(locale, "approval.allow_session_host", {
-          host: "docs.example.com",
-        }),
+        name: translate(locale, "approval.allow_session"),
       }),
     );
     assert.deepEqual(decisions, [
@@ -11567,6 +12762,11 @@ test("bootstrap retry retains the root failure screen until fresh data and ping 
   await screen.findByRole("heading", {
     name: "Connection unavailable",
   });
+  assert.equal(
+    screen.queryByRole("button", { name: "Report this error" }),
+    null,
+  );
+  assert.doesNotMatch(screen.getByRole("alert").textContent, /Retry syncing/);
   fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   await waitFor(() => assert.ok(release));
   assert.ok(document.querySelector(".connection-failure-screen"));
@@ -11598,7 +12798,7 @@ for (const outcome of ["committed", "timeout"]) {
       rejectStop,
       calls = 0,
       reads = 0;
-    ctx.mock.method(BridgeClient.prototype, "stopTask", () => {
+    ctx.mock.method(TaskRequests.prototype, "stop", () => {
       calls++;
       return new Promise((resolve, reject) => {
         resolveStop = resolve;
@@ -11677,12 +12877,53 @@ function previewImageFixture(data) {
 const generatedPng =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8k8AAAAASUVORK5CYII=";
 
-test("generated MP4 renders a bare player on approach and releases it offscreen", async () => {
+function mockVideoPlayback(ctx) {
+  const media = window.HTMLMediaElement.prototype;
+  ctx.mock.method(window.HTMLCanvasElement.prototype, "getContext", () => ({
+    drawImage() {},
+  }));
+  return {
+    pause: ctx.mock.method(media, "pause", () => {}),
+    play: ctx.mock.method(media, "play", async () => {}),
+  };
+}
+
+function loadVideoFrame(video, width = 1280, height = 720) {
+  Object.defineProperties(video, {
+    videoWidth: { value: width },
+    videoHeight: { value: height },
+  });
+  fireEvent.loadedData(video);
+}
+
+function videoPreviewResult(ctx, id) {
+  let valid = true;
+  const listeners = new Set();
+  return {
+    state: "ready",
+    content: "",
+    truncated: false,
+    redacted: false,
+    video: {
+      src: `blob:${id}`,
+      valid: () => valid,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispose: () => {
+        valid = false;
+        for (const listener of listeners) listener();
+      },
+    },
+    release: ctx.mock.fn(),
+  };
+}
+
+test("a generated MP4 loads on approach and pauses and releases offscreen or on revocation", async (ctx) => {
   const originalObserver = globalThis.IntersectionObserver;
-  const originalPause = window.HTMLMediaElement.prototype.pause;
+  const { pause, play } = mockVideoPlayback(ctx);
   let visible;
-  let released = 0;
-  let paused = 0;
   const loads = [];
   globalThis.IntersectionObserver = class {
     constructor(callback) {
@@ -11691,86 +12932,489 @@ test("generated MP4 renders a bare player on approach and releases it offscreen"
     observe() {}
     disconnect() {}
   };
-  window.HTMLMediaElement.prototype.pause = () => {
-    paused++;
-  };
   try {
-    const referenceId = "file-17-1-1-1";
+    const target = {
+      kind: "reference",
+      taskId: "17",
+      runId: "23",
+      fileReferenceId: "file-17-1-1-1",
+    };
     const view = render(
       localizedView(
         createElement(ReplyVideo, {
-          target: {
-            kind: "reference",
-            taskId: "17",
-            runId: "23",
-            fileReferenceId: referenceId,
-          },
+          target,
           displayPath: "generated-videos/clip.mp4",
-          load: async (...args) => {
-            loads.push(args);
-            return {
-              state: "ready",
-              content: "",
-              truncated: false,
-              redacted: false,
-              video: {
-                src: "blob:preview",
-                valid: () => true,
-                subscribe: () => () => {},
-              },
-              release: () => {
-                released++;
-              },
-            };
+          load: async (requested, { signal }) => {
+            const result = videoPreviewResult(ctx, `clip-${loads.length}`);
+            loads.push({ requested, signal, result });
+            return result;
           },
         }),
       ),
     );
     assert.equal(loads.length, 0);
-    assert.equal(view.container.querySelector("button"), null);
+    assert.equal(view.container.querySelector("video"), null);
     await act(async () => visible(true));
-    assert.deepEqual(loads[0][0], {
-      kind: "reference",
-      taskId: "17",
-      runId: "23",
-      fileReferenceId: referenceId,
-    });
+    assert.deepEqual(loads[0].requested, target);
     const video = view.container.querySelector("video");
-    assert.ok(video.controls && !video.autoplay && video.hidden);
-    fireEvent.loadedData(video);
+    assert.ok(!video.controls && !video.autoplay && video.hidden);
+    const opener = () =>
+      view.container.querySelector("button.reply-video-open");
+    if (opener()) fireEvent.click(opener());
+    assert.equal(screen.queryByRole("dialog"), null);
+    loadVideoFrame(video);
     assert.equal(video.hidden, false);
+    assert.equal(opener().disabled, false);
+    assert.equal(view.container.querySelector(".reply-image-choice"), null);
+    assert.equal(play.mock.callCount(), 0);
     await act(async () => visible(false));
     assert.equal(view.container.querySelector("video"), null);
-    assert.equal(released, 1);
-    assert.equal(paused, 1);
-    assert.equal(loads[0][1].signal.aborted, true);
+    assert.equal(loads[0].result.release.mock.callCount(), 1);
+    assert.ok(pause.mock.calls.some((call) => call.this === video));
+    assert.equal(loads[0].signal.aborted, true);
     await act(async () => visible(true));
     assert.equal(loads.length, 2);
+    const restored = view.container.querySelector("video");
+    loadVideoFrame(restored);
+    await userEvent.setup({ document }).click(opener());
+    const dialog = screen.getByRole("dialog", { name: "clip.mp4" });
+    const player = dialog.querySelector("video[controls]");
+    assert.equal(player?.src, restored.src);
+    await act(async () => loads[1].result.video.dispose());
+    assert.equal(view.container.querySelector("video"), null);
+    assert.equal(dialog.querySelector("video"), null);
+    assert.ok(pause.mock.calls.some((call) => call.this === restored));
+    assert.ok(pause.mock.calls.some((call) => call.this === player));
+    view.unmount();
+    assert.equal(loads[1].result.release.mock.callCount(), 1);
   } finally {
     cleanup();
-    window.HTMLMediaElement.prototype.pause = originalPause;
     if (originalObserver === undefined) delete globalThis.IntersectionObserver;
     else globalThis.IntersectionObserver = originalObserver;
   }
 });
+
+// The output identity of a fixture video, and its name back for blob names.
+function videoOutputId(name) {
+  return Buffer.from(name).toString("hex").padEnd(32, "0").slice(0, 32);
+}
+function videoTarget(name) {
+  return {
+    kind: "output",
+    taskId: "3",
+    runId: "7",
+    outputId: videoOutputId(name),
+  };
+}
+
+async function renderVideoReply(ctx, names, outputs = []) {
+  const playback = mockVideoPlayback(ctx);
+  const requests = [];
+  // Each saved video is an output of the Run, placed where it was saved; a
+  // presentation of the same path is that one record.
+  const videoNames = new Map();
+  const runOutputs = names.map((name, index) => {
+    const displayPath = `generated-videos/${name}.mp4`;
+    const anchor = {
+      afterOutputCount: 0,
+      presentationOrder: String(index + 1),
+    };
+    const presented = outputs.find(
+      (output) => output.displayPath === displayPath,
+    );
+    if (presented) return { ...presented, kind: "video", anchor };
+    videoNames.set(videoOutputId(name), `video-${name}`);
+    return {
+      id: videoOutputId(name),
+      displayPath,
+      kind: "video",
+      anchor,
+      sizeBytes: "1546",
+      redacted: false,
+    };
+  });
+  for (const output of outputs)
+    if (!runOutputs.some((item) => item.id === output.id))
+      runOutputs.push(output);
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {
+      outputs: runOutputs,
+      tools: names.map((name, index) =>
+        technicalTool({
+          id: `video-tool-${name}`,
+          order: String(index + 1),
+          name: "GenerateVideo",
+          fileRefs: [
+            {
+              id: `video-${name}`,
+              title: "",
+              displayPath: `generated-videos/${name}.mp4`,
+            },
+          ],
+        }),
+      ),
+    },
+    {
+      "files.preview": async (target, options) => {
+        const id =
+          target.fileReferenceId ??
+          videoNames.get(target.outputId) ??
+          target.outputId;
+        const result = videoPreviewResult(
+          ctx,
+          options.priority === "prefetch" ? `cover-${id}` : id,
+        );
+        requests.push({ target, options, result });
+        return result;
+      },
+      "files.describe": async () => ({
+        state: "ready",
+        file: { kind: "video", sizeBytes: "1546" },
+      }),
+    },
+  );
+  // The Host lists each output once.
+  const task = fixture.snapshot.tasks[0];
+  const runId = task.runs[0].id;
+  task.conversationOutputs = runOutputs.map((output) => ({
+    ...output,
+    runId,
+  }));
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const panel = document.querySelector(".app-window");
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  const reply = document.querySelector(".task-stage");
+  async function loadCover(name, width = 1280, height = 720) {
+    const button = await within(reply).findByRole("button", {
+      name: `Preview generated-videos/${name}.mp4`,
+    });
+    await waitFor(() =>
+      assert.equal(
+        button.querySelector("video")?.src,
+        `blob:cover-video-${name}`,
+      ),
+    );
+    const video = button.querySelector("video");
+    assert.ok(video.muted && !video.controls && !video.autoplay);
+    const request = requests.find(
+      ({ result }) => result.video.src === video.src,
+    );
+    assert.deepEqual(request.target, videoTarget(name));
+    assert.equal(request.options.priority, "prefetch");
+    loadVideoFrame(video, width, height);
+    await waitFor(() =>
+      assert.equal(request.result.release.mock.callCount(), 1),
+    );
+    assert.ok(!button.querySelector("video"));
+    const frame = button.querySelector("canvas");
+    assert.ok(
+      frame && Math.abs(frame.width / frame.height - width / height) < 0.02,
+    );
+    assert.equal(button.disabled, false);
+    return button;
+  }
+  return {
+    requests,
+    panel,
+    reply,
+    loadCover,
+    ...playback,
+    user: userEvent.setup({ document }),
+  };
+}
+
+test("consecutive generated videos release their covers and play only the selection in the lightbox", async (ctx) => {
+  const { requests, panel, reply, loadCover, user, pause, play } =
+    await renderVideoReply(ctx, ["wave", "lake"]);
+  const wave = await loadCover("wave");
+  const lake = await loadCover("lake", 720, 1280);
+  const strip = wave.closest(".reply-video-group.reply-video-strip");
+  assert.ok(strip);
+  assert.deepEqual(
+    Array.from(strip.querySelectorAll("button.reply-video-open"), (button) =>
+      button.getAttribute("aria-label"),
+    ),
+    ["Preview generated-videos/wave.mp4", "Preview generated-videos/lake.mp4"],
+  );
+  assert.ok(!reply.querySelector(".reply-image-choice"));
+  assert.equal(requests.length, 2);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  assert.equal(play.mock.callCount(), 0);
+
+  async function playing(name, selected) {
+    const dialog = await screen.findByRole("dialog", { name: `${name}.mp4` });
+    assert.ok(dialog.matches(".media-lightbox"));
+    const buttons = Array.from(
+      dialog.querySelectorAll("button.reply-image-choice"),
+    );
+    assert.deepEqual(
+      buttons.map((button) => button.getAttribute("aria-pressed")),
+      [String(selected === 0), String(selected === 1)],
+    );
+    assert.ok(buttons.every((button) => button.querySelector("canvas")));
+    const player = await waitFor(() => {
+      const video = dialog.querySelector("video[controls]");
+      assert.equal(video?.src, `blob:video-${name}`);
+      assert.ok(play.mock.calls.some((call) => call.this === video));
+      return video;
+    });
+    const request = requests.at(-1);
+    assert.deepEqual(request.target, videoTarget(name));
+    assert.equal(request.options.priority, "interactive");
+    assert.equal(request.result.release.mock.callCount(), 0);
+    assert.equal(panel.dataset.rightPanelOpen, "false");
+    return { buttons, player, request };
+  }
+  async function stopped({ player, request }) {
+    await waitFor(() =>
+      assert.equal(request.result.release.mock.callCount(), 1),
+    );
+    assert.ok(pause.mock.calls.some((call) => call.this === player));
+    assert.equal(request.options.signal.aborted, true);
+  }
+
+  await user.click(lake);
+  const first = await playing("lake", 1);
+  assert.equal(requests.length, 3);
+  await user.click(first.buttons[0]);
+  const second = await playing("wave", 0);
+  assert.equal(requests.length, 4);
+  await stopped(first);
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === wave));
+  await stopped(second);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.ok(!reply.querySelector(".reply-image-choice"));
+  assert.equal(requests.length, 4);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("a generated video row fits the first four and lets the keyboard open the fifth", async (ctx) => {
+  const names = ["wave", "lake", "river", "rain", "sea"];
+  const { requests, panel, loadCover, user, play } = await renderVideoReply(
+    ctx,
+    names,
+  );
+  await waitFor(() => assert.ok(requests.length > 0));
+  assert.ok(requests.length < names.length, "cover loading starts in batches");
+  const covers = [];
+  const widths = [600, 300, 400, 300, 900];
+  for (const [index, name] of names.entries())
+    covers.push(await loadCover(name, widths[index], 400));
+  const strip = covers[0].closest(".reply-video-group.reply-video-strip");
+  assert.ok(strip);
+  assert.equal(strip.querySelectorAll("button.reply-video-open").length, 5);
+  assert.equal(strip.style.getPropertyValue("--strip-ratios"), "4");
+  assert.equal(strip.style.getPropertyValue("--strip-spaces"), "3");
+  assert.equal(strip.querySelectorAll("canvas").length, 5);
+  covers[0].focus();
+  await user.keyboard("{ArrowRight}");
+  assert.ok(document.activeElement === covers[1]);
+  await user.keyboard("{End}");
+  assert.ok(document.activeElement === covers[4]);
+  await user.keyboard("{ArrowLeft}");
+  assert.ok(document.activeElement === covers[3]);
+  await user.keyboard("{Home}");
+  assert.ok(document.activeElement === covers[0]);
+  assert.equal(requests.length, 5);
+  assert.equal(play.mock.callCount(), 0);
+  await user.keyboard("{End}{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: "sea.mp4" });
+  await waitFor(() =>
+    assert.equal(
+      dialog.querySelector("video[controls]")?.src,
+      "blob:video-sea",
+    ),
+  );
+  assert.equal(requests.length, 6);
+  assert.deepEqual(requests[5].target, videoTarget("sea"));
+  assert.equal(requests[5].options.priority, "interactive");
+  assert.ok(
+    play.mock.calls.some(
+      (call) => call.this === dialog.querySelector("video[controls]"),
+    ),
+  );
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === covers[4]));
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("a generated video can play while earlier covers are still loading", async (ctx) => {
+  const { reply, user, requests, panel } = await renderVideoReply(ctx, [
+    "wave",
+    "lake",
+    "river",
+    "rain",
+    "sea",
+  ]);
+  const buttons = reply.querySelectorAll(
+    ".reply-video-strip .reply-video-open",
+  );
+  assert.equal(buttons.length, 5);
+  buttons[0].focus();
+  await user.keyboard("{End}");
+  assert.ok(document.activeElement === buttons[4]);
+  assert.ok(!buttons[4].querySelector("canvas"));
+  await user.keyboard("{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: "sea.mp4" });
+  const player = await waitFor(() => {
+    const video = dialog.querySelector("video[controls]");
+    assert.equal(video?.src, "blob:video-sea");
+    return video;
+  });
+  loadVideoFrame(player, 720, 1280);
+  await waitFor(() => assert.ok(buttons[4].querySelector("canvas")));
+  assert.equal(
+    requests.filter((r) => r.target.outputId === videoOutputId("sea")).length,
+    1,
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === buttons[4]));
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("the side panel lists the Host's generated videos as outputs and keeps its preview when the lightbox opens", async (ctx) => {
+  const { requests, panel, loadCover, user } = await renderVideoReply(ctx, [
+    "wave",
+    "lake",
+  ]);
+  const wave = await loadCover("wave");
+  await loadCover("lake");
+  await user.click(screen.getByRole("button", { name: "Open side panel" }));
+  const sidebar = within(document.querySelector("#task-panel"));
+  assert.equal(
+    sidebar.queryByRole("heading", { name: "Generated videos" }),
+    null,
+  );
+  const list = document.querySelector("#task-panel .run-outputs-list");
+  assert.deepEqual(
+    Array.from(
+      list.querySelectorAll("button.run-output-file .run-output-name"),
+      (name) => name.textContent,
+    ),
+    ["wave.mp4", "lake.mp4"],
+  );
+  assert.match(
+    sidebar.getByRole("heading", { level: 3, name: /All files/ }).textContent,
+    /2$/,
+  );
+  await user.type(
+    sidebar.getByRole("searchbox", { name: "Search files" }),
+    "Lake",
+  );
+  assert.ok(!sidebar.queryByRole("button", { name: "wave.mp4" }));
+  await user.click(sidebar.getByRole("button", { name: "lake.mp4" }));
+  assert.deepEqual(requests.at(-1).target, videoTarget("lake"));
+  const tab = sidebar.getByRole("tab", { name: /lake\.mp4/, selected: true });
+  const player = await waitFor(() => {
+    const video = document.querySelector("#task-panel video[controls]");
+    assert.equal(video?.src, "blob:video-lake");
+    return video;
+  });
+  assert.equal(player.autoplay, false);
+  assert.equal(screen.queryByRole("dialog"), null);
+  await user.click(wave);
+  const dialog = await screen.findByRole("dialog", { name: "wave.mp4" });
+  await waitFor(() =>
+    assert.equal(
+      dialog.querySelector("video[controls]")?.src,
+      "blob:video-wave",
+    ),
+  );
+  await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.equal(tab.getAttribute("aria-selected"), "true");
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === wave));
+  assert.equal(panel.dataset.rightPanelOpen, "true");
+  assert.ok(player.isConnected && tab.isConnected);
+  assert.equal(tab.getAttribute("aria-selected"), "true");
+});
+
+for (const entry of ["thumbnail", "filename"]) {
+  test(`a delivered generated video appears once and keeps its output identity on ${entry} click and refresh`, async (ctx) => {
+    const output = {
+      id: "01".repeat(16),
+      displayPath: "generated-videos/wave.mp4",
+      kind: "video",
+      anchor: null,
+      sizeBytes: "1546",
+      redacted: false,
+      open: "default_app",
+    };
+    const { requests, user } = await renderVideoReply(ctx, ["wave"], [output]);
+    await user.click(screen.getByRole("button", { name: "Open side panel" }));
+    const sidebar = within(document.querySelector("#task-panel"));
+    assert.equal(
+      sidebar.queryByRole("heading", { name: "Generated videos" }),
+      null,
+    );
+    const name =
+      entry === "thumbnail" ? `Preview ${output.displayPath}` : "wave.mp4";
+    await user.click(await sidebar.findByRole("button", { name }));
+    assert.ok(sidebar.getByRole("tab", { name: /wave\.mp4/, selected: true }));
+    const target = {
+      kind: "output",
+      taskId: "3",
+      runId: "7",
+      outputId: output.id,
+    };
+    assert.deepEqual(requests.at(-1).target, target);
+    const player = document.querySelector("#task-panel video[controls]");
+    assert.equal(player?.src, `blob:${output.id}`);
+    assert.equal(player.autoplay, false);
+    const before = requests.length;
+    await user.click(sidebar.getByRole("button", { name: "Refresh" }));
+    assert.ok(requests.length > before);
+    assert.deepEqual(requests.at(-1).target, target);
+  });
+}
 
 test("a reply shows each of its files once, before what supplements it, and repeats none in Execution details", async () => {
   const reference = {
     id: "video-ref",
     title: "",
     displayPath: "generated-videos/clip.mp4",
-    generatedVideo: true,
-    presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
   };
+  const place = (presentationOrder) => ({
+    afterOutputCount: 0,
+    presentationOrder,
+  });
+  // Saved and then presented: one record for the path.
   const duplicate = {
     id: "a".repeat(32),
     displayPath: reference.displayPath,
+    kind: "video",
+    anchor: place("1"),
+    sizeBytes: "1546",
+    redacted: false,
+  };
+  const frame = {
+    id: "c".repeat(32),
+    displayPath: "generated-images/frame.png",
+    kind: "image",
+    anchor: place("2"),
+    sizeBytes: "9",
+    redacted: false,
+  };
+  const next = {
+    id: "d".repeat(32),
+    displayPath: "generated-videos/next.mp4",
+    kind: "video",
+    anchor: place("3"),
     sizeBytes: "1546",
     redacted: false,
   };
   const other = {
     id: "b".repeat(32),
     displayPath: "report.md",
+    kind: "file",
+    anchor: null,
     sizeBytes: "7",
     redacted: false,
   };
@@ -11791,19 +13435,31 @@ test("a reply shows each of its files once, before what supplements it, and repe
             id: "image-ref",
             title: "",
             displayPath: "generated-images/frame.png",
-            generatedImage: true,
-            presentationAnchor: { afterOutputCount: 0, presentationOrder: "2" },
+          },
+        ],
+      }),
+      technicalTool({
+        id: "next-video-tool",
+        order: "3",
+        name: "GenerateVideo",
+        fileRefs: [
+          {
+            ...reference,
+            id: "next-video",
+            displayPath: "generated-videos/next.mp4",
           },
         ],
       }),
     ],
-    outputs: [duplicate, other],
+    outputs: [duplicate, frame, next, other],
   });
   const html = renderTaskContent(task({ runs: [completed] }), "en-US", props);
   const content = document.createElement("div");
   content.innerHTML = html;
-  const player = content.querySelector(".reply-video");
-  assert.ok(player?.closest('[data-reading-id="9:video:video-ref"]'));
+  // The intervening picture separates the two videos into distinct previews.
+  const [player, nextPlayer] = content.querySelectorAll(".reply-video");
+  assert.ok(player?.closest(`[data-reading-id="9:video:${duplicate.id}"]`));
+  assert.ok(nextPlayer?.closest(`[data-reading-id="9:video:${next.id}"]`));
   const response = content.querySelector('[data-output-disposition="final"]');
   const picture = content.querySelector(".reply-image");
   const footers = content.querySelectorAll(
@@ -11817,10 +13473,15 @@ test("a reply shows each of its files once, before what supplements it, and repe
   assert.ok(
     player.compareDocumentPosition(picture) & Node.DOCUMENT_POSITION_FOLLOWING,
   );
+  assert.ok(
+    picture.compareDocumentPosition(nextPlayer) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
   const files = content.querySelector(".run-files");
   assert.ok(files?.closest('[data-reading-id="9:files"]'));
   assert.ok(
-    picture.compareDocumentPosition(files) & Node.DOCUMENT_POSITION_FOLLOWING,
+    nextPlayer.compareDocumentPosition(files) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
   );
   assert.ok(
     files.compareDocumentPosition(footers[0]) &
@@ -11842,7 +13503,7 @@ test("a reply shows each of its files once, before what supplements it, and repe
       runs: [
         {
           ...completed,
-          outputs: [],
+          outputs: [duplicate, frame, next],
           output: { ...completed.output, response: "", responseKind: null },
         },
       ],
@@ -11903,59 +13564,83 @@ function imageTarget(fileReferenceId) {
   return { kind: "reference", taskId: "17", runId: "23", fileReferenceId };
 }
 
-async function replyImageGesture(ctx) {
-  const { previews } = await renderAppFixture(ctx, 1440, {
+function imagePreviewResult(ctx) {
+  return {
+    state: "ready",
+    image: previewImageFixture(generatedPng),
+    content: "",
+    truncated: false,
+    redacted: false,
+    release: ctx.mock.fn(),
+  };
+}
+
+// The output identity of a fixture image, and its reply target.
+function imageOutputId(name) {
+  return Buffer.from(`img-${name}`)
+    .toString("hex")
+    .padEnd(32, "0")
+    .slice(0, 32);
+}
+function imageOutputTarget(name) {
+  return {
+    kind: "output",
+    taskId: "3",
+    runId: "7",
+    outputId: imageOutputId(name),
+  };
+}
+
+async function replyImageGesture(ctx, names = ["scene"]) {
+  const outputs = names.map((name, index) => ({
+    id: imageOutputId(name),
+    displayPath: `generated-images/${name}.png`,
+    kind: "image",
+    anchor: {
+      afterOutputCount: 0,
+      presentationOrder: String(index + 1),
+    },
+    sizeBytes: "64",
+    redacted: false,
+  }));
+  const fixture = await renderAppFixture(ctx, 1440, {
+    outputs,
     tools: [
       technicalTool({
         name: "GenerateImage",
-        fileRefs: [
-          {
-            id: "generated-image",
-            title: "",
-            displayPath: "generated-images/scene.png",
-            generatedImage: true,
-            presentationAnchor: { afterOutputCount: 0, presentationOrder: "1" },
-          },
-        ],
+        fileRefs: names.map((name) => ({
+          id: `generated-${name}`,
+          title: "",
+          displayPath: `generated-images/${name}.png`,
+        })),
       }),
     ],
   });
+  const { previews } = fixture;
+  const task = fixture.snapshot.tasks[0];
+  task.conversationOutputs = outputs.map((output) => ({
+    ...output,
+    runId: task.runs[0].id,
+  }));
+  await publishAppFixture(fixture);
   await selectRecentTask(/First task/);
   const reply = await screen.findByRole("button", {
-    name: "Preview generated-images/scene.png",
+    name: `Preview generated-images/${names[0]}.png`,
   });
   const panel = document.querySelector(".app-window");
   assert.equal(panel.dataset.rightPanelOpen, "false");
-  ctx.mock.timers.enable({ apis: ["setTimeout"] });
   return {
     reply,
     panel,
     previews,
     requests: () =>
       previews.filter((request) => request.options.priority === "interactive"),
-    tick: (ms) => act(() => ctx.mock.timers.tick(ms)),
-    click: (detail, target = reply) =>
-      fireEvent.click(target, { detail, clientX: 768, clientY: 347 }),
   };
 }
 
-test("reply image single click opens the panel only after 300 ms", async (ctx) => {
-  const { click, tick, panel, requests } = await replyImageGesture(ctx);
-  click(1);
-  tick(299);
-  assert.equal(panel.dataset.rightPanelOpen, "false");
-  assert.equal(requests().length, 0);
-  tick(1);
-  assert.equal(panel.dataset.rightPanelOpen, "true");
-  assert.ok(screen.getByRole("tab", { name: /scene.png/ }));
-  assert.equal(requests().length, 1);
-  assert.equal(screen.queryByRole("dialog"), null);
-});
-
 for (const initiallyOpen of [false, true]) {
-  test(`reply image fast double click leaves the ${initiallyOpen ? "open" : "closed"} panel untouched and owns its original`, async (ctx) => {
-    const { reply, click, tick, panel, requests } =
-      await replyImageGesture(ctx);
+  test(`a single click opens the generated image immediately and leaves the ${initiallyOpen ? "open" : "closed"} panel untouched`, async (ctx) => {
+    const { reply, panel, requests } = await replyImageGesture(ctx);
     if (initiallyOpen)
       fireEvent.click(
         document.querySelector('button[aria-controls="task-panel"]'),
@@ -11963,58 +13648,49 @@ for (const initiallyOpen of [false, true]) {
     const selectedTab = () =>
       document.querySelector('#task-panel [role="tab"][aria-selected="true"]');
     const previous = selectedTab();
-    click(1);
-    tick(200);
-    click(2);
-    tick(300);
+    assert.equal(document.querySelector(".reply-image-choice"), null);
+    ctx.mock.timers.enable({ apis: ["setTimeout"] });
+    fireEvent.click(reply, { detail: 1 });
     const dialog = screen.getByRole("dialog", { name: "scene.png" });
     assert.ok(within(dialog).getByText("Loading preview…"));
+    assert.equal(requests().length, 1);
+    const original = requests()[0];
+    assert.deepEqual(original.target, imageOutputTarget("scene"));
+    // The old single-click delay must not open a tab after the viewer appears.
+    act(() => ctx.mock.timers.tick(350));
+    ctx.mock.timers.reset();
     assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
     assert.equal(selectedTab(), previous);
     assert.equal(
       document.querySelector("#task-panel .task-panel-resource-view"),
       null,
     );
-    assert.equal(requests().length, 1);
-    const original = requests()[0];
-    assert.equal(original.target.fileReferenceId, "generated-image");
-    const image = previewImageFixture(generatedPng);
-    const release = ctx.mock.fn();
-    await act(async () =>
-      original.resolve({
-        state: "ready",
-        image,
-        content: "",
-        truncated: false,
-        redacted: false,
-        release,
-      }),
-    );
+    const preview = imagePreviewResult(ctx);
+    await act(async () => original.resolve(preview));
     assert.equal(
       within(dialog).getByRole("img", { name: "scene.png" }).src,
-      image.src,
+      preview.image.src,
     );
     if (initiallyOpen) {
-      await act(async () => image.dispose());
+      await act(async () => preview.image.dispose());
       assert.equal(within(dialog).queryByRole("img"), null);
       assert.ok(within(dialog).getByText("File preview failed"));
     }
-    ctx.mock.timers.reset();
     await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
     await userEvent.setup({ document }).keyboard("{Escape}");
     await waitFor(() => assert.ok(document.activeElement === reply));
     assert.equal(screen.queryByRole("dialog"), null);
     assert.equal(panel.dataset.rightPanelOpen, String(initiallyOpen));
     assert.equal(original.options.signal.aborted, true);
-    assert.equal(release.mock.callCount(), 1);
+    assert.equal(preview.release.mock.callCount(), 1);
     assert.equal(requests().length, 1);
   });
 }
 
 test("reply image viewer shows the Host size limit even when the thumbnail falls back to a card", async (ctx) => {
-  const { click, previews, requests, panel } = await replyImageGesture(ctx);
-  click(1);
-  click(2);
+  const { reply, previews, requests, panel } = await replyImageGesture(ctx);
+  fireEvent.click(reply, { detail: 1 });
+  assert.equal(requests().length, 1);
   const limited = {
     state: "unsupported",
     reason: "image_limit",
@@ -12034,53 +13710,318 @@ test("reply image viewer shows the Host size limit even when the thumbnail falls
   assert.equal(panel.dataset.rightPanelOpen, "false");
 });
 
-test("reply image slow double click after reflow leaves the panel open and reads a separate original", async (ctx) => {
-  const { reply, click, tick, panel, requests } = await replyImageGesture(ctx);
-  click(1);
-  tick(350);
-  assert.equal(panel.dataset.rightPanelOpen, "true");
-  assert.equal(requests().length, 1);
-  click(2, reply.closest(".reply-media"));
+test("a second click does not reload the original and Escape releases a late result", async (ctx) => {
+  const { reply, panel, requests } = await replyImageGesture(ctx);
+  fireEvent.click(reply, { detail: 1 });
   const dialog = screen.getByRole("dialog", { name: "scene.png" });
-  assert.equal(requests().length, 2);
-  assert.deepEqual(requests()[0].target, requests()[1].target);
-  ctx.mock.timers.reset();
+  assert.equal(requests().length, 1);
+  fireEvent.click(reply, { detail: 2 });
+  assert.equal(screen.getAllByRole("dialog").length, 1);
+  assert.equal(requests().length, 1);
+  assert.equal(requests()[0].options.signal.aborted, false);
   await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
   await userEvent.setup({ document }).keyboard("{Escape}");
-  // A focus check that misses is retried. Comparing the nodes in assert
-  // would format both whole DOM and React trees on every miss.
   await waitFor(() => assert.ok(document.activeElement === reply));
-  assert.equal(requests()[0].options.signal.aborted, false);
-  assert.equal(requests()[1].options.signal.aborted, true);
-  assert.equal(panel.dataset.rightPanelOpen, "true");
-  const release = ctx.mock.fn();
-  await act(async () =>
-    requests()[1].resolve({
-      state: "ready",
-      image: previewImageFixture(generatedPng),
-      content: "",
-      truncated: false,
-      redacted: false,
-      release,
-    }),
-  );
-  assert.equal(release.mock.callCount(), 1);
+  assert.equal(requests()[0].options.signal.aborted, true);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  const late = imagePreviewResult(ctx);
+  await act(async () => requests()[0].resolve(late));
+  assert.equal(late.release.mock.callCount(), 1);
 });
 
-test("Enter on a reply image opens the panel without advancing the clock", async (ctx) => {
-  const { reply, panel, requests } = await replyImageGesture(ctx);
-  reply.focus();
-  const enter = userEvent.setup({ document, delay: null }).keyboard("{Enter}");
-  // Flush Testing Library's zero-delay async wrapper without advancing time.
-  await new Promise((resolve) => setImmediate(resolve));
-  ctx.mock.timers.tick(0);
-  await enter;
-  assert.equal(panel.dataset.rightPanelOpen, "true");
+for (const [key, input] of [
+  ["Enter", "{Enter}"],
+  ["Space", " "],
+]) {
+  test(`${key} opens the generated image directly in the lightbox`, async (ctx) => {
+    const { reply, panel, requests } = await replyImageGesture(ctx);
+    reply.focus();
+    await userEvent.setup({ document }).keyboard(input);
+    assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
+    assert.equal(panel.dataset.rightPanelOpen, "false");
+    assert.equal(requests().length, 1);
+    assert.deepEqual(requests()[0].target, imageOutputTarget("scene"));
+  });
+}
+
+for (const reduced of [false, true]) {
+  test(`generated images animate only on entry and return to the selected preview (reduced motion: ${reduced})`, async (ctx) => {
+    const { reply, requests } = await replyImageGesture(ctx, ["scene", "lake"]);
+    const lake = filePreviewOpener("generated-images/lake.png");
+    const media = window.matchMedia;
+    ctx.mock.method(window, "matchMedia", (query) =>
+      query.includes("prefers-reduced-motion")
+        ? { ...media(query), matches: reduced }
+        : media(query),
+    );
+    const bounds = HTMLElement.prototype.getBoundingClientRect;
+    ctx.mock.method(
+      HTMLElement.prototype,
+      "getBoundingClientRect",
+      function () {
+        if (this.className === "media-lightbox-stage")
+          return new window.DOMRect(10, 20, 800, 600);
+        return bounds.call(this);
+      },
+    );
+    reply.getBoundingClientRect = () => new window.DOMRect(110, 120, 400, 300);
+    lake.getBoundingClientRect = () => new window.DOMRect(530, 120, 100, 150);
+    const user = userEvent.setup({ document });
+    await user.click(reply);
+    const dialog = screen.getByRole("dialog", { name: "scene.png" });
+    const animations = [];
+    async function decode(index, width) {
+      await act(async () => requests()[index].resolve(imagePreviewResult(ctx)));
+      const img = within(dialog).getByRole("img");
+      img.decode = async () => {};
+      Object.defineProperties(img, {
+        naturalWidth: { value: width },
+        naturalHeight: { value: 600 },
+      });
+      img.closest(".media-lightbox-image").animate = (frames) => {
+        animations.push(frames);
+        return { cancel() {} };
+      };
+      await act(async () => fireEvent.load(img));
+    }
+    await decode(0, 800);
+    if (!reduced)
+      assert.equal(
+        animations[0][0].transform,
+        "translate(-100px, -50px) scale(0.5)",
+      );
+    await user.click(dialog.querySelectorAll(".reply-image-choice")[1]);
+    assert.ok(screen.getByRole("dialog", { name: "lake.png" }));
+    await decode(1, 400);
+    assert.equal(animations.length, reduced ? 0 : 1);
+    await user.keyboard("{Escape}");
+    await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+    await waitFor(() => assert.ok(document.activeElement === lake));
+    assert.equal(animations.length, reduced ? 0 : 2);
+    if (!reduced)
+      assert.equal(
+        animations[1][1].transform,
+        "translate(170px, -125px) scale(0.25)",
+      );
+    assert.equal(requests()[1].options.signal.aborted, true);
+  });
+}
+
+test("each generated image opens its own original and only the lightbox shows thumbnail choices", async (ctx) => {
+  const { reply, panel, previews, requests } = await replyImageGesture(ctx, [
+    "scene",
+    "lake",
+  ]);
+  const user = userEvent.setup({ document });
+  const choices = (root) =>
+    Array.from(root.querySelectorAll("button.reply-image-choice"));
+  function checkChoices(root, selected) {
+    const buttons = choices(root);
+    assert.equal(buttons.length, 2);
+    buttons.forEach((button, index) => {
+      assert.ok(button.querySelector("img")?.src);
+      assert.equal(
+        button.getAttribute("aria-pressed"),
+        String(index === selected),
+      );
+    });
+  }
+  const thumbnails = () =>
+    previews.filter((request) => request.options.priority === "prefetch");
+  assert.deepEqual(
+    thumbnails()
+      .map((request) => request.target.outputId)
+      .sort(),
+    [imageOutputId("lake"), imageOutputId("scene")].sort(),
+  );
+  await act(async () => {
+    for (const request of thumbnails())
+      request.resolve(imagePreviewResult(ctx));
+  });
+  const group = reply.closest(".reply-image-group");
+  assert.ok(group);
+  assert.ok(!document.querySelector(".reply-image-choice"));
+  const images = Array.from(group.querySelectorAll("button.reply-image-open"));
+  assert.deepEqual(
+    images.map((button) => button.getAttribute("aria-label")),
+    ["Preview generated-images/scene.png", "Preview generated-images/lake.png"],
+  );
+  assert.ok(images.every((button) => button.querySelector("img")?.src));
+  assert.equal(requests().length, 0);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+
+  await user.click(images[1]);
+  const dialog = screen.getByRole("dialog", { name: "lake.png" });
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  checkChoices(dialog, 1);
   assert.equal(requests().length, 1);
+  assert.deepEqual(requests()[0].target, imageOutputTarget("lake"));
+  await user.click(choices(dialog)[0]);
+  checkChoices(dialog, 0);
+  assert.equal(requests().length, 2);
+  assert.equal(requests()[0].options.signal.aborted, true);
+  assert.deepEqual(requests()[1].target, imageOutputTarget("scene"));
+  assert.ok(screen.getByRole("dialog", { name: "scene.png" }));
+
+  const scene = imagePreviewResult(ctx);
+  const lake = imagePreviewResult(ctx);
+  await act(async () => requests()[1].resolve(scene));
+  await act(async () => requests()[0].resolve(lake));
+  assert.equal(lake.release.mock.callCount(), 1);
+  assert.equal(scene.release.mock.callCount(), 0);
+  assert.equal(
+    within(dialog).getByRole("img", { name: "scene.png" }).src,
+    scene.image.src,
+  );
+
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === images[0]));
+  assert.ok(filePreviewOpener("generated-images/scene.png") === images[0]);
+  assert.ok(filePreviewOpener("generated-images/lake.png") === images[1]);
+  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(requests()[1].options.signal.aborted, true);
+  assert.equal(scene.release.mock.callCount(), 1);
+  assert.equal(thumbnails().length, 2);
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+});
+
+test("a generated image row fits the first four and keeps later pictures keyboard accessible", async (ctx) => {
+  const { reply, panel, requests, previews } = await replyImageGesture(ctx, [
+    "field",
+    "city",
+    "lake",
+    "moon",
+    "forest",
+  ]);
+  const group = reply.closest(".reply-image-strip");
+  const pictures = [...group.querySelectorAll("button.reply-image-open")];
+  assert.equal(pictures.length, 5);
+  const widths = [600, 300, 400, 300, 900];
+  await act(async () => {
+    for (const [index, request] of previews.entries()) {
+      const preview = imagePreviewResult(ctx);
+      Object.assign(preview.image, { width: widths[index], height: 400 });
+      request.resolve(preview);
+    }
+  });
+  assert.equal(group.style.getPropertyValue("--strip-ratios"), "4");
+  assert.equal(group.style.getPropertyValue("--strip-spaces"), "3");
+  const user = userEvent.setup({ document });
+  reply.focus();
+  await user.keyboard("{ArrowRight}");
+  assert.ok(document.activeElement === pictures[1]);
+  await user.keyboard("{End}");
+  assert.ok(document.activeElement === pictures[4]);
+  await user.keyboard("{ArrowLeft}");
+  assert.ok(document.activeElement === pictures[3]);
+  await user.keyboard("{Home}");
+  assert.ok(document.activeElement === reply);
+  assert.equal(requests().length, 0);
+  await user.keyboard("{End}{Enter}");
+  assert.ok(screen.getByRole("dialog", { name: "forest.png" }));
+  assert.deepEqual(requests()[0].target, imageOutputTarget("forest"));
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === pictures[4]));
+});
+
+test("opening the side panel lists the Host's generated images as outputs and opens a file tab", async (ctx) => {
+  const { reply, panel, requests } = await replyImageGesture(ctx, [
+    "scene",
+    "lake",
+  ]);
+  const user = userEvent.setup({ document });
+  await user.click(reply);
+  const dialog = screen.getByRole("dialog", { name: "scene.png" });
+  await waitFor(() => assert.ok(dialog.contains(document.activeElement)));
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(document.activeElement === reply));
+  assert.equal(panel.dataset.rightPanelOpen, "false");
+
+  await user.click(
+    document.querySelector('button[aria-controls="task-panel"]'),
+  );
+  const sidebar = within(document.querySelector("#task-panel"));
+  assert.ok(await sidebar.findByRole("button", { name: "scene.png" }));
+  await user.click(await sidebar.findByRole("button", { name: "lake.png" }));
+  assert.ok(sidebar.getByRole("tab", { name: /lake\.png/, selected: true }));
+  // The list opens an image as any output: its Workspace file.
+  assert.deepEqual(
+    requests().at(-1).target,
+    workspaceTarget("generated-images/lake.png"),
+  );
   assert.equal(screen.queryByRole("dialog"), null);
 });
 
-test("generated image loads only its reference and opens the existing preview", async () => {
+test("the Host lists an image of a Run outside the loaded history, and its row opens the file", async (ctx) => {
+  const earlyOutput = {
+    id: imageOutputId("early"),
+    displayPath: "generated-images/early.png",
+    kind: "image",
+    anchor: { afterOutputCount: 0, presentationOrder: "1" },
+    sizeBytes: "64",
+    redacted: false,
+  };
+  const fixture = await renderAppFixture(ctx, 1440, {
+    outputs: [earlyOutput],
+    tools: [
+      technicalTool({
+        name: "GenerateImage",
+        fileRefs: [
+          {
+            id: "generated-early",
+            title: "",
+            displayPath: "generated-images/early.png",
+          },
+        ],
+      }),
+    ],
+  });
+  const source = fixture.snapshot.tasks[0];
+  const early = source.runs[0];
+  early.phase = "completed";
+  early.activity = null;
+  early.terminal = terminal();
+  source.runs = [
+    early,
+    ...Array.from({ length: 4 }, (_, index) => ({
+      ...structuredClone(early),
+      id: String(Number(early.id) + index + 1),
+      tools: [],
+      outputs: [],
+      fileChanges: { observation: "complete", changes: [] },
+    })),
+  ];
+  source.currentRunId = source.runs.at(-1).id;
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  source.pendingUi = null;
+  source.conversationOutputs = [{ ...earlyOutput, runId: early.id }];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  await waitFor(() =>
+    assert.ok(document.querySelector(`[data-run-id="${source.runs[4].id}"]`)),
+  );
+  assert.equal(document.querySelector(`[data-run-id="${early.id}"]`), null);
+  const user = userEvent.setup({ document });
+  await user.click(
+    document.querySelector('button[aria-controls="task-panel"]'),
+  );
+  const sidebar = within(document.querySelector("#task-panel"));
+  await user.click(await sidebar.findByRole("button", { name: "early.png" }));
+  const interactive = fixture.previews.filter(
+    (request) => request.options.priority === "interactive",
+  );
+  assert.deepEqual(
+    interactive.at(-1).target,
+    workspaceTarget("generated-images/early.png"),
+  );
+  assert.ok(
+    await sidebar.findByRole("tab", { name: /early\.png/, selected: true }),
+  );
+});
+test("a panel thumbnail loads only its reference and opens the existing preview", async () => {
   const calls = [];
   const opened = [];
   let released = 0;
@@ -12090,8 +14031,9 @@ test("generated image loads only its reference and opens the existing preview", 
       createElement(ReplyImage, {
         target: imageTarget("host-image-1"),
         displayPath: "generated-images/ocean.jpg",
+        thumbnail: true,
         enabled: true,
-        load: async (...identity) => {
+        loadThumbnail: thumbnailFrom(async (...identity) => {
           calls.push(identity);
           const loadedImage =
             calls.length === 1 ? image : previewImageFixture(generatedPng);
@@ -12105,7 +14047,7 @@ test("generated image loads only its reference and opens the existing preview", 
               released++;
             },
           };
-        },
+        }),
         onOpen: (opener) => opened.push(opener),
       }),
     ),
@@ -12136,7 +14078,7 @@ test("generated image loads only its reference and opens the existing preview", 
     view.container.querySelector("img").getAttribute("src"),
     `data:image/png;base64,${generatedPng}`,
   );
-  view.container.querySelector("button").click();
+  fireEvent.click(view.container.querySelector("button"), { detail: 1 });
   assert.equal(opened.length, 1);
   assert.equal(opened[0], view.container.querySelector("button"));
   await act(async () => image.dispose());
@@ -12147,13 +14089,16 @@ test("generated image loads only its reference and opens the existing preview", 
   await act(async () => fireEvent.click(retry));
   await waitFor(() => assert.equal(calls.length, 2));
   await waitFor(() => assert.ok(view.container.querySelector("img")));
+  assert.equal(released, 1);
 });
 
-test("generated image ignores late completion after reference replacement and unmount", async () => {
+test("reply image releases late previews after reference replacement and unmount", async (ctx) => {
   const pending = [];
   const props = {
     enabled: true,
-    load: () => new Promise((resolve) => pending.push(resolve)),
+    loadThumbnail: thumbnailFrom(
+      () => new Promise((resolve) => pending.push(resolve)),
+    ),
     onOpen() {},
   };
   const view = render(
@@ -12174,26 +14119,14 @@ test("generated image ignores late completion after reference replacement and un
       }),
     ),
   );
-  await act(async () =>
-    pending[0]({
-      state: "ready",
-      content: "",
-      truncated: false,
-      redacted: false,
-      image: previewImageFixture(generatedPng),
-    }),
-  );
+  const previous = imagePreviewResult(ctx);
+  await act(async () => pending[0](previous));
+  assert.equal(previous.release.mock.callCount(), 1);
   assert.equal(view.container.querySelector("img"), null);
   view.unmount();
-  await act(async () =>
-    pending[1]({
-      state: "ready",
-      content: "",
-      truncated: false,
-      redacted: false,
-      image: previewImageFixture(generatedPng),
-    }),
-  );
+  const late = imagePreviewResult(ctx);
+  await act(async () => pending[1](late));
+  assert.equal(late.release.mock.callCount(), 1);
 });
 
 test("right file panel renders a PNG preview instead of source code", () => {
@@ -12594,8 +14527,14 @@ test("Assistant image stays mounted before a pending interjection through later 
     id: "stable-picture",
     title: "",
     displayPath: "ocean.png",
-    generatedImage: true,
-    presentationAnchor: { afterOutputCount: 1, presentationOrder: "1" },
+  };
+  const picture = {
+    id: "5e".repeat(16),
+    displayPath: "ocean.png",
+    kind: "image",
+    anchor: { afterOutputCount: 1, presentationOrder: "1" },
+    sizeBytes: "64",
+    redacted: false,
   };
   const input = {
     id: "1",
@@ -12631,6 +14570,7 @@ test("Assistant image stays mounted before a pending interjection through later 
     terminal: null,
     activity: { kind: "writing_response" },
     tools: [technicalTool({ fileRefs: [reference] })],
+    outputs: [picture],
     additionalInputs: [input],
     output: {
       commentary: ["Original image"],
@@ -12642,7 +14582,11 @@ test("Assistant image stays mounted before a pending interjection through later 
     },
   });
   const value = task({ runs: [active], currentRunId: "9" });
-  const options = { synchronized: true, loadFilePreview };
+  const options = {
+    synchronized: true,
+    loadFilePreview,
+    loadFileThumbnail: thumbnailFrom(loadFilePreview),
+  };
   const view = render(taskContentElement(value, "1", options));
   await waitFor(() => assert.equal(loads, 1));
   const figure = view.container.querySelector(".reply-image");
@@ -12730,8 +14674,8 @@ for (const preparation of ["restore", "waiting-only"]) {
     );
     const stops = [];
     ctx.mock.method(
-      BridgeClient.prototype,
-      "stopTask",
+      TaskRequests.prototype,
+      "stop",
       () => new Promise((resolve) => stops.push(resolve)),
     );
     await selectRecentTask(/First task/);
@@ -12888,16 +14832,12 @@ test("a completed run folds visible commentary while keeping private thinking hi
 });
 
 test("a completed image turn shows elapsed time and keeps both tool groups in one fold", () => {
-  const picture = {
-    id: "west-lake",
-    title: "",
-    displayPath: "generated-images/west-lake.png",
-    generatedImage: true,
-    presentationAnchor: { afterOutputCount: 1, presentationOrder: "4" },
-  };
+  // Saved by GenerateImage and presented: one record for the path.
   const output = {
     id: "a".repeat(32),
-    displayPath: picture.displayPath,
+    displayPath: "generated-images/west-lake.png",
+    kind: "image",
+    anchor: { afterOutputCount: 1, presentationOrder: "4" },
     sizeBytes: "1024",
     redacted: false,
   };
@@ -12929,7 +14869,7 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
         response: "西湖图片已生成。",
       },
       elapsedMs: "126000",
-      fileReferences: { media: [picture], links: [], linksComplete: true },
+      fileReferences: { links: [], linksComplete: true },
       outputs: [output],
     },
   );
@@ -13287,4 +15227,239 @@ test("an empty, completely observed change set leaves the reply footer with the 
   assert.ok(
     view.container.querySelector('[data-role="assistant"].message-info-bar'),
   );
+});
+
+// Task panel rules the whole App keeps that no test above reached (feature
+// migration 11's mutation check).
+
+function panelTabs() {
+  return document.querySelectorAll('#task-panel [role="tab"]');
+}
+
+test("with nothing open, the side panel toggle shows the Task's outputs, and says when there are none", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  fixture.snapshot.capabilities.typedOutputs = true;
+  fixture.snapshot.tasks[0].conversationOutputs = [];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  const panel = within(document.querySelector("#task-panel"));
+  assert.ok(
+    await panel.findByText("No outputs yet. Generated files will appear here."),
+  );
+  assert.equal(panel.queryByRole("tablist", { hidden: true }), null);
+  assert.equal(panel.queryByRole("searchbox"), null);
+  assert.ok(
+    panel.queryByText(
+      "Open a file or review changes from the conversation.",
+    ) === null,
+  );
+});
+
+test("while the workspace's files cannot be read, a delivered file offers no preview from it", async (ctx) => {
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      "files.describe": async () => ({
+        state: "ready",
+        file: { kind: "file", sizeBytes: "12", previewable: true },
+      }),
+    },
+  );
+  const output = {
+    id: "0a".repeat(16),
+    displayPath: "report.txt",
+    sizeBytes: "12",
+    redacted: false,
+  };
+  fixture.snapshot.capabilities.typedOutputs = true;
+  fixture.snapshot.tasks[0].conversationOutputs = [
+    { ...output, runId: fixture.snapshot.tasks[0].runs[0].id },
+  ];
+  fixture.snapshot.tasks[0].runs[0].outputs = [output];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "View all outputs (1)" }));
+  const panel = within(document.querySelector("#task-panel"));
+  await panel.findByRole("button", { name: "report.txt" });
+  fixture.snapshot.workspaces[0].authorization = "reauthorization_required";
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.ok(
+      panel.queryByRole("button", { name: "report.txt" }) === null,
+      "the delivered file is still a preview button",
+    ),
+  );
+  assert.ok(panel.getByRole("group", { name: "report.txt" }));
+});
+
+test("while the view cannot be synchronized, the workspace file tree is unavailable", async (ctx) => {
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      "files.listDirectory": async () => ({
+        state: "ready",
+        entries: [{ name: "notes.md", kind: "file" }],
+        truncated: false,
+        redacted: false,
+      }),
+    },
+  );
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  fixture.setSnapshotFailure(true);
+  await publishAppFixture(fixture);
+  await waitFor(() => assert.ok(screen.queryByRole("treeitem") === null));
+  assert.ok(
+    within(document.querySelector("#task-panel")).getByText(
+      translate("en-US", "task_panel.directory_unavailable"),
+    ),
+  );
+});
+
+test("leaving the Task page closes the panel's tabs; coming back opens none", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(filePreviewOpener("a.txt"));
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "a body",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  await screen.findByText("a body");
+  assert.equal(panelTabs().length, 1);
+  fireEvent.click(screen.getByRole("button", { name: "Plugins", exact: true }));
+  // In the very render that leaves the Task page, before the Host answers
+  // the new view's scope.
+  assert.equal(panelTabs().length, 0);
+  await waitFor(() =>
+    assert.ok(
+      screen.getByText("Open a file or review changes from the conversation."),
+    ),
+  );
+  assert.equal(panelTabs().length, 0);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Workbench", exact: true }),
+  );
+  fireEvent.click(recentTaskButton(/First task/));
+  // The Task shows again, from its own snapshot: its Run offers the file the
+  // closed tab showed. Only then can a tab kept from before come back.
+  await waitFor(() => assert.ok(filePreviewOpener("a.txt")));
+  assert.equal(panelTabs().length, 0);
+  assert.ok(
+    screen.getByText("Open a file or review changes from the conversation."),
+  );
+  assert.ok(screen.queryByText("a body") === null);
+});
+
+test("App keeps a review through a missing history page and closes it only after its Run is removed", async (ctx) => {
+  const fixture = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  fireEvent.click(fileChangesOpener());
+  await act(async () =>
+    fixture.diffs[0].resolve({
+      status: "ready",
+      complete: true,
+      redacted: false,
+      content: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n",
+    }),
+  );
+  const change = () =>
+    document.querySelector('#task-panel [data-change-id="change-a"]');
+  await waitFor(() => assert.ok(change() !== null));
+  const source = fixture.snapshot.tasks[0];
+  const older = source.runs[0];
+  older.phase = "completed";
+  older.activity = null;
+  older.terminal = terminal();
+  older.contentVersion = "2";
+  source.runs = [
+    older,
+    ...Array.from({ length: 4 }, (_, index) => ({
+      ...structuredClone(older),
+      id: String(Number(older.id) + index + 1),
+      tools: [],
+      fileChanges: { observation: "complete", changes: [] },
+    })),
+  ];
+  source.currentRunId = source.runs.at(-1).id;
+  source.currentRunPhase = null;
+  source.activeOperation = null;
+  source.pendingUi = null;
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.equal(
+      Boolean(
+        document.querySelector('[data-run-id="11"]') &&
+        document.querySelector('[data-run-id="7"]'),
+      ),
+      true,
+    ),
+  );
+  assert.ok(change() !== null);
+  assert.ok(
+    within(document.querySelector("#task-panel")).queryByRole("status", {
+      busy: true,
+    }) === null,
+  );
+  source.runs = source.runs.filter((entry) => entry !== older);
+  await publishAppFixture(fixture);
+  await waitFor(() => assert.equal(change() === null, true));
+  await waitFor(() => assert.equal(panelTabs().length, 0));
+});
+
+test("while Settings covers the panel, its file tree reads no directory; it reads again once Settings closes", async (ctx) => {
+  let shortcut = () => {};
+  const listings = [];
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    {},
+    {
+      onShortcut: (callback) => {
+        shortcut = callback;
+        return () => {};
+      },
+      "files.listDirectory": async (...args) => {
+        listings.push(args);
+        return {
+          state: "ready",
+          entries: [{ name: "notes.md", kind: "file" }],
+          truncated: false,
+          redacted: false,
+        };
+      },
+    },
+  );
+  await selectRecentTask(/First task/);
+  fireEvent.click(screen.getByRole("button", { name: "Open side panel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  assert.equal(listings.length, 1);
+  await act(async () => shortcut({ id: "settings.open" }));
+  await screen.findByRole("button", { name: "Back to main view" });
+  // A new workspace epoch starts the tree over while Settings covers it. The
+  // Task's new title, in the page kept mounted under Settings, shows the
+  // App took that snapshot.
+  fixture.snapshot.workspaces[0].epoch = "2";
+  fixture.snapshot.tasks[0].title = "First task, moved";
+  await publishAppFixture(fixture);
+  await waitFor(() =>
+    assert.ok(screen.queryAllByText("First task, moved").length > 0),
+  );
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(listings.length, 1);
+  fireEvent.click(screen.getByRole("button", { name: "Back to main view" }));
+  await waitFor(() => assert.equal(listings.length, 2));
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  assert.deepEqual(listings[1].slice(0, 4), ["3", "1", "2", ""]);
 });

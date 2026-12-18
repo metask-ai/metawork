@@ -87,6 +87,12 @@ const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
 const { WorkspaceRequests } = await vite.ssrLoadModule(
   "/src/services/requests/workspaces.ts",
 );
+const { FileRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/files.ts",
+);
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const initialSnapshot = JSON.parse(
@@ -172,7 +178,7 @@ async function renderApp(
       shortcut = callback;
       return () => {};
     },
-    deleteTask: async (taskId) => {
+    "tasks.delete": async (taskId) => {
       deletions.push(taskId);
       snapshot.tasks = snapshot.tasks.filter((task) => task.id !== taskId);
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
@@ -222,7 +228,7 @@ async function renderApp(
         archivedSummary.lastReplyAtUnixMs = lastReplyAtUnixMs;
       return view;
     },
-    renameTask: async (taskId, title) => {
+    "tasks.rename": async (taskId, title) => {
       const result = await new Promise((resolve) =>
         renames.push({ taskId, title, resolve }),
       );
@@ -232,7 +238,7 @@ async function renderApp(
       }
       if (result.error) throw result.error;
     },
-    setTaskArchived: async (taskId, archived) => {
+    "tasks.archive": async (taskId, archived) => {
       const result = await new Promise((resolve) =>
         requests.push({ taskId, archived, resolve }),
       );
@@ -250,6 +256,8 @@ async function renderApp(
         name.slice("workspaces.".length),
         fn,
       );
+    else if (name.startsWith("tasks."))
+      ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(
     createElement(
@@ -1540,8 +1548,8 @@ for (const emptyProject of [false, true])
     let hostCalls = 0;
     for (const [requests, command] of [
       [WorkspaceRequests.prototype, "choose"],
-      [BridgeClient.prototype, "createTask"],
-      [BridgeClient.prototype, "sendInput"],
+      [TaskRequests.prototype, "create"],
+      [TaskRequests.prototype, "sendInput"],
     ])
       ctx.mock.method(requests, command, async () => {
         hostCalls++;
@@ -1814,7 +1822,7 @@ for (const emptyProject of [false, true])
     ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
-    ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
+    ctx.mock.method(TaskRequests.prototype, "stop", async () =>
       calls.push("stop"),
     );
     await confirmProjectRemoval(user);
@@ -1852,7 +1860,7 @@ for (const phase of ["queued", "running", "waiting_ui", "stopping"])
     ctx.mock.method(WorkspaceRequests.prototype, "remove", async () =>
       calls.push("remove"),
     );
-    ctx.mock.method(BridgeClient.prototype, "stopTask", async () =>
+    ctx.mock.method(TaskRequests.prototype, "stop", async () =>
       calls.push("stop"),
     );
     await confirmProjectRemoval(user);
@@ -2451,17 +2459,11 @@ test("project menu honors the latest move while retaining the actual directory",
     name: "New conversation in “Project 2”",
   });
   const moves = [];
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "setTaskProject",
-    (taskId, projectId) => {
-      snapshot.tasks.find((task) => task.id === taskId).projectId = projectId;
-      snapshot.revision = String(BigInt(snapshot.revision) + 1n);
-      return new Promise((resolve) =>
-        moves.push({ taskId, projectId, resolve }),
-      );
-    },
-  );
+  ctx.mock.method(TaskRequests.prototype, "setProject", (taskId, projectId) => {
+    snapshot.tasks.find((task) => task.id === taskId).projectId = projectId;
+    snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+    return new Promise((resolve) => moves.push({ taskId, projectId, resolve }));
+  });
   async function move(project) {
     fireEvent.contextMenu(taskRows("3")[0]);
     await user.click(
@@ -2535,8 +2537,8 @@ test("internal Task drag moves membership and ignores external files or forged d
   });
   const calls = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "setTaskProject",
+    TaskRequests.prototype,
+    "setProject",
     async (taskId, projectId) => {
       calls.push([taskId, projectId]);
       fixture.snapshot.tasks.find((task) => task.id === taskId).projectId =
@@ -2608,8 +2610,8 @@ test("project selection is keyboard accessible and returns focus to the same cha
   const { user, snapshot } = await renderApp(ctx);
   const calls = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "setTaskProject",
+    TaskRequests.prototype,
+    "setProject",
     async (taskId, projectId) => {
       calls.push([taskId, projectId]);
       snapshot.tasks.find((task) => task.id === taskId).projectId = projectId;
@@ -2649,15 +2651,11 @@ test("archived records remain listed after the workspace is revoked", async (ctx
   fixture.snapshot.workspaces = [];
   await fixture.publishTask("4", {});
   const requests = [];
-  ctx.mock.method(
-    BridgeClient.prototype,
-    "listWorkspaceDirectory",
-    async (...args) => {
-      requests.push(args);
-      return { state: "error", entries: [], truncated: false, redacted: false };
-    },
-  );
-  ctx.mock.method(BridgeClient.prototype, "previewFile", async (...args) => {
+  ctx.mock.method(FileRequests.prototype, "listDirectory", async (...args) => {
+    requests.push(args);
+    return { state: "error", entries: [], truncated: false, redacted: false };
+  });
+  ctx.mock.method(FileRequests.prototype, "preview", async (...args) => {
     requests.push(args);
     return { state: "missing" };
   });
@@ -2672,8 +2670,8 @@ for (const applied of [true, false]) {
     const fixture = await renderApp(ctx);
     let calls = 0;
     ctx.mock.method(
-      BridgeClient.prototype,
-      "setTaskProject",
+      TaskRequests.prototype,
+      "setProject",
       async (taskId, projectId) => {
         calls++;
         if (applied) {
@@ -2797,8 +2795,8 @@ test("pinning a conversation asks the Host and follows its snapshot, keeping the
   const app = await renderApp(ctx);
   const pins = [];
   ctx.mock.method(
-    BridgeClient.prototype,
-    "setTaskPinned",
+    TaskRequests.prototype,
+    "setPinned",
     async (taskId, pinned) => {
       pins.push({ taskId, pinned });
       return { applied: true, taskId, pinned, reason: null };
@@ -2922,7 +2920,7 @@ test("pin rejections and unconfirmed timeouts explain themselves without retryin
     pinned: null,
     reason: "task_unavailable",
   };
-  ctx.mock.method(BridgeClient.prototype, "setTaskPinned", async () => {
+  ctx.mock.method(TaskRequests.prototype, "setPinned", async () => {
     calls += 1;
     if (outcome instanceof Error) throw outcome;
     return outcome;

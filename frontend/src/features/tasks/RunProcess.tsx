@@ -9,6 +9,7 @@ import type {
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
+import { scheduledTasksToolSummary } from "../../components/ScheduledTaskCards.tsx";
 import { runElapsedSeconds, type RunPresentation } from "./run-presentation.ts";
 import { useProcessGroup, type RunToolSource } from "./run-tools.ts";
 import type { ProcessSegment } from "./assistant-output.ts";
@@ -133,6 +134,8 @@ function toolDetailAvailable(tool: ToolView): boolean {
         tool.contentTruncated ||
         tool.redacted,
       );
+    case "scheduled_tasks":
+      return tool.presentation.result !== null;
   }
   if (tool.name === "Edit" || tool.name === "Write") return false;
   return Boolean(
@@ -164,6 +167,8 @@ function toolPresentationSummary(tool: ToolView): string | null {
       return presentation.query;
     case "web_fetch":
       return presentation.url;
+    case "scheduled_tasks":
+      return null;
   }
 }
 
@@ -185,11 +190,13 @@ function fileMutationAuditPath(
   return matchingPaths.size === 1 ? [...matchingPaths][0]! : null;
 }
 
-function toolSummary(tool: ToolView): string | null {
+function toolSummary(tool: ToolView, t: I18nValue["t"]): string | null {
   const fileNames = tool.fileRefs
     .map((reference) => reference.displayPath)
     .join(", ");
   const summary =
+    (tool.presentation?.kind === "scheduled_tasks" &&
+      scheduledTasksToolSummary(tool.presentation, t)) ||
     (tool.name === "ViewImage" && tool.progress) ||
     tool.bash?.description ||
     tool.bash?.command ||
@@ -307,7 +314,7 @@ function ProcessTool({
   const detailId = useId();
   const elapsed = BigInt(tool.elapsedMs);
   const hasDetails = toolDetailAvailable(tool);
-  const summary = toolSummary(tool);
+  const summary = toolSummary(tool, t);
   const kind = tool.presentation?.kind ?? kindForName(tool.name);
   const incomplete = terminal && tool.state === "running";
   const verb = incomplete
@@ -467,29 +474,31 @@ export function RunStage({
   const { t, locale } = useI18n();
   const activity = presentation.activity;
   if (!activity) return null;
-  // Streaming text shows its own progress. Every other activity keeps the
-  // line, whether or not the Agent has explained what it is doing.
-  if (synchronized && !requestingStop && activity.kind === "writing_response")
+  // Streaming text shows its own progress. Background review needs no prompt.
+  if (
+    synchronized &&
+    !requestingStop &&
+    (activity.kind === "writing_response" ||
+      (activity.kind === "waiting_user" && reviewingPermission))
+  )
     return null;
   const title = !synchronized
     ? t("run.activity.unsynchronized")
     : requestingStop && activity.kind !== "stopping"
       ? t("run.activity.requesting_stop")
-      : activity.kind === "waiting_user" && reviewingPermission
-        ? t("task.phase.reviewing")
-        : activity.kind === "executing_tools" && runningTool
-          ? [
-              t(keyFor(runningTool.kind, "running")),
-              targetLabel(runningTool.kind, runningTool.target),
-            ]
-              .filter(Boolean)
-              .join(" ")
-          : t(
-              activityMessage(activity, presentation.runningToolName),
-              activity.kind === "executing_tools" && activity.inFlight !== null
-                ? { count: formatInteger(locale, BigInt(activity.inFlight)) }
-                : undefined,
-            );
+      : activity.kind === "executing_tools" && runningTool
+        ? [
+            t(keyFor(runningTool.kind, "running")),
+            targetLabel(runningTool.kind, runningTool.target),
+          ]
+            .filter(Boolean)
+            .join(" ")
+        : t(
+            activityMessage(activity, presentation.runningToolName),
+            activity.kind === "executing_tools" && activity.inFlight !== null
+              ? { count: formatInteger(locale, BigInt(activity.inFlight)) }
+              : undefined,
+          );
   return (
     <section className="run-process run-stage" data-active={synchronized}>
       <ProcessHeader

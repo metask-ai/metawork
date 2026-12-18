@@ -13,6 +13,12 @@ import {
 } from "./package-metadata.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import { localArchiveEnvironment } from "./archive-environment.mjs";
+import {
+  certificateRequirement,
+  parseCodeDirectoryIdentifier,
+  parseTeamIdentifier,
+  selectCodeSigningIdentity,
+} from "./macos-code-signature.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -67,43 +73,26 @@ function run(command, args, options = {}) {
   return result;
 }
 
-export function parseCodeSigningIdentities(output) {
-  const identities = [];
-  for (const line of output.split(/\r?\n/u)) {
-    const match = line.match(/^\s*\d+\)\s+([0-9a-f]{40})\s+"([^"]+)"\s*$/iu);
-    if (match) {
-      identities.push({ fingerprint: match[1].toUpperCase(), name: match[2] });
-    }
-  }
-  return identities;
-}
-
 export function isAppleDevelopmentIdentityName(name) {
   return /^Apple Development: .+$/u.test(name);
 }
+
+// Local development signs with an Apple Development identity and nothing
+// else (docs/macos-distribution.md).
+const appleDevelopment = Object.freeze({
+  kind: "Apple Development",
+  accepts: isAppleDevelopmentIdentityName,
+});
 
 export function selectLocalCodeSigningIdentity(
   output,
   configuredFingerprint = null,
 ) {
-  const candidates = parseCodeSigningIdentities(output).filter(({ name }) =>
-    isAppleDevelopmentIdentityName(name),
+  return selectCodeSigningIdentity(
+    output,
+    appleDevelopment,
+    configuredFingerprint,
   );
-  const matching = configuredFingerprint
-    ? candidates.filter(
-        ({ fingerprint }) =>
-          fingerprint === configuredFingerprint.toUpperCase(),
-      )
-    : candidates;
-  if (matching.length !== 1) {
-    const qualifier = configuredFingerprint
-      ? ` matching configured fingerprint ${configuredFingerprint.toUpperCase()}`
-      : "";
-    throw new Error(
-      `Expected exactly one valid Apple Development Code Signing identity${qualifier}, found ${matching.length}. See docs/macos-distribution.md.`,
-    );
-  }
-  return matching[0];
 }
 
 export function parseLocalSigningConfig(bytes) {
@@ -137,40 +126,17 @@ export function parseLocalSigningConfig(bytes) {
   });
 }
 
-export function parseCodeDirectoryIdentifier(output) {
-  const match = output.match(/^Identifier=(.+)$/mu);
-  if (!match) throw new Error("codesign output did not contain Identifier");
-  return match[1].trim();
-}
-
-export function parseTeamIdentifier(output) {
-  const match = output.match(/^TeamIdentifier=(.+)$/mu);
-  if (!match) throw new Error("codesign output did not contain TeamIdentifier");
-  const teamId = match[1].trim();
-  if (!/^[A-Z0-9]{10}$/u.test(teamId)) {
-    throw new Error(
-      `code signature has no Apple-issued Team Identifier: ${teamId}`,
-    );
-  }
-  return teamId;
-}
-
 export function buildAppleDevelopmentRequirement(
   identifier,
   teamId,
   identityName,
 ) {
-  if (
-    !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/u.test(identifier) ||
-    !/^[A-Z0-9]{10}$/u.test(teamId) ||
-    !isAppleDevelopmentIdentityName(identityName) ||
-    /["\\]/u.test(identityName)
-  ) {
-    throw new Error(
-      "cannot build an Apple Development requirement from invalid identity metadata",
-    );
-  }
-  return `identifier "${identifier}" and anchor apple generic and certificate leaf[subject.OU] = ${teamId} and certificate leaf[subject.CN] = "${identityName}"`;
+  return certificateRequirement(
+    identifier,
+    teamId,
+    identityName,
+    appleDevelopment,
+  );
 }
 
 export function buildCanonicalDesignatedRequirement(

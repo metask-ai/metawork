@@ -60,7 +60,7 @@ export const Menu = {
     <BaseMenu.Popup
       className={cn(
         "ui-popup-motion",
-        "grid min-w-40 rounded-[10px] border border-(--ui-border) bg-(--ui-surface-panel) p-[5px] text-[length:var(--text-label)] text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
+        "grid min-w-40 rounded-[10px] border border-(--ui-border) bg-(--ui-surface-panel) p-[5px] text-[length:var(--text-control)] text-(--ui-content-primary) shadow-(--ui-shadow-overlay) outline-none",
         className,
       )}
       {...props}
@@ -84,7 +84,10 @@ export const Menu = {
     ...props
   }: ComponentProps<typeof BaseMenu.GroupLabel>) => (
     <BaseMenu.GroupLabel
-      className={cn("px-2 py-1 text-xs text-(--ui-content-muted)", className)}
+      className={cn(
+        "px-2 py-1 text-[length:var(--text-label)] text-(--ui-content-muted)",
+        className,
+      )}
       {...props}
     />
   ),

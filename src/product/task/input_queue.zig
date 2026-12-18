@@ -1,4 +1,4 @@
-//! Task's message queue (docs/plans/product-owner-architecture.md §5.1):
+//! Task's message queue (docs/product-architecture.md §2.2):
 //! what a Task accepts, what waits and why, what fails, what continues into
 //! the next Run, and what an explicit resend may take again.
 
@@ -8,6 +8,7 @@ const log = @import("metawork_log_contract");
 const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const run_logging = @import("run_logging.zig");
+const office_request = @import("office_request.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const EditError = runtime.EditError;
@@ -131,6 +132,9 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     self.pending_input_bytes += payload.bytes.len;
     if (task.deletion == .failed) task.deletion = .idle;
     task.durable.recent_order = self.takeRecentOrder();
+    // The user went on with a message: an Office card waiting for an
+    // answer goes, also when the message joins the Run in flight.
+    office_request.withdraw(task);
     return submission;
 }
 
@@ -812,6 +816,25 @@ pub fn recordInputFailed(self: *Runtime, task_id: u64, failure: InputFailure, te
     });
 }
 
+/// A message sent while a Run was answering that could not continue it.
+/// The person sees the reason on the message; this is its one record,
+/// with the error behind it.
+pub fn recordContinuationFailed(self: *Runtime, task_id: u64, failure: InputFailure) void {
+    const sink = self.log_sink orelse return;
+    sink.record(inputFailureLevel(failure.reason, failure.cause), .@"input.failed", .{
+        .task_id = task_id,
+        .kind = InputFailureKind.additional,
+        .reason = failure.reason,
+        .@"error" = failure.cause,
+        .blocking_task_id = failure.blocking_task_id,
+        .origin = inputFailureOrigin(failure.reason, failure.cause),
+    });
+}
+
+/// Which message an input.failed names: a queued one, or one sent to
+/// continue the Run already answering.
+const InputFailureKind = enum { additional };
+
 pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: InputFailure) void {
     const reason = failure.reason;
     const blocking_task_id = failure.blocking_task_id;
@@ -1295,7 +1318,7 @@ pub fn markInputTransferred(self: *Runtime, task_id: u64, source_id: u64, target
 // ---------------------------------------------------------------- commands
 
 /// Which command a message came in through, as `input.rejected` logs it.
-pub const InputCommand = enum { send, edit, retry };
+pub const InputCommand = enum { send, edit, retry, office_continue };
 
 fn logInputRejected(self: *Runtime, task_id: u64, action: InputCommand, reason: SendInputReason, cause: ?anyerror) void {
     const sink = self.log_sink orelse return;
@@ -1324,7 +1347,7 @@ pub const RetryPlan = union(enum) {
 };
 
 /// Which kept input an explicit resend takes, and whether it may now
-/// (docs/plans/product-owner-architecture.md §2.2.1, D4). A repeated
+/// (docs/product-architecture.md §2.2). A repeated
 /// command answers with the submission it already produced.
 pub fn planRetry(self: *Runtime, task_id: u64, original: []const u8, facts: *const protocol.TaskFacts, result: *task_state.InputAcceptance) RetryPlan {
     var retried_as: ?Submission = null;

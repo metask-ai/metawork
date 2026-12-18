@@ -4,6 +4,13 @@ const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 
 pub const Error = std.mem.Allocator.Error || error{ DirectoryUnavailable, ReadFailed, WriteFailed, UnsupportedType, FileChanged, FileTooLarge, DeleteFailed };
+
+/// A store failure keeps its closed name. A caller that records it passes
+/// `cause` to learn the system's error behind that name.
+fn collapsed(failure: Error, err: anyerror, cause: ?*?anyerror) Error {
+    if (cause) |out| out.* = err;
+    return failure;
+}
 /// Hex text of the 16 random bytes that name an owned file. It is the whole
 /// identity of a store file: unguessable, so it can be persisted with a message
 /// and resolved again without becoming a user-visible path.
@@ -67,9 +74,9 @@ pub const Writer = struct {
     handle: std.Io.File,
     file: File,
 
-    pub fn append(self: Writer, io: std.Io, offset: usize, bytes: []const u8) Error!void {
+    pub fn append(self: Writer, io: std.Io, offset: usize, bytes: []const u8, cause: ?*?anyerror) Error!void {
         if (offset > self.file.size or bytes.len > self.file.size - offset) return error.WriteFailed;
-        self.handle.writePositionalAll(io, bytes, offset) catch return error.WriteFailed;
+        self.handle.writePositionalAll(io, bytes, offset) catch |err| return collapsed(error.WriteFailed, err, cause);
     }
     pub fn close(self: Writer, io: std.Io) void {
         self.handle.close(io);
@@ -114,25 +121,25 @@ pub const FileStore = struct {
         return .{ .name = std.fmt.bytesToHex(random, .lower), .size = size };
     }
 
-    pub fn create(self: *FileStore, value: File) Error!void {
-        var dir = self.root.createDirPathOpen(self.io, "0", .{ .open_options = .{ .follow_symlinks = false }, .permissions = directoryPermissions() }) catch return error.WriteFailed;
+    pub fn create(self: *FileStore, value: File, cause: ?*?anyerror) Error!void {
+        var dir = self.root.createDirPathOpen(self.io, "0", .{ .open_options = .{ .follow_symlinks = false }, .permissions = directoryPermissions() }) catch |err| return collapsed(error.WriteFailed, err, cause);
         defer dir.close(self.io);
         var name_buffer: [max_filename_bytes]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buffer, "{s}.{s}", .{ value.name, value.extension.slice() }) catch return error.WriteFailed;
-        const file = dir.createFile(self.io, name, .{ .exclusive = true, .permissions = filePermissions(), .resolve_beneath = true }) catch return error.WriteFailed;
+        const file = dir.createFile(self.io, name, .{ .exclusive = true, .permissions = filePermissions(), .resolve_beneath = true }) catch |err| return collapsed(error.WriteFailed, err, cause);
         file.close(self.io);
     }
 
     pub fn begin(self: *FileStore, size: usize) Error!File {
         const value = try self.allocate(size);
-        try self.create(value);
+        try self.create(value, null);
         return value;
     }
 
-    pub fn openWriter(self: *FileStore, value: File) Error!Writer {
+    pub fn openWriter(self: *FileStore, value: File, cause: ?*?anyerror) Error!Writer {
         var buffer: [max_relative_bytes]u8 = undefined;
         const path = try relative(value, &buffer);
-        const file = no_follow_file.open(self.root, self.io, path, .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.WriteFailed;
+        const file = no_follow_file.open(self.root, self.io, path, .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch |err| return collapsed(error.WriteFailed, err, cause);
         return .{ .handle = file, .file = value };
     }
 
@@ -140,69 +147,69 @@ pub const FileStore = struct {
     /// `Writer` instead of paying an open per chunk.
     pub fn append(self: *FileStore, value: File, offset: usize, bytes: []const u8) Error!void {
         if (offset > value.size or bytes.len > value.size - offset) return error.WriteFailed;
-        const writer = try self.openWriter(value);
+        const writer = try self.openWriter(value, null);
         defer writer.close(self.io);
-        try writer.append(self.io, offset, bytes);
+        try writer.append(self.io, offset, bytes, null);
     }
 
-    pub fn finish(self: *FileStore, value: File) Error!void {
+    pub fn finish(self: *FileStore, value: File, cause: ?*?anyerror) Error!void {
         var buffer: [max_relative_bytes]u8 = undefined;
-        const file = no_follow_file.open(self.root, self.io, try relative(value, &buffer), .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.WriteFailed;
+        const file = no_follow_file.open(self.root, self.io, try relative(value, &buffer), .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch |err| return collapsed(error.WriteFailed, err, cause);
         defer file.close(self.io);
-        const stat = file.stat(self.io) catch return error.WriteFailed;
+        const stat = file.stat(self.io) catch |err| return collapsed(error.WriteFailed, err, cause);
         if (stat.kind != .file or stat.size != value.size) return error.FileChanged;
-        file.sync(self.io) catch return error.WriteFailed;
+        file.sync(self.io) catch |err| return collapsed(error.WriteFailed, err, cause);
     }
 
     pub fn put(self: *FileStore, bytes: []const u8) Error!File {
         const value = try self.begin(bytes.len);
         errdefer self.delete(value);
         try self.append(value, 0, bytes);
-        try self.finish(value);
+        try self.finish(value, null);
         return value;
     }
 
-    pub fn openSource(self: *FileStore, path: []const u8) Error!Source {
-        const source = no_follow_file.openAbsolute(self.io, path, .{ .allow_directory = false, .follow_symlinks = false }) catch return error.ReadFailed;
+    pub fn openSource(self: *FileStore, path: []const u8, cause: ?*?anyerror) Error!Source {
+        const source = no_follow_file.openAbsolute(self.io, path, .{ .allow_directory = false, .follow_symlinks = false }) catch |err| return collapsed(error.ReadFailed, err, cause);
         errdefer source.close(self.io);
-        const stat = source.stat(self.io) catch return error.ReadFailed;
+        const stat = source.stat(self.io) catch |err| return collapsed(error.ReadFailed, err, cause);
         if (stat.kind != .file or stat.size == 0) return error.UnsupportedType;
         return .{ .handle = source, .before = stat };
     }
 
     /// Source is opened exactly once at probe; copy keeps that identity and
     /// checks cancellation between bounded reads and writes.
-    pub fn copySource(self: *FileStore, source: Source, value: File, cancelled: ?*const std.atomic.Value(bool)) (Error || error{Cancelled})!void {
+    pub fn copySource(self: *FileStore, source: Source, value: File, cancelled: ?*const std.atomic.Value(bool), cause: ?*?anyerror) (Error || error{Cancelled})!void {
         var bytes: [64 * 1024]u8 = undefined;
         defer std.crypto.secureZero(u8, &bytes);
         {
             // The destination handle closes before `finish` syncs it.
-            const writer = try self.openWriter(value);
+            const writer = try self.openWriter(value, cause);
             defer writer.close(self.io);
             var offset: usize = 0;
             while (offset < value.size) {
                 if (cancelled) |token| if (token.load(.acquire)) return error.Cancelled;
                 const chunk = bytes[0..@min(bytes.len, value.size - offset)];
-                const count = source.handle.readPositionalAll(self.io, chunk, offset) catch return error.ReadFailed;
+                const count = source.handle.readPositionalAll(self.io, chunk, offset) catch |err| return collapsed(error.ReadFailed, err, cause);
                 if (count != chunk.len) return error.FileChanged;
                 if (cancelled) |token| if (token.load(.acquire)) return error.Cancelled;
-                try writer.append(self.io, offset, chunk);
+                try writer.append(self.io, offset, chunk, cause);
                 offset += count;
             }
         }
-        const after = source.handle.stat(self.io) catch return error.ReadFailed;
+        const after = source.handle.stat(self.io) catch |err| return collapsed(error.ReadFailed, err, cause);
         const before = source.before;
         if (before.inode != after.inode or before.size != after.size or !std.meta.eql(before.mtime, after.mtime) or !std.meta.eql(before.ctime, after.ctime)) return error.FileChanged;
-        try self.finish(value);
+        try self.finish(value, cause);
     }
 
     pub fn copyPath(self: *FileStore, path: []const u8, max_bytes: usize) Error!File {
-        const source = try self.openSource(path);
+        const source = try self.openSource(path, null);
         defer source.close(self.io);
         if (source.before.size > max_bytes) return error.FileTooLarge;
         const value = try self.begin(@intCast(source.before.size));
         errdefer self.delete(value);
-        self.copySource(source, value, null) catch |err| return switch (err) {
+        self.copySource(source, value, null, null) catch |err| return switch (err) {
             error.Cancelled => unreachable,
             else => |failure| failure,
         };
@@ -260,14 +267,14 @@ pub const FileStore = struct {
     }
 
     pub fn delete(self: *FileStore, value: File) void {
-        self.deleteChecked(value) catch {};
+        self.deleteChecked(value, null) catch {};
     }
 
-    pub fn deleteChecked(self: *FileStore, value: File) Error!void {
+    pub fn deleteChecked(self: *FileStore, value: File, cause: ?*?anyerror) Error!void {
         var buffer: [max_relative_bytes]u8 = undefined;
         self.root.deleteFile(self.io, try relative(value, &buffer)) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => return error.DeleteFailed,
+            else => return collapsed(error.DeleteFailed, err, cause),
         };
     }
 
@@ -370,7 +377,7 @@ test "positional originals and bounded path copy retain exact bytes" {
     defer store.delete(value);
     try store.append(value, 4, "efgh");
     try store.append(value, 0, "abcd");
-    try store.finish(value);
+    try store.finish(value, null);
     var part: [3]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 3), try store.read(value, 2, &part));
     try std.testing.expectEqualStrings("cde", &part);
@@ -394,12 +401,12 @@ test "copy rejects a changed source using the original open handle" {
     defer file_store.deinit();
     const path = try std.fs.path.join(std.testing.allocator, &.{ root[0..len], "source.txt" });
     defer std.testing.allocator.free(path);
-    const source = try file_store.openSource(path);
+    const source = try file_store.openSource(path, null);
     defer source.close(std.testing.io);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "source.txt", .data = "abcd" });
     const target = try file_store.begin(3);
     defer file_store.delete(target);
-    try std.testing.expectError(error.FileChanged, file_store.copySource(source, target, null));
+    try std.testing.expectError(error.FileChanged, file_store.copySource(source, target, null, null));
 }
 
 test "owned suffix preserves document types without admitting user paths" {

@@ -27,6 +27,11 @@ Foundation 的定位与依赖规则见[高层架构](architecture.md)，源码 o
   - 关闭 Native SDK 运行时轨迹文件（§11）；
   - 在退出期限内刷写（§8）。
 - **业务 owner** 只记录自己拥有的事实：自己状态的变化、自己操作的失败与结果。不得替其他 owner 推断或补记，也不得为记日志去读取其他 owner 的内部状态。
+- **向界面返回失败的操作**：
+  - 由把具体错误转换成界面状态或原因的 owner 在转换处记一次，带操作、阶段、错误名、`origin` 和关联标识。
+  - 在工作线程上发生的失败，要把阶段和错误带回主线程，按界面最终得到的状态记录。
+  - owner 把失败作为错误交给 Bridge 时不另记，由 Bridge 的命令失败记录；Bridge 正常返回业务结果时不记。
+  - 用户取消、目标已变、请求已过期、容量已满或正忙这类正常结果不记为失败。
 - **Bridge 与 Renderer**：Renderer 只上报自身运行错误，Bridge 负责接收、限流并交给 Application 写入（§10）。
 - 反馈附带的日志、导出与"打开日志文件夹"的用户入口属于产品反馈机制（§12）：Application 的反馈协调器负责刷写、读取和打包，Product 反馈 owner 决定报告怎样成包。Renderer 不拼接路径，也不读取日志内容。
 
@@ -50,8 +55,6 @@ Foundation 的定位与依赖规则见[高层架构](architecture.md)，源码 o
 - **启动头**：每个文件的第一条记录是 `log.header`，包含：
   - 产品版本、构建时提交号（`build_commit`，本地构建无法确定时为 null）、构建类型（分发、开发、自动化）与 Zig 优化模式（`optimize`）；
   - 操作系统名称与版本、处理器架构；
-  - 系统界面语言（进程启动时由操作系统给出：Windows 为用户界面语言，macOS 为首选语言列表的第一项）；
-  - 界面进程另记 WebView 运行时版本；
   - 执行进程另记 AgentCore 版本、ABI revision 和本次会话内从 1 开始的启动序号 `process_number`。
 
   启动头只包含进程启动时即可得到的事实，任何字段都不得等待界面或其他进程。轮转产生的新文件同样以启动头开始。
@@ -92,18 +95,23 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 | owner | 必须记录 |
 |---|---|
-| Application | 启动，包括未成为主实例时的结果、阶段、尝试次数和主实例的回复（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败）；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；同构建激活、切换提示、稍后、确认和失败决定，记录来方构建身份；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
+| Application | 启动，包括未成为主实例时的结果、阶段和 Native SDK 的交接结果（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败），用户退出只指 MetaWork 自己的退出入口（托盘、界面恢复对话框和更新重启），macOS 应用菜单的「退出」（⌘Q）由 SDK 作为一般关闭送达，同其他关闭一样记为 `unknown`；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；后来的启动交到时激活主窗口及其失败，收不到后来的启动（SDK 未取得 ownership 或启动通道没有打开）时记一条警告；Runtime 启动后记一条 `app.webview_engine`，含 SDK 报告的 WebView 引擎名和版本号（WebView2 预览渠道附带的渠道名不记），SDK 说不出时记一条警告；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
 | 执行进程管理 | 启动、就绪、心跳超时、重启及退避、退出码 |
-| Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识） |
-| Models | 目录刷新结果、来源变更、解析失败 |
+| Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识）；充值页打不开、后台刷新余额摘要失败时记录 |
+| Models | 目录刷新结果、来源变更、解析失败；用户要求的 Provider 与模型变更、推理强度保存和模型存储重置失败时，记录操作、阶段、界面原因、错误名和 `origin` |
 | Task 与 Run | Run 的开始与终态（结果、原因、耗时）、恢复、压缩、终止请求 |
 | 定时任务 | 触发结果、延迟及错过的计划时间点数，准入延后状态变化、需人工处理的原因、一次性计划完成，以及持久化故障使自动执行停止 |
 | 审批与自动审核 | 自动审核的结果、失败原因及转交用户的情况，最终审批决定及决定方；Run 终态汇总审批请求与自动允许次数 |
 | 任务准入与排队 | Product 拒绝创建任务、发送、编辑或重试的原因；输入已接收后在队列中开始等待及等待原因的变化；以及在队列中失败的原因 |
-| MCP | 服务状态变化、启动失败、授权结果 |
+| MCP | 服务状态变化、启动失败、授权结果；用户要求的配置变更没有保存时记录操作、停在哪一步和 `origin` |
 | 反馈 | 上传和另存为各记录一次结果，包括准备失败、服务端拒绝、用户取消和文件写入失败。 |
 | 收件箱、更新 | 连接状态变化、检查结果、失败 |
 | 存储 | 数据库打开、迁移结果、损坏后的处理 |
+| 文件操作与预览 | 打开、在文件夹中显示、复制路径、检查、另存为、加入交付成果、预览、文件描述、列目录、媒体预览和变更对比在界面上显示失败时，记录操作、阶段、界面状态、错误名、`origin` 和数字关联标识，不记录路径原文 |
+| 附件 | 添加附件（选择、拖放、粘贴、从对话或工作区引用）在界面上显示失败时，记录阶段、原因、错误名、`origin`、请求与批次编号，读取源文件时另带路径特征；已暂存的文件删不掉时记 warn |
+| 全局指令与设置 | 全局指令的读写和设置的保存因系统原因失败时，记录操作、阶段、错误名和 `origin` |
+| 工作区 | 自动工作区根目录在启动时打不开或与已有工作区冲突时记录阶段、错误名、`origin` 和路径特征；打开工作区目录失败时记录原因与平台错误名 |
+| Skill | 导入、安装、重新导入、导出、卸载、重试、启用停用和查看详情在界面上显示失败时，记录操作、阶段、界面原因、错误名、`origin` 和数字关联标识；目录查询失败时记 warn。不记 Skill 名称和路径 |
 | HTTP | 失败请求，以及按消费者每小时汇总的统计 |
 | Bridge | Renderer 连接与断开、命令失败、Renderer 错误；Renderer 选定的显示语言（连接后首次上报一条，之后每次变更一条） |
 | Application 计时器 | 心跳观察间隔过长时记录观察者与间隔时长。仅凭计时器间隔不能推断系统睡眠。 |
@@ -141,6 +149,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 | 构建提交号（`BuildCommit`） | 7–40 位小写十六进制 |
 | Renderer 错误消息（`RendererText`） | 来源限于 §10 允许的 message。全文须为合法 UTF-8 且无控制字符。超过 512 字节时保留完整字符前缀，在 `fields` 中标记 `truncated: true`。 |
 | 请求标识 | 服务端为本次请求返回的关联编号，例如 Metask 网关的 `X-Metask-Request-Id` |
+| 模型服务端错误码和类型（`ModelErrorTag`） | 只允许有界的符号名或短数字码。缺失、不符合格式或疑似凭据的值记为 `null`。不把错误消息当成标识使用。 |
+| 模型服务端错误说明（`ModelErrorMessage`） | 仅限 `run.finished_model_error` 的 `model_error_message`。从 Host 已清除已知凭据的模型错误消息中提取首段说明，去掉动态参数、链接及后续内容。检测到敏感信息、非法文本或无可用说明时记为 `null`。按 UTF-8 完整字符截取，最多 512 字节。另记脱敏前的 Host 投影字节数、是否脱敏或隐藏、是否截断。 |
 | 路径特征 | 字节长度、是否含非 ASCII 字符、是否含空格、位置类别（工作区内、工作区外、OneDrive、网络位置、系统目录），以及是否超过平台路径长度限制 |
 | HTTP 摘要 | 消费者、阶段、状态码、typed 原因、重试与复用事实（沿用[高层架构](architecture.md#38-foundation-http-执行)的诊断字段） |
 | HTTP 耗时分布（`HttpLatency`） | 八个互斥区间的计数。字段名标明毫秒上界或溢出区间。 |
@@ -152,7 +162,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 用户内容：消息、任务标题、附件与文件内容、工具参数与结果、模型输出、Skill 内容、剪贴板。
 - 个人标识：邮箱、手机号、账号 id 或显示名、系统用户名，以及它们的摘要。
 - 路径原文（包括工作区根、文件路径、安装路径）、URL、主机名、IP 地址。
-- 外部来源的原文：AgentCore 诊断文字、操作系统错误描述、MCP 服务输出、服务端响应正文。这类原文默认只记录类型、状态与字节长度，原文只能出现在详细诊断模式中（§6）。
+- 外部来源的原文：AgentCore 诊断文字、操作系统错误描述、MCP 服务输出、服务端响应正文。常规日志只记录类型、状态与字节长度，模型错误可另记 §5.2 定义的脱敏说明。完整响应正文不得写入常规日志。详细诊断模式见 §6。
 
 需要关联服务端日志时，使用请求标识，不使用账号信息。
 
@@ -178,11 +188,12 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 | 平台或构建 | 目录 |
 |---|---|
-| Windows | `%LOCALAPPDATA%\MetaWork\Logs\` |
-| macOS | `~/Library/Logs/MetaWork Dev/` |
+| 正式版，Windows | `%LOCALAPPDATA%\MetaWork\Logs\` |
+| 正式版，macOS | `~/Library/Logs/MetaWork/` |
+| 开发构建 | Windows `%LOCALAPPDATA%\MetaWork Dev\Logs\`；macOS `~/Library/Logs/MetaWork Dev/` |
 | 自动化构建 | 与其数据目录同名的独立日志目录 |
 
-开发构建与正式构建共用同一目录，用启动头中的构建类型区分。
+每种构建的日志目录各自独立。正式版身份以前的 macOS 版本把日志写在 `~/Library/Logs/MetaWork Dev/`；迁移不移动这些文件，正式版也不清理那个目录（本地开发构建仍在用它）。
 
 ### 7.2 文件
 
@@ -193,7 +204,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 | `execution.<pid>.log` | 每个执行进程实例一份，文件名带该进程的进程号 |
 | `ui.detail.log`、`execution.<pid>.detail.log` | 详细诊断模式（§6） |
 
-未成为主实例时，`log.header` 后只写一条 `app.launch_result`。结果区分已激活、已提示切换、旧版协议、无响应及失败，记录阶段、尝试次数、双方已知的版本、提交号、构建类型和已收到的回复。合法 v1 拒绝记 `peer_protocol=1`、`peer_reply=incompatible`，对方的版本、提交号和构建类型均为 null。无回复时协议号和回复也为 null。主实例用 `app.instance_handoff` 记录激活，用 `app.instance_switch` 记录切换决定。日志省略可执行路径、argv、cwd 和切换凭据。
+未成为主实例时，`log.header` 后只写一条 `app.launch_result`。结果区分已交给主实例（`handed_over`）、未交付（`not_delivered`）及失败，记录阶段、原因、错误和 Native SDK 的交接结果（`notify`，如 `not_responding`、`closing`）。主实例用 `app.instance_handoff` 记录激活。日志省略可执行路径、argv 和 cwd。
 
 每个日志文件同一时刻只有一个写入进程。系统复用 PID 时先归档已有的同名启动日志。
 
@@ -280,11 +291,11 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - Application 在每次主视图丢失时记录 SDK 的进程类别、原因、可用的平台错误码、距上次自动尝试的间隔及本次决定。首次间隔为空。重载请求返回后，新的拉起失败由后续丢失事件记录，页面握手由 Bridge 记录。原生恢复框的延后、失败、取消及按钮选择与手动重载请求分别可查。
 - 已实现记录格式、有类型字段（含 `Origin`、`OpaqueId`、`BuildCommit`、`RendererText` 和放宽后的 `Model`）、界面与执行进程日志的写入和保留，以及 §8、§9、§11。已接入的事件以 §4.2 的注册表为准。
 - Product 通过 Application 提供的可选日志 Sink 记录 Run 的生命周期。提交、自动压缩、首次请求停止和最终结果可按 Task 与 Run 关联。停止请求的 `reason` 记录触发原因。恢复历史时，上次退出前未结束的 Run 标为 `previous_exit`，并汇总中断数。Run 的失败归属及模型错误分类已接入。
-- 自动审核结束时记录决定、转人工原因、HTTP 状态和耗时。Run 终态汇总升级到 Host 的审批请求数和自动放行数。模型错误明细以相同的 Task、Run 标识单独记录。
+- 自动审核结束时记录决定、转人工原因、HTTP 状态和耗时。Run 终态汇总升级到 Host 的审批请求数和自动放行数。模型错误明细以相同的 Task、Run 标识单独记录，包含分类、服务端错误码和类型、脱敏说明（§5.2）、HTTP 状态、请求标识、重试建议与等待时间、尝试次数和来源。
 - 审批模式切换在一次推进里连走的步数超过阶段数时（只有某一步回退才会发生），停在当前阶段留给下一轮，并以 error 记 `task.approval_steps_exhausted`，带 Task 编号、当前阶段和步数。
 - Host 记录审批最终选项及回应方。用户停止 Run 使审核作废，或排队消息使自动审核转交用户时，分别以 info 记录放弃或跳过。Product 记录任务创建与输入操作被拒的原因、排队输入失败的原因，以及手动压缩和恢复的结果与耗时。排队输入开始等待或等待原因改变时各记一次，带 Task 编号、该输入在 Task 内的展示序号和封闭的原因；同一原因持续期间不重复记，输入开始运行、失败或取消后不再记。恢复开始时记录 Task 编号、尝试序号与方式，恢复迟迟不返回时也能看出它开始于何时。输入准入拒绝和排队失败按同一原因定级，Run 终态导致排队消息批量失败时，每条消息各记一次，携带同一 `run_id`，沿用 `run.finished` 的级别和 `origin`。恢复终态用 `session_state` 标明接回目标、回退到原 Session、保留已有 Session、正在关闭或已脱离。此前没有真实故障时，用户停止或授权变化记 info。真实失败后的停止或授权变化保留先前失败的原因。原 Session 一直可用或回退后仍可用记 warn，Task 已脱离、Session 已损坏或恢复清理失败记 error。
 - 界面进程通过 `process_number` 关联执行进程的启动、丢失、回收和子进程启动头。回收时记录原始退出类型、状态值（Windows 为完整退出码，macOS 异常终止为信号编号）及是否由宿主强制结束。心跳观察间隔过长时记 `app.timer_gap` 并重新计时。
-- 执行进程记录服务就绪、异常退出、Runtime 失败以及宿主工具失败。工具事件用同一 Task 和 Run 编号关联，原因取自工具的类型化结果。同一原因有多个来源时，按具体失败处判定 `origin`。例如 ViewImage 的 `size_limit` 在文件过大时归为 `user`，在分配内存失败时归为 `internal`。用户取消记为 info。
+- 执行进程记录服务就绪、异常退出、Runtime 失败以及宿主工具失败。工具事件用同一 Task 和 Run 编号关联，原因取自工具的类型化结果。同一原因有多个来源时，按具体失败处判定 `origin`。例如 ViewImage 的 `size_limit` 在文件过大时归为 `user`，在分配内存失败时归为 `internal`。GenerateVideo 发出过内容请求时，失败记录还带三项：最后一次内容请求的 HTTP 状态码 `http_status`（没有收到响应为 null）、传输错误类型 `transport_error`（`dns`、`connect`、`tls`、`write`、`read` 或 `other`），以及内容请求次数 `attempts`；不记 URL。网关回了错误状态码导致的 `download_failed` 归为 `external_service`。GenerateImage 的请求收到响应或在传输中失败时，失败记录同样带 `http_status` 和 `transport_error`。ViewImage 的 `completion_failed` 带服务商的 `http_status` 和拒绝类别 `category`，传输失败时带 `transport_error`（取自补全的传输阶段）。图片结果写不进 Host 自己的结果缓冲时，模型看到的仍是 `outcome_unknown`，记录的原因是 `capacity`、`origin=internal`。用户取消记为 info。
 - Foundation HTTP 以 info 记录请求的传输失败和阶段归属，取消时跳过。证书重扫失败后仍能使用旧证书包时记 warn。有请求活动的周期按消费者记录计数与耗时分布的增量，并单列退役连接数，退出时补报。
 - 存储打开或初次加载失败时记录错误名与归属。文件系统、设备、权限及系统资源限制导致的失败归为 `environment`。成功时记录 schema 版本（无版本的文件存储为 null）和实际迁移数。各存储 owner 记录运行中健康状态的变化。Skill 放弃损坏记录、Task 历史不变量拒绝及附件退出清理未完成均通过有类型字段记录。Task 历史在主线程上的一次整份提交超过 16 ms 时记 `task.history_commit_slow`，带耗时、提交后库中的行数和常驻历史文本字节数；每小时最多记一条，其间其余的慢提交计入下一条的 `suppressed`。
 - Product MCP 在满一小时后的首次刷新完成时汇总本周期，退出时补报，有实际启动的刷新才写入。用各原因的启动数除以 `period_s` 可比较不同时段的频率。用户请求、TTL 到期、准入因目录过期被拦、配置应用后刷新和失败重试各自计数。合并保留首个请求的原因。汇总同时给出合并数、推迟数、成功数、保留旧目录数、失败数，以及当前服务器数、最小非零 TTL 和零 TTL 服务器数。运行时清单中的已加载服务器从配置生效起计入 `server_count`，即使首次目录刷新失败也计入。TTL 取自当前目录，没有非零 TTL 时 `min_ttl_ms` 为 null。
@@ -295,16 +306,67 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - Models 记录每次目录请求的结果，以及来源切换或目录替换时移除的模型数。加载的短间隔重试与下一次独立的周期刷新分别结算。Account 和 Models 使用同一 HTTP 引擎编号与经校验的网关响应头 `X-Metask-Request-Id` 关联请求。日志字段不含账户标识或凭据。
 - 定时任务记录自动触发和手动运行的结果、与最近计划时间点的时差，以及补跑时跳过的时间点数。准入延后按计划记录首次观察和原因变化。若到点前已观察到账号限制，且限制持续至到点后，延后时长从应触发时间算起。首次观察到延后超过一小时就记 warn，同一原因持续期间只记一次 warn。一次性计划提交后记录完成，计划停用时记录原因，持久化故障阻止自动执行时沿用存储事件的归属。
 - §10 的 Renderer 首次错误和重复汇总已接入 `ui.log`。Bridge 记录连接、断开、合同不匹配、已提交变更的唤醒失败，以及 Host 命令的意外失败。任务忙、关闭中等预期业务结果跳过记录。定时任务立即运行时的内部资源耗尽和持久化失败记为 `internal`。权限或文件系统故障归入 `environment`，其余意外命令失败归入 `internal`。打开目录时，工作区已失效或请求过期属于预期结果；实际目录访问或系统打开失败才记录路径特征（§5）。
-- 收件箱记录连接状态变化、请求拒绝、丢弃含凭据的事件及运行中缓存失败。发送请求的客户端关联键限于收件箱生成的 UUIDv4。
-- 更新记录检查、下载预检、浏览器交接，以及安装包准备、安装器交接的结果。macOS 根据 SDK 状态记录后台准备结果；两端下载实际取消时以 info 记录 `prepare/cancelled`。SDK 未返回的 HTTP 状态及请求编号留空。浏览器受理安装包或官网下载页时以 info 记录一次 `update.handed_off`，官网下载页的版本留空。正常退出时的安装结果由下次启动消费回执。显式重启交接阶段记录 `handed_off`、`launch_failed` 或 `quit_failed`。助手接手后的替换、重开与回滚失败，待 SDK 提供可区分的失败回执后另项接入。
-- macOS 开发构建跳过回执读取。分发构建在 runner 初始化引擎前调用 `take_last_update`，核对 SDK 返回的版本对。目标版本与运行版本相同，记一次 `install/installed`。用户在目标版本首次启动前又手动安装其他版本时，读取会消费回执；若 SDK 返回版本对，记一条 info 级 `update.receipt_version_mismatch`，字段 `from_version`、`to_version`、`running_version` 分别保存原版本、目标版本和当前版本。锁定版 SDK 先尝试删除文件，再解析和比较版本；目标不匹配的 `pending` 回执会返回空值，应用无版本对可供记录。
-- Application 更新协调器在本次启动确认 SDK 是否已消费回执。仍可读取的回执在产品数据目录用 `last-install-receipt` 去重；无回执启动不创建标记。消费后重新签发的回执独立记账，即使两份回执的版本对相同。
+- 收件箱记录连接状态变化、请求拒绝、丢弃含凭据的事件及运行中缓存失败。请求在本机就失败、没有到达服务端时（编码发送内容、启动请求线程、系统打不开下载的文件）记 `inbox.request_failed`：字段 `request`、`stage`、`error`、`origin`；用户在等的请求记 error，后台的转发、列表、同步和长连接记 warn；未绑定时没有可启动的请求，不记。发送请求的客户端关联键限于收件箱生成的 UUIDv4。
+- 更新只记 SDK 明确给出的事实。Application 挂在 SDK 更新引擎上的只读观察者在状态的 `state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，另带 `installed` 和 `channel`；`state = error` 记 warn，其余记 info。`authorization` 是 SDK 的 `required`/`pending`，表示 macOS 安装需要管理员授权，不是凭据。换版后的第一次启动，状态带 `last updated` 时记一次 `update.installed`，字段 `from_version`、`to_version`。不记下载进度、耗时、地址，也不推导观察者挂上之前发生的事：启动检查在 runner 配置引擎时就已发起，挂上时 SDK 给出的当前状态就是第一条记录。经「重启以更新」退出时，`app.exited` 的原因是 `unknown`。
 - 每次反馈提交按交付方式记录一条上传或另存结果。上传另记 HTTP 执行编号、响应状态和读取的响应字节数。限流及服务端不可用记 warn，传输失败记 `origin=unknown`，通过执行编号关联 HTTP 明细。另存记录保存、取消或失败的原因，省略文件路径和反馈内容。
-- 启动时记录故障捕获不可用、上次未正常退出及 Office Skill 发布不可用。
+- 启动时记录故障捕获不可用、上次未正常退出及内置 Office Skill 资源不可用（`app.office_skill_unavailable`）；运行中内置 Skill 根打不开时，每个根记一次 `skill.builtin_unavailable`。
+- Product Control 的文件操作在界面上显示失败时，记一次 `file.operation_failed`。
+  - 字段：`operation`、`stage`、界面得到的 `state`、`error`、`origin`、`completion_id`，以及能拿到的 Task、Run、Workspace 编号和路径特征（§5.2）。
+  - 另存为区分五个阶段：对话框、写临时副本、等待主线程决定、替换目标、清理副本。
+  - 预览区分七个阶段：打开 Workspace 根目录、打开文件、读取元数据、读取内容、分配内存、列目录、编码派生图。缩小版请求的 `operation` 是 `thumbnail`；平台解不出的图片按“图片无法显示”回答，不记。
+  - 变更对比记录读不出或已损坏的变更内容。
+  - 不记：用户取消、目标已变、文件已不在，以及按规则拒绝的情况（链接、不写的名字、源文件即目标）。临时副本没清理掉时记 warn。
+  - 检查交付文件时，读取错误由 Application 的交付端口带回；跨执行链路的检查结果仍然只带失败种类。
+- 添加附件失败记 `attachment.operation_failed`（`operation=add`）。
+  - 字段：阶段、界面得到的 `reason`、错误名、`origin`、`completion_id`、批次编号；读取用户的源文件时另带路径特征。
+  - 附件存储把系统错误折成 `ReadFailed`、`WriteFailed`、`DeleteFailed` 时，记录用折叠前的系统错误。
+  - 不记：用户取消、类型或大小不收、文件太多、读取时文件变了、传输被取代或正忙、正在关闭；容量拒绝只在内存不足时记。
+  - 已暂存的文件删不掉时，在删除处记一次 `operation=cleanup` 的 warn。
+  - 附件错误的含义只由 Product 决定（`refuseAttachmentAdd`），Bridge 只编码结果。
+- 全局指令读写因系统原因失败时记 `instructions.operation_failed`。保存区分读取原文件、建目录、命名、创建、写入、保留权限、同步、改名；读取只记 `io_error`。冲突、过长、非文本、含凭据这些编辑器自己的答复不记。
+- 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。
+- 自动工作区根目录在启动时打不开、或恢复后与已有工作区冲突时，记一次 `workspace.operation_failed`（warn）。选择、重置、重试根目录的命令失败仍由 `bridge.command_failed` 记录。
+- `workspace.open_failed` 带平台给的错误名，Host 自身的问题记 `internal`。打开外部链接失败时记一次 `bridge.command_failed`，不记地址。
+- Skill 的操作在界面上显示失败时，Skill 记一次 `skill.operation_failed`。
+  - 字段：`operation`、`stage`、界面得到的 `reason`、`error`、`origin`，以及能拿到的 Workspace 编号和导入准备编号。不记 Skill 名称、安装标识和路径。
+  - 错误的含义只由 Skill 决定（导入一张表，已安装 Skill 的变更与详情一张表），Bridge 只编码结果。
+  - 打开用户的源目录或压缩包、暂存、随机数、打开 Skill 根目录、检查目标、打开导出位置、写导出文件和写启用选择时，Skill 把系统错误折成自己的错误名；记录用折叠前的系统错误和这一步的 `stage`。其余步骤（解包、发布事务、清单写入）记 Skill 的错误名，没有 `stage`。
+  - 不记：用户取消，包本身的问题，状态已变、正忙、目录加载中、Workspace 已变或不可用、正在关闭，导出位置已有同名文件，以及存储在请求前就已不可用（变为不可用时已记过）。容量拒绝只在内存不足或编码失败时记。没有原因、由 Bridge 当作命令失败返回的错误，由 `bridge.command_failed` 记。
+  - 文件已不在不算失败，除非界面原因本身就是失败（例如已安装 Skill 的文件被删，详情读不出）。
+  - 目录查询在发现来源、内置来源、附加来源、查询或编译时失败，记一次 warn：Skill 仍按上次的目录运行。
+- 用户要求的 MCP 配置变更（新建、安装、修改、改名、启停、允许的工具、删除、保存密钥、批准连接）没有保存时，MCP 记一次 `mcp.operation_failed`。
+  - 字段：`operation`、`stage`（编码、检查凭据位置、写事务日志、写凭据、写注册表）、`error`、`origin`。
+  - 存储和凭据的写入只回报环境是否拒绝，所以这几步的 `error` 为空，`origin` 是 `environment` 或 `unknown`；编码出错时记 Zig 错误名，`origin=internal`。
+  - 不记：用户输入没通过校验、存储在请求前就已阻塞（变为阻塞时已由 `storage.health_changed` 记过），以及授权、刷新这类 MCP 自己发起的变更（它们有自己的结果记录）。
+  - HTTP 草稿探测的应答编码失败、验证后添加的结果编码失败，由 Bridge 记 `bridge.command_failed`。
+- 用户要求的 Models 变更失败时，Models 记一次 `models.operation_failed`。
+  - 操作：新建、修改、删除 Provider，测试模型，增、改、删模型，记录测试结果，修改内置 Provider 的地址，替换密钥，保存推理强度，重置模型存储。
+  - 字段：`operation`、`stage`、界面得到的 `reason`、`error`、`origin`。阶段区分取新代次（随机数）、编码、凭据存储、注册表自身的账目、提交、读回存储和替换为空存储。提交失败记折叠前的系统错误。
+  - 不记：输入校验、Provider 或模型已不在、代次已变、容量、正在进行，以及存储在请求前就已不可用。Models 自己发起的账目写入（清理凭据、标记凭据缺失）不记。
+  - 测试自定义模型失败、结果已落到模型上时，记一次 warn（`operation=test_model`，`stage=probe`）：探测的原因、服务商的 `http_status` 和拒绝类别 `category`、传输失败的阶段 `transport`、没能开始时 Host 的 `error`。密钥、地址、模型名被拒归为 `user`，限流和服务商故障归为 `external_service`，传输失败归为 `environment`。关闭时取消的探测和已过期的结果不记；界面仍只看到成功或失败。
+  - 测试没能开始、原因是读不到密钥或请求配置不出来时，记 `stage=start`，原因是界面得到的 `test_unavailable`：凭据库读不了归为 `environment`，存的密钥不能用、配置不出来、内存不足归为 `internal`。Provider 或模型已不在、代次已变、Provider 已停用或密钥未就绪、凭据库里没有这把密钥，都是用户看得到的状态，不记。
+- Account 记 `account.operation_failed`，补两类没有用户尝试记录的失败：
+  - 系统打不开充值页：error，`operation=open_recharge`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
+  - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。
+- 反馈暂存对话记录的一段失败时，暂存返回有类型的错误（键不对、偏移不对、会话过大、内存不足），由 `bridge.command_failed` 记录，`origin=internal`；会话过大是用户自己的内容，不记。
+- Task 的命令（运行、切换审批模式、切换模型、手动压缩、恢复会话）被拒、原因是真失败时，Product Control 记一次 `task.command_rejected`：`command`、界面得到的 `reason`、`error`、`origin`、`task_id`。
+  - 记：运行的 `binding_unavailable`、`mcp_update_failed`、`capacity_reached`；审批模式的 `unavailable`、`revision_exhausted`、`review_exhausted`；切换模型的 `persistence_failed`、`capacity_reached`；压缩的 `capacity_reached` 和执行不可用造成的 `binding_unavailable`；恢复会话的 `capacity_reached`。
+  - 不记：状态已变、正忙、已关闭、Workspace 或目录的状态、用户输入，以及存储在请求前就已不可用。因为有 Session 关闭失败、还占着位置而被拒的压缩和恢复会话也不记：关闭失败时已记过 `task.session_close_failed`。
+  - 命令的原因只由 Product Control 决定（`task_rejection.zig`），Bridge 只编码；没有原因的错误由 Bridge 当作命令失败返回，由 `bridge.command_failed` 记，Product 不再记第二次。`task.create_rejected` 也照此只记有原因的拒绝。
+- 定时任务「立即运行」因 Host 时钟不可用而没能开始时，`bridge.command_failed` 记一次，`origin=environment`；以前这个错误被当作正常结果跳过。
+- 运行中追加的消息没能续上当前 Run 时，Task 记一条 `input.failed`，带 `kind=additional` 和原因背后的 `error`；级别和 `origin` 与排队消息失败的规则相同。
+- 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
+- Session 关不掉时，Task 记一次 `task.session_close_failed`：`task_id`、`stage`（关闭、关闭后释放、起不了关闭线程）、`error`、关闭结果 `completion`、`origin`。关闭线程把阶段和错误写进附着状态，再发布完成标志；记录在主线程合并完成时做。恢复会话丢弃候选时关不掉，由 `task.recovery_finished` 记，不在这里重复。
+- 删除任务失败时，Product Control 在删除流程得知失败的地方记一次 `task.delete_failed`：`task_id`、`stage`（释放 Session、写历史）、写历史的结果、释放失败的 `error`、`origin`。用户的删除命令和之后的生命周期轮次都在这一处记；命令以 `TaskPersistenceFailed` 或 `TaskPersistenceOutcomeUnknown` 回答时，Bridge 不再记。Session 关不掉导致删除失败的，已由 `task.session_close_failed` 记。
+- 审批模式切换最终失败时，Task 记一次 `task.approval_change_failed`：`task_id`、`revision`、界面得到的 `reason`、恢复前的第一个原因 `first_reason`、遇到错误的步骤 `stage` 与 `error`、`origin`。后台任务把步骤和错误带回主线程；需要先恢复会话的，失败原因和错误先存下，等切换结束时一起记。取消、正忙、需要预算不记。
+- `bridge.command_failed` 不记命令的正常结果：停止、取消、回答 UI 请求时任务或 Run 已结束、请求已被回答或替换；取消压缩时压缩已不在；运行和恢复会话时恢复或续期正在进行、历史最后一次写入结果未知、Session 正在关闭或暂无空闲；取消添加附件时正在两步之间；自动工作区根目录已被另一次修改抢先；窗口外框文档已被替换；在第一次投影发布前读取。定时任务的输入不合法记 `origin=user`。附件模块已记录的清理失败（`CleanupFailed`），Bridge 不再重复记。
+- 文件预览、描述、列目录、媒体预览、变更对比和拖放添加附件这几个异步命令，在到达 Product 之前就失败的（请求读不懂、窗口不对、连接不对），记 `bridge.command_failed`；回给界面的内容不变。预览在打开前已被释放或替换是正常结果（`StalePreviewRequest`），不记。到达 Product 之后的失败由 Product 自己记。
 - §7.2 的启动结果由单实例仲裁记录。§12 中反馈附带的日志与 §13 的读取脚本已实现；"打开日志文件夹"与"导出诊断包"、§6 及 §14 中相应的验证仍待实现。
 
 后续每一步完成时同步更新本节。
 
 ## Office 组件
 
-由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。下载进度不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
+由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。安装或修复失败时，`component.state_changed` 另带安装器遇到的错误名，服务端拒绝下载时带 HTTP 状态码。下载进度不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
+
+Task 卡片上的拒绝或继续未被接受时，Task 记 `office.request_refused`，带 Task、轮次、动作和原因（`request_unavailable | not_offered | component_not_ready | run_not_completed | task_busy`）；「继续」的消息未被接收时照普通消息记 `input.rejected`，动作为 `office_continue`。

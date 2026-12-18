@@ -21,26 +21,33 @@ const packagingInputs = new Set([
   "scripts/build.mjs",
   "scripts/package-metadata.mjs",
   "scripts/main-package-contents.mjs",
+  "scripts/office-skill-assets.mjs",
   "scripts/macos-executable-integrity.mjs",
   "scripts/macos-icon-preflight.mjs",
   "scripts/verify-native-automation-isolation.mjs",
   "scripts/verify-frontend-build.mjs",
   "scripts/generate-renderer-wire.mjs",
   "scripts/agentcore-runtime-assets.mjs",
+  // The packagers read app.zon's update keys through it, and the packaging
+  // job signs each Windows update archive with the signer.
+  "scripts/update-config.mjs",
+  "scripts/sign-update.mjs",
+  "scripts/ci/check-update-archive.mjs",
   "frontend/vite.config.ts",
   "frontend/index.html",
   "frontend/package.json",
 ]);
 
+// Installers carry this directory (app.zon) and check it file by file.
+const builtinSkillPrefix = "src/product/skill/builtin/";
+
 const windowsInputs = new Set([
   "scripts/ci/windows-migration.ps1",
   "scripts/ci/windows-migration-hooks.nsi",
   "scripts/ci/windows-identity-retire.ps1",
+  "scripts/packager-owned-files.mjs",
   "scripts/ci/install-nsis.ps1",
-  "scripts/package-windows.mjs",
   "scripts/sign-windows-file.mjs",
-  "src/app/single_instance_coordinator.zig",
-  "src/native_sdk_compat/app_single_instance/windows.zig",
 ]);
 
 export function selectsWindowsMigration(file) {
@@ -49,7 +56,36 @@ export function selectsWindowsMigration(file) {
     windowsInputs.has(file) ||
     file.startsWith("packaging/windows/") ||
     file.startsWith("assets/icons/") ||
+    file.startsWith(builtinSkillPrefix) ||
     (packagingInputs.has(file) && !file.includes("macos"))
+  );
+}
+
+// The Windows update acceptance builds two acceptance packages and updates
+// one installation to the other on a loopback feed: it follows the update
+// path end to end, the installer and the SDK (package.json, app.zon).
+const updateInputs = new Set([
+  "scripts/ci/prepare-update-acceptance.mjs",
+  "scripts/ci/windows-update-acceptance.ps1",
+  "scripts/ci/install-nsis.ps1",
+  "scripts/test-support/update-feed-server.mjs",
+  "scripts/update-config.mjs",
+  "scripts/sign-update.mjs",
+  "scripts/package-windows.mjs",
+  "scripts/build.mjs",
+  "src/app/update_log.zig",
+  "src/bridge/policy.zig",
+  "frontend/src/services/requests/updates.ts",
+  "frontend/src/contracts/update-status.ts",
+  "frontend/src/features/account/update-model.ts",
+  "frontend/src/features/account/hooks.ts",
+]);
+
+export function selectsUpdateAcceptance(file) {
+  return (
+    sharedInputs.has(file) ||
+    updateInputs.has(file) ||
+    file.startsWith("packaging/windows/")
   );
 }
 
@@ -58,14 +94,14 @@ export function classifyChangedPaths(paths) {
   const packaging = [];
   for (const file of paths) {
     const shared = sharedInputs.has(file);
-    if (shared || windowsInputs.has(file) || file === "scripts/run-tests.mjs")
-      native.push(file);
+    if (shared || file === "scripts/run-tests.mjs") native.push(file);
     if (
       shared ||
       windowsInputs.has(file) ||
       packagingInputs.has(file) ||
       file.startsWith("packaging/") ||
-      file.startsWith("assets/icons/")
+      file.startsWith("assets/icons/") ||
+      file.startsWith(builtinSkillPrefix)
     ) {
       packaging.push(file);
     }
@@ -138,6 +174,8 @@ if (
       (checks.packaging.length > 0) +
       "\nmigration=" +
       paths.some(selectsWindowsMigration) +
+      "\nupdates=" +
+      paths.some(selectsUpdateAcceptance) +
       "\n",
   );
 }

@@ -255,70 +255,46 @@ export async function runModelErrorVertical({
     );
     await key("Enter", "Enter", 13);
   };
-  const openModelErrorDetails = async (expectedMessage) => {
+  const checkErrorReport = async (expectedMessage) => {
     const message = JSON.stringify(expectedMessage);
     assert.equal(
       await webview.evaluate(
-        `document.querySelector('.run-terminal-activity').textContent.includes(${message})`,
+        `document.querySelector('.run-service-message')?.textContent === ${message} &&
+          !document.querySelector('.run-terminal-activity').textContent.includes(${JSON.stringify(hostOnlyCredential)})`,
       ),
-      false,
-      "the failure card omits the service message",
+      true,
+      "the failure card shows the Host-cleaned message without the credential",
     );
-    await chooseRunAction("错误详情|View run details");
-    const dialog = ".run-diagnostics[role=dialog]";
+    await chooseRunAction("反馈此错误|Report this error");
+    const dialog = ".feedback-dialog[role=dialog]";
     await poll(
-      () =>
-        webview.evaluate(
-          `!!document.querySelector('${dialog} details > summary')`,
-        ),
+      () => webview.evaluate(`!!document.querySelector('${dialog} textarea')`),
       timeout,
-      "the diagnostics dialog offers technical details",
+      "the Run menu opens the error report directly",
     );
     assert.equal(
       await webview.evaluate(`(() => {
         const dialog = document.querySelector('${dialog}');
-        return !dialog.querySelector('details').open && !dialog.textContent.includes(${message});
+        const reason = document.querySelector('.run-terminal-activity .ai-activity-copy p').textContent;
+        return !!reason && dialog.textContent.includes(reason) &&
+          !dialog.textContent.includes(${message}) &&
+          !dialog.textContent.includes(${JSON.stringify(hostOnlyCredential)});
       })()`),
       true,
-      "technical details start collapsed and the service message is absent",
+      "the report shows the same reason without provider text or credentials",
     );
-    await webview.evaluate(
-      `document.querySelector('${dialog} details > summary').focus()`,
-    );
-    await key("Enter", "Enter", 13);
-    await poll(
-      () =>
-        webview.evaluate(`(() => {
-        const fields = document.querySelectorAll('${dialog} details[open] dd');
-        return [...fields].some(field => field.textContent === ${message} && field.getClientRects().length > 0);
-      })()`),
-      timeout,
-      "expanded technical details show the exact Host-cleaned service message",
-    );
-    assert.equal(
-      await webview.evaluate(
-        `document.querySelector('${dialog}').textContent.includes(${JSON.stringify(hostOnlyCredential)})`,
-      ),
-      false,
-      "the expanded dialog omits the fixture credential",
-    );
-  };
-  const closeDiagnostics = async () => {
     await key("Escape", "Escape", 27);
     await poll(
-      () =>
-        webview.evaluate(
-          "!document.querySelector('.run-diagnostics[role=dialog]')",
-        ),
+      () => webview.evaluate(`!document.querySelector('${dialog}')`),
       timeout,
-      "Escape closes the diagnostics dialog",
+      "Escape closes the report without sending it",
     );
   };
   try {
     await webview.send("Page.bringToFront");
     await webview.send("Emulation.setFocusEmulationEnabled", { enabled: true });
     await selectTask();
-    await openModelErrorDetails(detail.message);
+    await checkErrorReport(detail.message);
     for (const width of [1320, 390]) {
       await resize(width, 900);
       for (const theme of ["light", "dark"]) {
@@ -326,11 +302,11 @@ export async function runModelErrorVertical({
           "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))",
         );
         await webview.evaluate(
-          `document.documentElement.dataset.theme=${JSON.stringify(theme)}; document.querySelector('.run-diagnostics').scrollIntoView({block:'center'})`,
+          `document.documentElement.dataset.theme=${JSON.stringify(theme)}; document.querySelector('.run-terminal-feedback').scrollIntoView({block:'center'})`,
         );
         assert.equal(
           await webview.evaluate(
-            "(() => {const el=document.querySelector('.run-diagnostics'),r=el.getBoundingClientRect();return el.scrollWidth<=el.clientWidth+1 && r.left>=0 && r.right<=innerWidth+1 && el.querySelector('button').getBoundingClientRect().height>=32;})()",
+            "(() => {const el=document.querySelector('.run-terminal-feedback'),r=el.getBoundingClientRect();return el.scrollWidth<=el.clientWidth+1 && r.left>=0 && r.right<=innerWidth+1 && el.querySelector('button.run-options').getBoundingClientRect().height>=32;})()",
           ),
           true,
         );
@@ -344,7 +320,6 @@ export async function runModelErrorVertical({
         );
       }
     }
-    await closeDiagnostics();
     await webview.evaluate(`(() => {
       const button=[...document.querySelectorAll('.run-terminal-actions button')].find(item=>/打开模型设置|Open model settings/.test(item.textContent));
       if(!button || button.disabled)throw new Error('model settings recovery missing');button.click();
@@ -422,10 +397,7 @@ export async function runModelErrorVertical({
   webview = await connect();
   try {
     await selectTask();
-    await openModelErrorDetails(
-      restored.runs.at(-1).terminal.modelError.message,
-    );
-    await closeDiagnostics();
+    await checkErrorReport(restored.runs.at(-1).terminal.modelError.message);
   } finally {
     webview.close();
   }
@@ -539,7 +511,7 @@ export async function runModelErrorVertical({
           return {text:notice.textContent, notices:document.querySelectorAll('.run-terminal-activity').length,
             fits:notice.scrollWidth<=notice.clientWidth+1 && r.left>=0 && r.right<=innerWidth+1,
             controls:!!action && !primary && !!retry && action.getBoundingClientRect().height>=44 && retry.getBoundingClientRect().height>=32,
-            dialogOpen:!!document.querySelector('.run-diagnostics[role=dialog]'),
+            dialogOpen:!!document.querySelector('[role=dialog]'),
             fileWarning:[...document.querySelectorAll('[role=status]')].some(item=>/未能完整确认|could not fully verify/i.test(item.textContent))};
         })()`);
         assert.equal(observation.notices, 1);
@@ -547,7 +519,7 @@ export async function runModelErrorVertical({
         assert.equal(observation.controls, true);
         assert.equal(observation.dialogOpen, false);
         assert.ok(
-          !observation.text.includes(paymentRun.terminal.modelError.message),
+          observation.text.includes(paymentRun.terminal.modelError.message),
         );
         assert.equal(observation.fileWarning, false);
         assert.match(observation.text, /付款|payment/i);

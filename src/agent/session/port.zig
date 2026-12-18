@@ -21,10 +21,11 @@ const mcp_runtime = @import("agent_mcp_runtime");
 const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
 const event_pump = @import("event_pump");
-const delivery = @import("agent_file_delivery");
+const delivery = @import("agent_present_files");
 const sdk = @import("metask_agentcore");
 const generate_video = @import("../generate_video.zig");
-const mcp_install = @import("../mcp_install.zig");
+const mcp_manage = @import("../mcp_manage.zig");
+const scheduled_tasks = @import("../scheduled_tasks.zig");
 
 const Error = surface.Error;
 const Allocating = Error || std.mem.Allocator.Error;
@@ -300,10 +301,11 @@ pub const SessionPort = struct {
             surface.RunInput,
             ?surface.ImageGenerationRunInput,
             ?delivery.Input,
-            ?mcp_install.Input,
+            ?mcp_manage.Input,
             ?generate_video.Input,
             ?@import("../view_image.zig").Input,
             ?@import("../read_office.zig").Input,
+            ?scheduled_tasks.Input,
         ) Allocating!u64,
         begin_run_outcome: *const fn (?*anyopaque, u64) BeginRunOutcome,
         cancel_prepared_run: *const fn (?*anyopaque, u64) Error!void,
@@ -313,6 +315,8 @@ pub const SessionPort = struct {
         request_compact_cancellation: *const fn (?*anyopaque, u64, session_control.ExternalInterruption) CompactCancellation!void,
         respond_permission: *const fn (?*anyopaque, u64, u64, sdk.protocol.PermissionChoice) Allocating!void,
         release_ui_unanswered: *const fn (?*anyopaque, u64, u64) Error!void,
+        /// The Host's result for a Run's ManageScheduledTasks call.
+        answer_scheduled_tasks: *const fn (?*anyopaque, u64, u64, bool, []const u8) Allocating!void,
         fail_ui_request_identity_contract: *const fn (?*anyopaque, u64) Error!void,
         pending_ui_observation: *const fn (?*anyopaque) ?PendingUiObservation,
         copy_pending_ui_request: *const fn (?*anyopaque, std.mem.Allocator) Allocating!surface.PendingUiRequest,
@@ -438,17 +442,21 @@ pub const SessionPort = struct {
         input: surface.RunInput,
         image_input: ?surface.ImageGenerationRunInput,
         delivery_input: ?delivery.Input,
-        mcp_input: ?mcp_install.Input,
+        mcp_input: ?mcp_manage.Input,
         video_input: ?generate_video.Input,
     ) Allocating!u64 {
         return self.prepareRunWithVision(input, image_input, delivery_input, mcp_input, video_input, null);
     }
 
-    pub fn prepareRunWithVision(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_install.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input) Allocating!u64 {
+    pub fn prepareRunWithVision(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input) Allocating!u64 {
         return self.prepareRunWithReaders(input, image_input, delivery_input, mcp_input, video_input, vision, null);
     }
 
-    pub fn prepareRunWithReaders(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_install.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input) Allocating!u64 {
+    pub fn prepareRunWithReaders(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input) Allocating!u64 {
+        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, null);
+    }
+
+    pub fn prepareRunWithSchedule(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input, scheduled: ?scheduled_tasks.Input) Allocating!u64 {
         return self.vtable.prepare_run_with_tools(
             self.context,
             input,
@@ -458,7 +466,12 @@ pub const SessionPort = struct {
             video_input,
             vision,
             office,
+            scheduled,
         );
+    }
+
+    pub fn answerScheduledTasks(self: SessionPort, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) Allocating!void {
+        return self.vtable.answer_scheduled_tasks(self.context, run_id, request_id, succeeded, bytes);
     }
 
     pub fn beginRunOutcome(self: SessionPort, run_id: u64) BeginRunOutcome {

@@ -51,5 +51,16 @@ export function useUiResponseStates() {
     setStates((current) => observeUiResponseSnapshot(current, snapshot));
   }, []);
 
-  return { states, begin, accepted, failed, observeSnapshot };
+  /**
+   * A new generation starts with no answer of an older one: the Host's
+   * state is what counts, so a request it still shows can be answered
+   * again, and a late result of an older answer changes nothing.
+   */
+  const reset = useCallback(() => {
+    lockedRequests.current.clear();
+    latestSnapshot.current = null;
+    setStates(initialUiResponseStates);
+  }, []);
+
+  return { states, begin, accepted, failed, observeSnapshot, reset };
 }
