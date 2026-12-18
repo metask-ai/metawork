@@ -15338,98 +15338,144 @@ test "an approval mode change acts on its declared impact in every Run state" {
         .{ .from = .auto_review, .to = .full_access },
         .{ .from = .full_access, .to = .auto_review },
     };
+    const diag_queued_input_samples = 8;
+    var queued_input_misses: usize = 0;
     for (transitions) |transition| {
         for (std.enums.values(ApprovalRunState)) |state| {
             if (!approvalStateApplies(state, transition.from)) continue;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-            defer std.testing.allocator.free(home);
-            var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
-            defer checkpoint_store.deinit();
-            var transport: ReviewerTransport = .{};
-            var history: TaskPersistenceProbe = .{};
-            var configuration = productControlConfiguration();
-            configuration.directories.canonical_user_home = home;
-            configuration.task_persistence = history.capability();
-            configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
-            configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
-            const plan: fixture.Plan = switch (state) {
-                .generating, .queued_input => .controlled,
-                .executing_tools => .controlled_executing_tools,
-                .waiting_ui, .reviewing => .ui_wait,
-            };
-            const ready: ?[]const u8 = if (state == .reviewing) "\"inputReady\":true" else null;
-            const scenario = try ReviewScenario.initApproval(configuration, 2, plan, true, transition.from, ready);
-            defer scenario.deinit();
-            defer transport.released.store(true, .release);
-            if (state == .reviewing) try transport.awaitEntered(&scenario.control);
-            const task = scenario.control.testTask(scenario.task_id).?;
-            const source = &task.durable.runs[0].?;
-            const epoch = task.durable.binding_epoch;
-            if (state == .queued_input) {
-                const queued = try scenario.control.testSendInput("queued-before-change", scenario.task_id, epoch, .{ .run = source.id }, .{ .text = "queued follow-up" });
-                try std.testing.expectEqual(.submitted, queued.outcome);
-            }
-            const prior_revision = task.durable.approval_revision;
-            const ack = try scenario.control.setApprovalMode(scenario.task_id, transition.to, epoch, prior_revision);
-            try std.testing.expectEqual(prior_revision + 1, ack);
-            {
+            // DIAG (#49860, do not merge): sample the queued-input case
+            // several times in one CI run.
+            for (0..if (state == .queued_input) diag_queued_input_samples else 1) |sample| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+                defer std.testing.allocator.free(home);
+                var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+                defer checkpoint_store.deinit();
+                var transport: ReviewerTransport = .{};
+                var history: TaskPersistenceProbe = .{};
+                var configuration = productControlConfiguration();
+                configuration.directories.canonical_user_home = home;
+                configuration.task_persistence = history.capability();
+                configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+                configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+                const plan: fixture.Plan = switch (state) {
+                    .generating, .queued_input => .controlled,
+                    .executing_tools => .controlled_executing_tools,
+                    .waiting_ui, .reviewing => .ui_wait,
+                };
+                const ready: ?[]const u8 = if (state == .reviewing) "\"inputReady\":true" else null;
+                const scenario = try ReviewScenario.initApproval(configuration, 2, plan, true, transition.from, ready);
+                defer scenario.deinit();
+                defer transport.released.store(true, .release);
+                if (state == .reviewing) try transport.awaitEntered(&scenario.control);
+                const task = scenario.control.testTask(scenario.task_id).?;
+                const source = &task.durable.runs[0].?;
+                const epoch = task.durable.binding_epoch;
+                if (state == .queued_input) {
+                    const queued = try scenario.control.testSendInput("queued-before-change", scenario.task_id, epoch, .{ .run = source.id }, .{ .text = "queued follow-up" });
+                    try std.testing.expectEqual(.submitted, queued.outcome);
+                }
+                const prior_revision = task.durable.approval_revision;
+                const ack = try scenario.control.setApprovalMode(scenario.task_id, transition.to, epoch, prior_revision);
+                try std.testing.expectEqual(prior_revision + 1, ack);
+                {
+                    try std.testing.expectEqual(.run, std.meta.activeTag(task.runtime.active_operation));
+                    try std.testing.expectEqual(source.id, task.runtime.active_operation.run);
+                    try std.testing.expectEqual(.none, source.pending_termination.load(.acquire));
+                    if (state == .queued_input) {
+                        try std.testing.expect(!source.input_continuation_cancelled);
+                        try std.testing.expectEqualStrings("queued follow-up", source.additional_inputs[0].?.raw_text.?);
+                        try std.testing.expect(source.additional_inputs[0].?.continuation_cancel_reason == null);
+                        try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
+                    }
+                }
+                try settleApprovalChange(scenario);
+                try std.testing.expectEqual(transition.to, try scenario.control.taskApprovalMode(scenario.task_id));
+                // The Run was never interrupted, so releasing it finishes the same
+                // Run; a held batch then drives exactly one continuation.
                 try std.testing.expectEqual(.run, std.meta.activeTag(task.runtime.active_operation));
                 try std.testing.expectEqual(source.id, task.runtime.active_operation.run);
-                try std.testing.expectEqual(.none, source.pending_termination.load(.acquire));
-                if (state == .queued_input) {
-                    try std.testing.expect(!source.input_continuation_cancelled);
-                    try std.testing.expectEqualStrings("queued follow-up", source.additional_inputs[0].?.raw_text.?);
-                    try std.testing.expect(source.additional_inputs[0].?.continuation_cancel_reason == null);
-                    try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
+                if (state == .waiting_ui and transition.from == .full_access and transition.to == .auto_review) {
+                    try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+                    try std.testing.expect(source.prior_policy_request_id == task.runtime.pending_ui_request_id);
+                    try std.testing.expect(!transport.entered.isMarked());
                 }
-            }
-            try settleApprovalChange(scenario);
-            try std.testing.expectEqual(transition.to, try scenario.control.taskApprovalMode(scenario.task_id));
-            // The Run was never interrupted, so releasing it finishes the same
-            // Run; a held batch then drives exactly one continuation.
-            try std.testing.expectEqual(.run, std.meta.activeTag(task.runtime.active_operation));
-            try std.testing.expectEqual(source.id, task.runtime.active_operation.run);
-            if (state == .waiting_ui and transition.from == .full_access and transition.to == .auto_review) {
-                try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
-                try std.testing.expect(source.prior_policy_request_id == task.runtime.pending_ui_request_id);
-                try std.testing.expect(!transport.entered.isMarked());
-            }
-            transport.released.store(true, .release);
-            // A request the change handed back to the user keeps the untouched
-            // Run waiting; answer it so the Run can finish.
-            if (task.runtime.pending_ui_request_id != 0) {
-                var answered = false;
-                var answer = beginControlWait(&scenario.control);
-                while (true) : (try answer.next()) {
-                    try scenario.control.drainAgentEvents();
-                    scenario.control.syncLifecycle();
-                    const request_id = task.runtime.pending_ui_request_id;
-                    if (request_id == 0) {
-                        answered = true;
-                        break;
+                transport.released.store(true, .release);
+                // A request the change handed back to the user keeps the untouched
+                // Run waiting; answer it so the Run can finish.
+                if (task.runtime.pending_ui_request_id != 0) {
+                    var answered = false;
+                    var answer = beginControlWait(&scenario.control);
+                    while (true) : (try answer.next()) {
+                        try scenario.control.drainAgentEvents();
+                        scenario.control.syncLifecycle();
+                        const request_id = task.runtime.pending_ui_request_id;
+                        if (request_id == 0) {
+                            answered = true;
+                            break;
+                        }
+                        if (scenario.control.respondUi(scenario.task_id, source.id, request_id, .{ .permission = .allow_once })) {
+                            answered = true;
+                            break;
+                        } else |_| {}
                     }
-                    if (scenario.control.respondUi(scenario.task_id, source.id, request_id, .{ .permission = .allow_once })) {
-                        answered = true;
-                        break;
-                    } else |_| {}
+                    try std.testing.expect(answered);
                 }
-                try std.testing.expect(answered);
+                if (state == .queued_input) fake_core.expected_run_text = "queued follow-up";
+                fake_core.releaseControlled();
+                try settleApprovalScenario(scenario);
+                const settled_calls = fake_core.run_calls;
+                if (state == .queued_input) diag: {
+                    const src = &task.durable.runs[0].?;
+                    const action = scenario.control.task_runtime.inputAction(scenario.task_id);
+                    std.debug.print("DIAG sample {d} {s}->{s} run_calls={d} op={s} leases={any} cont={any} action={s} pending={any} attempted={any} cancelled={any} failure={any} counts={any} terminal_observed={any} cbe={d} be={d} runs1={any} admission={any}\n", .{
+                        sample,                                                               @tagName(transition.from),
+                        @tagName(transition.to),                                              fake_core.run_calls,
+                        @tagName(std.meta.activeTag(task.runtime.active_operation)),          task.runtime.worker_leases.hasLive(),
+                        scenario.control.task_runtime.hasInputContinuation(scenario.task_id), @tagName(std.meta.activeTag(action)),
+                        src.input_continuation_pending,                                       src.input_continuation_attempted,
+                        src.input_continuation_cancelled,                                     src.input_continuation_failure,
+                        src.completed_input_counts,                                           src.terminal_observed,
+                        src.input_continuation_binding_epoch,                                 task.durable.binding_epoch,
+                        task.durable.runs[1] != null,                                         scenario.control.task_runtime.admissionInFlight(scenario.task_id),
+                    });
+                    if (task.durable.runs[1]) |*r1| if (r1.terminal_publication.load(.acquire) == .published) std.debug.print("DIAG run2 phase={any} outcome={any} cause={any}\n", .{
+                        r1.terminal_payload.phase, r1.terminal_payload.outcome, r1.terminal_payload.cause,
+                    }) else std.debug.print("DIAG run2 not terminal\n", .{});
+                    if (src.additional_inputs.len > 0) if (src.additional_inputs[0]) |rec|
+                        std.debug.print("DIAG input state={s} seq={any} cancel={any} raw={any} transferred_to={any}\n", .{ @tagName(rec.state), rec.sequence, rec.continuation_cancel_reason, rec.raw_text != null, rec.transferred_to_run_id });
+                    std.debug.print("DIAG coverage={s} checkpoint={s} attempt={any} writer={s} approval_result={any} verifying={any}\n", .{
+                        @tagName(src.coverage),          @tagName(src.checkpoint.state.load(.acquire)),
+                        task.durable.checkpoint_attempt, @tagName(scenario.control.history_writer.health),
+                        task.approval_result,            task.verifying_run_id,
+                    });
+                    if (settled_calls == 2) break :diag;
+                    var extra: usize = 0;
+                    while (extra < 3000 and fake_core.run_calls < 2) : (extra += 1) {
+                        try scenario.control.drainAgentEvents();
+                        scenario.control.syncLifecycle();
+                        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                    }
+                    std.debug.print("DIAG after {d} extra 1ms passes: run_calls={d} op={s} runs1={any}\n", .{ extra, fake_core.run_calls, @tagName(std.meta.activeTag(task.runtime.active_operation)), task.durable.runs[1] != null });
+                    std.debug.print("DIAG MISS sample {d} {s}->{s}: settle returned with run_calls={d}\n", .{ sample, @tagName(transition.from), @tagName(transition.to), settled_calls });
+                    queued_input_misses += 1;
+                    continue;
+                }
+                try std.testing.expectEqual(@as(usize, if (state == .queued_input) 2 else 1), settled_calls);
+                if (state == .queued_input) {
+                    try std.testing.expect(fake_core.run_text_matches);
+                    try std.testing.expectEqual(.transferred, source.additional_inputs[0].?.state);
+                    try std.testing.expectEqual(@as(?u64, task.durable.runs[1].?.id), source.additional_inputs[0].?.transferred_to_run_id);
+                }
+                try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
+                try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.retry_input_bytes);
             }
-            if (state == .queued_input) fake_core.expected_run_text = "queued follow-up";
-            fake_core.releaseControlled();
-            try settleApprovalScenario(scenario);
-            try std.testing.expectEqual(@as(usize, if (state == .queued_input) 2 else 1), fake_core.run_calls);
-            if (state == .queued_input) {
-                try std.testing.expect(fake_core.run_text_matches);
-                try std.testing.expectEqual(.transferred, source.additional_inputs[0].?.state);
-                try std.testing.expectEqual(@as(?u64, task.durable.runs[1].?.id), source.additional_inputs[0].?.transferred_to_run_id);
-            }
-            try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
-            try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.retry_input_bytes);
         }
     }
+    // DIAG (#49860, do not merge): every queued-input sample must reach Run 2.
+    std.debug.print("DIAG queued-input samples that missed Run 2: {d}\n", .{queued_input_misses});
+    try std.testing.expectEqual(@as(usize, 0), queued_input_misses);
 }
 
 test "live approval restores the committed profile from the preceding checkpoint after a crash" {
