@@ -3,8 +3,6 @@ import {
   runDiagnostics,
   type FeedbackRequest,
 } from "../../contracts/feedback.ts";
-import { ReplyImageGroup } from "./ReplyImage.tsx";
-import { ReplyVideoGroup } from "./ReplyVideo.tsx";
 import { RunFiles } from "./RunFiles.tsx";
 import {
   menuFile,
@@ -52,7 +50,6 @@ import {
 } from "./conversation-rail.ts";
 import type {
   FileReferenceView,
-  OutputView,
   MediaTarget,
   MessageIdentity,
   PendingUi,
@@ -1645,23 +1642,7 @@ type RunExchangeProps = Pick<
   followDeferredOutput: () => void;
 };
 
-type DisplayEntry = (RunReadingEntry | ProcessFold) & {
-  media?: OutputView[];
-};
-
-// Only adjacent media of the same kind share a strip. Preserve the first
-// reading anchor after ordering, folding and output de-duplication.
-function groupReplyMedia(flow: RunReadingPlan["flow"]): DisplayEntry[] {
-  const result: DisplayEntry[] = [];
-  for (const entry of flow) {
-    const previous = result.at(-1);
-    if (entry.kind !== "image" && entry.kind !== "video") result.push(entry);
-    else if (previous?.kind === entry.kind && previous.media)
-      previous.media.push(entry.output);
-    else result.push({ ...entry, media: [entry.output] });
-  }
-  return result;
-}
+type DisplayEntry = RunReadingEntry | ProcessFold;
 
 const RunExchange = memo(function RunExchange({
   synchronized,
@@ -1714,8 +1695,7 @@ const RunExchange = memo(function RunExchange({
   nowUnixMs,
   followDeferredOutput,
 }: RunExchangeProps) {
-  const { run, presentation, flow, showRoot } = plan;
-  const readingFlow = useMemo(() => groupReplyMedia(flow), [flow]);
+  const { run, presentation, flow: readingFlow, showRoot } = plan;
   const { locale, t } = useI18n();
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
@@ -1779,8 +1759,6 @@ const RunExchange = memo(function RunExchange({
     run.terminal && run.elapsedMs != null
       ? formatElapsedDuration(locale, BigInt(run.elapsedMs) / 1000n)
       : null;
-  const videoPreviewLoader =
-    synchronized && !responseDisabled ? loadFilePreview : undefined;
   const responseIndex = responseCopyable
     ? readingFlow.findIndex(
         (entry) =>
@@ -1803,30 +1781,21 @@ const RunExchange = memo(function RunExchange({
       onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
     />
   );
-  function isVisibleDelivery(entry: RunReadingEntry | ProcessFold) {
-    return (
-      entry.kind === "image" ||
-      (entry.kind === "files" && outputsEnabled && entry.outputs.length > 0) ||
-      (entry.kind === "video" && Boolean(videoPreviewLoader))
-    );
+  function isVisibleDelivery(entry: DisplayEntry) {
+    return entry.kind === "outputs" && outputsEnabled;
   }
   let responseInfoAt: string | undefined = readingFlow[responseIndex]?.identity;
   if (responseInfoAt) {
     for (const entry of readingFlow.slice(responseIndex + 1)) {
       if (isVisibleDelivery(entry)) responseInfoAt = entry.identity;
-      else if (entry.kind !== "video" && entry.kind !== "files") break;
+      else if (entry.kind !== "outputs") break;
     }
   } else if (!presentation.showTerminalNotice) {
     responseInfoAt = readingFlow.filter(isVisibleDelivery).at(-1)?.identity;
   }
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
-    .find(
-      (entry) =>
-        (entry.kind === "files" && entry.outputs.length > 0) ||
-        entry.kind === "image" ||
-        entry.kind === "video",
-    )?.identity;
+    .find((entry) => entry.kind === "outputs")?.identity;
   const outputsEntry = outputsEnabled &&
     outputsCount > 0 &&
     run.outputs.length > 0 &&
@@ -2245,59 +2214,8 @@ const RunExchange = memo(function RunExchange({
       <Fragment key={entry.identity}>
         {localNodes?.get(entry.operationId)}
       </Fragment>
-    ) : entry.kind === "image" ? (
-      <Message
-        role="assistant"
-        key={entry.identity}
-        data-reading-id={entry.identity}
-      >
-        <ReplyImageGroup
-          generated
-          items={(entry.media ?? [entry.output]).map((output) => ({
-            target: {
-              kind: "output",
-              taskId,
-              runId: run.id,
-              outputId: output.id,
-            },
-            displayPath: output.displayPath,
-          }))}
-          enabled={Boolean(synchronized && !responseDisabled)}
-          load={loadFilePreview}
-          loadThumbnail={loadFileThumbnail}
-          describe={describeFile}
-        />
-        {entry.identity === lastDeliveryEntry && outputsEntry}
-        {entry.identity === responseInfoAt && responseFooter}
-      </Message>
-    ) : entry.kind === "video" ? (
-      videoPreviewLoader && (
-        <Message
-          role="assistant"
-          key={entry.identity}
-          data-reading-id={entry.identity}
-        >
-          <ReplyVideoGroup
-            key={securityEpoch}
-            items={(entry.media ?? [entry.output]).map((output) => ({
-              target: {
-                kind: "output",
-                taskId,
-                runId: run.id,
-                outputId: output.id,
-              },
-              displayPath: output.displayPath,
-            }))}
-            load={videoPreviewLoader}
-            describe={describeFile}
-          />
-          {entry.identity === lastDeliveryEntry && outputsEntry}
-          {entry.identity === responseInfoAt && responseFooter}
-        </Message>
-      )
-    ) : entry.kind === "files" ? (
-      outputsEnabled &&
-      entry.outputs.length > 0 && (
+    ) : entry.kind === "outputs" ? (
+      outputsEnabled && (
         <Message
           role="assistant"
           key={entry.identity}
@@ -2307,23 +2225,20 @@ const RunExchange = memo(function RunExchange({
             className="run-deliverables"
             aria-label={t("process.deliverables")}
           >
-            {outputsEnabled && entry.outputs.length > 0 && (
-              <RunFiles
-                key={securityEpoch}
-                taskId={taskId}
-                runId={run.id}
-                outputs={entry.outputs}
-                enabled={Boolean(synchronized && !responseDisabled)}
-                describe={describeFile}
-                load={loadFilePreview}
-                loadThumbnail={loadFileThumbnail}
-                onOpen={
-                  onPreviewWorkspaceFile &&
-                  ((path, opener) =>
-                    onPreviewWorkspaceFile(taskId, path, opener))
-                }
-              />
-            )}
+            <RunFiles
+              key={securityEpoch}
+              taskId={taskId}
+              runId={run.id}
+              outputs={entry.outputs}
+              enabled={Boolean(synchronized && !responseDisabled)}
+              describe={describeFile}
+              load={loadFilePreview}
+              loadThumbnail={loadFileThumbnail}
+              onOpen={
+                onPreviewWorkspaceFile &&
+                ((path, opener) => onPreviewWorkspaceFile(taskId, path, opener))
+              }
+            />
           </section>
           {entry.identity === lastDeliveryEntry && outputsEntry}
           {entry.identity === responseInfoAt && responseFooter}

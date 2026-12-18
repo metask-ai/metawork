@@ -28,7 +28,7 @@ export function TaskSidePanel({
   panel: TaskPanelControl;
   attention: ReactNode;
   webLink: MarkdownWebLink;
-  /** The Task's files, including generated media without a delivery. */
+  /** Every output of the Task, one kind of row whatever made it. */
   outputs: ReactNode;
   listSearch: ReactNode;
 }) {

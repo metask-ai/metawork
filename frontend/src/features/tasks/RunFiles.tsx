@@ -21,11 +21,19 @@ import {
 
 type Descriptions = ReadonlyMap<string, FileDescriptionResult>;
 
+/** Whether a reply asks the Host about an output before showing it in full. */
+function described(output: OutputView): boolean {
+  // A card says what the file holds now. An output from older history has
+  // no kind until the Host says what it holds.
+  return !output.redacted && (output.kind == null || output.kind === "file");
+}
+
 /**
- * The files one reply delivered or changed and does not already show: images
- * and videos in place, everything else as a card. The Host says which is
- * which, by the content a file holds now, so nothing is arranged before all of
- * them were asked for.
+ * Outputs of one reply, by kind alone: images in one strip or as one
+ * picture, videos likewise, everything else as cards. An output with a kind
+ * takes its place at once; one from older history, which has none, waits as a
+ * card until the Host said what it holds, and then joins its kind. Cards fill
+ * in what their files hold now once all of them were asked for.
  */
 export function RunFiles({
   taskId,
@@ -49,16 +57,15 @@ export function RunFiles({
 }) {
   const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
-  const [described, setDescribed] = useState<Descriptions | null>(null);
+  const [descriptions, setDescriptions] = useState<Descriptions | null>(null);
   const focused = useRef<string | null>(null);
   const identity = JSON.stringify([
     taskId,
     runId,
-    outputs.map((output) => [
+    outputs.filter(described).map((output) => [
       output.id,
-      output.redacted,
       output.displayPath,
-      // It was delivered again, or changed during the turn.
+      // It was shown again, or changed during the turn.
       output.sizeBytes,
       output.updated,
     ]),
@@ -78,13 +85,13 @@ export function RunFiles({
     const [task, run, rows] = JSON.parse(identity) as [
       string,
       string,
-      [string, boolean][],
+      [string][],
     ];
+    if (rows.length === 0) return;
     async function describeAll() {
       const current = (controller = new AbortController());
       const next = new Map<string, FileDescriptionResult>();
-      for (const [outputId, redacted] of rows) {
-        if (redacted) continue;
+      for (const [outputId] of rows) {
         const result = await ask(
           { kind: "output", taskId: task, runId: run, outputId },
           { signal: current.signal, priority: "prefetch" },
@@ -100,7 +107,7 @@ export function RunFiles({
             ?.closest("[data-output-id]")
             ?.getAttribute("data-output-id")) ||
         null;
-      setDescribed(next);
+      setDescriptions(next);
     }
     if (typeof IntersectionObserver === "undefined") {
       void describeAll();
@@ -133,7 +140,7 @@ export function RunFiles({
     );
     if (card && !card.contains(document.activeElement))
       card.focus({ preventScroll: true });
-  }, [described]);
+  }, [descriptions]);
 
   const images: ReplyImageItem[] = [];
   const videos: ReplyVideoItem[] = [];
@@ -151,8 +158,26 @@ export function RunFiles({
       );
       continue;
     }
-    const result = described?.get(output.id);
-    if (!result) {
+    const result = descriptions?.get(output.id);
+    const target = targetOf(output);
+    const openable = output.open !== undefined;
+    const description = result?.state === "ready" ? result.file : null;
+    const kind = output.kind ?? description?.kind;
+    if (kind === "image") {
+      images.push({
+        target,
+        displayPath: output.displayPath,
+        // Only a description of older history knows its size in advance.
+        size: description?.kind === "image" ? description : undefined,
+        openable,
+      });
+      continue;
+    }
+    if (kind === "video" && load && enabled) {
+      videos.push({ target, displayPath: output.displayPath, openable });
+      continue;
+    }
+    if (kind === undefined && !result) {
       files.push(
         <li key={output.id} data-output-id={output.id} aria-busy="true">
           <FileSkeleton name={fileName(output.displayPath)} />
@@ -160,29 +185,14 @@ export function RunFiles({
       );
       continue;
     }
-    const target = targetOf(output);
-    const openable = output.open !== undefined;
-    if (result.state === "ready" && result.file.kind === "image") {
-      const { width, height } = result.file;
-      images.push({
-        target,
-        displayPath: output.displayPath,
-        size: { width, height },
-        openable,
-      });
-      continue;
-    }
-    if (
-      result.state === "ready" &&
-      result.file.kind === "video" &&
-      load &&
-      enabled
-    ) {
-      videos.push({ target, displayPath: output.displayPath, openable });
-      continue;
-    }
+    // Busy only while an answer is on its way.
+    const asking = described(output) && !result && enabled && !!describe;
     files.push(
-      <li key={output.id} data-output-id={output.id}>
+      <li
+        key={output.id}
+        data-output-id={output.id}
+        aria-busy={asking ? "true" : undefined}
+      >
         <OutputCard
           output={output}
           target={target}
@@ -220,27 +230,33 @@ function OutputCard({
   output: OutputView;
   target: FileTarget;
   openable: boolean;
-  result: FileDescriptionResult;
+  /** What the file holds now; absent until the Host answered. */
+  result?: FileDescriptionResult;
   onOpen?: (displayPath: string, opener: HTMLButtonElement) => void;
 }) {
   const { locale, t } = useI18n();
-  const ready = result.state === "ready";
+  const ready = result?.state === "ready";
   return (
     <FileMenuScope resetKey={JSON.stringify(target)}>
       <FileCard
         name={fileName(output.displayPath)}
         detail={[
-          ready
-            ? formatFileSize(locale, result.file.sizeBytes)
-            : t(descriptionFailure(result.state)),
+          ...(result === undefined
+            ? []
+            : [
+                result.state === "ready"
+                  ? formatFileSize(locale, result.file.sizeBytes)
+                  : t(descriptionFailure(result.state)),
+              ]),
           ...(output.updated ? [t("outputs.updated")] : []),
         ]}
         menu={menuFile(target, output.displayPath, {
           openable,
-          available: ready,
+          available: result === undefined || ready,
         })}
         onOpen={
-          ready && result.file.kind === "file" && onOpen
+          // A video plays under its output identity, never in a tab by path.
+          result?.state === "ready" && result.file.kind !== "video" && onOpen
             ? (opener) => onOpen(output.displayPath, opener)
             : undefined
         }

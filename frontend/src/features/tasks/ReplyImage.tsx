@@ -91,9 +91,10 @@ type ImageProps = ReplyImageItem &
 
 const pendingSize = { width: 480, height: 320 };
 const imageBounds = {
+  /** A row of the side panel's list. */
   thumbnail: { width: 48, height: 36 },
-  generated: { width: 480, height: 360 },
-  compact: { width: 288, height: 180 },
+  /** A picture alone in a reply; several share a strip. */
+  reply: { width: 480, height: 360 },
 };
 
 function imageBox(size: MediaSize, bounds: MediaSize): CSSProperties {
@@ -126,7 +127,6 @@ function ImageRequest({
   root,
   viewerRail,
   index,
-  selected,
   strip,
   publish,
 }: {
@@ -135,7 +135,6 @@ function ImageRequest({
   root: RefObject<HTMLDivElement | null>;
   viewerRail: HTMLDivElement | null;
   index: number;
-  selected: boolean;
   strip: boolean;
   publish: (key: string, value?: Picture) => void;
 }) {
@@ -145,12 +144,7 @@ function ImageRequest({
   const asCard = useRef(false);
   useEffect(() => {
     if (typeof IntersectionObserver === "undefined") return;
-    const node = strip
-      ? root.current?.children[index]
-      : selected
-        ? root.current
-        : (viewerRail?.children[index] ??
-          root.current?.querySelectorAll(".reply-image-choice")[index]);
+    const node = strip ? root.current?.children[index] : root.current;
     if (!node) return;
     const visibleNodes = new Set<Element>();
     const observer = new IntersectionObserver(
@@ -161,13 +155,13 @@ function ImageRequest({
         }
         setVisible(visibleNodes.size > 0);
       },
-      { rootMargin: strip ? "240px 0px" : selected ? "240px" : "0px" },
+      { rootMargin: strip ? "240px 0px" : "240px" },
     );
     observer.observe(node);
     const choice = viewerRail?.children[index];
     if (strip && choice) observer.observe(choice);
     return () => observer.disconnect();
-  }, [index, selected, root, viewerRail, strip]);
+  }, [index, root, viewerRail, strip]);
 
   useEffect(() => {
     if (!visible || !load || asCard.current) return;
@@ -223,10 +217,14 @@ export function ReplyImage({
   );
 }
 
+/**
+ * The images of a reply, whatever made them: one alone is a picture within
+ * 480 × 360, several share a strip. The viewer steps through all of them.
+ */
 export function ReplyImageGroup(
   props: ImageOptions & {
     items: ReplyImageItem[];
-    generated?: boolean;
+    /** One row of the side panel's list, which opens a tab instead. */
     thumbnail?: boolean;
     onOpen?: ImageProps["onOpen"];
   },
@@ -246,7 +244,6 @@ function ImageGroupContent({
   load,
   loadThumbnail,
   describe,
-  generated,
   thumbnail,
   onOpen,
 }: Parameters<typeof ReplyImageGroup>[0]) {
@@ -271,12 +268,8 @@ function ImageGroupContent({
     });
   }, []);
   const ids = items.map((item) => JSON.stringify(item.target));
-  const strip = !!generated && !thumbnail && items.length > 1;
-  const bounds = thumbnail
-    ? imageBounds.thumbnail
-    : generated
-      ? imageBounds.generated
-      : imageBounds.compact;
+  const strip = !thumbnail && items.length > 1;
+  const bounds = thumbnail ? imageBounds.thumbnail : imageBounds.reply;
   function pictureSize(key: string, index: number) {
     const image = previews.get(key)?.image;
     const known = decoded[key];
@@ -295,11 +288,12 @@ function ImageGroupContent({
     if (!strip || !expanded || !root.current || !opener.current) return;
     revealMedia(root.current, opener.current);
   }, [strip, expanded, id, previews, decoded]);
-  const choices = (viewer = false) =>
+  // Only the viewer steps through a group; in the reply it is a strip.
+  const choices = () =>
     items.length > 1 ? (
       <MediaChoices
         disabled={!enabled}
-        onRailChange={viewer ? setViewerRail : undefined}
+        onRailChange={setViewerRail}
         items={items}
         selected={selected}
         render={(id) => {
@@ -367,9 +361,7 @@ function ImageGroupContent({
         className={
           strip
             ? "reply-image-group reply-image-strip reply-media-strip"
-            : items.length > 1
-              ? "reply-image-group"
-              : undefined
+            : undefined
         }
         onKeyDown={strip ? navigateMedia : undefined}
         style={strip ? stripLayout(sizes) : undefined}
@@ -383,7 +375,6 @@ function ImageGroupContent({
               root={root}
               viewerRail={viewerRail}
               index={index}
-              selected={selected === index}
               strip={strip}
               publish={publish}
             />
@@ -395,7 +386,6 @@ function ImageGroupContent({
               </div>
             ))
           : figure(selected)}
-        {!strip && choices()}
       </div>
       {expanded && (
         <MediaLightbox
@@ -403,8 +393,8 @@ function ImageGroupContent({
           load={load}
           file={menu}
           finalFocus={opener}
-          animateFromTrigger={generated}
-          navigation={choices(true)}
+          animateFromTrigger
+          navigation={choices()}
           onClose={() => setExpanded(false)}
         />
       )}

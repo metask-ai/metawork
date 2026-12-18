@@ -13375,7 +13375,7 @@ for (const entry of ["thumbnail", "filename"]) {
   });
 }
 
-test("a reply shows each of its files once, before what supplements it, and repeats none in Execution details", async () => {
+test("a reply shows each of its outputs once, by kind below its answer, and repeats none in Execution details", async () => {
   const reference = {
     id: "video-ref",
     title: "",
@@ -13456,41 +13456,39 @@ test("a reply shows each of its files once, before what supplements it, and repe
   const html = renderTaskContent(task({ runs: [completed] }), "en-US", props);
   const content = document.createElement("div");
   content.innerHTML = html;
-  // The intervening picture separates the two videos into distinct previews.
-  const [player, nextPlayer] = content.querySelectorAll(".reply-video");
-  assert.ok(player?.closest(`[data-reading-id="9:video:${duplicate.id}"]`));
-  assert.ok(nextPlayer?.closest(`[data-reading-id="9:video:${next.id}"]`));
+  // Once the turn completed its outputs read below the answer as one block,
+  // by kind: the picture, both videos in one strip, then the file.
   const response = content.querySelector('[data-output-disposition="final"]');
-  const picture = content.querySelector(".reply-image");
   const footers = content.querySelectorAll(
     '.message-info-bar[data-role="assistant"]',
   );
   assert.equal(footers.length, 1);
   const details = content.querySelector(".run-process");
-  assert.ok(
-    response.compareDocumentPosition(player) & Node.DOCUMENT_POSITION_FOLLOWING,
+  const block = content.querySelector(
+    `[data-reading-id="9:outputs:${frame.id}"]`,
   );
-  assert.ok(
-    player.compareDocumentPosition(picture) & Node.DOCUMENT_POSITION_FOLLOWING,
+  assert.ok(block !== null, "the outputs read as one block");
+  assert.equal(content.querySelectorAll(".run-files").length, 1);
+  const picture = block.querySelector(".reply-image");
+  const videos = block.querySelector(".reply-video-strip");
+  const files = block.querySelector(".run-files-list");
+  assert.ok(picture !== null && videos !== null && files !== null);
+  assert.deepEqual(
+    [...videos.querySelectorAll(".reply-video")].map((item) =>
+      item.getAttribute("aria-label"),
+    ),
+    ["clip.mp4", "next.mp4"],
   );
-  assert.ok(
-    picture.compareDocumentPosition(nextPlayer) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  );
-  const files = content.querySelector(".run-files");
-  assert.ok(files?.closest('[data-reading-id="9:files"]'));
-  assert.ok(
-    nextPlayer.compareDocumentPosition(files) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  );
-  assert.ok(
-    files.compareDocumentPosition(footers[0]) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  );
-  assert.ok(
-    details.compareDocumentPosition(footers[0]) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  );
+  for (const [earlier, later] of [
+    [response, picture],
+    [picture, videos],
+    [videos, files],
+    [files, footers[0]],
+    [details, footers[0]],
+  ])
+    assert.ok(
+      earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING,
+    );
   assert.equal(
     content.querySelector(`[data-output-id="${duplicate.id}"]`),
     null,
@@ -13512,7 +13510,8 @@ test("a reply shows each of its files once, before what supplements it, and repe
     props,
   );
   assert.match(beforeDelivery, /class="reply-video /);
-  assert.doesNotMatch(beforeDelivery, /class="run-files"/);
+  // Media alone: no card.
+  assert.doesNotMatch(beforeDelivery, /class="run-files-list"/);
   assert.doesNotMatch(beforeDelivery, /returned no final response/);
 
   const asked = [];
@@ -14584,6 +14583,7 @@ test("Assistant image stays mounted before a pending interjection through later 
   const value = task({ runs: [active], currentRunId: "9" });
   const options = {
     synchronized: true,
+    outputsEnabled: true,
     loadFilePreview,
     loadFileThumbnail: thumbnailFrom(loadFilePreview),
   };
@@ -14610,7 +14610,10 @@ test("Assistant image stays mounted before a pending interjection through later 
       options,
     ),
   );
-  assert.equal(view.container.querySelector(".reply-image"), figure);
+  assert.ok(
+    view.container.querySelector(".reply-image") === figure,
+    "the picture stays mounted through later output",
+  );
   assert.ok(
     figure.compareDocumentPosition(user) & Node.DOCUMENT_POSITION_FOLLOWING,
   );
@@ -14636,7 +14639,10 @@ test("Assistant image stays mounted before a pending interjection through later 
       options,
     ),
   );
-  assert.equal(view.container.querySelector(".reply-image"), figure);
+  assert.ok(
+    view.container.querySelector(".reply-image") === figure,
+    "the picture stays mounted once the turn completed",
+  );
   assert.equal(loads, 1);
 });
 
@@ -14910,8 +14916,14 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
   );
   assert.equal(screen.queryByText("正在生成图片"), null);
   assert.equal(screen.queryByText("正在核对图片"), null);
-  assert.equal(view.container.querySelector(".reply-image"), imageNode);
-  assert.equal(view.container.querySelector(".run-files"), null);
+  assert.ok(
+    view.container.querySelector(".reply-image") === imageNode,
+    "the picture stays mounted as it moves below the answer",
+  );
+  assert.ok(
+    view.container.querySelector(".run-files-list") === null,
+    "a picture alone has no card",
+  );
 
   const order = [
     fold,

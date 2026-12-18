@@ -5194,6 +5194,82 @@ test("older history's output shapes are read in one module and named only where 
 });
 
 /**
+ * Outputs are shown by their kind and place alone (docs/ui-design.md §12.3).
+ * The Renderer code that places outputs in a reply, lays them out and lists
+ * them never names how one was made, and a reply reaches its pictures and
+ * videos only through RunFiles, so an image or a video takes one path
+ * whatever made it.
+ */
+const outputPresentationFiles = [
+  "frontend/src/features/tasks/assistant-output.ts",
+  "frontend/src/features/tasks/TaskContent.tsx",
+  "frontend/src/features/tasks/RunFiles.tsx",
+  "frontend/src/features/tasks/ReplyImage.tsx",
+  "frontend/src/features/tasks/ReplyVideo.tsx",
+  "frontend/src/features/tasks/DescribedFileCard.tsx",
+  "frontend/src/features/tasks/media-strip.ts",
+  "frontend/src/features/tasks/RunOutputs.tsx",
+  "frontend/src/features/task-panel/TaskSidePanel.tsx",
+];
+
+/** TypeScript without its comments: a comment may tell how things came about. */
+function typescriptCode(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//gu, "")
+    .replace(/(^|[^:"'`])\/\/.*$/gmu, "$1");
+}
+
+function outputPresentationViolations(file, source) {
+  const code = typescriptCode(source);
+  const violations = [...code.matchAll(/\w*generated\w*/giu)].map(
+    ([name]) => `${file} names ${name}`,
+  );
+  if (
+    file === "frontend/src/features/tasks/TaskContent.tsx" &&
+    /from\s+["']\.\/Reply(?:Image|Video)\.tsx["']/u.test(code)
+  )
+    violations.push(`${file} shows media outside RunFiles`);
+  return violations;
+}
+
+test("the Renderer shows an output by its kind and place, never by how it was made", () => {
+  for (const file of outputPresentationFiles)
+    assert.deepEqual(outputPresentationViolations(file, read(file)), [], file);
+  for (const [file, source] of [
+    [
+      "frontend/src/features/tasks/ReplyImage.tsx",
+      "const strip = !!generated && items.length > 1;",
+    ],
+    [
+      "frontend/src/features/tasks/RunOutputs.tsx",
+      "const media = output.kind === 'image' || isGeneratedOutput(output);",
+    ],
+    [
+      "frontend/src/features/tasks/TaskContent.tsx",
+      'import { ReplyImageGroup } from "./ReplyImage.tsx";',
+    ],
+    [
+      "frontend/src/features/tasks/TaskContent.tsx",
+      "<ReplyImageGroup generated items={items} />",
+    ],
+  ])
+    assert.equal(
+      outputPresentationViolations(file, source).length,
+      1,
+      `the rule must reject ${source} in ${file}`,
+    );
+  // A comment may say how outputs came about, and a request generation is
+  // not one.
+  assert.deepEqual(
+    outputPresentationViolations(
+      "frontend/src/features/tasks/RunFiles.tsx",
+      "// generated or presented alike\n/** Generated media. */\nconst next = requestGeneration + 1;\n",
+    ),
+    [],
+  );
+});
+
+/**
  * Long-term item 「历史中的旧工具名 DeliverFile」: the presentation tool's
  * name before PresentFiles is read in one place, the map that names a
  * step's kind, where older history shows it as the same kind of step. No

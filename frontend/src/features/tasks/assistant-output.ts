@@ -109,9 +109,12 @@ export type RunReadingEntry =
     }
   | { kind: "input"; identity: string; input: AdditionalInputView }
   | { kind: "submission"; identity: string; input: ReadingSubmission }
-  | { kind: "image"; identity: string; output: OutputView }
-  | { kind: "video"; identity: string; output: OutputView }
-  | { kind: "files"; identity: string; outputs: OutputView[] }
+  /**
+   * Outputs shown together. While a Run works, adjacent outputs of one kind
+   * at their places; outputs with no place, at the end of its activity. Once
+   * it completed, all of its outputs below the answer, by kind.
+   */
+  | { kind: "outputs"; identity: string; outputs: OutputView[] }
   | { kind: "local"; identity: string; operationId: string }
   | { kind: "supplement"; identity: string };
 
@@ -174,7 +177,7 @@ function runPlan(
     run.output,
     run.additionalInputs,
     submissions,
-    mediaOutputs(run.outputs),
+    run.outputs.filter((output) => output.anchor != null),
     local,
     run.process.segments,
     denials,
@@ -186,8 +189,7 @@ function runPlan(
     : entries.reduce(
         (last, entry, index) =>
           entry.kind === "assistant" ||
-          entry.kind === "image" ||
-          entry.kind === "video" ||
+          entry.kind === "outputs" ||
           entry.kind === "group" ||
           entry.kind === "permission-denied" ||
           entry.kind === "permission-handled"
@@ -195,13 +197,13 @@ function runPlan(
             : last,
         0,
       );
-  const outputs = undisplayedOutputs(run.outputs, entries);
+  // An output with no place (older history, or an earlier one this Run
+  // updated) belongs to the end of the reply.
+  const unplaced = run.outputs.filter((output) => output.anchor == null);
   entries.splice(
     boundary,
     0,
-    ...(outputs.length > 0 || hasVisibleFileChanges(run.fileChanges)
-      ? [{ kind: "files" as const, identity: `${run.id}:files`, outputs }]
-      : []),
+    ...(unplaced.length > 0 ? [outputsEntry(run.id, unplaced)] : []),
     { kind: "supplement", identity: `${run.id}:supplement` },
   );
   return {
@@ -264,7 +266,7 @@ function completedReadingFlow(
     entries: [],
   };
   const before: (RunReadingEntry | ProcessFold)[] = [];
-  const deliveries: RunReadingEntry[] = [];
+  const deliveries: OutputView[] = [];
   const after: RunReadingEntry[] = [];
   const later: RunReadingEntry[] = [];
   // User messages never change order among themselves: only the ones after
@@ -284,21 +286,15 @@ function completedReadingFlow(
     (answer?.kind === "assistant" && Boolean(answer.parts.at(-1)?.content)) ||
     entries.some(
       (entry, index) =>
-        entry.kind === "image" ||
-        entry.kind === "video" ||
-        (entry.kind === "files" && entry.outputs.length > 0) ||
+        entry.kind === "outputs" ||
         (entry.kind === "group" && index < processEnd),
     );
 
   // The finished turn groups the work together without hiding user input or
-  // permission notices. Deliveries keep their preview identities as they move.
+  // permission notices. Its outputs gather below the answer.
   for (const [index, entry] of entries.entries()) {
-    if (
-      entry.kind === "image" ||
-      entry.kind === "video" ||
-      entry.kind === "files"
-    ) {
-      deliveries.push(entry);
+    if (entry.kind === "outputs") {
+      deliveries.push(...entry.outputs);
     } else if (
       index < processEnd &&
       index > lastKeptMessage &&
@@ -347,7 +343,41 @@ function completedReadingFlow(
       entry.kind === "local",
   );
   after.splice(firstMessage === -1 ? after.length : firstMessage, 0, ...later);
-  return [...before, ...deliveries, ...after];
+  const block = outputsByKind(deliveries);
+  return [
+    ...before,
+    ...(block.length > 0 ? [outputsEntry(runId, block)] : []),
+    ...after,
+  ];
+}
+
+const kindRank = { image: 0, video: 1, file: 2 } as const;
+
+/**
+ * A finished turn's outputs read images first, then videos, then files, each
+ * kind in the order of its places. One with no kind yet (older history) is
+ * told apart only once the Host described it, after the others.
+ */
+export function outputsByKind(outputs: readonly OutputView[]): OutputView[] {
+  const rank = (output: OutputView) =>
+    output.kind == null ? 3 : kindRank[output.kind];
+  return outputs
+    .map((output, index) => ({ output, index }))
+    .sort((a, b) => rank(a.output) - rank(b.output) || a.index - b.index)
+    .map(({ output }) => output);
+}
+
+/**
+ * Outputs shown together keep the identity of the first one, so a group
+ * that grows, or the outputs gathering below the answer, keep what they
+ * already show.
+ */
+function outputsEntry(runId: string, outputs: OutputView[]) {
+  return {
+    kind: "outputs" as const,
+    identity: `${runId}:outputs:${outputs[0]!.id}`,
+    outputs,
+  };
 }
 
 export type RunReadingPlan = ReturnType<typeof runPlan>;
@@ -601,39 +631,16 @@ export function deriveTaskReadingPlan(
 }
 
 /**
- * The outputs a reply shows where they happened: its images and videos with a
- * path left to show. An earlier output this Run only updated has no place in
- * it, and shows with the reply's other files.
+ * Order belongs to received facts; output slots remain canonical, including
+ * empty ones. `placed` are the Run's outputs with a place in its reply; each
+ * reads there, and adjacent ones of one kind read together.
  */
-export function mediaOutputs(outputs: readonly OutputView[]): OutputView[] {
-  return outputs.filter(
-    (output) =>
-      (output.kind === "image" || output.kind === "video") &&
-      !output.redacted &&
-      !(output.updated && output.anchor === null),
-  );
-}
-
-/** The outputs of a reply that its own reading flow does not already show. */
-export function undisplayedOutputs(
-  outputs: readonly OutputView[],
-  entries: readonly RunReadingEntry[],
-): OutputView[] {
-  const displayed = new Set(
-    entries.flatMap((entry) =>
-      entry.kind === "image" || entry.kind === "video" ? [entry.output.id] : [],
-    ),
-  );
-  return outputs.filter((output) => !displayed.has(output.id));
-}
-
-/** Order belongs to received facts; output slots remain canonical, including empty ones. */
 export function deriveRunReadingFlow(
   runId: string,
   output: RunOutput,
   inputs: readonly AdditionalInputView[],
   submissions: readonly WaitingInputView[] = [],
-  media: readonly OutputView[] = [],
+  placed: readonly OutputView[] = [],
   local: readonly LocalReadingInput[] = [],
   segments: readonly ProcessSegment[] = [],
   denials: readonly DeniedOperation[] = [],
@@ -790,19 +797,14 @@ export function deriveRunReadingFlow(
         input,
       },
     })),
-    ...media
+    ...placed
       .filter((output) => output.anchor != null)
       .map((output, index) => ({
         anchor: output.anchor?.afterOutputCount ?? parts.length,
         order: BigInt(output.anchor?.presentationOrder ?? 0),
         localSequence: 0,
         index: inputs.length + submissions.length + index,
-        entry: {
-          kind:
-            output.kind === "video" ? ("video" as const) : ("image" as const),
-          identity: `${runId}:${output.kind === "video" ? "video" : "image"}:${output.id}`,
-          output,
-        },
+        entry: outputsEntry(runId, [output]),
       })),
     ...local.map((input, index) => ({
       anchor: input.anchor.afterOutputCount,
@@ -823,19 +825,16 @@ export function deriveRunReadingFlow(
         ? 1
         : a.localSequence - b.localSequence || a.index - b.index,
   );
-  const pendingMedia: RunReadingEntry[] = [];
+  const pendingOutputs: RunReadingEntry[] = [];
   for (const message of messages) {
     prefixMax = Math.max(prefixMax, message.anchor);
-    if (
-      !segments.length &&
-      (message.entry.kind === "image" || message.entry.kind === "video")
-    ) {
-      pendingMedia.push(message.entry);
+    if (!segments.length && message.entry.kind === "outputs") {
+      pendingOutputs.push(message.entry);
       continue;
     }
     appendOutput(Math.min(parts.length, prefixMax));
-    entries.push(...pendingMedia, message.entry);
-    pendingMedia.length = 0;
+    entries.push(...pendingOutputs, message.entry);
+    pendingOutputs.length = 0;
   }
   appendOutput(parts.length);
   if (output.redacted || output.provisionalRedacted) {
@@ -848,31 +847,24 @@ export function deriveRunReadingFlow(
         redacted: true,
       });
   }
-  entries.push(...pendingMedia);
-  // Legacy images have no precise anchor: keep their historical Assistant block
-  // after this Run's output, before its trailing user messages.
-  const legacyImages = media.filter(
-    (output) => output.kind === "image" && output.anchor == null,
-  );
-  const legacyBoundary = entries.reduce(
-    (last, entry, index) =>
-      entry.kind === "assistant" ||
-      entry.kind === "image" ||
-      entry.kind === "video"
-        ? index + 1
-        : last,
-    0,
-  );
-  entries.splice(
-    legacyBoundary,
-    0,
-    ...legacyImages.map((output) => ({
-      kind: "image" as const,
-      identity: `${runId}:image:${output.id}`,
-      output,
-    })),
-  );
-  return entries;
+  entries.push(...pendingOutputs);
+  // Adjacent outputs of one kind read together; the group keeps the first
+  // one's identity as it grows.
+  const grouped: RunReadingEntry[] = [];
+  for (const entry of entries) {
+    const previous = grouped.at(-1);
+    if (
+      entry.kind === "outputs" &&
+      previous?.kind === "outputs" &&
+      previous.outputs[0]!.kind === entry.outputs[0]!.kind
+    )
+      grouped[grouped.length - 1] = {
+        ...previous,
+        outputs: [...previous.outputs, ...entry.outputs],
+      };
+    else grouped.push(entry);
+  }
+  return grouped;
 }
 
 /**
