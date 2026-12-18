@@ -148,6 +148,29 @@ pub fn build(b: *std.Build) void {
     }));
     component_test_step.dependOn(&component_state_tests.step);
     artifacts.tests.step.dependOn(&component_state_tests.step);
+    // Cross-task memory: the format on its own, and the store against the
+    // fs engine Application composes, from a test root (Product links no
+    // engine).
+    const memory_step = b.step("test-product-memory", "Run the memory format and store tests");
+    const memory_format_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-product-memory",
+        .root_module = existingImport(test_modules.app, "metawork_product_memory"),
+    }));
+    memory_step.dependOn(&memory_format_tests.step);
+    artifacts.tests.step.dependOn(&memory_format_tests.step);
+    const memory_store_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/memory_store_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    memory_store_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
+    memory_store_module.addImport("metawork_fs_engine", existingImport(test_modules.app, "metawork_fs_engine"));
+    const memory_store_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-memory-store", .root_module = memory_store_module }));
+    memory_step.dependOn(&memory_store_tests.step);
+    artifacts.tests.step.dependOn(&memory_store_tests.step);
+    // The Bridge replies Settings reads, and the data-directory protection.
+    memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-memory-bridge", .root_module = test_modules.bridge, .filters = &.{"memory replies"} })).step);
+    memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-memory", .root_module = test_modules.app, .filters = &.{"every Host store kept in the data directory"} })).step);
     // The Foundation fs family's own tests. Application composes its own
     // engine in wireAgentCore, without fault points.
     const metawork_fs_contract = b.createModule(.{
@@ -3643,6 +3666,18 @@ fn wireAgentCore(
     product_drafts.addImport("metawork_log_contract", metawork_log_contract);
     app.addImport("metawork_product_drafts", product_drafts);
     bridge.addImport("metawork_product_drafts", product_drafts);
+    // Product Control's memory store (docs/product-architecture.md, 记忆).
+    // Like the drafts store, it reaches the disk only through the Files
+    // port Application injects.
+    const product_memory = b.createModule(.{
+        .root_source_file = b.path("src/product/memory.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    product_memory.addImport("metawork_fs_contract", app_fs_contract);
+    product_memory.addImport("metawork_log_contract", metawork_log_contract);
+    product_control_runtime.addImport("metawork_product_memory", product_memory);
+    app.addImport("metawork_product_memory", product_memory);
     product_control.addImport("product_control_history_schema", product_control_history_schema);
     app.addImport("metawork_storage_sqlite", metawork_storage_sqlite);
     app.addImport("metawork_storage_sql", metawork_storage_sql);
