@@ -998,6 +998,10 @@ Renderer 一侧的写入节流、发送时序和 Bridge 命令见 [UI 设计规�
 
 记忆目录在 Agent 的数据目录保护清单里：模型不能用内置 Write、Edit 写，用 Read 读要人批准。
 
+**Task 使用记忆。** 每一轮在 `prepareRun` 里准备，和用户指令在同一处：Control（`memory_requests.zig`）按开关和 Task 的项目归属算出这一轮的记忆——关闭、读不出，或整段 `host:memory` 文本及其 SHA-256 键与项目范围（项目所在 Workspace 和项目键）。段由 Agent 工具合同的固定文字和存储给出的索引拼成：先全局再项目，每个范围新的在前、至多 8 KiB 的索引行，放不下的从最旧的起不列并写明数目；概要带控制字符的不列。键和 Session 已装的不同，Control 就让指令文件重新读一遍，好让 Task 把 profile 整个装上；相同则不调 setter，prompt cache 不丢。Task（`run_admission.applyInstructions`）只装段、给工具、记报告，不读记忆文件：段要变而 profile 装不上时，这一轮的准备失败，不带着旧记忆继续；Core 拒收带段的 profile 时 Agent 已改装不带段的，这一轮照常运行但不带记忆。定时任务自己触发的轮次一律不带记忆。只有带着记忆的 Run 拿到 `ManageMemory` capability，其他 Run 由 Agent 用 Run Constraints 去掉这个工具，其余工具不受影响。
+
+Run 的 `memory` 是运行期事实，不持久化：`off`、`applied`（全局与项目各列了几条、几条没列、这一轮是否重新装过）或 `unavailable`（`store` 读不出，`not_installed` 没装上），以及这一轮的项目范围。模型的调用经信箱到 Control 主线程，`memory_requests.perform` 按这一轮的项目范围调用存储：项目所在 Workspace 已不是同一个目录时，项目范围的调用被拒。写入的结果带着存储写下的内容（`update` 还带改前的内容），对话卡片只读这个结果。记忆在这一轮里被关掉时，之后的调用被拒。设置页列表对每个项目范围给出 `projectRemoved`：用户已没有键相同的项目入口。
+
 ## 5. `.skill` 交换 artifact
 
 `.skill` 是 MetaWork 对外可交换的 ZIP envelope。规范 archive root 必须直接包含精确大小写的 `SKILL.md` 及同一 Skill 的相对资源；本地目录和 ZIP-compatible 安装包导入只允许所选根本身或唯一的一层 wrapper directory 成为候选 Skill root。排除平台 metadata 后，整个候选只允许一个精确 `SKILL.md`；多个定义（包括嵌套示例）、多个候选根、更深 wrapper 或缺少 root 均失败。预览与提交共用根解析规则，提交仍重新检查源摘要，不把预览当作可绕过源变化检查的安装快照。
