@@ -4744,6 +4744,12 @@ function createProvider(
   queue,
   { initialDelayMs = 0, frameDelayMs = 0, titleInputs = ["Review"] } = {},
 ) {
+  // The automatic title request (#600): the first message, verbatim inside
+  // <task>, after the instruction to title it.
+  const automaticTitleSystem =
+    "You write short titles for tasks. You never answer or carry out a task.";
+  const automaticTitleRequest = (firstMessage) =>
+    `Write a title for the task below. Return only the title: plain text in the task's language, no quotes or Markdown, at most 32 Unicode characters.\n\n<task>\n${firstMessage}\n</task>`;
   let modelProbeCredential = "metawork-agentcore-vertical-fixture-key";
   let served = 0;
   let titleCompletions = 0;
@@ -4955,12 +4961,14 @@ function createProvider(
             request.headers.authorization !== undefined ||
             request.headers["anthropic-version"] !== "2023-06-01" ||
             payload.model !== "claude-sonnet-4-20250514" ||
-            typeof payload.system !== "string" ||
-            !payload.system.startsWith("Generate a concise title") ||
+            payload.system !== automaticTitleSystem ||
             !Array.isArray(payload.messages) ||
             payload.messages.length !== 1 ||
             payload.messages[0]?.role !== "user" ||
-            !titleInputs.includes(payload.messages[0]?.content)
+            !titleInputs.some(
+              (input) =>
+                payload.messages[0]?.content === automaticTitleRequest(input),
+            )
           )
             throw new Error(
               "automatic title Completion did not preserve its frozen Anthropic request",

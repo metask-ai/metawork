@@ -865,6 +865,35 @@ pub fn build(b: *std.Build) void {
         if (artifact != .development) @panic("Account evaluation requires the development credential owner; automation credentials remain isolated");
         artifacts.exe.root_module.root_source_file = b.path("tests/permission_review_account_main.zig");
     }
+    // Opt-in #600 title evaluation on the existing development login: the
+    // production title request and judgement, with a hidden window.
+    const title_eval_module = b.createModule(.{
+        .root_source_file = b.path("tests/title_eval.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    title_eval_module.addImport("metawork_agent", modules.agent);
+    title_eval_module.addImport("metawork_product_task", modules.product_task);
+    title_eval_module.addImport("product_task_policy", modules.product_task_policy);
+    title_eval_module.addImport("product_task_state", modules.product_task_state);
+    title_eval_module.addImport("product_task_execution_binding", modules.product_task_execution_binding);
+    title_eval_module.addImport("metawork_product_models_contract", modules.models_contract);
+    title_eval_module.addImport("product_agent_protocol_adapter", modules.product_agent_protocol_adapter);
+    modules.app.addImport("title_evaluation", title_eval_module);
+    b.step("test-title-eval", "Verify the opt-in title evaluation's production request, judgement and observations")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = title_eval_module })).step);
+    const title_account_eval = b.option(bool, "title-account-eval", "Build the opt-in Account-owned live automatic-title evaluation instead of the desktop entry") orelse false;
+    if (title_account_eval) {
+        if (artifact != .development) @panic("Title evaluation requires the development credential owner");
+        if (account_review_eval) @panic("Build one evaluation entry at a time");
+        artifacts.exe.root_module.root_source_file = b.path("tests/title_account_main.zig");
+        // Created hidden: the evaluation shows no window at all.
+        const manifest = b.addWriteFiles().add("app.zon", withHiddenMainWindow(b, withoutUpdates(b, @embedFile("app.zon"))));
+        existingImport(artifacts.exe.root_module, "runner").addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+        b.step("title-account-eval", "Install only the title evaluation executable")
+            .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
+    }
     const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = b.createModule(review_eval_options) });
     const review_eval_failure_check = b.addSystemCommand(&.{ b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for evaluation regression"), b.pathFromRoot("tests/permission_review_eval_failfast.mjs") });
     var failfast_options = review_eval_options;
@@ -1941,6 +1970,16 @@ fn withoutUpdates(b: *std.Build, manifest: []const u8) []const u8 {
         @panic("app.zon .updates has no closing line");
     const line_end = std.mem.indexOfScalarPos(u8, manifest, close + 1, '\n') orelse manifest.len - 1;
     return b.fmt("{s}{s}", .{ manifest[0 .. start + 1], manifest[line_end + 1 ..] });
+}
+
+/// app.zon with the main window created hidden, for an evaluation entry
+/// that must never show one.
+fn withHiddenMainWindow(b: *std.Build, manifest: []const u8) []const u8 {
+    const anchor = "\n            .close_policy = \"hide\",";
+    const at = std.mem.indexOf(u8, manifest, anchor) orelse @panic("app.zon main window lacks its close_policy line");
+    if (std.mem.indexOfPos(u8, manifest, at + 1, anchor) != null) @panic("app.zon repeats the main window close_policy line");
+    const end = at + anchor.len;
+    return b.fmt("{s}\n            .initially_hidden = true,{s}", .{ manifest[0..end], manifest[end..] });
 }
 
 /// 32 bytes in standard base64: the shape of an Ed25519 public key.
