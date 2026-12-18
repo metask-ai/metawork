@@ -66,7 +66,13 @@ function OutputName({ name, detail }: { name: string; detail?: string }) {
 }
 
 // Only reachable files can open a tab. A confirmed file with no renderable
-// content still has a file identity and actions in the panel.
+// content still has a file identity and actions in the panel. An image or a
+// video is what its record says at once; only a file, and an output of older
+// history with no kind, wait for the Host.
+function describedRow(output: Output): boolean {
+  return !output.redacted && (output.kind == null || output.kind === "file");
+}
+
 function useOutputDescriptions(
   root: RefObject<HTMLUListElement | null>,
   taskId: string,
@@ -81,7 +87,7 @@ function useOutputDescriptions(
   const identity = JSON.stringify([
     taskId,
     outputs
-      .filter((output) => !output.redacted)
+      .filter(describedRow)
       .map((output) => [
         output.runId,
         output.id,
@@ -172,14 +178,11 @@ export function RunOutputs({
     return <p className="task-panel-empty">{t("outputs.empty")}</p>;
 
   // Search only visible paths. Never infer a type or a match from a hidden path.
-  // An image or a video is what the Host says it is.
+  // An output is the kind its record says; only older history asks the Host.
   const available = new Set<OutputCategory>();
   const kinds = outputs.map((output) => {
     if (output.redacted) return null;
-    const kind =
-      output.kind === "image" || output.kind === "video"
-        ? output.kind
-        : descriptions.get(output.id)?.kind;
+    const kind = output.kind ?? descriptions.get(output.id)?.kind;
     const category =
       kind === "image" || kind === "video"
         ? kind
@@ -236,11 +239,10 @@ export function RunOutputs({
         <ul ref={root} className="run-outputs-list" hidden={!count}>
           {outputs.map((output, index) => {
             const description = descriptions.get(output.id);
-            // An image or a video is what the Host says it is, at once.
-            const kind =
-              output.kind === "image" || output.kind === "video"
-                ? output.kind
-                : description?.kind;
+            const kind = output.kind ?? description?.kind;
+            // A file opens a tab once the Host found it; an image or a video
+            // shows its own state in place.
+            const reachable = kind !== "file" || description !== undefined;
             const media =
               !disabled &&
               !output.redacted &&
@@ -254,7 +256,7 @@ export function RunOutputs({
             };
             // An MP4 is playable under its output identity, never by path alone.
             const open =
-              kind && onPreview
+              kind && reachable && onPreview
                 ? (opener: HTMLButtonElement) =>
                     kind === "video"
                       ? onPreview(taskId, output.displayPath, opener, target)
@@ -295,6 +297,8 @@ export function RunOutputs({
                         <ReplyImage
                           target={target}
                           displayPath={output.displayPath}
+                          // Only a description of older history knows its
+                          // size in advance.
                           size={
                             description?.kind === "image"
                               ? description

@@ -574,6 +574,56 @@ test("every output is in the one list in Host order, an image or a video under t
   assert.deepEqual(outputNames(), ["sky.webp"]);
 });
 
+test("a row is the kind its record says, and only a file or older history asks the Host", async () => {
+  const asked = [];
+  const make = (id, kind, displayPath) => ({
+    ...output,
+    id: id.repeat(16),
+    kind,
+    displayPath,
+  });
+  render(
+    view({
+      outputs: [
+        make("0a", "image", "pictures/sky.png"),
+        make("0b", "video", "clips/wave.mp4"),
+        // What it holds now is a picture; it was shown as a file.
+        make("0c", "file", "notes/plan.txt"),
+        // Older history has no kind: the Host says what it holds.
+        make("0d", null, "pictures/old.png"),
+      ],
+      describe: async (target) => {
+        asked.push(target.outputId);
+        return {
+          state: "ready",
+          file: { kind: "image", sizeBytes: "42", width: 4, height: 3 },
+        };
+      },
+      loadPreview: async () => ({
+        state: "missing",
+        content: "",
+        truncated: false,
+        redacted: false,
+      }),
+      onPreview: () => {},
+    }),
+  );
+  await waitFor(() => assert.equal(asked.length, 2));
+  assert.deepEqual(asked, ["0c".repeat(16), "0d".repeat(16)]);
+  const rows = () => [...document.querySelectorAll(".run-output")];
+  await waitFor(() =>
+    assert.deepEqual(
+      rows().map((item) => item.dataset.kind),
+      ["image", "video", "file", "image"],
+    ),
+  );
+  // One kind of row: a picture or a cover beside an image or a video only.
+  assert.deepEqual(
+    rows().map((item) => item.querySelector(".run-output-media") !== null),
+    [true, true, false, true],
+  );
+});
+
 test("search and category filters combine without repeating Host descriptions or changing file actions", async () => {
   const outputs = deliveries("Report.csv", "Notes.md", "Report.pdf");
   const previews = [],
@@ -619,11 +669,17 @@ test("search and category filters combine without repeating Host descriptions or
 });
 
 test("the output list keeps documents, images and videos in delivery order and releases media on disconnect", async (ctx) => {
+  // Older history has no kinds: the Host says what each file holds.
   const outputs = [
-    { ...output, id: "11".repeat(16), displayPath: "results/report.mp4" },
-    { ...output, id: "22".repeat(16), displayPath: "results/visual.dat" },
-    { ...output, id: "33".repeat(16), displayPath: "results/clip.bin" },
-  ];
+    "results/report.mp4",
+    "results/visual.dat",
+    "results/clip.bin",
+  ].map((displayPath, index) => ({
+    ...output,
+    id: String(11 * (index + 1)).repeat(16),
+    displayPath,
+    kind: null,
+  }));
   const loads = [],
     released = [],
     previews = [];
