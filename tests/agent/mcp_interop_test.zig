@@ -5515,7 +5515,7 @@ const TaskSwitchVault = struct {
 };
 
 fn configureTaskSwitchProvider(control: *product_control.Runtime, endpoint: []const u8, name: []const u8, protocol: models_contract.Protocol) !product_control.NewTaskModelSelectionInput {
-    const model = if (std.mem.eql(u8, name, "install-model") or std.mem.eql(u8, name, "membership-model")) name else if (std.mem.eql(u8, name, "source-model")) "gpt-4o" else "gpt-4o-mini";
+    const model = if (std.mem.eql(u8, name, "install-model") or std.mem.eql(u8, name, "membership-model") or std.mem.eql(u8, name, "memory-model")) name else if (std.mem.eql(u8, name, "source-model")) "gpt-4o" else "gpt-4o-mini";
     const root = endpoint[0 .. endpoint.len - "/v1/messages".len];
     const address = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}", .{ root, switch (protocol) {
         .anthropic_messages => "/v1/messages",
@@ -7516,4 +7516,322 @@ test "automatic installation empty discovery can retry and grant its first tools
 
 test "automatic installation retains a request during real catalog refresh and resumes on completion wake" {
     try expectAutomaticInstallation(.catalog_refresh);
+}
+
+/// The memory cases' Runs, across the execution link over canonical Core:
+/// each Run makes the ManageMemory calls the request file lists, and the
+/// fixture Provider traces what every request offered and carried.
+const MemoryLink = struct {
+    tmp: *std.testing.TmpDir,
+    control: *product_control.Runtime,
+    wakes: *@import("lifecycle_fixture").ControlWakes,
+
+    const Request = struct {
+        user: []const u8,
+        tools: []const []const u8,
+        memory: ?[]const u8,
+
+        fn offers(self: Request, name: []const u8) bool {
+            for (self.tools) |tool| if (std.mem.eql(u8, tool, name)) return true;
+            return false;
+        }
+
+        fn carries(self: Request, needle: []const u8) bool {
+            const memory = self.memory orelse return false;
+            return std.mem.indexOf(u8, memory, needle) != null;
+        }
+    };
+
+    const Result = struct { isError: bool, content: []const u8 };
+
+    /// The Runs that follow make no calls.
+    fn none(self: MemoryLink) !void {
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = "[]" });
+    }
+
+    fn calls(self: MemoryLink, input: anytype) !void {
+        const a = std.testing.allocator;
+        const sequence = try std.json.Stringify.valueAlloc(a, input, .{ .emit_null_optional_fields = false });
+        defer a.free(sequence);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = sequence });
+    }
+
+    /// Runs one message to its end; ManageMemory never asks anyone.
+    fn run(self: MemoryLink, task_id: u64, text: []const u8) !u64 {
+        var start = self.wakes.begin();
+        const run_id = while (true) : (try start.next()) {
+            try self.control.drainAgentEvents();
+            break self.control.runTask(task_id, .{ .text = text }) catch |err| switch (err) {
+                error.CatalogLoading => continue,
+                else => return err,
+            };
+        };
+        const task = self.control.testTask(task_id).?;
+        var wait = self.wakes.begin();
+        while (true) : (try wait.next()) {
+            try self.control.drainAgentEvents();
+            self.control.syncLifecycle();
+            try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
+                const record = product_task.testing.state_module.findRun(task.durable.runs, run_id) orelse return error.TestUnexpectedResult;
+                const terminal = product_task.testing.state_module.productTerminalFacts(record) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(.completed, terminal.outcome);
+                return run_id;
+            }
+        }
+    }
+
+    /// The first request of the Run whose message was `text`.
+    fn request(self: MemoryLink, arena: std.mem.Allocator, text: []const u8) !Request {
+        const lines = try self.tmp.dir.readFileAlloc(std.testing.io, "manage.jsonl", arena, .limited(16 * 1024 * 1024));
+        var iterator = std.mem.splitScalar(u8, lines, '\n');
+        while (iterator.next()) |line| {
+            if (std.mem.indexOf(u8, line, "\"memory-request\"") == null) continue;
+            const parsed = try std.json.parseFromSliceLeaky(Request, arena, line, .{ .ignore_unknown_fields = true });
+            if (std.mem.indexOf(u8, parsed.user, text) != null) return parsed;
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    /// Every result the fixture model read, oldest first.
+    fn results(self: MemoryLink, arena: std.mem.Allocator) ![]const Result {
+        const lines = try self.tmp.dir.readFileAlloc(std.testing.io, "manage.jsonl", arena, .limited(16 * 1024 * 1024));
+        var out: std.ArrayList(Result) = .empty;
+        var iterator = std.mem.splitScalar(u8, lines, '\n');
+        while (iterator.next()) |line| {
+            if (std.mem.indexOf(u8, line, "\"manage-result\"") == null) continue;
+            try out.append(arena, try std.json.parseFromSliceLeaky(Result, arena, line, .{ .ignore_unknown_fields = true }));
+        }
+        return out.items;
+    }
+
+    /// Closes the idle Session and restores the Task from its checkpoint.
+    fn restore(self: MemoryLink, task_id: u64) !void {
+        const task = self.control.testTask(task_id).?;
+        try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(self.control, task_id));
+        var detached = self.wakes.begin();
+        while (true) : (try detached.next()) {
+            try self.control.drainAgentEvents();
+            self.control.syncLifecycle();
+            if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+        }
+        _ = try self.control.restoreTaskConversation(task_id, task.durable.binding_epoch);
+        var restored = self.wakes.begin();
+        while (true) : (try restored.next()) {
+            try self.control.drainAgentEvents();
+            self.control.syncLifecycle();
+            if (task.runtime.attached() != null and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+        }
+    }
+};
+
+test "ManageMemory across the execution link keeps scopes apart, follows the switch, deletions and restore, and leaves the other tools" {
+    const fixture_support = @import("lifecycle_fixture");
+    const memory = product_control.memory;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(home);
+    for ([_][]const u8{ "reports", "budget", "automatic", "data" }) |name| try tmp.dir.createDirPath(std.testing.io, name);
+    // A user Skill: the Skill tool is offered, and must stay when memory is off.
+    try tmp.dir.createDirPath(std.testing.io, ".agents/skills/fixture");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/fixture/SKILL.md", .data = "---\nname: fixture\ndescription: Memory constraint fixture\n---\nNo additional actions.\n" });
+    const reports_root = try tmp.dir.realPathFileAlloc(std.testing.io, "reports", a);
+    defer a.free(reports_root);
+    const budget_root = try tmp.dir.realPathFileAlloc(std.testing.io, "budget", a);
+    defer a.free(budget_root);
+    const automatic_path = try tmp.dir.realPathFileAlloc(std.testing.io, "automatic", a);
+    defer a.free(automatic_path);
+    const trace = try std.fmt.allocPrint(a, "{s}/manage.jsonl", .{home});
+    defer a.free(trace);
+    const request_file = try std.fmt.allocPrint(a, "{s}/install-request.json", .{home});
+    defer a.free(request_file);
+    const empty_catalog_file = try std.fmt.allocPrint(a, "{s}/catalog.empty", .{home});
+    defer a.free(empty_catalog_file);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = "[]" });
+    var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", "", 0, "", "", plain_http_path_key, request_file, empty_catalog_file);
+    defer fixture.deinit();
+
+    var wakes: fixture_support.ControlWakes = .{};
+    var execution: @import("app_execution_client").Owner = undefined;
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core" };
+    try execution.init(std.testing.io, a, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &child },
+        .wake = .{ .context = &wakes, .notify_fn = fixture_support.ControlWakes.eventReady },
+    });
+    defer execution.deinit();
+    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer checkpoints.deinit();
+    var history = try product_task.history.FileStore.init(std.testing.io, home);
+    defer history.deinit();
+    var typed_history: TaskSwitchHistory = .{ .file_store = &history };
+    defer typed_history.deinit();
+    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
+    defer enablement.deinit();
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, a, automatic_path);
+    defer automatic_root.deinit();
+    var control = try product_control.Runtime.init(a, std.testing.io, execution.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 4 }, .{
+        .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
+        .task_persistence = typed_history.capability(),
+        .checkpoint_store = .{ .file_store = &checkpoints },
+        .skill_enablement = .{ .file_store = &enablement },
+        .change_notifier = .{ .context = &wakes, .wake = fixture_support.ControlWakes.changed },
+    });
+    defer {
+        control.shutdownExecutor();
+        control.syncLifecycle();
+        control.deinit();
+    }
+    var engine: @import("metawork_fs_engine").Engine = undefined;
+    engine.init(std.testing.io);
+    defer engine.deinit();
+    {
+        const data = try tmp.dir.openDir(std.testing.io, "data", .{});
+        defer data.close(std.testing.io);
+        control.openMemory(engine.files(0), data);
+    }
+    var model_vault: TaskSwitchVault = .{};
+    defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
+    try control.startCustomProviders(home, model_vault.port());
+    defer control.stopCustomProviders();
+    // The selection borrows the Models view, which later changes.
+    var model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "memory-model", .anthropic_messages);
+    const source_id = try a.dupe(u8, model.target.source_id);
+    defer a.free(source_id);
+    model.target.source_id = source_id;
+
+    const reports = try control.openWorkspace(.{ .workspace_root = reports_root, .trust = .explicitly_trusted });
+    const budget = try control.openWorkspace(.{ .workspace_root = budget_root, .trust = .explicitly_trusted });
+    // The composer offers one project's catalog at a time: each Task is
+    // created right after its own.
+    const reports_catalog = try waitTaskSwitchCatalog(&control, reports, 1);
+    const link: MemoryLink = .{ .tmp = &tmp, .control = &control, .wakes = &wakes };
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A, in project "reports", saves one global and one project note.
+    const task_a = try control.createTaskForWorkspace(.{ .manual = .{ .workspace_id = reports, .expected_epoch = try control.workspaceEpoch(reports), .ensure_project_entry = true } }, null, model, reports_catalog.revision, reports_catalog.selection_revision, .{ .interactive = .manual });
+    try link.calls(.{
+        .{ .tool = "ManageMemory", .input = .{ .action = "save", .scope = "global", .id = "table-format", .type = "user", .description = "Tables as xlsx files", .text = "Send tables as .xlsx, not CSV." } },
+        .{ .tool = "ManageMemory", .input = .{ .action = "save", .scope = "project", .id = "fiscal-year", .type = "project", .description = "The fiscal year starts in April", .text = "Reports count the year from April 1." } },
+    });
+    const a_first = try link.run(task_a, "A saves two notes.");
+    {
+        const first = try link.request(arena, "A saves two notes.");
+        try std.testing.expect(first.offers("ManageMemory"));
+        try std.testing.expect(first.offers("Skill"));
+        try std.testing.expect(first.carries("## Global notes\n" ++ "(none yet)"));
+        const results = try link.results(arena);
+        try std.testing.expectEqual(@as(usize, 2), results.len);
+        for (results) |result| try std.testing.expect(!result.isError);
+        try std.testing.expect(std.mem.indexOf(u8, results[0].content, "\"saved\":\"table-format\",\"scope\":\"global\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, results[1].content, "\"saved\":\"fiscal-year\",\"scope\":\"project\",\"project\":\"reports\"") != null);
+        // The Task's own card reads the store's result, not the call.
+        const view = try a.alloc(u8, 8 * 1024 * 1024);
+        defer a.free(view);
+        const page = (try control.writeProcessPage(view, task_a, a_first, 0, null)).json;
+        try std.testing.expect(std.mem.indexOf(u8, page, "\"presentation\":{\"kind\":\"memory\",\"action\":\"save\",\"result\":\"{\\\"saved\\\":\\\"table-format\\\"") != null);
+        const record = product_task.testing.state_module.findRun(control.testTask(task_a).?.durable.runs, a_first).?;
+        try std.testing.expect(record.memory.? == .applied);
+    }
+    try link.none();
+
+    // B, an Automatic Task filed under the same project, has both notes in
+    // its first request.
+    const task_b = try control.createTaskForWorkspace(.automatic, reports, model, null, null, .{ .interactive = .manual });
+    _ = try link.run(task_b, "B starts in reports.");
+    {
+        const first = try link.request(arena, "B starts in reports.");
+        try std.testing.expect(first.carries("- table-format (user): Tables as xlsx files"));
+        try std.testing.expect(first.carries("- fiscal-year (project): The fiscal year starts in April"));
+    }
+
+    // C, in project "budget", has only the global note.
+    const budget_catalog = try waitTaskSwitchCatalog(&control, budget, 1);
+    const task_c = try control.createTaskForWorkspace(.{ .manual = .{ .workspace_id = budget, .expected_epoch = try control.workspaceEpoch(budget), .ensure_project_entry = true } }, null, model, budget_catalog.revision, budget_catalog.selection_revision, .{ .interactive = .manual });
+    _ = try link.run(task_c, "C starts in budget.");
+    const c_tools = blk: {
+        const first = try link.request(arena, "C starts in budget.");
+        try std.testing.expect(first.carries("- table-format (user): Tables as xlsx files"));
+        try std.testing.expect(!first.carries("fiscal-year"));
+        try std.testing.expect(first.carries("## Project notes: budget\n(none yet)"));
+        break :blk first.tools;
+    };
+
+    // B moves to "budget": the next Run no longer carries "reports".
+    try control.setTaskProject(task_b, budget);
+    _ = try link.run(task_b, "B moved to budget.");
+    {
+        const moved = try link.request(arena, "B moved to budget.");
+        try std.testing.expect(moved.carries("- table-format (user): Tables as xlsx files"));
+        try std.testing.expect(!moved.carries("fiscal-year"));
+        try std.testing.expect(moved.carries("## Project notes: budget"));
+    }
+
+    // Memory off: no section and no ManageMemory, and nothing else goes;
+    // a call made anyway is refused. Back on, both return.
+    try std.testing.expectEqual(memory.store.SettingsOutcome.saved, try control.setMemoryEnabled(false));
+    try link.calls(.{.{ .tool = "ManageMemory", .input = .{ .action = "list", .scope = "global" } }});
+    const before_off = (try link.results(arena)).len;
+    const c_off = try link.run(task_c, "C with memory off.");
+    {
+        const off = try link.request(arena, "C with memory off.");
+        try std.testing.expect(off.memory == null);
+        try std.testing.expect(!off.offers("ManageMemory"));
+        try std.testing.expect(off.offers("Skill"));
+        var expected: usize = 0;
+        for (c_tools) |name| {
+            if (std.mem.eql(u8, name, "ManageMemory")) continue;
+            try std.testing.expect(off.offers(name));
+            expected += 1;
+        }
+        try std.testing.expectEqual(expected, off.tools.len);
+        const results = try link.results(arena);
+        try std.testing.expectEqual(before_off + 1, results.len);
+        try std.testing.expect(results[results.len - 1].isError);
+        const record = product_task.testing.state_module.findRun(control.testTask(task_c).?.durable.runs, c_off).?;
+        try std.testing.expect(record.memory.? == .off);
+    }
+    try link.none();
+    try std.testing.expectEqual(memory.store.SettingsOutcome.saved, try control.setMemoryEnabled(true));
+    _ = try link.run(task_c, "C with memory on again.");
+    {
+        const on = try link.request(arena, "C with memory on again.");
+        try std.testing.expect(on.offers("ManageMemory"));
+        try std.testing.expect(on.carries("- table-format (user): Tables as xlsx files"));
+    }
+
+    // A project note deleted in Settings does not come back when A's
+    // Session is restored from its checkpoint.
+    const reports_scope: memory.Scope = .{ .project = memory.format.ProjectKey.of(reports_root) };
+    const fiscal = switch (try control.viewMemory(arena, reports_scope, "fiscal-year.md")) {
+        .ready => |ready| ready.version,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect((try control.deleteMemory(reports_scope, "fiscal-year.md", fiscal)) == .deleted);
+    try link.restore(task_a);
+    _ = try link.run(task_a, "A after restore.");
+    {
+        const restored = try link.request(arena, "A after restore.");
+        try std.testing.expect(!restored.carries("fiscal-year"));
+        try std.testing.expect(restored.carries("## Project notes: reports\n(none yet)"));
+    }
+
+    // The global note deleted: C's Session, still open, no longer carries it.
+    const table = switch (try control.viewMemory(arena, .global, "table-format.md")) {
+        .ready => |ready| ready.version,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect((try control.deleteMemory(.global, "table-format.md", table)) == .deleted);
+    _ = try link.run(task_c, "C continues.");
+    {
+        const continued = try link.request(arena, "C continues.");
+        try std.testing.expect(!continued.carries("table-format"));
+        try std.testing.expect(continued.carries("## Global notes\n(none yet)"));
+    }
 }

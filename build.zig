@@ -1979,6 +1979,8 @@ fn addMcpInteropTests(
     mcp_coordinator.addImport("lifecycle_fixture", existingImport(cases, "lifecycle_fixture"));
     cases.addImport("mcp_management_coordinator", mcp_coordinator);
     cases.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
+    // The memory cases open the store over the engine Application composes.
+    cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
     b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls").dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
     cases.addOptions("mcp_interop_options", fixture_options);
     const interop_filter = b.option([]const u8, "interop-filter", "MCP interop test name filter");
