@@ -148,6 +148,29 @@ pub fn build(b: *std.Build) void {
     }));
     component_test_step.dependOn(&component_state_tests.step);
     artifacts.tests.step.dependOn(&component_state_tests.step);
+    // Cross-task memory: the format on its own, and the store against the
+    // fs engine Application composes, from a test root (Product links no
+    // engine).
+    const memory_step = b.step("test-product-memory", "Run the memory format and store tests");
+    const memory_format_tests = b.addRunArtifact(b.addTest(.{
+        .name = "metawork-product-memory",
+        .root_module = existingImport(test_modules.app, "metawork_product_memory"),
+    }));
+    memory_step.dependOn(&memory_format_tests.step);
+    artifacts.tests.step.dependOn(&memory_format_tests.step);
+    const memory_store_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/memory_store_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    memory_store_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
+    memory_store_module.addImport("metawork_fs_engine", existingImport(test_modules.app, "metawork_fs_engine"));
+    const memory_store_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-memory-store", .root_module = memory_store_module }));
+    memory_step.dependOn(&memory_store_tests.step);
+    artifacts.tests.step.dependOn(&memory_store_tests.step);
+    // The Bridge replies Settings reads, and the data-directory protection.
+    memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-memory-bridge", .root_module = test_modules.bridge, .filters = &.{"memory replies"} })).step);
+    memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-memory", .root_module = test_modules.app, .filters = &.{"every Host store kept in the data directory"} })).step);
     // The Foundation fs family's own tests. Application composes its own
     // engine in wireAgentCore, without fault points.
     const metawork_fs_contract = b.createModule(.{
@@ -364,6 +387,13 @@ pub fn build(b: *std.Build) void {
     });
     const scheduled_tasks_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-scheduled-tasks-tool", .root_module = scheduled_tasks_unit }));
     b.step("test-scheduled-tasks-tool", "Run ManageScheduledTasks model-facing contract tests").dependOn(&scheduled_tasks_tests.step);
+    const manage_memory_unit = b.createModule(.{
+        .root_source_file = b.path("src/agent/manage_memory.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const manage_memory_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-manage-memory-tool", .root_module = manage_memory_unit }));
+    memory_step.dependOn(&manage_memory_tests.step);
     const read_office_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/read_office.zig"),
         .target = test_modules.agent.resolved_target,
@@ -397,8 +427,9 @@ pub fn build(b: *std.Build) void {
         .root_module = test_modules.app,
         .filters = &.{"SDK consumption"},
     });
-    b.step("test-sdk-consumption", "Run Application Native SDK effect bindings")
-        .dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
+    const sdk_consumption_step = b.step("test-sdk-consumption", "Run Application Native SDK effect bindings");
+    sdk_consumption_step.dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
+    sdk_consumption_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-credential-failure", .root_module = test_modules.app_credential_failure })).step);
     const dialog_step = b.step("test-native-dialogs", "Run asynchronous dialog ports, continuations and cancellation");
     dialog_step.dependOn(&b.addRunArtifact(sdk_consumption_tests).step);
     dialog_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-dialog-mcp", .root_module = test_modules.app, .filters = &.{ "MCP asynchronous", "MCP Application" } })).step);
@@ -525,6 +556,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-app-execution-mode", .root_module = test_modules.app_execution_mode },
         .{ .name = "metawork-app-execution-host", .root_module = test_modules.app_execution_host },
         .{ .name = "metawork-app-process-spawn", .root_module = test_modules.app_process_spawn },
+        .{ .name = "metawork-app-credential-failure", .root_module = test_modules.app_credential_failure },
         .{ .name = "metawork-agent-present-files", .root_module = test_modules.agent_present_files },
         .{ .name = "metawork-product-attachment", .root_module = test_modules.product_attachment },
         .{ .name = "metawork-product-control", .root_module = test_modules.product_control_runtime },
@@ -593,6 +625,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-instructions", "Run the user instruction file reading and editing tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.agent_link)
             b.step("test-agent-link", "Run the execution link frame, registry and channel tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.agent_session)
+            b.step("test-agent-session", "Run the Agent Session unit tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_skill_runtime or spec.root_module == test_modules.product_skill_view)
             skill_runtime_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_skill_policy)
@@ -893,6 +927,35 @@ pub fn build(b: *std.Build) void {
         const manifest = b.addWriteFiles().add("app.zon", withHiddenMainWindow(b, withoutUpdates(b, @embedFile("app.zon"))));
         existingImport(artifacts.exe.root_module, "runner").addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
         b.step("title-account-eval", "Install only the title evaluation executable")
+            .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
+    }
+    // Opt-in memory evaluation (docs/plans/memory-v1.md §10.2) on the
+    // existing development login: real Tasks on catalog models, with memory
+    // and work folders made for each run, and a hidden window.
+    const memory_eval_module = b.createModule(.{
+        .root_source_file = b.path("tests/memory_eval.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+    });
+    modules.app.addImport("memory_evaluation", memory_eval_module);
+    const memory_eval_control = createMemoryEvaluationControl(b, modules.product_control, memory_eval_module);
+    modules.app.addImport("memory_evaluation_control", memory_eval_control);
+    const memory_eval_tests = b.addRunArtifact(b.addTest(.{ .root_module = memory_eval_module }));
+    const memory_eval_control_tests = b.addRunArtifact(b.addTest(.{ .root_module = memory_eval_control }));
+    const memory_eval_step = b.step("test-memory-eval", "Verify the opt-in memory evaluation's plan, limits, judgement and lines");
+    memory_eval_step.dependOn(&memory_eval_tests.step);
+    memory_eval_step.dependOn(&memory_eval_control_tests.step);
+    artifacts.tests.step.dependOn(&memory_eval_tests.step);
+    artifacts.tests.step.dependOn(&memory_eval_control_tests.step);
+    const memory_account_eval = b.option(bool, "memory-account-eval", "Build the opt-in Account-owned live memory evaluation instead of the desktop entry") orelse false;
+    if (memory_account_eval) {
+        if (artifact != .development) @panic("Memory evaluation requires the development credential owner");
+        if (account_review_eval or title_account_eval) @panic("Build one evaluation entry at a time");
+        artifacts.exe.root_module.root_source_file = b.path("tests/memory_account_main.zig");
+        // Created hidden: the evaluation shows no window at all.
+        const manifest = b.addWriteFiles().add("app.zon", withHiddenMainWindow(b, withoutUpdates(b, @embedFile("app.zon"))));
+        existingImport(artifacts.exe.root_module, "runner").addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+        b.step("memory-account-eval", "Install only the memory evaluation executable")
             .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
     }
     const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = b.createModule(review_eval_options) });
@@ -1365,6 +1428,9 @@ fn addLifecycleTests(
             .link_libc = link_libc,
         });
         cases.addImport("lifecycle_fixture", fixture);
+        // Control's memory cases open the store over the engine Application
+        // composes.
+        cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
         cases.addOptions("review_audit_fixture", review_audit_fixture);
         const artifact = b.addTest(.{
             .root_module = cases,
@@ -1437,6 +1503,7 @@ const WiredModules = struct {
     agent_link: *std.Build.Module,
     app_execution_host: *std.Build.Module,
     app_process_spawn: *std.Build.Module,
+    app_credential_failure: *std.Build.Module,
     app_execution_mode: *std.Build.Module,
     app_execution_server: *std.Build.Module,
     app_execution_client: *std.Build.Module,
@@ -1937,6 +2004,11 @@ fn addMcpInteropTests(
     cases.addImport("metawork_product_skill", modules.product_skill);
     cases.addImport("product_models_ports", modules.models_ports);
     cases.addImport("app_execution_client", modules.app_execution_client);
+    // The memory evaluation's hold on Product Control, driven over the
+    // fixture model as the evaluation entry drives it over a real one.
+    const memory_evaluation = b.createModule(.{ .root_source_file = b.path("tests/memory_eval.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
+    cases.addImport("memory_evaluation", memory_evaluation);
+    cases.addImport("memory_evaluation_control", createMemoryEvaluationControl(b, modules.product_control, memory_evaluation));
     // Exercise the production coordinator against the canonical Runtime and
     // real fixture transports, sharing the Application's dependency identities.
     const mcp_coordinator = b.createModule(.{ .root_source_file = b.path("src/app/mcp_management_coordinator.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
@@ -1944,6 +2016,8 @@ fn addMcpInteropTests(
     mcp_coordinator.addImport("lifecycle_fixture", existingImport(cases, "lifecycle_fixture"));
     cases.addImport("mcp_management_coordinator", mcp_coordinator);
     cases.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
+    // The memory cases open the store over the engine Application composes.
+    cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
     b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls").dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
     cases.addOptions("mcp_interop_options", fixture_options);
     const interop_filter = b.option([]const u8, "interop-filter", "MCP interop test name filter");
@@ -1973,6 +2047,20 @@ fn withoutUpdates(b: *std.Build, manifest: []const u8) []const u8 {
         @panic("app.zon .updates has no closing line");
     const line_end = std.mem.indexOfScalarPos(u8, manifest, close + 1, '\n') orelse manifest.len - 1;
     return b.fmt("{s}{s}", .{ manifest[0 .. start + 1], manifest[line_end + 1 ..] });
+}
+
+/// The memory evaluation's hold on Product Control, shared by the
+/// evaluation entry and the cross-process test that drives it over a
+/// fixture model.
+fn createMemoryEvaluationControl(b: *std.Build, product_control: *std.Build.Module, evaluation: *std.Build.Module) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/app/memory_eval_control.zig"),
+        .target = product_control.resolved_target,
+        .optimize = product_control.optimize,
+    });
+    module.addImport("metawork_product_control", product_control);
+    module.addImport("memory_evaluation", evaluation);
+    return module;
 }
 
 /// app.zon with the main window created hidden, for an evaluation entry
@@ -2319,6 +2407,13 @@ fn wireAgentCore(
     // that starts a process: two instances would be two locks.
     const app_process_spawn = b.createModule(.{
         .root_source_file = b.path("src/app/process_spawn.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    // Reads why a Native SDK credential call failed. One instance, imported
+    // by every Application binding that calls the credential store.
+    const app_credential_failure = b.createModule(.{
+        .root_source_file = b.path("src/app/credential_failure.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
@@ -3545,6 +3640,7 @@ fn wireAgentCore(
     mcp_platform.addImport("metawork_select_start", metawork_select_start);
     mcp_platform.addImport("metawork_http_transport", metawork_http_transport);
     mcp_platform.addImport("app_process_spawn", app_process_spawn);
+    mcp_platform.addImport("app_credential_failure", app_credential_failure);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);
@@ -3643,6 +3739,18 @@ fn wireAgentCore(
     product_drafts.addImport("metawork_log_contract", metawork_log_contract);
     app.addImport("metawork_product_drafts", product_drafts);
     bridge.addImport("metawork_product_drafts", product_drafts);
+    // Product Control's memory store (docs/product-architecture.md, 记忆).
+    // Like the drafts store, it reaches the disk only through the Files
+    // port Application injects.
+    const product_memory = b.createModule(.{
+        .root_source_file = b.path("src/product/memory.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    product_memory.addImport("metawork_fs_contract", app_fs_contract);
+    product_memory.addImport("metawork_log_contract", metawork_log_contract);
+    product_control_runtime.addImport("metawork_product_memory", product_memory);
+    app.addImport("metawork_product_memory", product_memory);
     product_control.addImport("product_control_history_schema", product_control_history_schema);
     app.addImport("metawork_storage_sqlite", metawork_storage_sqlite);
     app.addImport("metawork_storage_sql", metawork_storage_sql);
@@ -3705,6 +3813,7 @@ fn wireAgentCore(
     app.addImport("metawork_http_transport", metawork_http_transport);
     app.addImport("account_ports", account_ports);
     app.addImport("account_credential_store", account_credential_store);
+    app.addImport("app_credential_failure", app_credential_failure);
     app.addImport("metask_client", metask_client);
     app.addImport("metawork_app_identity", app_identity);
     app.addImport("metawork_app_instance", app_instance);
@@ -3765,6 +3874,7 @@ fn wireAgentCore(
         .agent_link = agent_link,
         .app_execution_host = app_execution_host,
         .app_process_spawn = app_process_spawn,
+        .app_credential_failure = app_credential_failure,
         .app_execution_mode = app_execution_mode,
         .app_execution_server = app_execution_server,
         .app_execution_client = app_execution_client,

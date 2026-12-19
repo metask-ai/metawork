@@ -109,7 +109,6 @@ const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
-const { feedbackStore } = await vite.ssrLoadModule("/src/stores/feedback.ts");
 const { snapshotStore } = await vite.ssrLoadModule("/src/stores/snapshot.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 const { ScheduledTaskRequests } = await vite.ssrLoadModule(
@@ -286,7 +285,8 @@ async function renderApp(ctx, { tasks, markSeen, onCommit } = {}) {
     deliver: (view) => connection().callbacks.onSnapshot(view, generation),
     shortcut: (detail) => act(async () => shortcut(detail)),
     notify: (target) => act(async () => notification(target)),
-    notifyUnavailable: () => act(async () => notificationUnavailable()),
+    notifyUnavailable: (error) =>
+      act(async () => notificationUnavailable(error)),
     /** Ends the latest wait for a committed view. */
     refreshed: async () => {
       await waitFor(() => assert.ok(refreshes.length > 0, "a view is awaited"));
@@ -572,44 +572,102 @@ test("a notification opens its Task once the committed view lists it, over Setti
   await app.publish();
   await waitFor(() => assert.ok(openedTask("5"), "Task 5 is open"));
   await act(async () => app.refreshes.at(-1).resolve());
-  assert.equal(
-    feedbackStore.get().entries["notification:navigation"]?.id ?? null,
-    null,
-  );
+  assert.ok(taskListNotice() === null);
   // Focus went with the notification, not back to the search button.
   await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
   assert.ok(document.activeElement !== opener, "focus returned to the opener");
 });
 
-test("a notification for a Task the committed view does not list says so", async (ctx) => {
+const taskListNotice = () =>
+  document.querySelector(".task-list > .task-list-notice");
+const shellLeftOpen = () =>
+  document.querySelector(".app-window").dataset.leftOpen === "true";
+const liveRegion = () => document.querySelector(".app-window > [role=status]");
+
+test("a notification for a Task the committed view does not list opens the Task list, which says so", async (ctx) => {
   const app = await renderApp(ctx);
+  // The person had put the Task list away.
+  fireEvent.click(
+    screen.getByRole("button", { name: t("app.toggle_sidebar") }),
+  );
+  await waitFor(() => assert.equal(shellLeftOpen(), false));
   await app.notify({ generation: "1", taskId: "99" });
   await app.publish();
   await app.refreshed();
-  await waitFor(() =>
-    assert.equal(
-      feedbackStore.get().entries["notification:navigation"]?.id,
-      "scheduled.notification_unavailable",
-    ),
-  );
+  const text = t("tasks.notification_task_missing");
+  await waitFor(() => assert.equal(taskListNotice()?.textContent, text));
+  assert.equal(shellLeftOpen(), true);
+  assert.equal(liveRegion().textContent, text);
   assert.equal(
     document.querySelector('.task-list [aria-current="page"]') === null,
     true,
+  );
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
   // A later view that lists it opens nothing: the wait has ended.
   app.snapshot.tasks.push(idleTask("99", "Late task"));
   await app.publish();
   await waitFor(() => assert.ok(taskRow("99"), "Task 99 is listed"));
   assert.equal(openedTask("99"), false);
+  // The person dismisses it.
+  fireEvent.click(
+    within(taskListNotice()).getByRole("button", {
+      name: t("feedback.dismiss"),
+    }),
+  );
+  assert.ok(taskListNotice() === null);
 });
 
-test("a notification the client cannot read says so", async (ctx) => {
+test("the Task list stops saying a notification's Task was missing once a Task opens, a new one begins, or a notification finds its Task", async (ctx) => {
   const app = await renderApp(ctx);
-  await app.notifyUnavailable();
-  assert.equal(
-    feedbackStore.get().entries["notification:navigation"]?.id,
-    "scheduled.notification_unavailable",
+  const missing = async () => {
+    await app.notify({ generation: "1", taskId: "99" });
+    await app.publish();
+    await app.refreshed();
+    await waitFor(() => assert.ok(taskListNotice()));
+  };
+  await missing();
+  fireEvent.click(taskButton("5"));
+  await waitFor(() => assert.ok(openedTask("5"), "Task 5 is open"));
+  assert.ok(taskListNotice() === null);
+  await missing();
+  await act(async () =>
+    fireEvent.click(screen.getAllByRole("button", { name: "New task" })[0]),
   );
+  await waitFor(() => assert.ok(taskListNotice() === null));
+  await missing();
+  await app.notify({ generation: "1", taskId: "5" });
+  await app.publish();
+  await app.refreshed();
+  await waitFor(() => assert.ok(taskListNotice() === null));
+});
+
+test("a notification the client cannot read opens the Task list and says so", async (ctx) => {
+  const app = await renderApp(ctx);
+  await app.notifyUnavailable(new Error("unreadable event"));
+  assert.equal(
+    taskListNotice()?.textContent,
+    t("tasks.notification_task_missing"),
+  );
+  assert.equal(liveRegion().textContent, t("tasks.notification_task_missing"));
+});
+
+test("on a narrow window the Task list opens as the drawer", async (ctx) => {
+  const width = window.innerWidth;
+  window.innerWidth = 600;
+  try {
+    const app = await renderApp(ctx);
+    assert.equal(shellLeftOpen(), false);
+    await app.notifyUnavailable(new Error("unreadable event"));
+    await waitFor(() => assert.equal(shellLeftOpen(), true));
+    assert.ok(document.querySelector(".panel-scrim"));
+    assert.ok(taskListNotice());
+  } finally {
+    window.innerWidth = width;
+  }
 });
 
 test("a notification waits for the session, follows a newer generation, and drops an older one", async (ctx) => {
@@ -722,7 +780,7 @@ test("the inbox page leaves in the very commit whose snapshot ends the inbox", a
   );
 });
 
-test("the request that needs attention gets focus from the Task's locator", async (ctx) => {
+test("a request that needs the person is shown where it waits, with nothing else pointing at it", async (ctx) => {
   const request = {
     requestId: "11",
     runId: "7",
@@ -753,13 +811,24 @@ test("the request that needs attention gets focus from the Task's locator", asyn
     ],
   });
   await openTask(app, "3");
-  const locator = screen.getAllByRole("button", {
-    name: t("inspector.needs_attention"),
-  })[0];
-  await act(async () => fireEvent.click(locator));
-  await waitForFocus(
-    document.getElementById("ui-request-11"),
-    "the request that needs attention",
+  // The list row says so, in the words the Workbench count uses.
+  await waitFor(() =>
+    assert.equal(
+      taskRow("3")
+        ?.querySelector('.task-signal[data-signal="attention"]')
+        ?.getAttribute("aria-label"),
+      t("task.signal.attention"),
+    ),
+  );
+  // The request is in the conversation, where it is answered.
+  await waitFor(() => assert.ok(document.getElementById("ui-request-11")));
+  // Nothing else points at it: not the title bar, not the Task panel.
+  await act(async () =>
+    fireEvent.click(document.querySelector(".titlebar-task-panel-toggle")),
+  );
+  assert.ok(document.querySelector(".task-attention-locator") === null);
+  assert.ok(
+    screen.queryByRole("button", { name: "Needs your attention" }) === null,
   );
 });
 

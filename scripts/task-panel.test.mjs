@@ -17,6 +17,7 @@ import { JSDOM } from "jsdom";
 import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 
 import { shouldDismissSidePanelForEscape } from "../frontend/src/app/side-panel-interaction.ts";
 import { sidePanelFocusReturnTarget } from "../frontend/src/features/task-panel/focus-return.ts";
@@ -71,6 +72,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+const syncTiming = await holdSyncFailures(vite);
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
@@ -245,6 +247,7 @@ function run(overrides = {}) {
     submittedAtUnixMs: null,
     finishedAtUnixMs: null,
     instructions: null,
+    memory: null,
     elapsedMs: "12000",
     terminal: terminal(),
     usage: { input: "12", output: "5", cacheRead: "0", cacheCreation: "0" },
@@ -1531,6 +1534,12 @@ function taskContentElement(
   );
 }
 
+/**
+ * Ends a scroll, as a browser does once it stops moving. The conversation
+ * decides following from where the reader's scrolling settles.
+ */
+const scrollEnd = (node) => fireEvent(node, new window.Event("scrollend"));
+
 test("a streamed snapshot renders only the changing Run across history and the current page", () => {
   const counts = new Map();
   const renderRunSupplement = ({ runId }) => {
@@ -2019,6 +2028,7 @@ test("growing provisional Markdown preserves follow state, text selection, and C
 
   viewport.scrollTop = 200;
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   scrollHeight = 1_400;
   view.rerender(
     surface(
@@ -3287,7 +3297,7 @@ test("reply typography targets only final and partial Markdown and preserves its
   }
 });
 
-test("reply metadata stays with its response before a later user interjection", () => {
+test("reply metadata closes its reply before a later user interjection", () => {
   for (const responseKind of ["final", "partial"]) {
     const value = task({
       runs: [
@@ -3323,11 +3333,24 @@ test("reply metadata stays with its response before a later user interjection", 
       ".message-info-bar[data-role=assistant]",
     );
     const laterInput = screen.getByText("Generate a starry sky");
-    assert.equal(footer.parentElement, message);
-    assert.equal(message.lastElementChild, footer);
+    const notice = view.container.querySelector(
+      ".run-terminal-feedback .ai-activity",
+    );
+    if (responseKind === "final") {
+      assert.ok(notice === null);
+      assert.ok(footer.parentElement === message, "in the answer's message");
+      assert.ok(message.lastElementChild === footer, "its last line");
+    } else {
+      // A partial answer's notice reads under it, and the bar after both.
+      assert.ok(footer.closest(".ai-message") === null, "below the answer");
+      assert.ok(
+        notice.compareDocumentPosition(footer) &
+          dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+    }
     assert.ok(footer.querySelector("time"));
     assert.equal(
-      within(message).getAllByRole("button", { name: "Copy response" }).length,
+      within(footer).getAllByRole("button", { name: "Copy response" }).length,
       1,
     );
     assert.ok(
@@ -3395,6 +3418,326 @@ test("inline reply files precede the lightweight all-outputs link and reply meta
     "fixture-model",
   );
   assert.equal(metadata.querySelector(".message-info-copy"), null);
+});
+
+/**
+ * A finished reply with a file and the Host's list link, then a message
+ * queued after it and an interjection it never took in.
+ */
+function finishedReplyWithLaterMessages() {
+  const file = {
+    id: "output-1",
+    displayPath: "result.png",
+    redacted: false,
+    sizeBytes: "16",
+    open: "default_app",
+  };
+  const finished = run({
+    outputs: [file],
+    tools: [technicalTool()],
+    finishedAtUnixMs: String(Date.UTC(2026, 8, 11, 10, 25)),
+    additionalInputs: [
+      {
+        id: "1",
+        afterOutputCount: 1,
+        operationId: "not-taken-in",
+        text: "An interjection it never took in",
+        redacted: false,
+        sequence: 1,
+        adoptedTurn: null,
+        order: "6",
+        state: "unadopted",
+      },
+    ],
+  });
+  return task({
+    runs: [finished],
+    conversationOutputs: [{ ...file, runId: finished.id }],
+    inputSubmissions: [
+      {
+        submission: {
+          operationId: "queued-after",
+          receivedAtUnixMs: null,
+          presentationOrder: "5",
+          anchorRunId: finished.id,
+          afterOutputCount: 1,
+        },
+        input: {
+          kind: "text",
+          text: "Queued after the reply",
+          redacted: false,
+        },
+        state: "waiting",
+        reason: null,
+      },
+    ],
+  });
+}
+
+/**
+ * Compares DOM nodes by identity: a failed deep comparison of jsdom nodes
+ * formats whole trees and can run out of memory.
+ */
+function assertNodes(actual, expected, message) {
+  assert.ok(
+    actual.length === expected.length &&
+      actual.every((node, index) => node === expected[index]),
+    message,
+  );
+}
+
+/** Asserts each node reads after the one before it. */
+function assertReadingOrder(...nodes) {
+  for (const [index, node] of nodes.entries()) {
+    assert.ok(node, `reading item ${index}`);
+    if (index > 0)
+      assert.ok(
+        nodes[index - 1].compareDocumentPosition(node) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        `reading item ${index} follows item ${index - 1}`,
+      );
+  }
+}
+
+for (const [card, label] of [
+  ["MCP installation", "Installing GitHub"],
+  ["Office request", "Office component"],
+]) {
+  test(`a finished reply's ${card} card reads above its status bar, and later messages below it`, () => {
+    const value = finishedReplyWithLaterMessages();
+    const renderRunSupplement = ({ runId }) =>
+      runId === "9"
+        ? createElement("section", { "aria-label": label }, label)
+        : null;
+    const view = render(
+      taskContentElement(value, "1", {
+        outputsEnabled: true,
+        onShowOutputs() {},
+        renderRunSupplement,
+      }),
+    );
+    const flow = view.container.querySelector(
+      '[data-run-id="9"] .run-reading-flow',
+    );
+    const bar = flow.querySelector('.message-info-bar[data-role="assistant"]');
+    assertReadingOrder(
+      flow.querySelector(".agent-response"),
+      flow.querySelector("[data-output-id]"),
+      flow.querySelector(".run-outputs-link"),
+      screen.getByRole("region", { name: label }),
+      bar,
+      screen.getByText("Queued after the reply"),
+      screen.getByText("An interjection it never took in"),
+    );
+    // The bar left the reply's last message and still names its finish.
+    assertNodes([bar.parentElement], [flow], "the bar reads in the flow");
+    assert.ok(bar.closest(".ai-message") === null, "outside every message");
+    const reply = flow
+      .querySelector(".run-outputs-link")
+      .closest(".ai-message");
+    assert.equal(reply.dataset.responseInfo, "below");
+    assert.ok(reply.querySelector(".message-info-bar") === null);
+    assert.ok(bar.querySelector(".message-info-copy"));
+    assert.ok(bar.querySelector("time"));
+    assert.equal(
+      bar.querySelector(".message-info-model").textContent,
+      "fixture-model",
+    );
+    // Nothing of this reply reads after its bar.
+    for (const node of flow.querySelectorAll(
+      ".agent-response, [data-output-id], .run-outputs-link, section[aria-label]",
+    ))
+      assert.ok(
+        node.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+  });
+}
+
+test("a finished reply with nothing supplementing it keeps its status bar in its last message", () => {
+  const value = finishedReplyWithLaterMessages();
+  const options = { outputsEnabled: true, onShowOutputs() {} };
+  const without = render(taskContentElement(value, "1", options)).container
+    .innerHTML;
+  cleanup();
+  const view = render(
+    taskContentElement(value, "1", {
+      ...options,
+      renderRunSupplement: () => null,
+    }),
+  );
+  // React numbers the ids it generates across roots.
+  const ids = (html) => html.replace(/_r_[0-9a-z]+_/g, "_r_");
+  assert.equal(ids(view.container.innerHTML), ids(without));
+  const flow = view.container.querySelector(".run-reading-flow");
+  const bar = flow.querySelector('.message-info-bar[data-role="assistant"]');
+  const link = flow.querySelector(".run-outputs-link");
+  assertNodes(
+    [bar.previousElementSibling, bar.parentElement],
+    [link, link.closest(".ai-message")],
+    "the bar stays under the link, in the reply's last message",
+  );
+  assert.ok(flow.querySelector("[data-response-info]") === null);
+  assertReadingOrder(bar, screen.getByText("Queued after the reply"));
+});
+
+test("a failed reply reads its partial answer, then the failure, then its status bar", () => {
+  const value = task({
+    runs: [
+      run({
+        phase: "failed",
+        terminal: terminal("failed", "provider_failure"),
+        output: {
+          ...run().output,
+          response: "The partial answer",
+          responseKind: "partial",
+        },
+        finishedAtUnixMs: String(Date.UTC(2026, 8, 11, 10, 25)),
+      }),
+    ],
+  });
+  const view = render(taskContentElement(value));
+  const flow = view.container.querySelector(".run-reading-flow");
+  const notice = flow.querySelector(".run-terminal-feedback");
+  const bar = flow.querySelector('.message-info-bar[data-role="assistant"]');
+  assertReadingOrder(
+    screen.getByText("The partial answer"),
+    notice.querySelector(".ai-activity"),
+    bar,
+  );
+  assertNodes(
+    [bar.parentElement, bar.previousElementSibling, bar.nextElementSibling],
+    [flow, notice, null],
+    "the bar closes the flow, right under the failure",
+  );
+  assert.ok(bar.querySelector(".message-info-copy"));
+  const answer = screen.getByText("The partial answer").closest(".ai-message");
+  assert.equal(answer.dataset.responseInfo, "below");
+  assert.ok(answer.querySelector(".message-info-bar") === null);
+});
+
+test("a reply left out of the restored context reads that note above its status bar", () => {
+  const value = task({
+    runs: [
+      run({
+        phase: "failed",
+        terminal: terminal("failed", "provider_failure"),
+        conversationCoverage: "excluded",
+        output: { ...run().output, response: "", responseKind: null },
+      }),
+    ],
+  });
+  const view = render(taskContentElement(value));
+  const flow = view.container.querySelector(".run-reading-flow");
+  const bar = flow.querySelector('.message-info-bar[data-role="assistant"]');
+  assertReadingOrder(
+    flow.querySelector(".run-terminal-feedback .ai-activity"),
+    flow.querySelector(".run-conversation-coverage-notice"),
+    bar,
+  );
+  assert.ok(bar.nextElementSibling === null, "the bar closes the flow");
+});
+
+/**
+ * The status bar's hover and focus rules from the stylesheet, with each
+ * state as an attribute the test sets on a node and its ancestors.
+ */
+async function infoBarRevealSelectors() {
+  const stylesheet = await readFile("frontend/src/index.css", "utf8");
+  const rule = stylesheet.match(
+    /(\.message-info-bar\[data-latest="true"\][^{}]+)\{\s*opacity: 1;/,
+  );
+  assert.ok(rule);
+  return rule[1]
+    .split(/,\n(?=\S)/)
+    .filter((selector) => /:hover|:focus-within/.test(selector))
+    .join(",")
+    .replaceAll(":hover", "[data-test-hover]")
+    .replaceAll(":focus-within", "[data-test-focus]");
+}
+
+function revealedBy(container, selectors, target, attribute) {
+  const marked = [];
+  for (
+    let node = target;
+    node && node !== container;
+    node = node.parentElement
+  ) {
+    node.setAttribute(attribute, "");
+    marked.push(node);
+  }
+  const revealed = [...container.querySelectorAll(selectors)];
+  for (const node of marked) node.removeAttribute(attribute);
+  return revealed;
+}
+
+test("a status bar below the supplement shows while its reply, its notice or itself is hovered", async () => {
+  const selectors = await infoBarRevealSelectors();
+  const label = "Installing GitHub";
+  const finished = render(
+    taskContentElement(finishedReplyWithLaterMessages(), "1", {
+      outputsEnabled: true,
+      onShowOutputs() {},
+      renderRunSupplement: () =>
+        createElement("section", { "aria-label": label }, label),
+    }),
+  );
+  const bar = finished.container.querySelector(
+    '.message-info-bar[data-role="assistant"]',
+  );
+  const reply = finished.container.querySelector(
+    '.ai-message[data-response-info="below"]',
+  );
+  const queued = screen
+    .getByText("Queued after the reply")
+    .closest(".ai-message");
+  for (const attribute of ["data-test-hover", "data-test-focus"]) {
+    const reveals = (target) =>
+      revealedBy(finished.container, selectors, target, attribute);
+    assertNodes(reveals(reply), [bar], `${attribute} on the reply`);
+    assertNodes(reveals(bar), [bar], `${attribute} on the bar`);
+    assertNodes(
+      reveals(screen.getByRole("region", { name: label })),
+      [],
+      `${attribute} on the card`,
+    );
+    assert.ok(
+      !reveals(queued).includes(bar),
+      `${attribute} on a later message`,
+    );
+  }
+  cleanup();
+
+  const failed = render(
+    taskContentElement(
+      task({
+        runs: [
+          run({
+            phase: "failed",
+            terminal: terminal("failed", "provider_failure"),
+            conversationCoverage: "excluded",
+            output: {
+              ...run().output,
+              response: "The partial answer",
+              responseKind: "partial",
+            },
+          }),
+        ],
+      }),
+    ),
+  );
+  const failedBar = failed.container.querySelector(
+    '.message-info-bar[data-role="assistant"]',
+  );
+  for (const attribute of ["data-test-hover", "data-test-focus"])
+    for (const target of [
+      screen.getByText("The partial answer").closest(".ai-message"),
+      failed.container.querySelector(".run-terminal-feedback"),
+    ])
+      assertNodes(
+        revealedBy(failed.container, selectors, target, attribute),
+        [failedBar],
+        `${attribute} on ${target.className}`,
+      );
 });
 
 test("a reply whose only outputs are images links the Host's list, and one the list does not name does not", () => {
@@ -3832,6 +4175,7 @@ test("terminal transition preserves reading position and collapses technical det
     scrollTop: { configurable: true, writable: true, value: 160 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
 
   view.rerender(
     taskContentElement(
@@ -3875,10 +4219,12 @@ test("Task switches restore each Task reading position without cross-contaminati
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
 
   view.rerender(taskContentElement(taskB, "2"));
   viewport.scrollTop = 520;
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   view.rerender(taskContentElement(taskA, "3"));
   assert.equal(viewport.scrollTop, 180);
   assert.ok(screen.getByRole("button", { name: "Jump to latest" }));
@@ -3911,6 +4257,7 @@ test("reading memory survives unloaded bodies and remount, and restores after hi
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   fireEvent.click(document.querySelector(".run-process-fold > button"));
   fireEvent.click(
     screen.getByRole("button", { name: "Show or hide details for Read" }),
@@ -4006,6 +4353,7 @@ test("prepending a history page preserves the visible reading position", () => {
     scrollTop: { configurable: true, writable: true, value: 100 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   view.rerender(taskContentElement(current, "2"));
   height = 1600;
   view.rerender(
@@ -4034,6 +4382,7 @@ test("upward history paging preserves position and retries through continued scr
   });
   assert.equal(loads, 0); // Opening a Task does not fetch its entire history.
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   assert.equal(loads, 0); // Moving down is not a request for earlier content.
   viewport.scrollTop = 90;
   fireEvent.scroll(viewport);
@@ -4106,6 +4455,7 @@ test("history autoload respects availability, synchronization and in-flight load
     view.rerender(taskContentElement(current, String(index + 2), overrides));
     viewport.scrollTop = 180;
     fireEvent.scroll(viewport);
+    scrollEnd(viewport);
     viewport.scrollTop = 40;
     fireEvent.scroll(viewport);
     viewport.scrollTop = 0;
@@ -4163,6 +4513,271 @@ test("layout-driven anchor restoration does not request earlier history", () => 
   }
 });
 
+/** A Task whose only Run is still writing `text`. */
+function streamingTask(text) {
+  return task({
+    currentRunId: "9",
+    currentRunPhase: "running",
+    runs: [
+      run({
+        phase: "running",
+        terminal: null,
+        activity: { kind: "writing_response" },
+        output: {
+          commentary: [],
+          response: "",
+          responseKind: null,
+          provisional: text,
+          redacted: false,
+          provisionalRedacted: false,
+        },
+      }),
+    ],
+  });
+}
+
+/** Captures the conversation's ResizeObserver callback for the test body. */
+function withResizeObserver(body) {
+  const previousObserver = globalThis.ResizeObserver;
+  let resize;
+  globalThis.ResizeObserver = class {
+    constructor(callback) {
+      resize = callback;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  try {
+    body(() => act(() => resize()));
+  } finally {
+    globalThis.ResizeObserver = previousObserver;
+  }
+}
+
+const jumpToLatestShown = () =>
+  screen.queryByRole("button", { name: "Jump to latest" }) !== null;
+
+/**
+ * Renders a streaming Task whose conversation sits at the bottom, following.
+ * Its viewport clamps the scroll position to the content as a browser does.
+ */
+function followingConversation(options = {}) {
+  let text = "first";
+  let revision = 1;
+  const view = render(taskContentElement(streamingTask(text), "1", options));
+  const viewport = document.querySelector(".ai-conversation-viewport");
+  let height = 1000;
+  let top = 600;
+  const floor = () => Math.max(0, height - 400);
+  Object.defineProperties(viewport, {
+    scrollHeight: { configurable: true, get: () => height },
+    clientHeight: { configurable: true, value: 400 },
+    scrollTop: {
+      configurable: true,
+      get: () => Math.min(top, floor()),
+      set: (value) => {
+        top = Math.max(0, Math.min(value, floor()));
+      },
+    },
+  });
+  fireEvent.scroll(viewport);
+  return {
+    viewport,
+    setHeight: (value) => {
+      height = value;
+    },
+    /** New output makes the content 200px taller. */
+    output: () => {
+      text += " more";
+      height += 200;
+      view.rerender(
+        taskContentElement(streamingTask(text), String(++revision), options),
+      );
+    },
+  };
+}
+
+test("stopping a scroll 10px above the bottom keeps following once it settles", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { viewport, output } = followingConversation();
+  viewport.scrollTop = 590;
+  fireEvent.scroll(viewport);
+  act(() => t.mock.timers.tick(499));
+  assert.equal(jumpToLatestShown(), false);
+  act(() => t.mock.timers.tick(1));
+  assert.equal(jumpToLatestShown(), false);
+  assert.equal(viewport.scrollTop, 600);
+  output();
+  assert.equal(viewport.scrollTop, 800);
+});
+
+test("a 10px scroll while output streams in keeps following and returns to the bottom once it settles", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { viewport, output } = followingConversation();
+  viewport.scrollTop = 590;
+  fireEvent.scroll(viewport);
+  // Output that arrives while the scroll settles does not pull the view down.
+  output();
+  assert.equal(viewport.scrollTop, 590);
+  // The bottom is now 210px away, but the reader left it only 10px behind.
+  act(() => t.mock.timers.tick(500));
+  assert.equal(jumpToLatestShown(), false);
+  assert.equal(viewport.scrollTop, 800);
+  output();
+  assert.equal(viewport.scrollTop, 1000);
+});
+
+test("scrolling 100px up holds the view through new output and stops following once it settles", (t) => {
+  withResizeObserver((resize) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { viewport, output } = followingConversation();
+    viewport.scrollTop = 500;
+    fireEvent.scroll(viewport);
+    // While the scroll settles, output neither moves the view nor changes
+    // following.
+    output();
+    assert.equal(viewport.scrollTop, 500);
+    resize();
+    assert.equal(viewport.scrollTop, 500);
+    assert.equal(jumpToLatestShown(), false);
+    act(() => t.mock.timers.tick(500));
+    assert.equal(jumpToLatestShown(), true);
+    output();
+    resize();
+    assert.equal(viewport.scrollTop, 500);
+  });
+});
+
+test("scrolling back to the very bottom follows at once, and scrollend settles a stop near it", () => {
+  const { viewport, output } = followingConversation();
+  viewport.scrollTop = 300;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  assert.equal(jumpToLatestShown(), true);
+  output();
+  assert.equal(viewport.scrollTop, 300);
+
+  viewport.scrollTop = 800;
+  fireEvent.scroll(viewport);
+  assert.equal(jumpToLatestShown(), false);
+  output();
+  assert.equal(viewport.scrollTop, 1000);
+
+  // Stopping 20px above the bottom keeps following once scrollend settles it.
+  viewport.scrollTop = 980;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  assert.equal(jumpToLatestShown(), false);
+  output();
+  assert.equal(viewport.scrollTop, 1200);
+});
+
+test("scrolling inside a nested code block does not stop following", () => {
+  const { viewport, output } = followingConversation();
+  const nested = document.createElement("pre");
+  Object.defineProperties(nested, {
+    scrollTop: { configurable: true, writable: true, value: 200 },
+    scrollHeight: { configurable: true, value: 600 },
+    clientHeight: { configurable: true, value: 200 },
+  });
+  viewport.append(nested);
+  fireEvent.wheel(nested, { deltaY: -100 });
+  nested.scrollTop = 100;
+  fireEvent.scroll(nested);
+  scrollEnd(nested);
+  // The conversation itself has not moved.
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  assert.equal(jumpToLatestShown(), false);
+  output();
+  assert.equal(viewport.scrollTop, 800);
+});
+
+test("the view's own scrolling, and content shrinking under it, are not the reader scrolling", (t) => {
+  withResizeObserver((resize) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const memory = createTaskReadingMemory();
+    const { viewport, setHeight } = followingConversation({ memory });
+    const id = streamingTask("").id;
+    // Following moves the view down to new output.
+    setHeight(1200);
+    resize();
+    assert.equal(viewport.scrollTop, 800);
+    fireEvent.scroll(viewport);
+    // Content shrinks, and the browser clamps the position to the new bottom.
+    setHeight(1100);
+    fireEvent.scroll(viewport);
+    // Nothing waits for the reader, so the next output still follows.
+    setHeight(1300);
+    resize();
+    assert.equal(viewport.scrollTop, 900);
+
+    viewport.getBoundingClientRect = () => ({ top: 0, bottom: 400 });
+    let runTop = 30;
+    viewport.querySelector('[data-run-id="9"]').getBoundingClientRect = () => ({
+      top: runTop,
+      bottom: 400,
+    });
+    viewport.scrollTop = 860;
+    fireEvent.scroll(viewport);
+    scrollEnd(viewport);
+    assert.equal(memory.reading.get(id).followingLatest, false);
+    // Content above the reading place grows 30px. Keeping the place moves
+    // the view down to 10px from the bottom, which is not the reader.
+    runTop = 60;
+    resize();
+    assert.equal(viewport.scrollTop, 890);
+    fireEvent.scroll(viewport);
+    act(() => t.mock.timers.tick(500));
+    scrollEnd(viewport);
+    assert.equal(memory.reading.get(id).followingLatest, false);
+    assert.equal(jumpToLatestShown(), true);
+  });
+});
+
+test("the reader stops Jump to latest's smooth scroll where it is, and that place decides following", () => {
+  const { viewport, output } = followingConversation();
+  const scrolls = [];
+  viewport.scrollTo = (options) => scrolls.push(options);
+  const jump = () =>
+    fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
+  viewport.scrollTop = 200;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  jump();
+  assert.equal(scrolls.at(-1).behavior, "smooth");
+  assert.equal(jumpToLatestShown(), false);
+  // The smooth scroll passes 200px above the bottom; that is not the reader.
+  viewport.scrollTop = 400;
+  fireEvent.scroll(viewport);
+  assert.equal(jumpToLatestShown(), false);
+  // The reader turns the wheel on the way down.
+  fireEvent.wheel(viewport, { deltaY: -40 });
+  assert.deepEqual(scrolls.at(-1), { top: 400, behavior: "instant" });
+  assert.equal(jumpToLatestShown(), true);
+  output();
+  assert.equal(viewport.scrollTop, 400);
+
+  // Left alone, the smooth scroll lands and follows.
+  jump();
+  viewport.scrollTop = 800;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  output();
+  assert.equal(viewport.scrollTop, 1000);
+
+  // A smooth scroll that ends well short of the bottom stopped for the
+  // reader, and that place decides following.
+  viewport.scrollTop = 600;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  jump();
+  viewport.scrollTop = 700;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  assert.equal(jumpToLatestShown(), true);
+});
+
 test("Task reading restoration and short content do not automatically page history", () => {
   const memory = createTaskReadingMemory();
   let loads = 0;
@@ -4181,6 +4796,7 @@ test("Task reading restoration and short content do not automatically page histo
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   view.rerender(
     taskContentElement(second, "2", { memory, history, synchronized: true }),
   );
@@ -4426,9 +5042,10 @@ test("partial output and terminal failure render one composite notice", () => {
   assert.match(markup, /timed out/i);
   assert.equal((markup.match(/class="ai-activity"/g) ?? []).length, 1);
   assert.doesNotMatch(markup, />Work failed</);
+  // The reply's status bar is its last line, under the notice.
   assert.ok(
-    markup.indexOf('class="message-info-bar" data-role="assistant"') <
-      markup.indexOf('class="ai-activity"'),
+    markup.indexOf('class="ai-activity"') <
+      markup.indexOf('class="message-info-bar" data-role="assistant"'),
   );
 });
 
@@ -7820,7 +8437,6 @@ test("Task Panel tabs use manual keyboard activation and one tab stop", async ()
             onToggleFileTree() {},
             tabs,
             activeTabId,
-            attention: null,
             onSelectTab: setActiveTabId,
             onCloseTab() {},
             onClose() {},
@@ -8587,7 +9203,6 @@ test("empty detail pane keeps the file tree control without unrelated header act
           onToggleFileTree() {},
           tabs: [],
           activeTabId: null,
-          attention: createElement("button", null, "Needs your attention"),
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -8609,7 +9224,6 @@ test("empty detail pane keeps the file tree control without unrelated header act
           onToggleFileTree() {},
           tabs: [],
           activeTabId: null,
-          attention: null,
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -8623,9 +9237,8 @@ test("empty detail pane keeps the file tree control without unrelated header act
   assert.ok(document.querySelector(".task-panel-header"));
   assert.ok(screen.getByRole("button", { name: "Hide file tree" }));
   assert.ok(screen.getByRole("complementary", { name: "Workspace files" }));
-  assert.equal(
-    screen.queryByRole("button", { name: "Needs your attention" }),
-    null,
+  assert.ok(
+    screen.queryByRole("button", { name: "Needs your attention" }) === null,
   );
   assert.equal(screen.queryByRole("button", { name: "Hide side panel" }), null);
   assert.ok(screen.getByRole("heading", { name: "Tool details" }));
@@ -8743,7 +9356,6 @@ test("file tree keyboard toggle preserves the active preview DOM and tab selecti
           activeTabId: tab.tabId,
           fileTreeOpen,
           onToggleFileTree: () => setFileTreeOpen((open) => !open),
-          attention: null,
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -8800,7 +9412,6 @@ test("file tree resizes by pointer and keyboard, clamps to its panel and restore
         activeTabId: null,
         fileTreeOpen,
         onToggleFileTree: () => setFileTreeOpen((open) => !open),
-        attention: null,
         children: createElement("p", null, "Preview"),
         onSelectTab() {},
         onCloseTab() {},
@@ -9042,7 +9653,7 @@ test("Projects collapse independently, preserve the active task and restore the 
   assert.ok(screen.getByRole("button", { name: "Add project", exact: true }));
   assert.ok(recentTaskButton(/First task/));
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
   assert.equal(
@@ -9084,7 +9695,7 @@ test("Recent conversations collapse without closing the task and retain the choi
   assert.equal(list.getAttribute("aria-hidden"), "true");
   assert.equal(collapse.getAttribute("aria-expanded"), "false");
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
   assert.equal(
@@ -9135,7 +9746,11 @@ test("App Workspace selection failure stays by its draft with source diagnostics
     "The workspace could not be opened. Choose it again.",
     { selector: ".composer-workspace-notice > p" },
   );
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   const disclosure = notice.parentElement.querySelector("details");
   assert.ok(disclosure);
   assert.equal(disclosure.open, false);
@@ -9188,7 +9803,11 @@ test("App compact errors stay local and their diagnostics survive dismissing the
       /Context compaction could not be started/,
     ),
   );
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   fireEvent.click(screen.getByRole("button", { name: "Dismiss this notice" }));
   await waitFor(() =>
     assert.ok(document.querySelector(".feedback-notice") === null),
@@ -9734,7 +10353,11 @@ test("App stop uncertainty survives successful reads and a new Run until its tar
   await selectRecentTask(/First task/);
   fireEvent.click(screen.getByRole("button", { name: "Stop task" }));
   await screen.findByText("Stop result not yet confirmed");
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   const source = f.snapshot.tasks[0];
   const stopped = structuredClone(source.runs[0]);
   source.runs = [{ ...structuredClone(stopped), id: "99" }];
@@ -9961,7 +10584,7 @@ test("App balance prompt opens the account checkout once and leaves the original
   await waitFor(() => assert.ok(document.activeElement === composer));
   assert.equal(composer.value, "Keep my unsent draft");
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
   assert.ok(screen.getByRole("button", { name: "Recharge" }));
@@ -10002,9 +10625,31 @@ test("App balance prompt never replays a historical failure and respects an in-f
   await publishAppFixture(fixture);
   assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   assert.ok(screen.getByRole("button", { name: "Recharge" }));
-  assert.match(
-    document.querySelector(".commandbar-alert").textContent,
-    /View account operation result/,
+  // The page that did not open is the first task's card's to say, not this
+  // one's nor the title bar's.
+  const result = () => document.querySelector(".run-terminal-action-result");
+  assert.ok(result() === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
+  await selectRecentTask(/First task/);
+  await waitFor(() =>
+    assert.equal(
+      result()?.textContent,
+      translate("en-US", "account.recharge_open_failed"),
+    ),
+  );
+  assert.ok(
+    result()
+      .closest(".run-terminal-actions")
+      .querySelector(".ai-activity-external"),
+  );
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
   assert.equal(requests.mock.callCount(), 1);
 });
@@ -10283,6 +10928,7 @@ test("App pages through all retained history while keeping the current Run live"
     scrollTop: { configurable: true, writable: true, value: 200 },
   });
   fireEvent.scroll(historyViewport);
+  scrollEnd(historyViewport);
   historyViewport.scrollTop = 60;
   fireEvent.scroll(historyViewport);
   await screen.findByText("History input 9");
@@ -10376,6 +11022,7 @@ test("App pages through all retained history while keeping the current Run live"
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   await act(async () => fireEvent.click(recentTaskButton(/Second task/)));
   await act(async () => fireEvent.click(recentTaskButton(/First task/)));
   for (const id of [1, 5, 9, 16])
@@ -10587,7 +11234,7 @@ test("panel exits retain live inert content until motion ends and a reversal pre
     }),
   );
   const shell = document.querySelector("#task-panel");
-  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const toggle = document.querySelector(".titlebar-task-panel-toggle");
   const body = screen.getByText("Animated preview");
   let complete;
   shell.getAnimations = () => [
@@ -10629,7 +11276,7 @@ test("clicking blank conversation space hides the panel without consuming edits,
   const { previews } = await renderAppFixture(ctx);
   await selectRecentTask(/First task/);
   const user = userEvent.setup({ document });
-  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const toggle = document.querySelector(".titlebar-task-panel-toggle");
   fireEvent.click(filePreviewOpener("a.txt"));
   await act(async () =>
     previews[0].resolve({
@@ -10739,7 +11386,7 @@ for (const width of [1000, 1440]) {
     await publishAppFixture(fixture);
     await selectRecentTask(/First task/);
     const user = userEvent.setup({ document });
-    const toggle = document.querySelector(".commandbar-task-panel-toggle");
+    const toggle = document.querySelector(".titlebar-task-panel-toggle");
     if (toggle.getAttribute("aria-expanded") !== "true")
       fireEvent.click(toggle);
     for (const selector of [
@@ -11275,7 +11922,7 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
   );
   assert.ok(recentTaskButton(/First task/));
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
 });
@@ -11345,7 +11992,7 @@ test("App returns from Messages to the selected task and restores its panels on 
   assert.equal(within(sidebar).queryByRole("button"), null);
   screen.getByRole("heading", { name: "Connecting to MetaTeam…" });
   assert.equal(screen.queryByRole("textbox", { name: /^Reply to / }), null);
-  assert.equal(document.querySelector(".commandbar-task"), null);
+  assert.equal(document.querySelector(".titlebar-task"), null);
   assert.equal(
     screen.queryByRole("navigation", { name: "Workbench tools" }),
     null,
@@ -11359,7 +12006,7 @@ test("App returns from Messages to the selected task and restores its panels on 
   );
   assert.equal(workbench.getAttribute("aria-current"), "page");
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
   assert.equal(
@@ -11376,7 +12023,7 @@ test("App returns from Messages to the selected task and restores its panels on 
   );
 });
 
-test("App attention only locates the original approval in docked and overlay layouts", async (ctx) => {
+test("App shows a waiting approval only in the conversation, in docked and overlay layouts", async (ctx) => {
   for (const width of [1440, 390]) {
     const { snapshot, previews, publish } = await renderAppFixture(ctx, width);
     // A small-window sidebar is explicitly opened only to select the Task.
@@ -11415,9 +12062,8 @@ test("App attention only locates the original approval in docked and overlay lay
     await act(async () => publish());
     assert.equal(screen.queryByText(/Automatic review/i), null);
     assert.equal(screen.queryByText("Your confirmation"), null);
-    assert.equal(
-      screen.queryByRole("button", { name: "Needs your attention" }),
-      null,
+    assert.ok(
+      screen.queryByRole("button", { name: "Needs your attention" }) === null,
     );
     assert.equal(document.querySelector("#ui-request-request-1"), null);
     assert.equal(screen.queryByRole("button", { name: "Deny" }), null);
@@ -11427,8 +12073,9 @@ test("App attention only locates the original approval in docked and overlay lay
     snapshot.tasks[0].permissionReviewState = "needs_user";
     snapshot.revision = String(BigInt(snapshot.revision) + 1n);
     await act(async () => publish());
-    await screen.findByRole("button", { name: "Needs your attention" });
-    assert.ok(document.querySelector("#ui-request-request-1"));
+    await waitFor(() =>
+      assert.ok(document.querySelector("#ui-request-request-1")),
+    );
     assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
     assert.equal(
       screen.getByRole("button", { name: "Allow once" }).disabled,
@@ -11442,53 +12089,27 @@ test("App attention only locates the original approval in docked and overlay lay
       document.querySelector(".app-window").dataset.rightPanelDocked,
       String(width === 1440),
     );
-    // JSDOM has no layout. Bind only the computed layout branch; browser acceptance
-    // separately checks that the real stylesheet actually chooses fixed overlay.
-    const style = window.getComputedStyle.bind(window);
-    const styleMock = ctx.mock.method(
-      window,
-      "getComputedStyle",
-      (element, ...args) =>
-        element === panel
-          ? { position: width === 1440 ? "relative" : "fixed" }
-          : style(element, ...args),
-    );
-    const locator = within(panel).getByRole("button", {
-      name: "Needs your attention",
-    });
-    assert.equal(
-      within(panel).queryByRole("button", { name: "Allow once" }),
-      null,
-    );
-    fireEvent.click(locator);
-    await act(
-      async () =>
-        new Promise((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(resolve)),
-        ),
-    );
-    const pending = document.querySelector("#ui-request-request-1");
-    assert.ok(document.activeElement === pending);
-    assert.equal(
-      document.querySelector("#task-panel").getAttribute("aria-hidden"),
-      String(width !== 1440),
-    );
-    if (width === 1440)
-      fireEvent.click(
-        screen.getByRole("button", {
-          name: "Hide side panel",
-        }),
-      );
     await act(async () =>
       previews[0].resolve({
         state: "ready",
-        content: "late approval read",
+        content: "approval read",
         redacted: false,
         truncated: false,
       }),
     );
-    assert.ok(screen.queryByText("late approval read") === null);
-    styleMock.mock.restore();
+    await within(panel).findByText("approval read");
+    // The panel neither answers the request nor points at it: the
+    // conversation holds the one request, and the Task list row says it
+    // waits.
+    assert.equal(
+      within(panel).queryByRole("button", { name: "Allow once" }),
+      null,
+    );
+    assert.ok(document.querySelector(".task-attention-locator") === null);
+    assert.ok(
+      screen.queryByRole("button", { name: "Needs your attention" }) === null,
+    );
+    assert.equal(document.querySelectorAll("#ui-request-request-1").length, 1);
     cleanup();
     ctx.mock.restoreAll();
   }
@@ -12559,7 +13180,7 @@ test("automatic review hands a sensitive location or an unverifiable target to t
   }
 });
 
-test("App exposes one compact sync recovery, retains draft and never marks a pending recovery ready", async (ctx) => {
+test("App shows a lost sync by the input with one retry, keeps the draft and never marks a pending recovery ready", async (ctx) => {
   const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(
     ctx,
     390,
@@ -12573,15 +13194,24 @@ test("App exposes one compact sync recovery, retains draft and never marks a pen
   setSnapshotFailure(true);
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
     timeout: 3500,
   });
-  const notice = document.querySelector(".commandbar-alert");
+  const notice = () => document.querySelector(".connection-notice");
+  // One notice, by the input, and nothing in the title bar.
+  assert.ok(notice().closest(".composer-bar"));
+  assert.equal(document.querySelectorAll(".connection-notice").length, 1);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   assert.equal(document.querySelector(".task-sync-failure"), null);
-  assert.equal(document.querySelectorAll(".commandbar-alert").length, 1);
+  assert.match(notice().textContent, /Retrying automatically/);
   assert.equal(draft.value, "Keep this local draft");
-  fireEvent.click(notice.querySelector("summary"));
-  const retry = screen.getByRole("button", { name: "Retry syncing" });
+  const retry = within(notice()).getByRole("button", {
+    name: "Retry syncing",
+  });
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let release;
   ctx.mock.method(
@@ -12596,29 +13226,51 @@ test("App exposes one compact sync recovery, retains draft and never marks a pen
   fireEvent.click(retry);
   await waitFor(() =>
     assert.equal(
-      document.querySelector(".commandbar-alert").dataset.recovering,
+      notice().querySelector("button").getAttribute("aria-busy"),
       "true",
     ),
   );
-  assert.equal(
-    document
-      .querySelector(".commandbar-alert")
-      .textContent.includes("Restoring sync"),
-    true,
-  );
+  assert.match(notice().textContent, /Restoring sync/);
+  // Busy, the retry keeps the focus and takes no second press.
+  const busy = notice().querySelector("button");
+  assert.equal(busy.getAttribute("aria-disabled"), "true");
+  assert.ok(document.activeElement === busy);
   assert.equal(draft.value, "Keep this local draft");
   const newTask = document.querySelector(".sidebar-new-task");
   assert.equal(newTask.disabled, true);
   await act(async () => release(structuredClone(snapshot)));
   await waitFor(() =>
-    assert.equal(document.querySelector(".commandbar-alert"), null),
+    assert.ok(document.querySelector(".connection-notice") === null),
   );
   assert.equal(newTask.disabled, false);
   assert.equal(draft.value, "Keep this local draft");
-  assert.equal(
-    document.activeElement,
-    screen.getByRole("button", { name: "Search" }),
+  // The focus that was on the retry goes back to the input.
+  await waitFor(() => assert.ok(document.activeElement === draft));
+});
+
+test("a lost sync stays quiet while it retries, then its notice is read out once it lasts", async (ctx) => {
+  syncTiming.connectionNoticeTiming.delayMs = 3000;
+  ctx.after(() => {
+    syncTiming.connectionNoticeTiming.delayMs = 0;
+  });
+  const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  setSnapshotFailure(true);
+  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+  await act(async () => publish());
+  // The bounded reads end after about 1.9 s; the notice waits 3 s more.
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 2600)));
+  assert.ok(document.querySelector(".connection-notice") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
+    timeout: 8000,
+  });
+  const live = document.querySelector(".app-window > [role=status]");
+  await waitFor(() => assert.match(live.textContent, /Can.t sync right now/));
 });
 
 test("a committed Skill mutation is not reported as failed when the follow-up refresh fails", async (ctx) => {
@@ -12702,7 +13354,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
   setSnapshotFailure(true);
   fireEvent.click(await screen.findByRole("button", { name: "Uninstall" }));
   // The connection owner reports the sync failure once the bounded reads end.
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
     timeout: 3500,
   });
   await act(async () => {});
@@ -12711,30 +13363,6 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
     document.body.textContent,
     /The Skill change could not be completed/,
   );
-});
-
-test("connection details close with Escape and return focus to their summary", async (ctx) => {
-  const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(ctx);
-  const sidebarToggle = screen.getByRole("button", {
-    name: "Toggle task sidebar",
-  });
-  if (sidebarToggle.getAttribute("aria-expanded") === "false")
-    fireEvent.click(sidebarToggle);
-  await findRecentTaskButton(/First task/);
-  setSnapshotFailure(true);
-  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
-  await act(async () => publish());
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
-    timeout: 3500,
-  });
-  const details = document.querySelector(".commandbar-alert"),
-    summary = details.querySelector("summary");
-  fireEvent.click(summary);
-  const retry = screen.getByRole("button", { name: "Retry syncing" });
-  retry.focus();
-  fireEvent.keyDown(retry, { key: "Escape" });
-  assert.equal(details.open, false);
-  assert.equal(document.activeElement, summary);
 });
 
 test("bootstrap retry retains the root failure screen until fresh data and ping confirm readiness", async (ctx) => {
@@ -12809,7 +13437,7 @@ for (const outcome of ["committed", "timeout"]) {
     f.snapshot.revision = String(BigInt(f.snapshot.revision) + 1n);
     await act(async () => f.publish());
     await waitFor(
-      () => assert.ok(document.querySelector(".commandbar-alert")),
+      () => assert.ok(document.querySelector(".connection-notice")),
       { timeout: 3500 },
     );
     assert.equal(reads, 5);
@@ -12821,14 +13449,13 @@ for (const outcome of ["committed", "timeout"]) {
           ),
     );
     assert.equal(reads, 5);
-    assert.ok(document.querySelector(".commandbar-alert"));
+    assert.ok(document.querySelector(".connection-notice"));
     ctx.mock.method(BridgeClient.prototype, "fetchSnapshot", async (scope) =>
       productStateFixture(f.snapshot, scope),
     );
-    fireEvent.click(document.querySelector(".commandbar-alert > summary"));
     fireEvent.click(screen.getByRole("button", { name: "Retry syncing" }));
     await waitFor(() =>
-      assert.ok(document.querySelector(".commandbar-alert") === null),
+      assert.ok(document.querySelector(".connection-notice") === null),
     );
     const notice = screen.getByText(
       outcome === "committed"
@@ -14297,6 +14924,7 @@ test("same Task history refill restores the visible Run anchor despite changed e
   }
   installRunBounds();
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   assert.deepEqual(memory.reading.get("task-a").anchor, {
     runId: "2",
     offset: -50,
@@ -14500,8 +15128,12 @@ test("history anchor refill keeps the visible operation offset when its bubble c
       scrollHeight: { configurable: true, value: 1000 },
       clientHeight: { configurable: true, value: 200 },
     });
+    // The Task opens at the bottom, and the reader scrolls to the top.
+    viewport.scrollTop = 800;
+    fireEvent.scroll(viewport);
     viewport.scrollTop = 0;
     fireEvent.scroll(viewport);
+    scrollEnd(viewport);
     assert.equal(
       memory.reading.get(value.id).anchor.entryId,
       "submission:continue",

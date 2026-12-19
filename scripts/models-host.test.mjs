@@ -112,8 +112,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-/** The command bar, wired to the feedback store as app/provider.tsx does. */
-const commandBar = {
+/** The feedback port, wired to the feedback store as app/provider.tsx does. */
+const feedbackPort = {
   begin(source, audience) {
     const token = feedbackWriter.begin(source, audience);
     return (status, securityEpoch) =>
@@ -176,7 +176,7 @@ function hostHarness(ctx) {
           t: (id, values) => translate("en-US", id, values),
         },
       },
-      createElement(HostProvider, { client, feedback: commandBar }, children),
+      createElement(HostProvider, { client, feedback: feedbackPort }, children),
     );
   const raise = (name, ...values) =>
     act(() => connections.at(-1).callbacks[name](...values));

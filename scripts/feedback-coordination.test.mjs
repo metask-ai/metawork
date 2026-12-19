@@ -10,216 +10,188 @@ import {
   observeFeedback,
   quietStatus,
   resetFeedback,
-  selectCommandBarFeedback,
   settleFeedback,
-  statusVisibleInCommandBar,
 } from "../frontend/src/stores/feedback-state.ts";
 
-const account = attentionStatus("account.command_failed", { scope: "account" });
-const connection = attentionStatus("connection.refresh_failed", {
+const catalog = attentionStatus("model_setup.catalog_failed", {
+  scope: "execution",
+});
+const connection = attentionStatus("connection.notice.sync_failed", {
   scope: "connection",
 });
 
-test("local business feedback stays outside the global collection even after another source succeeds", () => {
-  const status = {
-    ...attentionStatus("workspace.selection_failed", {
-      scope: "workspace",
-      workspaceId: null,
-    }),
-    local: true,
-  };
+test("another source's success leaves a result in place", () => {
+  const status = attentionStatus("workspace.selection_failed", {
+    scope: "workspace",
+    workspaceId: null,
+  });
   let state = observeFeedback(
     createFeedbackState(),
     "workspace:selection:draft1",
     "result",
     status,
   );
-  state = observeFeedback(state, "account", "result", account);
+  state = observeFeedback(state, "models:catalog", "result", catalog);
   state = observeFeedback(state, "connection", "condition", null);
-  assert.equal(statusVisibleInCommandBar(status), false);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["account"],
-  );
+  assert.deepEqual(Object.keys(state.entries).sort(), [
+    "models:catalog",
+    "workspace:selection:draft1",
+  ]);
   assert.equal(state.entries["workspace:selection:draft1"].id, status.id);
 });
 
 test("independent Task operation results coexist and one success cannot retire the other", () => {
   const audience = { scope: "task", taskId: "t1" };
-  const first = beginFeedback(createFeedbackState(), "compact:t1", {
-    ...quietStatus("feedback.pending", audience),
-    local: true,
-  });
-  let state = settleFeedback(first.state, first.token, {
-    ...attentionStatus("compact.start_failed", audience),
-    local: true,
-  });
-  const second = beginFeedback(state, "task-model:t1", {
-    ...quietStatus("feedback.pending", audience),
-    local: true,
-  });
+  const first = beginFeedback(
+    createFeedbackState(),
+    "compact:t1",
+    quietStatus("feedback.pending", audience),
+  );
+  let state = settleFeedback(
+    first.state,
+    first.token,
+    attentionStatus("compact.start_failed", audience),
+  );
+  const second = beginFeedback(
+    state,
+    "task-model:t1",
+    quietStatus("feedback.pending", audience),
+  );
   state = settleFeedback(second.state, second.token, null);
   assert.equal(state.entries["compact:t1"].id, "compact.start_failed");
-  assert.equal(selectCommandBarFeedback(state).length, 0);
+  assert.equal(state.entries["task-model:t1"], undefined);
 });
 
-test("global ranking keeps connection first and rejects local scopes without route-dependent fallbacks", () => {
+test("connection recovery retires only its condition, not an independent result", () => {
   let state = observeFeedback(
     createFeedbackState(),
-    "account",
+    "models:catalog",
     "result",
-    account,
-  );
-  state = observeFeedback(
-    state,
-    "skills:refresh",
-    "result",
-    attentionStatus("skills.catalog_refresh_failed", { scope: "skills" }),
-  );
-  state = observeFeedback(
-    state,
-    "workspace:selection",
-    "result",
-    attentionStatus("workspace.selection_failed", {
-      scope: "workspace",
-      workspaceId: "w1",
-    }),
+    catalog,
   );
   state = observeFeedback(state, "connection", "condition", connection);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["connection", "account"],
-  );
-});
-
-test("connection recovery retires only its condition, not an independent account result", () => {
-  let state = observeFeedback(
-    createFeedbackState(),
-    "account",
-    "result",
-    account,
-  );
-  state = observeFeedback(state, "connection", "condition", connection);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((e) => e.key),
-    ["connection", "account"],
-  );
+  assert.deepEqual(Object.keys(state.entries).sort(), [
+    "connection",
+    "models:catalog",
+  ]);
   state = observeFeedback(state, "connection", "condition", null);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((e) => e.key),
-    ["account"],
-  );
+  assert.deepEqual(Object.keys(state.entries), ["models:catalog"]);
 });
 
 test("repeated snapshots preserve dismissal and do not announce again", () => {
   let state = observeFeedback(
     createFeedbackState(),
-    "account",
+    "models:catalog",
     "result",
-    account,
+    catalog,
   );
   const announcement = state.announcement;
-  state = dismissFeedback(state, "account", state.entries.account.cycle);
-  const repeated = observeFeedback(state, "account", "result", { ...account });
+  state = dismissFeedback(
+    state,
+    "models:catalog",
+    state.entries["models:catalog"].cycle,
+  );
+  const repeated = observeFeedback(state, "models:catalog", "result", {
+    ...catalog,
+  });
   assert.equal(repeated, state);
   assert.equal(repeated.announcement, announcement);
-  assert.equal(selectCommandBarFeedback(repeated).length, 0);
+  assert.equal(repeated.entries["models:catalog"].dismissed, true);
 });
 
 test("a new accepted display cycle shows the same error even when the clearing snapshot was coalesced", () => {
   let state = observeFeedback(
     createFeedbackState(),
-    "account",
+    "models:catalog",
     "result",
-    account,
+    catalog,
   );
-  state = dismissFeedback(state, "account", state.entries.account.cycle);
+  state = dismissFeedback(
+    state,
+    "models:catalog",
+    state.entries["models:catalog"].cycle,
+  );
   const oldAnnouncement = state.announcement.sequence;
   const next = beginFeedback(
     state,
-    "account",
-    quietStatus("account.updated", { scope: "account" }),
+    "models:catalog",
+    quietStatus("feedback.pending", { scope: "execution" }),
   );
-  state = settleFeedback(next.state, next.token, account);
-  assert.equal(state.entries.account.dismissed, false);
+  state = settleFeedback(next.state, next.token, catalog);
+  assert.equal(state.entries["models:catalog"].dismissed, false);
   assert.ok(state.announcement.sequence > oldAnnouncement);
-  assert.equal(selectCommandBarFeedback(state).length, 1);
-  assert.equal(observeFeedback(state, "account", "result", account), state);
+  assert.equal(
+    observeFeedback(state, "models:catalog", "result", catalog),
+    state,
+  );
 });
 
 test("late results and old dismiss actions cannot replace a newer display cycle", () => {
-  const first = beginFeedback(createFeedbackState(), "account", account);
-  const second = beginFeedback(first.state, "account", account);
+  const first = beginFeedback(createFeedbackState(), "models:catalog", catalog);
+  const second = beginFeedback(first.state, "models:catalog", catalog);
   assert.equal(feedbackTokenCurrent(second.state, first.token), false);
   assert.equal(
     settleFeedback(second.state, first.token, connection),
     second.state,
   );
   assert.equal(
-    dismissFeedback(second.state, "account", first.token.cycle),
+    dismissFeedback(second.state, "models:catalog", first.token.cycle),
     second.state,
   );
   assert.equal(feedbackTokenCurrent(second.state, second.token), true);
 });
 
 test("security/generation reset invalidates requests even if cycle numbers repeat", () => {
-  const old = beginFeedback(createFeedbackState(), "account", account);
-  const next = beginFeedback(resetFeedback(old.state), "account", account);
+  const old = beginFeedback(createFeedbackState(), "models:catalog", catalog);
+  const next = beginFeedback(
+    resetFeedback(old.state),
+    "models:catalog",
+    catalog,
+  );
   assert.equal(settleFeedback(next.state, old.token, connection), next.state);
   assert.equal(next.state.announcement, null);
-  assert.equal(next.state.entries.account.dismissed, false);
+  assert.equal(next.state.entries["models:catalog"].dismissed, false);
 });
 
 test("restored results are readable without announcing a new error", () => {
   const state = observeFeedback(
     createFeedbackState(),
-    "account",
+    "models:catalog",
     "result",
-    account,
+    catalog,
     false,
   );
   assert.equal(state.announcement, null);
-  assert.equal(selectCommandBarFeedback(state).length, 1);
+  assert.equal(state.entries["models:catalog"].dismissed, false);
 });
 
 test("retiring one source cannot remove an independent result on the same object", () => {
   let state = observeFeedback(
     createFeedbackState(),
-    "account:operation",
+    "models:catalog",
     "result",
-    account,
+    catalog,
   );
   state = observeFeedback(
     state,
-    "account:recharge",
+    "model-effort:fixture",
     "result",
-    attentionStatus("account.recharge_open_failed", { scope: "account" }),
+    attentionStatus("model_picker.effort_not_saved", { scope: "execution" }),
   );
-  state = observeFeedback(state, "account:recharge", "result", null);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["account:operation"],
-  );
-});
-
-test("Task results are retained locally without a path into the global collection", () => {
-  let state = observeFeedback(createFeedbackState(), "stop:t2", "result", {
-    ...attentionStatus("run.stop_failed", { scope: "task", taskId: "t2" }),
-    local: true,
-  });
-  state = observeFeedback(state, "account", "result", account);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["account"],
-  );
-  assert.equal(state.entries["stop:t2"].audience.taskId, "t2");
+  state = observeFeedback(state, "model-effort:fixture", "result", null);
+  assert.deepEqual(Object.keys(state.entries), ["models:catalog"]);
 });
 
 test("security cleaning preserves non-Account tokens, cycles and dismissal but clears all diagnostic copies", () => {
-  let state = observeFeedback(createFeedbackState(), "account", "result", {
-    ...account,
-    diagnostic: "old account diagnostic",
-  });
+  let state = observeFeedback(
+    createFeedbackState(),
+    "account:recharge:settings",
+    "result",
+    {
+      ...attentionStatus("account.recharge_open_failed", { scope: "account" }),
+      diagnostic: "old account diagnostic",
+    },
+  );
   const started = beginFeedback(state, "compact:t1", {
     ...attentionStatus("run.compact_failed", { scope: "task", taskId: "t1" }),
     diagnostic: "old diagnostic",
@@ -234,7 +206,7 @@ test("security cleaning preserves non-Account tokens, cycles and dismissal but c
   assert.equal(feedbackTokenCurrent(state, started.token), true);
   assert.equal(state.entries["compact:t1"].dismissed, true);
   assert.equal(state.entries["compact:t1"].diagnostic, undefined);
-  assert.equal(state.entries.account, undefined);
+  assert.equal(state.entries["account:recharge:settings"], undefined);
   assert.equal(state.announcement, null);
   state = settleFeedback(
     state,

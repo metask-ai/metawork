@@ -41,7 +41,7 @@ test("English is the complete source catalog and zh-CN has exact key parity", ()
   }
 });
 
-test("command bar product copy never interpolates raw diagnostics", () => {
+test("feedback product copy never interpolates raw diagnostics", () => {
   const attentionMessages = [
     "workspace.selection_failed",
     "task.create_failed",

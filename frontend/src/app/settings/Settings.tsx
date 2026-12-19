@@ -7,6 +7,7 @@ import type { AccountCommands } from "../../features/account/hooks.ts";
 import type { Updates } from "../../features/account/update-model.ts";
 import { AutomaticErrorReportsSettings } from "../../features/feedback/AutomaticErrorReportsSettings.tsx";
 import { GlobalInstructions } from "../../features/instructions/GlobalInstructions.tsx";
+import { Memory } from "../../features/memory/Memory.tsx";
 import type { ModelConfiguration } from "../../features/models/hooks.ts";
 import { ModelSettings } from "../../features/models/ModelSettings.tsx";
 import { ArchivedTaskSettings } from "../../features/tasks/ArchivedTaskSettings.tsx";
@@ -32,6 +33,7 @@ import { SettingsPage } from "./SettingsPage.tsx";
 export function Settings({
   snapshot,
   focusTarget,
+  onSectionChange,
   onBack,
   legacyImport,
   automaticErrorReports,
@@ -43,6 +45,8 @@ export function Settings({
 }: {
   snapshot: AppSnapshot;
   focusTarget: SettingsFocusTarget;
+  /** The section shown, as it changes. */
+  onSectionChange?: (section: string) => void;
   onBack: () => void;
   /** Transition T4: the row offering to import old credentials, if any. */
   legacyImport: ReactNode;
@@ -69,6 +73,7 @@ export function Settings({
   return (
     <SettingsPage
       focusTarget={focusTarget}
+      onSectionChange={onSectionChange}
       onBack={onBack}
       general={
         <GeneralSettings
@@ -110,6 +115,7 @@ export function Settings({
       instructions={(headingRef) => (
         <GlobalInstructions headingRef={headingRef} />
       )}
+      memory={(headingRef) => <Memory headingRef={headingRef} />}
       archived={<ArchivedTaskSettings tasks={snapshot.taskIndex} />}
       about={
         <AboutSettingsContent

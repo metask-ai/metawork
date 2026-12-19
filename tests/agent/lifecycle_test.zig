@@ -1097,7 +1097,7 @@ test "GenerateImage fixture initializer uses the same fixed tool as product init
     }
     try std.testing.expect(fake_core.image_tool_seen);
     const session = try openSession(runtime);
-    try std.testing.expectEqual(@as(usize, 18), fake_core.last_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 19), fake_core.last_allowed_tool_count);
     try std.testing.expectEqualStrings("GenerateImage", std.mem.sliceTo(&fake_core.last_allowed_tool_names[10], 0));
     const run_id = try session.prepareRun(.{ .text = "ordinary text remains available" });
     var run = try session.beginRun(run_id);
@@ -3779,7 +3779,7 @@ test "Agent Runtime applies the fixed MetaWork built-in and Host tool surface to
     defer closeSession(session, .session_close) catch {};
 
     const expected = [_][]const u8{
-        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "PresentFiles", "ManageMcp", "GenerateVideo", "ViewImage", "ReadOffice", "LoadPythonRuntime", "ManageScheduledTasks",
+        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "PresentFiles", "ManageMcp", "GenerateVideo", "ViewImage", "ReadOffice", "LoadPythonRuntime", "ManageScheduledTasks", "ManageMemory",
     };
     try std.testing.expectEqual(expected.len, fake_core.last_allowed_tool_count);
     for (expected, 0..) |name, index| {
@@ -6581,6 +6581,45 @@ test "a refused document is left out while the other one is installed" {
         // The Session stays usable for the turn that follows.
         try runFixtureTurn(session, "turn after a refusal");
     }
+}
+
+test "the memory section sits before the user's instructions and is the first thing a refused profile drops" {
+    const memory_text = "# Memory\n\nMEMORY-SECTION-MARKER";
+    fake_core.reset();
+    const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const base = rawSession(session).prompt_profile;
+    try std.testing.expectEqual(
+        lifecycle.InstructionsApplied{ .global = true, .project = true, .memory = true },
+        try session.setInstructions(.{ .global = global_document, .project = project_document, .memory = memory_text }),
+    );
+    const all = rawSession(session).prompt_profile;
+    try std.testing.expectEqual(base.count + 3, all.count);
+    const memory = all.find("host:memory").?;
+    try std.testing.expectEqual(wire.PROMPT_OP_ADD, all.ops[memory]);
+    try std.testing.expectEqual(@as(i64, 9700), all.orders[memory]);
+    try std.testing.expect(memory < all.find("host:user-instructions-global").?);
+    try std.testing.expectEqualStrings(memory_text, all.sectionText(memory));
+
+    // Refused with the section: the same documents without it, in one call more.
+    fake_core.prompt_reject_marker = "MEMORY-SECTION-MARKER";
+    const updates = fake_core.prompt_updates;
+    try std.testing.expectEqual(
+        lifecycle.InstructionsApplied{ .global = true, .project = true },
+        try session.setInstructions(.{ .global = global_document, .project = project_document, .memory = memory_text }),
+    );
+    try std.testing.expectEqual(updates + 2, fake_core.prompt_updates);
+    try std.testing.expect(rawSession(session).prompt_profile.find("host:memory") == null);
+    fake_core.prompt_reject_marker = null;
+
+    // A section the Agent would not offer Core is refused whole.
+    for ([_][]const u8{ "", "nul\x00inside", "\xff\xfe" }) |bad|
+        try std.testing.expectError(error.InvalidInstructions, session.setInstructions(.{ .memory = bad }));
+    try runFixtureTurn(session, "turn after the memory section");
 }
 
 test "instruction failures keep the installed profile or close admission on Core's broken contract" {

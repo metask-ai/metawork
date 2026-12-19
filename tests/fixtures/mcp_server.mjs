@@ -103,6 +103,16 @@ function startHttp() {
             return;
           }
         }
+        // --http-status: a server that is up and answers every MCP request
+        // with this status and no MCP message, as a 503 during an outage.
+        if (options.httpStatus !== null && request.url.startsWith("/mcp")) {
+          response
+            .writeHead(options.httpStatus, {
+              "Content-Type": "application/json",
+            })
+            .end('{"error":"fixture status"}');
+          return;
+        }
         if (
           options.framing === "ping" &&
           request.method === "DELETE" &&
@@ -220,6 +230,85 @@ function startHttp() {
           if (options.dropFirstToolCall) {
             respondAfterLostToolResponse(payload, response, providerCalls);
             providerCalls += 1;
+            return;
+          }
+          // The memory cases: like `install-model` below, the request file
+          // lists the Host tool calls a Run makes, `{tool, input}` each, and
+          // each result is traced as `manage-result`. Every request is also
+          // traced as `memory-request`: the tools it offered and the system
+          // prompt's memory section, from its heading to the next top-level
+          // heading, or null without one.
+          if (payload.model === "memory-model") {
+            const system =
+              typeof payload.system === "string"
+                ? payload.system
+                : (payload.system ?? []).map((part) => part.text ?? "").join("\n");
+            const start = system.indexOf("# Memory\n");
+            let memory = null;
+            if (start >= 0) {
+              const rest = system.slice(start + 1);
+              const next = rest.search(/\n# /);
+              memory = next < 0 ? system.slice(start) : system.slice(start, start + 1 + next);
+            }
+            const messages = payload.messages ?? [];
+            let userIndex = -1;
+            for (let index = messages.length - 1; index >= 0; index -= 1)
+              if (
+                messages[index].role === "user" &&
+                !(
+                  Array.isArray(messages[index].content)
+                    ? messages[index].content
+                    : []
+                ).some((part) => part.type === "tool_result")
+              ) {
+                userIndex = index;
+                break;
+              }
+            const user = messages[userIndex]?.content;
+            trace({
+              transport: "provider",
+              direction: "memory-request",
+              user:
+                typeof user === "string"
+                  ? user
+                  : (user ?? []).map((part) => part.text ?? "").join("\n"),
+              tools: (payload.tools ?? []).map((tool) => tool.name),
+              memory,
+            });
+            let calls = 0;
+            for (const message of messages.slice(userIndex + 1))
+              for (const part of Array.isArray(message.content)
+                ? message.content
+                : []) {
+                if (part.type === "tool_use") calls += 1;
+                // Each result once: only those this request adds.
+                if (part.type === "tool_result" && message === messages.at(-1))
+                  trace({
+                    transport: "provider",
+                    direction: "manage-result",
+                    isError: part.is_error === true,
+                    content:
+                      typeof part.content === "string"
+                        ? part.content
+                        : JSON.stringify(part.content),
+                  });
+              }
+            const requested = JSON.parse(
+              readFileSync(options.installRequestFile, "utf8"),
+            );
+            const sequence = Array.isArray(requested) ? requested : [requested];
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            const next = sequence[calls];
+            response.end(
+              calls >= sequence.length
+                ? protocolTextSse("anthropic", "Memory step done.")
+                : protocolToolSse(
+                    "anthropic",
+                    messages.length,
+                    next.tool,
+                    next.input,
+                  ),
+            );
             return;
           }
           // The install request file holds one ManageMcp call, or an array
@@ -1071,6 +1160,22 @@ async function handle(message, send) {
                   },
                 ]
               : []),
+            // --rejected-tool: one more tool a client must reject while the
+            // listing stays valid: it requires a field its schema never
+            // declares.
+            ...(options.rejectedTool
+              ? [
+                  {
+                    name: "rejected_echo",
+                    description: "Requires an undeclared field",
+                    inputSchema: {
+                      type: "object",
+                      properties: {},
+                      required: ["text"],
+                    },
+                  },
+                ]
+              : []),
           ],
         }),
       );
@@ -1234,6 +1339,8 @@ function parseOptions(args) {
   let requireEnv = false;
   let dropFirstToolCall = false;
   let brokenToolCalls = 0;
+  let httpStatus = null;
+  let rejectedTool = false;
   for (let index = 0; index < args.length; index += 1) {
     switch (args[index]) {
       case "--protocol":
@@ -1293,6 +1400,12 @@ function parseOptions(args) {
       case "--expected-bearer":
         expectedBearer = args[(index += 1)] ?? null;
         break;
+      case "--http-status":
+        httpStatus = Number(args[(index += 1)] ?? "");
+        break;
+      case "--rejected-tool":
+        rejectedTool = true;
+        break;
       default:
         throw new Error(`unknown MCP fixture option: ${args[index]}`);
     }
@@ -1312,7 +1425,11 @@ function parseOptions(args) {
     brokenToolCalls < 0 ||
     !Number.isSafeInteger(ttlMs) ||
     ttlMs < 1 ||
-    ttlMs > 60_000
+    ttlMs > 60_000 ||
+    (httpStatus !== null &&
+      (!Number.isSafeInteger(httpStatus) ||
+        httpStatus < 100 ||
+        httpStatus > 599))
   )
     throw new Error("invalid MCP fixture configuration");
   return {
@@ -1335,5 +1452,7 @@ function parseOptions(args) {
     requireEnv,
     dropFirstToolCall,
     brokenToolCalls,
+    httpStatus,
+    rejectedTool,
   };
 }

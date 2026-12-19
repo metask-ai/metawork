@@ -293,6 +293,9 @@ const Entry = struct {
     /// What a Run someone is there to answer reaches the Host's scheduled
     /// tasks through, by calling back. Lives as long as the Session.
     scheduled_tasks: ScheduledTasks = undefined,
+    /// What a Run that uses memory reaches the Host's memory through, by
+    /// calling back. Lives as long as the Session.
+    memory: Memory = undefined,
     /// The file delivery and media stand-ins of prepared Runs, until the Run
     /// is over. Under the registry's lock.
     effects: std.AutoHashMapUnmanaged(u64, *RunEffects) = .empty,
@@ -403,6 +406,47 @@ const ScheduledTasks = struct {
     }
 };
 
+/// The ManageMemory capability a Run is given, standing in for the Host's:
+/// each call goes to the UI half, which queues it for its main thread; the
+/// answer comes back as `answer_memory`.
+const Memory = struct {
+    server: *Server,
+    handle: u64,
+
+    fn input(self: *Memory, task_id: u64) contract.ManageMemoryInput {
+        return .{
+            .context = self,
+            .allocator = self.server.allocator,
+            .task_id = task_id,
+            .submit_fn = submit,
+        };
+    }
+
+    fn submit(
+        context: *anyopaque,
+        run: contract.manage_memory.RunIdentity,
+        submission: contract.manage_memory.Submission,
+    ) contract.manage_memory.Submitted {
+        const self: *Memory = @ptrCast(@alignCast(context));
+        const answer = callBack(self.server, .memory, self.handle, .{
+            .task_id = run.task_id,
+            .run_id = run.run_id,
+            .generation = run.generation,
+            .request_id = submission.request_id,
+            .arguments = submission.arguments.bytes,
+        }, null) orelse return .unavailable;
+        var value = answer;
+        defer value.deinit();
+        // Queued, the call is the Host's now, as its own copy; this one is
+        // released here, since the caller no longer holds it.
+        if (value.value == .queued) {
+            var sent = submission.arguments;
+            sent.deinit();
+        }
+        return value.value;
+    }
+};
+
 /// Every Session this half has opened.
 ///
 /// Request threads use it concurrently, so it has one lock, and nothing
@@ -425,6 +469,7 @@ const Registry = struct {
         self.next += 1;
         entry.mcp_manage = .{ .server = half, .handle = self.next };
         entry.scheduled_tasks = .{ .server = half, .handle = self.next };
+        entry.memory = .{ .server = half, .handle = self.next };
         self.entries.putAssumeCapacity(self.next, entry);
         return self.next;
     }
@@ -916,9 +961,13 @@ fn answerSession(
                 entry.scheduled_tasks.input(value.task_id)
             else
                 null;
+            const memory: ?contract.ManageMemoryInput = if (request.memory) |value|
+                entry.memory.input(value.task_id)
+            else
+                null;
             if (request.image == null and request.video == null and !request.delivery and request.vision == null and !request.office) {
-                break :prepared reply(self, method, if (mcp_manage != null or scheduled_tasks != null)
-                    session.prepareRunWithSchedule(request.input, null, null, mcp_manage, null, null, null, scheduled_tasks)
+                break :prepared reply(self, method, if (mcp_manage != null or scheduled_tasks != null or memory != null)
+                    session.prepareRunWithSchedule(request.input, null, null, mcp_manage, null, null, null, scheduled_tasks, memory)
                 else
                     session.prepareRun(request.input));
             }
@@ -932,6 +981,7 @@ fn answerSession(
                 if (request.vision != null) effects.visionInput() else null,
                 if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .python_runtime_fn = RunEffects.loadPythonRuntime } else null,
                 scheduled_tasks,
+                memory,
             ) catch |err| {
                 effects.destroy();
                 break :prepared replyError(self, err);
@@ -951,6 +1001,7 @@ fn answerSession(
         .respond_permission => reply(self, method, session.respondPermission(request.run_id, request.request_id, request.choice)),
         .release_ui_unanswered => reply(self, method, session.releaseUiUnanswered(request.run_id, request.request_id)),
         .answer_scheduled_tasks => reply(self, method, session.answerScheduledTasks(request.run_id, request.request_id, request.succeeded, request.bytes)),
+        .answer_memory => reply(self, method, session.answerMemory(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),
         .pending_ui_observation => unreachable, // answered on the forwarder
         .capture_restore_inputs => captured: {

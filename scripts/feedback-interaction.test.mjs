@@ -5,6 +5,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, StrictMode } from "react";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 const fixture = JSON.parse(
@@ -88,6 +89,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+await holdSyncFailures(vite);
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
@@ -249,7 +251,13 @@ async function setup(
   };
 }
 
-test("dismissing a refresh scheduling failure keeps its live recovery action available", async (ctx) => {
+const text = (id, values) => translate("en-US", id, values);
+/** The window's one live region, which reads out what it is given once. */
+const liveRegion = () => document.querySelector(".app-window > [role=status]");
+const accountNotices = () =>
+  document.querySelectorAll(".settings-page .feedback-notice");
+
+test("a sign-in refresh that cannot be scheduled says so beside its retry, until the retry restores it", async (ctx) => {
   const app = await setup(ctx, "refresh_schedule_failed");
   Object.assign(app.snapshot.account, {
     state: "authenticated",
@@ -264,8 +272,10 @@ test("dismissing a refresh scheduling failure keeps its live recovery action ava
   });
   await app.publish();
   const user = await app.openAccount();
-  await user.click(screen.getByRole("button", { name: "Dismiss this notice" }));
-  assert.ok(!document.querySelector(".settings-page .feedback-notice"));
+  assert.equal(
+    accountNotices()[0]?.textContent,
+    text("account.error.refresh_schedule"),
+  );
   const retry = screen.getByRole("button", { name: "Retry sign-in refresh" });
   assert.ok(
     retry.closest(".settings-identity-row"),
@@ -289,9 +299,10 @@ test("dismissing a refresh scheduling failure keeps its live recovery action ava
   await waitFor(() =>
     assert.ok(!screen.queryByRole("button", { name: "Retry sign-in refresh" })),
   );
+  assert.equal(accountNotices().length, 0);
 });
 
-test("retrying an unconfirmed login reports only its own outcome, once", async (ctx) => {
+test("retrying an unconfirmed login reports only its own outcome, once, beside the retry", async (ctx) => {
   const app = await setup(ctx, "metask_service_unavailable", {
     state: "checking",
     actions: {
@@ -316,14 +327,13 @@ test("retrying an unconfirmed login reports only its own outcome, once", async (
     return { accepted: true, errorCode: "none", attemptId: "9" };
   };
   await user.click(screen.getByRole("button", { name: "Try again now" }));
-  const notice = () =>
-    document.querySelector(".settings-page .feedback-notice")?.textContent;
-  await waitFor(() => assert.match(notice(), /request received/));
-  const live = document.querySelector(".commandbar-alert-slot > [role=status]");
+  await waitFor(() => assert.equal(app.controls.attempts, 1));
+  const live = liveRegion();
   await app.publish();
   await new Promise((resolve) => setTimeout(resolve, 75));
-  assert.match(notice(), /request received/);
-  assert.doesNotMatch(live.textContent, /at the time/);
+  // Underway: neither a "received" nor an earlier result is shown.
+  assert.equal(accountNotices().length, 0);
+  assert.equal(live.textContent, "");
 
   // It ends as the attempt before it did, and is reported all the same.
   app.snapshot.account.actions.retry = true;
@@ -334,8 +344,10 @@ test("retrying an unconfirmed login reports only its own outcome, once", async (
     safeDiagnostic: app.snapshot.account.safeDiagnostic,
   };
   await app.publish();
-  await waitFor(() => assert.match(notice(), /at the time/));
-  assert.match(live.textContent, /at the time/);
+  const reason = text("account.feedback.service_unavailable");
+  await waitFor(() => assert.equal(accountNotices()[0]?.textContent, reason));
+  assert.ok(accountNotices()[0].closest("#settings-account"));
+  assert.equal(live.textContent, reason);
   const announced = live.firstElementChild;
 
   // Attempts nobody asked for say nothing new.
@@ -345,27 +357,31 @@ test("retrying an unconfirmed login reports only its own outcome, once", async (
     await new Promise((resolve) => setTimeout(resolve, 75));
   }
   assert.ok(live.firstElementChild === announced);
+  assert.equal(accountNotices().length, 1);
 });
 
-test("restored account result is local and silent; details collapse keeps focus and dismissal survives repeated snapshots", async (ctx) => {
+test("a restored sign-out reason shows in Account settings without being read out; its diagnostics collapse and keep focus", async (ctx) => {
   const app = await setup(ctx);
-  const live = document.querySelector(".commandbar-alert-slot > [role=status]");
+  const live = liveRegion();
   assert.equal(live.textContent, "");
-  assert.doesNotMatch(
-    document.querySelector(".commandbar-alert summary").textContent,
-    /Metask was unavailable/,
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
   const user = await app.openAccount();
-  assert.match(
-    document.querySelector(".feedback-notice").textContent,
-    /at the time/,
-  );
+  const reason = text("account.feedback.service_unavailable");
+  assert.equal(accountNotices()[0]?.textContent, reason);
   assert.ok(
     !document.querySelector(".feedback-notice-details"),
     "details must be collapsed",
   );
   assert.ok(
     screen.queryByRole("button", { name: "Technical details" }) === null,
+  );
+  // What the account is, not a result: it cannot be dismissed.
+  assert.ok(
+    screen.queryByRole("button", { name: "Dismiss this notice" }) === null,
   );
   const details = screen.getByText("Account diagnostics");
   await user.click(details);
@@ -383,45 +399,31 @@ test("restored account result is local and silent; details collapse keeps focus 
     document.activeElement === details,
     "focus stays on details button",
   );
-  assert.ok(
-    !document.querySelector(".feedback-notice-details"),
-    "details must be collapsed",
-  );
-  await user.click(screen.getByRole("button", { name: "Dismiss this notice" }));
-  await waitFor(() =>
-    assert.ok(
-      document.activeElement === document.querySelector("#settings-account h2"),
-      "focus returns to Account heading",
-    ),
-  );
   await app.publish();
   await new Promise((resolve) => setTimeout(resolve, 75));
-  assert.ok(
-    !document.querySelector(".feedback-notice"),
-    "notice must be absent",
-  );
-  await user.click(screen.getByText("Account diagnostics"));
-  assert.ok(document.querySelector(".feedback-diagnostics pre"));
+  assert.equal(accountNotices()[0]?.textContent, reason);
+  assert.equal(live.textContent, "");
 });
 
-test("accepted account retry reopens the same coalesced error once and finishes the received display", async (ctx) => {
+test("a sign-in that fails with the reason already shown is read out once", async (ctx) => {
   const app = await setup(ctx);
   const user = await app.openAccount();
-  await user.click(screen.getByRole("button", { name: "Dismiss this notice" }));
   await user.click(screen.getByRole("button", { name: "Sign in with Metask" }));
+  const reason = text("account.feedback.service_unavailable");
+  const live = liveRegion();
   await waitFor(() =>
-    assert.match(
-      document.querySelector(".feedback-notice")?.textContent ?? "",
-      /at the time/,
+    assert.equal(
+      live.textContent,
+      text("account.sign_in_incomplete_because", { reason }),
     ),
   );
   assert.equal(app.controls.attempts, 1);
-  assert.doesNotMatch(
-    document.querySelector(".feedback-notice").textContent,
-    /awaiting current state/,
+  assert.equal(accountNotices().length, 1);
+  assert.match(
+    accountNotices()[0].textContent,
+    new RegExp(`^${text("account.sign_in_incomplete")}`),
   );
-  const live = document.querySelector(".commandbar-alert-slot > [role=status]");
-  assert.match(live.textContent, /at the time/);
+  assert.ok(accountNotices()[0].textContent.includes(reason));
   const announced = live.firstElementChild;
   await app.publish();
   await new Promise((resolve) => setTimeout(resolve, 75));
@@ -429,10 +431,7 @@ test("accepted account retry reopens the same coalesced error once and finishes 
     live.firstElementChild === announced,
     "repeat must not replace announcement",
   );
-  assert.equal(
-    document.querySelectorAll(".settings-page .feedback-notice").length,
-    1,
-  );
+  assert.equal(accountNotices().length, 1);
 });
 
 test("an accepted command with failed sync has only connection sync feedback; recovery observes the account result", async (ctx) => {
@@ -451,42 +450,45 @@ test("an accepted command with failed sync has only connection sync feedback; re
     return { accepted: true, errorCode: "none", attemptId: "71" };
   };
   fireEvent.click(screen.getByRole("button", { name: "Sign in with Metask" }));
+  // Over Settings, the lost sync is the page's first line.
   await waitFor(
     () =>
       assert.match(
-        document.querySelector(".commandbar-alert summary")?.textContent ?? "",
-        /Sync failed/,
+        document.querySelector(".page-with-notice > .connection-notice")
+          ?.textContent ?? "",
+        /Can.t sync right now/,
       ),
     { timeout: 7000 },
   );
-  assert.match(
-    document.querySelector(".settings-page .feedback-notice").textContent,
-    /request received/,
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
+  assert.equal(accountNotices().length, 0);
   assert.doesNotMatch(
     document.querySelector(".settings-page").textContent,
     /latest state.*loaded|sync failed|already succeeded/i,
   );
   await app.closeSettings();
   app.controls.failRead = false;
-  fireEvent.click(document.querySelector(".commandbar-alert summary"));
   fireEvent.click(screen.getByRole("button", { name: "Retry syncing" }));
+  const reason = text("account.feedback.service_unavailable");
   await waitFor(() =>
     assert.equal(
-      document.querySelector(".commandbar-alert summary")?.textContent,
-      "View account operation result",
+      liveRegion().textContent,
+      text("account.sign_in_incomplete_because", { reason }),
     ),
+  );
+  assert.ok(document.querySelector(".connection-notice") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
   assert.equal(app.controls.attempts, 1);
   await app.openAccount();
-  assert.match(
-    document.querySelector(".settings-page .feedback-notice").textContent,
-    /at the time/,
-  );
-  assert.doesNotMatch(
-    document.querySelector(".settings-page .feedback-notice").textContent,
-    /request received/,
-  );
+  assert.ok(accountNotices()[0].textContent.includes(reason));
 });
 
 test("a successful snapshot cannot confirm a timed out account mutation or replay it", async (ctx) => {
@@ -497,117 +499,94 @@ test("a successful snapshot cannot confirm a timed out account mutation or repla
   };
   const reads = app.controls.reads;
   fireEvent.click(screen.getByRole("button", { name: "Sign in with Metask" }));
-  await waitFor(() =>
-    assert.match(
-      document.querySelector(".feedback-notice")?.textContent ?? "",
-      /outcome is not confirmed/,
-    ),
-  );
+  // The outcome is unknown: the log says so; the account is read again.
   await waitFor(() => assert.ok(app.controls.reads > reads));
   await app.publish();
   await new Promise((resolve) => setTimeout(resolve, 75));
-  assert.match(
-    document.querySelector(".feedback-notice").textContent,
-    /outcome is not confirmed/,
-  );
+  assert.equal(accountNotices().length, 0);
+  assert.equal(liveRegion().textContent, "");
   assert.equal(app.controls.attempts, 1);
 });
 
-test("an unconfirmed command cannot hide a later Account rejection in the same generation", async (ctx) => {
+test("after a command whose outcome is unknown, a sign-in the Host ends still shows and is read out", async (ctx) => {
   const app = await setup(ctx, "none");
   await app.openAccount();
   app.controls.invoke = () => {
     throw new BridgeCommandTimeoutError("metawork.account.login", 10);
   };
+  const reads = app.controls.reads;
   fireEvent.click(screen.getByRole("button", { name: "Sign in with Metask" }));
-  await waitFor(() =>
-    assert.match(
-      document.querySelector(".feedback-notice")?.textContent ?? "",
-      /outcome is not confirmed/,
-    ),
-  );
+  await waitFor(() => assert.ok(app.controls.reads > reads));
   app.snapshot.account.errorCode = "metask_unauthorized";
   app.snapshot.account.safeDiagnostic = "new safe rejection";
   await app.publish();
-  await waitFor(() =>
-    assert.match(
-      document.querySelector(".feedback-notice")?.textContent ?? "",
-      /rejected.*credential/i,
-    ),
-  );
-  assert.doesNotMatch(
-    document.querySelector(".feedback-notice").textContent,
-    /outcome is not confirmed/,
-  );
+  const reason = text("account.error.metask_access");
+  await waitFor(() => assert.equal(accountNotices()[0]?.textContent, reason));
+  assert.equal(liveRegion().textContent, reason);
   assert.equal(app.controls.attempts, 1);
 });
 
-test("changed safe diagnostics resume recent-result observation even when the error code repeats", async (ctx) => {
+test("Account diagnostics follow the account's own as they change", async (ctx) => {
   const app = await setup(ctx);
   const user = await app.openAccount();
-  app.controls.invoke = () => {
-    throw new BridgeCommandTimeoutError("metawork.account.login", 10);
-  };
-  fireEvent.click(screen.getByRole("button", { name: "Sign in with Metask" }));
-  await waitFor(() =>
-    assert.match(
-      document.querySelector(".feedback-notice")?.textContent ?? "",
-      /outcome is not confirmed/,
-    ),
-  );
   app.snapshot.account.safeDiagnostic = "changed safe diagnostic";
   await app.publish();
+  await user.click(screen.getByText("Account diagnostics"));
   await waitFor(() =>
-    assert.match(
-      document.querySelector(".feedback-notice")?.textContent ?? "",
-      /at the time/,
+    assert.equal(
+      document.querySelector(".feedback-diagnostics pre")?.textContent,
+      "changed safe diagnostic",
     ),
   );
-  await user.click(screen.getByText("Account diagnostics"));
-  assert.equal(
-    document.querySelector(".feedback-notice-details").textContent,
-    "changed safe diagnostic",
-  );
-  assert.equal(app.controls.attempts, 1);
+  assert.equal(app.controls.attempts, 0);
 });
 
-test("independent account result remains accessible alongside a connection failure", async (ctx) => {
+test("a lost sync takes the sign-in notice's place under the input, and gives it back", async (ctx) => {
   const app = await setup(ctx);
+  // The Metask model in use needs the account.
+  Object.assign(app.snapshot.models, { availability: "needs_authentication" });
+  Object.assign(app.snapshot.models.providers[0], {
+    catalogState: "needs_authentication",
+    models: [],
+  });
+  await app.publish();
+  const signIn = () => document.querySelector(".composer-sign-in-notice");
+  await waitFor(() =>
+    assert.ok(
+      signIn()?.textContent.includes(
+        text("account.feedback.service_unavailable"),
+      ),
+    ),
+  );
   app.controls.failRead = true;
   await app.publish();
-  await waitFor(
-    () =>
-      assert.match(
-        document.querySelector(".commandbar-alert summary")?.textContent ?? "",
-        /View feedback \(2\)/,
-      ),
-    { timeout: 7000 },
-  );
-  fireEvent.click(document.querySelector(".commandbar-alert summary"));
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
+    timeout: 7000,
+  });
+  assert.ok(signIn() === null);
   assert.ok(
-    screen.getByRole("button", { name: "View account operation result" }),
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
-  assert.ok(screen.getByRole("button", { name: "Retry syncing" }));
   app.controls.failRead = false;
   const retry = screen.getByRole("button", { name: "Retry syncing" });
   act(() => retry.focus());
   fireEvent.click(retry);
   await waitFor(() =>
-    assert.equal(
-      document.querySelector(".commandbar-alert summary")?.textContent,
-      "View account operation result",
-    ),
+    assert.ok(document.querySelector(".connection-notice") === null),
   );
+  assert.ok(signIn());
+  // The retry that had the focus is gone: the focus goes back to the input.
   await waitFor(() =>
     assert.ok(
-      document.activeElement ===
-        document.querySelector(".commandbar-alert summary"),
-      "removing the focused retry returns focus to the remaining feedback entry",
+      document.activeElement?.matches("textarea"),
+      "removing the focused retry returns focus to the input",
     ),
   );
 });
 
-test("a rejected command result survives unrelated snapshots and is not misreported as an accepted operation", async (ctx) => {
+test("a refused command says nothing; the account shows where it stands", async (ctx) => {
   const app = await setup(ctx, "none");
   await app.openAccount();
   app.controls.invoke = () => ({
@@ -615,40 +594,36 @@ test("a rejected command result survives unrelated snapshots and is not misrepor
     errorCode: "invalid_state",
     attemptId: null,
   });
+  const reads = app.controls.reads;
   fireEvent.click(screen.getByRole("button", { name: "Sign in with Metask" }));
-  await waitFor(() =>
-    assert.match(
-      document.querySelector(".feedback-notice")?.textContent ?? "",
-      /no longer available/i,
-    ),
-  );
-  const notice = document.querySelector(".feedback-notice").textContent;
+  await waitFor(() => assert.ok(app.controls.reads > reads));
   await app.publish();
   await new Promise((resolve) => setTimeout(resolve, 75));
-  assert.equal(document.querySelector(".feedback-notice").textContent, notice);
+  assert.equal(accountNotices().length, 0);
+  assert.equal(liveRegion().textContent, "");
   assert.equal(app.controls.attempts, 1);
 });
 
 test("a new authoritative recent result removes the old account error without declaring service recovery", async (ctx) => {
   const app = await setup(ctx);
   await app.openAccount();
-  assert.ok(document.querySelector(".feedback-notice"));
+  assert.equal(accountNotices().length, 1);
   app.snapshot.account.errorCode = "none";
   app.snapshot.account.safeDiagnostic = "";
   await app.publish();
   await waitFor(() =>
-    assert.ok(
-      !document.querySelector(".settings-page .feedback-notice"),
-      "account notice must be absent",
-    ),
+    assert.equal(accountNotices().length, 0, "account notice must be absent"),
   );
   assert.ok(
-    !document.querySelector(".commandbar-alert"),
+    !document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ),
     "global marker must be absent",
   );
+  assert.equal(liveRegion().textContent, "");
 });
 
-test("security reset clears disclosure and dismissal; late accepted command cannot restore an old cycle", async (ctx) => {
+test("security reset collapses the disclosure; a late accepted command cannot restore an old cycle", async (ctx) => {
   const app = await setup(ctx);
   const user = await app.openAccount();
   await user.click(screen.getByText("Account diagnostics"));
@@ -661,28 +636,17 @@ test("security reset clears disclosure and dismissal; late accepted command cann
   await waitFor(() => assert.equal(typeof resolve, "function"));
   app.snapshot.securityEpoch = "2";
   await app.publish();
-  await waitFor(() =>
-    assert.match(
-      document.querySelector(".settings-page .feedback-notice")?.textContent ??
-        "",
-      /at the time/,
-    ),
-  );
+  const reason = text("account.feedback.service_unavailable");
+  await waitFor(() => assert.equal(accountNotices()[0]?.textContent, reason));
   assert.ok(
-    !document.querySelector(".feedback-notice-details"),
+    !document.querySelector(".feedback-diagnostics[open]"),
     "details must be collapsed",
   );
   await act(async () =>
     resolve({ accepted: true, errorCode: "none", attemptId: "old" }),
   );
-  assert.match(
-    document.querySelector(".settings-page .feedback-notice").textContent,
-    /at the time/,
-  );
-  assert.doesNotMatch(
-    document.querySelector(".settings-page .feedback-notice").textContent,
-    /request received/,
-  );
+  assert.equal(accountNotices().length, 1);
+  assert.equal(accountNotices()[0].textContent, reason);
   assert.equal(
     screen.getByRole("button", { name: "Sign in with Metask" }).disabled,
     false,
@@ -733,7 +697,7 @@ test("the account observes a snapshot as it is accepted, before the commit that 
   const stop = feedbackStore.subscribe(() => {
     if (
       observed ||
-      feedbackStore.get().entries["account:operation"]?.id !==
+      feedbackStore.get().announcement?.status.id !==
         "account.feedback.rate_limited"
     )
       return;
@@ -751,11 +715,34 @@ test("the account observes a snapshot as it is accepted, before the commit that 
     stop();
   }
   // Observed with its snapshot accepted, before any commit showed that
-  // snapshot: the feedback renders in the same commit as the snapshot.
+  // snapshot: what it says renders in the same commit as the snapshot.
   assert.deepEqual(observed, {
     revision: app.snapshot.revision,
     shown: false,
   });
+});
+
+test("the window reads out from the shell's root, with Settings open too, and the title bar holds no feedback", async (ctx) => {
+  const app = await setup(ctx, "none");
+  const live = liveRegion();
+  assert.ok(live, "the live region is mounted from the start");
+  assert.ok(live.parentElement.matches("main.app-window"));
+  const noFeedback = () =>
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null;
+  assert.ok(noFeedback());
+  await app.openAccount();
+  assert.ok(liveRegion() === live, "the same region, not a new one");
+  assert.ok(live.closest("[inert]") === null);
+  assert.ok(noFeedback());
+  // Metask ends the login while Settings is open: it is read out there.
+  app.snapshot.account.errorCode = "metask_unauthorized";
+  await app.publish();
+  await waitFor(() =>
+    assert.equal(live.textContent, text("account.error.metask_access")),
+  );
+  assert.ok(noFeedback());
 });
 
 test("opening Account settings sends no account command", async (ctx) => {

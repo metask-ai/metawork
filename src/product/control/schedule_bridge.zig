@@ -329,8 +329,11 @@ pub fn prepareScheduledAdmission(
     run_effects.file_readers = self.taskFileReaders(image_workspace.canonical_root);
     run_effects.reasoning_effort = self.taskReasoningEffort(task.id());
     // A scheduled Task always runs in its own Automatic Workspace, so only
-    // the global file applies. The occurrence's Run is unattended.
-    var instructions = try self.prepareRunInstructions(task.id(), image_workspace, true);
+    // the global file applies. The occurrence's Run is unattended and
+    // carries no memory: a section an earlier Run left has the files read
+    // again, so the profile is installed without it.
+    const carries_memory = self.task_runtime.installedMemoryKey(task.id()) != null;
+    var instructions = try self.prepareRunInstructionsFor(task.id(), image_workspace, true, carries_memory);
     defer instructions.deinit();
     run_effects.instructions = &instructions;
     var run = try self.task_runtime.startOccurrence(

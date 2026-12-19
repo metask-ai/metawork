@@ -46,6 +46,7 @@ import {
   decodeScheduledTasksPermissionPresentation,
   decodeScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
+import { decodeMemoryToolPresentation, type RunMemory } from "./memory-tool.ts";
 import { TaskDetailContractError } from "./contract-error.ts";
 import {
   WireDecodeError,
@@ -367,6 +368,12 @@ const accountErrorCodes = [
   "credential_store_read_failed",
   "credential_store_write_failed",
   "credential_store_delete_failed",
+  "credential_store_read_locked",
+  "credential_store_write_locked",
+  "credential_store_delete_locked",
+  "credential_store_read_denied",
+  "credential_store_write_denied",
+  "credential_store_delete_denied",
   "generation_mismatch",
   "recovery_state_invalid",
   "refresh_schedule_failed",
@@ -2602,7 +2609,8 @@ function decodeToolEntry(
     presentation !== null &&
     (presentation.kind === "bash_output" ||
       presentation.kind === "web_fetch" ||
-      presentation.kind === "scheduled_tasks") &&
+      presentation.kind === "scheduled_tasks" ||
+      presentation.kind === "memory") &&
     presentation.result !== null &&
     (state === "running" || item.contentTruncated === true)
   )
@@ -2675,6 +2683,8 @@ function toolPresentationKind(name: unknown) {
       return "web_fetch";
     case "ManageScheduledTasks":
       return "scheduled_tasks";
+    case "ManageMemory":
+      return "memory";
     default:
       return null;
   }
@@ -2696,10 +2706,13 @@ function decodeToolPresentation(
     "web_search",
     "web_fetch",
     "scheduled_tasks",
+    "memory",
   ] as const);
   switch (kind) {
     case "scheduled_tasks":
       return decodeScheduledTasksToolPresentation(value, path);
+    case "memory":
+      return decodeMemoryToolPresentation(value, path);
     case "read": {
       const item = object(value, path, ["kind", "target", "offset", "limit"]);
       return {
@@ -3489,6 +3502,52 @@ function decodeRunInstructions(
   };
 }
 
+function decodeRunMemory(value: unknown, path: string): RunMemory | null {
+  if (value === null) return null;
+  const state = enumValue(record(value, path).state, `${path}.state`, [
+    "off",
+    "applied",
+    "unavailable",
+  ] as const);
+  switch (state) {
+    case "off":
+      object(value, path, ["state"]);
+      return { state };
+    case "applied": {
+      const item = object(value, path, [
+        "state",
+        "global",
+        "project",
+        "omitted",
+        "reinstalled",
+      ]);
+      const count = (entry: unknown, at: string) => {
+        const number = numberValue(entry, at);
+        if (!Number.isInteger(number) || number < 0)
+          fail(at, "expected a count");
+        return number;
+      };
+      return {
+        state,
+        global: count(item.global, `${path}.global`),
+        project: count(item.project, `${path}.project`),
+        omitted: count(item.omitted, `${path}.omitted`),
+        reinstalled: booleanValue(item.reinstalled, `${path}.reinstalled`),
+      };
+    }
+    case "unavailable": {
+      const item = object(value, path, ["state", "reason"]);
+      return {
+        state,
+        reason: enumValue(item.reason, `${path}.reason`, [
+          "store",
+          "not_installed",
+        ] as const),
+      };
+    }
+  }
+}
+
 function decodeRun(value: unknown, path: string): RunView {
   const fileReferences = Object.hasOwn(record(value, path), "fileReferences");
   const item = object(value, path, [
@@ -3496,6 +3555,7 @@ function decodeRun(value: unknown, path: string): RunView {
     "submittedAtUnixMs",
     "finishedAtUnixMs",
     "instructions",
+    "memory",
     "id",
     "conversationCoverage",
     "editAdmitted",
@@ -3637,6 +3697,7 @@ function decodeRun(value: unknown, path: string): RunView {
       item.instructions,
       `${path}.instructions`,
     ),
+    memory: decodeRunMemory(item.memory, `${path}.memory`),
     terminal,
     usage: {
       input: wireId(usage.input, `${path}.usage.input`),
@@ -6160,14 +6221,47 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
       const connectionTestItem = object(
         server.connectionTest,
         `${serverPath}.connectionTest`,
-        ["status", "toolCount", "issueCount"],
+        ["status", "toolCount", "issueCount", "diagnostic", "httpStatus"],
       );
+      const connectionTestStatus = enumValue(
+        connectionTestItem.status,
+        `${serverPath}.connectionTest.status`,
+        ["untested", "testing", "connected", "failed", "unavailable"] as const,
+      );
+      const connectionTestDiagnostic = nullableEnum(
+        connectionTestItem.diagnostic,
+        `${serverPath}.connectionTest.diagnostic`,
+        mcpDiagnosticValues,
+      );
+      // A failed test always names its cause; no other result has one.
+      if (
+        (connectionTestDiagnostic !== null) !==
+        (connectionTestStatus === "failed")
+      )
+        fail(
+          `${serverPath}.connectionTest.diagnostic`,
+          "expected a reason code exactly for a failed test",
+        );
+      const connectionTestHttpStatus =
+        connectionTestItem.httpStatus === null
+          ? null
+          : numberValue(
+              connectionTestItem.httpStatus,
+              `${serverPath}.connectionTest.httpStatus`,
+            );
+      if (
+        connectionTestHttpStatus !== null &&
+        (connectionTestStatus !== "failed" ||
+          !Number.isInteger(connectionTestHttpStatus) ||
+          connectionTestHttpStatus < 100 ||
+          connectionTestHttpStatus > 599)
+      )
+        fail(
+          `${serverPath}.connectionTest.httpStatus`,
+          "expected the HTTP status of a failed test",
+        );
       const connectionTest = {
-        status: enumValue(
-          connectionTestItem.status,
-          `${serverPath}.connectionTest.status`,
-          ["untested", "testing", "connected", "failed"] as const,
-        ),
+        status: connectionTestStatus,
         toolCount: nonNegativeNumber(
           connectionTestItem.toolCount,
           `${serverPath}.connectionTest.toolCount`,
@@ -6176,6 +6270,8 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
           connectionTestItem.issueCount,
           `${serverPath}.connectionTest.issueCount`,
         ),
+        diagnostic: connectionTestDiagnostic,
+        httpStatus: connectionTestHttpStatus,
       };
       const authMode = enumValue(server.authMode, `${serverPath}.authMode`, [
         "none",

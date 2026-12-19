@@ -17,5 +17,6 @@
   "catalog_not_observed",
   "credential_unavailable",
   "server_unavailable",
-  "configuration_or_catalog_invalid"
+  "configuration_or_catalog_invalid",
+  "server_access_denied"
 ]

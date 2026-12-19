@@ -47,6 +47,11 @@ pub const reset_automatic_workspace_root = "metawork.workspaces.resetAutomaticRo
 pub const retry_automatic_workspace_root = "metawork.workspaces.retryAutomaticRoot";
 pub const read_global_instructions = "metawork.instructions.readGlobal";
 pub const save_global_instructions = "metawork.instructions.saveGlobal";
+pub const read_memory = "metawork.memory.read";
+pub const view_memory = "metawork.memory.view";
+pub const update_memory = "metawork.memory.update";
+pub const delete_memory = "metawork.memory.delete";
+pub const set_memory_enabled = "metawork.memory.setEnabled";
 pub const refresh_workspace_skill_catalog = "metawork.workspaces.refreshSkillCatalog";
 pub const read_skill_scope = "metawork.skills.readScope";
 pub const refresh_skill_catalog = "metawork.skills.refreshCatalog";
@@ -198,6 +203,11 @@ pub const product = [_][]const u8{
     retry_automatic_workspace_root,
     read_global_instructions,
     save_global_instructions,
+    read_memory,
+    view_memory,
+    update_memory,
+    delete_memory,
+    set_memory_enabled,
     refresh_workspace_skill_catalog,
     read_skill_scope,
     refresh_skill_catalog,

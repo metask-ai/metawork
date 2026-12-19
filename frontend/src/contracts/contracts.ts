@@ -2,6 +2,7 @@ import type {
   ScheduledTasksPermissionPresentation,
   ScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
+import type { MemoryToolPresentation, RunMemory } from "./memory-tool.ts";
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
@@ -77,6 +78,12 @@ export type AccountErrorCode =
   | "credential_store_read_failed"
   | "credential_store_write_failed"
   | "credential_store_delete_failed"
+  | "credential_store_read_locked"
+  | "credential_store_write_locked"
+  | "credential_store_delete_locked"
+  | "credential_store_read_denied"
+  | "credential_store_write_denied"
+  | "credential_store_delete_denied"
   | "generation_mismatch"
   | "recovery_state_invalid"
   | "refresh_schedule_failed"
@@ -614,7 +621,8 @@ export type ToolPresentation =
         content: string;
       } | null;
     }
-  | ScheduledTasksToolPresentation;
+  | ScheduledTasksToolPresentation
+  | MemoryToolPresentation;
 export type ToolView = {
   afterOutputCount: number | null;
   bash: {
@@ -670,6 +678,7 @@ export const processToolKinds = [
   "skill",
   "manage_mcp",
   "scheduled_tasks",
+  "memory",
   "mcp",
   "other",
 ] as const;
@@ -1258,6 +1267,8 @@ export type RunView = {
   submittedAtUnixMs: string | null;
   finishedAtUnixMs: string | null;
   instructions: RunInstructions | null;
+  /** What memory the Run carried; null for history from before this Host. */
+  memory: RunMemory | null;
   id: string;
   conversationCoverage: ConversationCoverage;
   /** Whether this run's own message can still be edited and rerun from. */
@@ -2278,6 +2289,7 @@ export const mcpDiagnosticValues = [
   "credential_unavailable",
   "server_unavailable",
   "configuration_or_catalog_invalid",
+  "server_access_denied",
 ] as const;
 export const mcpNewTaskAccessValues = [
   "available",
@@ -2437,10 +2449,18 @@ export type McpManagementView = {
     connectionRecovery: (typeof mcpConnectionRecoveryValues)[number] | null;
     newTaskAccess: (typeof mcpNewTaskAccessValues)[number];
     diagnostic: (typeof mcpDiagnosticValues)[number] | null;
+    /**
+     * The last connection test of this server in this process: a fact of
+     * its own, never the row's status. A failed test carries the reason
+     * code a row gives the same fact, and the failing HTTP status when one
+     * was observed; `unavailable` is a test that could not run.
+     */
     connectionTest: {
-      status: "untested" | "testing" | "connected" | "failed";
+      status: "untested" | "testing" | "connected" | "failed" | "unavailable";
       toolCount: number;
       issueCount: number;
+      diagnostic: (typeof mcpDiagnosticValues)[number] | null;
+      httpStatus: number | null;
     };
     authorizationFailure: McpAuthorizationFailure | null;
     tools: {

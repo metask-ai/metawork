@@ -13,7 +13,7 @@ Agent 位于 Product 之外，拥有 MetaWork 对 AgentCore Runtime、Session、
 
 Application 必须分别组装 Account coordinator 与 Models coordinator。前者编排 Account Runtime terminal commit，并拥有授权查询、当次 credential 的唯一出口与已接纳执行的换凭据交付。后者是 Models 的效应执行者：发目录请求（一份当次凭据、一个线程）、按 Models 给的时刻排定时器、转交前台切换与 Account 的授权发布，并把 Account 的当次凭据出口适配成 Models 的凭据端口，另外绑定 credential vault、Agent-owned model probe 与 Models 管理生命周期；它只用授权发布、当次凭据与 401 上报（`UnauthorizedReport`：只说某一代凭据被网关拒绝，怎么处理由 Account 判断）这三个 Account 出口，不读 Account 内部状态，不把 Models 结果写回 Account，也不决定何时请求、是否重试、结果是否可见。Account commit 后，Application 先把 Account fact 交给 Product Control，再交付换凭据，再把授权状态交给 Models coordinator，最后重排定时任务并发布；这个跨 owner 顺序只在此处定义。用户在桌面 Renderer 中显式填写的 Custom Provider API Key 只经专用 create/replace typed command 调用期转交 Models credential mutation；Bridge 不保留副本，Models 立即将其写入 credential vault，canonical metadata、projection、result、event、日志和历史均不得包含该值。Models 来源提交、实际 credential 的 Schedule scrub 和 Task-owned execution 安装属于 Product Control 内部事务，不得由 Application coordinator 重新拼装。
 
-Models、Workspace、Task、Schedule、Skill、MCP、Attachment、Inbox 与 Office 组件是 Product Control 持有的 aggregate，不形成新的顶层 Product owner。权限评审与用户指令没有自己的状态：评审的状态与接纳归 Task，评审调用（`src/product/permission/review.zig`）与指令文件的路径规则和读取（`src/product/instructions/`）是 Product Control 调用的无状态模块，各自拥有自己的规则。各 aggregate 独占自身状态机、局部事务与持久化 policy；Product Control 只拥有必须同时观察多个 aggregate、execution、publication 或生命周期事实的不变量。组合层——Product Control 与 Application coordinator——都不能吸收局部 policy；coordinator 只执行 aggregate 给出的 effect（线程、定时器、HTTP、平台信号）。
+Models、Workspace、Task、Schedule、Skill、MCP、Attachment、Inbox、Office 组件与记忆是 Product Control 持有的 aggregate，不形成新的顶层 Product owner。权限评审与用户指令没有自己的状态：评审的状态与接纳归 Task，评审调用（`src/product/permission/review.zig`）与指令文件的路径规则和读取（`src/product/instructions/`）是 Product Control 调用的无状态模块，各自拥有自己的规则。各 aggregate 独占自身状态机、局部事务与持久化 policy；Product Control 只拥有必须同时观察多个 aggregate、execution、publication 或生命周期事实的不变量。组合层——Product Control 与 Application coordinator——都不能吸收局部 policy；coordinator 只执行 aggregate 给出的 effect（线程、定时器、HTTP、平台信号）。
 
 Product 事务只使用三种机制：
 
@@ -976,6 +976,31 @@ Composer 草稿是用户写下还没发送的内容，由 Product 的草稿存�
 | 交接完成                    | 先写目标 Task 草稿，再删除交接的内容槽位和记录                                                                              |
 
 Renderer 一侧的写入节流、发送时序和 Bridge 命令见 [UI 设计规范](ui-design.md)与 [Renderer Bridge 合同](renderer-bridge-contract.md#composer-草稿)。0.3.0 起的交接草稿曾存在 WebView localStorage，一次性导入见[过渡兼容](transition-compatibility.md)。
+
+### 4.8 记忆存储
+
+跨任务的记忆由 Product 的记忆存储（`src/product/memory.zig`）保存，Product Control 持有它，并且是它唯一的调用方：Settings 的命令和以后 Task 的记忆工具都在 Control 线程上调用，写入因此一条一条按到达顺序执行，存储是唯一的写入方。Application 只在启动时交给 Control 数据目录和 Foundation fs 端口（客户端编号 `memory`），由 Control 打开存储；目录不可用时记 `storage.open_failed`，记忆不可用。记忆与历史库无关，不进历史，不加迁移；记忆属于这个数据目录，不跟 Metask 账号走。
+
+存储在 `<data>/memory/` 下：`settings.json` 存总开关，`global/` 是全局范围，`projects/<项目键>/` 是一个项目的范围并带 `scope.json`（项目的 canonical root 与名称，供项目入口移除后仍能显示）。项目键是项目所在 Manual Workspace canonical identity 的 SHA-256 前 16 字节，写成 32 位小写十六进制；范围按 Task 的项目归属，不按工作目录。每个范围是一个扁平目录：一条记忆一个 `<id>.md`，旁边是 MetaWork 生成的 `MEMORY.md` 索引。
+
+| 文件 | 格式 |
+| --- | --- |
+| `<id>.md` | frontmatter `name`、`description`、`metadata.type`（`user`、`feedback`、`project` 或 `reference`）、`metadata.updated`（UTC，`YYYY-MM-DDTHH:MM:SSZ`）、`metadata.metawork: 1`，空一行后是正文。值都写成 JSON 转义的双引号字符串 |
+| `MEMORY.md` | 每条记忆一行 `- [<id>](<id>.md) — <description>`，新的在前；不含读不出或含凭据的文件 |
+| `settings.json` | `{ schema: 1, enabled }` |
+| `scope.json` | `{ schema: 1, root, name }` |
+
+格式沿用 MetaCodes 的 memdir（frontmatter 前三项与索引行），多出更新时间与格式版本，范围目录按项目键而不是工作目录哈希。解码是严格的：一份文件只有在按解出的内容重新编码得到同样的字节时才是记忆，否则就是「读不出」。读不出的文件、含 Host 已知凭据或常见密钥形状（常见 token 前缀、PEM 私钥）的文件都不进索引、不能查看，在设置里单列、只能删除；凭据在加载、生成索引、查看与列出时都按当前已知的凭据重新判断。`settings.json` 读不出或没有时用产品默认（开），原文件保留，用户重新选择时才写。
+
+一条记忆的 id 是 1–64 个小写字母、数字或连字符，不以连字符开头；`memory` 不论大小写都是保留 id，因为在不区分大小写的文件系统上 `memory.md` 就是索引。上限是硬性的字节数：描述一行、至多 300 字节，正文至多 8 KiB，每个范围至多 100 条。
+
+一条记忆的版本是它文件字节的 SHA-256 前 8 字节，不另存。修改与删除都带调用方看到的版本，版本不符时拒绝并返回当前版本。新建用独占的 `create`，目录里已有（不区分大小写的）同名文件时拒绝，不覆盖任何文件；修改用 `replace`，删除用 `remove`。记忆文件是唯一真源：文件落盘后这次写入就算成功；之后在同一次调用里重写这个范围的 `MEMORY.md`，没写成只记 `memory.operation_failed` 并在下次写入或启动时重建，不把失败报给调用方。启动时按文件重建每个范围的索引，并清掉 Foundation 前缀的临时文件。结果不确定（`OutcomeUnknown`）时，存储按磁盘上的实际文件重读这一条再回答。
+
+记忆目录在 Agent 的数据目录保护清单里：模型不能用内置 Write、Edit 写，用 Read 读要人批准。
+
+**Task 使用记忆。** 每一轮在 `prepareRun` 里准备，和用户指令在同一处：Control（`memory_requests.zig`）按开关和 Task 的项目归属算出这一轮的记忆——关闭、读不出，或整段 `host:memory` 文本及其 SHA-256 键与项目范围（项目所在 Workspace 和项目键）。段由 Agent 工具合同的固定文字和存储给出的索引拼成：先全局再项目，每个范围新的在前、至多 8 KiB 的索引行，放不下的从最旧的起不列并写明数目；概要带控制字符的不列。键和 Session 已装的不同，Control 就让指令文件重新读一遍，好让 Task 把 profile 整个装上；相同则不调 setter，prompt cache 不丢。Task（`run_admission.applyInstructions`）只装段、给工具、记报告，不读记忆文件：段要变而 profile 装不上时，这一轮的准备失败，不带着旧记忆继续；Core 拒收带段的 profile 时 Agent 已改装不带段的，这一轮照常运行但不带记忆。定时任务自己触发的轮次一律不带记忆。只有带着记忆的 Run 拿到 `ManageMemory` capability，其他 Run 由 Agent 用 Run Constraints 去掉这个工具，其余工具不受影响。
+
+Run 的 `memory` 是运行期事实，不持久化：`off`、`applied`（全局与项目各列了几条、几条没列、这一轮是否重新装过）或 `unavailable`（`store` 读不出，`not_installed` 没装上），以及这一轮的项目范围。模型的调用经信箱到 Control 主线程，`memory_requests.perform` 按这一轮的项目范围调用存储：项目所在 Workspace 已不是同一个目录时，项目范围的调用被拒。写入的结果带着存储写下的内容（`update` 还带改前的内容），对话卡片只读这个结果。记忆在这一轮里被关掉时，之后的调用被拒。设置页列表对每个项目范围给出 `projectRemoved`：用户已没有键相同的项目入口。
 
 ## 5. `.skill` 交换 artifact
 

@@ -40,6 +40,7 @@ test("the store starts on the workbench with nothing over it", () => {
   assert.deepEqual(navigationStore.get(), {
     place: { route: "workbench", settingsOpen: false, searchOpen: false },
     settingsFocus: "title",
+    notificationTaskMissing: null,
   });
 });
 
@@ -91,6 +92,32 @@ test("a place is one object until the page, Settings or search changes", () => {
   }
 });
 
+test("a notification whose Task is missing is a new number each time, and clearing it keeps the place", () => {
+  const first = place();
+  let told = 0;
+  const unsubscribe = navigationStore.subscribe(() => told++);
+  try {
+    navigationWriter.notificationTaskMissing();
+    const missing = navigationStore.get().notificationTaskMissing;
+    assert.equal(typeof missing, "number");
+    navigationWriter.notificationTaskMissing();
+    assert.ok(navigationStore.get().notificationTaskMissing > missing);
+    // Opening Settings keeps what the Task list says.
+    navigationWriter.openSettings("account");
+    assert.ok(navigationStore.get().notificationTaskMissing > missing);
+    navigationWriter.closeSettings();
+    navigationWriter.clearNotificationTaskMissing();
+    assert.equal(navigationStore.get().notificationTaskMissing, null);
+    // Clearing what is clear tells no one.
+    const before = told;
+    navigationWriter.clearNotificationTaskMissing();
+    assert.equal(told, before);
+    assert.deepEqual(place(), first);
+  } finally {
+    unsubscribe();
+  }
+});
+
 test("reset returns to the first place and tells the readers", () => {
   navigationWriter.setRoute("mcp");
   navigationWriter.openSettings("archived");
@@ -102,6 +129,7 @@ test("reset returns to the first place and tells the readers", () => {
   assert.deepEqual(navigationStore.get(), {
     place: { route: "workbench", settingsOpen: false, searchOpen: false },
     settingsFocus: "title",
+    notificationTaskMissing: null,
   });
 });
 

@@ -3,6 +3,7 @@ import { CodeBlock } from "../../components/ai/index.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { ScheduledTasksToolDetails } from "../../components/ScheduledTaskCards.tsx";
+import { MemoryToolDetails } from "../../components/MemoryToolCards.tsx";
 import { useNavigationActions } from "../../stores/react/navigation.ts";
 
 type RawFieldName = "input" | "content";
@@ -254,6 +255,8 @@ function SemanticToolDetails({ tool }: { tool: ToolView }) {
       );
     case "scheduled_tasks":
       return <ScheduledToolDetails presentation={presentation} />;
+    case "memory":
+      return <MemoryDetails presentation={presentation} />;
     case "write":
     case "edit":
     case "kill_shell":
@@ -272,6 +275,20 @@ function ScheduledToolDetails({
     <ScheduledTasksToolDetails
       presentation={presentation}
       onOpenPage={() => navigation.openAppPage("scheduled-tasks")}
+    />
+  );
+}
+
+function MemoryDetails({
+  presentation,
+}: {
+  presentation: Parameters<typeof MemoryToolDetails>[0]["presentation"];
+}) {
+  const navigation = useNavigationActions();
+  return (
+    <MemoryToolDetails
+      presentation={presentation}
+      onOpenSettings={() => navigation.openSettings("memory")}
     />
   );
 }

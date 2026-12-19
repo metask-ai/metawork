@@ -739,15 +739,35 @@ export function McpPage({
   } else if (connectionTest?.status === "connected") {
     testFeedback = {
       icon: "check",
-      text: t("mcp.test.summary.connected", {
-        tools: connectionTest.toolCount,
-      }),
+      text:
+        connectionTest.issueCount === 0
+          ? t("mcp.test.summary.connected", {
+              tools: connectionTest.toolCount,
+            })
+          : t("mcp.test.summary.connected_with_issues", {
+              tools: connectionTest.toolCount,
+              issues: connectionTest.issueCount,
+            }),
     };
-  } else if (connectionTest?.status === "failed") {
+  } else if (
+    connectionTest?.status === "failed" &&
+    connectionTest.diagnostic !== null
+  ) {
+    // The same sentence a row gives the same cause, with the failing
+    // HTTP status when the Host observed one.
+    const reason = t(`mcp.diagnostic.${connectionTest.diagnostic}`);
     testFeedback = {
       icon: "warning",
-      text: t("mcp.test.summary.failed", { issues: connectionTest.issueCount }),
+      text:
+        connectionTest.httpStatus === null
+          ? t("mcp.test.summary.failed", { reason })
+          : t("mcp.test.summary.failed_http", {
+              status: connectionTest.httpStatus,
+              reason,
+            }),
     };
+  } else if (connectionTest?.status === "unavailable") {
+    testFeedback = { icon: "warning", text: t("mcp.test.unavailable") };
   }
   const paneCloseLocked =
     savePending || serverActionPending || selectedOperationBusy;

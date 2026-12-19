@@ -5,7 +5,8 @@ export type ShellRoute =
   "workbench" | "skills" | "mcp" | "scheduled-tasks" | "inbox";
 
 /** Where settings opens: its title, or one of its sections. */
-export type SettingsFocusTarget = "title" | "account" | "models" | "archived";
+export type SettingsFocusTarget =
+  "title" | "account" | "models" | "memory" | "archived";
 
 /**
  * Where the person is: the page, and whether Settings or search is open over
@@ -23,6 +24,13 @@ export type NavigationPlace = {
 export type NavigationState = {
   readonly place: NavigationPlace;
   readonly settingsFocus: SettingsFocusTarget;
+  /**
+   * A system notification asked for a Task the window cannot find: the
+   * Task list opens and says so at its top until the person dismisses it,
+   * opens a Task or a new one, or a later notification finds its Task. Each
+   * such notification is a new number; null when there is nothing to say.
+   */
+  readonly notificationTaskMissing: number | null;
 };
 
 /**

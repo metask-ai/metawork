@@ -245,8 +245,9 @@ const session_vtable: port.SessionPort.VTable = .{
             vision: ?contract.view_image.Input,
             office: ?contract.read_office.Input,
             scheduled: ?contract.scheduled_tasks.Input,
+            memory: ?contract.manage_memory.Input,
         ) (surface.Error || std.mem.Allocator.Error)!u64 {
-            return sessionOf(context).prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, scheduled);
+            return sessionOf(context).prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, scheduled, memory);
         }
     }.call,
     .begin_run_outcome = struct {
@@ -295,6 +296,11 @@ const session_vtable: port.SessionPort.VTable = .{
     .answer_scheduled_tasks = struct {
         fn call(context: ?*anyopaque, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) (surface.Error || std.mem.Allocator.Error)!void {
             return sessionOf(context).answerScheduledTasks(run_id, request_id, succeeded, bytes);
+        }
+    }.call,
+    .answer_memory = struct {
+        fn call(context: ?*anyopaque, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) (surface.Error || std.mem.Allocator.Error)!void {
+            return sessionOf(context).answerMemory(run_id, request_id, succeeded, bytes);
         }
     }.call,
     .fail_ui_request_identity_contract = struct {

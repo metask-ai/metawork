@@ -3,6 +3,7 @@ const native_sdk = @import("native_sdk");
 const ports_api = @import("account_ports");
 const store = @import("account_credential_store");
 const app_identity = @import("metawork_app_identity");
+const credential_failure = @import("app_credential_failure");
 
 /// The credential service Account's refresh token lives under. The name is
 /// Application's: it follows the artifact identity.
@@ -11,6 +12,30 @@ const credential_service = app_identity.accountCredentialService();
 pub const InitError = error{
     WrongThread,
 };
+
+const Operation = enum { read, write, delete };
+
+/// Account's name for a store operation that did not happen, by operation
+/// and by why.
+fn storeError(comptime operation: Operation, err: anyerror) store.StoreError {
+    return switch (credential_failure.classify(err)) {
+        .locked => switch (operation) {
+            .read => error.ReadLocked,
+            .write => error.WriteLocked,
+            .delete => error.DeleteLocked,
+        },
+        .access_denied => switch (operation) {
+            .read => error.ReadDenied,
+            .write => error.WriteDenied,
+            .delete => error.DeleteDenied,
+        },
+        .failed => switch (operation) {
+            .read => error.ReadFailed,
+            .write => error.WriteFailed,
+            .delete => error.DeleteFailed,
+        },
+    };
+}
 
 /// Application-owned binding for the platform effects required by Account.
 /// Account owns the policy and transaction boundaries exposed by `ports.zig`;
@@ -138,7 +163,7 @@ pub const Adapter = struct {
             .service = credential_service,
             .account = store.refresh_token_account,
             .secret = secret_value,
-        }) catch return error.WriteFailed;
+        }) catch |err| return storeError(.write, err);
     }
 
     fn getRefreshToken(
@@ -150,7 +175,7 @@ pub const Adapter = struct {
         return self.runtime.getCredential(.{
             .service = credential_service,
             .account = store.refresh_token_account,
-        }, output) catch return error.ReadFailed;
+        }, output) catch |err| return storeError(.read, err);
     }
 
     fn deleteRefreshToken(context: *anyopaque) store.StoreError!void {
@@ -159,7 +184,7 @@ pub const Adapter = struct {
         _ = self.runtime.deleteCredential(.{
             .service = credential_service,
             .account = store.refresh_token_account,
-        }) catch return error.DeleteFailed;
+        }) catch |err| return storeError(.delete, err);
     }
     fn setRefreshMarker(context: *anyopaque, value: []const u8) store.StoreError!void {
         const self: *Adapter = @ptrCast(@alignCast(context));
@@ -169,7 +194,7 @@ pub const Adapter = struct {
             .service = credential_service,
             .account = store.refresh_in_flight_account,
             .secret = value,
-        }) catch return error.WriteFailed;
+        }) catch |err| return storeError(.write, err);
     }
 
     fn getRefreshMarker(context: *anyopaque, output: []u8) store.StoreError!?[]const u8 {
@@ -178,7 +203,7 @@ pub const Adapter = struct {
         return self.runtime.getCredential(.{
             .service = credential_service,
             .account = store.refresh_in_flight_account,
-        }, output) catch return error.ReadFailed;
+        }, output) catch |err| return storeError(.read, err);
     }
 
     fn deleteRefreshMarker(context: *anyopaque) store.StoreError!void {
@@ -187,7 +212,7 @@ pub const Adapter = struct {
         _ = self.runtime.deleteCredential(.{
             .service = credential_service,
             .account = store.refresh_in_flight_account,
-        }) catch return error.DeleteFailed;
+        }) catch |err| return storeError(.delete, err);
     }
 };
 
@@ -300,7 +325,7 @@ test "SDK consumption Account credential Runtime mapping preserves refresh recov
     try std.testing.expect(restored == .blocked);
     const set_fn = harness.runtime.options.platform.services.set_credential_fn;
     harness.runtime.options.platform.services.set_credential_fn = Failure.write;
-    try std.testing.expectError(error.WriteFailed, backend.setRefreshToken("new-test-token"));
+    try std.testing.expectError(error.WriteLocked, backend.setRefreshToken("new-test-token"));
     harness.runtime.options.platform.services.set_credential_fn = set_fn;
     try std.testing.expectEqualStrings("old-test-token", (try backend.getRefreshToken(&output)).?);
     try std.testing.expectError(error.WriteFailed, backend.setRefreshToken("bad\x00token"));
@@ -311,12 +336,12 @@ test "SDK consumption Account credential Runtime mapping preserves refresh recov
     try std.testing.expectEqualStrings("new-test-token", rotated.account.refresh_token.view());
     const get_fn = harness.runtime.options.platform.services.get_credential_fn;
     harness.runtime.options.platform.services.get_credential_fn = Failure.read;
-    try std.testing.expectError(error.ReadFailed, backend.getRefreshToken(&output));
+    try std.testing.expectError(error.ReadDenied, backend.getRefreshToken(&output));
     harness.runtime.options.platform.services.get_credential_fn = get_fn;
     try std.testing.expectError(error.ReadFailed, backend.getRefreshToken(output[0..1]));
     const delete_fn = harness.runtime.options.platform.services.delete_credential_fn;
     harness.runtime.options.platform.services.delete_credential_fn = Failure.delete;
-    try std.testing.expectError(error.DeleteFailed, store.commitSignedOut(backend));
+    try std.testing.expectError(error.DeleteDenied, store.commitSignedOut(backend));
     harness.runtime.options.platform.services.delete_credential_fn = delete_fn;
     try std.testing.expectEqualStrings("new-test-token", (try backend.getRefreshToken(&output)).?);
     binding.main_thread_id +%= 1;
@@ -328,4 +353,59 @@ test "SDK consumption Account credential Runtime mapping preserves refresh recov
     var signed_out = try store.restore(std.testing.allocator, backend);
     defer signed_out.deinit();
     try std.testing.expect(signed_out == .signed_out);
+}
+
+test "SDK consumption Account credential failures say why, by operation" {
+    // What the macOS and Windows platform layers return beneath the Runtime.
+    const Inject = struct {
+        var failure: anyerror = error.CredentialStoreFailed;
+        fn write(_: ?*anyopaque, _: native_sdk.platform.Credential) anyerror!void {
+            return failure;
+        }
+        fn read(_: ?*anyopaque, _: native_sdk.platform.CredentialKey, _: []u8) anyerror![]const u8 {
+            return failure;
+        }
+        fn delete(_: ?*anyopaque, _: native_sdk.platform.CredentialKey) anyerror!void {
+            return failure;
+        }
+    };
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var binding = try Adapter.init(&harness.runtime, std.testing.io, std.Thread.getCurrentId());
+    defer binding.deinit();
+    const backend = binding.ports().credentials;
+    const services = &harness.runtime.options.platform.services;
+    services.set_credential_fn = Inject.write;
+    services.get_credential_fn = Inject.read;
+    services.delete_credential_fn = Inject.delete;
+    var output: [native_sdk.platform.max_credential_secret_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &output);
+    var marker = store.refreshMarker("test-token");
+    defer std.crypto.secureZero(u8, &marker);
+    const Case = struct {
+        platform: anyerror,
+        write: store.StoreError,
+        read: store.StoreError,
+        delete: store.StoreError,
+    };
+    for ([_]Case{
+        .{ .platform = error.CredentialStoreLocked, .write = error.WriteLocked, .read = error.ReadLocked, .delete = error.DeleteLocked },
+        .{ .platform = error.AccessDenied, .write = error.WriteDenied, .read = error.ReadDenied, .delete = error.DeleteDenied },
+        .{ .platform = error.PermissionDenied, .write = error.WriteDenied, .read = error.ReadDenied, .delete = error.DeleteDenied },
+        .{ .platform = error.CredentialStoreFailed, .write = error.WriteFailed, .read = error.ReadFailed, .delete = error.DeleteFailed },
+    }) |case| {
+        Inject.failure = case.platform;
+        try std.testing.expectError(case.write, backend.setRefreshToken("test-token"));
+        try std.testing.expectError(case.write, backend.set_refresh_marker_fn(backend.context, &marker));
+        try std.testing.expectError(case.read, backend.getRefreshToken(&output));
+        try std.testing.expectError(case.read, backend.get_refresh_marker_fn(backend.context, &output));
+        try std.testing.expectError(case.delete, backend.deleteRefreshToken());
+        try std.testing.expectError(case.delete, backend.clearRefreshMarker());
+    }
+    // What is not there is no failure: nothing to read, nothing to delete.
+    Inject.failure = error.CredentialNotFound;
+    try std.testing.expect((try backend.getRefreshToken(&output)) == null);
+    try std.testing.expect((try backend.get_refresh_marker_fn(backend.context, &output)) == null);
+    try backend.deleteRefreshToken();
+    try backend.clearRefreshMarker();
 }

@@ -89,24 +89,26 @@ export const enUS = {
     "The schedule update could not be confirmed. Open Scheduled tasks to recover it before trying again.",
   "feedback.details": "Technical details",
   "feedback.dismiss": "Dismiss this notice",
-  "feedback.open": "View feedback ({count})",
-  "feedback.account": "View account operation result",
-  "account.feedback.title": "Latest account operation result",
-  "account.feedback.sending": "Sending account request…",
-  "account.feedback.received":
-    "Account request received. Its outcome is awaiting current state confirmation.",
-  "account.feedback.unknown":
-    "The account operation outcome is not confirmed. Check the current account state before deciding what to do next.",
   "account.feedback.rate_limited":
-    "The latest account request was rate limited. Try again later.",
+    "Metask is limiting sign-in requests right now. Try again later.",
   "account.feedback.service_unavailable":
-    "The latest account request could not finish because Metask was unavailable at the time.",
+    "Metask is unavailable right now. Try again later.",
   "account.feedback.credential_read":
-    "Could not read the sign-in credentials saved on this device.",
+    "Could not read the sign-in credentials saved on this device. Try again; if it keeps failing, send a report from Send feedback, which includes the logs.",
   "account.feedback.credential_write":
-    "Could not save the sign-in credentials on this device.",
+    "Could not save the sign-in credentials on this device. Try again; if it keeps failing, send a report from Send feedback, which includes the logs.",
   "account.feedback.credential_delete":
-    "Could not remove the sign-in credentials from this device.",
+    "Could not remove the sign-in credentials from this device. Try again; if it keeps failing, send a report from Send feedback, which includes the logs.",
+  "account.feedback.credential_locked_macos":
+    "The macOS login keychain is locked, so the sign-in credentials on this device can't be accessed. Open Keychain Access, unlock the login keychain, then try again.",
+  "account.feedback.credential_locked":
+    "The system credential store is locked, so the sign-in credentials on this device can't be accessed. Unlock it, then try again.",
+  "account.feedback.credential_denied_macos":
+    "The macOS keychain denied access to the sign-in credentials on this device. If macOS asked for permission, choose Allow and try again. If it didn't, and you've changed your Mac login password without restarting since, restart your Mac and try again. If it still fails, check the login keychain in Keychain Access.",
+  "account.feedback.credential_denied_windows":
+    "Windows Credential Manager denied access to the sign-in credentials on this device. Open Credential Manager, check the entries under Windows Credentials whose names contain com.metask.metawork, then try again.",
+  "account.feedback.credential_denied":
+    "The system credential store denied access to the sign-in credentials on this device. Check its access settings, then try again.",
   "run.model_error.category.authentication":
     "The model service could not verify your credentials.",
   "run.model_error.category.permission":
@@ -615,7 +617,9 @@ export const enUS = {
   "connection.source.revision": "Product state update",
   "connection.source.host_signal_ack": "Host acknowledgement",
   "connection.source.host_signal": "Host signal",
-  "connection.refresh_failed": "Sync failed",
+  "connection.notice.sync_failed":
+    "Can't sync right now. Retrying automatically. You can keep reading what's shown; actions are unavailable until sync recovers.",
+  "connection.notice.reopen": "Reopen MetaWork to continue.",
   "account.label": "Metask account",
   "account.provider": "Metask",
   "account.signed_in": "Signed in",
@@ -630,6 +634,8 @@ export const enUS = {
   "account.sign_in_required.title": "Sign in to MetaWork",
   "account.sign_in_required.body":
     "Use your Metask account to load the models available to you.",
+  "account.sign_in_incomplete": "Sign-in didn't finish.",
+  "account.sign_in_incomplete_because": "Sign-in didn't finish. {reason}",
   "account.authorizing.title": "Finishing Metask sign-in",
   "account.authorizing.body":
     "Complete authorization in your browser if it is still open. MetaWork will continue automatically.",
@@ -638,10 +644,11 @@ export const enUS = {
     "No conversation models are available for this Metask account. Refresh the catalog or check the account in Metask and retry.",
   "account.error.deadline":
     "Metask did not respond in time. Check your connection.",
-  "account.error.browser":
-    "MetaWork could not open the sign-in page. Try opening it again.",
+  "account.error.bind":
+    "Couldn't receive the sign-in result on this device. Try again.",
+  "account.error.browser": "Couldn't open the sign-in page. Try again.",
   "account.error.authorization":
-    "The Metask sign-in could not be completed. Start sign-in again.",
+    "This authorization didn't go through. Sign in again.",
   "account.error.refresh":
     "Sign-in refresh could not be completed. Sign in again.",
   "account.error.service":
@@ -652,9 +659,7 @@ export const enUS = {
     "MetaWork could not confirm the credential update on this device.",
   "account.error.refresh_schedule":
     "Automatic sign-in refresh could not be scheduled. Retry now to restore it.",
-  "account.error.local":
-    "MetaWork could not finish preparing this task on this device. Try again.",
-  "account.error.generic": "MetaWork could not finish preparing this account.",
+  "account.error.generic": "Something unexpected went wrong. Try again.",
   "account.cancelled": "The account action was cancelled.",
   "account.operation.loading_keys": "Loading API Keys",
   "account.operation.selecting_key": "Choose an API Key",
@@ -677,14 +682,12 @@ export const enUS = {
     "{count} task is using Metask models and will stop when you sign out.",
   "account.logout_stops_tasks.other":
     "{count} tasks are using Metask models and will stop when you sign out.",
-  "account.command_rejected":
-    "That account action is no longer available. MetaWork kept the latest account state.",
   "account.command_failed":
     "MetaWork could not complete that account action. Use the recovery action shown here.",
   "account.recharge_open_failed":
-    "MetaWork could not open the Metask recharge page. Try again shortly.",
+    "Couldn't open the Metask recharge page. Try again shortly.",
   "account.account_page_open_failed":
-    "MetaWork could not open the Metask account page. Try again shortly.",
+    "Couldn't open the Metask account page. Try again shortly.",
   "execution.command_rejected":
     "The model settings were not updated. Refresh and try again.",
   "execution.command_failed": "Model configuration result not yet confirmed",
@@ -732,6 +735,8 @@ export const enUS = {
     "Some tasks could not be closed. Folder access has been retained.",
   "workspace.removing_short": "Removing",
   "task.list": "Tasks",
+  "tasks.notification_task_missing":
+    "Couldn't find the task from that notification. It may have been deleted or archived.",
   "task.expand_projects": "Expand projects",
   "task.collapse_projects": "Collapse projects",
   "task.pinned": "Pinned",
@@ -1005,8 +1010,11 @@ export const enUS = {
   "mcp.test.rejected": "The current configuration cannot be tested.",
   "mcp.test.unavailable": "Connection testing is temporarily unavailable.",
   "mcp.test.summary.testing": "Testing…",
-  "mcp.test.summary.connected": "Succeeded · {tools} found",
-  "mcp.test.summary.failed": "Failed · {issues} issues",
+  "mcp.test.summary.connected": "Succeeded · {tools} tools found",
+  "mcp.test.summary.connected_with_issues":
+    "Succeeded · {tools} tools available, {issues} unusable",
+  "mcp.test.summary.failed": "Failed · {reason}",
+  "mcp.test.summary.failed_http": "Failed (HTTP {status}) · {reason}",
   "mcp.next.authorization.title": "Complete sign-in",
   "mcp.next.authorization.body": "Sign in to connect and load available tools.",
   "mcp.next.credentials.body":
@@ -1041,9 +1049,12 @@ export const enUS = {
   "mcp.diagnostic.catalog_unavailable": "The tool catalog is unavailable.",
   "mcp.diagnostic.catalog_not_observed": "No current tool catalog yet.",
   "mcp.diagnostic.credential_unavailable": "The credential is unavailable.",
-  "mcp.diagnostic.server_unavailable": "The server is unavailable.",
+  "mcp.diagnostic.server_unavailable":
+    "The server is unavailable. Check that it's running and the address is correct, then try again.",
   "mcp.diagnostic.configuration_or_catalog_invalid":
     "The configuration or tool catalog is invalid.",
+  "mcp.diagnostic.server_access_denied":
+    "The server denied access. Sign in again or update the credential, then try again.",
   "mcp.next.retry_connection.body":
     "Retry the saved connection to update tools and task access.",
   "mcp.next.retry_connection.action": "Retry connection",
@@ -1886,7 +1897,6 @@ export const enUS = {
   "inspector.mcp_selected": "Tools selected",
   "inspector.mcp_none": "Ready · no tools selected",
   "inspector.mcp_unavailable": "Unavailable",
-  "inspector.needs_attention": "Needs your attention",
   "inspector.work_process": "Work process",
   "inspector.tool.running": "In progress",
   "inspector.tool.completed": "Completed",
@@ -1934,6 +1944,65 @@ export const enUS = {
   "task.last_run_model": "Last run model",
   "task.current_run_protocol": "Current run protocol",
   "task.last_run_protocol": "Last run protocol",
+  "task.current_run_memory": "Current run memory",
+  "task.last_run_memory": "Last run memory",
+  "task.memory.off": "Memory not used",
+  "task.memory.applied": "Brought {n} memories into this run",
+  "task.memory.omitted": "{n} more not listed",
+  "task.memory.unavailable.store": "Memory could not be read; none brought in",
+  "task.memory.unavailable.not_installed":
+    "Memory could not be added; none brought in",
+  "process.memory.running": "Using memory",
+  "process.memory.completed": "Used memory",
+  "process.memory.failed": "Memory request not done",
+  "process.memory.count": "Used memory {n} times",
+  "process.memory.one": "Used memory {n} time",
+  "memory.tool.saved": "Remembered: {description}",
+  "memory.tool.updated": "Updated memory: {description}",
+  "memory.tool.deleted": "Deleted memory: {description}",
+  "memory.tool.listed": "Listed memories",
+  "memory.tool.viewed": "Read memory: {description}",
+  "memory.tool.scope.global": "Global",
+  "memory.tool.scope.project": "Project: {name}",
+  "memory.tool.scope.project_unnamed": "Project",
+  "memory.tool.field.scope": "Scope",
+  "memory.tool.field.description": "Description",
+  "memory.tool.field.type": "Type",
+  "memory.tool.field.text": "Text",
+  "memory.tool.before": "Before",
+  "memory.tool.after": "After",
+  "memory.tool.hint":
+    "You can review or turn off memory in Settings > Memory. Memories are sent to the model a task uses, including custom models.",
+  "memory.tool.open_settings": "View in Settings",
+  "memory.tool.refusal.not_available":
+    "Memory was not used in this run; nothing saved",
+  "memory.tool.refusal.no_project":
+    "This task belongs to no project, so there is no project memory",
+  "memory.tool.refusal.contains_credential":
+    "It looks like a password or key; nothing saved",
+  "memory.tool.refusal.scope_full":
+    "This scope already holds 100 memories; nothing saved",
+  "memory.tool.refusal.exists": "A memory with this name exists; nothing saved",
+  "memory.tool.refusal.not_found": "Memory not found",
+  "memory.tool.refusal.changed": "This memory just changed; nothing saved",
+  "memory.tool.refusal.reserved_id": "That name is reserved; nothing saved",
+  "memory.tool.refusal.invalid_id": "Invalid memory name; nothing saved",
+  "memory.tool.refusal.description_empty": "Empty description; nothing saved",
+  "memory.tool.refusal.description_too_long":
+    "Description too long; nothing saved",
+  "memory.tool.refusal.description_not_one_line":
+    "Description is not one line; nothing saved",
+  "memory.tool.refusal.text_empty": "Empty text; nothing saved",
+  "memory.tool.refusal.text_too_long": "Text too long; nothing saved",
+  "memory.tool.refusal.invalid_text":
+    "Text has characters that cannot be saved; nothing saved",
+  "memory.tool.refusal.unreadable": "This memory cannot be read",
+  "memory.tool.refusal.write_failed": "Could not write; nothing saved",
+  "memory.tool.refusal.outcome_unknown": "Not known whether it was saved",
+  "memory.tool.refusal.busy": "Too many memory requests; not done",
+  "memory.tool.refusal.cancelled": "The task stopped; not done",
+  "memory.tool.refusal.unavailable": "Memory is unavailable",
+  "memory.tool.refusal.invalid": "Malformed request; not done",
   "task.current_run_global_instructions": "Current run global instructions",
   "task.last_run_global_instructions": "Last run global instructions",
   "task.current_run_project_instructions": "Current run project instructions",
@@ -2202,6 +2271,73 @@ export const enUS = {
   "settings.general": "General",
   "settings.account": "Account",
   "settings.models": "Models",
+  "settings.memory": "Memory",
+  "settings.memory.help":
+    "With memory on, MetaWork notes your preferences, your corrections and facts about your projects during tasks, and later tasks use them. Every note it saves shows in the conversation.",
+  "settings.memory.where":
+    "Memory is kept in MetaWork on this computer, not in your Metask account: switching accounts keeps the same memory. Memory is sent with each task to the model it uses, custom models included.",
+  "settings.memory.enabled": "Use memory",
+  "settings.memory.settings_unreadable":
+    "The memory setting could not be read, so memory is on. Choosing again saves your choice.",
+  "settings.memory.switch_failed": "The setting could not be saved. Try again.",
+  "settings.memory.loading": "Loading…",
+  "settings.memory.load_failed": "Memory could not be loaded.",
+  "settings.memory.reload": "Reload",
+  "settings.memory.unavailable":
+    "Memory is unavailable: its folder in MetaWork's data could not be opened.",
+  "settings.memory.global": "Global (every task)",
+  "settings.memory.project_unnamed": "Project (name unknown)",
+  "settings.memory.project_removed": "Project removed",
+  "settings.memory.empty": "No memories yet.",
+  "settings.memory.type.user": "About you",
+  "settings.memory.type.feedback": "How you work",
+  "settings.memory.type.project": "About the project",
+  "settings.memory.type.reference": "Reference",
+  "settings.memory.open": "Show",
+  "settings.memory.collapse": "Hide",
+  "settings.memory.edit": "Edit",
+  "settings.memory.delete": "Delete",
+  "settings.memory.cancel": "Cancel",
+  "settings.memory.save": "Save",
+  "settings.memory.saving": "Saving…",
+  "settings.memory.saved":
+    "Saved. Turns that start from now on use this version.",
+  "settings.memory.delete_confirm":
+    "Delete this memory? This can't be undone. From the next turn on, no task uses it, open ones included; conversations that already mention it keep their text.",
+  "settings.memory.delete_conflict":
+    "This memory changed since the list was loaded, so it was not deleted. The list now shows its current version.",
+  "settings.memory.conflict":
+    "This memory changed after you opened it, so your edit was not saved. Reload to see the current version.",
+  "settings.memory.gone": "This memory no longer exists.",
+  "settings.memory.unknown":
+    "It is not known whether the change was saved. The list now shows what is on disk.",
+  "settings.memory.failed": "The change could not be saved. Try again.",
+  "settings.memory.contains_credential":
+    "Holds a credential, so it is not shown or used. You can only delete it.",
+  "settings.memory.save_contains_credential":
+    "The text contains a password, key or token, so it was not saved. Remove the secret and save again.",
+  "settings.memory.unreadable.invalid_name":
+    "The file name is not a valid memory name. You can only delete it.",
+  "settings.memory.unreadable.invalid_format":
+    "The file is not in the memory format. You can only delete it.",
+  "settings.memory.unreadable.too_large":
+    "The file is larger than a memory can be. You can only delete it.",
+  "settings.memory.unreadable.read_failed":
+    "The file could not be read. You can only delete it.",
+  "settings.memory.field.type": "Kind",
+  "settings.memory.field.description": "Summary",
+  "settings.memory.field.text": "Text",
+  "settings.memory.size": "{bytes} / {limit} bytes",
+  "settings.memory.field.description_empty": "Enter a summary.",
+  "settings.memory.field.description_too_long":
+    "The summary is too long. Keep it to one line of about 100 characters.",
+  "settings.memory.field.description_not_one_line":
+    "The summary must be one line.",
+  "settings.memory.field.text_empty": "Enter the text.",
+  "settings.memory.field.text_too_long":
+    "The text is too long. Keep it to about 2,000 characters.",
+  "settings.memory.field.invalid_utf8":
+    "The text contains characters that cannot be saved.",
   "settings.instructions": "Global instructions",
   "settings.instructions.global": "Instructions for every task",
   "settings.instructions.help":
@@ -2523,8 +2659,6 @@ export const enUS = {
     "The run could not continue without the required permission",
   "workspace.selection_unavailable":
     "That workspace is no longer available. Refresh and choose another one.",
-  "account.options_updated":
-    "Available options were updated. Review them and choose again.",
   "mutation.transport_failed": "MetaWork could not confirm the change.",
   "mutation.reason.session_releasing":
     "Releasing an idle session. Please retry shortly.",
@@ -2878,8 +3012,6 @@ export const enUS = {
     "Bound to another Metask account. Switch back to it, or edit it to use a model from this account.",
   "scheduled.admission.model_unavailable":
     "The selected model is no longer available, so it will not run. Edit it to choose another model.",
-  "scheduled.notification_unavailable":
-    "The task from this notification is unavailable. Refresh and check your tasks.",
   "notification.schedule.completed": "Scheduled task completed",
   "notification.schedule.completed_unapproved":
     "Scheduled task finished; some steps were not approved",

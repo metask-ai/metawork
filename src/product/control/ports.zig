@@ -241,7 +241,7 @@ pub const McpManagementPort = struct {
     inspect_fn: *const fn (*anyopaque) ?mcp_contract.ManagementInspection,
     write_desired_fn: *const fn (*anyopaque, u64, []u8) McpManagementError![]const u8,
     begin_connection_test_fn: *const fn (*anyopaque, []const u8) McpManagementError!void,
-    complete_connection_test_fn: *const fn (*anyopaque, []const u8, mcp.McpConnectionTestOutcome, u32, u32) void,
+    complete_connection_test_fn: *const fn (*anyopaque, []const u8, mcp.McpConnectionTestResult) void,
     begin_apply_fn: *const fn (*anyopaque, u64) McpManagementError!void,
     prepare_apply_fn: *const fn (*anyopaque, u64, mcp_contract.RuntimeApplyIntent) McpManagementError!?mcp_contract.RuntimeApplyStep,
     complete_apply_fn: *const fn (*anyopaque, u64, *mcp_contract.Preparation, *mcp_contract.RuntimeManifest, ?*agent.McpActivation, ?*agent.McpSelection, bool) bool,
@@ -308,8 +308,8 @@ pub const McpManagementPort = struct {
     pub fn beginMcpConnectionTest(self: McpManagementPort, server_id: []const u8) McpManagementError!void {
         return self.begin_connection_test_fn(self.context, server_id);
     }
-    pub fn completeMcpConnectionTest(self: McpManagementPort, server_id: []const u8, outcome: mcp.McpConnectionTestOutcome, tools: u32, issues: u32) void {
-        self.complete_connection_test_fn(self.context, server_id, outcome, tools, issues);
+    pub fn completeMcpConnectionTest(self: McpManagementPort, server_id: []const u8, result: mcp.McpConnectionTestResult) void {
+        self.complete_connection_test_fn(self.context, server_id, result);
     }
     pub fn beginMcpConfigurationApply(self: McpManagementPort, generation: u64) McpManagementError!void {
         return self.begin_apply_fn(self.context, generation);

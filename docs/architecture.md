@@ -102,7 +102,7 @@ AgentCore 拥有 provider 调用、agent loop、Conversation、Session、CoreEve
 
 Native SDK 是 MetaWork 消费的外部桌面依赖。Application 通过其 Runtime API 执行生命周期、窗口、System WebView、菜单、托盘、快捷键、dialog、notification、timer、credential 和其他系统 effect，并把 Product 所需能力收窄成 MetaWork-owned capability；Renderer 可以消费 manifest 已开放、SDK 明确面向 WebView 的 presentation/input API。Product owner 不依赖 Native SDK Runtime 类型，Renderer 使用这些 UI/input API 也不因此取得原生 effect 或 Product authority。
 
-Native SDK 对 MetaWork 是外部依赖，唯一 canonical 输入是 [zogien/native](https://github.com/zogien/native) 维护并以 `@zogien/native-sdk` 发布的固定版本 npm artifact 及其 public API。该 fork 承担 SDK 发布、构建和依赖消费修复；SDK 源码修改、平台 binary 构建与发布属于该仓库的职责，源码 revision 与发布 artifact 必须可追溯，主包与平台包必须来自同一发布版本。MetaWork 的依赖清单与 lockfile 固定所消费版本、registry artifact 与 integrity；更换版本或发布来源时必须核对公开 API 合同，并完成受影响的构建、测试与平台验收；凭据操作的返回语义以 [Account 架构](account-architecture.md)为准。
+Native SDK 对 MetaWork 是外部依赖，唯一 canonical 输入是 [zogien/native](https://github.com/zogien/native) 维护并以 `@zogien/native-sdk` 发布的固定版本 npm artifact 及其 public API。该 fork 承担 SDK 发布、构建和依赖消费修复；SDK 源码修改、平台 binary 构建与发布属于该仓库的职责，源码 revision 与发布 artifact 必须可追溯，主包与平台包必须来自同一发布版本。MetaWork 的依赖清单与 lockfile 固定所消费版本、registry artifact 与 integrity；更换版本或发布来源时必须核对公开 API 合同，并完成受影响的构建、测试与平台验收；凭据操作的返回语义以 [Account 架构](account-architecture.md)为准。Runtime 凭据调用失败的原因只在 Application 的一处读取，归为凭据库锁定、拒绝访问与其他三类；值不存在是读取的空结果和删除的 false，不算失败。Account、Models、MCP 与身份迁移的绑定都从这一处取类别，带进各自的错误与记录，不各自解释 SDK 的错误名。
 
 MetaWork 不在本仓库 vendor、patch 或直接修改已安装 SDK，不从本地源码树、未发布临时包或可变 tag 消费替代实现，也不静默回退到其他发布来源。SDK public API 未覆盖的能力保持 unsupported，或按本节末尾的条款由需要它的 owner 自己实现；fork 的演进不自动开放产品能力，新发布版仍须重新审计和验收。
 
@@ -246,7 +246,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
 - AgentCore 只负责提问。是否放行由 Product 在主线程接住请求的那一点判断：判断函数是纯函数（`src/product/permission/decision.zig`），在登记、排序、通知、投影之前完成；能答的直接回答，答不了的交给审核或卡片。回答 AgentCore 时只用 `allow_once`/`deny_once`，不用 Core 的 Session grant，因为 Core 改规则或运行中切换模式时会把它们清掉。用户在卡片上选择「记住」时，记录的是 Product 自己的授权，存在历史库里，归 Task 所有。判断顺序如下，前面的先生效：
   1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；按字面路径和 OS 解析出的最终路径各查一次；
   2. 记住的拒绝；
-  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：PresentFiles、LoadPythonRuntime、GenerateImage，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中；
+  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：PresentFiles、LoadPythonRuntime、GenerateImage、ManageMemory，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中；
   4. 读取（Read、Grep、Glob，以及 MetaWork 自己的 ViewImage、ReadOffice），所有模式下都适用：
      - 目标无法核对（UNC 或网络盘、设备前缀、`::$DATA` 以外的数据流、OS 拒绝解析的路径、解析出的最终路径无法规范化），交给人，不提供「记住」。本地路径经链接解析到网络共享（最终路径是 `\\?\UNC\…`）的同样算网络路径，除非 Workspace 本身就在那个共享上；
      - 目标在敏感位置里，或 Grep、Glob 的搜索根包含敏感位置：本 Task 为这个路径、这种访问方式记住过的就放行，否则交给人，不送审核；

@@ -154,7 +154,7 @@ export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
  * and the provider-level resources; R10 caps the client members each names.
  * The connection handle, `useHostConnection`, installs the snapshot
  * acceptance hub and sets the view scope, and `HostProvider` makes the
- * connection and takes the command bar port: only app/ takes them.
+ * connection and takes the feedback port: only app/ takes them.
  * services/react/runtime.ts holds what useHostCommand and useHostRead need
  * beyond the session (the generation now, the pending registry, the port):
  * nothing outside services/react takes it, types included, so those are

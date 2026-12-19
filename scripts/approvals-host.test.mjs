@@ -364,7 +364,7 @@ test("an accepted change updates its request before it waits for the committed v
   await app.publish();
   assert.equal(modeStatus(), t("permission.change.failure.budget_required"));
   assert.equal(modeTrigger().disabled, false);
-  // The menu shows the Host's failure; the command bar repeats nothing.
+  // The menu shows the Host's failure; the title bar repeats nothing.
   assert.equal(feedbackStore.get().entries["permission:3"], undefined);
   await act(async () => app.refreshes[0].resolve());
   assert.equal(app.refreshes.length, 1);
@@ -516,7 +516,7 @@ test("a request is observed as its snapshot is accepted, before the commit that 
   assert.equal(modeStatus(), t("permission.change.pending"));
   const renamed = () =>
     /Renamed approval task/.test(
-      document.querySelector(".commandbar-task")?.textContent ?? "",
+      document.querySelector(".titlebar-task")?.textContent ?? "",
     );
   let observed = null;
   const stop = feedbackStore.subscribe(() => {
@@ -559,17 +559,47 @@ test("the approval step follows the account's: its announcement is the one read"
   await app.refreshed(1);
   await act(async () => app.refreshes[0].resolve());
   const order = [];
-  let last = feedbackStore.get().entries;
+  let last = feedbackStore.get().announcement;
   const stop = feedbackStore.subscribe(() => {
-    const next = feedbackStore.get().entries;
-    for (const key of ["account:operation", "permission:3"])
-      if (next[key] !== last[key]) order.push(key);
+    const next = feedbackStore.get().announcement;
+    if (next && next !== last) order.push(next.status.id);
     last = next;
   });
   try {
-    // One snapshot ends both: the account fails, and another change
+    // One snapshot ends both: Metask ended the login, and another change
     // superseded this one.
-    app.snapshot.account.errorCode = "metask_rate_limited";
+    const account = app.snapshot.account;
+    Object.assign(account, {
+      state: "signed_out",
+      actions: {
+        cancel: false,
+        retry: false,
+        login: true,
+        logout: false,
+        clear: false,
+      },
+      unreachable: false,
+      accountId: "",
+      displayName: "",
+      emailHint: "",
+      phoneHint: "",
+      errorCode: "metask_unauthorized",
+      safeDiagnostic: "",
+      avatarRevision: null,
+    });
+    Object.assign(account.summary, {
+      operation: "idle",
+      usageEligibility: "unknown",
+    });
+    Object.assign(account.summary.history, {
+      availability: "unavailable",
+      startDate: null,
+      endDate: null,
+      days: [],
+      syncedAt: null,
+      errorCode: "none",
+      safeDiagnostic: "",
+    });
     Object.assign(app.source, {
       approvalMode: "auto_review",
       approvalRevision: "3",
@@ -579,10 +609,11 @@ test("the approval step follows the account's: its announcement is the one read"
   } finally {
     stop();
   }
-  assert.deepEqual(order, ["account:operation", "permission:3"]);
-  const announced = document.querySelector(
-    ".commandbar-alert-slot [role=status]",
-  );
+  assert.deepEqual(order, [
+    "account.error.metask_access",
+    "permission.change.not_confirmed",
+  ]);
+  const announced = document.querySelector(".app-window > [role=status]");
   assert.equal(announced?.textContent, t("permission.change.not_confirmed"));
 });
 

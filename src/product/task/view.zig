@@ -1236,6 +1236,16 @@ fn writeInstructions(
     writer.writeAll("}}") catch return error.SnapshotTooLarge;
 }
 
+/// What memory a Run carried: null for history from before this process.
+fn writeMemoryUse(writer: *std.Io.Writer, used: ?task_state.MemoryUse) std.Io.Writer.Error!void {
+    const value = used orelse return writer.writeAll("null");
+    switch (value) {
+        .off => try writer.writeAll("{\"state\":\"off\"}"),
+        .applied => |applied| try writer.print("{{\"state\":\"applied\",\"global\":{d},\"project\":{d},\"omitted\":{d},\"reinstalled\":{}}}", .{ applied.global, applied.project, applied.omitted, applied.reinstalled }),
+        .unavailable => |reason| try writer.print("{{\"state\":\"unavailable\",\"reason\":\"{s}\"}}", .{@tagName(reason)}),
+    }
+}
+
 pub fn writeRun(
     writer: *std.Io.Writer,
     text_projection: TextProjection,
@@ -1281,6 +1291,8 @@ pub fn writeRun(
         writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"instructions\":") catch return error.SnapshotTooLarge;
     try writeInstructions(writer, text_projection, run);
+    writer.writeAll(",\"memory\":") catch return error.SnapshotTooLarge;
+    writeMemoryUse(writer, run.memory) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"input\":") catch return error.SnapshotTooLarge;
     try writeInput(writer, text_projection, run.input, null);
     writer.writeAll(",\"submission\":") catch return error.SnapshotTooLarge;
@@ -1505,7 +1517,7 @@ pub const ProcessEntry = union(enum) {
     }
 };
 
-const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, manage_mcp, scheduled_tasks, mcp, other };
+const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, manage_mcp, scheduled_tasks, memory, mcp, other };
 
 fn toolKind(name: []const u8) ToolKind {
     const builtins = std.StaticStringMap(ToolKind).initComptime(.{
@@ -1530,6 +1542,7 @@ fn toolKind(name: []const u8) ToolKind {
         .{ "Skill", .skill },
         .{ "ManageMcp", .manage_mcp },
         .{ "ManageScheduledTasks", .scheduled_tasks },
+        .{ "ManageMemory", .memory },
     });
     if (builtins.get(name)) |kind| return kind;
     return if (std.mem.startsWith(u8, name, "mcp__")) .mcp else .other;
@@ -1568,6 +1581,8 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         // The server an add or a remove names; a list names none.
         .manage_mcp => parse(struct { name: ?[]const u8 = null }, "name", allocator, tool),
         .scheduled_tasks => parse(struct { title: ?[]const u8 = null }, "title", allocator, tool),
+        // The note a call names; a list names none.
+        .memory => parse(struct { id: ?[]const u8 = null }, "id", allocator, tool),
         .other, .mcp => tool.name,
         .generate_image, .generate_video => null,
     };
@@ -2057,7 +2072,7 @@ fn writeToolPresentation(
 
     // Bash has its own presentation; unsupported tools must not initialize
     // the generic parser scratch merely to return a null presentation.
-    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, ManageScheduledTasks }, tool.name) orelse {
+    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, ManageScheduledTasks, ManageMemory }, tool.name) orelse {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return false;
     };
@@ -2200,6 +2215,21 @@ fn writeToolPresentation(
         pending_result.* = true;
         return false;
     }
+    if (kind == .ManageMemory) {
+        // The card reads the Host's result, which carries the note as the
+        // store wrote it; the call's own fields say only what it asked for.
+        const parsed = std.json.parseFromSliceLeaky(struct { action: []const u8 }, allocator.allocator(), tool.input, options) catch {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        const action = std.meta.stringToEnum(agent.manage_memory.Action, parsed.action) orelse {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        writer.print("{{\"kind\":\"memory\",\"action\":\"{s}\",\"result\":", .{@tagName(action)}) catch return error.SnapshotTooLarge;
+        pending_result.* = true;
+        return false;
+    }
     if (kind == .WebFetch) {
         const parsed = std.json.parseFromSliceLeaky(WebFetchInput, allocator.allocator(), tool.input, options) catch {
             writer.writeAll("null") catch return error.SnapshotTooLarge;
@@ -2251,7 +2281,7 @@ fn writeToolPresentationResult(writer: *std.Io.Writer, text: TextProjection, too
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }
-    if (std.mem.eql(u8, tool.name, agent.scheduled_tasks.name)) {
+    if (std.mem.eql(u8, tool.name, agent.scheduled_tasks.name) or std.mem.eql(u8, tool.name, agent.manage_memory.name)) {
         // The Host's result text, as the model read it: inside AgentCore's
         // error envelope when the call failed.
         const usable = tool.state != .running and !tool.content_truncated and tool.content.len != 0 and tool.content.len <= scratch.len;

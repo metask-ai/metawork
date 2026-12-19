@@ -183,7 +183,8 @@ pub fn dataDirectoryName() []const u8 {
 pub const automatic_workspace_directory = "workspaces";
 
 /// The directories inside the data directory that hold MetaWork's own state:
-/// history, the user's settings, Composer drafts, credentials, MCP
+/// history, the user's settings, Composer drafts, cross-task memory (which
+/// Tasks reach only through Product's memory tool), credentials, MCP
 /// configuration, AgentCore state, the Office Skills earlier releases
 /// published (`builtin-office`, left on disk), product components, the
 /// installers Windows releases 0.3.3 to 0.3.8 downloaded (`updates`, left on
@@ -195,7 +196,7 @@ pub const automatic_workspace_directory = "workspaces";
 /// is not among them: Tasks write there. Product's own check covers the
 /// whole data directory less that root, so a directory missing here is still
 /// guarded wherever Product decides.
-pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "components", "data", "drafts", "faults", "logs", "mcp", "settings", "updates", "workbench" };
+pub const protected_data_directories = [_][]const u8{ "account", "agentcore", "builtin-office", "components", "data", "drafts", "faults", "logs", "mcp", "memory", "settings", "updates", "workbench" };
 
 /// The directories inside the data directory a Task may not read without a
 /// person: every protected one. A Task's own attachments, kept under

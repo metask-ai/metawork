@@ -229,7 +229,13 @@ const servers = [
     connectionRecovery: null,
     newTaskAccess: "available",
     diagnostic: null,
-    connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+    connectionTest: {
+      status: "untested",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: null,
+      httpStatus: null,
+    },
     authorizationFailure: null,
     tools: [
       {
@@ -273,7 +279,13 @@ const servers = [
     connectionRecovery: null,
     newTaskAccess: "unavailable",
     diagnostic: "credential_unavailable",
-    connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+    connectionTest: {
+      status: "untested",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: null,
+      httpStatus: null,
+    },
     authorizationFailure: null,
     tools: [],
   },
@@ -302,7 +314,13 @@ const servers = [
     connectionRecovery: null,
     newTaskAccess: "not_allowed",
     diagnostic: null,
-    connectionTest: { status: "untested", toolCount: 0, issueCount: 0 },
+    connectionTest: {
+      status: "untested",
+      toolCount: 0,
+      issueCount: 0,
+      diagnostic: null,
+      httpStatus: null,
+    },
     authorizationFailure: null,
     tools: [
       {
@@ -638,19 +656,130 @@ test("MCP keeps isolated test results in connection details", () => {
       servers: [
         {
           ...servers[0],
-          connectionTest: { status: "failed", toolCount: 0, issueCount: 2 },
+          connectionTest: {
+            status: "failed",
+            toolCount: 0,
+            issueCount: 0,
+            diagnostic: "server_unavailable",
+            httpStatus: 503,
+          },
         },
       ],
     }),
   );
 
+  const failed =
+    "Failed (HTTP 503) · The server is unavailable. Check that it's running and the address is correct, then try again.";
   const row = screen.getByRole("button", { name: /GitHub/ });
-  assert.equal(within(row).queryByText("Available to new tasks"), null);
-  assert.equal(within(row).queryByText("Failed · 2 issues"), null);
+  assert.ok(
+    within(row).queryByText("Available to new tasks") === null,
+    "the row shows its own state",
+  );
+  assert.ok(
+    within(row).queryByText(failed) === null,
+    "a test result is not the row's state",
+  );
   fireEvent.click(row);
   const dialog = screen.getByRole("dialog", { name: "GitHub" });
-  assert.ok(within(dialog).getByText("Failed · 2 issues"));
-  assert.equal(within(dialog).queryByText("Connection test failed"), null);
+  assert.ok(within(dialog).getByText(failed));
+  assert.ok(
+    within(dialog).queryByText("Connection test failed") === null,
+    "the result names its cause",
+  );
+});
+
+test("MCP words each connection test result by its reason code", async () => {
+  const cases = [
+    [
+      {
+        status: "failed",
+        toolCount: 0,
+        issueCount: 0,
+        diagnostic: "server_unavailable",
+        httpStatus: null,
+      },
+      "Failed · The server is unavailable. Check that it's running and the address is correct, then try again.",
+      "失败 · 服务不可用。请确认服务正在运行、地址正确，然后重试。",
+    ],
+    [
+      {
+        status: "failed",
+        toolCount: 0,
+        issueCount: 0,
+        diagnostic: "server_access_denied",
+        httpStatus: 401,
+      },
+      "Failed (HTTP 401) · The server denied access. Sign in again or update the credential, then try again.",
+      "失败（HTTP 401）· 服务拒绝了访问。请重新登录或更新凭证后重试。",
+    ],
+    [
+      {
+        status: "failed",
+        toolCount: 0,
+        issueCount: 0,
+        diagnostic: "process_stdio_closed",
+        httpStatus: null,
+      },
+      "Failed · The process started, then its standard input and output closed. Check its arguments and dependencies.",
+      "失败 · 进程启动后，标准输入输出已关闭。请检查启动参数和依赖。",
+    ],
+    [
+      {
+        status: "connected",
+        toolCount: 2,
+        issueCount: 1,
+        diagnostic: null,
+        httpStatus: null,
+      },
+      "Succeeded · 2 tools available, 1 unusable",
+      "成功 · 2 个工具可用，1 个无法使用",
+    ],
+    [
+      {
+        status: "connected",
+        toolCount: 3,
+        issueCount: 0,
+        diagnostic: null,
+        httpStatus: null,
+      },
+      "Succeeded · 3 tools found",
+      "成功 · 发现 3 个工具",
+    ],
+    [
+      {
+        status: "unavailable",
+        toolCount: 0,
+        issueCount: 0,
+        diagnostic: null,
+        httpStatus: null,
+      },
+      "Connection testing is temporarily unavailable.",
+      "连接测试暂时不可用。",
+    ],
+  ];
+  for (const [connectionTest, english, chinese] of cases) {
+    for (const [locale, text] of [
+      ["en-US", english],
+      ["zh-CN", chinese],
+    ]) {
+      render(
+        pageElement(
+          {
+            ...emptyManagement,
+            desiredGeneration: "7",
+            servers: [{ ...servers[0], connectionTest }],
+          },
+          "",
+          {},
+          locale,
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+      const dialog = await screen.findByRole("dialog", { name: "GitHub" });
+      assert.ok(within(within(dialog).getByRole("status")).getByText(text));
+      cleanup();
+    }
+  }
 });
 
 test("MCP retest replaces the old result and keeps feedback beside the connection controls", async () => {
@@ -667,7 +796,16 @@ test("MCP retest replaces the old result and keeps feedback beside the connectio
         ...emptyManagement,
         desiredGeneration: "7",
         servers: [
-          { ...servers[0], connectionTest: { status, toolCount, issueCount } },
+          {
+            ...servers[0],
+            connectionTest: {
+              status,
+              toolCount,
+              issueCount,
+              diagnostic: null,
+              httpStatus: null,
+            },
+          },
         ],
       },
       "",
@@ -677,12 +815,18 @@ test("MCP retest replaces the old result and keeps feedback beside the connectio
   fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
   const dialog = within(screen.getByRole("dialog", { name: "GitHub" }));
   const testButton = dialog.getByRole("button", { name: "Test connection" });
-  assert.match(dialog.getByRole("status").textContent, /Succeeded · 17 found/);
+  assert.match(
+    dialog.getByRole("status").textContent,
+    /Succeeded · 17 tools found/,
+  );
 
   fireEvent.click(testButton);
   assert.equal(testButton.disabled, true);
   assert.match(dialog.getByRole("status").textContent, /Testing…/);
-  assert.equal(dialog.queryByText("Succeeded · 17 found"), null);
+  assert.ok(
+    dialog.queryByText("Succeeded · 17 tools found") === null,
+    "the old result is gone",
+  );
 
   view.rerender(pageWithTest("testing"));
   finishRequest({ outcome: "started" });
@@ -693,7 +837,10 @@ test("MCP retest replaces the old result and keeps feedback beside the connectio
 
   view.rerender(pageWithTest("connected", 17));
   await waitFor(() => assert.equal(testButton.disabled, false));
-  assert.match(dialog.getByRole("status").textContent, /Succeeded · 17 found/);
+  assert.match(
+    dialog.getByRole("status").textContent,
+    /Succeeded · 17 tools found/,
+  );
   assert.equal(dialog.queryByText(/Opening an isolated test connection/), null);
   assert.equal(dialog.queryByText("Testing…"), null);
 
@@ -705,7 +852,10 @@ test("MCP retest replaces the old result and keeps feedback beside the connectio
       /Another connection test is already running/,
     ),
   );
-  assert.equal(dialog.queryByText("Succeeded · 17 found"), null);
+  assert.ok(
+    dialog.queryByText("Succeeded · 17 tools found") === null,
+    "the old result is gone",
+  );
   assert.equal(testButton.disabled, false);
 });
 
@@ -730,6 +880,8 @@ test("MCP retries the formal Runtime instead of promoting connection tests", asy
               status: "connected",
               toolCount: 2,
               issueCount: 0,
+              diagnostic: null,
+              httpStatus: null,
             },
           },
         ],
@@ -746,7 +898,7 @@ test("MCP retries the formal Runtime instead of promoting connection tests", asy
 
   fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
   const dialog = screen.getByRole("dialog", { name: "GitHub" });
-  assert.ok(within(dialog).getByText("Succeeded · 2 found"));
+  assert.ok(within(dialog).getByText("Succeeded · 2 tools found"));
   fireEvent.click(
     within(dialog).getByRole("button", { name: "Retry connection" }),
   );
@@ -1364,6 +1516,8 @@ test("MCP checks a remote draft before asking the user to add it", async () => {
               status: "untested",
               toolCount: 0,
               issueCount: 0,
+              diagnostic: null,
+              httpStatus: null,
             },
           },
         ],

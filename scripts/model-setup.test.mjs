@@ -9,7 +9,10 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
   customModelsUnavailableNotice,
   modelSetupNotice,
+  signInBanner,
+  signInFailure,
 } from "../frontend/src/stores/model-setup.ts";
+import { accountReasonMessageId } from "../frontend/src/i18n/account-error.ts";
 
 const fixture = JSON.parse(
   readFileSync(
@@ -665,6 +668,281 @@ test("signed-out model guidance explains authorization without duplicating the r
   assert.deepEqual(classify(state), { reason: "sign_in", action: "login" });
   state.account.errorCode = "credential_store_read_failed";
   assert.deepEqual(classify(state), { reason: "sign_in", action: "login" });
+});
+
+/** The person's own sign-in, as the Host records its attempt. */
+function ownSignIn(account, id, outcome, errorCode) {
+  return {
+    ...account,
+    errorCode,
+    attempt: {
+      id,
+      action: "begin_login",
+      outcome,
+      errorCode,
+      safeDiagnostic: "",
+    },
+  };
+}
+
+test("a failed sign-in of the person's says so with its reason; a background renewal never shows", () => {
+  const state = signedOut();
+  state.models.defaultSelection = structuredClone(
+    fixture.models.defaultSelection,
+  );
+  const notice = classify(state);
+  assert.deepEqual(notice, { reason: "sign_in", action: "login" });
+  for (const code of [
+    "metask_rate_limited",
+    "metask_service_unavailable",
+    "deadline_exceeded",
+    "credential_store_write_denied",
+    "credential_store_write_failed",
+  ])
+    assert.deepEqual(
+      signInBanner(ownSignIn(state.account, "7", "failed", code), notice, null),
+      {
+        kind: "signed_out",
+        failure: { own: true, code, attemptId: "7" },
+        dismissible: null,
+      },
+      code,
+    );
+  // Signed in, a renewal that cannot reach Metask is no sign-in failure:
+  // the Host keeps the login and records no attempt for it.
+  const signedIn = {
+    ...structuredClone(fixture.account),
+    state: "authenticated",
+    errorCode: "metask_service_unavailable",
+    unreachable: true,
+    attempt: null,
+  };
+  assert.equal(signInFailure(signedIn), null);
+  assert.equal(signInBanner(signedIn, null, null), null);
+  // A login the Host ended says why, with no title of a failed sign-in.
+  assert.deepEqual(
+    signInBanner(
+      { ...state.account, errorCode: "token_refresh_failed", attempt: null },
+      notice,
+      null,
+    ),
+    {
+      kind: "signed_out",
+      failure: { own: false, code: "token_refresh_failed", attemptId: null },
+      dismissible: null,
+    },
+  );
+  // A cancelled sign-in is no failure.
+  assert.deepEqual(
+    signInBanner(
+      ownSignIn(state.account, "8", "cancelled", "user_cancelled"),
+      notice,
+      null,
+    ),
+    { kind: "signed_out", failure: null, dismissible: null },
+  );
+  // A sign-out that could not clear the store is its own result, not why
+  // the account is signed out.
+  assert.equal(
+    signInFailure({
+      ...state.account,
+      errorCode: "credential_store_delete_denied",
+      attempt: {
+        id: "9",
+        action: "logout",
+        outcome: "failed",
+        errorCode: "credential_store_delete_denied",
+        safeDiagnostic: "",
+      },
+    }),
+    null,
+  );
+  state.account.state = "authorizing";
+  state.account.actions.cancel = true;
+  assert.deepEqual(signInBanner(state.account, classify(state), null), {
+    kind: "authorizing",
+    cancel: true,
+  });
+});
+
+test("with a model of the person's own, only their failed sign-in shows, until dismissed", () => {
+  const custom = customModels();
+  const notice = classify(custom, { valid: true });
+  assert.equal(notice, null);
+  const failed = ownSignIn(
+    custom.account,
+    "3",
+    "failed",
+    "oauth_callback_rejected",
+  );
+  assert.deepEqual(signInBanner(failed, notice, null), {
+    kind: "signed_out",
+    failure: { own: true, code: "oauth_callback_rejected", attemptId: "3" },
+    dismissible: "3",
+  });
+  assert.equal(signInBanner(failed, notice, "3"), null);
+  // The next failed sign-in shows again.
+  assert.equal(
+    signInBanner(
+      ownSignIn(custom.account, "4", "failed", "oauth_callback_rejected"),
+      notice,
+      "3",
+    ).dismissible,
+    "4",
+  );
+  // No sign-in of theirs failed: nothing to say while no Metask model is needed.
+  assert.equal(
+    signInBanner(
+      { ...custom.account, errorCode: "token_refresh_failed" },
+      notice,
+      null,
+    ),
+    null,
+  );
+});
+
+test("each reason the account view can carry is said; a refused command's code is not", () => {
+  for (const code of [
+    "operation_in_progress",
+    "metask_platform_unsupported",
+    "generation_mismatch",
+    "none",
+    "user_cancelled",
+  ])
+    assert.equal(accountReasonMessageId(code, "macos"), null, code);
+  for (const code of [
+    "invalid_state",
+    "metask_token_invalid",
+    "metask_protocol_invalid",
+    "recovery_state_invalid",
+    "account_operation_failed",
+    "local_resource_exhausted",
+  ])
+    assert.equal(
+      accountReasonMessageId(code, "macos"),
+      "account.error.generic",
+      code,
+    );
+  assert.equal(
+    accountReasonMessageId("oauth_bind_failed", "windows"),
+    "account.error.bind",
+  );
+  assert.equal(
+    accountReasonMessageId("oauth_callback_rejected", "linux"),
+    "account.error.authorization",
+  );
+  assert.equal(
+    accountReasonMessageId("metask_service_unavailable", "linux"),
+    "account.feedback.service_unavailable",
+  );
+  assert.equal(
+    accountReasonMessageId("credential_store_write_denied", "macos"),
+    "account.feedback.credential_denied_macos",
+  );
+});
+
+test("a sign-in the store refused says why under the input, read out once (#653)", async (ctx) => {
+  hostSettings.modelSetupIntroduced = true;
+  const state = signedOut();
+  state.models.defaultSelection = structuredClone(
+    fixture.models.defaultSelection,
+  );
+  state.account.actions.login = true;
+  const app = await renderApp(ctx, state);
+  const notice = () =>
+    document.querySelector(".composer-bar .composer-sign-in-notice");
+  const text = (id) => translate("en-US", id);
+  await waitFor(() =>
+    assert.match(notice()?.textContent ?? "", /Sign in with Metask to use/),
+  );
+  // The sign-in notice stands in the model notice's place, once.
+  assert.equal(document.querySelectorAll(".composer-model-notice").length, 1);
+  const user = userEvent.setup({ document: dom.window.document });
+  await user.click(
+    within(notice()).getByRole("button", { name: "Sign in with Metask" }),
+  );
+  await waitFor(() =>
+    assert.match(notice()?.textContent ?? "", /Complete sign-in/),
+  );
+  assert.ok(within(notice()).getByRole("button", { name: "Cancel sign-in" }));
+
+  // The browser said yes; the store refused to keep the sign-in.
+  const code = "credential_store_write_denied";
+  Object.assign(state.account, {
+    state: "signed_out",
+    actions: { ...state.account.actions, cancel: false, login: true },
+    errorCode: code,
+    attempt: {
+      id: "login-1",
+      action: "begin_login",
+      outcome: "failed",
+      errorCode: code,
+      safeDiagnostic: "",
+    },
+  });
+  await app.publish();
+  // jsdom names no platform: the store is the system's.
+  const reason = text(accountReasonMessageId(code, "linux"));
+  await waitFor(() => assert.ok(notice()?.textContent.includes(reason)));
+  assert.ok(notice().textContent.includes(text("account.sign_in_incomplete")));
+  assert.ok(!notice().textContent.includes(text("model_setup.sign_in")));
+  const live = document.querySelector(".app-window > [role=status]");
+  assert.equal(
+    live.textContent,
+    translate("en-US", "account.sign_in_incomplete_because", { reason }),
+  );
+  // A new security epoch shows the reason again, without reading it out.
+  state.securityEpoch = "2";
+  await app.publish();
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.ok(notice()?.textContent.includes(reason));
+  assert.ok(!live.textContent.includes(reason));
+  // Account settings says the same.
+  await user.click(
+    screen.getByRole("button", { name: /Account and application menu/ }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+  await user.click(screen.getByRole("link", { name: "Account" }));
+  const section = await waitFor(() => {
+    const element = document.getElementById("settings-account");
+    assert.ok(element);
+    return element;
+  });
+  assert.ok(section.textContent.includes(text("account.sign_in_incomplete")));
+  assert.ok(section.textContent.includes(reason));
+  assert.equal(app.calls.create, 0);
+});
+
+test("a failed sign-in of someone with their own model shows under the input until dismissed", async (ctx) => {
+  const state = customModels();
+  state.account.actions.login = true;
+  const app = await renderApp(ctx, state);
+  const notice = () => document.querySelector(".composer-sign-in-notice");
+  assert.ok(notice() === null);
+  Object.assign(
+    state.account,
+    ownSignIn(state.account, "5", "failed", "oauth_browser_open_failed"),
+  );
+  await app.publish();
+  await waitFor(() =>
+    assert.ok(
+      notice()?.textContent.includes(
+        translate("en-US", "account.error.browser"),
+      ),
+    ),
+  );
+  const user = userEvent.setup({ document: dom.window.document });
+  await user.click(
+    within(notice()).getByRole("button", { name: "Dismiss this notice" }),
+  );
+  await waitFor(() => assert.ok(notice() === null));
+  // The same failure in later snapshots stays dismissed.
+  await app.publish();
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.ok(notice() === null);
+  const textarea = document.querySelector(".composer-bar textarea");
+  fireEvent.change(textarea, { target: { value: "Use my model service" } });
+  assert.equal(screen.getByRole("button", { name: "Send" }).disabled, false);
 });
 
 test("Host preparation, failures and default selection are not first-use setup", () => {

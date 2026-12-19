@@ -316,7 +316,7 @@ pub const CallbackSignal = struct {
 // its tail and its digest are kept with the head, so equality never misses a
 // change and a test can read both ends of a long section.
 pub const FakePromptProfile = struct {
-    pub const max_sections = 9;
+    pub const max_sections = 12;
     pub const kept_head_bytes = 2048;
     pub const kept_tail_bytes = 512;
 
@@ -417,10 +417,15 @@ pub const FakeSession = struct {
     compact_abort_requested: bool = false,
     catalog: ?*FakeCatalog = null,
     abort_requested: bool = false,
+    /// A Run whose abort came before its admission and was refused.
+    refused_abort_run_id: ?u64 = null,
     allow_finish: bool = false,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
-    description_buffer: [8192]u8 = [_]u8{0} ** 8192,
+    /// Holds a describe answer, which carries every kept section head of the
+    /// prompt profile: the memory section and both instruction documents
+    /// can each fill theirs.
+    description_buffer: [32 * 1024]u8 = [_]u8{0} ** (32 * 1024),
     permission_session_granted: bool = false,
     permission_mode_code: u32 = wire.PERMISSION_DEFAULT,
     policy_generation: u64 = 1,
@@ -617,6 +622,9 @@ pub const FakeCore = struct {
     forced_abort_status: ?u32 = null,
     /// Stops the Host/Core handoff before admission, without timing assumptions.
     admission_gate: ?*CallbackSignal = null,
+    /// Stops the handoff at the same point, but unlike `admission_gate` the
+    /// Run it holds announces `starting` only as an ungated one would.
+    admission_hold: ?*CallbackSignal = null,
     abort_gate: ?*CallbackSignal = null,
     forced_compact_status: ?u32 = null,
     forced_compact_abort_status: ?u32 = null,
@@ -836,6 +844,19 @@ pub const FakeCore = struct {
             const entered = session.running;
             session.unlock();
             if (entered) return;
+        }
+        unreachable;
+    }
+
+    /// Returns once a live Session has refused an abort that came before its
+    /// Run's admission.
+    pub fn waitAbortRefusedBeforeAdmission(self: *FakeCore) void {
+        for (&self.sessions) |*session| {
+            session.lock();
+            defer session.unlock();
+            if (!session.in_use or session.destroyed) continue;
+            while (session.refused_abort_run_id == null) session.wait();
+            return;
         }
         unreachable;
     }
@@ -1229,10 +1250,10 @@ pub fn runtimeCreate(
             return wire.STATUS_INVALID_ARGUMENT;
     } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 8) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 8) config.?.host_tools.?[1] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[1] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 8 and
+        config.?.host_tool_count == 9 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1414,9 +1435,10 @@ pub fn sessionCreate(
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 18 and
+                host.allowed_tool_count == 19 and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadPythonRuntime") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[17]) catch "", "ManageScheduledTasks") and
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[18]) catch "", "ManageMemory") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[11]) catch "", "PresentFiles") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[12]) catch "", "ManageMcp") and
@@ -2541,11 +2563,12 @@ pub fn sessionRunInput(
     fake_core.run_calls += 1;
     const rejected_credential = fake_core.rejected_credential_digest;
     const admission_gate = fake_core.admission_gate;
+    const admission_hold = fake_core.admission_hold;
     fake_core.unlock();
-    if (admission_gate) |gate| {
+    for ([_]?*CallbackSignal{ admission_gate, admission_hold }) |held| if (held) |gate| {
         _ = CallbackSignal.notify(gate);
         gate.waitUntilFinished();
-    }
+    };
     session.lock();
     if (session.compacting) {
         session.unlock();
@@ -2554,6 +2577,8 @@ pub fn sessionRunInput(
     }
     session.running = true;
     session.run_id = run_id;
+    const abort_refused = session.refused_abort_run_id == run_id;
+    session.refused_abort_run_id = null;
     session.recordTurnLocked();
     session.input_accepted = 0;
     session.input_adopted = 0;
@@ -2566,7 +2591,15 @@ pub fn sessionRunInput(
     session.broadcast();
     session.unlock();
 
-    if (fake_core.input_enabled or admission_gate != null) {
+    // Real Core announces `starting` as transition 1 of every Run it admits.
+    // This fake announces it only for a Run that takes input, one admitted
+    // through `admission_gate`, one that fails at the model, and one whose
+    // abort it refused before admission. The last keeps the Agent's single
+    // abort retry at the admission edge, without which a stop that came too
+    // early would never end the Run. MetaTeam #49998 records where the other
+    // Runs differ from real Core.
+    const announces_starting = fake_core.input_enabled or admission_gate != null or abort_refused;
+    if (announces_starting) {
         var buffer: [256]u8 = undefined;
         const json = std.fmt.bufPrint(
             &buffer,
@@ -2578,7 +2611,7 @@ pub fn sessionRunInput(
 
     const model_failure = credential_rejected or modelErrorPlan(plan);
     if (model_failure) {
-        var accepted = fake_core.input_enabled or admission_gate != null or emitModelRunState(session, handle, run_id, "starting", 1);
+        var accepted = announces_starting or emitModelRunState(session, handle, run_id, "starting", 1);
         if (accepted) accepted = emitModelRunState(session, handle, run_id, "finalizing", 2);
         if (accepted and plan == .model_error_after_terminal)
             accepted = emitModelRunState(session, handle, run_id, "failed", 3);
@@ -3054,6 +3087,12 @@ pub fn sessionAbort(
     session.lock();
     defer session.unlock();
     if (!session.running) {
+        // A later Run than the last admitted one is not here yet: its
+        // admission answers this refusal (see `sessionRunInput`).
+        if (run_id > session.run_id) {
+            session.refused_abort_run_id = run_id;
+            session.broadcast();
+        }
         diagnostic(out_error);
         return wire.STATUS_TOO_LATE;
     }

@@ -22,6 +22,8 @@ const inView = {
   scope: "draft-1",
   route: "workbench",
   settingsOpen: false,
+  settingsSection: null,
+  signInBanner: false,
 };
 
 test.afterEach(() => {
@@ -52,7 +54,6 @@ test("begin shows the operation pending; settle shows its result, announced in v
   const token = feedbackWriter.begin("task-archive:task-1", task);
   assert.deepEqual(feedbackStore.get().entries["task-archive:task-1"], {
     ...quietStatus("feedback.pending", task),
-    local: true,
     key: "task-archive:task-1",
     lifecycle: "result",
     cycle: 1,
@@ -67,7 +68,6 @@ test("begin shows the operation pending; settle shows its result, announced in v
     state.entries["task-archive:task-1"].id,
     "task.project_change_failed",
   );
-  assert.equal(state.entries["task-archive:task-1"].local, true);
   assert.equal(state.announcement.status.id, "task.project_change_failed");
 
   // Out of view (another Task), the result is kept but not announced.
@@ -119,7 +119,10 @@ test("observeLocal records a local result, announced only in view", () => {
     "permission:task-1",
     attentionStatus("permission.change.not_confirmed", task),
   );
-  assert.equal(feedbackStore.get().entries["permission:task-1"].local, true);
+  assert.equal(
+    feedbackStore.get().entries["permission:task-1"].id,
+    "permission.change.not_confirmed",
+  );
   assert.equal(feedbackStore.get().announcement, null);
   feedbackWriter.setContext(inView);
   feedbackWriter.observeLocal(
@@ -134,7 +137,7 @@ test("observeLocal records a local result, announced only in view", () => {
   assert.equal(feedbackStore.get().entries["permission:task-1"], undefined);
 });
 
-test("a local result is in view on the workbench, for its Task or draft", () => {
+test("a local result is in view on the workbench, for its Task or draft, and the account's where it speaks", () => {
   const workspace = { scope: "workspace", workspaceId: "w" };
   const cases = [
     [inView, "x", task, true],
@@ -144,7 +147,33 @@ test("a local result is in view on the workbench, for its Task or draft", () => 
     [inView, "workspace:selection:draft-1", workspace, true],
     [inView, "workspace:selection:draft-2", workspace, false],
     [inView, "models:catalog", { scope: "execution" }, true],
-    [inView, "account:operation", { scope: "account" }, false],
+    // The account's results are in view in Account settings, and where
+    // the sign-in notice speaks for the account.
+    [inView, "account:logout", { scope: "account" }, false],
+    [
+      { ...inView, settingsOpen: true, settingsSection: "account" },
+      "account:logout",
+      { scope: "account" },
+      true,
+    ],
+    [
+      { ...inView, settingsOpen: true, settingsSection: "models" },
+      "account:logout",
+      { scope: "account" },
+      false,
+    ],
+    [
+      { ...inView, signInBanner: true },
+      "account:logout",
+      { scope: "account" },
+      true,
+    ],
+    [
+      { ...inView, signInBanner: true, route: "mcp" },
+      "account:logout",
+      { scope: "account" },
+      false,
+    ],
     [inView, "connection", { scope: "connection" }, false],
   ];
   for (const [context, source, audience, expected] of cases)

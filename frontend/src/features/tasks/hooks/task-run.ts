@@ -75,7 +75,7 @@ function newOperationId(): string {
 }
 
 /**
- * The command bar's operation feedback, as the Run writes it: each command
+ * The operation feedback, as the Run writes it: each command
  * begins pending and settles with its result. The feedback store's writer,
  * which only the app layer holds (R8), is handed in.
  */

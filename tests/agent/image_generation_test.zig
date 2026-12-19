@@ -18,7 +18,7 @@ const test_binding_epoch: u64 = 1;
 // ReadOffice declaration.
 /// The Host tools this release registers; a checkpoint with fewer is from
 /// an earlier one.
-const current_host_tools = 8;
+const current_host_tools = 9;
 
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
@@ -49,6 +49,7 @@ const CoreProbe = struct {
         self.session_api.create = createSession;
         self.control_api.restore = restore;
         self.control_api.describe = describe;
+        self.session_api.run_input_constrained = runInputConstrained;
         self.api.runtime = &self.runtime_api;
         self.api.session = &self.session_api;
         self.api.session_control = &self.control_api;
@@ -136,14 +137,38 @@ const CoreProbe = struct {
             host.permission_rules = switch (active.legacy_host_count) {
                 5 => &previous_rules,
                 6 => &six_tool_rules,
-                // The release before ManageScheduledTasks: the same rules.
-                7 => host.permission_rules,
+                // The releases before ManageScheduledTasks and before
+                // ManageMemory: the same rules.
+                7, 8 => host.permission_rules,
                 else => null,
             };
             host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
             copy.host = &host;
         }
         return active.original.session().create()(runtime, &copy, callbacks, output, diagnostic);
+    }
+    /// A Run's tool constraints name tools as the Session's allowlist does:
+    /// renamed the same way.
+    fn runInputConstrained(session: ?*sdk.types.SessionHandle, run_id: u64, input: ?*const sdk.types.RunInputV1, run_options: ?*const sdk.types.RunOptionsV1, constraints: ?*const sdk.types.RunConstraintsV1, result: ?*sdk.types.RunResultV1, diagnostic: ?*sdk.types.OwnedBytesV1) callconv(.c) u32 {
+        const original = active.original.session().runInputConstrained().?;
+        const current: []const u8, const legacy: []const u8 = if (active.legacy_delivery)
+            .{ "PresentFiles", legacy_delivery_name }
+        else if (active.legacy_manage_name) |name|
+            .{ "ManageMcp", name }
+        else
+            return original(session, run_id, input, run_options, constraints, result, diagnostic);
+        const policy = sdk.borrowedBytes(constraints.?.policy_json) catch
+            return original(session, run_id, input, run_options, constraints, result, diagnostic);
+        var quoted_storage: [64]u8 = undefined;
+        const quoted = std.fmt.bufPrint(&quoted_storage, "\"{s}\"", .{current}) catch unreachable;
+        const at = std.mem.indexOf(u8, policy, quoted) orelse
+            return original(session, run_id, input, run_options, constraints, result, diagnostic);
+        var storage: [16 * 1024]u8 = undefined;
+        const renamed = std.fmt.bufPrint(&storage, "{s}\"{s}\"{s}", .{ policy[0..at], legacy, policy[at + quoted.len ..] }) catch
+            return original(session, run_id, input, run_options, constraints, result, diagnostic);
+        var copy = constraints.?.*;
+        copy.policy_json = sdk.bytesView(renamed);
+        return original(session, run_id, input, run_options, &copy, result, diagnostic);
     }
     fn restore(runtime: ?*sdk.types.RuntimeHandle, config: ?*const sdk.types.SessionRestoreConfigV1, callbacks: ?*const sdk.types.SessionCallbacksV1, output: ?*?*sdk.types.SessionHandle, report: ?*sdk.types.OwnedBytesV1, diagnostic: ?*sdk.types.OwnedBytesV1) callconv(.c) u32 {
         const status = active.original.sessionControl().restore()(runtime, config, callbacks, output, report, diagnostic);
@@ -1706,6 +1731,13 @@ test "ManageScheduledTasks first restore invalidates a seven-Host-tool Write gra
     try checkpointTools(7, false, .current);
 }
 
+test "ManageMemory first restore invalidates an eight-Host-tool Write grant once" {
+    // The release before it registered eight Host tools under the same
+    // rules; the allowed tool list alone changes the Session's policy.
+    try checkpointTools(8, true, .current);
+    try checkpointTools(8, false, .current);
+}
+
 test "ReadOffice reads three staged attachments offline with one item per page" {
     // The Host marks its event-consumer thread for that thread's lifetime.
     // Give this Product scenario its own consumer, just as the app does.
@@ -2000,7 +2032,7 @@ test "canonical Product image attachments reach Core with the media type of thei
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"media_type\":\"image/webp\",\"sniffed\":\"image/webp\""));
 }
 
-test "canonical Product image the provider rejects fails only its own Run" {
+test "canonical Product input image the provider rejects fails only its own Run" {
     const state = image_product.task_api.testing.state_module;
     var p: ImageInputProduct = undefined;
     try p.init("image-rejected");
@@ -2015,6 +2047,8 @@ test "canonical Product image the provider rejects fails only its own Run" {
     const model_error = state.productTerminalPayload(record).?.model_error.?.detail;
     try std.testing.expectEqual(agent.ModelError.Category.invalid_request, model_error.category);
     try std.testing.expectEqual(@as(?u16, 400), model_error.http_status);
+    // Core states the failure itself, quoting the provider.
+    try std.testing.expectEqualStrings("The provider rejected an image (The request failed because the image format is not supported by the API.). It has been removed from this session; send your message again to continue.", model_error.view().message);
     // The next text Run in the same Task no longer carries the image Core
     // could not deliver: Core sends a short notice in its place.
     const next = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Continue without the image." });
@@ -2025,6 +2059,45 @@ test "canonical Product image the provider rejects fails only its own Run" {
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_rejected\""));
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_part\""));
     try std.testing.expect(count(trace, "\"images\":0,\"removed_image_notes\":1") >= 1);
+}
+
+test "canonical Product image a tool returned that the provider rejects is dropped and its Run goes on" {
+    var p: ImageInputProduct = undefined;
+    try p.init("tool-image-rejected");
+    defer p.deinit();
+    try p.h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "page.png", .data = ImageInputProduct.attachment_images.png });
+    const run_id = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Read page.png." });
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&p.control, p.task_id, run_id, null));
+    const trace = try p.h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    // Read returned the image once; the provider refused it, and Core sent
+    // the request again with a note in the image's place.
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_part\""));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image_rejected\""));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"images\":0,\"removed_image_notes\":0,\"removed_tool_image_notes\":1"));
+}
+
+test "canonical Product answers two identical path-less Reads of one turn and its Task goes on" {
+    var p: ImageInputProduct = undefined;
+    try p.init("identical-reads");
+    defer p.deinit();
+    // In 0.3.9 a model sent two `Read {}` in one turn. Core asks the Host
+    // about each with the same name and arguments, and Product answers both
+    // itself, a Read without a path being routine.
+    const first = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Read nothing twice." });
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&p.control, p.task_id, first, null));
+    // The Session still takes the next Run, with both calls in its history.
+    const next = try image_product.fixture_api.runPreparedTask(&p.control, p.task_id, .{ .text = "Go on." });
+    try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&p.control, p.task_id, next, null));
+    const trace = try p.h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    // Both answers reached Core: each call ran, and Read itself reported the
+    // missing file_path, instead of a refusal standing in for the call.
+    try std.testing.expectEqual(@as(usize, 2), count(trace, "\"reads\":2,\"results\":[{\"id\":\"identical_read_1\",\"is_error\":true,"));
+    try std.testing.expectEqual(@as(usize, 2), count(trace, "{\"id\":\"identical_read_2\",\"is_error\":true,"));
+    try std.testing.expectEqual(@as(usize, 4), count(trace, "Read failed with MissingFilePath"));
 }
 
 const VisionBudgetFixture = struct {

@@ -3933,26 +3933,79 @@ test("the locked AgentCore bindings assemble the module build.zig replicates", (
     join(packageRoot, "bindings/zig/build.zig"),
     "utf8",
   );
-  const sources = [
-    ...source.matchAll(/\.root_source_file = b\.path\("([^"]+)"\)/g),
-  ]
-    .map((match) => match[1])
-    .sort();
+  // The binding's module graph: the module it exports as `metask_agentcore`,
+  // its root source and the source of every module it imports, by import
+  // name. A source is named relative to the binding's own directory, either
+  // as `b.path("src/x.zig")` or from the package root as
+  // `root.path(b, x_file)`, where `root` is the package root and
+  // `const x_file = "bindings/zig/src/x.zig"`. Any other spelling stays
+  // unresolved and fails the comparison below.
+  const packageRoots = new Set(
+    [
+      ...source.matchAll(
+        /\bconst (\w+): std\.Build\.LazyPath = \.\{ \.cwd_relative = package_root \};/g,
+      ),
+    ].map((match) => match[1]),
+  );
+  const constants = new Map(
+    [...source.matchAll(/\bconst (\w+) = "([^"]+)";/g)].map((match) => [
+      match[1],
+      match[2],
+    ]),
+  );
+  const bindingSource = (expression) => {
+    const own = /^b\.path\("([^"]+)"\)$/.exec(expression);
+    if (own) return own[1];
+    const named = /^(\w+)\.path\(b, (\w+)\)$/.exec(expression);
+    const path = named && packageRoots.has(named[1]) && constants.get(named[2]);
+    return path && path.startsWith("bindings/zig/")
+      ? path.slice("bindings/zig/".length)
+      : `unresolved ${expression}`;
+  };
+  const sdkModules = new Map(
+    [
+      ...source.matchAll(
+        /\bconst (\w+) = b\.(?:createModule\(|addModule\("[^"]+", )\.\{\s*\.root_source_file = ([^\n]+?),\n/g,
+      ),
+    ].map((match) => [match[1], bindingSource(match[2])]),
+  );
+  const exported =
+    /\bconst (\w+) = b\.addModule\("metask_agentcore", \.\{/.exec(source)?.[1];
+  assert.ok(exported, `${target}: ${drift}`);
+  const sdkGraph = {
+    root: sdkModules.get(exported),
+    imports: Object.fromEntries(
+      [
+        ...source.matchAll(
+          new RegExp(`\\b${exported}\\.addImport\\("([^"]+)", (\\w+)\\)`, "g"),
+        ),
+      ]
+        .map((match) => [match[1], sdkModules.get(match[2])])
+        .sort(([a], [b]) => a.localeCompare(b)),
+    ),
+  };
   assert.deepEqual(
-    sources,
+    [sdkGraph.root, ...Object.values(sdkGraph.imports)].sort(),
     ["src/protocol.zig", "src/root.zig", "src/types.zig"],
     `${target}: ${drift}`,
   );
-  const imports = [...source.matchAll(/\bmodule\.addImport\("([^"]+)"/g)]
-    .map((match) => match[1])
-    .sort();
   assert.deepEqual(
-    imports,
-    ["metask_agentcore_protocol", "metask_agentcore_types"],
+    sdkGraph,
+    {
+      root: "src/root.zig",
+      imports: {
+        metask_agentcore_protocol: "src/protocol.zig",
+        metask_agentcore_types: "src/types.zig",
+      },
+    },
     `${target}: ${drift}`,
   );
-  assert.match(source, /b\.addModule\("metask_agentcore", \.\{/, drift);
-  assert.match(source, /\bmodule\.addObjectFile\(/, drift); // And our side names the same three sources and two import names.
+  assert.match(
+    source,
+    new RegExp(`\\b${exported}\\.addObjectFile\\(`),
+    `${target}: ${drift}`,
+  );
+  // And our side composes the same graph from the same three sources.
   const build = read("build.zig");
   const opens = build.indexOf("const sdk_types = b.createModule(");
   const closes = build.indexOf("sdk.link_libc = bundle.link_libc;");
@@ -3961,22 +4014,22 @@ test("the locked AgentCore bindings assemble the module build.zig replicates", (
     "build.zig no longer composes the AgentCore module between sdk_types and sdk.link_libc",
   );
   const replication = build.slice(opens, closes);
-  for (const file of ["types.zig", "protocol.zig", "root.zig"]) {
-    assert.match(
-      replication,
-      new RegExp(
-        `bundle\\.bindings_source_root, "${file.replace(".", "\\.")}"`,
+  const ourModules = new Map(
+    [
+      ...replication.matchAll(
+        /\bconst (\w+) = b\.createModule\(\.\{\s*\.root_source_file = \.\{ \.cwd_relative = b\.pathJoin\(&\.\{ bundle\.bindings_source_root, "([^"]+)" \}\) \},/g,
       ),
-      `build.zig stopped composing ${file} from the bundle: ${drift}`,
-    );
-  }
-  for (const name of ["metask_agentcore_types", "metask_agentcore_protocol"]) {
-    assert.match(
-      replication,
-      new RegExp(`sdk\\.addImport\\("${name}",`),
-      `build.zig stopped wiring ${name}: ${drift}`,
-    );
-  }
+    ].map((match) => [match[1], `src/${match[2]}`]),
+  );
+  const ours = {
+    root: ourModules.get("sdk"),
+    imports: Object.fromEntries(
+      [...replication.matchAll(/\bsdk\.addImport\("([^"]+)", (\w+)\)/g)]
+        .map((match) => [match[1], ourModules.get(match[2])])
+        .sort(([a], [b]) => a.localeCompare(b)),
+    ),
+  };
+  assert.deepEqual(ours, sdkGraph, `build.zig: ${drift}`);
 });
 
 test("MetaWork Agent capability shaping stays private to Agent", () => {

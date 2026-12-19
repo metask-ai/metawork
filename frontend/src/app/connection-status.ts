@@ -20,9 +20,14 @@ export function connectionStatus(status: AppConnectionStatus): ShellStatus {
       status.recovered ? "connection.recovered" : "connection.connected",
       { scope: "connection" },
     );
-  if (status.kind === "refresh_failed")
+  // After a trusted view, a failure is the notice by the input: retried on
+  // its own, or a contract the Renderer cannot read until MetaWork reopens.
+  // The fault itself goes to the log (services/connection.ts).
+  if (status.failure !== "bootstrap_failed")
     return attentionStatus(
-      "connection.refresh_failed",
+      status.kind === "contract_failed"
+        ? "connection.notice.reopen"
+        : "connection.notice.sync_failed",
       { scope: "connection" },
       { diagnostic: status.diagnostic },
     );

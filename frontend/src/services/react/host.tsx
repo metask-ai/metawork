@@ -10,6 +10,7 @@ import {
 } from "react";
 import { initialViewScope, type ViewScope } from "../../contracts/contracts.ts";
 import { BridgeClient } from "../client.ts";
+import { reportRendererError } from "../renderer-errors.ts";
 import {
   AppConnection,
   type AppConnectionCallbacks,
@@ -118,7 +119,7 @@ function useHostContext() {
 /**
  * Holds the BridgeClient and the lifetime of its AppConnection, and provides
  * the session they report, and the shared pending registry. `client` is for
- * tests; the Renderer makes its own. `feedback` is the command bar the app
+ * tests; the Renderer makes its own. `feedback` is the feedback port the app
  * layer wires in for useHostCommand; without it, no feedback is shown.
  */
 export function HostProvider(props: {
@@ -185,6 +186,9 @@ export function HostProvider(props: {
       onTaskFailure: (failure) => {
         if (!cancelled) setTaskFailure(failure);
       },
+      onFault: (fault) => {
+        if (!cancelled) reportRendererError("error", fault);
+      },
     });
     connectionRef.current = current;
     void current.setScope(scopeRef.current).catch(() => undefined);
@@ -192,13 +196,21 @@ export function HostProvider(props: {
     const onPageHide = () => {
       void current.stop();
     };
+    // Back at the window: a lost sync tries again now.
+    const onReturn = () => {
+      if (document.visibilityState !== "hidden") current.resume();
+    };
     window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
     return () => {
       cancelled = true;
       if (connectionRef.current === current) connectionRef.current = null;
       setReady(false);
       setTaskFailure(null);
       window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
       void current.stop();
     };
   }, [client]);

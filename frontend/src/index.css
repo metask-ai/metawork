@@ -329,7 +329,7 @@ summary::-webkit-details-marker {
 }
 
 .primary-sidebar,
-.app-commandbar {
+.window-titlebar {
   background: var(--ui-surface-panel-2);
 }
 
@@ -1134,6 +1134,83 @@ summary::-webkit-details-marker {
 
 .settings-instructions-error {
   color: var(--ui-content-error);
+}
+
+.settings-memory-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--settings-ink);
+}
+
+.settings-memory-scope {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.settings-memory-removed {
+  margin-left: 8px;
+  font-size: var(--text-label);
+  font-weight: 400;
+}
+
+.settings-memory-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-memory-entry {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+}
+
+.settings-memory-entry-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-memory-description {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--settings-ink);
+  overflow-wrap: anywhere;
+}
+
+.settings-memory-meta {
+  font-size: var(--text-label);
+}
+
+.settings-memory-file {
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  overflow-wrap: anywhere;
+}
+
+.settings-memory-text {
+  margin: 0;
+  color: var(--settings-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.settings-memory-editor {
+  display: grid;
+  gap: 8px;
+}
+
+.settings-memory-editor label {
+  display: grid;
+  gap: 4px;
 }
 
 .settings-row p.settings-automatic-root-health,
@@ -2908,7 +2985,9 @@ summary::-webkit-details-marker {
 ),
 .ai-message[data-role="user"]:is(:hover, :focus-within) + .message-info-bar,
 .run-terminal-feedback:is(:hover, :focus-within)
-  + .message-info-bar[data-role="assistant"],
+  ~ .message-info-bar[data-role="assistant"],
+.ai-message[data-response-info="below"]:is(:hover, :focus-within)
+  ~ .message-info-bar[data-role="assistant"],
 .message-info-bar:is(:hover, :focus-within),
 .ai-message[data-role="assistant"]:is(:hover, :focus-within)
   > .message-info-bar {
@@ -3529,6 +3608,14 @@ button.run-process-tool:hover {
   gap: 8px;
 }
 
+/* The result of an action this card asked for, under its buttons. */
+.run-terminal-action-result {
+  flex-basis: 100%;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
 .run-terminal-activity {
   grid-template-columns: 10px minmax(0, 1fr);
 }
@@ -4117,11 +4204,11 @@ button.run-process-tool:hover {
   isolation: isolate;
 }
 
-.app-commandbar {
-  --commandbar-action-width: 32px;
-  --commandbar-left-inset: max(
+.window-titlebar {
+  --titlebar-action-width: 32px;
+  --titlebar-left-inset: max(
     10px + var(--metawork-window-chrome-leading),
-    (var(--docked-navigation-width) - var(--commandbar-action-width)) / 2
+    (var(--docked-navigation-width) - var(--titlebar-action-width)) / 2
   );
   position: relative;
   z-index: 50;
@@ -4129,28 +4216,28 @@ button.run-process-tool:hover {
   grid-template-columns:
     minmax(
       max-content,
-      max(72px, calc(var(--left-column) - var(--commandbar-left-inset)))
+      max(72px, calc(var(--left-column) - var(--titlebar-left-inset)))
     )
     minmax(0, 1fr) auto auto;
   align-items: center;
   min-height: var(--window-bar-height);
   padding: 8px calc(10px + var(--metawork-window-chrome-trailing)) 8px
-    var(--commandbar-left-inset);
+    var(--titlebar-left-inset);
   gap: 8px;
   user-select: none;
 }
 
-.app-commandbar > * {
+.window-titlebar > * {
   position: relative;
   z-index: 1;
 }
 
-/* Keep a non-inert hit target around disabled commandbar content. */
-.commandbar-inert-content {
+/* Keep a non-inert hit target around disabled titlebar content. */
+.titlebar-inert-content {
   display: contents;
 }
 
-.commandbar-leading-actions {
+.titlebar-leading-actions {
   display: flex;
   justify-self: start;
   min-width: 0;
@@ -4158,15 +4245,15 @@ button.run-process-tool:hover {
   gap: 4px;
 }
 
-.commandbar-leading-actions .icon-button:disabled {
+.titlebar-leading-actions .icon-button:disabled {
   opacity: 0.35;
   cursor: default;
   background: transparent;
 }
 
-.commandbar-leading-actions .brand-logo {
+.titlebar-leading-actions .brand-logo {
   /* Center the 28px symbol on the same 32px track as the navigation icons. */
-  margin-inline-start: calc((var(--commandbar-action-width) - 28px) / 2);
+  margin-inline-start: calc((var(--titlebar-action-width) - 28px) / 2);
   margin-inline-end: 20px;
 }
 
@@ -4180,19 +4267,19 @@ html[data-metawork-renderer-window-controls="true"] .window-controls {
   display: flex;
 }
 
-.app-commandbar > .window-controls {
+.window-titlebar > .window-controls {
   align-self: center;
   margin: -8px calc(-10px - var(--metawork-window-chrome-trailing)) -8px 0;
 }
 
-html[data-metawork-renderer-window-controls="true"] .app-commandbar {
+html[data-metawork-renderer-window-controls="true"] .window-titlebar {
   padding-top: 0;
   padding-right: 0;
   padding-bottom: 0;
 }
 
 html[data-metawork-renderer-window-controls="true"]
-  .app-commandbar
+  .window-titlebar
   > .window-controls {
   margin-top: 0;
   margin-right: 0;
@@ -4271,7 +4358,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .icon-button {
   display: grid;
-  width: var(--commandbar-action-width, 32px);
+  width: var(--titlebar-action-width, 32px);
   height: 32px;
   padding: 0;
   place-items: center;
@@ -4288,43 +4375,42 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 @media (max-width: 414px) {
-  .app-commandbar {
+  .window-titlebar {
     /* Reserve room for the mark, window controls and all seven app actions. */
-    --commandbar-action-width: clamp(24px, (100vw - 150px) / 7, 32px);
-    --commandbar-left-inset: calc(8px + var(--metawork-window-chrome-leading));
+    --titlebar-action-width: clamp(24px, (100vw - 150px) / 7, 32px);
+    --titlebar-left-inset: calc(8px + var(--metawork-window-chrome-leading));
     gap: 4px;
   }
 
-  .app-commandbar
+  .window-titlebar
     :is(
-      .commandbar-leading-actions,
-      .commandbar-alert-slot,
-      .commandbar-context-actions
+      .titlebar-leading-actions,
+      .titlebar-actions,
+      .titlebar-context-actions
     ) {
     gap: 2px;
   }
 
   html[data-metawork-renderer-window-controls="true"]
-    .app-commandbar
+    .window-titlebar
     .window-controls
     button {
     width: 32px;
   }
 
-  .app-commandbar
-    :is(.icon-button, .commandbar-alert summary, .task-attention-locator) {
-    width: var(--commandbar-action-width);
+  .window-titlebar .icon-button {
+    width: var(--titlebar-action-width);
   }
 }
 
-.commandbar-context {
+.titlebar-context {
   display: flex;
   min-width: 0;
   align-items: center;
   gap: 7px;
 }
 
-.commandbar-task {
+.titlebar-task {
   overflow: hidden;
   color: var(--ui-content-primary);
   font-size: var(--text-reading);
@@ -4333,7 +4419,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   white-space: nowrap;
 }
 
-.commandbar-alert-slot {
+.titlebar-actions {
   display: flex;
   min-width: 0;
   flex: 0 0 auto;
@@ -4343,33 +4429,33 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   grid-column: 3;
 }
 
-.commandbar-context-actions {
+.titlebar-context-actions {
   display: flex;
   min-width: 0;
   align-items: center;
   gap: 4px;
 }
-.commandbar-context-actions > .icon-button {
+.titlebar-context-actions > .icon-button {
   height: 32px;
   border-radius: 7px;
   font-size: 16px;
   cursor: pointer;
 }
-.commandbar-context-actions > .icon-button:hover,
-.commandbar-context-actions > .icon-button[aria-expanded="true"] {
+.titlebar-context-actions > .icon-button:hover,
+.titlebar-context-actions > .icon-button[aria-expanded="true"] {
   background: var(--ui-action-hover-surface);
   color: var(--ui-content-primary);
 }
-.commandbar-context-actions > .icon-button > svg {
+.titlebar-context-actions > .icon-button > svg {
   width: 16px;
   height: 16px;
 }
-.commandbar-task-panel-toggle {
+.titlebar-task-panel-toggle {
   flex: 0 0 auto;
 }
 
 @media (pointer: coarse) {
-  .commandbar-context-actions > .icon-button {
+  .titlebar-context-actions > .icon-button {
     width: 44px;
     height: 44px;
   }
@@ -4410,67 +4496,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   }
 }
 
-.commandbar-alert {
-  position: relative;
-  min-width: 0;
-  margin: 0;
-  color: var(--ui-content-warning);
-  font-size: var(--text-label);
-}
-
-.commandbar-alert summary {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  list-style: none;
-  cursor: pointer;
-}
-
-.commandbar-alert summary:focus-visible {
-  outline: 2px solid var(--ui-action-primary);
-  outline-offset: 2px;
-}
-
-.commandbar-alert summary span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.commandbar-alert > .commandbar-alert-content {
-  position: absolute;
-  z-index: 70;
-  top: calc(100% + 10px);
-  right: 0;
-  display: none;
-  width: min(340px, calc(100vw - 20px));
-  margin: 0;
-  padding: 10px 12px;
-  border: 1px solid
-    color-mix(in srgb, var(--metask-state-warning) 38%, transparent);
-  border-radius: 8px;
-  color: var(--ui-content-primary);
-  background: var(--ui-surface-canvas);
-  box-shadow: 0 12px 30px rgba(28, 41, 47, 0.16);
-  line-height: 1.5;
-}
-
-.commandbar-alert[open] > .commandbar-alert-content {
-  display: block;
-}
-
-.feedback-list {
-  display: grid;
-  gap: 12px;
-  max-height: min(70vh, 560px);
-  overflow-y: auto;
-}
-.feedback-list > button {
-  min-height: 44px;
-}
-
 .feedback-notice {
   min-width: 0;
   padding: 12px;
@@ -4488,9 +4513,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 #settings-account > .feedback-notice {
   margin-top: 16px;
-}
-.feedback-list > .feedback-notice {
-  margin-top: 0;
 }
 .feedback-notice-heading {
   display: flex;
@@ -4530,15 +4552,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   overflow-wrap: anywhere;
   font-size: var(--text-label);
   font-family: var(--font-mono);
-}
-.commandbar-alert-content .feedback-notice {
-  padding: 0;
-  border: 0;
-  background: transparent;
-}
-.commandbar-alert-content .feedback-notice + .feedback-notice {
-  padding-top: 12px;
-  border-top: 1px solid var(--ui-border);
 }
 
 .app-columns {
@@ -7151,6 +7164,34 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .task-list {
   margin-top: 24px;
+}
+
+/* What the Task list says of itself, at its top: a notification's Task
+   that could not be found. */
+.task-list-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 0 0 8px;
+  padding: 8px 4px 8px 10px;
+  border-radius: 8px;
+  color: var(--ui-content-primary);
+  background: var(--ui-surface-panel-2);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
+.task-list-notice > p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-list-notice > .icon-button {
+  flex: none;
+  width: 28px;
+  height: 28px;
 }
 
 .task-list .section-label {
@@ -10063,6 +10104,78 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   color: var(--ui-action-primary);
 }
 
+/* The sign-in notice: the model notice it stands in for, with the account's
+   mark; a failed sign-in says so first, then why. */
+.composer-sign-in-notice > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.composer-sign-in-notice > span {
+  flex: 1 1 240px;
+}
+
+.composer-sign-in-title {
+  margin-inline-end: 0.35em;
+  color: var(--ui-content-primary);
+  font-weight: 600;
+}
+
+.composer-model-notice > .composer-sign-in-dismiss {
+  color: var(--ui-content-muted);
+}
+
+/* The connection's notice: by the input it reads like the model notice it
+   stands in for; over a page it is that page's first line. */
+.connection-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-top: 8px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
+.connection-notice > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--ui-content-warning);
+}
+
+.connection-notice > span {
+  min-width: 0;
+  flex: 1 1 240px;
+  overflow-wrap: anywhere;
+}
+
+.connection-notice > button {
+  color: var(--ui-action-primary);
+}
+
+.connection-notice[data-placement="page"] {
+  flex: none;
+  margin: 0;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-surface-panel);
+}
+
+.page-with-notice {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.page-with-notice > :last-child {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .composer-workspace-notice {
   display: flex;
   flex-wrap: wrap;
@@ -10683,17 +10796,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .task-panel-header-action:not(:disabled):hover {
   background: var(--ui-action-hover-surface);
 }
-.task-attention-locator {
-  flex: 0 0 auto;
-  white-space: nowrap;
-  min-height: 32px;
-  padding: 4px 8px;
-  border: 1px solid var(--ui-border);
-  border-radius: 7px;
-  background: var(--ui-surface-panel);
-  color: var(--ui-content-warning);
-  font-size: var(--text-micro);
-}
 .task-information,
 .conversation-context-detail {
   width: min(340px, calc(100vw - 32px));
@@ -10729,10 +10831,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 .task-information > .projection-note {
   margin: 10px 0 0;
-}
-
-.task-attention-locator > svg {
-  display: none;
 }
 .composer-context {
   display: flex;
@@ -10934,6 +11032,17 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   display: grid;
   gap: 6px;
   margin-bottom: 12px;
+}
+
+.memory-tool-value {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.memory-tool-heading,
+.memory-tool-hint {
+  margin: 0;
+  font-size: var(--text-label);
 }
 
 .tool-detail-fact {
@@ -11559,40 +11668,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
     background: var(--ui-overlay-scrim);
   }
 
-  .commandbar-alert-slot {
+  .titlebar-actions {
     justify-self: end;
-  }
-
-  .commandbar-alert summary {
-    width: 30px;
-    height: 30px;
-    border-radius: 7px;
-  }
-
-  .commandbar-alert summary:hover,
-  .commandbar-alert summary:focus-visible {
-    background: color-mix(
-      in srgb,
-      var(--metask-state-warning) 10%,
-      transparent
-    );
-  }
-
-  .commandbar-alert summary span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-  }
-
-  .commandbar-alert > .commandbar-alert-content {
-    position: fixed;
-    top: calc(var(--window-bar-height) + env(safe-area-inset-top, 0px));
-    right: 10px;
-    left: 10px;
-    width: auto;
   }
 
   .ai-conversation-content,
@@ -11614,22 +11691,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 @media (max-width: 560px) {
-  .commandbar-alert-slot .task-attention-locator {
-    display: grid;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    place-items: center;
-  }
-
-  .commandbar-alert-slot .task-attention-locator > svg {
-    display: block;
-  }
-
-  .commandbar-alert-slot .task-attention-locator > span {
-    display: none;
-  }
-
   .connection-failure-toolbar
     .locale-control
     .connection-failure-locale-trigger {
@@ -11680,39 +11741,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   font-size: var(--text-label);
   color: var(--ui-content-muted);
   line-height: 1.6;
-}
-
-.commandbar-alert-content > p {
-  margin: 0;
-}
-
-.commandbar-alert-content > button {
-  min-height: 44px;
-  margin-top: 12px;
-}
-
-.commandbar-alert[data-recovering="true"] summary {
-  color: var(--ui-content-muted);
-}
-
-.connection-recovery-mark {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 6px;
-  border-radius: 50%;
-  background: var(--metask-primary);
-}
-
-.commandbar-alert .connection-diagnostic {
-  margin-top: 8px;
-  color: var(--ui-content-muted);
-}
-
-.commandbar-alert .connection-diagnostic summary {
-  min-height: 44px;
-  width: auto;
-  padding: 0;
-  color: inherit;
 }
 
 .connection-diagnostic p {

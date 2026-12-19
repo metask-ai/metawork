@@ -79,19 +79,24 @@ export const zhCN: Record<MessageId, string> = {
     "定时任务更新结果尚未确认，请先在定时任务页恢复后再重试。",
   "feedback.details": "技术详情",
   "feedback.dismiss": "关闭这条提示",
-  "feedback.open": "查看反馈（{count}）",
-  "feedback.account": "查看账号操作结果",
-  "account.feedback.title": "最近的账号操作结果",
-  "account.feedback.sending": "正在发送账号请求。",
-  "account.feedback.received": "账号请求已接收，结果尚待当前状态确认。",
-  "account.feedback.unknown":
-    "账号操作的结果尚未确认，请检查当前账号状态后再决定下一步。",
-  "account.feedback.rate_limited": "最近的账号请求受到频率限制，请稍后再试。",
-  "account.feedback.service_unavailable":
-    "最近的账号请求未能完成，当时 Metask 服务不可用。",
-  "account.feedback.credential_read": "未能读取这台设备上保存的登录凭据。",
-  "account.feedback.credential_write": "未能保存这台设备上的登录凭据。",
-  "account.feedback.credential_delete": "未能清除这台设备上的登录凭据。",
+  "account.feedback.rate_limited": "Metask 暂时限制了登录请求，请稍后再试。",
+  "account.feedback.service_unavailable": "Metask 服务暂时不可用，请稍后再试。",
+  "account.feedback.credential_read":
+    "未能读取这台设备上保存的登录凭据。可以重试；如果仍然失败，请通过「反馈意见」提交报告，报告会附带运行日志。",
+  "account.feedback.credential_write":
+    "未能保存这台设备上的登录凭据。可以重试；如果仍然失败，请通过「反馈意见」提交报告，报告会附带运行日志。",
+  "account.feedback.credential_delete":
+    "未能清除这台设备上的登录凭据。可以重试；如果仍然失败，请通过「反馈意见」提交报告，报告会附带运行日志。",
+  "account.feedback.credential_locked_macos":
+    "macOS 登录钥匙串已锁定，无法访问这台设备上的登录凭据。请打开「钥匙串访问」，解锁「登录」钥匙串后重试。",
+  "account.feedback.credential_locked":
+    "系统的凭据存储已锁定，无法访问这台设备上的登录凭据。请解锁后重试。",
+  "account.feedback.credential_denied_macos":
+    "macOS 钥匙串拒绝访问这台设备上的登录凭据。如果系统弹出了对话框，请选择允许后重试。如果没有弹出，且改过登录密码后还没有重启过这台 Mac，请重启后重试；仍然失败时，请在「钥匙串访问」中检查「登录」钥匙串。",
+  "account.feedback.credential_denied_windows":
+    "Windows 凭据管理器拒绝访问这台设备上的登录凭据。请打开「凭据管理器」，在「Windows 凭据」中检查名称中带有 com.metask.metawork 的条目，然后重试。",
+  "account.feedback.credential_denied":
+    "系统的凭据存储拒绝访问这台设备上的登录凭据。请检查它的访问权限后重试。",
   "run.model_error.category.authentication": "模型服务验证身份失败。",
   "run.model_error.category.permission": "模型服务未授予这次请求所需的权限。",
   "run.model_error.category.payment_required": "模型服务返回了付款相关错误。",
@@ -550,7 +555,9 @@ export const zhCN: Record<MessageId, string> = {
   "connection.source.revision": "产品状态更新",
   "connection.source.host_signal_ack": "Host 确认",
   "connection.source.host_signal": "Host 信号",
-  "connection.refresh_failed": "同步失败",
+  "connection.notice.sync_failed":
+    "暂时无法同步，正在自动重试。已显示的内容可以继续阅读，恢复前无法操作。",
+  "connection.notice.reopen": "需要重新打开 MetaWork。",
   "account.label": "Metask 账号",
   "account.provider": "Metask",
   "account.signed_in": "已登录",
@@ -562,6 +569,8 @@ export const zhCN: Record<MessageId, string> = {
   "account.unconfirmed.body": "MetaWork 会自动重试，恢复后无需重新登录。",
   "account.sign_in_required.title": "登录 MetaWork",
   "account.sign_in_required.body": "使用 Metask 账号加载你可用的模型。",
+  "account.sign_in_incomplete": "登录没有完成。",
+  "account.sign_in_incomplete_because": "登录没有完成。{reason}",
   "account.authorizing.title": "正在完成 Metask 登录",
   "account.authorizing.body":
     "如果浏览器中的授权页面仍然打开，请完成授权；MetaWork 随后会自动继续。",
@@ -569,16 +578,16 @@ export const zhCN: Record<MessageId, string> = {
   "account.error.no_models":
     "这个 Metask 账号当前没有可用的对话模型。请重新同步目录，或在 Metask 中检查账号后重试。",
   "account.error.deadline": "Metask 未能及时响应，请检查网络。",
-  "account.error.browser": "MetaWork 无法打开登录页面，请重新打开。",
-  "account.error.authorization": "未能完成 Metask 登录，请重新登录。",
+  "account.error.bind": "无法在这台设备上接收登录结果，请重试。",
+  "account.error.browser": "无法打开登录页面，请重试。",
+  "account.error.authorization": "这次授权没有成功，请重新登录。",
   "account.error.refresh": "未能完成登录刷新，请重新登录。",
   "account.error.service": "Metask 暂时不可用，请检查网络或服务状态。",
   "account.error.metask_access": "Metask 已拒绝此登录凭据，请重新登录。",
   "account.error.credentials": "MetaWork 无法确认这台设备上的凭据更新结果。",
   "account.error.refresh_schedule":
     "无法安排自动登录刷新。请立即重试以恢复自动刷新。",
-  "account.error.local": "MetaWork 无法在这台设备上完成任务准备，请重试。",
-  "account.error.generic": "MetaWork 无法完成账号准备。",
+  "account.error.generic": "出现了意外问题，请重试。",
   "account.cancelled": "账号操作已取消。",
   "account.operation.loading_keys": "正在加载 API Key",
   "account.operation.selecting_key": "请选择 API Key",
@@ -601,8 +610,6 @@ export const zhCN: Record<MessageId, string> = {
     "有 {count} 个任务正在使用 Metask 模型，退出后会停止。",
   "account.logout_stops_tasks.other":
     "有 {count} 个任务正在使用 Metask 模型，退出后会停止。",
-  "account.command_rejected":
-    "该账号操作已不可用，MetaWork 已保留最新账号状态。",
   "account.command_failed":
     "MetaWork 无法完成该账号操作，请使用此处显示的恢复操作。",
   "account.recharge_open_failed": "无法打开 Metask 充值页面，请稍后重试。",
@@ -648,6 +655,8 @@ export const zhCN: Record<MessageId, string> = {
   "workspace.remove_close_failed": "上次关闭任务未完成，目录访问权限已保留。",
   "workspace.removing_short": "正在移除",
   "task.list": "任务",
+  "tasks.notification_task_missing":
+    "找不到通知里的任务，它可能已被删除或归档。",
   "task.expand_projects": "展开项目",
   "task.collapse_projects": "收起项目",
   "task.pinned": "置顶",
@@ -891,8 +900,11 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.test.rejected": "当前配置无法建立测试连接。",
   "mcp.test.unavailable": "连接测试暂时不可用。",
   "mcp.test.summary.testing": "正在测试…",
-  "mcp.test.summary.connected": "成功 · 发现 {tools} 个",
-  "mcp.test.summary.failed": "失败 · {issues} 个问题",
+  "mcp.test.summary.connected": "成功 · 发现 {tools} 个工具",
+  "mcp.test.summary.connected_with_issues":
+    "成功 · {tools} 个工具可用，{issues} 个无法使用",
+  "mcp.test.summary.failed": "失败 · {reason}",
+  "mcp.test.summary.failed_http": "失败（HTTP {status}）· {reason}",
   "mcp.next.authorization.title": "完成登录",
   "mcp.next.authorization.body": "登录后即可连接并加载可用工具。",
   "mcp.next.credentials.body": "设置所需凭证后即可连接并加载可用工具。",
@@ -921,8 +933,11 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.diagnostic.catalog_unavailable": "工具目录不可用。",
   "mcp.diagnostic.catalog_not_observed": "尚未获取到当前的工具目录。",
   "mcp.diagnostic.credential_unavailable": "凭证不可用。",
-  "mcp.diagnostic.server_unavailable": "服务不可用。",
+  "mcp.diagnostic.server_unavailable":
+    "服务不可用。请确认服务正在运行、地址正确，然后重试。",
   "mcp.diagnostic.configuration_or_catalog_invalid": "配置或工具目录无效。",
+  "mcp.diagnostic.server_access_denied":
+    "服务拒绝了访问。请重新登录或更新凭证后重试。",
   "mcp.next.retry_connection.body":
     "重试已保存的连接，以更新工具和任务访问权限。",
   "mcp.next.retry_connection.action": "重试连接",
@@ -1677,7 +1692,6 @@ export const zhCN: Record<MessageId, string> = {
   "inspector.mcp_selected": "已选择工具",
   "inspector.mcp_none": "可用 · 未选择工具",
   "inspector.mcp_unavailable": "不可用",
-  "inspector.needs_attention": "需要你处理",
   "inspector.work_process": "工作过程",
   "inspector.tool.running": "处理中",
   "inspector.tool.completed": "已完成",
@@ -1722,6 +1736,57 @@ export const zhCN: Record<MessageId, string> = {
   "task.last_run_model": "最近一轮模型",
   "task.current_run_protocol": "本轮协议",
   "task.last_run_protocol": "最近一轮协议",
+  "task.current_run_memory": "当前轮记忆",
+  "task.last_run_memory": "最近一轮记忆",
+  "task.memory.off": "未使用记忆",
+  "task.memory.applied": "本轮带入 {n} 条记忆",
+  "task.memory.omitted": "另有 {n} 条未列出",
+  "task.memory.unavailable.store": "记忆读取失败，本轮未带入",
+  "task.memory.unavailable.not_installed": "记忆未能装入，本轮未带入",
+  "process.memory.running": "正在读写记忆",
+  "process.memory.completed": "已读写记忆",
+  "process.memory.failed": "记忆操作未完成",
+  "process.memory.count": "已读写记忆 {n} 次",
+  "process.memory.one": "已读写记忆 {n} 次",
+  "memory.tool.saved": "已记住：{description}",
+  "memory.tool.updated": "已更新记忆：{description}",
+  "memory.tool.deleted": "已删除记忆：{description}",
+  "memory.tool.listed": "查看记忆列表",
+  "memory.tool.viewed": "查看记忆：{description}",
+  "memory.tool.scope.global": "全局",
+  "memory.tool.scope.project": "项目：{name}",
+  "memory.tool.scope.project_unnamed": "项目",
+  "memory.tool.field.scope": "范围",
+  "memory.tool.field.description": "描述",
+  "memory.tool.field.type": "类型",
+  "memory.tool.field.text": "内容",
+  "memory.tool.before": "改前",
+  "memory.tool.after": "改后",
+  "memory.tool.hint":
+    "可以在设置的「记忆」里查看或关闭；记忆会随任务发给所用的模型，包括自定义模型。",
+  "memory.tool.open_settings": "在设置中查看",
+  "memory.tool.refusal.not_available": "这一轮没有使用记忆，未保存",
+  "memory.tool.refusal.no_project": "这个任务不属于项目，没有项目记忆",
+  "memory.tool.refusal.contains_credential": "内容像是含有密码或密钥，未保存",
+  "memory.tool.refusal.scope_full": "这个范围已有 100 条记忆，未保存",
+  "memory.tool.refusal.exists": "已有同名记忆，未保存",
+  "memory.tool.refusal.not_found": "没有找到这条记忆",
+  "memory.tool.refusal.changed": "这条记忆刚被修改，未保存",
+  "memory.tool.refusal.reserved_id": "记忆名称不可用，未保存",
+  "memory.tool.refusal.invalid_id": "记忆名称不合规，未保存",
+  "memory.tool.refusal.description_empty": "描述为空，未保存",
+  "memory.tool.refusal.description_too_long": "描述过长，未保存",
+  "memory.tool.refusal.description_not_one_line": "描述不是一行，未保存",
+  "memory.tool.refusal.text_empty": "内容为空，未保存",
+  "memory.tool.refusal.text_too_long": "内容过长，未保存",
+  "memory.tool.refusal.invalid_text": "内容含有无法保存的字符，未保存",
+  "memory.tool.refusal.unreadable": "这条记忆无法读取",
+  "memory.tool.refusal.write_failed": "写入失败，未保存",
+  "memory.tool.refusal.outcome_unknown": "不确定是否已保存",
+  "memory.tool.refusal.busy": "记忆请求过多，未处理",
+  "memory.tool.refusal.cancelled": "任务已停止，未处理",
+  "memory.tool.refusal.unavailable": "记忆暂不可用",
+  "memory.tool.refusal.invalid": "请求格式不对，未处理",
   "task.current_run_global_instructions": "当前轮全局指令",
   "task.last_run_global_instructions": "最近一轮全局指令",
   "task.current_run_project_instructions": "当前轮项目指令",
@@ -1953,6 +2018,67 @@ export const zhCN: Record<MessageId, string> = {
   "settings.general": "通用",
   "settings.account": "账户",
   "settings.models": "模型",
+  "settings.memory": "记忆",
+  "settings.memory.help":
+    "开启后，MetaWork 会在任务中记下你的偏好、纠正和项目里的事实，并在之后的任务里用上。每次记下什么，对话里都看得到。",
+  "settings.memory.where":
+    "记忆保存在这台电脑的 MetaWork 里，不跟 Metask 账号走，切换账号后仍是同一份。记忆会随任务发给所用的模型，包括自定义模型。",
+  "settings.memory.enabled": "使用记忆",
+  "settings.memory.settings_unreadable":
+    "记忆设置读不出，已按默认开启。重新选一次就会保存你的选择。",
+  "settings.memory.switch_failed": "设置没有保存成功，请重试。",
+  "settings.memory.loading": "正在加载…",
+  "settings.memory.load_failed": "记忆没有加载出来。",
+  "settings.memory.reload": "重新加载",
+  "settings.memory.unavailable":
+    "记忆不可用：打不开它在 MetaWork 数据目录里的文件夹。",
+  "settings.memory.global": "全局（所有任务）",
+  "settings.memory.project_unnamed": "项目（名称未知）",
+  "settings.memory.project_removed": "项目已移除",
+  "settings.memory.empty": "还没有记忆。",
+  "settings.memory.type.user": "关于你",
+  "settings.memory.type.feedback": "工作方式",
+  "settings.memory.type.project": "项目情况",
+  "settings.memory.type.reference": "参考资料",
+  "settings.memory.open": "展开",
+  "settings.memory.collapse": "收起",
+  "settings.memory.edit": "编辑",
+  "settings.memory.delete": "删除",
+  "settings.memory.cancel": "取消",
+  "settings.memory.save": "保存",
+  "settings.memory.saving": "正在保存…",
+  "settings.memory.saved": "已保存。之后开始的一轮会用这个版本。",
+  "settings.memory.delete_confirm":
+    "删除这条记忆？删除后不能恢复。从下一轮起，所有任务都不再用它，已打开的任务也一样；已有对话里出现过的内容不会被改写。",
+  "settings.memory.delete_conflict":
+    "这条记忆在列表加载后被改过，所以没有删除。列表已显示它现在的版本。",
+  "settings.memory.conflict":
+    "这条记忆在你打开后被改过，所以你的修改没有保存。重新加载可以看到现在的版本。",
+  "settings.memory.gone": "这条记忆已经不在了。",
+  "settings.memory.unknown":
+    "不确定改动是否已保存。列表已按磁盘上的实际内容刷新。",
+  "settings.memory.failed": "改动没有保存成功，请重试。",
+  "settings.memory.contains_credential":
+    "含有凭据，所以不显示也不使用，只能删除。",
+  "settings.memory.save_contains_credential":
+    "文字里含有密码、密钥或令牌，所以没有保存。去掉这部分后再保存。",
+  "settings.memory.unreadable.invalid_name":
+    "文件名不是有效的记忆名，只能删除。",
+  "settings.memory.unreadable.invalid_format": "文件不是记忆的格式，只能删除。",
+  "settings.memory.unreadable.too_large":
+    "文件超过了记忆的大小上限，只能删除。",
+  "settings.memory.unreadable.read_failed": "文件读不出，只能删除。",
+  "settings.memory.field.type": "类别",
+  "settings.memory.field.description": "概要",
+  "settings.memory.field.text": "正文",
+  "settings.memory.size": "{bytes} / {limit} 字节",
+  "settings.memory.field.description_empty": "请填写概要。",
+  "settings.memory.field.description_too_long":
+    "概要太长，请控制在一行、约 100 字以内。",
+  "settings.memory.field.description_not_one_line": "概要只能有一行。",
+  "settings.memory.field.text_empty": "请填写正文。",
+  "settings.memory.field.text_too_long": "正文太长，请控制在约 2,000 字以内。",
+  "settings.memory.field.invalid_utf8": "文字里有无法保存的字符。",
   "settings.instructions": "全局指令",
   "settings.instructions.global": "所有任务的指令",
   "settings.instructions.help":
@@ -2235,8 +2361,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.compact_conversation": "压缩对话",
   "cause.resource_limit": "任务运行资源已达上限",
   "cause.permission_required": "缺少所需权限，本轮无法继续",
-  "account.options_updated":
-    "\u53ef\u7528\u9009\u9879\u5df2\u66f4\u65b0\uff0c\u8bf7\u91cd\u65b0\u9009\u62e9\u3002",
   "workspace.selection_unavailable":
     "该工作区已不可用，请刷新后选择其他工作区。",
   "mutation.transport_failed": "MetaWork 无法确认这次操作。",
@@ -2540,8 +2664,6 @@ export const zhCN: Record<MessageId, string> = {
     "绑定的是另一个 Metask 账号；切回该账号，或编辑换成当前账号的模型。",
   "scheduled.admission.model_unavailable":
     "所选模型已不可用，到时不会运行；请编辑换一个模型。",
-  "scheduled.notification_unavailable":
-    "通知中的任务当前不可用，请刷新并查看任务列表。",
   "notification.schedule.completed": "定时任务已完成",
   "notification.schedule.completed_unapproved":
     "定时任务已完成，有步骤未获批准",

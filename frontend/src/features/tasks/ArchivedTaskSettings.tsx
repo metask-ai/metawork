@@ -38,7 +38,7 @@ export function ArchivedTaskSettings({ tasks }: { tasks: TaskSummary[] }) {
             Object.values(statuses.entries)
               .filter(
                 (entry) =>
-                  entry?.local &&
+                  entry &&
                   entry.audience.scope === "task" &&
                   entry.audience.taskId === task.id &&
                   entry.diagnostic,

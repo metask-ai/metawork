@@ -11,6 +11,7 @@ pub const Client = enum(fs_engine.Client) {
     identity_migration = 2,
     // 3 published the archived Office Skills; retired with them, not reused.
     mcp_quarantine = 4,
+    memory = 5,
 };
 
 comptime {

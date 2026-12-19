@@ -7,6 +7,7 @@ const office_component = @import("metawork_product_office_component");
 const office_handoff = @import("office_handoff.zig");
 const office_requests = @import("office_requests.zig");
 const scheduled_task_requests = @import("scheduled_task_requests.zig");
+pub const memory_requests = @import("memory_requests.zig");
 const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
@@ -42,6 +43,7 @@ const product_attachment = @import("metawork_product_attachment");
 const product_workspace = @import("metawork_product_workspace");
 const product_instructions = @import("metawork_product_instructions").source;
 pub const instructions_file = @import("metawork_product_instructions").global_file;
+pub const memory = @import("metawork_product_memory");
 const product_schedule = @import("metawork_product_schedule");
 const skill_ports = @import("metawork_product_skill").ports;
 const skill_runtime = @import("metawork_product_skill").runtime;
@@ -1037,7 +1039,7 @@ pub const McpRuntimeAuthorizationFailure = mcp_runtime.McpRuntimeAuthorizationFa
 pub const McpRuntimeAuthorizationFailureOutcome = mcp_runtime.McpRuntimeAuthorizationFailureOutcome;
 pub const McpAuthorizationPhase = mcp_runtime.McpAuthorizationPhase;
 pub const McpAuthorizationFailure = mcp_runtime.McpAuthorizationFailure;
-pub const McpConnectionTestOutcome = mcp_runtime.McpConnectionTestOutcome;
+pub const McpConnectionTestResult = mcp_runtime.McpConnectionTestResult;
 pub const McpConfigurationApplyState = mcp_runtime.McpConfigurationApplyState;
 pub const McpAuthorizationOperationView = mcp_runtime.McpAuthorizationOperationView;
 pub const McpAuthorizationStart = mcp_runtime.McpAuthorizationStart;
@@ -1905,6 +1907,9 @@ pub const Runtime = struct {
     /// Runs' ManageScheduledTasks calls, from their callbacks' threads to
     /// the main thread (scheduled_task_requests.zig).
     scheduled_task_requests: scheduled_task_requests.Mailbox,
+    /// Runs' ManageMemory calls, from their callbacks' threads to the main
+    /// thread (memory_requests.zig).
+    memory_requests: memory_requests.Mailbox,
     inbox: inbox.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
@@ -1990,6 +1995,9 @@ pub const Runtime = struct {
     /// readers resolve old paths through it.
     data_root_relocations: @import("file_readers.zig").Relocations = .{},
     office_cursor_secret: [32]u8,
+    /// Cross-task memory, once Application hands over the data directory.
+    /// Control is the store's only caller, on this thread.
+    memory_store: ?memory.Store = null,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
     video_run_preparation: ?control_ports.VideoRunPreparation = null,
@@ -2265,6 +2273,7 @@ pub const Runtime = struct {
             .skill = skill,
             .change_notifier = configuration.change_notifier,
             .scheduled_task_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
+            .memory_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
             .system_time_zone = configuration.system_time_zone,
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
@@ -3682,13 +3691,25 @@ pub const Runtime = struct {
         /// A scheduled occurrence's Run, which nobody may be watching.
         unattended: bool,
     ) std.mem.Allocator.Error!product_instructions.Preparation {
+        return self.prepareRunInstructionsFor(task_id, workspace, unattended, false);
+    }
+
+    /// `reread`: read the files whatever the Session carries, so a changed
+    /// memory section is installed with them.
+    pub fn prepareRunInstructionsFor(
+        self: *Runtime,
+        task_id: u64,
+        workspace: product_workspace.TaskAuthority,
+        unattended: bool,
+        reread: bool,
+    ) std.mem.Allocator.Error!product_instructions.Preparation {
         var paths = try product_instructions.resolveTaskPaths(self.allocator, self.canonical_user_home, .{
             .root = workspace.canonical_root,
             .manual = workspace.kind == .manual,
             .explicitly_trusted = workspace.trust == .explicitly_trusted,
         });
         defer paths.deinit(self.allocator);
-        const installed = if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
+        const installed = if (reread) null else if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
         return product_instructions.prepare(self.io, self.allocator, paths, installed, unattended);
     }
 
@@ -3789,6 +3810,74 @@ pub const Runtime = struct {
     fn containsKnownCredentialText(context: *anyopaque, text: []const u8) bool {
         const self: *const Runtime = @ptrCast(@alignCast(context));
         return self.containsKnownCredential(text);
+    }
+
+    /// Opens the memory store under the data directory. The store reports
+    /// an unusable directory itself and stays unavailable.
+    pub fn openMemory(self: *Runtime, files: memory.store.Files, data_root: std.Io.Dir) void {
+        std.debug.assert(self.memory_store == null);
+        self.memory_store = memory.Store.open(self.allocator, self.io, files, data_root, .{
+            .context = self,
+            .contains_fn = containsKnownCredentialText,
+        }, self.log_sink);
+    }
+
+    /// Every scope and its files, for Settings. Null before the store is
+    /// open. Points into `arena`.
+    pub fn readMemory(self: *Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error!?memory.store.Listing {
+        const store = if (self.memory_store) |*value| value else return null;
+        if (!store.available()) return null;
+        return try store.list(arena);
+    }
+
+    /// What memory a Task's next Run is to carry (memory_requests.zig).
+    pub fn prepareRunMemory(self: *Runtime, task_id: u64) std.mem.Allocator.Error!memory_requests.OwnedPreparation {
+        return memory_requests.prepare(self, task_id);
+    }
+
+    /// The keys of the projects the user still has entries for: a project
+    /// scope with any other key belongs to a removed entry. Points into
+    /// `arena`.
+    pub fn memoryProjectKeys(self: *const Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error![]memory.format.ProjectKey {
+        var keys: std.ArrayList(memory.format.ProjectKey) = .empty;
+        for (0..self.workspace.slotCount()) |index| {
+            const facts = self.workspace.factsAt(index) orelse continue;
+            if (!facts.projectAvailable()) continue;
+            try keys.append(arena, memory.format.ProjectKey.of(facts.canonical_root));
+        }
+        return keys.items;
+    }
+
+    pub fn viewMemory(self: *Runtime, arena: std.mem.Allocator, scope: memory.Scope, file: []const u8) std.mem.Allocator.Error!memory.store.View {
+        const store = if (self.memory_store) |*value| value else return .unavailable;
+        return store.view(arena, scope, file);
+    }
+
+    /// The user's edit of a note in Settings.
+    pub fn updateMemory(
+        self: *Runtime,
+        scope: memory.Scope,
+        file: []const u8,
+        expected: memory.format.Version,
+        fields: memory.format.Fields,
+    ) std.mem.Allocator.Error!memory.store.UpdateOutcome {
+        const store = if (self.memory_store) |*value| value else return .unavailable;
+        return store.update(scope, file, expected, fields, self.memoryNow());
+    }
+
+    pub fn deleteMemory(self: *Runtime, scope: memory.Scope, file: []const u8, expected: memory.format.Version) std.mem.Allocator.Error!memory.store.DeleteOutcome {
+        const store = if (self.memory_store) |*value| value else return .unavailable;
+        return store.delete(scope, file, expected);
+    }
+
+    pub fn setMemoryEnabled(self: *Runtime, enabled: bool) std.mem.Allocator.Error!memory.store.SettingsOutcome {
+        const store = if (self.memory_store) |*value| value else return .unavailable;
+        return store.setEnabled(enabled);
+    }
+
+    pub fn memoryNow(self: *const Runtime) memory.format.Timestamp {
+        const nanoseconds = std.Io.Timestamp.now(self.io, .real).nanoseconds;
+        return .{ .seconds = @intCast(@max(0, @divFloor(nanoseconds, std.time.ns_per_s))) };
     }
 
     pub fn workspaceEpoch(self: *const Runtime, workspace_id: u64) Error!u64 {
@@ -5079,6 +5168,7 @@ pub const Runtime = struct {
         if (self.mcp) |*runtime| runtime.closeInstallation(self.io);
         self.office_handoff.close(self.io);
         self.scheduled_task_requests.close(self.io);
+        self.memory_requests.close(self.io);
         self.inbox.stop();
         self.file_actions.stopAdmission();
         self.cancelSnapshot();
@@ -5976,6 +6066,8 @@ pub const Runtime = struct {
         // Runs' ManageScheduledTasks calls, answered through the entries the
         // Scheduled Tasks page uses; their callbacks never wait for this.
         scheduled_task_requests.serve(self);
+        // Runs' ManageMemory calls, answered through the Memory store.
+        memory_requests.serve(self);
         // Agent readiness is a Product lifecycle wake, not a Renderer wake.
         // Reconcile even when no Renderer is connected so background Runs can
         // request termination and Schedules can consume their terminal facts.
@@ -6368,17 +6460,10 @@ pub const Runtime = struct {
     pub fn completeMcpConnectionTest(
         self: *Runtime,
         server_id: []const u8,
-        outcome: McpConnectionTestOutcome,
-        tool_count: u32,
-        issue_count: u32,
+        result: McpConnectionTestResult,
     ) void {
         const runtime = if (self.mcp) |*value| value else return;
-        if (runtime.completeConnectionTest(
-            server_id,
-            outcome,
-            tool_count,
-            issue_count,
-        )) self.bumpRevision();
+        if (runtime.completeConnectionTest(server_id, result)) self.bumpRevision();
     }
 
     pub fn mcpAuthorizationOperation(
@@ -6982,7 +7067,9 @@ pub const Runtime = struct {
         if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.history_writer.cancelTimer();
         self.inbox.deinit();
+        if (self.memory_store) |*store| store.deinit();
         self.scheduled_task_requests.deinit();
+        self.memory_requests.deinit();
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
@@ -7986,7 +8073,15 @@ pub const Runtime = struct {
         };
         slot.delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(workspace) else null;
         slot.file_readers_root = workspace.canonical_root;
-        slot.instructions = try self.prepareRunInstructions(task_id, workspace, false);
+        // Memory first: a section other than the one the Session carries
+        // has the instruction files read again, so the profile is
+        // installed whole (docs/product-architecture.md, 记忆存储).
+        slot.memory = try self.prepareRunMemory(task_id);
+        const memory_key: ?[32]u8 = switch (slot.memory.?.value) {
+            .ready => |ready| ready.key,
+            .off, .unavailable => null,
+        };
+        slot.instructions = try self.prepareRunInstructionsFor(task_id, workspace, false, !std.meta.eql(memory_key, self.task_runtime.installedMemoryKey(task_id)));
         if (slot.staged.borrow != null) {
             slot.acceptance = .{
                 .borrow = &slot.staged.borrow.?,
@@ -8010,6 +8105,7 @@ pub const Runtime = struct {
             .video = &slot.video,
             .delivery = &slot.delivery,
             .instructions = &slot.instructions.?,
+            .memory = &slot.memory.?.value,
             .reasoning_effort = self.taskReasoningEffort(task_id),
             .command_input = command,
         };
@@ -8032,6 +8128,8 @@ pub const Runtime = struct {
         slot.delivery = null;
         if (slot.instructions) |*value| value.deinit();
         slot.instructions = null;
+        if (slot.memory) |*value| value.deinit();
+        slot.memory = null;
         if (slot.staged.borrow) |*borrow| borrow.rollback();
         slot.staged.borrow = null;
         slot.file_readers_root = null;
@@ -8051,6 +8149,7 @@ pub const Runtime = struct {
         return .{
             .mcp_manage = if (self.mcp) |*runtime| runtime.manageInput(self.io) else null,
             .schedule_tool = self.scheduled_task_requests.input(self.io),
+            .memory_tool = self.memory_requests.input(self.io),
             .run_clock = self.run_clock,
             .text = self.taskRuntimeTextProjection(),
             .release = self.taskRuntimeReleaseEffects(),
@@ -24754,14 +24853,23 @@ test "empty MCP startup commits a proven manageable runtime" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         testing_snapshot,
-        "\"connectionTest\":{\"status\":\"testing\",\"toolCount\":0,\"issueCount\":0}",
+        "\"connectionTest\":{\"status\":\"testing\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":null,\"httpStatus\":null}",
     ) != null);
-    control.completeMcpConnectionTest(server_id, .connected, 3, 1);
+    control.completeMcpConnectionTest(server_id, .{ .connected = .{ .tool_count = 3, .issue_count = 1 } });
     const connected_snapshot = try control.writeAggregateFixture(&output);
     try std.testing.expect(std.mem.indexOf(
         u8,
         connected_snapshot,
-        "\"connectionTest\":{\"status\":\"connected\",\"toolCount\":3,\"issueCount\":1}",
+        "\"connectionTest\":{\"status\":\"connected\",\"toolCount\":3,\"issueCount\":1,\"diagnostic\":null,\"httpStatus\":null}",
+    ) != null);
+    // A failed test names its cause, not a catalog count it never read.
+    try control.beginMcpConnectionTest(server_id);
+    control.completeMcpConnectionTest(server_id, .{ .failed = .{ .http_status = 503 } });
+    const failed_snapshot = try control.writeAggregateFixture(&output);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        failed_snapshot,
+        "\"connectionTest\":{\"status\":\"failed\",\"toolCount\":0,\"issueCount\":0,\"diagnostic\":\"server_unavailable\",\"httpStatus\":503}",
     ) != null);
     try control.beginMcpConfigurationApply(1);
     try std.testing.expectError(error.CatalogLoading, control.refreshMcpCatalog());

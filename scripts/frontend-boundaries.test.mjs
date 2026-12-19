@@ -458,7 +458,7 @@ const violationSamples = [
         'import { useHostConnection } from "./services/react/host.tsx";',
     },
   ],
-  // HostProvider makes a connection and takes the command bar port: only
+  // HostProvider makes a connection and takes the feedback port: only
   // app/ renders it.
   [
     "R7",
@@ -1124,37 +1124,33 @@ test("Settings is a full content overlay that preserves the App mount", async ()
   assert.doesNotMatch(navigation, /export type ShellRoute\s*=[^;]*"settings"/);
   assert.match(
     shell,
-    /className="commandbar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /className="commandbar-context"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-context"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /className="commandbar-alert-slot"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /if \(overlay && attentionDetails\.current\)[\s\S]*?attentionDetails\.current\.open = false/,
-  );
-  assert.match(
-    shell,
-    /className="commandbar-alert-slot"[\s\S]*?<\/div>\s*<WindowControls/,
+    /className="titlebar-actions"[\s\S]*?<\/div>\s*<WindowControls/,
   );
   for (const group of [
-    "commandbar-leading-actions",
-    "commandbar-context",
-    "commandbar-alert-slot",
+    "titlebar-leading-actions",
+    "titlebar-context",
+    "titlebar-actions",
   ]) {
     assert.match(
       shell,
       new RegExp(
-        `className="${group}"[^>]*data-native-window-drag-exclude[\\s\\S]*?className="commandbar-inert-content"[\\s\\S]*?inert=\\{overlay \\? true : undefined\\}`,
+        `className="${group}"[^>]*data-native-window-drag-exclude[\\s\\S]*?className="titlebar-inert-content"[\\s\\S]*?inert=\\{overlay \\? true : undefined\\}`,
       ),
     );
   }
-  assert.match(css, /\.commandbar-inert-content\s*\{\s*display: contents;/);
+  assert.match(css, /\.titlebar-inert-content\s*\{\s*display: contents;/);
 
   assert.match(
     shell,
@@ -1295,10 +1291,14 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
     "utf8",
   );
 
-  assert.match(shell, /app-commandbar/);
-  assert.match(shell, /attentionNotice/);
-  assert.match(shell, /commandbar-alert-slot/);
-  assert.match(shell, /aria-live="polite"/);
+  assert.match(shell, /window-titlebar/);
+  assert.match(shell, /titlebar-actions/);
+  // The live region is the shell root's first child, outside the title bar
+  // and the overlay's inert content, so it reads out with Settings open.
+  assert.match(
+    shell,
+    /className="app-window"[\s\S]*?>\s*<span\s+className="sr-only"\s+role="status"\s+aria-live="polite"\s+aria-atomic="true"\s*>[\s\S]*?<\/span>\s*<\/span>\s*<WindowTitlebar/,
+  );
   assert.match(shell, /WindowTitlebar/);
   assert.match(rootFailure, /connection-failure-toolbar/);
   assert.match(rootFailure, /WindowTitlebar/);
@@ -1331,12 +1331,12 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
   assert.match(css, /--window-bar-height: 52px/);
   assert.doesNotMatch(
     css,
-    /\.app-commandbar::before\s*\{[^}]*border-right:/,
+    /\.window-titlebar::before\s*\{[^}]*border-right:/,
     "the resting sidebar divider starts below the titlebar",
   );
   assert.match(
     css,
-    /\.commandbar-leading-actions\s*\{[^}]*justify-self: start;/,
+    /\.titlebar-leading-actions\s*\{[^}]*justify-self: start;/,
     "the leading controls leave the rest of their titlebar column draggable",
   );
   assert.match(
@@ -1427,6 +1427,23 @@ test("product CSS never overrides foundation popup geometry", async () => {
   );
   assert.doesNotMatch(css, /translate: none/);
   assert.doesNotMatch(css, /(?<!text-)transform: none/);
+});
+
+test("feedback has no way back into the title bar", async () => {
+  const [shell, feedback] = await Promise.all([
+    readFile(resolve(sourceRoot, "app", "AppShell.tsx"), "utf8"),
+    readFile(resolve(sourceRoot, "stores", "feedback-state.ts"), "utf8"),
+  ]);
+  // Feedback is said where it belongs: by the input, by the control that
+  // asked, or where a result lands. The store selects nothing for the bar.
+  assert.doesNotMatch(
+    feedback,
+    /export function (selectCommandBarFeedback|statusVisibleInCommandBar)\b/,
+  );
+  assert.doesNotMatch(feedback, /\blocal\?: boolean/);
+  // The shell takes no feedback to show and draws no popover for it.
+  assert.doesNotMatch(shell, /attention(Notice|Content|Busy|Announcement)/);
+  assert.doesNotMatch(shell, /<details\b|(?:commandbar|titlebar)-alert/);
 });
 
 test("overlay popups stay mounted while their root can animate closed", async () => {

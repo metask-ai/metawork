@@ -89,6 +89,7 @@ export function TaskList({
   taskHeld = noTaskHeld,
   synchronized = true,
   retainedTaskCount = 0,
+  notice,
 }: {
   tasks: TaskSummary[];
   workspaces: WorkspaceView[];
@@ -118,6 +119,8 @@ export function TaskList({
   taskHeld?: (taskId: string) => boolean;
   synchronized?: boolean;
   retainedTaskCount?: number;
+  /** What the list says at its top, about the list itself. */
+  notice?: ReactNode;
 }) {
   const { t } = useI18n();
   const projectListId = useId();
@@ -429,6 +432,7 @@ export function TaskList({
 
   return (
     <nav className="task-list" aria-label={t("task.list")}>
+      {notice}
       {(pinnedTasks.length > 0 || pinnedProjects.length > 0) && (
         <section
           className="task-projects task-pinned-projects"

@@ -115,7 +115,7 @@ type FileReferenceResult =
   "edit_prepared" | "cancelled" | "edit_reported" | "edit_unavailable";
 
 /**
- * The command bar's operation feedback, as the Composer writes it. The
+ * The operation feedback, as the Composer writes it. The
  * feedback store's writer, which only the app layer holds (R8), is handed in.
  */
 export type ComposerFeedback = {

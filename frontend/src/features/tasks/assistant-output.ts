@@ -334,6 +334,13 @@ function completedReadingFlow(
   }
   if (fold.entries.length > 0) before.push(fold);
   if (answer) before.push(answer);
+  // The supplement and the reply's status bar under it close this Run's
+  // reply, above every message that starts the next exchange.
+  const supplementIndex = after.findIndex(
+    (entry) => entry.kind === "supplement",
+  );
+  const supplement =
+    supplementIndex === -1 ? [] : after.splice(supplementIndex, 1);
   // Earlier unread messages go before messages anchored after the answer,
   // and after this Run's own closing entries.
   const firstMessage = after.findIndex(
@@ -342,7 +349,12 @@ function completedReadingFlow(
       entry.kind === "submission" ||
       entry.kind === "local",
   );
-  after.splice(firstMessage === -1 ? after.length : firstMessage, 0, ...later);
+  after.splice(
+    firstMessage === -1 ? after.length : firstMessage,
+    0,
+    ...supplement,
+    ...later,
+  );
   const block = outputsByKind(deliveries);
   return [
     ...before,

@@ -107,6 +107,8 @@ pub const McpManageRunIdentity = mcp_manage.RunIdentity;
 pub const parseMcpManage = mcp_manage.parse;
 pub const scheduled_tasks = contract.scheduled_tasks;
 pub const ScheduledTasksInput = scheduled_tasks.Input;
+pub const manage_memory = contract.manage_memory;
+pub const ManageMemoryInput = manage_memory.Input;
 pub const read_office = contract.read_office;
 pub const load_python_runtime = contract.load_python_runtime;
 pub const view_image = @import("agent_contract").view_image;
@@ -557,6 +559,15 @@ pub const Session = struct {
     /// a time per Session, the next waits for it.
     scheduled_tasks_wait: ?ScheduledTasksWait = null,
     scheduled_tasks_next_request: u64 = 0,
+    /// Only Runs that use memory have it: interactive, with memory on.
+    run_memory: ?ManageMemoryInput = null,
+    /// The ManageMemory call waiting for the Host's answer: one at a time
+    /// per Session, the next waits for it.
+    memory_wait: ?MemoryWait = null,
+    memory_next_request: u64 = 0,
+    /// A Run without memory: the run constraints that leave ManageMemory out
+    /// of its tools, as Core reads them. Owned; null for a Run with memory.
+    run_constraints_json: ?[]u8 = null,
     run_video: ?VideoGenerationRunInput = null,
     video_attempted: bool = false,
     video_cancellation: ?*image_http.Cancellation = null,
@@ -694,7 +705,7 @@ pub const Session = struct {
             };
         };
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null, null);
+        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null, null, null);
     }
 
     /// Freeze the Host-resolved tool inputs with the Run. A null input
@@ -715,10 +726,12 @@ pub const Session = struct {
     }
 
     pub fn prepareRunWithReaders(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
-        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, null);
+        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, null, null);
     }
 
-    pub fn prepareRunWithSchedule(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput) (Error || std.mem.Allocator.Error)!u64 {
+    /// `memory` is the Run's ManageMemory capability: given, the Run may use
+    /// memory; absent, ManageMemory is left out of the Run's tools.
+    pub fn prepareRunWithSchedule(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput) (Error || std.mem.Allocator.Error)!u64 {
         if (video_input) |video| video.validate() catch return error.InvalidRunInput;
         var image: ?RunImage = if (image_input) |value| .{
             .binding = image_generation.OwnedBinding.init(self.agent_runtime.allocator, value.binding) catch |err|
@@ -726,10 +739,10 @@ pub const Session = struct {
             .transport = value.transport,
         } else null;
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, vision, office, scheduled);
+        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, vision, office, scheduled, memory);
     }
 
-    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput) (Error || std.mem.Allocator.Error)!u64 {
+    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput) (Error || std.mem.Allocator.Error)!u64 {
         var owned_input = try OwnedRunInput.init(
             self.agent_runtime.allocator,
             input,
@@ -789,6 +802,14 @@ pub const Session = struct {
         self.run_mcp_manage = mcp_input;
         std.debug.assert(self.scheduled_tasks_wait == null);
         self.run_scheduled_tasks = scheduled;
+        std.debug.assert(self.memory_wait == null and self.run_constraints_json == null);
+        self.run_memory = memory;
+        // A Run without memory leaves ManageMemory out of its tools. What the
+        // Session offers is read now, while it is idle. A describe that
+        // fails, or a Core without the constrained entry, leaves the tool
+        // listed, and its executor refuses every call.
+        if (memory == null and self.agent_runtime.api.session().runInputConstrained() != null)
+            self.run_constraints_json = self.memoryOffConstraintsLocked();
         std.debug.assert(self.run_video == null and self.video_cancellation == null);
         self.run_video = video;
         self.video_attempted = false;
@@ -1508,10 +1529,16 @@ pub const Session = struct {
             return error.InstructionsUpdateFailed;
         defer assembly.deinit();
         const offered = assembly.offered();
-        var ladder: [4]session_prompt.Keep = undefined;
+        // Memory goes first: a profile Core refuses with it is tried without
+        // it, and a Run never keeps a memory section it was not given.
+        var ladder: [5]session_prompt.Keep = undefined;
         var steps: usize = 0;
-        if (offered.global and offered.project) {
+        if (offered.memory) {
             ladder[steps] = offered;
+            steps += 1;
+        }
+        if (offered.global and offered.project) {
+            ladder[steps] = .{ .global = true, .project = true };
             steps += 1;
         }
         if (offered.global) {
@@ -1543,7 +1570,7 @@ pub const Session = struct {
             switch (session_prompt.set(self.agent_runtime.api, self.raw, &profile)) {
                 .contract_violation => return self.failInstructionsContract(),
                 .status => |status| switch (status) {
-                    .ok => return .{ .global = keep.global, .project = keep.project },
+                    .ok => return .{ .global = keep.global, .project = keep.project, .memory = keep.memory },
                     .busy => return error.SessionNotIdle,
                     // Core took nothing; the profile it had stays.
                     .out_of_memory, .internal_error => return error.InstructionsUpdateFailed,
@@ -2419,43 +2446,66 @@ pub const Session = struct {
         // deterministically on `struct_size` instead of exposing undefined data.
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = emptyOwnedBytes();
-        const status = switch (input.*) {
-            .multimodal => |parts| self.agent_runtime.api.session().runMultimodal(
-                self.raw,
-                run_id,
-                parts.parts,
-                &options,
-                &result,
-                &diagnostic,
-            ),
-            .text => |text| self.agent_runtime.api.session().runText(
-                self.raw,
-                run_id,
-                sdk.bytesView(text),
-                &options,
-                &result,
-                &diagnostic,
-            ),
-            .skill => |skill| skill_run: {
-                var fixed = std.heap.FixedBufferAllocator.init(
-                    skill.encoding_scratch,
-                );
+        // The Run's input as Core reads it. A Run without memory goes through
+        // the constrained entry, whose policy leaves ManageMemory out.
+        var skill_scratch: std.heap.FixedBufferAllocator = undefined;
+        const run_input: wire.RunInputV1 = switch (input.*) {
+            .multimodal => |parts| .{
+                .struct_size = @sizeOf(wire.RunInputV1),
+                .kind_code = wire.RUN_INPUT_MULTIMODAL,
+                .text = sdk.bytesView(""),
+                .skill_id = sdk.bytesView(""),
+                .catalog_revision = sdk.bytesView(""),
+                .arguments_json = sdk.bytesView(""),
+                .parts = if (parts.parts.len == 0) null else parts.parts.ptr,
+                .part_count = parts.parts.len,
+                .reserved = [_]u64{0} ** 2,
+            },
+            .text => |text| .{
+                .struct_size = @sizeOf(wire.RunInputV1),
+                .kind_code = wire.RUN_INPUT_TEXT,
+                .text = sdk.bytesView(text),
+                .skill_id = sdk.bytesView(""),
+                .catalog_revision = sdk.bytesView(""),
+                .arguments_json = sdk.bytesView(""),
+                .parts = null,
+                .part_count = 0,
+                .reserved = [_]u64{0} ** 2,
+            },
+            .skill => |skill| skill_input: {
+                skill_scratch = std.heap.FixedBufferAllocator.init(skill.encoding_scratch);
                 const arguments_json = sdk.encodeSkillArguments(
-                    fixed.allocator(),
+                    skill_scratch.allocator(),
                     skill.argument_values,
                 ) catch unreachable;
-                break :skill_run self.agent_runtime.api.session().runSkill(
-                    self.raw,
-                    run_id,
-                    sdk.bytesView(skill.skill_id),
-                    sdk.bytesView(skill.catalog_revision),
-                    sdk.bytesView(arguments_json),
-                    &options,
-                    &result,
-                    &diagnostic,
-                );
+                break :skill_input .{
+                    .struct_size = @sizeOf(wire.RunInputV1),
+                    .kind_code = wire.RUN_INPUT_SKILL,
+                    .text = sdk.bytesView(""),
+                    .skill_id = sdk.bytesView(skill.skill_id),
+                    .catalog_revision = sdk.bytesView(skill.catalog_revision),
+                    .arguments_json = sdk.bytesView(arguments_json),
+                    .parts = null,
+                    .part_count = 0,
+                    .reserved = [_]u64{0} ** 2,
+                };
             },
         };
+        const session_api = self.agent_runtime.api.session();
+        const constrained_entry = if (self.run_constraints_json != null) session_api.runInputConstrained() else null;
+        const status = if (constrained_entry) |run_constrained| constrained: {
+            const constraints: wire.RunConstraintsV1 = .{
+                .struct_size = @sizeOf(wire.RunConstraintsV1),
+                .reserved0 = 0,
+                .policy_json = sdk.bytesView(self.run_constraints_json.?),
+                .ctx = null,
+                .on_request = null,
+                .retain = null,
+                .release = null,
+                .reserved = [_]u64{0} ** 2,
+            };
+            break :constrained run_constrained(self.raw, run_id, &run_input, &options, &constraints, &result, &diagnostic);
+        } else session_api.runInput()(self.raw, run_id, &run_input, &options, &result, &diagnostic);
         const typed_status = sdk.Status.fromCode(status) catch null;
         const diagnostic_valid = self.copyTerminalDiagnostic(diagnostic);
         releaseOwned(self.agent_runtime.api, &diagnostic);
@@ -2947,6 +2997,9 @@ pub const Session = struct {
         self.run_delivery = null;
         self.run_mcp_manage = null;
         self.run_scheduled_tasks = null;
+        self.run_memory = null;
+        if (self.run_constraints_json) |json| self.agent_runtime.allocator.free(json);
+        self.run_constraints_json = null;
         std.debug.assert(self.video_cancellation == null);
         self.run_video = null;
     }
@@ -3007,6 +3060,7 @@ pub const Session = struct {
             present_files.Failure => present_files.name,
             McpManageFailure => mcp_manage.name,
             ScheduledTasksFailure => scheduled_tasks.name,
+            MemoryFailure => manage_memory.name,
             else => @compileError("unclassified host tool failure"),
         };
         const origin: log.Origin = switch (T) {
@@ -3055,6 +3109,11 @@ pub const Session = struct {
                 .unavailable => .unknown,
             },
             ScheduledTasksFailure => switch (reason) {
+                .invalid_arguments, .refused, .not_available, .cancelled => .user,
+                .busy => .internal,
+                .unavailable => .unknown,
+            },
+            MemoryFailure => switch (reason) {
                 .invalid_arguments, .refused, .not_available, .cancelled => .user,
                 .busy => .internal,
                 .unavailable => .unknown,
@@ -3575,6 +3634,190 @@ pub const Session = struct {
         }
         std.crypto.secureZero(u8, copy);
         self.agent_runtime.allocator.free(copy);
+    }
+
+    pub const MemoryFailure = enum { invalid_arguments, refused, not_available, busy, cancelled, unavailable };
+    pub const MemoryWait = struct {
+        run_id: u64,
+        request_id: u64,
+        answer: ?MemoryAnswer = null,
+    };
+    /// The Host's result text, owned in the Runtime's allocator.
+    pub const MemoryAnswer = struct { bytes: []u8, succeeded: bool };
+    const MemoryResultHeader = struct { allocation_len: usize };
+    const memory_unavailable_result = "{\"status\":\"refused\",\"reason\":\"unavailable\"}";
+    /// Room for the longest result this Session writes without the Host.
+    const local_memory_result_bytes = 1024;
+
+    pub fn executeMemory(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
+        if (out) |result_out| result_out.* = emptyOwnedBytes();
+        const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
+        defer self.releaseCoreCallback();
+        const result_out = out orelse return self.failHostCallback();
+        if (self.rejectClosingHostCallback()) return wire.HOST_FATAL;
+        const run_id = raw_run.?.run_id;
+        const performed = self.performMemory(arguments);
+        defer switch (performed) {
+            .answered => |answer| {
+                std.crypto.secureZero(u8, answer.bytes);
+                runtime.allocator.free(answer.bytes);
+            },
+            .local => {},
+        };
+        const capacity = switch (performed) {
+            .answered => |answer| answer.bytes.len,
+            .local => local_memory_result_bytes,
+        };
+        const allocation = runtime.allocator.alloc(u8, @sizeOf(MemoryResultHeader) + capacity) catch {
+            result_out.* = .{ .ptr = @constCast(memory_unavailable_result.ptr), .len = memory_unavailable_result.len };
+            return self.toolFailed(run_id, MemoryFailure.unavailable);
+        };
+        std.mem.bytesAsValue(MemoryResultHeader, allocation[0..@sizeOf(MemoryResultHeader)]).* = .{ .allocation_len = allocation.len };
+        const body = allocation[@sizeOf(MemoryResultHeader)..];
+        const written: []const u8 = switch (performed) {
+            .answered => |answer| copied: {
+                @memcpy(body, answer.bytes);
+                break :copied body;
+            },
+            .local => |local| local: {
+                var writer = std.Io.Writer.fixed(body);
+                manage_memory.writeResult(&writer, local.outcome) catch unreachable;
+                break :local writer.buffered();
+            },
+        };
+        result_out.* = .{ .ptr = @constCast(written.ptr), .len = written.len };
+        return switch (performed) {
+            .answered => |answer| if (answer.succeeded) wire.HOST_OK else self.toolFailed(run_id, MemoryFailure.refused),
+            .local => |local| self.toolFailed(run_id, local.failure),
+        };
+    }
+
+    pub fn releaseMemoryResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
+        const result_out = out orelse return;
+        const ptr = result_out.ptr orelse return;
+        if (ptr != memory_unavailable_result.ptr) {
+            const base = ptr - @sizeOf(MemoryResultHeader);
+            const header = std.mem.bytesAsValue(MemoryResultHeader, base[0..@sizeOf(MemoryResultHeader)]).*;
+            std.crypto.secureZero(u8, base[0..header.allocation_len]);
+            runtime.allocator.free(base[0..header.allocation_len]);
+        }
+        result_out.* = emptyOwnedBytes();
+    }
+
+    /// The Host's answer, or an invalid or refused result this Session
+    /// writes itself without asking the Host.
+    const MemoryPerformed = union(enum) {
+        answered: MemoryAnswer,
+        local: struct { outcome: manage_memory.Outcome, failure: MemoryFailure },
+    };
+
+    fn refusedMemory(reason: manage_memory.Refusal, failure: MemoryFailure) MemoryPerformed {
+        return .{ .local = .{ .outcome = .{ .refused = reason }, .failure = failure } };
+    }
+
+    fn performMemory(self: *Session, arguments: wire.BytesViewV1) MemoryPerformed {
+        const cancelled = refusedMemory(.cancelled, .cancelled);
+        const unavailable = refusedMemory(.unavailable, .unavailable);
+        const bytes = sdk.borrowedBytes(arguments) catch return .{ .local = .{ .outcome = .{ .invalid = .malformed }, .failure = .invalid_arguments } };
+        // Checked here so arguments that can do nothing never reach the
+        // Host; the Host decodes its own copy again.
+        var problem: manage_memory.Problem = .malformed;
+        var parsed = manage_memory.parse(self.agent_runtime.allocator, bytes, &problem) catch |err| return switch (err) {
+            error.OutOfMemory => unavailable,
+            error.Invalid => .{ .local = .{ .outcome = .{ .invalid = problem }, .failure = .invalid_arguments } },
+        };
+        parsed.deinit();
+        self.lock();
+        const input = self.run_memory;
+        const run_id = self.active_run_id;
+        const generation = self.active_run_generation;
+        if (self.scheduledTasksEndedLocked()) {
+            self.unlock();
+            return cancelled;
+        }
+        // A Run without memory: its run constraints leave the tool out, and
+        // this refuses whatever reaches it anyway.
+        const capability = input orelse {
+            self.unlock();
+            return refusedMemory(.not_available, .not_available);
+        };
+        while (self.memory_wait != null and !self.scheduledTasksEndedLocked()) self.wait();
+        if (self.scheduledTasksEndedLocked() or self.active_run_id != run_id or self.active_run_generation != generation) {
+            self.unlock();
+            return cancelled;
+        }
+        self.memory_next_request += 1;
+        const request_id = self.memory_next_request;
+        self.memory_wait = .{ .run_id = run_id, .request_id = request_id };
+        self.unlock();
+
+        const submitted: manage_memory.Submitted = submitted: {
+            const copy = capability.allocator.dupe(u8, bytes) catch break :submitted .unavailable;
+            var submission: manage_memory.Submission = .{ .request_id = request_id, .arguments = .{ .allocator = capability.allocator, .bytes = copy } };
+            const answer = capability.submit_fn(capability.context, .{ .task_id = capability.task_id, .run_id = run_id, .generation = generation }, submission);
+            if (answer != .queued) submission.arguments.deinit();
+            break :submitted answer;
+        };
+        self.lock();
+        defer {
+            self.memory_wait = null;
+            self.broadcast();
+            self.unlock();
+        }
+        switch (submitted) {
+            .queued => {},
+            .busy => return refusedMemory(.busy, .busy),
+            .unavailable => return unavailable,
+            .cancelled => return cancelled,
+        }
+        // The Host answers every call it queued; only the Run's end, the
+        // Session's close or the Runtime's shutdown stop waiting without it.
+        while (self.memory_wait.?.answer == null and !self.scheduledTasksEndedLocked()) self.wait();
+        if (self.memory_wait.?.answer) |answer| return .{ .answered = answer };
+        return cancelled;
+    }
+
+    /// The Host's answer to the ManageMemory call `request_id` of Run
+    /// `run_id`. An answer nobody waits for any more is dropped.
+    pub fn answerMemory(self: *Session, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) std.mem.Allocator.Error!void {
+        if (bytes.len > manage_memory.max_result_bytes) return;
+        const copy = try self.agent_runtime.allocator.dupe(u8, bytes);
+        self.lock();
+        defer self.unlock();
+        if (self.memory_wait) |*waiting| {
+            if (waiting.run_id == run_id and waiting.request_id == request_id and waiting.answer == null) {
+                waiting.answer = .{ .bytes = copy, .succeeded = succeeded };
+                self.broadcast();
+                return;
+            }
+        }
+        std.crypto.secureZero(u8, copy);
+        self.agent_runtime.allocator.free(copy);
+    }
+
+    /// The run constraints of a Run without memory: every tool the Session
+    /// offers but ManageMemory (`capabilities.writeWithoutMemory`), with the
+    /// MCP tools the Session's describe reports. Null when describe fails:
+    /// the Run then keeps the tool listed, and its executor refuses every
+    /// call.
+    fn memoryOffConstraintsLocked(self: *Session) ?[]u8 {
+        const allocator = self.agent_runtime.allocator;
+        var encoded = emptyOwnedBytes();
+        defer releaseOwned(self.agent_runtime.api, &encoded);
+        var diagnostic = emptyOwnedBytes();
+        defer releaseOwned(self.agent_runtime.api, &diagnostic);
+        const code = self.agent_runtime.api.sessionControl().describe()(self.raw, &encoded, &diagnostic);
+        const status = sdk.Status.fromCode(code) catch return null;
+        if (status != .ok) return null;
+        const bytes = sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }) catch return null;
+        var parsed = sdk.decodeSessionDescription(allocator, bytes) catch return null;
+        defer parsed.deinit();
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        capabilities.writeWithoutMemory(&out.writer, &Runtime.host_tool_names, parsed.value.mcp.tools) catch return null;
+        return out.toOwnedSlice() catch null;
     }
 
     /// One ManageMcp call's outcome, with the server it named, for its result.
@@ -4781,8 +5024,9 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
     for (self.vision_calls) |call| if (call) |active| active.request();
     for (self.delivery_calls) |call| if (call) |active| active.store(true, .release);
     if (self.video_cancellation) |active| active.request();
-    // A ManageScheduledTasks call stops waiting for the Host's answer.
-    if (self.scheduled_tasks_wait != null) self.broadcast();
+    // A ManageScheduledTasks or ManageMemory call stops waiting for the
+    // Host's answer.
+    if (self.scheduled_tasks_wait != null or self.memory_wait != null) self.broadcast();
 }
 
 fn isRunProgressState(state: SessionState) bool {

@@ -344,7 +344,7 @@ pub fn beforeCredentialsSteps(
                     .move => |moving| {
                         const report = try credentials.move(ops, owner_services, store, moving.reader, moving.retire, null, faults);
                         state.* = if (report.result == .done) .done else .pending;
-                        log.identityMigration(context.sink, step, if (report.result == .done) .done else .retry, report.moved, report.conflicts, null);
+                        log.identityMigration(context.sink, step, if (report.result == .done) .done else .retry, report.moved, report.conflicts, report.store_failure);
                     },
                     .leave => |presence| {
                         const left = try credentials.leave(a, ops, owner_services, store, presence, faults);
@@ -352,7 +352,7 @@ pub fn beforeCredentialsSteps(
                             @field(record.waiting, @tagName(owner)) = left.waiting;
                             state.* = if (left.waiting.len == 0) .done else .user_action;
                         }
-                        log.identityMigration(context.sink, step, if (left.result == .retry) .retry else if (left.waiting.len == 0) .done else .user_action, 0, 0, null);
+                        log.identityMigration(context.sink, step, if (left.result == .retry) .retry else if (left.waiting.len == 0) .done else .user_action, 0, 0, left.store_failure);
                     },
                 }
                 if (state.* != .pending) try record_api.write(context.allocator, context.io, context.files, dir, record, faults);

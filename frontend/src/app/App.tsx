@@ -22,6 +22,7 @@ import {
   useReducer,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import { AppShell } from "./AppShell.tsx";
 import {
@@ -40,11 +41,12 @@ import { TaskHistoryRecovery } from "../features/tasks/TaskHistoryRecovery.tsx";
 import { TaskProjectFeedback } from "../features/tasks/TaskProjectFeedback.tsx";
 import { TaskRenameDialog } from "../features/tasks/TaskRenameDialog.tsx";
 import {
+  announceFeedback,
+  attentionStatus,
   clearSecurityFeedback,
   dismissFeedback,
   observeFeedback,
   resetFeedback,
-  selectCommandBarFeedback,
   type ShellStatus,
 } from "../stores/feedback-state.ts";
 import { feedbackStore } from "../stores/feedback.ts";
@@ -54,8 +56,13 @@ import {
   connectionFailurePresentation,
   connectionStatus,
 } from "./connection-status.ts";
+import {
+  ConnectionNotice,
+  nextConnectionOutage,
+  useConnectionNotice,
+  type ConnectionOutage,
+} from "./ConnectionNotice.tsx";
 import { Icon } from "../components/ui/Icon.tsx";
-import { FeedbackNotice } from "../components/ui/FeedbackNotice.tsx";
 import { DiagnosticDisclosure } from "../components/ui/DiagnosticDisclosure.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
@@ -93,7 +100,10 @@ import {
   inboxUnread,
   useInbox,
 } from "../features/inbox/MessageInbox.tsx";
-import { McpRunInstallations } from "../features/mcp/McpRunInstallations.tsx";
+import {
+  McpRunInstallations,
+  mcpAtRun,
+} from "../features/mcp/McpRunInstallations.tsx";
 import { OfficeRunRequest } from "../features/office/OfficeRequestCard.tsx";
 import { AddProjectNotice } from "../features/workspaces/AddProjectNotice.tsx";
 import { ProjectHeading } from "../features/workspaces/ProjectHeading.tsx";
@@ -133,6 +143,7 @@ import {
   useHostCommandPending,
   useHostCommandsPending,
 } from "../services/react/host-command.ts";
+import { reportRendererError } from "../services/renderer-errors.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
@@ -172,6 +183,7 @@ function AppContent() {
   const {
     place: { route, settingsOpen, searchOpen },
     settingsFocus,
+    notificationTaskMissing,
   } = useStore(navigationStore);
   const inboxAvailable = appState.snapshot.inbox.state !== "unavailable";
   const inboxOpen = route === "inbox";
@@ -187,7 +199,7 @@ function AppContent() {
   const statuses = useStore(feedbackStore);
   // The account's operations and their feedback; other features observe
   // them in flight through the shared keys.
-  const account = useAccountCommands(feedbackWriter.update);
+  const account = useAccountCommands(feedbackWriter);
   const accountBusy = useHostCommandPending("account");
   const accountCancelBusy = useHostCommandPending("account.cancel");
   // A directory choice or Add project in flight holds the new task's draft:
@@ -226,6 +238,10 @@ function AppContent() {
   const [rootRenderBlockReason, setRootRenderBlockReason] = useState<
     "bootstrap_failed" | null
   >(null);
+  // A trusted view's lost sync, and the notice it calls for once it lasts.
+  const [connectionOutage, setConnectionOutage] =
+    useState<ConnectionOutage>(null);
+  const connectionNoticeKind = useConnectionNotice(connectionOutage);
   const client = useHostClient();
   const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
@@ -234,6 +250,21 @@ function AppContent() {
   // The feedback store's writes, under the names the call sites here use
   // until their features take them over.
   const { update: updateFeedbackState } = feedbackWriter;
+  // The connection's notice is read out once, as it comes into view.
+  useEffect(() => {
+    if (!connectionNoticeKind) return;
+    updateFeedbackState((current) =>
+      announceFeedback(
+        current,
+        attentionStatus(
+          connectionNoticeKind === "reopen"
+            ? "connection.notice.reopen"
+            : "connection.notice.sync_failed",
+          { scope: "connection" },
+        ),
+      ),
+    );
+  }, [connectionNoticeKind, updateFeedbackState]);
   function resetFeedbackContext() {
     composerState.submission.startGeneration();
     taskList.startGeneration();
@@ -275,24 +306,34 @@ function AppContent() {
             taskId: string;
             runId: string;
             disabled: boolean;
-          }) => (
-            <>
-              <McpRunInstallations
-                installation={installation}
-                taskId={taskId}
-                runId={runId}
-                disabled={disabled}
-                secretMaxBytes={secretMaxBytes}
-              />
-              <OfficeRunRequest
-                component={officeComponent}
-                request={officeRequest}
-                taskId={taskId}
-                runId={runId}
-                disabled={disabled}
-              />
-            </>
-          )
+          }) => {
+            const mcp = mcpAtRun(installation, taskId, runId);
+            // Nothing for this Run: its reply keeps the status bar inside.
+            if (
+              !mcp.operations.length &&
+              !mcp.notice &&
+              officeRequest?.runId !== runId
+            )
+              return null;
+            return (
+              <>
+                <McpRunInstallations
+                  installation={installation}
+                  taskId={taskId}
+                  runId={runId}
+                  disabled={disabled}
+                  secretMaxBytes={secretMaxBytes}
+                />
+                <OfficeRunRequest
+                  component={officeComponent}
+                  request={officeRequest}
+                  taskId={taskId}
+                  runId={runId}
+                  disabled={disabled}
+                />
+              </>
+            );
+          }
         : undefined,
     [installation, secretMaxBytes, officeComponent, officeRequest],
   );
@@ -392,7 +433,6 @@ function AppContent() {
         const audience = entry?.audience;
         const removedTask =
           snapshotLoaded &&
-          entry?.local &&
           audience?.scope === "task" &&
           !snapshot.taskIndex.some((task) => task.id === audience.taskId);
         if (staleDraft || removedTask) {
@@ -403,12 +443,6 @@ function AppContent() {
       return changed ? { ...current, entries } : current;
     });
   }, [composerDraftScope, snapshot.taskIndex, snapshotLoaded]);
-  feedbackWriter.setContext({
-    taskId: newTaskDraftActive ? null : (activeTask?.id ?? null),
-    scope: composerDraftScope,
-    route,
-    settingsOpen,
-  });
   const inboxPage = useInbox(
     client,
     snapshot.inbox,
@@ -535,10 +569,20 @@ function AppContent() {
       void hostSettings.update({ modelSetupIntroduced: true }).catch(() => {}),
     composer,
   });
+  // The Settings section shown, while Settings is open.
+  const [settingsSection, setSettingsSection] = useState<string | null>(null);
+  feedbackWriter.setContext({
+    taskId: newTaskDraftActive ? null : (activeTask?.id ?? null),
+    scope: composerDraftScope,
+    route,
+    settingsOpen,
+    settingsSection: settingsOpen ? settingsSection : null,
+    // The connection's notice takes the sign-in notice's place.
+    signInBanner: modelSetup.signInBanner !== null && !connectionNoticeKind,
+  });
   // Where the person goes, and what that settles (app/navigation.ts).
   const navigation = useNavigation({
     snapshot,
-    activeTask,
     activeTaskId: appState.activeTaskId,
     dispatch: dispatchApp,
     composer,
@@ -640,10 +684,11 @@ function AppContent() {
   // Subscribe before connection bootstrap, including a queued native click.
   useEffect(() => {
     if (!client.available()) return;
-    return client.onTaskOpen(
-      navigation.taskOpenRequested,
-      navigation.notificationUnavailable,
-    );
+    return client.onTaskOpen(navigation.taskOpenRequested, (error) => {
+      // An event the Renderer cannot read is a fault of its own.
+      reportRendererError("error", error);
+      navigation.notificationTaskMissing();
+    });
   }, [client, navigation.taskOpenRequested]);
   // System notifications are written here and shown by the Host, which does
   // not know the language. Register before connection bootstrap, so the first
@@ -690,19 +735,25 @@ function AppContent() {
         navigation.openListedTask(next, composerState.submission.takeDraftFor);
       },
       onStatus: (next) => {
-        if (next.kind === "connected") setRootRenderBlockReason(null);
-        else if (
+        const bootstrap =
+          next.kind !== "connected" &&
           next.kind !== "recovering" &&
-          next.failure === "bootstrap_failed"
-        )
-          setRootRenderBlockReason("bootstrap_failed");
+          next.failure === "bootstrap_failed";
+        if (next.kind === "connected") setRootRenderBlockReason(null);
+        else if (bootstrap) setRootRenderBlockReason("bootstrap_failed");
+        setConnectionOutage((previous) =>
+          nextConnectionOutage(previous, next, Date.now()),
+        );
         const status = connectionStatus(next);
+        // An outage's failures are read out as its notice comes into view,
+        // not as each attempt fails.
         updateFeedbackState((current) =>
           observeFeedback(
             current,
             "connection",
             "condition",
             next.kind === "connected" ? null : status,
+            bootstrap,
           ),
         );
       },
@@ -793,12 +844,6 @@ function AppContent() {
     snapshot.newTaskAdmission.available,
     appState.draftOpen,
   ]);
-  function focusPendingFromTaskPanel() {
-    const panel = document.getElementById("task-panel");
-    if (panel && window.getComputedStyle(panel).position === "fixed")
-      taskPanel.dismiss(false);
-    window.requestAnimationFrame(navigation.focusPendingRequest);
-  }
   // Shows an inbox handoff's draft in the workbench: the Composer takes it,
   // and the inbox's Task closes, in one render (plan §10.19.4).
   function showHandoffDraft(draft: HandoffDraft) {
@@ -861,14 +906,22 @@ function AppContent() {
     ? activeTask.title || t("task.item", { id: activeTask.id })
     : selectedTaskSummary?.title ||
       t(newTaskDraftActive ? "task.new" : "task.open");
-  const commandBarFeedback = selectCommandBarFeedback(statuses);
-  if (
-    connectionBusy &&
-    connectionShellStatus &&
-    !commandBarFeedback.includes(connectionShellStatus)
-  )
-    commandBarFeedback.unshift(connectionShellStatus);
-  const commandBarStatus = commandBarFeedback[0] ?? null;
+  // The connection's notice, where the person works: by the input on the
+  // workbench, at the top of a page without one (and of Settings).
+  const connectionNotice = (placement: "composer" | "page") =>
+    connectionNoticeKind && (
+      <ConnectionNotice
+        kind={connectionNoticeKind}
+        busy={connectionBusy}
+        placement={placement}
+        onRetry={() => void retryViewSynchronization()}
+        returnFocus={() =>
+          placement === "composer"
+            ? composer.current?.focus()
+            : searchButton.current?.focus()
+        }
+      />
+    );
   // The Composer's messages the Host does not show yet, in the Run's view
   // (features/tasks).
   const localReadingInputs = composerState.submission.visible.map((entry) => ({
@@ -889,13 +942,28 @@ function AppContent() {
   const currentStopFeedback = composerState.submission.stopFeedback;
   const taskOperationFeedback = Object.values(statuses.entries).filter(
     (entry) =>
-      entry?.local &&
+      entry &&
       !entry.key.startsWith("task:project:") &&
+      // A recharge page a Run's card asked for answers on that card.
+      !entry.key.startsWith("account:recharge:run:") &&
       entry.audience.scope === "task" &&
       entry.audience.taskId === activeTask?.id,
   );
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
+  // The Run of the shown Task whose card asked for the recharge page that
+  // did not open, the latest one if several did (features/account).
+  const rechargeFailedRunId =
+    Object.values(statuses.entries)
+      .filter(
+        (entry) =>
+          entry?.tone === "attention" &&
+          entry.key.startsWith("account:recharge:run:") &&
+          entry.audience.scope === "task" &&
+          entry.audience.taskId === activeTask?.id,
+      )
+      .sort((left, right) => (right?.cycle ?? 0) - (left?.cycle ?? 0))[0]
+      ?.key.slice("account:recharge:run:".length) ?? null;
   // The Composer as the workbench shows it (features/composer), with what
   // other features give it.
   const composerFooter = (
@@ -936,6 +1004,7 @@ function AppContent() {
       modelNotice={
         <ModelSetupNotices setup={modelSetup} onAction={runModelSetupAction} />
       }
+      connectionNotice={connectionNotice("composer")}
       modelMenuActions={
         modelOwner
           ? {
@@ -965,19 +1034,6 @@ function AppContent() {
       }
     />
   );
-  const pendingLocator =
-    taskPanel.task?.pendingUi && taskPanel.task.signal === "attention" ? (
-      <button
-        type="button"
-        className="task-attention-locator focus-ring"
-        aria-label={t("inspector.needs_attention")}
-        title={t("inspector.needs_attention")}
-        onClick={focusPendingFromTaskPanel}
-      >
-        <Icon name="warning" />
-        <span>{t("inspector.needs_attention")}</span>
-      </button>
-    ) : null;
   const panelTask = taskPanel.task;
   const panelTab = taskPanel.target.activeTab;
   const outputTab = panelTab?.kind === "outputs" ? panelTab : null;
@@ -1025,10 +1081,9 @@ function AppContent() {
       contextVisible={
         !settingsOpen && route === "workbench" && activeTask !== null
       }
-      headerActions={
+      titlebarActions={
         !settingsOpen && route === "workbench" ? (
           <>
-            {pendingLocator}
             {activeTask && (
               <button
                 type="button"
@@ -1098,18 +1153,7 @@ function AppContent() {
           ? activeTaskTitle
           : undefined
       }
-      attentionNotice={
-        commandBarFeedback.length > 1
-          ? t("feedback.open", { count: String(commandBarFeedback.length) })
-          : connectionBusy
-            ? t("connection.sync_retrying")
-            : commandBarStatus
-              ? commandBarStatus.audience.scope === "account"
-                ? t("feedback.account")
-                : t(commandBarStatus.id, commandBarStatus.values)
-              : null
-      }
-      attentionAnnouncement={
+      announcement={
         statuses.announcement
           ? {
               key: statuses.announcement.sequence,
@@ -1120,81 +1164,7 @@ function AppContent() {
             }
           : null
       }
-      attentionBusy={connectionBusy}
-      attentionContent={
-        <div className="feedback-list">
-          {commandBarFeedback.map((entry) =>
-            entry.audience.scope === "account" ? (
-              <Button
-                key={entry.key}
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => navigation.openSettings("account")}
-              >
-                {t("feedback.account")}
-              </Button>
-            ) : (
-              <FeedbackNotice
-                key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
-                title={t(entry.id, entry.values)}
-                message={
-                  entry.audience.scope === "connection" && !connectionBusy
-                    ? t(connectionFailurePresentation(entry).helpId)
-                    : undefined
-                }
-                diagnostic={
-                  entry.diagnostic
-                    ? `${entry.sourceId ? `${t(entry.sourceId)}: ` : ""}${entry.diagnostic}`
-                    : undefined
-                }
-                detailsLabel={t("feedback.details")}
-                pending={
-                  entry.audience.scope === "connection" && connectionBusy
-                }
-                actions={
-                  (entry.audience.scope === "connection" &&
-                    connectionFailurePresentation(entry).retryable) ||
-                  entry.diagnostic ? (
-                    <>
-                      {entry.audience.scope === "connection" &&
-                        connectionFailurePresentation(entry).retryable && (
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            disabled={connectionBusy}
-                            onClick={() => void retryViewSynchronization()}
-                          >
-                            {t("connection.retry_sync")}
-                          </Button>
-                        )}
-                      {entry.diagnostic && (
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            feedback.open({
-                              kind: "error",
-                              diagnostics: {
-                                source: "connection",
-                                code: entry.id,
-                              },
-                            })
-                          }
-                        >
-                          {t("report.report_error")}
-                        </Button>
-                      )}
-                    </>
-                  ) : undefined
-                }
-              />
-            ),
-          )}
-        </div>
-      }
+      revealTaskList={notificationTaskMissing}
       navigation={(dismissDrawer) => (
         <div className="primary-sidebar">
           <nav className="primary-navigation" aria-label={t("app.navigation")}>
@@ -1347,6 +1317,24 @@ function AppContent() {
                         // flight, the button would do nothing.
                         addProjectDisabled={workspaceChoosing}
                         addProjectNotice={<AddProjectNotice />}
+                        notice={
+                          notificationTaskMissing !== null ? (
+                            <div className="task-list-notice">
+                              <p>{t("tasks.notification_task_missing")}</p>
+                              <button
+                                type="button"
+                                className="icon-button focus-ring"
+                                aria-label={t("feedback.dismiss")}
+                                title={t("feedback.dismiss")}
+                                onClick={
+                                  navigation.dismissNotificationTaskMissing
+                                }
+                              >
+                                <Icon name="close" />
+                              </button>
+                            </div>
+                          ) : undefined
+                        }
                         renderWorkspaceHeading={(workspace, heading) => (
                           <ProjectHeading
                             workspace={workspace}
@@ -1386,7 +1374,6 @@ function AppContent() {
         !settingsOpen && !inboxOpen && !failedTask ? (
           <TaskSidePanel
             panel={taskPanel}
-            attention={pendingLocator}
             webLink={markdownWebLink}
             listSearch={listSearch}
             outputs={
@@ -1417,29 +1404,34 @@ function AppContent() {
       }
       overlay={
         settingsOpen ? (
-          <Settings
-            snapshot={snapshot}
-            focusTarget={settingsFocus}
-            onBack={navigation.closeSettings}
-            legacyImport={
-              <LegacyImportSettingsRow
-                control={legacyImport}
-                disabled={bridgeUnavailable}
-              />
-            }
-            automaticErrorReports={{
-              enabled: feedback.automaticErrorReports,
-              set: feedback.setAutomaticErrorReports,
-            }}
-            account={account}
-            modelConfiguration={modelConfiguration}
-            updates={updates}
-            webLink={markdownWebLink}
-            onOpenExternalLink={openExternalLink}
-          />
+          <PageWithNotice notice={connectionNotice("page")}>
+            <Settings
+              snapshot={snapshot}
+              focusTarget={settingsFocus}
+              onSectionChange={setSettingsSection}
+              onBack={navigation.closeSettings}
+              legacyImport={
+                <LegacyImportSettingsRow
+                  control={legacyImport}
+                  disabled={bridgeUnavailable}
+                />
+              }
+              automaticErrorReports={{
+                enabled: feedback.automaticErrorReports,
+                set: feedback.setAutomaticErrorReports,
+              }}
+              account={account}
+              modelConfiguration={modelConfiguration}
+              updates={updates}
+              webLink={markdownWebLink}
+              onOpenExternalLink={openExternalLink}
+            />
+          </PageWithNotice>
         ) : null
       }
     >
+      {(inboxOpen || route !== "workbench" || failedTask) &&
+        connectionNotice("page")}
       {inboxOpen ? (
         <InboxHandoffProvider
           client={client}
@@ -1576,7 +1568,11 @@ function AppContent() {
                 recharge={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,
-                  onOpen: account.openRecharge,
+                  onOpen: (runId) => {
+                    if (activeTask)
+                      account.openRecharge({ taskId: activeTask.id, runId });
+                  },
+                  failedRunId: rechargeFailedRunId,
                 }}
                 onPreviewFile={taskPanel.openFilePreview}
                 workspaceRoot={
@@ -1698,5 +1694,26 @@ function AppContent() {
         </FileMenuProvider>
       </TaskListProvider>
     </NavigationProvider>
+  );
+}
+
+/**
+ * A page with the connection's notice over it, where the page fills its
+ * container: Settings in the overlay layer.
+ */
+function PageWithNotice({
+  notice,
+  children,
+}: {
+  notice: ReactNode;
+  children: ReactNode;
+}) {
+  // Always the same frame, so the page is not mounted again as the notice
+  // comes and goes.
+  return (
+    <div className="page-with-notice">
+      {notice}
+      {children}
+    </div>
   );
 }

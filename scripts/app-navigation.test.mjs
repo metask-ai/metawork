@@ -3,15 +3,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  attentionStatus,
-  createFeedbackState,
-  observeFeedback,
-  quietStatus,
-  selectCommandBarFeedback,
-  statusVisibleInCommandBar,
-} from "../frontend/src/stores/feedback-state.ts";
-
-import {
   newTaskDraftMoveDecision,
   newTaskDraftStorageId,
   unscopedNewTaskDraftId,
@@ -302,53 +293,6 @@ test("a new Task draft is not mistaken for an in-flight Run", () => {
   assert.equal(isRunInFlight(null), false);
   assert.equal(isRunInFlight(task({ currentRunPhase: null })), false);
   assert.equal(isRunInFlight(task({ currentRunPhase: "queued" })), true);
-});
-
-test("global attention keeps connection and account context while business failures remain local", () => {
-  const workspace = attentionStatus("workspace.selection_failed", {
-    scope: "workspace",
-    workspaceId: "ws-1",
-  });
-  const taskFailure = attentionStatus("task.archive_failed", {
-    scope: "task",
-    taskId: "task-a",
-  });
-  assert.equal(statusVisibleInCommandBar(workspace), false);
-  assert.equal(statusVisibleInCommandBar(taskFailure), false);
-  assert.equal(
-    statusVisibleInCommandBar(
-      quietStatus("connection.connected", { scope: "connection" }),
-    ),
-    false,
-  );
-  let state = observeFeedback(
-    createFeedbackState(),
-    "task-archive:task-a",
-    "result",
-    { ...taskFailure, local: true },
-  );
-  state = observeFeedback(
-    state,
-    "account:operation",
-    "result",
-    attentionStatus("account.command_failed", { scope: "account" }),
-  );
-  state = observeFeedback(
-    state,
-    "connection",
-    "condition",
-    attentionStatus("connection.refresh_failed", { scope: "connection" }),
-  );
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["connection", "account:operation"],
-  );
-  state = observeFeedback(state, "connection", "condition", null);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["account:operation"],
-  );
-  assert.equal(state.entries["task-archive:task-a"].id, "task.archive_failed");
 });
 
 test("global search consumes only the current Host page and drops stale queries", () => {

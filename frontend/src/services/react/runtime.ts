@@ -12,7 +12,7 @@ import { noPending, type PendingEntries } from "./pending-registry.ts";
 export type HostRuntime = {
   /** The generation and security epoch now, for code after an await. */
   fence(): HostFence;
-  /** The command bar port the app layer wired in, if any. */
+  /** The feedback port the app layer wired in, if any. */
   feedback(): HostFeedbackPort | null;
   /** Whether `key` is in flight at `at` (pending-registry.ts). */
   isPending(at: HostFence, key: string): boolean;

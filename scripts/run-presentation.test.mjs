@@ -80,6 +80,7 @@ function run(overrides = {}) {
     submittedAtUnixMs: null,
     finishedAtUnixMs: null,
     instructions: null,
+    memory: null,
     terminal: null,
     usage: { input: "0", output: "0", cacheRead: "0", cacheCreation: "0" },
     additionalInputs: [],
