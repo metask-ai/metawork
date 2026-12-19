@@ -1534,7 +1534,7 @@ Automatic intent 可直接发送并由 Host 创建独立目录，明确选定的
 
 错误说明用一句话表达已知原因，结果不完整时合并说明影响，并提供当前真正可用的处理动作。没有有效动作时只显示事实，不制造重试承诺。技术诊断按[反馈协调与生命周期](#44-反馈协调与生命周期)保留来源入口，不要求每条错误附带详情按钮。
 
-Account 错误必须保留本地 Workspace、Task 和草稿。凭据库失败在账号操作结果里按错误码的原因说明，不新增动作：锁定时，macOS 说明登录钥匙串已锁定、请在「钥匙串访问」中解锁后重试；拒绝访问时，macOS 请在系统对话框中允许 MetaWork 或在「钥匙串访问」中检查条目的访问控制，Windows 请在「凭据管理器」的「Windows 凭据」中检查 MetaWork 的条目；其他原因保留原说明，加上可以重试、仍失败时经「反馈意见」提交带日志的报告。平台取自 Renderer 现有的平台判断，与更新说明相同，不另起判断；没有对应平台的说法时称“系统的凭据存储”。OAuth 尚未完成时提供取消；已认证后的 Account refresh 调度失败保持 `authenticated`，在 Account 设置错误区提供显式 `重试登录刷新`；Models目录失败仍由 Models区域重试。凭据失效直接进入 `signed_out`，由普通登录建立新 identity。Product/Schedule error 不得进入 Account error 或触发 Account 设置 redirect；对应 recovery action 必须在 Account ready 时仍可见、可操作。错误动作必须与当前四态合同一致，普通异常不能留下无动作 spinner。
+Account 错误必须保留本地 Workspace、Task 和草稿。凭据库失败在账号操作结果里按错误码的原因说明，不新增动作：说明的主语是凭据存储和这台设备上的登录凭据，不提 MetaWork。锁定时，macOS 说明登录钥匙串已锁定、请在「钥匙串访问」中解锁后重试；拒绝访问时，macOS 先请用户在系统弹出的对话框中选择允许后重试，没有弹出且改过登录密码后还没有重启过这台 Mac 时请重启后重试，仍然失败再到「钥匙串访问」中检查「登录」钥匙串；Windows 请在「凭据管理器」的「Windows 凭据」中检查名称中带有 com.metask.metawork 的条目；其他原因保留原说明，加上可以重试、仍失败时经「反馈意见」提交带日志的报告。平台取自 Renderer 现有的平台判断，与更新说明相同，不另起判断；没有对应平台的说法时称“系统的凭据存储”。OAuth 尚未完成时提供取消；已认证后的 Account refresh 调度失败保持 `authenticated`，在 Account 设置错误区提供显式 `重试登录刷新`；Models目录失败仍由 Models区域重试。凭据失效直接进入 `signed_out`，由普通登录建立新 identity。Product/Schedule error 不得进入 Account error 或触发 Account 设置 redirect；对应 recovery action 必须在 Account ready 时仍可见、可操作。错误动作必须与当前四态合同一致，普通异常不能留下无动作 spinner。
 
 工具失败但 Agent 已恢复时不能把整个 Task 标记为失败。任务级失败才进入左栏 Failed 状态。
 
