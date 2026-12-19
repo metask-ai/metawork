@@ -122,8 +122,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-/** The command bar, wired to the feedback store as app/provider.tsx does. */
-const commandBar = {
+/** The feedback port, wired to the feedback store as app/provider.tsx does. */
+const feedbackPort = {
   begin(source, audience) {
     const token = feedbackWriter.begin(source, audience);
     return (status, securityEpoch) =>
@@ -206,7 +206,7 @@ function hostHarness(ctx) {
           t: (id, values) => translate("en-US", id, values),
         },
       },
-      createElement(HostProvider, { client, feedback: commandBar }, children),
+      createElement(HostProvider, { client, feedback: feedbackPort }, children),
     );
   const raise = (name, ...values) =>
     act(() => connections.at(-1).callbacks[name](...values));
@@ -287,7 +287,7 @@ function snapshotWith(patch = {}) {
  * starts.
  */
 function AppSettings({ snapshot, held = {} }) {
-  const account = useAccountCommands(feedbackWriter.update);
+  const account = useAccountCommands(feedbackWriter);
   const modelConfiguration = useModelConfiguration(feedbackWriter);
   held.models = modelConfiguration;
   const taskList = useTaskList({
@@ -862,6 +862,7 @@ test("the user-added models form belongs to its generation: a new one closes wha
   await waitFor(() => assert.equal(open(), false));
 });
 
+/** The result of a sign-out of the person's, as the account settles it. */
 function writeAccountFeedback(key, id, details = {}) {
   feedbackWriter.update((current) =>
     observeFeedback(
@@ -873,12 +874,16 @@ function writeAccountFeedback(key, id, details = {}) {
   );
 }
 
-test("the Account section shows the account's own feedback until dismissed, then focuses its heading", async (ctx) => {
+test("the Account section shows the result of an operation asked for here until dismissed, then focuses its heading", async (ctx) => {
   await renderSettings(ctx);
   await act(async () => {
-    writeAccountFeedback("account:result", "account.feedback.unknown", {
-      diagnostic: "account trace",
-    });
+    writeAccountFeedback(
+      "account:logout",
+      "account.feedback.credential_delete",
+      {
+        diagnostic: "account trace",
+      },
+    );
     feedbackWriter.update((current) =>
       observeFeedback(
         current,
@@ -894,7 +899,7 @@ test("the Account section shows the account's own feedback until dismissed, then
   });
   openSection("settings.account");
   const section = document.getElementById("settings-account");
-  const title = text("account.feedback.unknown");
+  const title = text("account.feedback.credential_delete");
   assert.equal(section.textContent.includes(title), true);
   assert.equal(
     section.textContent.includes(text("model_setup.catalog_failed")),
@@ -917,10 +922,13 @@ test("the Account section shows the account's own feedback until dismissed, then
   await waitFor(() => assert.equal(document.activeElement === heading, true));
 });
 
-test("the Account section shows no diagnostics when the account's feedback has none", async (ctx) => {
+test("the Account section shows no diagnostics when the account's results have none", async (ctx) => {
   await renderSettings(ctx);
   await act(async () => {
-    writeAccountFeedback("account:result", "account.feedback.unknown");
+    writeAccountFeedback(
+      "account:logout",
+      "account.feedback.credential_delete",
+    );
     feedbackWriter.update((current) =>
       observeFeedback(
         current,
@@ -937,7 +945,7 @@ test("the Account section shows no diagnostics when the account's feedback has n
   openSection("settings.account");
   const section = document.getElementById("settings-account");
   assert.equal(
-    section.textContent.includes(text("account.feedback.unknown")),
+    section.textContent.includes(text("account.feedback.credential_delete")),
     true,
   );
   assert.equal(
@@ -999,7 +1007,7 @@ test("the Account section's cancel waits for a cancellation in flight", async (c
   assert.equal(cancel().disabled, true);
 });
 
-test("an archived task shows the diagnostics of its own local feedback only", async (ctx) => {
+test("an archived task shows the diagnostics of its own feedback only", async (ctx) => {
   await renderSettings(ctx, {
     taskIndex: [archivedTask("t1", "Report"), archivedTask("t2", "Draft")],
   });
@@ -1012,17 +1020,13 @@ test("an archived task shows the diagnostics of its own local feedback only", as
         { diagnostic: "disk full" },
       ),
     );
-    feedbackWriter.update((current) =>
-      observeFeedback(
-        current,
-        "task:t2",
-        "result",
-        attentionStatus(
-          "permission.change.not_confirmed",
-          { scope: "task", taskId: "t2" },
-          { diagnostic: "not ours" },
-        ),
-      ),
+    // Another Task's result, with nothing to diagnose.
+    feedbackWriter.observeLocal(
+      "task:t2",
+      attentionStatus("permission.change.not_confirmed", {
+        scope: "task",
+        taskId: "t2",
+      }),
     );
   });
   openSection("settings.archived_tasks");

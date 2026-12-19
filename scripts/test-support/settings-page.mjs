@@ -90,6 +90,7 @@ export async function loadSettingsPage(vite) {
       account: createElement(AccountSettingsContent, {
         account: props.account,
         metaskStopTargets: props.metaskStopTargets,
+        accountNotice: props.accountNotice,
         accountFeedback: props.accountFeedback,
         accountDiagnostics: props.accountDiagnostics,
         disabled: props.disabled,

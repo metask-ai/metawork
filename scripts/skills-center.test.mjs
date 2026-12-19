@@ -16,9 +16,6 @@ const vite = await createServer({
 const { SkillsPage, filterSkills } = await vite.ssrLoadModule(
   "/src/features/skills/SkillsPage.tsx",
 );
-const { statusVisibleInCommandBar } = await vite.ssrLoadModule(
-  "/src/stores/feedback-state.ts",
-);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -372,23 +369,4 @@ test("Skills route uses canonical management and enablement commands", async () 
   );
   assert.match(page, /<Switch\.Root/);
   assert.match(page, /expectedSelectionRevision/);
-});
-
-test("Skills and Task issues stay in their business contexts", () => {
-  assert.equal(
-    statusVisibleInCommandBar({
-      id: "skills.catalog_refresh_failed",
-      tone: "attention",
-      audience: { scope: "skills" },
-    }),
-    false,
-  );
-  assert.equal(
-    statusVisibleInCommandBar({
-      id: "run.failed",
-      tone: "attention",
-      audience: { scope: "task", taskId: "9" },
-    }),
-    false,
-  );
 });

@@ -36,7 +36,8 @@ export function BalanceRechargePrompt({
    * hides under a cover leaves focus to what covers it.
    */
   returnFocus: RefObject<HTMLElement | null>;
-  onOpenRecharge: () => void;
+  /** Opens the recharge page for the Run the prompt asks about. */
+  onOpenRecharge: (runId: string) => void;
 }) {
   const { t } = useI18n();
   const cancel = useRef<HTMLButtonElement>(null);
@@ -79,8 +80,9 @@ export function BalanceRechargePrompt({
               disabled={busy}
               title={t("settings.account_recharge_browser_hint")}
               onClick={() => {
+                const runId = observed.asking;
                 answer();
-                onOpenRecharge();
+                if (runId !== null) onOpenRecharge(runId);
               }}
             >
               <Icon name="external-link" />

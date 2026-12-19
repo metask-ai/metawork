@@ -79,16 +79,8 @@ export const zhCN: Record<MessageId, string> = {
     "定时任务更新结果尚未确认，请先在定时任务页恢复后再重试。",
   "feedback.details": "技术详情",
   "feedback.dismiss": "关闭这条提示",
-  "feedback.open": "查看反馈（{count}）",
-  "feedback.account": "查看账号操作结果",
-  "account.feedback.title": "最近的账号操作结果",
-  "account.feedback.sending": "正在发送账号请求。",
-  "account.feedback.received": "账号请求已接收，结果尚待当前状态确认。",
-  "account.feedback.unknown":
-    "账号操作的结果尚未确认，请检查当前账号状态后再决定下一步。",
-  "account.feedback.rate_limited": "最近的账号请求受到频率限制，请稍后再试。",
-  "account.feedback.service_unavailable":
-    "最近的账号请求未能完成，当时 Metask 服务不可用。",
+  "account.feedback.rate_limited": "Metask 暂时限制了登录请求，请稍后再试。",
+  "account.feedback.service_unavailable": "Metask 服务暂时不可用，请稍后再试。",
   "account.feedback.credential_read":
     "未能读取这台设备上保存的登录凭据。可以重试；如果仍然失败，请通过「反馈意见」提交报告，报告会附带运行日志。",
   "account.feedback.credential_write":
@@ -563,7 +555,9 @@ export const zhCN: Record<MessageId, string> = {
   "connection.source.revision": "产品状态更新",
   "connection.source.host_signal_ack": "Host 确认",
   "connection.source.host_signal": "Host 信号",
-  "connection.refresh_failed": "同步失败",
+  "connection.notice.sync_failed":
+    "暂时无法同步，正在自动重试。已显示的内容可以继续阅读，恢复前无法操作。",
+  "connection.notice.reopen": "需要重新打开 MetaWork。",
   "account.label": "Metask 账号",
   "account.provider": "Metask",
   "account.signed_in": "已登录",
@@ -575,6 +569,8 @@ export const zhCN: Record<MessageId, string> = {
   "account.unconfirmed.body": "MetaWork 会自动重试，恢复后无需重新登录。",
   "account.sign_in_required.title": "登录 MetaWork",
   "account.sign_in_required.body": "使用 Metask 账号加载你可用的模型。",
+  "account.sign_in_incomplete": "登录没有完成。",
+  "account.sign_in_incomplete_because": "登录没有完成。{reason}",
   "account.authorizing.title": "正在完成 Metask 登录",
   "account.authorizing.body":
     "如果浏览器中的授权页面仍然打开，请完成授权；MetaWork 随后会自动继续。",
@@ -582,16 +578,16 @@ export const zhCN: Record<MessageId, string> = {
   "account.error.no_models":
     "这个 Metask 账号当前没有可用的对话模型。请重新同步目录，或在 Metask 中检查账号后重试。",
   "account.error.deadline": "Metask 未能及时响应，请检查网络。",
-  "account.error.browser": "MetaWork 无法打开登录页面，请重新打开。",
-  "account.error.authorization": "未能完成 Metask 登录，请重新登录。",
+  "account.error.bind": "无法在这台设备上接收登录结果，请重试。",
+  "account.error.browser": "无法打开登录页面，请重试。",
+  "account.error.authorization": "这次授权没有成功，请重新登录。",
   "account.error.refresh": "未能完成登录刷新，请重新登录。",
   "account.error.service": "Metask 暂时不可用，请检查网络或服务状态。",
   "account.error.metask_access": "Metask 已拒绝此登录凭据，请重新登录。",
   "account.error.credentials": "MetaWork 无法确认这台设备上的凭据更新结果。",
   "account.error.refresh_schedule":
     "无法安排自动登录刷新。请立即重试以恢复自动刷新。",
-  "account.error.local": "MetaWork 无法在这台设备上完成任务准备，请重试。",
-  "account.error.generic": "MetaWork 无法完成账号准备。",
+  "account.error.generic": "出现了意外问题，请重试。",
   "account.cancelled": "账号操作已取消。",
   "account.operation.loading_keys": "正在加载 API Key",
   "account.operation.selecting_key": "请选择 API Key",
@@ -614,8 +610,6 @@ export const zhCN: Record<MessageId, string> = {
     "有 {count} 个任务正在使用 Metask 模型，退出后会停止。",
   "account.logout_stops_tasks.other":
     "有 {count} 个任务正在使用 Metask 模型，退出后会停止。",
-  "account.command_rejected":
-    "该账号操作已不可用，MetaWork 已保留最新账号状态。",
   "account.command_failed":
     "MetaWork 无法完成该账号操作，请使用此处显示的恢复操作。",
   "account.recharge_open_failed": "无法打开 Metask 充值页面，请稍后重试。",
@@ -661,6 +655,8 @@ export const zhCN: Record<MessageId, string> = {
   "workspace.remove_close_failed": "上次关闭任务未完成，目录访问权限已保留。",
   "workspace.removing_short": "正在移除",
   "task.list": "任务",
+  "tasks.notification_task_missing":
+    "找不到通知里的任务，它可能已被删除或归档。",
   "task.expand_projects": "展开项目",
   "task.collapse_projects": "收起项目",
   "task.pinned": "置顶",
@@ -1693,7 +1689,6 @@ export const zhCN: Record<MessageId, string> = {
   "inspector.mcp_selected": "已选择工具",
   "inspector.mcp_none": "可用 · 未选择工具",
   "inspector.mcp_unavailable": "不可用",
-  "inspector.needs_attention": "需要你处理",
   "inspector.work_process": "工作过程",
   "inspector.tool.running": "处理中",
   "inspector.tool.completed": "已完成",
@@ -2363,8 +2358,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.compact_conversation": "压缩对话",
   "cause.resource_limit": "任务运行资源已达上限",
   "cause.permission_required": "缺少所需权限，本轮无法继续",
-  "account.options_updated":
-    "\u53ef\u7528\u9009\u9879\u5df2\u66f4\u65b0\uff0c\u8bf7\u91cd\u65b0\u9009\u62e9\u3002",
   "workspace.selection_unavailable":
     "该工作区已不可用，请刷新后选择其他工作区。",
   "mutation.transport_failed": "MetaWork 无法确认这次操作。",
@@ -2668,8 +2661,6 @@ export const zhCN: Record<MessageId, string> = {
     "绑定的是另一个 Metask 账号；切回该账号，或编辑换成当前账号的模型。",
   "scheduled.admission.model_unavailable":
     "所选模型已不可用，到时不会运行；请编辑换一个模型。",
-  "scheduled.notification_unavailable":
-    "通知中的任务当前不可用，请刷新并查看任务列表。",
   "notification.schedule.completed": "定时任务已完成",
   "notification.schedule.completed_unapproved":
     "定时任务已完成，有步骤未获批准",

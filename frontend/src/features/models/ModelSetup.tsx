@@ -2,11 +2,14 @@ import { useRef, type RefObject } from "react";
 import { Button } from "../../components/ui/button.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { accountReasonMessageId } from "../../i18n/account-error.ts";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
 import type {
   ModelSetupReason,
   ModelSetupAction,
   ModelSetupNotice as Notice,
+  SignInBanner,
 } from "../../stores/model-setup.ts";
 import type { ModelSetup } from "./hooks.ts";
 
@@ -91,7 +94,100 @@ export function ModelSetupNotice({
   );
 }
 
-/** The model setup's notices under the New task draft's input. */
+/**
+ * The sign-in notice under the input: the person is signing in, or the
+ * account is signed out and, when the Host says, why the last sign-in did
+ * not go through. It is not a live region: the account reads out a failed
+ * sign-in once (features/account/hooks.ts).
+ */
+function SignInNotice({
+  banner,
+  disabled,
+  onAction,
+  onChooseSetup,
+  onDismiss,
+}: {
+  banner: SignInBanner;
+  disabled: boolean;
+  onAction: (action: ModelSetupAction) => void;
+  onChooseSetup?: () => void;
+  onDismiss: (attemptId: string) => void;
+}) {
+  const { t } = useI18n();
+  if (banner.kind === "authorizing")
+    return (
+      <div className="composer-model-notice composer-sign-in-notice">
+        <Icon name="account" />
+        <span>{t("model_setup.authorizing")}</span>
+        {banner.cancel && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={disabled}
+            onClick={() => onAction("cancel")}
+          >
+            {t("model_setup.cancel_login")}
+          </Button>
+        )}
+      </div>
+    );
+  const { failure, dismissible } = banner;
+  const reason = failure?.code
+    ? accountReasonMessageId(failure.code, desktopPlatform())
+    : null;
+  return (
+    <div className="composer-model-notice composer-sign-in-notice">
+      <Icon name="account" />
+      <span>
+        {failure?.own && (
+          <strong className="composer-sign-in-title">
+            {t("account.sign_in_incomplete")}
+          </strong>
+        )}
+        {reason ? t(reason) : failure?.own ? null : t("model_setup.sign_in")}
+      </span>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        disabled={disabled}
+        onClick={() => onAction("login")}
+      >
+        {t("account.login")}
+      </Button>
+      {onChooseSetup && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={disabled}
+          onClick={onChooseSetup}
+        >
+          {t("model_setup.other_options")}
+        </Button>
+      )}
+      {dismissible && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="composer-sign-in-dismiss"
+          aria-label={t("feedback.dismiss")}
+          title={t("feedback.dismiss")}
+          onClick={() => onDismiss(dismissible)}
+        >
+          <Icon name="close" />
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The model setup's notices under the input: the sign-in notice in place
+ * of the sign-in and authorizing ones, then the others.
+ */
 export function ModelSetupNotices({
   setup,
   onAction,
@@ -99,9 +195,26 @@ export function ModelSetupNotices({
   setup: ModelSetup;
   onAction: (action: ModelSetupAction) => void;
 }) {
+  const banner = setup.signInBanner;
+  const signIn =
+    setup.notice?.reason === "sign_in" ||
+    setup.notice?.reason === "authorizing";
   return (
     <>
-      {setup.notice && (
+      {banner && (
+        <SignInNotice
+          banner={banner}
+          disabled={setup.noticeDisabled}
+          onAction={onAction}
+          onChooseSetup={
+            banner.kind === "signed_out" && setup.customProvidersAvailable
+              ? setup.openSetup
+              : undefined
+          }
+          onDismiss={setup.dismissSignInBanner}
+        />
+      )}
+      {setup.notice && !signIn && (
         <ModelSetupNotice
           notice={setup.notice}
           disabled={setup.noticeDisabled}

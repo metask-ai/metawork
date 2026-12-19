@@ -21,7 +21,7 @@ export type HostCommandKey =
 
 /**
  * The feedback store's types, registered by the app layer that wires the
- * command bar port (TanStack's `Register` pattern). services/react imports
+ * feedback port (TanStack's `Register` pattern). services/react imports
  * no store, so app/provider.tsx declares them:
  *
  *     declare module "../services/react/host-command.ts" {
@@ -40,7 +40,7 @@ export type HostFeedbackAudience = Registered<"audience">;
 export type HostFeedbackStatus = Registered<"status">;
 
 /**
- * The command bar, as the app layer hands it to HostProvider. `begin` shows
+ * The feedback port, as the app layer hands it to HostProvider. `begin` shows
  * an operation pending and returns how to show its result; the diagnostic
  * of that result shows only while the security epoch is still the one given.
  */
@@ -96,7 +96,7 @@ export type HostCommandCall<T> = {
   /** Enters the shared registry while in flight (plan §6). */
   key?: HostCommandKey;
   /**
-   * Command bar feedback: shown pending from the start, and settled with
+   * Its feedback: shown pending from the start, and settled with
    * what `settle` returns for a result. A stale outcome is not settled: the
    * generation change already reset the feedback. Busy and unavailable never
    * begin.
@@ -192,7 +192,7 @@ async function outcomeOf<T>(
  * began in (and, `fence: "securityEpoch"`, its security epoch), and an
  * older one's result never reaches the caller (`stale`); in-flight state is
  * counted by that fence, so a new generation starts with none; the
- * committed view is awaited in the same generation; command bar
+ * committed view is awaited in the same generation; its
  * feedback begins and settles in pairs. It does not retry and passes the
  * Host's rejection on as `failed`.
  *

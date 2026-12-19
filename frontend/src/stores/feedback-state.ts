@@ -16,7 +16,6 @@ export type ShellStatus = {
   values?: Record<string, string>;
   diagnostic?: string;
   sourceId?: MessageId;
-  local?: boolean;
 };
 
 export type FeedbackEntry = ShellStatus & {
@@ -92,7 +91,6 @@ function sameStatus(left: ShellStatus, right: ShellStatus): boolean {
     statusKey(left.audience) === statusKey(right.audience) &&
     left.diagnostic === right.diagnostic &&
     left.sourceId === right.sourceId &&
-    left.local === right.local &&
     JSON.stringify(left.values) === JSON.stringify(right.values)
   );
 }
@@ -112,6 +110,18 @@ function writeFeedback(
         ? { sequence, status: entry }
         : state.announcement,
   };
+}
+
+/**
+ * Reads `status` out once, as it comes into view, without changing what
+ * the entries hold.
+ */
+export function announceFeedback(
+  state: ShellStatusState,
+  status: ShellStatus,
+): ShellStatusState {
+  const sequence = state.sequence + 1;
+  return { ...state, sequence, announcement: { sequence, status } };
 }
 
 /** A source observation is not evidence of a new business occurrence. */
@@ -194,31 +204,6 @@ export function dismissFeedback(
   };
 }
 
-/** Task history and local business results never enter the global collection. */
-export function statusVisibleInCommandBar(status: ShellStatus): boolean {
-  return (
-    status.tone === "attention" &&
-    !status.local &&
-    ["connection", "account", "execution"].includes(status.audience.scope)
-  );
-}
-
-export function selectCommandBarFeedback(
-  state: ShellStatusState,
-): FeedbackEntry[] {
-  const scopes = ["connection", "execution", "account"];
-  return Object.values(state.entries)
-    .filter(
-      (entry): entry is FeedbackEntry =>
-        !!entry && !entry.dismissed && statusVisibleInCommandBar(entry),
-    )
-    .sort(
-      (left, right) =>
-        scopes.indexOf(left.audience.scope) -
-        scopes.indexOf(right.audience.scope),
-    );
-}
-
 /**
  * Where the person is looking, as the app layer tells the feedback store
  * on each render: a local result is announced only when it is in view.
@@ -228,6 +213,10 @@ export type FeedbackContext = {
   scope: string;
   route: ShellRoute;
   settingsOpen: boolean;
+  /** The Settings section shown while Settings is open. */
+  settingsSection: string | null;
+  /** The sign-in notice shows under the input. */
+  signInBanner: boolean;
 };
 
 export const initialFeedbackContext: FeedbackContext = {
@@ -235,6 +224,8 @@ export const initialFeedbackContext: FeedbackContext = {
   scope: "",
   route: "workbench",
   settingsOpen: false,
+  settingsSection: null,
+  signInBanner: false,
 };
 
 /** Whether a local result for `audience`, from `source`, is in view. */
@@ -243,6 +234,12 @@ export function localFeedbackApplicable(
   source: string,
   audience: StatusAudience,
 ): boolean {
+  // The account's results show in Account settings; the sign-in notice
+  // under the input speaks for the account too.
+  if (audience.scope === "account")
+    return context.settingsOpen
+      ? context.settingsSection === "account"
+      : context.route === "workbench" && context.signInBanner;
   if (context.settingsOpen || context.route !== "workbench") return false;
   if (audience.scope === "task") return audience.taskId === context.taskId;
   if (audience.scope === "workspace")

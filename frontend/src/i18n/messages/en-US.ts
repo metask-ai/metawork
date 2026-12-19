@@ -89,18 +89,10 @@ export const enUS = {
     "The schedule update could not be confirmed. Open Scheduled tasks to recover it before trying again.",
   "feedback.details": "Technical details",
   "feedback.dismiss": "Dismiss this notice",
-  "feedback.open": "View feedback ({count})",
-  "feedback.account": "View account operation result",
-  "account.feedback.title": "Latest account operation result",
-  "account.feedback.sending": "Sending account request…",
-  "account.feedback.received":
-    "Account request received. Its outcome is awaiting current state confirmation.",
-  "account.feedback.unknown":
-    "The account operation outcome is not confirmed. Check the current account state before deciding what to do next.",
   "account.feedback.rate_limited":
-    "The latest account request was rate limited. Try again later.",
+    "Metask is limiting sign-in requests right now. Try again later.",
   "account.feedback.service_unavailable":
-    "The latest account request could not finish because Metask was unavailable at the time.",
+    "Metask is unavailable right now. Try again later.",
   "account.feedback.credential_read":
     "Could not read the sign-in credentials saved on this device. Try again; if it keeps failing, send a report from Send feedback, which includes the logs.",
   "account.feedback.credential_write":
@@ -625,7 +617,9 @@ export const enUS = {
   "connection.source.revision": "Product state update",
   "connection.source.host_signal_ack": "Host acknowledgement",
   "connection.source.host_signal": "Host signal",
-  "connection.refresh_failed": "Sync failed",
+  "connection.notice.sync_failed":
+    "Can't sync right now. Retrying automatically. You can keep reading what's shown; actions are unavailable until sync recovers.",
+  "connection.notice.reopen": "Reopen MetaWork to continue.",
   "account.label": "Metask account",
   "account.provider": "Metask",
   "account.signed_in": "Signed in",
@@ -640,6 +634,8 @@ export const enUS = {
   "account.sign_in_required.title": "Sign in to MetaWork",
   "account.sign_in_required.body":
     "Use your Metask account to load the models available to you.",
+  "account.sign_in_incomplete": "Sign-in didn't finish.",
+  "account.sign_in_incomplete_because": "Sign-in didn't finish. {reason}",
   "account.authorizing.title": "Finishing Metask sign-in",
   "account.authorizing.body":
     "Complete authorization in your browser if it is still open. MetaWork will continue automatically.",
@@ -648,10 +644,11 @@ export const enUS = {
     "No conversation models are available for this Metask account. Refresh the catalog or check the account in Metask and retry.",
   "account.error.deadline":
     "Metask did not respond in time. Check your connection.",
-  "account.error.browser":
-    "MetaWork could not open the sign-in page. Try opening it again.",
+  "account.error.bind":
+    "Couldn't receive the sign-in result on this device. Try again.",
+  "account.error.browser": "Couldn't open the sign-in page. Try again.",
   "account.error.authorization":
-    "The Metask sign-in could not be completed. Start sign-in again.",
+    "This authorization didn't go through. Sign in again.",
   "account.error.refresh":
     "Sign-in refresh could not be completed. Sign in again.",
   "account.error.service":
@@ -662,9 +659,7 @@ export const enUS = {
     "MetaWork could not confirm the credential update on this device.",
   "account.error.refresh_schedule":
     "Automatic sign-in refresh could not be scheduled. Retry now to restore it.",
-  "account.error.local":
-    "MetaWork could not finish preparing this task on this device. Try again.",
-  "account.error.generic": "MetaWork could not finish preparing this account.",
+  "account.error.generic": "Something unexpected went wrong. Try again.",
   "account.cancelled": "The account action was cancelled.",
   "account.operation.loading_keys": "Loading API Keys",
   "account.operation.selecting_key": "Choose an API Key",
@@ -687,14 +682,12 @@ export const enUS = {
     "{count} task is using Metask models and will stop when you sign out.",
   "account.logout_stops_tasks.other":
     "{count} tasks are using Metask models and will stop when you sign out.",
-  "account.command_rejected":
-    "That account action is no longer available. MetaWork kept the latest account state.",
   "account.command_failed":
     "MetaWork could not complete that account action. Use the recovery action shown here.",
   "account.recharge_open_failed":
-    "MetaWork could not open the Metask recharge page. Try again shortly.",
+    "Couldn't open the Metask recharge page. Try again shortly.",
   "account.account_page_open_failed":
-    "MetaWork could not open the Metask account page. Try again shortly.",
+    "Couldn't open the Metask account page. Try again shortly.",
   "execution.command_rejected":
     "The model settings were not updated. Refresh and try again.",
   "execution.command_failed": "Model configuration result not yet confirmed",
@@ -742,6 +735,8 @@ export const enUS = {
     "Some tasks could not be closed. Folder access has been retained.",
   "workspace.removing_short": "Removing",
   "task.list": "Tasks",
+  "tasks.notification_task_missing":
+    "Couldn't find the task from that notification. It may have been deleted or archived.",
   "task.expand_projects": "Expand projects",
   "task.collapse_projects": "Collapse projects",
   "task.pinned": "Pinned",
@@ -1899,7 +1894,6 @@ export const enUS = {
   "inspector.mcp_selected": "Tools selected",
   "inspector.mcp_none": "Ready · no tools selected",
   "inspector.mcp_unavailable": "Unavailable",
-  "inspector.needs_attention": "Needs your attention",
   "inspector.work_process": "Work process",
   "inspector.tool.running": "In progress",
   "inspector.tool.completed": "Completed",
@@ -2662,8 +2656,6 @@ export const enUS = {
     "The run could not continue without the required permission",
   "workspace.selection_unavailable":
     "That workspace is no longer available. Refresh and choose another one.",
-  "account.options_updated":
-    "Available options were updated. Review them and choose again.",
   "mutation.transport_failed": "MetaWork could not confirm the change.",
   "mutation.reason.session_releasing":
     "Releasing an idle session. Please retry shortly.",
@@ -3017,8 +3009,6 @@ export const enUS = {
     "Bound to another Metask account. Switch back to it, or edit it to use a model from this account.",
   "scheduled.admission.model_unavailable":
     "The selected model is no longer available, so it will not run. Edit it to choose another model.",
-  "scheduled.notification_unavailable":
-    "The task from this notification is unavailable. Refresh and check your tasks.",
   "notification.schedule.completed": "Scheduled task completed",
   "notification.schedule.completed_unapproved":
     "Scheduled task finished; some steps were not approved",

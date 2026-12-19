@@ -20,7 +20,7 @@ export async function probeWindowChromeInput({ port, runProbe, evidenceDir }) {
       fixture.style.cssText = 'position:fixed;inset:0 0 auto;height:40px;z-index:2147483647;background:white';
       fixture.innerHTML = '<button data-native-window-drag-exclude id="chrome-button" style="position:absolute;left:380px;top:8px;width:40px;height:24px"><svg width="30" height="20"><rect width="30" height="20"/></svg></button>'
         + '<button data-native-window-drag-exclude disabled style="position:absolute;left:430px;top:8px;width:40px;height:24px">off</button>'
-        + '<div data-native-window-drag-exclude style="position:absolute;left:480px;top:8px;width:40px;height:24px"><div class="commandbar-inert-content" inert><button style="width:40px;height:24px">inert</button></div></div>'
+        + '<div data-native-window-drag-exclude style="position:absolute;left:480px;top:8px;width:40px;height:24px"><div class="titlebar-inert-content" inert><button style="width:40px;height:24px">inert</button></div></div>'
         + '<span data-native-window-drag-exclude tabindex="0" style="position:absolute;left:580px;top:8px;width:40px;height:24px">focus</span>'
         + '<span data-native-window-drag-exclude contenteditable="" style="position:absolute;left:630px;top:8px;width:40px;height:24px">edit</span>'
         + '<input data-native-window-drag-exclude style="position:absolute;left:680px;top:8px;width:40px;height:24px">';

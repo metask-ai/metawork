@@ -96,7 +96,7 @@ async function renderCommands(ctx, hook, { feedback } = {}) {
   return { view, raise, refreshes };
 }
 
-/** A command bar port that records what it was asked. */
+/** A feedback port that records what it was asked. */
 function recordingPort() {
   const calls = [];
   return {

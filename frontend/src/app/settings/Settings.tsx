@@ -33,6 +33,7 @@ import { SettingsPage } from "./SettingsPage.tsx";
 export function Settings({
   snapshot,
   focusTarget,
+  onSectionChange,
   onBack,
   legacyImport,
   automaticErrorReports,
@@ -44,6 +45,8 @@ export function Settings({
 }: {
   snapshot: AppSnapshot;
   focusTarget: SettingsFocusTarget;
+  /** The section shown, as it changes. */
+  onSectionChange?: (section: string) => void;
   onBack: () => void;
   /** Transition T4: the row offering to import old credentials, if any. */
   legacyImport: ReactNode;
@@ -70,6 +73,7 @@ export function Settings({
   return (
     <SettingsPage
       focusTarget={focusTarget}
+      onSectionChange={onSectionChange}
       onBack={onBack}
       general={
         <GeneralSettings

@@ -552,7 +552,7 @@ Windows x64 的统一反馈生命周期验收见绑定源码与 artifact 的机�
 
 ### E-WIN-FEEDBACK-REVIEW-20261102
 
-2026-11-02，Windows x64，Renderer runtime source `5f0010c2`。本轮四项评审反例均先在回归中失败，修复后通过：关闭刷新调度失败说明仍保留实时恢复入口；账号待确认不遮蔽新的错误或安全诊断；Skills 不接收 workspace 范围反馈且连接优先；未迁移来源超时在可信读取成功后退出命令栏，读取失败仅归连接。17 个相关 Renderer/Node suite 共 426 项通过；正式 `npm run check`、生产 Renderer/CSP、隔离 automation Debug 构建通过，Host、Bridge wire 与持久化未变。
+2026-11-02，Windows x64，Renderer runtime source `5f0010c2`。本轮四项评审反例均先在回归中失败，修复后通过：关闭刷新调度失败说明仍保留实时恢复入口；账号待确认不遮蔽新的错误或安全诊断；Skills 不接收 workspace 范围反馈且连接优先；未迁移来源超时在可信读取成功后退出标题栏，读取失败仅归连接。17 个相关 Renderer/Node suite 共 426 项通过；正式 `npm run check`、生产 Renderer/CSP、隔离 automation Debug 构建通过，Host、Bridge wire 与持久化未变。
 
 隔离 Windows WebView2 测试入口沿用[基础机制验收](#e-win-feedback-foundation-20261102)的生产模块与合成 BridgeClient 边界。除复核 1440/390 px 明暗主题、详情、焦点、连接恢复外，实际操作验证超时后新错误及同错误码的新诊断替换待确认；关闭说明后仍能点击账号操作区的恢复按钮，且只发送一次恢复命令。实机发现的窄窗按钮挤压已收口为统一账号操作位布局，四组视口/主题均确认按钮完整、位于面板内、无横向溢出且命中高度至少 44 px。没有自动重放；窗口错误、未处理 rejection 和捕获的 console error 均为空。
 

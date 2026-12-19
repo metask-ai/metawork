@@ -63,6 +63,7 @@ export function TaskComposer({
   approvalModeControl,
   modelSetup,
   modelNotice,
+  connectionNotice,
   modelMenuActions,
   skillReadFailure,
   reasoningEffort,
@@ -84,6 +85,8 @@ export function TaskComposer({
   /** The model setup's say on the model menu (models). */
   modelSetup: { unconfigured: boolean; title?: string };
   modelNotice: ReactNode;
+  /** The connection's notice, which stands in for the model's while shown. */
+  connectionNotice?: ReactNode;
   modelMenuActions?: ModelMenuActions;
   skillReadFailure: ReactNode;
   reasoningEffort: {
@@ -187,8 +190,10 @@ export function TaskComposer({
     statuses.entries[`workspace:selection:${composerDraftScope}`];
   const taskOperationFeedback = Object.values(statuses.entries).filter(
     (entry) =>
-      entry?.local &&
+      entry &&
       !entry.key.startsWith("task:project:") &&
+      // A recharge page a Run's card asked for answers on that card.
+      !entry.key.startsWith("account:recharge:run:") &&
       entry.audience.scope === "task" &&
       entry.audience.taskId === activeTask?.id,
   );
@@ -476,6 +481,7 @@ export function TaskComposer({
                     )
         }
         modelNotice={modelNotice}
+        connectionNotice={connectionNotice}
         actionDisabled={appMutationDisabled || workspaceChoosing}
         stopAction={
           taskOperationInFlight || submission.currentSubmissionPending

@@ -23,8 +23,10 @@ import type {
 const initialState: NavigationState = {
   place: { route: "workbench", settingsOpen: false, searchOpen: false },
   settingsFocus: "title",
+  notificationTaskMissing: null,
 };
 let state = initialState;
+let missingNotifications = 0;
 const listeners = new Set<() => void>();
 
 function publish(next: NavigationState) {
@@ -73,7 +75,7 @@ export const navigationWriter = {
   openSettings(focus: SettingsFocusTarget) {
     const place = placeWith({ settingsOpen: true });
     if (place === state.place && focus === state.settingsFocus) return;
-    publish({ place, settingsFocus: focus });
+    publish({ ...state, place, settingsFocus: focus });
   },
   /** Takes Settings away; it opens at its own place next time. */
   closeSettings() {
@@ -82,6 +84,16 @@ export const navigationWriter = {
   /** Shows or hides search over the page. */
   setSearchOpen(open: boolean) {
     move({ searchOpen: open });
+  },
+  /** A notification's Task cannot be found: the Task list says so. */
+  notificationTaskMissing() {
+    missingNotifications++;
+    publish({ ...state, notificationTaskMissing: missingNotifications });
+  },
+  /** The Task list says no more that a notification's Task was missing. */
+  clearNotificationTaskMissing() {
+    if (state.notificationTaskMissing === null) return;
+    publish({ ...state, notificationTaskMissing: null });
   },
   /**
    * The workbench with nothing over it, where the App starts: as the

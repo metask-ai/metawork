@@ -16,12 +16,13 @@ import {
 
 /**
  * The Settings page's Account section, under its heading: who is signed
- * in, what the account offers, the account's own feedback, the usage and
- * signing out.
+ * in, what the account offers, what it says of itself, the results of the
+ * operations asked for here, the usage and signing out.
  */
 export function AccountSettingsContent({
   account,
   metaskStopTargets,
+  accountNotice,
   accountFeedback,
   accountDiagnostics,
   disabled,
@@ -37,6 +38,9 @@ export function AccountSettingsContent({
 }: {
   account: AccountView;
   metaskStopTargets: number;
+  /** What the account says of itself as it is: why it is signed out. */
+  accountNotice?: ReactNode;
+  /** The results of the operations asked for here, by their controls. */
   accountFeedback?: ReactNode;
   accountDiagnostics?: ReactNode;
   disabled: boolean;
@@ -161,6 +165,7 @@ export function AccountSettingsContent({
         </div>
       </div>
 
+      {accountNotice}
       {accountFeedback}
       {accountDiagnostics}
 

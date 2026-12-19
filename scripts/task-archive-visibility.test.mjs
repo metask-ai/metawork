@@ -5,6 +5,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -80,6 +81,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+await holdSyncFailures(vite);
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
@@ -353,7 +355,7 @@ test("the collapsed sidebar exposes New task after Search and focuses the new dr
     window.innerWidth = initialWidth;
   });
   const { user, snapshot } = await renderApp(ctx);
-  const leading = within(document.querySelector(".commandbar-leading-actions"));
+  const leading = within(document.querySelector(".titlebar-leading-actions"));
   const sidebar = leading.getByRole("button", { name: "Toggle task sidebar" });
   const newTask = { name: "New task", exact: true };
 
@@ -667,10 +669,7 @@ for (const activation of [
     await app.settleRename();
     await waitFor(() => {
       assert.ok(screen.queryByRole("textbox", { name: "Task name" }) === null);
-      assert.equal(
-        document.querySelector(".commandbar-task").textContent,
-        title,
-      );
+      assert.equal(document.querySelector(".titlebar-task").textContent, title);
       assert.equal(taskRows("3").length, 2);
       for (const row of taskRows("3")) assert.equal(row.textContent, title);
     });
@@ -750,10 +749,10 @@ test("rename Dialog traps focus and leaves the task title as display text", asyn
   const app = await renderApp(ctx);
   await app.openRename();
   assert.equal(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     "Archive target",
   );
-  assert.equal(document.querySelector(".commandbar-context input"), null);
+  assert.equal(document.querySelector(".titlebar-context input"), null);
   assert.ok(
     screen.getByRole("dialog").closest("[data-native-window-drag-exclude]"),
   );
@@ -829,7 +828,7 @@ for (const committed of [true, false]) {
     if (committed) {
       await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
       assert.equal(
-        document.querySelector(".commandbar-task").textContent,
+        document.querySelector(".titlebar-task").textContent,
         "Uncertain rename",
       );
     } else {
@@ -847,8 +846,10 @@ for (const committed of [true, false]) {
     }
     assert.equal(app.renames.length, 1);
     assert.ok(
-      !document.querySelector(".commandbar-alert"),
-      "a legacy timeout stops occupying the command bar after trusted synchronization",
+      !document.querySelector(
+        ".window-titlebar :is(details, [role=alert], [role=status])",
+      ),
+      "a legacy timeout stops occupying the title bar after trusted synchronization",
     );
   });
 }
@@ -869,17 +870,19 @@ test("legacy timeout synchronization failure belongs only to connection feedback
   await waitFor(
     () =>
       assert.match(
-        document.querySelector(".commandbar-alert summary")?.textContent ?? "",
-        /Sync failed/,
+        document.querySelector(".connection-notice")?.textContent ?? "",
+        /Can.t sync right now/,
       ),
     { timeout: 7000 },
   );
   assert.equal(app.renames.length, 1);
-  fireEvent.click(document.querySelector(".commandbar-alert summary"));
-  assert.equal(
-    document.querySelectorAll(".commandbar-alert-content .feedback-notice")
-      .length,
-    1,
+  // The lost sync is the connection's to say, once, by the input; nothing
+  // about it reaches the title bar.
+  assert.equal(document.querySelectorAll(".connection-notice").length, 1);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
 });
 

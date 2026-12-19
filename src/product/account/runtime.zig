@@ -4994,6 +4994,40 @@ test "a sign-in whose token cannot be saved says why the store refused, and reco
     }
 }
 
+test "a renewal that fails in the background leaves the person's own attempt as it was" {
+    var transport: ConfirmTransport = .{ .refresh = .answered };
+    var runtime = transport.runtimeFor();
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 100 };
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+    var start = runtime.prepareStart(platform.ports());
+    defer start.deinit();
+    runtime.commit(&start);
+    const receipt = runtime.beginAttempt(.begin_login);
+    try loginAgain(&runtime);
+    try std.testing.expectEqual(contract.AccountState.authenticated, runtime.view().state);
+    const signed_in = runtime.view().attempt.?;
+    try std.testing.expectEqual(receipt, signed_in.id);
+    try std.testing.expectEqual(contract.AccountAttempt.Outcome.succeeded, signed_in.outcome.?);
+
+    // The token ends and its renewal cannot reach Metask: Account keeps the
+    // login and retries, and the failure is not the person's command.
+    transport.refresh = .unsent;
+    platform.now_unix_seconds = 100 + 3600;
+    try startDueRenewal(&runtime);
+    try finishTestRefresh(&runtime);
+    const view = runtime.view();
+    try std.testing.expectEqual(contract.AccountState.authenticated, view.state);
+    try std.testing.expectEqual(contract.ErrorCode.metask_service_unavailable, view.error_code);
+    const after = view.attempt.?;
+    try std.testing.expectEqual(receipt, after.id);
+    try std.testing.expectEqual(contract.AccountCommand.begin_login, after.action);
+    try std.testing.expectEqual(contract.AccountAttempt.Outcome.succeeded, after.outcome.?);
+    try std.testing.expectEqual(contract.ErrorCode.none, after.error_code);
+}
+
 test "a store that cannot be read says why, and is read again" {
     const Case = struct { refused: credential_store.StoreError, code: contract.ErrorCode };
     for ([_]Case{

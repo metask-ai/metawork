@@ -178,11 +178,9 @@ function hasViewport() {
 export function AppShell({
   taskTitle,
   contextVisible,
-  headerActions,
-  attentionNotice,
-  attentionContent,
-  attentionBusy = false,
-  attentionAnnouncement,
+  titlebarActions,
+  announcement,
+  revealTaskList,
   onSearch,
   onNewTask,
   newTaskDisabled,
@@ -203,11 +201,14 @@ export function AppShell({
 }: {
   taskTitle: string;
   contextVisible: boolean;
-  headerActions?: ReactNode;
-  attentionNotice: string | null;
-  attentionContent?: ReactNode;
-  attentionBusy?: boolean;
-  attentionAnnouncement?: { key: number; text: string } | null;
+  titlebarActions?: ReactNode;
+  /**
+   * What the window reads out, once per key: the live region at the root of
+   * the shell, outside the overlay's inert content, always mounted.
+   */
+  announcement?: { key: number; text: string } | null;
+  /** Each new number opens the Task list: the docked list, or the drawer. */
+  revealTaskList?: number | null;
   onSearch: (opener: HTMLButtonElement) => void;
   onNewTask?: () => void;
   newTaskDisabled: boolean;
@@ -319,29 +320,9 @@ export function AppShell({
     rightPanelDocked,
     overlayOpen: Boolean(overlay),
   });
-  const attentionDetails = useRef<HTMLDetailsElement>(null);
   const compositionTarget = useRef<EventTarget | null>(null);
-  const attentionHadFocus = useRef(false);
-  const attentionFocusedElement = useRef<HTMLElement | null>(null);
   const localSearchButton = useRef<HTMLButtonElement>(null);
   const searchButton = searchButtonRef ?? localSearchButton;
-
-  useLayoutEffect(() => {
-    const focusedControlWasRemoved =
-      attentionFocusedElement.current !== null &&
-      !attentionFocusedElement.current.isConnected &&
-      document.activeElement === document.body;
-    if (
-      (!attentionNotice && attentionHadFocus.current) ||
-      focusedControlWasRemoved
-    ) {
-      attentionHadFocus.current = false;
-      attentionFocusedElement.current = null;
-      if (attentionNotice)
-        attentionDetails.current?.querySelector("summary")?.focus();
-      else searchButton.current?.focus();
-    }
-  }, [attentionNotice, attentionContent]);
 
   useLayoutEffect(() => {
     onTaskStageExposureChange?.(taskStageExposed);
@@ -408,10 +389,27 @@ export function AppShell({
     setResizingRight(false);
   }, [effectiveRightPanelOpen, resizingRight, rightPanelDocked, rightShare]);
 
+  // Asked to show the Task list: the docked list on a wide window, the
+  // drawer on a narrow one, which a Task panel over it makes way for.
+  const revealRequest = useRef({
+    wideApp,
+    rightPanelOpen: effectiveRightPanelOpen,
+    onDismissRightPanel,
+  });
+  useLayoutEffect(() => {
+    revealRequest.current = {
+      wideApp,
+      rightPanelOpen: effectiveRightPanelOpen,
+      onDismissRightPanel,
+    };
+  });
   useEffect(() => {
-    if (overlay && attentionDetails.current)
-      attentionDetails.current.open = false;
-  }, [overlay]);
+    if (!revealTaskList) return;
+    const { wideApp, rightPanelOpen, onDismissRightPanel } =
+      revealRequest.current;
+    if (!wideApp && rightPanelOpen) onDismissRightPanel(false);
+    setLeftOpen(true);
+  }, [revealTaskList]);
 
   function toggleLeft() {
     if (!leftToggleAvailable) return;
@@ -480,21 +478,6 @@ export function AppShell({
         if (compositionTarget.current === event.target)
           compositionTarget.current = null;
       }}
-      onKeyDownCapture={(event) => {
-        if (
-          event.defaultPrevented ||
-          isInputMethodKey(
-            event.nativeEvent,
-            compositionTarget.current !== null,
-          )
-        )
-          return;
-        if (event.key === "Escape" && attentionDetails.current?.open) {
-          event.preventDefault();
-          attentionDetails.current.open = false;
-          attentionDetails.current.querySelector("summary")?.focus();
-        }
-      }}
       onKeyDown={(event) => {
         if (
           event.key !== "Escape" ||
@@ -532,14 +515,22 @@ export function AppShell({
         onDismissRightPanel();
       }}
     >
-      <WindowTitlebar ref={bindWindowTitlebar} className="app-commandbar">
+      <span
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        <span key={announcement?.key ?? 0}>{announcement?.text ?? ""}</span>
+      </span>
+      <WindowTitlebar ref={bindWindowTitlebar} className="window-titlebar">
         <div
-          className="commandbar-leading-actions"
+          className="titlebar-leading-actions"
           data-native-window-drag-exclude=""
         >
           {navigation && <BrandLogo label={t("app.name")} />}
           <div
-            className="commandbar-inert-content"
+            className="titlebar-inert-content"
             inert={overlay ? true : undefined}
           >
             {sidebarToggleAvailable && (
@@ -594,45 +585,30 @@ export function AppShell({
           </div>
         </div>
         <div
-          className="commandbar-context"
+          className="titlebar-context"
           data-visible={contextVisible && !titleInStage}
           data-native-window-drag-exclude={overlay ? "" : undefined}
         >
           <div
-            className="commandbar-inert-content"
+            className="titlebar-inert-content"
             inert={overlay ? true : undefined}
           >
             {contextVisible && !titleInStage && (
-              <span className="commandbar-task">{taskTitle}</span>
+              <span className="titlebar-task">{taskTitle}</span>
             )}
           </div>
         </div>
-        <div
-          className="commandbar-alert-slot"
-          data-native-window-drag-exclude=""
-        >
-          <span
-            className="sr-only"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-          >
-            <span key={attentionAnnouncement?.key ?? 0}>
-              {attentionAnnouncement === undefined
-                ? (attentionNotice ?? "")
-                : (attentionAnnouncement?.text ?? "")}
-            </span>
-          </span>
+        <div className="titlebar-actions" data-native-window-drag-exclude="">
           <div
-            className="commandbar-inert-content"
+            className="titlebar-inert-content"
             inert={overlay ? true : undefined}
           >
-            <div className="commandbar-context-actions">{headerActions}</div>
+            <div className="titlebar-context-actions">{titlebarActions}</div>
             {!showingConversations && (
               <button
                 type="button"
                 ref={rightPanelToggleRef}
-                className="icon-button commandbar-task-panel-toggle focus-ring"
+                className="icon-button titlebar-task-panel-toggle focus-ring"
                 aria-controls="task-panel"
                 aria-expanded={effectiveRightPanelOpen}
                 aria-label={t(
@@ -649,47 +625,6 @@ export function AppShell({
               >
                 <Icon name="sidebar-right" />
               </button>
-            )}
-
-            {attentionNotice && (
-              <details
-                ref={attentionDetails}
-                className="commandbar-alert"
-                data-recovering={attentionBusy}
-                onFocusCapture={(event) => {
-                  attentionHadFocus.current = true;
-                  attentionFocusedElement.current = event.target as HTMLElement;
-                }}
-                onBlurCapture={(event) => {
-                  if (
-                    !event.currentTarget.contains(
-                      event.relatedTarget as Node | null,
-                    )
-                  ) {
-                    attentionHadFocus.current = false;
-                    if (
-                      event.relatedTarget !== null ||
-                      attentionFocusedElement.current?.isConnected
-                    )
-                      attentionFocusedElement.current = null;
-                  }
-                }}
-              >
-                <summary aria-label={attentionNotice}>
-                  {attentionBusy ? (
-                    <i
-                      className="connection-recovery-mark"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Icon name="warning" />
-                  )}
-                  <span>{attentionNotice}</span>
-                </summary>
-                <div className="commandbar-alert-content">
-                  {attentionContent ?? <p>{attentionNotice}</p>}
-                </div>
-              </details>
             )}
           </div>
         </div>

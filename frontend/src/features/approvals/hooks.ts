@@ -40,7 +40,7 @@ type ApprovalModeResult = Awaited<
 >;
 
 /**
- * The command bar's operation feedback, as the approvals write it: a mode
+ * The operation feedback, as the approvals write it: a mode
  * change begins pending and settles with a rejection, and the change the
  * Host later reports replaces it as a local result. The feedback store's
  * writer, which only the app layer holds (R8), is handed in.
@@ -163,7 +163,7 @@ export function useApprovals(
   //   which the observation reads for the Task's own approval result;
   // - after the account's listener (features/account/hooks.ts), which the
   //   app layer subscribes first by calling useAccountCommands before this
-  //   hook: both write the command bar, and the later write's announcement
+  //   hook: both write the feedback store, and the later write's announcement
   //   is the one read, as in the hub's order (account feedback, then
   //   approval observation).
   // The answer's observation ran first in the hub, before it narrowed the

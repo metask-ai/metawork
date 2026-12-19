@@ -17,6 +17,7 @@ import { JSDOM } from "jsdom";
 import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 
 import { shouldDismissSidePanelForEscape } from "../frontend/src/app/side-panel-interaction.ts";
 import { sidePanelFocusReturnTarget } from "../frontend/src/features/task-panel/focus-return.ts";
@@ -71,6 +72,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+const syncTiming = await holdSyncFailures(vite);
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
@@ -8435,7 +8437,6 @@ test("Task Panel tabs use manual keyboard activation and one tab stop", async ()
             onToggleFileTree() {},
             tabs,
             activeTabId,
-            attention: null,
             onSelectTab: setActiveTabId,
             onCloseTab() {},
             onClose() {},
@@ -9202,7 +9203,6 @@ test("empty detail pane keeps the file tree control without unrelated header act
           onToggleFileTree() {},
           tabs: [],
           activeTabId: null,
-          attention: createElement("button", null, "Needs your attention"),
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -9224,7 +9224,6 @@ test("empty detail pane keeps the file tree control without unrelated header act
           onToggleFileTree() {},
           tabs: [],
           activeTabId: null,
-          attention: null,
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -9238,9 +9237,8 @@ test("empty detail pane keeps the file tree control without unrelated header act
   assert.ok(document.querySelector(".task-panel-header"));
   assert.ok(screen.getByRole("button", { name: "Hide file tree" }));
   assert.ok(screen.getByRole("complementary", { name: "Workspace files" }));
-  assert.equal(
-    screen.queryByRole("button", { name: "Needs your attention" }),
-    null,
+  assert.ok(
+    screen.queryByRole("button", { name: "Needs your attention" }) === null,
   );
   assert.equal(screen.queryByRole("button", { name: "Hide side panel" }), null);
   assert.ok(screen.getByRole("heading", { name: "Tool details" }));
@@ -9358,7 +9356,6 @@ test("file tree keyboard toggle preserves the active preview DOM and tab selecti
           activeTabId: tab.tabId,
           fileTreeOpen,
           onToggleFileTree: () => setFileTreeOpen((open) => !open),
-          attention: null,
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -9415,7 +9412,6 @@ test("file tree resizes by pointer and keyboard, clamps to its panel and restore
         activeTabId: null,
         fileTreeOpen,
         onToggleFileTree: () => setFileTreeOpen((open) => !open),
-        attention: null,
         children: createElement("p", null, "Preview"),
         onSelectTab() {},
         onCloseTab() {},
@@ -9657,7 +9653,7 @@ test("Projects collapse independently, preserve the active task and restore the 
   assert.ok(screen.getByRole("button", { name: "Add project", exact: true }));
   assert.ok(recentTaskButton(/First task/));
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
   assert.equal(
@@ -9699,7 +9695,7 @@ test("Recent conversations collapse without closing the task and retain the choi
   assert.equal(list.getAttribute("aria-hidden"), "true");
   assert.equal(collapse.getAttribute("aria-expanded"), "false");
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
   assert.equal(
@@ -9750,7 +9746,11 @@ test("App Workspace selection failure stays by its draft with source diagnostics
     "The workspace could not be opened. Choose it again.",
     { selector: ".composer-workspace-notice > p" },
   );
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   const disclosure = notice.parentElement.querySelector("details");
   assert.ok(disclosure);
   assert.equal(disclosure.open, false);
@@ -9803,7 +9803,11 @@ test("App compact errors stay local and their diagnostics survive dismissing the
       /Context compaction could not be started/,
     ),
   );
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   fireEvent.click(screen.getByRole("button", { name: "Dismiss this notice" }));
   await waitFor(() =>
     assert.ok(document.querySelector(".feedback-notice") === null),
@@ -10349,7 +10353,11 @@ test("App stop uncertainty survives successful reads and a new Run until its tar
   await selectRecentTask(/First task/);
   fireEvent.click(screen.getByRole("button", { name: "Stop task" }));
   await screen.findByText("Stop result not yet confirmed");
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   const source = f.snapshot.tasks[0];
   const stopped = structuredClone(source.runs[0]);
   source.runs = [{ ...structuredClone(stopped), id: "99" }];
@@ -10576,7 +10584,7 @@ test("App balance prompt opens the account checkout once and leaves the original
   await waitFor(() => assert.ok(document.activeElement === composer));
   assert.equal(composer.value, "Keep my unsent draft");
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
   assert.ok(screen.getByRole("button", { name: "Recharge" }));
@@ -10617,9 +10625,31 @@ test("App balance prompt never replays a historical failure and respects an in-f
   await publishAppFixture(fixture);
   assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   assert.ok(screen.getByRole("button", { name: "Recharge" }));
-  assert.match(
-    document.querySelector(".commandbar-alert").textContent,
-    /View account operation result/,
+  // The page that did not open is the first task's card's to say, not this
+  // one's nor the title bar's.
+  const result = () => document.querySelector(".run-terminal-action-result");
+  assert.ok(result() === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
+  await selectRecentTask(/First task/);
+  await waitFor(() =>
+    assert.equal(
+      result()?.textContent,
+      translate("en-US", "account.recharge_open_failed"),
+    ),
+  );
+  assert.ok(
+    result()
+      .closest(".run-terminal-actions")
+      .querySelector(".ai-activity-external"),
+  );
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
   assert.equal(requests.mock.callCount(), 1);
 });
@@ -11206,7 +11236,7 @@ test("panel exits retain live inert content until motion ends and a reversal pre
     }),
   );
   const shell = document.querySelector("#task-panel");
-  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const toggle = document.querySelector(".titlebar-task-panel-toggle");
   const body = screen.getByText("Animated preview");
   let complete;
   shell.getAnimations = () => [
@@ -11248,7 +11278,7 @@ test("clicking blank conversation space hides the panel without consuming edits,
   const { previews } = await renderAppFixture(ctx);
   await selectRecentTask(/First task/);
   const user = userEvent.setup({ document });
-  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const toggle = document.querySelector(".titlebar-task-panel-toggle");
   fireEvent.click(filePreviewOpener("a.txt"));
   await act(async () =>
     previews[0].resolve({
@@ -11358,7 +11388,7 @@ for (const width of [1000, 1440]) {
     await publishAppFixture(fixture);
     await selectRecentTask(/First task/);
     const user = userEvent.setup({ document });
-    const toggle = document.querySelector(".commandbar-task-panel-toggle");
+    const toggle = document.querySelector(".titlebar-task-panel-toggle");
     if (toggle.getAttribute("aria-expanded") !== "true")
       fireEvent.click(toggle);
     for (const selector of [
@@ -11896,7 +11926,7 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
   );
   assert.ok(recentTaskButton(/First task/));
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
 });
@@ -11966,7 +11996,7 @@ test("App returns from Messages to the selected task and restores its panels on 
   assert.equal(within(sidebar).queryByRole("button"), null);
   screen.getByRole("heading", { name: "Connecting to MetaTeam…" });
   assert.equal(screen.queryByRole("textbox", { name: /^Reply to / }), null);
-  assert.equal(document.querySelector(".commandbar-task"), null);
+  assert.equal(document.querySelector(".titlebar-task"), null);
   assert.equal(
     screen.queryByRole("navigation", { name: "Workbench tools" }),
     null,
@@ -11980,7 +12010,7 @@ test("App returns from Messages to the selected task and restores its panels on 
   );
   assert.equal(workbench.getAttribute("aria-current"), "page");
   assert.match(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     /First task/,
   );
   assert.equal(
@@ -11997,7 +12027,7 @@ test("App returns from Messages to the selected task and restores its panels on 
   );
 });
 
-test("App attention only locates the original approval in docked and overlay layouts", async (ctx) => {
+test("App shows a waiting approval only in the conversation, in docked and overlay layouts", async (ctx) => {
   for (const width of [1440, 390]) {
     const { snapshot, previews, publish } = await renderAppFixture(ctx, width);
     // A small-window sidebar is explicitly opened only to select the Task.
@@ -12036,9 +12066,8 @@ test("App attention only locates the original approval in docked and overlay lay
     await act(async () => publish());
     assert.equal(screen.queryByText(/Automatic review/i), null);
     assert.equal(screen.queryByText("Your confirmation"), null);
-    assert.equal(
-      screen.queryByRole("button", { name: "Needs your attention" }),
-      null,
+    assert.ok(
+      screen.queryByRole("button", { name: "Needs your attention" }) === null,
     );
     assert.equal(document.querySelector("#ui-request-request-1"), null);
     assert.equal(screen.queryByRole("button", { name: "Deny" }), null);
@@ -12048,8 +12077,9 @@ test("App attention only locates the original approval in docked and overlay lay
     snapshot.tasks[0].permissionReviewState = "needs_user";
     snapshot.revision = String(BigInt(snapshot.revision) + 1n);
     await act(async () => publish());
-    await screen.findByRole("button", { name: "Needs your attention" });
-    assert.ok(document.querySelector("#ui-request-request-1"));
+    await waitFor(() =>
+      assert.ok(document.querySelector("#ui-request-request-1")),
+    );
     assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
     assert.equal(
       screen.getByRole("button", { name: "Allow once" }).disabled,
@@ -12063,53 +12093,27 @@ test("App attention only locates the original approval in docked and overlay lay
       document.querySelector(".app-window").dataset.rightPanelDocked,
       String(width === 1440),
     );
-    // JSDOM has no layout. Bind only the computed layout branch; browser acceptance
-    // separately checks that the real stylesheet actually chooses fixed overlay.
-    const style = window.getComputedStyle.bind(window);
-    const styleMock = ctx.mock.method(
-      window,
-      "getComputedStyle",
-      (element, ...args) =>
-        element === panel
-          ? { position: width === 1440 ? "relative" : "fixed" }
-          : style(element, ...args),
-    );
-    const locator = within(panel).getByRole("button", {
-      name: "Needs your attention",
-    });
-    assert.equal(
-      within(panel).queryByRole("button", { name: "Allow once" }),
-      null,
-    );
-    fireEvent.click(locator);
-    await act(
-      async () =>
-        new Promise((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(resolve)),
-        ),
-    );
-    const pending = document.querySelector("#ui-request-request-1");
-    assert.ok(document.activeElement === pending);
-    assert.equal(
-      document.querySelector("#task-panel").getAttribute("aria-hidden"),
-      String(width !== 1440),
-    );
-    if (width === 1440)
-      fireEvent.click(
-        screen.getByRole("button", {
-          name: "Hide side panel",
-        }),
-      );
     await act(async () =>
       previews[0].resolve({
         state: "ready",
-        content: "late approval read",
+        content: "approval read",
         redacted: false,
         truncated: false,
       }),
     );
-    assert.ok(screen.queryByText("late approval read") === null);
-    styleMock.mock.restore();
+    await within(panel).findByText("approval read");
+    // The panel neither answers the request nor points at it: the
+    // conversation holds the one request, and the Task list row says it
+    // waits.
+    assert.equal(
+      within(panel).queryByRole("button", { name: "Allow once" }),
+      null,
+    );
+    assert.ok(document.querySelector(".task-attention-locator") === null);
+    assert.ok(
+      screen.queryByRole("button", { name: "Needs your attention" }) === null,
+    );
+    assert.equal(document.querySelectorAll("#ui-request-request-1").length, 1);
     cleanup();
     ctx.mock.restoreAll();
   }
@@ -13180,7 +13184,7 @@ test("automatic review hands a sensitive location or an unverifiable target to t
   }
 });
 
-test("App exposes one compact sync recovery, retains draft and never marks a pending recovery ready", async (ctx) => {
+test("App shows a lost sync by the input with one retry, keeps the draft and never marks a pending recovery ready", async (ctx) => {
   const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(
     ctx,
     390,
@@ -13194,15 +13198,24 @@ test("App exposes one compact sync recovery, retains draft and never marks a pen
   setSnapshotFailure(true);
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
     timeout: 3500,
   });
-  const notice = document.querySelector(".commandbar-alert");
+  const notice = () => document.querySelector(".connection-notice");
+  // One notice, by the input, and nothing in the title bar.
+  assert.ok(notice().closest(".composer-bar"));
+  assert.equal(document.querySelectorAll(".connection-notice").length, 1);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   assert.equal(document.querySelector(".task-sync-failure"), null);
-  assert.equal(document.querySelectorAll(".commandbar-alert").length, 1);
+  assert.match(notice().textContent, /Retrying automatically/);
   assert.equal(draft.value, "Keep this local draft");
-  fireEvent.click(notice.querySelector("summary"));
-  const retry = screen.getByRole("button", { name: "Retry syncing" });
+  const retry = within(notice()).getByRole("button", {
+    name: "Retry syncing",
+  });
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let release;
   ctx.mock.method(
@@ -13217,29 +13230,51 @@ test("App exposes one compact sync recovery, retains draft and never marks a pen
   fireEvent.click(retry);
   await waitFor(() =>
     assert.equal(
-      document.querySelector(".commandbar-alert").dataset.recovering,
+      notice().querySelector("button").getAttribute("aria-busy"),
       "true",
     ),
   );
-  assert.equal(
-    document
-      .querySelector(".commandbar-alert")
-      .textContent.includes("Restoring sync"),
-    true,
-  );
+  assert.match(notice().textContent, /Restoring sync/);
+  // Busy, the retry keeps the focus and takes no second press.
+  const busy = notice().querySelector("button");
+  assert.equal(busy.getAttribute("aria-disabled"), "true");
+  assert.ok(document.activeElement === busy);
   assert.equal(draft.value, "Keep this local draft");
   const newTask = document.querySelector(".sidebar-new-task");
   assert.equal(newTask.disabled, true);
   await act(async () => release(structuredClone(snapshot)));
   await waitFor(() =>
-    assert.equal(document.querySelector(".commandbar-alert"), null),
+    assert.ok(document.querySelector(".connection-notice") === null),
   );
   assert.equal(newTask.disabled, false);
   assert.equal(draft.value, "Keep this local draft");
-  assert.equal(
-    document.activeElement,
-    screen.getByRole("button", { name: "Search" }),
+  // The focus that was on the retry goes back to the input.
+  await waitFor(() => assert.ok(document.activeElement === draft));
+});
+
+test("a lost sync stays quiet while it retries, then its notice is read out once it lasts", async (ctx) => {
+  syncTiming.connectionNoticeTiming.delayMs = 3000;
+  ctx.after(() => {
+    syncTiming.connectionNoticeTiming.delayMs = 0;
+  });
+  const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  setSnapshotFailure(true);
+  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+  await act(async () => publish());
+  // The bounded reads end after about 1.9 s; the notice waits 3 s more.
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 2600)));
+  assert.ok(document.querySelector(".connection-notice") === null);
+  assert.ok(
+    document.querySelector(
+      ".window-titlebar :is(details, [role=alert], [role=status])",
+    ) === null,
   );
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
+    timeout: 8000,
+  });
+  const live = document.querySelector(".app-window > [role=status]");
+  await waitFor(() => assert.match(live.textContent, /Can.t sync right now/));
 });
 
 test("a committed Skill mutation is not reported as failed when the follow-up refresh fails", async (ctx) => {
@@ -13323,7 +13358,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
   setSnapshotFailure(true);
   fireEvent.click(await screen.findByRole("button", { name: "Uninstall" }));
   // The connection owner reports the sync failure once the bounded reads end.
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
     timeout: 3500,
   });
   await act(async () => {});
@@ -13332,30 +13367,6 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
     document.body.textContent,
     /The Skill change could not be completed/,
   );
-});
-
-test("connection details close with Escape and return focus to their summary", async (ctx) => {
-  const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(ctx);
-  const sidebarToggle = screen.getByRole("button", {
-    name: "Toggle task sidebar",
-  });
-  if (sidebarToggle.getAttribute("aria-expanded") === "false")
-    fireEvent.click(sidebarToggle);
-  await findRecentTaskButton(/First task/);
-  setSnapshotFailure(true);
-  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
-  await act(async () => publish());
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
-    timeout: 3500,
-  });
-  const details = document.querySelector(".commandbar-alert"),
-    summary = details.querySelector("summary");
-  fireEvent.click(summary);
-  const retry = screen.getByRole("button", { name: "Retry syncing" });
-  retry.focus();
-  fireEvent.keyDown(retry, { key: "Escape" });
-  assert.equal(details.open, false);
-  assert.equal(document.activeElement, summary);
 });
 
 test("bootstrap retry retains the root failure screen until fresh data and ping confirm readiness", async (ctx) => {
@@ -13430,7 +13441,7 @@ for (const outcome of ["committed", "timeout"]) {
     f.snapshot.revision = String(BigInt(f.snapshot.revision) + 1n);
     await act(async () => f.publish());
     await waitFor(
-      () => assert.ok(document.querySelector(".commandbar-alert")),
+      () => assert.ok(document.querySelector(".connection-notice")),
       { timeout: 3500 },
     );
     assert.equal(reads, 5);
@@ -13442,14 +13453,13 @@ for (const outcome of ["committed", "timeout"]) {
           ),
     );
     assert.equal(reads, 5);
-    assert.ok(document.querySelector(".commandbar-alert"));
+    assert.ok(document.querySelector(".connection-notice"));
     ctx.mock.method(BridgeClient.prototype, "fetchSnapshot", async (scope) =>
       productStateFixture(f.snapshot, scope),
     );
-    fireEvent.click(document.querySelector(".commandbar-alert > summary"));
     fireEvent.click(screen.getByRole("button", { name: "Retry syncing" }));
     await waitFor(() =>
-      assert.ok(document.querySelector(".commandbar-alert") === null),
+      assert.ok(document.querySelector(".connection-notice") === null),
     );
     const notice = screen.getByText(
       outcome === "committed"

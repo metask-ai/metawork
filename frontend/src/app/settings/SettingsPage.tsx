@@ -27,6 +27,7 @@ export type SettingsSection =
 export function SettingsPage({
   focusTarget,
   initialSection = "general",
+  onSectionChange,
   onBack,
   general,
   account,
@@ -38,6 +39,8 @@ export function SettingsPage({
 }: {
   focusTarget: SettingsFocusTarget;
   initialSection?: SettingsSection;
+  /** The section shown, as it changes: what the person sees of the page. */
+  onSectionChange?: (section: SettingsSection) => void;
   onBack: () => void;
   /** What the General section shows under its heading. */
   general: ReactNode;
@@ -107,6 +110,9 @@ export function SettingsPage({
   useEffect(() => {
     content.current?.scrollTo?.({ top: 0, behavior: "auto" });
   }, [activeSection]);
+  useEffect(() => {
+    onSectionChange?.(activeSection);
+  }, [activeSection, onSectionChange]);
   return (
     <div
       className="settings-page"

@@ -1758,7 +1758,6 @@ const panel = (props = {}, children = null) =>
       tabs: panelTabs,
       activeTabId: "preview",
       fileOf: panelFile,
-      attention: null,
       onSelectTab() {},
       onCloseTab() {},
       onClose() {},
