@@ -768,10 +768,9 @@ test("a request that needs the person is shown where it waits, with nothing else
   await act(async () =>
     fireEvent.click(document.querySelector(".commandbar-task-panel-toggle")),
   );
-  assert.equal(document.querySelector(".task-attention-locator"), null);
-  assert.equal(
-    screen.queryByRole("button", { name: "Needs your attention" }),
-    null,
+  assert.ok(document.querySelector(".task-attention-locator") === null);
+  assert.ok(
+    screen.queryByRole("button", { name: "Needs your attention" }) === null,
   );
 });
 

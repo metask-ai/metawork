@@ -8621,9 +8621,8 @@ test("empty detail pane keeps the file tree control without unrelated header act
   assert.ok(document.querySelector(".task-panel-header"));
   assert.ok(screen.getByRole("button", { name: "Hide file tree" }));
   assert.ok(screen.getByRole("complementary", { name: "Workspace files" }));
-  assert.equal(
-    screen.queryByRole("button", { name: "Needs your attention" }),
-    null,
+  assert.ok(
+    screen.queryByRole("button", { name: "Needs your attention" }) === null,
   );
   assert.equal(screen.queryByRole("button", { name: "Hide side panel" }), null);
   assert.ok(screen.getByRole("heading", { name: "Tool details" }));
@@ -11415,9 +11414,8 @@ test("App shows a waiting approval only in the conversation, in docked and overl
     await act(async () => publish());
     assert.equal(screen.queryByText(/Automatic review/i), null);
     assert.equal(screen.queryByText("Your confirmation"), null);
-    assert.equal(
-      screen.queryByRole("button", { name: "Needs your attention" }),
-      null,
+    assert.ok(
+      screen.queryByRole("button", { name: "Needs your attention" }) === null,
     );
     assert.equal(document.querySelector("#ui-request-request-1"), null);
     assert.equal(screen.queryByRole("button", { name: "Deny" }), null);
@@ -11459,10 +11457,9 @@ test("App shows a waiting approval only in the conversation, in docked and overl
       within(panel).queryByRole("button", { name: "Allow once" }),
       null,
     );
-    assert.equal(document.querySelector(".task-attention-locator"), null);
-    assert.equal(
-      screen.queryByRole("button", { name: "Needs your attention" }),
-      null,
+    assert.ok(document.querySelector(".task-attention-locator") === null);
+    assert.ok(
+      screen.queryByRole("button", { name: "Needs your attention" }) === null,
     );
     assert.equal(document.querySelectorAll("#ui-request-request-1").length, 1);
     cleanup();
