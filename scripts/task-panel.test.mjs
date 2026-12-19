@@ -8153,7 +8153,19 @@ test("clicking the conversation viewport and pressing Enter confirms allow_once 
   // Pointer focus suppresses the viewport focus ring, while keyboard focus keeps it.
   viewport.focus();
   assert.equal(viewport.dataset.pointerFocus, undefined);
+  // Clicking an already keyboard-focused viewport clears the keyboard ring.
+  fireEvent.pointerDown(viewport);
+  assert.equal(viewport.dataset.pointerFocus, "true");
   viewport.blur();
+  assert.equal(viewport.dataset.pointerFocus, undefined);
+
+  // A pointerDown that does not focus the viewport must not poison a later keyboard focus.
+  fireEvent.pointerDown(viewport);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  viewport.focus();
+  assert.equal(viewport.dataset.pointerFocus, undefined);
+  viewport.blur();
+
   fireEvent.pointerDown(viewport);
   viewport.focus();
   assert.equal(viewport.dataset.pointerFocus, "true");
@@ -8164,12 +8176,25 @@ test("clicking the conversation viewport and pressing Enter confirms allow_once 
     { kind: "permission", permission: "allow_once" },
   ]);
 
+  // Clicking a non-interactive part of the approval card and pressing Enter also confirms allow_once.
+  const card = document.getElementById(`ui-request-${pending.requestId}`);
+  assert.ok(card);
+  card.focus();
+  fireEvent.keyDown(card, { key: "Enter" });
+  assert.deepEqual(responses, [
+    { kind: "permission", permission: "allow_once" },
+    { kind: "permission", permission: "allow_once" },
+  ]);
+
   // Modifiers, repeat, and IME events do not trigger approval.
   fireEvent.keyDown(viewport, { key: "Enter", shiftKey: true });
+  fireEvent.keyDown(viewport, { key: "Enter", altKey: true });
+  fireEvent.keyDown(viewport, { key: "Enter", ctrlKey: true });
   fireEvent.keyDown(viewport, { key: "Enter", metaKey: true });
   fireEvent.keyDown(viewport, { key: "Enter", repeat: true });
+  fireEvent.keyDown(viewport, { key: "Enter", isComposing: true });
   fireEvent.keyDown(viewport, { key: "Enter", keyCode: 229 });
-  assert.equal(responses.length, 1);
+  assert.equal(responses.length, 2);
 
   // Interactive controls keep their own Enter behavior.
   const user = userEvent.setup({ document: dom.window.document });
@@ -8181,16 +8206,16 @@ test("clicking the conversation viewport and pressing Enter confirms allow_once 
     permission: "deny_once",
   });
 
-  // In-flight responses, hidden reviewing cards, and requests without allow_once do not submit.
+  // In-flight responses, hidden reviewing cards, unmounted cards, and requests without allow_once do not submit.
   view.rerender(renderView({ revision: "2", responsePhase: "sending" }));
   fireEvent.keyDown(viewport, { key: "Enter" });
-  assert.equal(responses.length, 2);
+  assert.equal(responses.length, 3);
 
   view.rerender(
     renderView({ revision: "3", permissionReviewState: "reviewing" }),
   );
   fireEvent.keyDown(viewport, { key: "Enter" });
-  assert.equal(responses.length, 2);
+  assert.equal(responses.length, 3);
 
   view.rerender(
     renderView({
@@ -8199,7 +8224,28 @@ test("clicking the conversation viewport and pressing Enter confirms allow_once 
     }),
   );
   fireEvent.keyDown(viewport, { key: "Enter" });
-  assert.equal(responses.length, 2);
+  assert.equal(responses.length, 3);
+
+  view.rerender(
+    taskContentElement(
+      task({
+        currentRunId: waiting.id,
+        currentRunPhase: "waiting_ui",
+        runs: [waiting],
+        pendingUi: pending,
+        approvalMode: "manual",
+        permissionReviewState: "idle",
+      }),
+      "5",
+      {
+        renderPendingUi: () => null,
+        onRespond: (payload) => responses.push(payload),
+      },
+      "en-US",
+    ),
+  );
+  fireEvent.keyDown(viewport, { key: "Enter" });
+  assert.equal(responses.length, 3);
 
   // Blurring clears the pointer-focus marker so subsequent Tab focus stays visible.
   viewport.blur();

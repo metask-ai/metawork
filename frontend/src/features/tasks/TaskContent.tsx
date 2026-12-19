@@ -107,7 +107,7 @@ import {
   runInputCopyAction,
 } from "./response-copy.ts";
 const interactiveEnterSelector =
-  'button, a[href], summary, input, textarea, select, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="dialog"], [role="menu"], [role="alertdialog"]';
+  'button, a[href], summary, input, textarea, select, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="listbox"], [role="textbox"], [role="searchbox"], [role="treeitem"], [role="dialog"], [role="menu"], [role="alertdialog"]';
 
 type ReadingState = {
   scrollTop: number;
@@ -1642,10 +1642,9 @@ export function TaskContent({
           const cardBusy =
             mountedCard?.getAttribute("aria-busy") === "true" ||
             allowOnceButton?.disabled === true;
-          if (!cardBusy) {
+          if (mountedCard && allowOnceButton && !cardBusy) {
             event.preventDefault();
-            if (mountedCard && document.activeElement === mountedCard)
-              mountedCard.blur();
+            if (document.activeElement === mountedCard) mountedCard.blur();
             onRespond({ kind: "permission", permission: "allow_once" });
             return;
           }
