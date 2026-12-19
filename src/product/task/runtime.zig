@@ -3439,11 +3439,20 @@ pub const Runtime = struct {
         for (self.tasks) |entry| {
             const task = entry orelse continue;
             const terminal = announceableTerminal(task);
+            const previous = task.notification_marks;
+            const terminal_mark: u64 = mark: {
+                const value = terminal orelse break :mark 0;
+                // A completed Run the Task goes straight on from is not news
+                // yet: its mark waits, so it is announced once the Task stops
+                // for the user, unless a later Run ends first and is
+                // announced instead. First sight adopts it like any fact.
+                if (value.kind == null) if (previous) |marks| break :mark marks.terminal_run_id;
+                break :mark value.run_id;
+            };
             const observed: task_state.Task.NotificationMarks = .{
-                .terminal_run_id = if (terminal) |value| value.run_id else 0,
+                .terminal_run_id = terminal_mark,
                 .approval_request_id = announceableApprovalRequestId(task) orelse 0,
             };
-            const previous = task.notification_marks;
             // Marks follow the facts whether or not a banner is allowed, so
             // archiving a Task and restoring it cannot make an old Run new.
             task.notification_marks = observed;
@@ -3481,9 +3490,9 @@ pub const Runtime = struct {
 
     /// The latest terminal Run whose outcome is worth announcing, with the
     /// reason, so the caller never has to resolve the outcome a second time.
-    /// A completed Run the Task goes straight on from is marked without a
-    /// reason: it is not announced now, and never later either. The user
-    /// hears once, when the Task stops to wait for them.
+    /// A completed Run the Task goes straight on from has no reason yet: it
+    /// waits, and is announced when the Task stops for the user if no later
+    /// Run has ended by then. The user hears once, when the Task stops.
     fn announceableTerminal(
         task: *const task_state.Task,
     ) ?struct { run_id: u64, kind: ?RunNotificationKind } {
@@ -11192,7 +11201,7 @@ fn publishTerminalTestRun(run: *task_state.RunRecord, outcome: task_state.RunOut
     run.terminal_observed = true;
 }
 
-test "A completed Run the Task goes straight on from is not announced, then or later" {
+test "A completed Run the Task goes straight on from waits, and only the Run it stops after is announced" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
     var task_fixture = testModelIntentTask();
@@ -11213,13 +11222,14 @@ test "A completed Run the Task goes straight on from is not announced, then or l
     publishTerminalTestRun(&runs[0].?, .completed);
     runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
     try std.testing.expectEqual(@as(usize, 0), spy.count);
-    // The message starts Run 2; Run 1 stays unannounced.
+    // The message starts Run 2; Run 1 is still not news.
     try std.testing.expectEqual(Runtime.WithdrawOutcome.withdrawn, runtime.withdrawInput(1, "next", effects.release));
     runs[1] = reviewHistoryTestRun(2, "second");
     task.runtime.active_operation = .{ .run = 2 };
     runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
     try std.testing.expectEqual(@as(usize, 0), spy.count);
-    // Run 2 completes and the Task stops for the user: announced once.
+    // Run 2 completes and the Task stops for the user: Run 2 is announced
+    // once, and Run 1 never is.
     publishTerminalTestRun(&runs[1].?, .completed);
     task.runtime.active_operation = .none;
     runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
@@ -11234,6 +11244,35 @@ test "A completed Run the Task goes straight on from is not announced, then or l
     runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
     try std.testing.expectEqual(@as(usize, 1), spy.count);
     try std.testing.expectEqual(RunNotificationKind.failed, spy.take()[0].kind);
+}
+
+test "A completed Run whose queued message fails before it starts is announced once when the Task stops" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const task = runtime.find(1).?;
+    var runs = [_]?task_state.RunRecord{null};
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    var spy: RunNotificationSpy = .{};
+    const context: u8 = 0;
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    _ = try runtime.receiveInput(1, "next", .{ .text = "queued" }, projection.effects());
+    runs[0] = reviewHistoryTestRun(1, "first");
+    publishTerminalTestRun(&runs[0].?, .completed);
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(@as(usize, 0), spy.count);
+    // The queued message cannot start its Run: the Task stops for the user,
+    // and the Run that completed is the news.
+    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(@as(usize, 1), spy.count);
+    try std.testing.expectEqual(@as(u64, 1), spy.take()[0].run_id);
+    try std.testing.expectEqual(RunNotificationKind.completed, spy.take()[0].kind);
 }
 
 test "Run announcements adopt restored history silently and then follow new terminal Runs" {
