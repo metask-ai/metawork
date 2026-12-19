@@ -15,14 +15,18 @@ Object.assign(globalThis, {
   HTMLElement: dom.window.HTMLElement,
   Element: dom.window.Element,
   Node: dom.window.Node,
+  Image: dom.window.Image,
   MutationObserver: dom.window.MutationObserver,
 });
 Object.defineProperty(globalThis, "navigator", {
   configurable: true,
   value: dom.window.navigator,
 });
-let frames, nextFrame, now, pixels, reduced, fine;
+let frames, nextFrame, now, reduced, fine, decoding;
 let pokes;
+// The dent map is drawn once per page, so these are not reset between tests.
+let mapPixels = null;
+let mapDraws = 0;
 window.SVGElement.prototype.animate = function (keyframes, options) {
   const animation = {
     keyframes,
@@ -60,11 +64,13 @@ window.HTMLCanvasElement.prototype.getContext = () => ({
     data: new Uint8ClampedArray(width * height * 4),
   }),
   putImageData: (image) => {
-    pixels = image.data;
+    mapPixels = image.data;
+    mapDraws++;
   },
 });
 window.HTMLCanvasElement.prototype.toDataURL = () =>
   "data:image/png;base64,fixture";
+window.HTMLImageElement.prototype.decode = () => decoding;
 const { render, cleanup, act } = await import("./renderer-testing-library.mjs");
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -80,9 +86,9 @@ const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 test.beforeEach(() => {
   frames = new Map();
   nextFrame = now = 0;
-  pixels = null;
   reduced = false;
   fine = true;
+  decoding = Promise.resolve();
   pokes = [];
 });
 test.afterEach(() => cleanup());
@@ -100,7 +106,7 @@ function logo() {
     createElement(InteractiveBrandLogo),
   );
 }
-function mount() {
+async function mount() {
   const view = render(createElement(StrictMode, null, logo()));
   view.container.querySelector("button").getBoundingClientRect = () => ({
     left: 0,
@@ -108,7 +114,18 @@ function mount() {
     width: 56,
     height: 56,
   });
+  // Let the dent map's decode() settle.
+  await act(async () => {});
   return view;
+}
+function attribute(view, selector, name) {
+  return view.container.querySelector(selector).getAttribute(name);
+}
+function filtered(view) {
+  return view.container.querySelector("image").hasAttribute("filter");
+}
+function scale(view) {
+  return Number(attribute(view, "feDisplacementMap", "scale"));
 }
 function move(x, y) {
   const event = new window.MouseEvent("pointermove", {
@@ -136,87 +153,157 @@ function offset(view) {
   );
 }
 
-test("logo approaches before contact, dents only the touched patch, and stops once settled", () => {
-  const view = mount();
+test("logo approaches before contact, dents only the touched patch, and stops once settled", async () => {
+  const view = await mount();
   move(80, 28);
   step(60);
   assert.ok(offset(view) > 5, "magnet pulls toward a nearby pointer");
-  assert.equal(
-    Number(
-      view.container.querySelector("feDisplacementMap").getAttribute("scale"),
-    ),
-    0,
-  );
-  assert.equal(pixels, null, "no local dent before contact");
+  assert.equal(scale(view), 0);
+  assert.equal(filtered(view), false, "no filter before contact");
   move(48, 28);
   step(90);
-  assert.ok(
-    Number(
-      view.container.querySelector("feDisplacementMap").getAttribute("scale"),
-    ) > 9,
-  );
+  assert.ok(scale(view) > 9);
   assert.equal(
-    view.container.querySelector("feImage").getAttribute("href"),
-    "data:image/png;base64,fixture",
-    "contact replaces the neutral map with the dent",
+    attribute(view, "image", "filter"),
+    `url(#${attribute(view, "filter", "id")})`,
+    "contact attaches the dent filter",
   );
-  assert.equal(pixels[0], 128, "far corner remains neutral");
-  assert.ok(
-    pixels[((28 + 16) * 88 + 44 + 16) * 4] > 140,
-    "contact neighborhood deforms",
+  // Contact at (44, 28): the body follows 4 px toward a pointer 20 px right.
+  assert.equal(Number(attribute(view, "feImage", "x")), 44 - 40);
+  assert.equal(Number(attribute(view, "feImage", "y")), 28 - 40);
+  const push = attribute(view, "feColorMatrix", "values").split(" ");
+  assert.equal(Number(push[2]), 0.1882, "push toward the middle: 3 * 16 / 255");
+  assert.equal(Number(push[7]), 0);
+  const pixel = (col, row) =>
+    mapPixels.slice((row * 80 + col) * 4, (row * 80 + col) * 4 + 4);
+  assert.deepEqual(
+    [...pixel(0, 0)],
+    [128, 128, 0, 255],
+    "far corner remains neutral",
   );
+  assert.deepEqual(
+    [...pixel(40, 40)],
+    [128, 128, 255, 255],
+    "falloff peaks at the contact",
+  );
+  assert.ok(pixel(48, 40)[0] > 140, "contact neighborhood deforms");
+  assert.ok(pixel(40, 32)[1] < 116, "contact neighborhood deforms");
   assert.equal(frames.size, 0, "no perpetual animation after settling");
 });
 
-test("the displacement map has a source from the first frame and keeps one through reset", () => {
-  // WebKit draws nothing for a filter whose feImage has no source.
-  const source = /^data:image\/png;base64,./;
-  const first =
-    renderToStaticMarkup(logo()).match(
-      /<feImage\b[^>]*\shref="([^"]*)"/,
-    )?.[1] ?? "";
-  assert.match(first, source, "markup carries the map before any effect runs");
-  const view = mount();
-  const map = () =>
-    view.container.querySelector("feImage").getAttribute("href") ?? "";
-  assert.equal(map(), first, "mounted logo starts on the neutral map");
-  act(() => window.dispatchEvent(new window.Event("blur")));
-  assert.match(map(), source, "reset before contact keeps a map");
-  move(48, 28);
+test("the first frame has a neutral map, the dent map is set once, and the filter is on only while a dent shows", async () => {
+  // WebKit draws nothing for an element whose filter has an feImage without a
+  // source or still loading (#590), and reloads the image whenever href changes.
+  const first = renderToStaticMarkup(logo());
+  assert.doesNotMatch(
+    first,
+    /<image\b[^>]*\sfilter=/,
+    "first frame draws the logo unfiltered",
+  );
+  assert.match(
+    first,
+    /<feImage\b[^>]*\shref="data:image\/png;base64,[^"]+"/,
+    "the map has a source before any effect runs",
+  );
+  assert.match(
+    first,
+    /<feFlood\b[^>]*\sflood-color="rgb\(128, 128, 128\)"/,
+    "neutral wherever the moving map does not reach",
+  );
+  const view = await mount();
+  const map = () => attribute(view, "feImage", "href");
+  const source = map();
+  assert.equal(
+    source,
+    "data:image/png;base64,fixture",
+    "mount sets the dent map",
+  );
+  assert.equal(filtered(view), false);
+  const draws = mapDraws;
+  const places = new Set();
+  for (const [x, y] of [
+    [48, 28],
+    [36, 40],
+    [20, 18],
+    [10, 34],
+  ]) {
+    move(x, y);
+    step(12);
+    assert.equal(filtered(view), true, "a dent shows");
+    assert.equal(map(), source, "contact moves the map without reloading it");
+    places.add(
+      `${attribute(view, "feImage", "x")},${attribute(view, "feImage", "y")}`,
+    );
+  }
+  assert.equal(places.size, 4, "the map follows the contact point");
+  const button = view.container.querySelector("button");
+  const pointer = (target, type) => {
+    const event = new window.MouseEvent(type, { bubbles: true, button: 0 });
+    Object.defineProperty(event, "pointerId", { value: 3 });
+    act(() => target.dispatchEvent(event));
+  };
+  pointer(button, "pointerdown");
   step(90);
-  assert.equal(map(), "data:image/png;base64,fixture");
+  assert.equal(filtered(view), false, "pressing lets the dent go");
+  assert.equal(scale(view), 0);
+  pointer(window, "pointerup");
   move(250, 250);
   step(150);
   assert.equal(frames.size, 0, "settling resets the logo");
-  assert.match(map(), source, "reset after contact keeps a map");
+  assert.equal(filtered(view), false);
   act(() => window.dispatchEvent(new window.Event("blur")));
-  assert.match(map(), source, "a later reset keeps a map");
+  assert.equal(map(), source, "reset keeps the map");
+  assert.equal(mapDraws, draws, "contact never redraws the map");
 });
 
-test("leaving produces a small damped swing then restores the original logo and clears the frame", () => {
-  const view = mount();
+test("the dent waits until the map has decoded", async () => {
+  let decoded;
+  decoding = new Promise((resolve) => (decoded = resolve));
+  const view = await mount();
+  move(48, 28);
+  step(30);
+  assert.ok(offset(view) > 1, "the body still follows the pointer");
+  assert.equal(filtered(view), false, "no filter before the map decodes");
+  assert.equal(scale(view), 0);
+  await act(async () => decoded());
+  move(47, 28);
+  step(30);
+  assert.equal(filtered(view), true);
+  assert.ok(scale(view) > 5);
+});
+
+test("leaving produces a small damped swing then restores the original logo and clears the frame", async () => {
+  const view = await mount();
   move(48, 28);
   step(90);
   move(250, 250);
   const positions = [];
+  const dents = [];
   for (let i = 0; i < 150; i++) {
     step();
     positions.push(offset(view));
+    dents.push(filtered(view) ? scale(view) : null);
   }
   assert.ok(
     positions.some((x) => x < -0.1),
     "release overshoots gently",
   );
-  assert.equal(offset(view), 0);
-  assert.equal(
-    view.container.querySelector("feDisplacementMap").getAttribute("scale"),
-    "0",
+  assert.ok(
+    dents.some((dent) => dent !== null && dent < -0.1),
+    "the dent springs back past flat while the filter stays on",
   );
+  assert.equal(
+    dents.at(-1),
+    null,
+    "the filter comes off once the dent settles",
+  );
+  assert.equal(offset(view), 0);
+  assert.equal(attribute(view, "feDisplacementMap", "scale"), "0");
   assert.equal(frames.size, 0);
 });
 
-test("reduced motion, coarse pointers and unmount prevent decorative animation", () => {
-  const view = mount();
+test("reduced motion, coarse pointers and unmount prevent decorative animation", async () => {
+  const view = await mount();
   reduced = true;
   move(48, 28);
   assert.equal(frames.size, 0);
@@ -245,8 +332,8 @@ test("reduced motion, coarse pointers and unmount prevent decorative animation",
   assert.equal(frames.size, 0);
 });
 
-test("click pokes squash then bounce on an independent layer; repeated clicks replace and cleanup cancels", () => {
-  const view = mount();
+test("click pokes squash then bounce on an independent layer; repeated clicks replace and cleanup cancels", async () => {
+  const view = await mount();
   const button = view.container.querySelector("button");
   assert.ok(button.getAttribute("aria-label"));
   move(48, 28);
@@ -284,8 +371,8 @@ test("click pokes squash then bounce on an independent layer; repeated clicks re
   assert.equal(pokes[2].cancelled, true);
 });
 
-test("pointer down holds a squash until release, releasing outside rebounds once, and cancellation restores it", () => {
-  const view = mount();
+test("pointer down holds a squash until release, releasing outside rebounds once, and cancellation restores it", async () => {
+  const view = await mount();
   const button = view.container.querySelector("button");
   const pointer = (target, type) => {
     const event = new window.MouseEvent(type, { bubbles: true, button: 0 });
