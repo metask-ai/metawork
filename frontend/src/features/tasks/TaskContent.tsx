@@ -1209,13 +1209,27 @@ export function TaskContent({
     const overflow = node.scrollHeight > node.clientHeight + 1;
     if (overflow !== scrollable) setScrollable(overflow);
   });
+  /**
+   * Following the latest output changes only with the reader's own
+   * scrolling: moving up stops it, and moving back down near the bottom
+   * resumes it. This view records the position wherever it places the reader,
+   * except that while following it only moves down to the bottom, so a move
+   * away from the recorded position is the reader's. A Task with nothing
+   * recorded yet is at the bottom.
+   */
   function updateReadingState() {
     const node = viewport.current;
     if (!node || !task || restoringTask.current !== null) return;
-    const scrollingUp =
-      node.scrollTop < (reading.get(task.id)?.scrollTop ?? node.scrollTop);
+    const saved = reading.get(task.id);
+    const previous = saved?.scrollTop ?? node.scrollHeight - node.clientHeight;
+    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
+    // Content shrinking under the reader moves the position up only as far
+    // as the bottom; that is not the reader scrolling up.
+    const scrollingUp = node.scrollTop < previous && distance > 1;
     const followingLatest =
-      node.scrollHeight - node.scrollTop - node.clientHeight <= 48;
+      (saved?.followingLatest ?? true)
+        ? !scrollingUp
+        : node.scrollTop > previous && distance <= 48;
     const anchor = followingLatest ? undefined : readingAnchor(node);
     reading.set(task.id, {
       scrollTop: node.scrollTop,
@@ -1235,6 +1249,25 @@ export function TaskContent({
       synchronized
     )
       loadEarlierHistory();
+  }
+  /**
+   * The reader asks to scroll up: following stops before the scroll lands,
+   * so output arriving meanwhile keeps their place instead of pulling the
+   * view back to the bottom. At the top nothing can scroll up.
+   */
+  function stopFollowing() {
+    const node = viewport.current;
+    if (!node || !task || restoringTask.current !== null || node.scrollTop <= 0)
+      return;
+    if (reading.get(task.id)?.followingLatest === false) return;
+    const anchor = readingAnchor(node);
+    reading.set(task.id, {
+      scrollTop: node.scrollTop,
+      followingLatest: false,
+      anchor,
+    });
+    railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
+    setShowJumpLatest(true);
   }
   function loadEarlierHistory() {
     const node = viewport.current;
@@ -1274,8 +1307,10 @@ export function TaskContent({
     const node = viewport.current;
     if (!node || !task) return;
     cancelPendingJump();
+    // The smooth scroll moves down from here, so its scroll events read as
+    // moving toward the latest output and keep following.
     reading.set(task.id, {
-      scrollTop: node.scrollHeight,
+      scrollTop: node.scrollTop,
       followingLatest: true,
     });
     railPosition.set(railCurrentRun(rail, null, true));
@@ -1416,12 +1451,9 @@ export function TaskContent({
       onViewportWheel={(event) => {
         // Scrolling by hand ends a rail jump that is still waiting.
         if (event.deltaY !== 0) cancelPendingJump();
-        if (
-          !event.defaultPrevented &&
-          event.deltaY < 0 &&
-          canScrollHistoryAtTop(event.target)
-        )
-          loadEarlierHistory();
+        if (event.defaultPrevented || event.deltaY >= 0) return;
+        stopFollowing();
+        if (canScrollHistoryAtTop(event.target)) loadEarlierHistory();
       }}
       onViewportPointerDown={(event) => {
         // A press on the viewport itself is its scrollbar.
@@ -1435,12 +1467,13 @@ export function TaskContent({
           );
         if (!editable && viewportScrollKeys.has(event.key)) cancelPendingJump();
         if (
-          !event.defaultPrevented &&
-          ["ArrowUp", "PageUp", "Home"].includes(event.key) &&
-          !editable &&
-          canScrollHistoryAtTop(event.target)
+          event.defaultPrevented ||
+          editable ||
+          !["ArrowUp", "PageUp", "Home"].includes(event.key)
         )
-          loadEarlierHistory();
+          return;
+        stopFollowing();
+        if (canScrollHistoryAtTop(event.target)) loadEarlierHistory();
       }}
       rail={
         task &&
