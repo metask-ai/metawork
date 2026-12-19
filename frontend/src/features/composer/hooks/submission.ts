@@ -21,7 +21,6 @@ import {
 } from "../../../services/react/host.tsx";
 import { navigationStore } from "../../../stores/navigation.ts";
 import { useStore } from "../../../stores/react/use-store.ts";
-import { pendingInputContinuation } from "../../../stores/selectors.ts";
 import { snapshotStore } from "../../../stores/snapshot.ts";
 import { selectableTask } from "../../../stores/task-visibility.ts";
 import {
@@ -40,7 +39,12 @@ import {
   TaskStopFeedbackController,
   type TaskStopFeedback,
 } from "../task-stop-feedback.ts";
-import { queuedStopPlan, returnedQueuedTexts } from "../message-queue.ts";
+import {
+  localSubmissionQueued,
+  queuedStopPlan,
+  returnedQueuedTexts,
+  taskHasWork,
+} from "../message-queue.ts";
 import type { DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 
@@ -81,14 +85,6 @@ export type LocalTaskSubmission = {
   reusableDraft?: boolean;
   inputSize?: InputSizeLimit;
 };
-
-function hasTaskWork(task: TaskView | null) {
-  return Boolean(
-    task?.activeOperation ||
-    pendingInputContinuation(task) ||
-    task?.inputSubmissions.some((record) => record.state === "waiting"),
-  );
-}
 
 function pendingSubmission(entry: LocalTaskSubmission) {
   return (
@@ -890,7 +886,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     const pendingIds = localSubmissionsRef.current
       .filter(pendingHere)
       .map((entry) => entry.operationId);
-    if (!hasTaskWork(currentTask) && pendingIds.length === 0) return;
+    if (!taskHasWork(currentTask) && pendingIds.length === 0) return;
     if (taskId && cancelPendingTasks.current.has(taskId)) return;
     if (taskId) setCancelPendingForTask(taskId, true);
     const token = controller.begin(scope, currentTask, pendingIds);
@@ -971,7 +967,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
   return {
     localSubmissionCount,
     currentSubmissionPending,
-    taskOperationInFlight: hasTaskWork(activeTask),
+    taskOperationInFlight: taskHasWork(activeTask),
     taskIdentityPending,
     /** The records, for the attachments a rejected one still holds. */
     records: {
@@ -990,8 +986,16 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
         ),
     },
     receipts,
-    /** The shown draft's or Task's messages the Host does not show yet. */
-    visible: visibleSubmissions,
+    /**
+     * The shown draft's or Task's messages the Host does not show yet that
+     * read in the conversation; `queued` are those that read in the queue.
+     */
+    visible: visibleSubmissions.filter(
+      (entry) => !localSubmissionQueued(activeTask, entry),
+    ),
+    queued: visibleSubmissions.filter((entry) =>
+      localSubmissionQueued(activeTask, entry),
+    ),
     reuse: reuseLocalSubmission,
     send,
     cancelRun,

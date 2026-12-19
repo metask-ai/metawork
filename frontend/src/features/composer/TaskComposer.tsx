@@ -497,6 +497,7 @@ export function TaskComposer({
           activeTask && !newTaskDraftActive ? (
             <MessageQueue
               messages={queuedMessages(activeTask)}
+              sending={submission.queued}
               draft={currentComposerDraft}
               draftOf={queuedMessageDraft}
               onAction={(message, action) =>

@@ -3356,21 +3356,20 @@ test("App retains accepted messages across Tasks at local capacity and preserves
   assert.equal(fixture.textarea.disabled, false);
   assert.equal(screen.getByRole("button", { name: "Send" }).disabled, true);
   assert.ok(screen.getByText(/Local submission storage is full/));
-  assert.equal(
+  // Messages the Host does not show yet read in the Task's queue while it
+  // has work, and at the end of its conversation otherwise.
+  const localMessages = () =>
+    document.querySelectorAll('.composer-queue-item[data-phase="sending"]')
+      .length +
     document.querySelectorAll(".local-input-submissions .task-input-copy")
-      .length,
-    32,
-  );
+      .length;
+  assert.equal(localMessages(), 32);
 
   fireEvent.click(
     screen.getAllByRole("button", { name: /Submission task/ })[0],
   );
   assert.ok(screen.getByText("first-accepted-0"));
-  assert.equal(
-    document.querySelectorAll(".local-input-submissions .task-input-copy")
-      .length,
-    32,
-  );
+  assert.equal(localMessages(), 32);
   fireEvent.click(screen.getAllByRole("button", { name: /Second task/ })[0]);
   assert.equal(fixture.textarea.value, "draft kept at capacity");
 

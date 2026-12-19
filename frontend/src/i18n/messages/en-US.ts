@@ -1435,6 +1435,7 @@ export const enUS = {
   "queue.insert_now": "Insert now",
   "queue.inserting": "Inserting…",
   "queue.starting": "Starting…",
+  "queue.sending": "Sending…",
   "queue.edit": "Edit",
   "queue.remove": "Delete",
   "queue.attachments": "Attachments ×{count}",

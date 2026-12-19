@@ -5,6 +5,7 @@ import type {
   WaitingInputView,
 } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
+import { pendingInputContinuation } from "../../stores/selectors.ts";
 import { taskHasSubmission } from "./submitTaskInstruction.ts";
 import {
   composerDraftHasContent,
@@ -28,6 +29,38 @@ export function queuedMessages(
   );
 }
 
+/**
+ * Whether the Task has work in hand: an operation, a continuation or a
+ * waiting message. A message sent now waits in its queue.
+ */
+export function taskHasWork(task: TaskView | null | undefined) {
+  return Boolean(
+    task?.activeOperation ||
+    pendingInputContinuation(task ?? null) ||
+    task?.inputSubmissions.some((record) => record.state === "waiting"),
+  );
+}
+
+/**
+ * Where a message this window is still sending reads until the Host shows
+ * it: in the queue when the Task already has work, since that is where the
+ * Host will put it, and otherwise at the end of the conversation, where its
+ * Run starts. A message the Host answered with anything but acceptance
+ * stays in the conversation with its reason.
+ */
+export function localSubmissionQueued(
+  task: TaskView | null | undefined,
+  entry: { taskId: string | null; state: string },
+) {
+  return (
+    task !== null &&
+    task !== undefined &&
+    entry.taskId === task.id &&
+    (entry.state === "submitting" || entry.state === "accepted") &&
+    taskHasWork(task)
+  );
+}
+
 /** What a queue row shows of its message. */
 export function queuedMessageSummary(message: QueuedMessage) {
   const input = message.input;
@@ -47,6 +80,16 @@ export function queuedMessageSummary(message: QueuedMessage) {
         skill: input.skill?.displayName ?? null,
       };
   }
+}
+
+/** What a queue row shows of a message this window is still sending. */
+export function sendingSummary(draft: ComposerDraft) {
+  return draft.kind === "skill"
+    ? { text: draft.argumentValues.join(" "), attachments: 0 }
+    : {
+        text: draft.text,
+        attachments: draft.kind === "multimodal" ? draft.attachments.length : 0,
+      };
 }
 
 /** Why "insert now" is unavailable for this row, or null when it is. */

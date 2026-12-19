@@ -5,6 +5,7 @@ import {
   insertUnavailable,
   queuedMessageEdit,
   queuedMessageSummary,
+  sendingSummary,
   type QueuedMessage,
 } from "./message-queue.ts";
 import type { ComposerDraft } from "./slash.ts";
@@ -18,18 +19,22 @@ export type QueueAction = "insert" | "edit" | "remove";
  */
 export function MessageQueue({
   messages,
+  sending = [],
   draft,
   draftOf,
   onAction,
 }: {
   messages: readonly QueuedMessage[];
+  /** Messages this window is still sending to a Task that has work: they
+   * join the queue when the Host answers, so they read here meanwhile. */
+  sending?: readonly { operationId: string; draft: ComposerDraft }[];
   /** The draft an edit would go into. */
   draft: ComposerDraft;
   draftOf: (message: QueuedMessage) => ComposerDraft | null;
   onAction: (message: QueuedMessage, action: QueueAction) => void;
 }) {
   const { t } = useI18n();
-  if (messages.length === 0) return null;
+  if (messages.length === 0 && sending.length === 0) return null;
   return (
     <ol className="composer-queue" aria-label={t("queue.label")}>
       {messages.map((message) => {
@@ -111,6 +116,32 @@ export function MessageQueue({
                 <Icon name="trash" />
               </Button>
             </div>
+          </li>
+        );
+      })}
+      {sending.map(({ operationId, draft: sent }) => {
+        const summary = sendingSummary(sent);
+        return (
+          <li
+            key={operationId}
+            className="composer-queue-item"
+            data-phase="sending"
+          >
+            <div className="composer-queue-copy">
+              {summary.text && (
+                <p className="composer-queue-text">{summary.text}</p>
+              )}
+              {summary.attachments > 0 && (
+                <p className="composer-queue-tags">
+                  <span className="composer-queue-tag">
+                    {t("queue.attachments", { count: summary.attachments })}
+                  </span>
+                </p>
+              )}
+            </div>
+            <span className="composer-queue-status" role="status">
+              {t("queue.sending")}
+            </span>
           </li>
         );
       })}

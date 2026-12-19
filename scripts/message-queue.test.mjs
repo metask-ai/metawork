@@ -3,11 +3,13 @@ import test from "node:test";
 
 import {
   insertUnavailable,
+  localSubmissionQueued,
   queuedMessageEdit,
   queuedMessages,
   queuedMessageSummary,
   queuedStopPlan,
   returnedQueuedTexts,
+  sendingSummary,
 } from "../frontend/src/features/composer/message-queue.ts";
 import { submitDelivery } from "../frontend/src/features/composer/useComposerKeyboard.ts";
 import { deriveTaskReadingPlan } from "../frontend/src/features/tasks/assistant-output.ts";
@@ -245,4 +247,30 @@ test("a queued message is not in the conversation; a failed one is", () => {
   const identities = JSON.stringify(plan);
   assert.ok(!identities.includes("submission:queued"));
   assert.ok(identities.includes("submission:failed"));
+});
+
+test("a message still being sent reads in the queue when the Task has work, and at the end of the conversation when it is idle", () => {
+  const sending = { taskId: "3", state: "submitting" };
+  const idle = { ...task([]), activeOperation: null };
+  const running = { ...idle, activeOperation: { kind: "run", id: "7" } };
+  const queued = { ...idle, inputSubmissions: [record("a", text("first"))] };
+  assert.equal(localSubmissionQueued(idle, sending), false);
+  assert.equal(localSubmissionQueued(running, sending), true);
+  assert.equal(localSubmissionQueued(queued, sending), true);
+  assert.equal(
+    localSubmissionQueued(running, { ...sending, state: "accepted" }),
+    true,
+  );
+  // An answer other than acceptance keeps its reason in the conversation.
+  for (const state of ["unknown", "failed", "cancelled"])
+    assert.equal(localSubmissionQueued(running, { ...sending, state }), false);
+  assert.equal(
+    localSubmissionQueued(running, { ...sending, taskId: "4" }),
+    false,
+  );
+  assert.equal(localSubmissionQueued(null, sending), false);
+  assert.deepEqual(
+    sendingSummary({ kind: "multimodal", text: "look", attachments: [{}] }),
+    { text: "look", attachments: 1 },
+  );
 });

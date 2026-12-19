@@ -1278,6 +1278,7 @@ export const zhCN: Record<MessageId, string> = {
   "queue.insert_now": "立即插入",
   "queue.inserting": "正在插入…",
   "queue.starting": "正在开始…",
+  "queue.sending": "发送中…",
   "queue.edit": "取回编辑",
   "queue.remove": "删除",
   "queue.attachments": "附件 ×{count}",
