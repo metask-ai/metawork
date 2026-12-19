@@ -1532,6 +1532,12 @@ function taskContentElement(
   );
 }
 
+/**
+ * Ends a scroll, as a browser does once it stops moving. The conversation
+ * decides following from where the reader's scrolling settles.
+ */
+const scrollEnd = (node) => fireEvent(node, new window.Event("scrollend"));
+
 test("a streamed snapshot renders only the changing Run across history and the current page", () => {
   const counts = new Map();
   const renderRunSupplement = ({ runId }) => {
@@ -2020,6 +2026,7 @@ test("growing provisional Markdown preserves follow state, text selection, and C
 
   viewport.scrollTop = 200;
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   scrollHeight = 1_400;
   view.rerender(
     surface(
@@ -3833,6 +3840,7 @@ test("terminal transition preserves reading position and collapses technical det
     scrollTop: { configurable: true, writable: true, value: 160 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
 
   view.rerender(
     taskContentElement(
@@ -3876,10 +3884,12 @@ test("Task switches restore each Task reading position without cross-contaminati
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
 
   view.rerender(taskContentElement(taskB, "2"));
   viewport.scrollTop = 520;
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   view.rerender(taskContentElement(taskA, "3"));
   assert.equal(viewport.scrollTop, 180);
   assert.ok(screen.getByRole("button", { name: "Jump to latest" }));
@@ -3912,6 +3922,7 @@ test("reading memory survives unloaded bodies and remount, and restores after hi
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   fireEvent.click(document.querySelector(".run-process-fold > button"));
   fireEvent.click(
     screen.getByRole("button", { name: "Show or hide details for Read" }),
@@ -4007,6 +4018,7 @@ test("prepending a history page preserves the visible reading position", () => {
     scrollTop: { configurable: true, writable: true, value: 100 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   view.rerender(taskContentElement(current, "2"));
   height = 1600;
   view.rerender(
@@ -4035,6 +4047,7 @@ test("upward history paging preserves position and retries through continued scr
   });
   assert.equal(loads, 0); // Opening a Task does not fetch its entire history.
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   assert.equal(loads, 0); // Moving down is not a request for earlier content.
   viewport.scrollTop = 90;
   fireEvent.scroll(viewport);
@@ -4107,6 +4120,7 @@ test("history autoload respects availability, synchronization and in-flight load
     view.rerender(taskContentElement(current, String(index + 2), overrides));
     viewport.scrollTop = 180;
     fireEvent.scroll(viewport);
+    scrollEnd(viewport);
     viewport.scrollTop = 40;
     fireEvent.scroll(viewport);
     viewport.scrollTop = 0;
@@ -4208,143 +4222,217 @@ function withResizeObserver(body) {
 const jumpToLatestShown = () =>
   screen.queryByRole("button", { name: "Jump to latest" }) !== null;
 
-test("scrolling up a little stops following, and output keeps the place until the reader scrolls back down", () => {
-  withResizeObserver((resize) => {
-    const view = render(taskContentElement(streamingTask("first"), "1"));
-    const viewport = document.querySelector(".ai-conversation-viewport");
-    let height = 1000;
-    Object.defineProperties(viewport, {
-      scrollHeight: { configurable: true, get: () => height },
-      clientHeight: { configurable: true, value: 400 },
-      scrollTop: { configurable: true, writable: true, value: 600 },
-    });
-    fireEvent.scroll(viewport);
-    assert.equal(jumpToLatestShown(), false);
-
-    // A scrollbar drag or a touch moves the view up 10px, well inside the
-    // 48px that counts as near the bottom.
-    viewport.scrollTop = 590;
-    fireEvent.scroll(viewport);
-    assert.equal(jumpToLatestShown(), true);
-    height = 1200;
-    view.rerender(taskContentElement(streamingTask("first second"), "2"));
-    assert.equal(viewport.scrollTop, 590);
-    resize();
-    assert.equal(viewport.scrollTop, 590);
-
-    // Moving back down near the bottom follows again.
-    viewport.scrollTop = 780;
-    fireEvent.scroll(viewport);
-    assert.equal(jumpToLatestShown(), false);
-    height = 1400;
-    view.rerender(taskContentElement(streamingTask("first second third"), "3"));
-    assert.equal(viewport.scrollTop, 1400);
-  });
-});
-
-test("an upward wheel or key stops following before the view moves, and Jump to latest follows again", () => {
+/**
+ * Renders a streaming Task whose conversation sits at the bottom, following.
+ * Its viewport clamps the scroll position to the content as a browser does.
+ */
+function followingConversation(options = {}) {
   let text = "first";
   let revision = 1;
-  const view = render(taskContentElement(streamingTask(text), "1"));
+  const view = render(taskContentElement(streamingTask(text), "1", options));
   const viewport = document.querySelector(".ai-conversation-viewport");
   let height = 1000;
+  let top = 600;
+  const floor = () => Math.max(0, height - 400);
   Object.defineProperties(viewport, {
     scrollHeight: { configurable: true, get: () => height },
     clientHeight: { configurable: true, value: 400 },
-    scrollTop: { configurable: true, writable: true, value: 600 },
+    scrollTop: {
+      configurable: true,
+      get: () => Math.min(top, floor()),
+      set: (value) => {
+        top = Math.max(0, Math.min(value, floor()));
+      },
+    },
   });
   fireEvent.scroll(viewport);
-  const output = () => {
-    text += " more";
-    height += 200;
-    view.rerender(taskContentElement(streamingTask(text), String(++revision)));
+  return {
+    viewport,
+    setHeight: (value) => {
+      height = value;
+    },
+    /** New output makes the content 200px taller. */
+    output: () => {
+      text += " more";
+      height += 200;
+      view.rerender(
+        taskContentElement(streamingTask(text), String(++revision), options),
+      );
+    },
   };
-  // Typing in a field and scrolling down leave following alone.
-  const input = document.createElement("textarea");
-  viewport.append(input);
-  fireEvent.keyDown(input, { key: "ArrowUp" });
-  fireEvent.keyDown(viewport, { key: "ArrowDown" });
-  fireEvent.wheel(viewport, { deltaY: 40 });
-  assert.equal(jumpToLatestShown(), false);
+}
 
-  // The first frame of a smooth wheel step has not moved the view yet when
-  // output arrives.
-  fireEvent.wheel(viewport, { deltaY: -4 });
+test("stopping a scroll 10px above the bottom keeps following once it settles", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { viewport, output } = followingConversation();
+  viewport.scrollTop = 590;
+  fireEvent.scroll(viewport);
+  act(() => t.mock.timers.tick(499));
+  assert.equal(jumpToLatestShown(), false);
+  act(() => t.mock.timers.tick(1));
+  assert.equal(jumpToLatestShown(), false);
+  output();
+  assert.equal(viewport.scrollTop, 800);
+
+  // Output that streams in while a small scroll settles does not pull the
+  // view back down; by the time it settles the bottom is 210px away.
+  viewport.scrollTop = 790;
+  fireEvent.scroll(viewport);
+  output();
+  assert.equal(viewport.scrollTop, 790);
+  act(() => t.mock.timers.tick(500));
+  assert.equal(jumpToLatestShown(), true);
+});
+
+test("scrolling 100px up holds the view through new output and stops following once it settles", (t) => {
+  withResizeObserver((resize) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { viewport, output } = followingConversation();
+    viewport.scrollTop = 500;
+    fireEvent.scroll(viewport);
+    // While the scroll settles, output neither moves the view nor changes
+    // following.
+    output();
+    assert.equal(viewport.scrollTop, 500);
+    resize();
+    assert.equal(viewport.scrollTop, 500);
+    assert.equal(jumpToLatestShown(), false);
+    act(() => t.mock.timers.tick(500));
+    assert.equal(jumpToLatestShown(), true);
+    output();
+    resize();
+    assert.equal(viewport.scrollTop, 500);
+  });
+});
+
+test("scrolling back to the very bottom follows at once, and scrollend settles a stop near it", () => {
+  const { viewport, output } = followingConversation();
+  viewport.scrollTop = 300;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   assert.equal(jumpToLatestShown(), true);
   output();
-  assert.equal(viewport.scrollTop, 600);
+  assert.equal(viewport.scrollTop, 300);
 
-  fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
-  assert.equal(jumpToLatestShown(), false);
-  // The jump's own smooth scroll passes through positions far from the
-  // bottom on its way down; they do not stop following.
-  viewport.scrollTop = 700;
+  viewport.scrollTop = 800;
   fireEvent.scroll(viewport);
   assert.equal(jumpToLatestShown(), false);
   output();
-  assert.equal(viewport.scrollTop, height);
+  assert.equal(viewport.scrollTop, 1000);
 
-  for (const key of ["ArrowUp", "PageUp", "Home"]) {
-    const place = viewport.scrollTop;
-    fireEvent.keyDown(viewport, { key });
-    assert.equal(jumpToLatestShown(), true, key);
-    output();
-    assert.equal(viewport.scrollTop, place, key);
-    fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
-    output();
-    assert.equal(viewport.scrollTop, height, key);
-  }
+  // Stopping 20px above the bottom keeps following once scrollend settles it.
+  viewport.scrollTop = 980;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  assert.equal(jumpToLatestShown(), false);
+  output();
+  assert.equal(viewport.scrollTop, 1200);
 });
 
-test("the view's own scrolling and content shrinking under the reader do not change following", () => {
+test("scrolling inside a nested code block does not stop following", () => {
+  const { viewport, output } = followingConversation();
+  const nested = document.createElement("pre");
+  Object.defineProperties(nested, {
+    scrollTop: { configurable: true, writable: true, value: 200 },
+    scrollHeight: { configurable: true, value: 600 },
+    clientHeight: { configurable: true, value: 200 },
+  });
+  viewport.append(nested);
+  fireEvent.wheel(nested, { deltaY: -100 });
+  nested.scrollTop = 100;
+  fireEvent.scroll(nested);
+  scrollEnd(nested);
+  // The conversation itself has not moved.
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  assert.equal(jumpToLatestShown(), false);
+  output();
+  assert.equal(viewport.scrollTop, 800);
+});
+
+test("the view's own scrolling, and content shrinking under it, are not the reader scrolling", (t) => {
   withResizeObserver((resize) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const memory = createTaskReadingMemory();
-    const current = streamingTask("first");
-    render(taskContentElement(current, "1", { memory }));
-    const viewport = document.querySelector(".ai-conversation-viewport");
-    let height = 1000;
-    Object.defineProperties(viewport, {
-      scrollHeight: { configurable: true, get: () => height },
-      clientHeight: { configurable: true, value: 400 },
-      scrollTop: { configurable: true, writable: true, value: 600 },
-    });
-    fireEvent.scroll(viewport);
-
-    // Following pins new output to the bottom; that scroll is not the reader's.
-    height = 1200;
+    const { viewport, setHeight } = followingConversation({ memory });
+    const id = streamingTask("").id;
+    // Following moves the view down to new output.
+    setHeight(1200);
     resize();
-    assert.equal(viewport.scrollTop, 1200);
+    assert.equal(viewport.scrollTop, 800);
     fireEvent.scroll(viewport);
-    assert.equal(jumpToLatestShown(), false);
-    // Content shrinks, and the browser clamps the position up to the new
-    // bottom.
-    height = 1100;
-    viewport.scrollTop = 700;
+    // Content shrinks, and the browser clamps the position to the new bottom.
+    setHeight(1100);
     fireEvent.scroll(viewport);
-    assert.equal(jumpToLatestShown(), false);
-    height = 1300;
+    // Nothing waits for the reader, so the next output still follows.
+    setHeight(1300);
     resize();
-    assert.equal(viewport.scrollTop, 1300);
+    assert.equal(viewport.scrollTop, 900);
 
-    // Not following: keeping the reading anchor in place moves the view down
-    // to 10px from the bottom, which is not the reader coming back.
     viewport.getBoundingClientRect = () => ({ top: 0, bottom: 400 });
+    let runTop = 30;
     viewport.querySelector('[data-run-id="9"]').getBoundingClientRect = () => ({
-      top: 30,
+      top: runTop,
       bottom: 400,
     });
-    memory.reading.set(current.id, {
-      scrollTop: 860,
-      followingLatest: false,
-      anchor: { runId: "9", offset: 0 },
-    });
     viewport.scrollTop = 860;
+    fireEvent.scroll(viewport);
+    scrollEnd(viewport);
+    assert.equal(memory.reading.get(id).followingLatest, false);
+    // Content above the reading place grows 30px. Keeping the place moves
+    // the view down to 10px from the bottom, which is not the reader.
+    runTop = 60;
     resize();
     assert.equal(viewport.scrollTop, 890);
     fireEvent.scroll(viewport);
-    assert.equal(memory.reading.get(current.id).followingLatest, false);
+    act(() => t.mock.timers.tick(500));
+    scrollEnd(viewport);
+    assert.equal(memory.reading.get(id).followingLatest, false);
     assert.equal(jumpToLatestShown(), true);
   });
+});
+
+test("the reader stops Jump to latest's smooth scroll where it is, and that place decides following", () => {
+  const { viewport, output } = followingConversation();
+  const scrolls = [];
+  viewport.scrollTo = (options) => scrolls.push(options);
+  const jump = () =>
+    fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
+  viewport.scrollTop = 200;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  jump();
+  assert.equal(scrolls.at(-1).behavior, "smooth");
+  assert.equal(jumpToLatestShown(), false);
+  // The smooth scroll passes 200px above the bottom; that is not the reader.
+  viewport.scrollTop = 400;
+  fireEvent.scroll(viewport);
+  assert.equal(jumpToLatestShown(), false);
+  // The reader turns the wheel on the way down.
+  fireEvent.wheel(viewport, { deltaY: -40 });
+  assert.deepEqual(scrolls.at(-1), { top: 400, behavior: "instant" });
+  assert.equal(jumpToLatestShown(), true);
+  output();
+  assert.equal(viewport.scrollTop, 400);
+
+  // Left alone, the smooth scroll lands and follows.
+  jump();
+  viewport.scrollTop = 800;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  output();
+  assert.equal(viewport.scrollTop, 1000);
+
+  // A smooth scroll that ends well short of the bottom stopped for the
+  // reader, and that place decides following.
+  viewport.scrollTop = 600;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  jump();
+  viewport.scrollTop = 700;
+  fireEvent.scroll(viewport);
+  scrollEnd(viewport);
+  assert.equal(jumpToLatestShown(), true);
 });
 
 test("Task reading restoration and short content do not automatically page history", () => {
@@ -4365,6 +4453,7 @@ test("Task reading restoration and short content do not automatically page histo
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   view.rerender(
     taskContentElement(second, "2", { memory, history, synchronized: true }),
   );
@@ -10467,6 +10556,7 @@ test("App pages through all retained history while keeping the current Run live"
     scrollTop: { configurable: true, writable: true, value: 200 },
   });
   fireEvent.scroll(historyViewport);
+  scrollEnd(historyViewport);
   historyViewport.scrollTop = 60;
   fireEvent.scroll(historyViewport);
   await screen.findByText("History input 9");
@@ -10560,6 +10650,7 @@ test("App pages through all retained history while keeping the current Run live"
     scrollTop: { configurable: true, writable: true, value: 180 },
   });
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   await act(async () => fireEvent.click(recentTaskButton(/Second task/)));
   await act(async () => fireEvent.click(recentTaskButton(/First task/)));
   for (const id of [1, 5, 9, 16])
@@ -14485,6 +14576,7 @@ test("same Task history refill restores the visible Run anchor despite changed e
   }
   installRunBounds();
   fireEvent.scroll(viewport);
+  scrollEnd(viewport);
   assert.deepEqual(memory.reading.get("task-a").anchor, {
     runId: "2",
     offset: -50,
@@ -14688,8 +14780,12 @@ test("history anchor refill keeps the visible operation offset when its bubble c
       scrollHeight: { configurable: true, value: 1000 },
       clientHeight: { configurable: true, value: 200 },
     });
+    // The Task opens at the bottom, and the reader scrolls to the top.
+    viewport.scrollTop = 800;
+    fireEvent.scroll(viewport);
     viewport.scrollTop = 0;
     fireEvent.scroll(viewport);
+    scrollEnd(viewport);
     assert.equal(
       memory.reading.get(value.id).anchor.entryId,
       "submission:continue",

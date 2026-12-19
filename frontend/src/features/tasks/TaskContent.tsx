@@ -227,6 +227,13 @@ const viewportScrollKeys = new Set([
   "End",
   " ",
 ]);
+/** Within this distance of the bottom the conversation follows the latest output. */
+const followDistance = 24;
+/** The reader's scrolling changes following once it has paused this long or ended. */
+const readerScrollSettleMs = 500;
+function scrollFloor(viewport: HTMLElement) {
+  return Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+}
 function formatAttachmentSize(value: string) {
   const bytes = Number(value);
   if (!Number.isSafeInteger(bytes) || bytes <= 0) return value;
@@ -785,6 +792,24 @@ export function TaskContent({
   const [localMemory] = useState(createTaskReadingMemory);
   const { reading, processDisclosure, toolDisclosure } = memory ?? localMemory;
   const restoringTask = useRef<string | null>(null);
+  /**
+   * Where this view last put the scroll position or saw it settle. A scroll
+   * event that lands anywhere else is the reader scrolling.
+   */
+  const placedTop = useRef<number | null>(null);
+  /** Runs while the reader's scrolling waits to settle. */
+  const readerScroll = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Destination of a smooth scroll this view started, until it ends. */
+  const smoothTarget = useRef<number | null>(null);
+  /** Records a position this view set; it replaces any smooth scroll. */
+  function placed(node: HTMLDivElement) {
+    placedTop.current = node.scrollTop;
+    smoothTarget.current = null;
+  }
+  function cancelReaderScroll() {
+    if (readerScroll.current !== null) clearTimeout(readerScroll.current);
+    readerScroll.current = null;
+  }
 
   const previousTaskId = useRef<string | null>(null);
   const historyRequestPending = useRef(false);
@@ -1109,8 +1134,11 @@ export function TaskContent({
     previousLayout.current = taskId
       ? { taskId, firstRunId, height: node.scrollHeight }
       : null;
+    // Scrolling in the Task shown before does not carry over to this one.
+    if (previousTaskId.current !== taskId) cancelReaderScroll();
     if (!taskId) {
       node.scrollTop = 0;
+      placed(node);
       setShowJumpLatest(false);
       previousTaskId.current = null;
       return;
@@ -1128,31 +1156,38 @@ export function TaskContent({
     if (restoringTask.current === taskId && history?.loading) return;
     if (previousTaskId.current !== taskId || restoringTask.current === taskId) {
       restoringTask.current = null;
+      cancelReaderScroll();
       const saved = reading.get(taskId);
       if (!saved || saved.followingLatest) node.scrollTop = node.scrollHeight;
       else if (!restoreReadingAnchor(node, saved))
         node.scrollTop = saved.scrollTop;
+      placed(node);
       if (saved) reading.set(taskId, { ...saved, scrollTop: node.scrollTop });
       setShowJumpLatest(saved ? !saved.followingLatest : false);
       previousTaskId.current = taskId;
       return;
     }
+    const prepended =
+      before?.taskId === taskId &&
+      firstRunId &&
+      before.firstRunId &&
+      BigInt(firstRunId) < BigInt(before.firstRunId);
+    // While the reader's scrolling settles, new output leaves the position to
+    // them; only history added above them is compensated.
+    if (readerScroll.current !== null && !prepended) return;
     const saved = reading.get(taskId);
     if (saved && !saved.followingLatest && restoreReadingAnchor(node, saved)) {
+      placed(node);
       reading.set(taskId, { ...saved, scrollTop: node.scrollTop });
       setShowJumpLatest(true);
       return;
     }
-    if (
-      before?.taskId === taskId &&
-      firstRunId &&
-      before.firstRunId &&
-      BigInt(firstRunId) < BigInt(before.firstRunId)
-    ) {
+    if (prepended) {
       node.scrollTop =
         (saved?.scrollTop ?? node.scrollTop) +
         node.scrollHeight -
         before.height;
+      placed(node);
       reading.set(taskId, {
         scrollTop: node.scrollTop,
         followingLatest: false,
@@ -1162,6 +1197,7 @@ export function TaskContent({
     }
     if (!saved || saved.followingLatest) {
       node.scrollTop = node.scrollHeight;
+      placed(node);
       reading.set(taskId, {
         scrollTop: node.scrollTop,
         followingLatest: true,
@@ -1210,28 +1246,79 @@ export function TaskContent({
     if (overflow !== scrollable) setScrollable(overflow);
   });
   /**
-   * Following the latest output changes only with the reader's own
-   * scrolling: moving up stops it, and moving back down near the bottom
-   * resumes it. This view records the position wherever it places the reader,
-   * except that while following it only moves down to the bottom, so a move
-   * away from the recorded position is the reader's. A Task with nothing
-   * recorded yet is at the bottom.
+   * Whether the reader is scrolling is read from the position alone: a
+   * scroll event that does not land where this view last put the position
+   * is theirs, so scrolling inside a nested code or tool area is not. Their
+   * scrolling changes following only once it settles, except that reaching
+   * the very bottom follows again at once.
    */
   function updateReadingState() {
     const node = viewport.current;
     if (!node || !task || restoringTask.current !== null) return;
+    const floor = scrollFloor(node);
+    const target = smoothTarget.current;
+    if (target !== null) {
+      // This view's own smooth scroll is still on its way.
+      if (Math.abs(node.scrollTop - Math.min(target, floor)) <= 0.5)
+        placed(node);
+      return;
+    }
+    // Content shrinking under the position moves it only to the new bottom.
+    // Until the reader's scrolling settles, every scroll event is theirs.
+    const placedAt = Math.min(placedTop.current ?? node.scrollTop, floor);
+    if (
+      readerScroll.current === null &&
+      Math.abs(node.scrollTop - placedAt) <= 0.5
+    ) {
+      placedTop.current = node.scrollTop;
+      return;
+    }
+    if (floor - node.scrollTop < 1) {
+      cancelReaderScroll();
+      placedTop.current = node.scrollTop;
+      reading.set(task.id, {
+        scrollTop: node.scrollTop,
+        followingLatest: true,
+      });
+      railPosition.set(railCurrentRun(rail, null, true));
+      setShowJumpLatest(false);
+      return;
+    }
+    readerScroll.current ??= setTimeout(
+      settleReaderScroll,
+      readerScrollSettleMs,
+    );
     const saved = reading.get(task.id);
-    const previous = saved?.scrollTop ?? node.scrollHeight - node.clientHeight;
-    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-    // Content shrinking under the reader moves the position up only as far
-    // as the bottom; that is not the reader scrolling up.
-    const scrollingUp = node.scrollTop < previous && distance > 1;
-    const followingLatest =
-      (saved?.followingLatest ?? true)
-        ? !scrollingUp
-        : node.scrollTop > previous && distance <= 48;
-    const anchor = followingLatest ? undefined : readingAnchor(node);
+    if (!saved || saved.followingLatest) return;
+    // The reading position moves with the reader, so history added above
+    // keeps their place.
+    const anchor = readingAnchor(node);
     reading.set(task.id, {
+      scrollTop: node.scrollTop,
+      followingLatest: false,
+      anchor,
+    });
+    railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
+    if (node.scrollTop < saved.scrollTop) loadEarlierHistory();
+  }
+  const settleReaderScroll = useEventCallback(() => {
+    if (readerScroll.current === null) return;
+    cancelReaderScroll();
+    const node = viewport.current;
+    if (node && task && restoringTask.current === null)
+      settleReading(node, task.id);
+  });
+  /**
+   * Where scrolling stopped decides following: near the bottom it goes on,
+   * further up it stops and the reading place is kept.
+   */
+  function settleReading(node: HTMLDivElement, taskId: string) {
+    const scrolledUp = node.scrollTop < (placedTop.current ?? node.scrollTop);
+    placedTop.current = node.scrollTop;
+    const followingLatest =
+      scrollFloor(node) - node.scrollTop <= followDistance;
+    const anchor = followingLatest ? undefined : readingAnchor(node);
+    reading.set(taskId, {
       scrollTop: node.scrollTop,
       followingLatest,
       anchor,
@@ -1240,34 +1327,32 @@ export function TaskContent({
       railCurrentRun(rail, anchor?.runId ?? null, followingLatest),
     );
     setShowJumpLatest(!followingLatest);
-    if (
-      scrollingUp &&
-      !followingLatest &&
-      node.scrollTop < 100 &&
-      history?.available &&
-      !history.loading &&
-      synchronized
-    )
-      loadEarlierHistory();
+    if (!followingLatest && scrolledUp) loadEarlierHistory();
   }
-  /**
-   * The reader asks to scroll up: following stops before the scroll lands,
-   * so output arriving meanwhile keeps their place instead of pulling the
-   * view back to the bottom. At the top nothing can scroll up.
-   */
-  function stopFollowing() {
+  /** A smooth scroll this view started has ended; short of its target, the reader stopped it. */
+  function endSmoothScroll(node: HTMLDivElement, target: number) {
+    smoothTarget.current = null;
+    if (
+      task &&
+      Math.abs(node.scrollTop - Math.min(target, scrollFloor(node))) >
+        followDistance
+    )
+      settleReading(node, task.id);
+    else placedTop.current = node.scrollTop;
+  }
+  function onViewportScrollEnd() {
     const node = viewport.current;
-    if (!node || !task || restoringTask.current !== null || node.scrollTop <= 0)
-      return;
-    if (reading.get(task.id)?.followingLatest === false) return;
-    const anchor = readingAnchor(node);
-    reading.set(task.id, {
-      scrollTop: node.scrollTop,
-      followingLatest: false,
-      anchor,
-    });
-    railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
-    setShowJumpLatest(true);
+    const target = smoothTarget.current;
+    if (node && target !== null) endSmoothScroll(node, target);
+    else settleReaderScroll();
+  }
+  /** The reader acts during a smooth scroll this view started: it stops where it is. */
+  function stopSmoothScroll() {
+    const node = viewport.current;
+    const target = smoothTarget.current;
+    if (!node || target === null) return;
+    node.scrollTo({ top: node.scrollTop, behavior: "instant" });
+    endSmoothScroll(node, target);
   }
   function loadEarlierHistory() {
     const node = viewport.current;
@@ -1307,14 +1392,18 @@ export function TaskContent({
     const node = viewport.current;
     if (!node || !task) return;
     cancelPendingJump();
-    // The smooth scroll moves down from here, so its scroll events read as
-    // moving toward the latest output and keep following.
+    cancelReaderScroll();
     reading.set(task.id, {
-      scrollTop: node.scrollTop,
+      scrollTop: node.scrollHeight,
       followingLatest: true,
     });
     railPosition.set(railCurrentRun(rail, null, true));
-    node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+    const floor = scrollFloor(node);
+    if (floor - node.scrollTop < 1) placed(node);
+    else {
+      smoothTarget.current = floor;
+      node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+    }
     setShowJumpLatest(false);
   }
   /** Ends a waiting rail jump and stops the history it asked for. */
@@ -1350,7 +1439,9 @@ export function TaskContent({
         node.scrollHeight - node.clientHeight,
       ),
     );
-    const followingLatest = node.scrollHeight - top - node.clientHeight <= 48;
+    const followingLatest =
+      node.scrollHeight - top - node.clientHeight <= followDistance;
+    cancelReaderScroll();
     reading.set(task.id, {
       scrollTop: top,
       followingLatest,
@@ -1364,15 +1455,15 @@ export function TaskContent({
     });
     railPosition.set(railCurrentRun(rail, runId, followingLatest));
     setShowJumpLatest(!followingLatest);
-    node.scrollTo({
-      top,
-      behavior: railScrollBehavior(
-        distance,
-        node.clientHeight,
-        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ??
-          false,
-      ),
-    });
+    const behavior = railScrollBehavior(
+      distance,
+      node.clientHeight,
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
+    );
+    node.scrollTo({ top, behavior });
+    if (behavior === "smooth" && Math.abs(node.scrollTop - top) > 0.5)
+      smoothTarget.current = top;
+    else placed(node);
     // The landing message takes focus so assistive technology reads where
     // the jump went; it is already a programmatic focus target.
     const message = target.matches("[tabindex]")
@@ -1416,10 +1507,11 @@ export function TaskContent({
   const followDeferredOutput = useCallback(() => {
     const node = viewport.current;
     const taskId = task?.id;
-    if (!node || !taskId) return;
+    if (!node || !taskId || readerScroll.current !== null) return;
     const saved = reading.get(taskId);
     if (saved && !saved.followingLatest) return;
     node.scrollTop = node.scrollHeight;
+    placed(node);
     reading.set(taskId, {
       scrollTop: node.scrollTop,
       followingLatest: true,
@@ -1433,47 +1525,61 @@ export function TaskContent({
       return;
     const observer = new ResizeObserver(() => {
       const saved = reading.get(task.id);
-      if (restoringTask.current !== null) return;
-      if (!saved || saved.followingLatest) node.scrollTop = node.scrollHeight;
-      else {
-        restoreReadingAnchor(node, saved);
+      // While the reader's scrolling settles, the position stays theirs.
+      if (restoringTask.current !== null || readerScroll.current !== null)
+        return;
+      if (!saved || saved.followingLatest) {
+        node.scrollTop = node.scrollHeight;
+        placed(node);
+      } else {
+        if (restoreReadingAnchor(node, saved)) placed(node);
         reading.set(task.id, { ...saved, scrollTop: node.scrollTop });
       }
     });
     observer.observe(content);
     return () => observer.disconnect();
   }, [task?.id, reading]);
+  useEffect(() => () => cancelReaderScroll(), []);
   return (
     <Conversation
       aria-label={task?.title}
       viewportRef={viewport}
       onViewportScroll={updateReadingState}
+      onViewportScrollEnd={onViewportScrollEnd}
       onViewportWheel={(event) => {
+        stopSmoothScroll();
         // Scrolling by hand ends a rail jump that is still waiting.
         if (event.deltaY !== 0) cancelPendingJump();
-        if (event.defaultPrevented || event.deltaY >= 0) return;
-        stopFollowing();
-        if (canScrollHistoryAtTop(event.target)) loadEarlierHistory();
+        if (
+          !event.defaultPrevented &&
+          event.deltaY < 0 &&
+          canScrollHistoryAtTop(event.target)
+        )
+          loadEarlierHistory();
       }}
       onViewportPointerDown={(event) => {
+        stopSmoothScroll();
         // A press on the viewport itself is its scrollbar.
         if (event.target === event.currentTarget) cancelPendingJump();
       }}
+      onViewportTouchStart={stopSmoothScroll}
       onViewportKeyDown={(event) => {
         const editable =
           event.target instanceof Element &&
           event.target.closest(
             "input, textarea, select, [contenteditable=true]",
           );
-        if (!editable && viewportScrollKeys.has(event.key)) cancelPendingJump();
+        if (!editable && viewportScrollKeys.has(event.key)) {
+          stopSmoothScroll();
+          cancelPendingJump();
+        }
         if (
-          event.defaultPrevented ||
-          editable ||
-          !["ArrowUp", "PageUp", "Home"].includes(event.key)
+          !event.defaultPrevented &&
+          ["ArrowUp", "PageUp", "Home"].includes(event.key) &&
+          !editable &&
+          canScrollHistoryAtTop(event.target)
         )
-          return;
-        stopFollowing();
-        if (canScrollHistoryAtTop(event.target)) loadEarlierHistory();
+          loadEarlierHistory();
       }}
       rail={
         task &&
