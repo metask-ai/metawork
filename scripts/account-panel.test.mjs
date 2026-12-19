@@ -467,6 +467,19 @@ test("a credential store that refused says why in the system's own words", () =>
     ),
     null,
   );
+  // The store refused this device's sign-in, not the app: no message names it.
+  for (const locale of ["en-US", "zh-CN"])
+    for (const id of [
+      "account.feedback.credential_locked_macos",
+      "account.feedback.credential_locked",
+      "account.feedback.credential_denied_macos",
+      "account.feedback.credential_denied_windows",
+      "account.feedback.credential_denied",
+      "account.feedback.credential_read",
+      "account.feedback.credential_write",
+      "account.feedback.credential_delete",
+    ])
+      assert.doesNotMatch(translate(locale, id), /MetaWork/, `${id} ${locale}`);
 });
 
 test("refresh scheduling failure exposes the explicit Account retry", () => {

@@ -101,15 +101,15 @@ export const enUS = {
   "account.feedback.credential_delete":
     "Could not remove the sign-in credentials from this device. Try again; if it keeps failing, send a report from Send feedback, which includes the logs.",
   "account.feedback.credential_locked_macos":
-    "The macOS login keychain is locked, so MetaWork cannot access the sign-in credentials on this device. Open Keychain Access, unlock the login keychain, then try again.",
+    "The macOS login keychain is locked, so the sign-in credentials on this device can't be accessed. Open Keychain Access, unlock the login keychain, then try again.",
   "account.feedback.credential_locked":
-    "The system credential store is locked, so MetaWork cannot access the sign-in credentials on this device. Unlock it, then try again.",
+    "The system credential store is locked, so the sign-in credentials on this device can't be accessed. Unlock it, then try again.",
   "account.feedback.credential_denied_macos":
-    "The macOS keychain denied MetaWork access to the sign-in credentials on this device. Allow MetaWork in the system prompt, or check the item's access control in Keychain Access, then try again.",
+    "The macOS keychain denied access to the sign-in credentials on this device. If macOS asked for permission, choose Allow and try again. If it didn't, and you've changed your Mac login password without restarting since, restart your Mac and try again. If it still fails, check the login keychain in Keychain Access.",
   "account.feedback.credential_denied_windows":
-    "Windows Credential Manager denied MetaWork access to the sign-in credentials on this device. Open Credential Manager, check MetaWork's entries under Windows Credentials, then try again.",
+    "Windows Credential Manager denied access to the sign-in credentials on this device. Open Credential Manager, check the entries under Windows Credentials whose names contain com.metask.metawork, then try again.",
   "account.feedback.credential_denied":
-    "The system credential store denied MetaWork access to the sign-in credentials on this device. Check its access settings, then try again.",
+    "The system credential store denied access to the sign-in credentials on this device. Check its access settings, then try again.",
   "run.model_error.category.authentication":
     "The model service could not verify your credentials.",
   "run.model_error.category.permission":

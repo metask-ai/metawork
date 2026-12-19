@@ -102,7 +102,10 @@ import {
   inboxUnread,
   useInbox,
 } from "../features/inbox/MessageInbox.tsx";
-import { McpRunInstallations } from "../features/mcp/McpRunInstallations.tsx";
+import {
+  McpRunInstallations,
+  mcpAtRun,
+} from "../features/mcp/McpRunInstallations.tsx";
 import { OfficeRunRequest } from "../features/office/OfficeRequestCard.tsx";
 import { AddProjectNotice } from "../features/workspaces/AddProjectNotice.tsx";
 import { ProjectHeading } from "../features/workspaces/ProjectHeading.tsx";
@@ -302,24 +305,34 @@ function AppContent() {
             taskId: string;
             runId: string;
             disabled: boolean;
-          }) => (
-            <>
-              <McpRunInstallations
-                installation={installation}
-                taskId={taskId}
-                runId={runId}
-                disabled={disabled}
-                secretMaxBytes={secretMaxBytes}
-              />
-              <OfficeRunRequest
-                component={officeComponent}
-                request={officeRequest}
-                taskId={taskId}
-                runId={runId}
-                disabled={disabled}
-              />
-            </>
-          )
+          }) => {
+            const mcp = mcpAtRun(installation, taskId, runId);
+            // Nothing for this Run: its reply keeps the status bar inside.
+            if (
+              !mcp.operations.length &&
+              !mcp.notice &&
+              officeRequest?.runId !== runId
+            )
+              return null;
+            return (
+              <>
+                <McpRunInstallations
+                  installation={installation}
+                  taskId={taskId}
+                  runId={runId}
+                  disabled={disabled}
+                  secretMaxBytes={secretMaxBytes}
+                />
+                <OfficeRunRequest
+                  component={officeComponent}
+                  request={officeRequest}
+                  taskId={taskId}
+                  runId={runId}
+                  disabled={disabled}
+                />
+              </>
+            );
+          }
         : undefined,
     [installation, secretMaxBytes, officeComponent, officeRequest],
   );

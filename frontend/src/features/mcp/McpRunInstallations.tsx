@@ -46,31 +46,41 @@ export function McpRunInstallations({
 }) {
   const { t } = useI18n();
   const { generation } = useHostSession();
+  const { operations, notice } = mcpAtRun(installation, taskId, runId);
   return (
     <>
-      {installation.operations
-        .filter(
-          (operation) =>
-            operation.taskId === taskId && operation.runId === runId,
-        )
-        .map((operation) => (
-          <RunInstallationCard
-            key={`${generation}:${operation.serverId}`}
-            operation={operation}
-            disabled={disabled}
-            secretMaxBytes={secretMaxBytes}
-          />
-        ))}
-      {installation.notice?.taskId === taskId &&
-        installation.notice.runId === runId && (
-          <p role="status">
-            {t(
-              installation.notice.action === "remove"
-                ? "mcp.install.remove_not_done"
-                : "mcp.install.rejected",
-            )}
-          </p>
-        )}
+      {operations.map((operation) => (
+        <RunInstallationCard
+          key={`${generation}:${operation.serverId}`}
+          operation={operation}
+          disabled={disabled}
+          secretMaxBytes={secretMaxBytes}
+        />
+      ))}
+      {notice && (
+        <p role="status">
+          {t(
+            notice.action === "remove"
+              ? "mcp.install.remove_not_done"
+              : "mcp.install.rejected",
+          )}
+        </p>
+      )}
     </>
   );
+}
+
+/** The installations one Run of a Task started, and the Host's notice for it. */
+export function mcpAtRun(
+  installation: McpInstallation,
+  taskId: string,
+  runId: string,
+) {
+  const { notice } = installation;
+  return {
+    operations: installation.operations.filter(
+      (operation) => operation.taskId === taskId && operation.runId === runId,
+    ),
+    notice: notice?.taskId === taskId && notice.runId === runId ? notice : null,
+  };
 }
