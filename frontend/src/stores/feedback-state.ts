@@ -114,6 +114,18 @@ function writeFeedback(
   };
 }
 
+/**
+ * Reads `status` out once, as it comes into view, without changing what
+ * the entries hold.
+ */
+export function announceFeedback(
+  state: ShellStatusState,
+  status: ShellStatus,
+): ShellStatusState {
+  const sequence = state.sequence + 1;
+  return { ...state, sequence, announcement: { sequence, status } };
+}
+
 /** A source observation is not evidence of a new business occurrence. */
 export function observeFeedback(
   state: ShellStatusState,
@@ -194,19 +206,22 @@ export function dismissFeedback(
   };
 }
 
-/** Task history and local business results never enter the global collection. */
+/**
+ * Task history and local business results never enter the global collection,
+ * and neither does the connection: its notice is by the input.
+ */
 export function statusVisibleInCommandBar(status: ShellStatus): boolean {
   return (
     status.tone === "attention" &&
     !status.local &&
-    ["connection", "account", "execution"].includes(status.audience.scope)
+    ["account", "execution"].includes(status.audience.scope)
   );
 }
 
 export function selectCommandBarFeedback(
   state: ShellStatusState,
 ): FeedbackEntry[] {
-  const scopes = ["connection", "execution", "account"];
+  const scopes = ["execution", "account"];
   return Object.values(state.entries)
     .filter(
       (entry): entry is FeedbackEntry =>

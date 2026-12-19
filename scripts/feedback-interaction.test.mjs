@@ -5,6 +5,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, StrictMode } from "react";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 const fixture = JSON.parse(
@@ -88,6 +89,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+await holdSyncFailures(vite);
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
@@ -451,14 +453,17 @@ test("an accepted command with failed sync has only connection sync feedback; re
     return { accepted: true, errorCode: "none", attemptId: "71" };
   };
   fireEvent.click(screen.getByRole("button", { name: "Sign in with Metask" }));
+  // Over Settings, the lost sync is the page's first line.
   await waitFor(
     () =>
       assert.match(
-        document.querySelector(".commandbar-alert summary")?.textContent ?? "",
-        /Sync failed/,
+        document.querySelector(".page-with-notice > .connection-notice")
+          ?.textContent ?? "",
+        /Can.t sync right now/,
       ),
     { timeout: 7000 },
   );
+  assert.ok(document.querySelector(".commandbar-alert") === null);
   assert.match(
     document.querySelector(".settings-page .feedback-notice").textContent,
     /request received/,
@@ -469,7 +474,6 @@ test("an accepted command with failed sync has only connection sync feedback; re
   );
   await app.closeSettings();
   app.controls.failRead = false;
-  fireEvent.click(document.querySelector(".commandbar-alert summary"));
   fireEvent.click(screen.getByRole("button", { name: "Retry syncing" }));
   await waitFor(() =>
     assert.equal(
@@ -477,6 +481,7 @@ test("an accepted command with failed sync has only connection sync feedback; re
       "View account operation result",
     ),
   );
+  assert.ok(document.querySelector(".connection-notice") === null);
   assert.equal(app.controls.attempts, 1);
   await app.openAccount();
   assert.match(
@@ -575,34 +580,30 @@ test("independent account result remains accessible alongside a connection failu
   const app = await setup(ctx);
   app.controls.failRead = true;
   await app.publish();
-  await waitFor(
-    () =>
-      assert.match(
-        document.querySelector(".commandbar-alert summary")?.textContent ?? "",
-        /View feedback \(2\)/,
-      ),
-    { timeout: 7000 },
+  // The lost sync is by the input; the account result keeps its own entry.
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
+    timeout: 7000,
+  });
+  assert.equal(
+    document.querySelector(".commandbar-alert summary")?.textContent,
+    "View account operation result",
   );
-  fireEvent.click(document.querySelector(".commandbar-alert summary"));
-  assert.ok(
-    screen.getByRole("button", { name: "View account operation result" }),
-  );
-  assert.ok(screen.getByRole("button", { name: "Retry syncing" }));
   app.controls.failRead = false;
   const retry = screen.getByRole("button", { name: "Retry syncing" });
   act(() => retry.focus());
   fireEvent.click(retry);
   await waitFor(() =>
-    assert.equal(
-      document.querySelector(".commandbar-alert summary")?.textContent,
-      "View account operation result",
-    ),
+    assert.ok(document.querySelector(".connection-notice") === null),
   );
+  assert.equal(
+    document.querySelector(".commandbar-alert summary")?.textContent,
+    "View account operation result",
+  );
+  // The retry that had the focus is gone: the focus goes back to the input.
   await waitFor(() =>
     assert.ok(
-      document.activeElement ===
-        document.querySelector(".commandbar-alert summary"),
-      "removing the focused retry returns focus to the remaining feedback entry",
+      document.activeElement?.matches("textarea"),
+      "removing the focused retry returns focus to the input",
     ),
   );
 });

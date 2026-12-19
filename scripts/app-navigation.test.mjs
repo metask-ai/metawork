@@ -304,7 +304,7 @@ test("a new Task draft is not mistaken for an in-flight Run", () => {
   assert.equal(isRunInFlight(task({ currentRunPhase: "queued" })), true);
 });
 
-test("global attention keeps connection and account context while business failures remain local", () => {
+test("global attention keeps account context while the connection and business failures stay by their work", () => {
   const workspace = attentionStatus("workspace.selection_failed", {
     scope: "workspace",
     workspaceId: "ws-1",
@@ -318,6 +318,13 @@ test("global attention keeps connection and account context while business failu
   assert.equal(
     statusVisibleInCommandBar(
       quietStatus("connection.connected", { scope: "connection" }),
+    ),
+    false,
+  );
+  // The connection's notice is by the input, never in the command bar.
+  assert.equal(
+    statusVisibleInCommandBar(
+      attentionStatus("connection.notice.sync_failed", { scope: "connection" }),
     ),
     false,
   );
@@ -337,11 +344,11 @@ test("global attention keeps connection and account context while business failu
     state,
     "connection",
     "condition",
-    attentionStatus("connection.refresh_failed", { scope: "connection" }),
+    attentionStatus("connection.notice.sync_failed", { scope: "connection" }),
   );
   assert.deepEqual(
     selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["connection", "account:operation"],
+    ["account:operation"],
   );
   state = observeFeedback(state, "connection", "condition", null);
   assert.deepEqual(

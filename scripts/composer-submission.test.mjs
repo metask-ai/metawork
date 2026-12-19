@@ -7,6 +7,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, createRef, useState } from "react";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -95,6 +96,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+await holdSyncFailures(vite);
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
@@ -240,6 +242,8 @@ async function renderSubmissionApp(
   let revision;
   let rejectRevision;
   let connectionGeneration = 0;
+  // A generation whose reads fail: a lost sync that only a new one ends.
+  let failingGeneration = null;
   let resolveRun;
   const createResolvers = [];
   const createRejectors = [];
@@ -267,6 +271,8 @@ async function renderSubmissionApp(
     disconnect: async () => {},
     ping: async () => {},
     fetchSnapshot: async (scope) => {
+      if (failingGeneration === connectionGeneration)
+        throw new Error("read unavailable");
       const { personalSkills, ...view } = snapshot;
       return productStateFixture(view, scope);
     },
@@ -365,8 +371,13 @@ async function renderSubmissionApp(
     creations: () => creations,
     createRequests,
     connectionGeneration: () => connectionGeneration,
-    failRevision: async () =>
-      act(async () => rejectRevision(new Error("malformed revision"))),
+    loseSync: async () => {
+      failingGeneration = connectionGeneration;
+      snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+      await act(async () =>
+        revision(snapshot.revision, snapshot.securityEpoch ?? "1"),
+      );
+    },
     publish: async () => {
       snapshot.revision = String(BigInt(snapshot.revision) + 1n);
       await act(async () =>
@@ -2013,11 +2024,18 @@ test("App previous-generation rejection cannot disturb a new connection's creati
   const user = userEvent.setup({ document });
   await user.type(fixture.textarea, "Old connection creation{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 1));
-  await fixture.failRevision();
+  await fixture.loseSync();
   await user.click(
-    await screen.findByRole("button", { name: "Retry syncing", exact: true }),
+    await screen.findByRole(
+      "button",
+      { name: "Retry syncing", exact: true },
+      { timeout: 3500 },
+    ),
   );
-  await waitFor(() => assert.equal(fixture.connectionGeneration(), 2));
+  // The old generation still cannot read, so the retry builds a new one.
+  await waitFor(() => assert.equal(fixture.connectionGeneration(), 2), {
+    timeout: 3500,
+  });
   await screen.findByRole("combobox", { name: "Model" });
   await user.type(fixture.textarea, "New connection creation{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 2));

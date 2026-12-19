@@ -63,6 +63,7 @@ export function TaskComposer({
   approvalModeControl,
   modelSetup,
   modelNotice,
+  connectionNotice,
   modelMenuActions,
   skillReadFailure,
   reasoningEffort,
@@ -84,6 +85,8 @@ export function TaskComposer({
   /** The model setup's say on the model menu (models). */
   modelSetup: { unconfigured: boolean; title?: string };
   modelNotice: ReactNode;
+  /** The connection's notice, which stands in for the model's while shown. */
+  connectionNotice?: ReactNode;
   modelMenuActions?: ModelMenuActions;
   skillReadFailure: ReactNode;
   reasoningEffort: {
@@ -476,6 +479,7 @@ export function TaskComposer({
                     )
         }
         modelNotice={modelNotice}
+        connectionNotice={connectionNotice}
         actionDisabled={appMutationDisabled || workspaceChoosing}
         stopAction={
           taskOperationInFlight || submission.currentSubmissionPending

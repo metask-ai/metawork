@@ -625,7 +625,9 @@ export const enUS = {
   "connection.source.revision": "Product state update",
   "connection.source.host_signal_ack": "Host acknowledgement",
   "connection.source.host_signal": "Host signal",
-  "connection.refresh_failed": "Sync failed",
+  "connection.notice.sync_failed":
+    "Can't sync right now. Retrying automatically. You can keep reading what's shown; actions are unavailable until sync recovers.",
+  "connection.notice.reopen": "Reopen MetaWork to continue.",
   "account.label": "Metask account",
   "account.provider": "Metask",
   "account.signed_in": "Signed in",

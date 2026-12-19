@@ -22,6 +22,7 @@ import {
   useReducer,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import { AppShell } from "./AppShell.tsx";
 import {
@@ -40,6 +41,8 @@ import { TaskHistoryRecovery } from "../features/tasks/TaskHistoryRecovery.tsx";
 import { TaskProjectFeedback } from "../features/tasks/TaskProjectFeedback.tsx";
 import { TaskRenameDialog } from "../features/tasks/TaskRenameDialog.tsx";
 import {
+  announceFeedback,
+  attentionStatus,
   clearSecurityFeedback,
   dismissFeedback,
   observeFeedback,
@@ -54,6 +57,12 @@ import {
   connectionFailurePresentation,
   connectionStatus,
 } from "./connection-status.ts";
+import {
+  ConnectionNotice,
+  nextConnectionOutage,
+  useConnectionNotice,
+  type ConnectionOutage,
+} from "./ConnectionNotice.tsx";
 import { Icon } from "../components/ui/Icon.tsx";
 import { FeedbackNotice } from "../components/ui/FeedbackNotice.tsx";
 import { DiagnosticDisclosure } from "../components/ui/DiagnosticDisclosure.tsx";
@@ -225,6 +234,10 @@ function AppContent() {
   const [rootRenderBlockReason, setRootRenderBlockReason] = useState<
     "bootstrap_failed" | null
   >(null);
+  // A trusted view's lost sync, and the notice it calls for once it lasts.
+  const [connectionOutage, setConnectionOutage] =
+    useState<ConnectionOutage>(null);
+  const connectionNoticeKind = useConnectionNotice(connectionOutage);
   const client = useHostClient();
   const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
@@ -233,6 +246,21 @@ function AppContent() {
   // The feedback store's writes, under the names the call sites here use
   // until their features take them over.
   const { update: updateFeedbackState } = feedbackWriter;
+  // The connection's notice is read out once, as it comes into view.
+  useEffect(() => {
+    if (!connectionNoticeKind) return;
+    updateFeedbackState((current) =>
+      announceFeedback(
+        current,
+        attentionStatus(
+          connectionNoticeKind === "reopen"
+            ? "connection.notice.reopen"
+            : "connection.notice.sync_failed",
+          { scope: "connection" },
+        ),
+      ),
+    );
+  }, [connectionNoticeKind, updateFeedbackState]);
   function resetFeedbackContext() {
     composerState.submission.startGeneration();
     taskList.startGeneration();
@@ -689,19 +717,25 @@ function AppContent() {
         navigation.openListedTask(next, composerState.submission.takeDraftFor);
       },
       onStatus: (next) => {
-        if (next.kind === "connected") setRootRenderBlockReason(null);
-        else if (
+        const bootstrap =
+          next.kind !== "connected" &&
           next.kind !== "recovering" &&
-          next.failure === "bootstrap_failed"
-        )
-          setRootRenderBlockReason("bootstrap_failed");
+          next.failure === "bootstrap_failed";
+        if (next.kind === "connected") setRootRenderBlockReason(null);
+        else if (bootstrap) setRootRenderBlockReason("bootstrap_failed");
+        setConnectionOutage((previous) =>
+          nextConnectionOutage(previous, next, Date.now()),
+        );
         const status = connectionStatus(next);
+        // An outage's failures are read out as its notice comes into view,
+        // not as each attempt fails.
         updateFeedbackState((current) =>
           observeFeedback(
             current,
             "connection",
             "condition",
             next.kind === "connected" ? null : status,
+            bootstrap,
           ),
         );
       },
@@ -861,13 +895,23 @@ function AppContent() {
     : selectedTaskSummary?.title ||
       t(newTaskDraftActive ? "task.new" : "task.open");
   const commandBarFeedback = selectCommandBarFeedback(statuses);
-  if (
-    connectionBusy &&
-    connectionShellStatus &&
-    !commandBarFeedback.includes(connectionShellStatus)
-  )
-    commandBarFeedback.unshift(connectionShellStatus);
   const commandBarStatus = commandBarFeedback[0] ?? null;
+  // The connection's notice, where the person works: by the input on the
+  // workbench, at the top of a page without one (and of Settings).
+  const connectionNotice = (placement: "composer" | "page") =>
+    connectionNoticeKind && (
+      <ConnectionNotice
+        kind={connectionNoticeKind}
+        busy={connectionBusy}
+        placement={placement}
+        onRetry={() => void retryViewSynchronization()}
+        returnFocus={() =>
+          placement === "composer"
+            ? composer.current?.focus()
+            : searchButton.current?.focus()
+        }
+      />
+    );
   // The Composer's messages the Host does not show yet, in the Run's view
   // (features/tasks).
   const localReadingInputs = composerState.submission.visible.map((entry) => ({
@@ -935,6 +979,7 @@ function AppContent() {
       modelNotice={
         <ModelSetupNotices setup={modelSetup} onAction={runModelSetupAction} />
       }
+      connectionNotice={connectionNotice("composer")}
       modelMenuActions={
         modelOwner
           ? {
@@ -1092,13 +1137,11 @@ function AppContent() {
       attentionNotice={
         commandBarFeedback.length > 1
           ? t("feedback.open", { count: String(commandBarFeedback.length) })
-          : connectionBusy
-            ? t("connection.sync_retrying")
-            : commandBarStatus
-              ? commandBarStatus.audience.scope === "account"
-                ? t("feedback.account")
-                : t(commandBarStatus.id, commandBarStatus.values)
-              : null
+          : commandBarStatus
+            ? commandBarStatus.audience.scope === "account"
+              ? t("feedback.account")
+              : t(commandBarStatus.id, commandBarStatus.values)
+            : null
       }
       attentionAnnouncement={
         statuses.announcement
@@ -1111,7 +1154,6 @@ function AppContent() {
             }
           : null
       }
-      attentionBusy={connectionBusy}
       attentionContent={
         <div className="feedback-list">
           {commandBarFeedback.map((entry) =>
@@ -1129,58 +1171,8 @@ function AppContent() {
               <FeedbackNotice
                 key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
                 title={t(entry.id, entry.values)}
-                message={
-                  entry.audience.scope === "connection" && !connectionBusy
-                    ? t(connectionFailurePresentation(entry).helpId)
-                    : undefined
-                }
-                diagnostic={
-                  entry.diagnostic
-                    ? `${entry.sourceId ? `${t(entry.sourceId)}: ` : ""}${entry.diagnostic}`
-                    : undefined
-                }
+                diagnostic={entry.diagnostic}
                 detailsLabel={t("feedback.details")}
-                pending={
-                  entry.audience.scope === "connection" && connectionBusy
-                }
-                actions={
-                  (entry.audience.scope === "connection" &&
-                    connectionFailurePresentation(entry).retryable) ||
-                  entry.diagnostic ? (
-                    <>
-                      {entry.audience.scope === "connection" &&
-                        connectionFailurePresentation(entry).retryable && (
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            disabled={connectionBusy}
-                            onClick={() => void retryViewSynchronization()}
-                          >
-                            {t("connection.retry_sync")}
-                          </Button>
-                        )}
-                      {entry.diagnostic && (
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            feedback.open({
-                              kind: "error",
-                              diagnostics: {
-                                source: "connection",
-                                code: entry.id,
-                              },
-                            })
-                          }
-                        >
-                          {t("report.report_error")}
-                        </Button>
-                      )}
-                    </>
-                  ) : undefined
-                }
               />
             ),
           )}
@@ -1406,29 +1398,33 @@ function AppContent() {
       }
       overlay={
         settingsOpen ? (
-          <Settings
-            snapshot={snapshot}
-            focusTarget={settingsFocus}
-            onBack={navigation.closeSettings}
-            legacyImport={
-              <LegacyImportSettingsRow
-                control={legacyImport}
-                disabled={bridgeUnavailable}
-              />
-            }
-            automaticErrorReports={{
-              enabled: feedback.automaticErrorReports,
-              set: feedback.setAutomaticErrorReports,
-            }}
-            account={account}
-            modelConfiguration={modelConfiguration}
-            updates={updates}
-            webLink={markdownWebLink}
-            onOpenExternalLink={openExternalLink}
-          />
+          <PageWithNotice notice={connectionNotice("page")}>
+            <Settings
+              snapshot={snapshot}
+              focusTarget={settingsFocus}
+              onBack={navigation.closeSettings}
+              legacyImport={
+                <LegacyImportSettingsRow
+                  control={legacyImport}
+                  disabled={bridgeUnavailable}
+                />
+              }
+              automaticErrorReports={{
+                enabled: feedback.automaticErrorReports,
+                set: feedback.setAutomaticErrorReports,
+              }}
+              account={account}
+              modelConfiguration={modelConfiguration}
+              updates={updates}
+              webLink={markdownWebLink}
+              onOpenExternalLink={openExternalLink}
+            />
+          </PageWithNotice>
         ) : null
       }
     >
+      {(inboxOpen || route !== "workbench" || failedTask) &&
+        connectionNotice("page")}
       {inboxOpen ? (
         <InboxHandoffProvider
           client={client}
@@ -1687,5 +1683,26 @@ function AppContent() {
         </FileMenuProvider>
       </TaskListProvider>
     </NavigationProvider>
+  );
+}
+
+/**
+ * A page with the connection's notice over it, where the page fills its
+ * container: Settings in the overlay layer.
+ */
+function PageWithNotice({
+  notice,
+  children,
+}: {
+  notice: ReactNode;
+  children: ReactNode;
+}) {
+  // Always the same frame, so the page is not mounted again as the notice
+  // comes and goes.
+  return (
+    <div className="page-with-notice">
+      {notice}
+      {children}
+    </div>
   );
 }

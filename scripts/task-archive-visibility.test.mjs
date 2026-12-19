@@ -5,6 +5,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -80,6 +81,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+await holdSyncFailures(vite);
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { BridgeClient, BridgeCommandTimeoutError } = await vite.ssrLoadModule(
   "/src/services/client.ts",
@@ -869,18 +871,16 @@ test("legacy timeout synchronization failure belongs only to connection feedback
   await waitFor(
     () =>
       assert.match(
-        document.querySelector(".commandbar-alert summary")?.textContent ?? "",
-        /Sync failed/,
+        document.querySelector(".connection-notice")?.textContent ?? "",
+        /Can.t sync right now/,
       ),
     { timeout: 7000 },
   );
   assert.equal(app.renames.length, 1);
-  fireEvent.click(document.querySelector(".commandbar-alert summary"));
-  assert.equal(
-    document.querySelectorAll(".commandbar-alert-content .feedback-notice")
-      .length,
-    1,
-  );
+  // The lost sync is the connection's to say, once, by the input; nothing
+  // about it reaches the title bar.
+  assert.equal(document.querySelectorAll(".connection-notice").length, 1);
+  assert.ok(document.querySelector(".commandbar-alert") === null);
 });
 
 for (const patch of [
