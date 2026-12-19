@@ -391,19 +391,19 @@ test("a credential store that refused says why in the system's own words", () =>
       code: "credential_store_write_denied",
       platform: "macos",
       id: "account.feedback.credential_denied_macos",
-      text: /macOS keychain denied MetaWork[\s\S]*system prompt/,
+      text: /macOS keychain denied access[\s\S]*restart your Mac[\s\S]*login keychain in Keychain Access/,
     },
     {
       code: "credential_store_delete_denied",
       platform: "windows",
       id: "account.feedback.credential_denied_windows",
-      text: /Windows Credential Manager denied MetaWork/,
+      text: /Windows Credential Manager denied access[\s\S]*com\.metask\.metawork/,
     },
     {
       code: "credential_store_read_denied",
       platform: "linux",
       id: "account.feedback.credential_denied",
-      text: /system credential store denied MetaWork/,
+      text: /system credential store denied access/,
     },
     // Anything else keeps what it said and adds what to do next.
     {
@@ -452,16 +452,29 @@ test("a credential store that refused says why in the system's own words", () =>
   );
   assert.match(
     zh("credential_store_write_denied", "macos"),
-    /macOS 钥匙串拒绝了 MetaWork/,
+    /macOS 钥匙串拒绝访问.*重启.*「登录」钥匙串/,
   );
   assert.match(
     zh("credential_store_write_denied", "windows"),
-    /Windows 凭据管理器拒绝了 MetaWork/,
+    /Windows 凭据管理器拒绝访问.*com\.metask\.metawork/,
   );
   assert.match(
     zh("credential_store_write_failed", "windows"),
     /未能保存这台设备上的登录凭据。可以重试.*反馈意见/,
   );
+  // The store refused this device's sign-in, not the app: no message names it.
+  for (const locale of ["en-US", "zh-CN"])
+    for (const id of [
+      "account.feedback.credential_locked_macos",
+      "account.feedback.credential_locked",
+      "account.feedback.credential_denied_macos",
+      "account.feedback.credential_denied_windows",
+      "account.feedback.credential_denied",
+      "account.feedback.credential_read",
+      "account.feedback.credential_write",
+      "account.feedback.credential_delete",
+    ])
+      assert.doesNotMatch(translate(locale, id), /MetaWork/, `${id} ${locale}`);
 });
 
 test("refresh scheduling failure exposes the explicit Account retry", () => {
