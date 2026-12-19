@@ -1,4 +1,5 @@
 import {
+  ChevronLeft,
   CodeXml,
   FileArchive,
   Files,
@@ -8,7 +9,7 @@ import {
   Presentation,
   Table2,
 } from "lucide-react";
-import { useId } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { HeaderSearchInput } from "../../components/ui/HeaderSearchInput.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
@@ -24,6 +25,9 @@ const categories = {
   other: Files,
 };
 export type OutputCategory = keyof typeof categories;
+const categoryTypes = Object.keys(categories) as OutputCategory[];
+const allCategories = new Set(categoryTypes);
+const noCategories = new Set<OutputCategory>();
 export type OutputFilter = {
   query: string;
   category: string;
@@ -78,9 +82,7 @@ export function OutputFilters({
 }) {
   const { t } = useI18n();
   const group = useId();
-  const types = (Object.keys(categories) as OutputCategory[]).filter((type) =>
-    available.has(type),
-  );
+  const types = categoryTypes.filter((type) => available.has(type));
   const selected = types.find((type) => type === value.category);
   const visible = value.expanded ? types : types.slice(0, 4);
   if (selected && !visible.includes(selected)) visible[3] = selected;
@@ -122,6 +124,7 @@ export function OutputFilters({
                 <button
                   type="button"
                   key={type}
+                  data-output-category={type}
                   className="output-category focus-ring"
                   aria-pressed={active}
                   title={t(`outputs.category.${type}`)}
@@ -138,5 +141,74 @@ export function OutputFilters({
         </section>
       )}
     </>
+  );
+}
+
+/** Empty views offer navigation only. There are no files to read or infer. */
+export function EmptyOutputBrowser() {
+  const { t } = useI18n();
+  const [filter, setFilter] = useState(allFiles);
+  const category = categoryTypes.find((type) => type === filter.category);
+  const browsing = !!category || !!filter.query.trim();
+  const launcher = useRef<HTMLDivElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const previous = useRef<OutputCategory | undefined>(undefined);
+
+  // A category and its back button replace one another in the tab order.
+  useLayoutEffect(() => {
+    if (category) back.current?.focus();
+    else if (previous.current)
+      launcher.current
+        ?.querySelector<HTMLButtonElement>(
+          `[data-output-category="${previous.current}"]`,
+        )
+        ?.focus();
+    previous.current = category;
+  }, [category]);
+
+  function goBack() {
+    setFilter({ ...allFiles, expanded: filter.expanded });
+  }
+
+  return (
+    <div
+      className="task-panel-review output-browser output-browser-empty"
+      data-browsing={browsing}
+      onKeyDown={(event) => {
+        if (
+          event.key === "Escape" &&
+          category &&
+          !event.nativeEvent.isComposing
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          goBack();
+        }
+      }}
+    >
+      <div ref={launcher} className="output-launcher">
+        <OutputFilters
+          searchInHeader={false}
+          value={filter}
+          onChange={setFilter}
+          available={browsing ? noCategories : allCategories}
+        />
+        {category && (
+          <button
+            ref={back}
+            type="button"
+            className="output-category-back focus-ring"
+            onClick={goBack}
+          >
+            <ChevronLeft size={16} aria-hidden="true" />
+            <span className="sr-only">{t("report.back")}</span>
+            {t(`outputs.category.${category}`)}
+          </button>
+        )}
+        <p role="status" className="sr-only">
+          {t(browsing ? "outputs.no_results" : "outputs.empty")}
+        </p>
+      </div>
+    </div>
   );
 }

@@ -24,8 +24,8 @@ function RunInstallationCard(props: {
 
 /**
  * What MCP shows under one Run of a Task: the installations that Run
- * started, and the notice of one the Host rejected. The app composes it
- * into the Task view, which owns the slot.
+ * started which still show (mcpAtRun), and the notice of one the Host
+ * rejected. The app composes it into the Task view, which owns the slot.
  *
  * A card belongs to one connection generation, as the MCP page does: a new
  * one shows a card of its own, so nothing the old one had in flight stays
@@ -70,7 +70,13 @@ export function McpRunInstallations({
   );
 }
 
-/** The installations one Run of a Task started, and the Host's notice for it. */
+/**
+ * The installations one Run of a Task shows, and the Host's notice for it.
+ * An installation shows while it is under way, waits for the user, failed
+ * or found no tools; one that is ready or cancelled leaves the conversation,
+ * and the MCP page tells its result. The app asks this whether a Run has
+ * anything to show, so what it decides is what the Run shows.
+ */
 export function mcpAtRun(
   installation: McpInstallation,
   taskId: string,
@@ -79,7 +85,11 @@ export function mcpAtRun(
   const { notice } = installation;
   return {
     operations: installation.operations.filter(
-      (operation) => operation.taskId === taskId && operation.runId === runId,
+      (operation) =>
+        operation.taskId === taskId &&
+        operation.runId === runId &&
+        operation.phase !== "ready" &&
+        operation.phase !== "cancelled",
     ),
     notice: notice?.taskId === taskId && notice.runId === runId ? notice : null,
   };

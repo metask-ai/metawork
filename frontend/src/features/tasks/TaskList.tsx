@@ -27,6 +27,8 @@ import {
 import { orderedProjects, orderedTasks } from "../../stores/selectors.ts";
 
 export type TaskMenuAction = "rename" | "archive" | "delete";
+type TaskEntry = "pinned" | "project" | "recent";
+type TaskRow = { id: string; entry: TaskEntry };
 
 const collapsedProjectsPreference =
   "metawork.panel.workspaces.collapsedProjects";
@@ -152,7 +154,8 @@ export function TaskList({
     open: boolean;
   } | null>(null);
   const projectDialog = useRef<HTMLDivElement>(null);
-  const [menuTaskId, setMenuTaskId] = useState<string | null>(null);
+  const [lastSelection, setLastSelection] = useState<TaskRow | null>(null);
+  const [menuRow, setMenuRow] = useState<TaskRow | null>(null);
   const [menuAnchor, setMenuAnchor] = useState<ContextMenuAnchor | null>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const menuPopup = useRef<HTMLDivElement>(null);
@@ -166,12 +169,33 @@ export function TaskList({
     (workspace) => workspace.projectPinned,
   );
 
-  const menuTask =
-    menuTaskId === null
-      ? null
-      : (tasks.find((task) => task.id === menuTaskId) ?? null);
+  const menuTask = menuRow
+    ? (tasks.find((task) => task.id === menuRow.id) ?? null)
+    : null;
   const projectTask = tasks.find((task) => task.id === projectTarget?.taskId);
   const menuTaskReadOnly = menuTask?.historyReadOnly === true;
+
+  // A collapsed group temporarily yields the highlight without losing the
+  // selection. Tasks opened outside the list use the first visible entry.
+  function currentTaskEntry() {
+    const task = visibleTasks.find((item) => item.id === activeTaskId);
+    if (!task) return;
+    const project = projects.find((item) => item.id === task.projectId);
+    const visible = {
+      pinned: task.pinned && !pinnedCollapsed,
+      project:
+        project &&
+        !collapsedProjects.has(project.id) &&
+        !(project.projectPinned ? pinnedCollapsed : projectsCollapsed),
+      recent: !recentCollapsed,
+    };
+    if (lastSelection?.id === task.id && visible[lastSelection.entry])
+      return lastSelection.entry;
+    return (["pinned", "project", "recent"] as const).find(
+      (entry) => visible[entry],
+    );
+  }
+  const currentEntry = currentTaskEntry();
 
   function toggleProject(workspaceId: string) {
     const next = new Set(collapsedProjects);
@@ -192,7 +216,7 @@ export function TaskList({
 
   function openTaskMenu(
     event: MouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>,
-    taskId: string,
+    row: TaskRow,
     anchorToElement = false,
   ) {
     event.preventDefault();
@@ -209,8 +233,8 @@ export function TaskList({
           )
         : event.currentTarget,
     );
-    menuSourceTask.current = taskId;
-    setMenuTaskId(taskId);
+    menuSourceTask.current = row.id;
+    setMenuRow(row);
   }
 
   function dragAllowed(task: TaskSummary) {
@@ -247,12 +271,15 @@ export function TaskList({
     event.dataTransfer.dropEffect = "move";
     setDropTarget(projectId);
   }
-  function renderTask(task: TaskSummary, recent = false) {
+  function renderTask(task: TaskSummary, entry: TaskEntry) {
+    const row = { id: task.id, entry };
+    const selected = activeTaskId === task.id && currentEntry === entry;
+    const menuOpen = menuRow?.id === task.id && menuRow.entry === entry;
     return (
       <div key={task.id} className="task-list-entry">
         <button
           data-task-id={task.id}
-          data-task-recent={recent ? "true" : undefined}
+          data-task-recent={entry === "recent" ? "true" : undefined}
           draggable={dragAllowed(task) && Boolean(onSetProject)}
           onDragStart={(event) => {
             if (!dragAllowed(task)) {
@@ -268,17 +295,20 @@ export function TaskList({
             setDropTarget(undefined);
           }}
           className="task-list-item focus-ring"
-          aria-current={activeTaskId === task.id ? "page" : undefined}
-          onClick={() => onSelectTask(task.id)}
-          onContextMenu={(event) => openTaskMenu(event, task.id)}
+          aria-current={selected ? "page" : undefined}
+          onClick={() => {
+            setLastSelection(row);
+            onSelectTask(task.id);
+          }}
+          onContextMenu={(event) => openTaskMenu(event, row)}
           aria-haspopup="menu"
-          aria-expanded={menuTaskId === task.id}
+          aria-expanded={menuOpen}
           onKeyDown={(event) => {
             if (
               event.key === "ContextMenu" ||
               (event.shiftKey && event.key === "F10")
             )
-              openTaskMenu(event, task.id);
+              openTaskMenu(event, row);
           }}
         >
           <span className="task-list-title">
@@ -305,7 +335,7 @@ export function TaskList({
           )}
           disabled={archiveDisabled(task)}
           onClick={() => onTaskAction(task, "archive")}
-          onContextMenu={(event) => openTaskMenu(event, task.id)}
+          onContextMenu={(event) => openTaskMenu(event, row)}
         >
           <Icon name="archive" />
         </button>
@@ -317,13 +347,13 @@ export function TaskList({
           })}
           title={t("task.actions")}
           aria-haspopup="menu"
-          aria-expanded={menuTaskId === task.id}
-          onClick={(event) => openTaskMenu(event, task.id, true)}
-          onContextMenu={(event) => openTaskMenu(event, task.id)}
+          aria-expanded={menuOpen}
+          onClick={(event) => openTaskMenu(event, row, true)}
+          onContextMenu={(event) => openTaskMenu(event, row)}
         >
           <Icon name="more" />
         </button>
-        {recent && renderProjectFeedback?.(task)}
+        {entry !== "project" && renderProjectFeedback?.(task)}
       </div>
     );
   }
@@ -386,7 +416,7 @@ export function TaskList({
           inert={!expanded}
         >
           <div className="task-project-items-content">
-            {projectTasks.map((task) => renderTask(task))}
+            {projectTasks.map((task) => renderTask(task, "project"))}
             {projectTasks.length === 0 && (
               <p className="task-list-empty">
                 {tasks.some((task) => task.projectId === workspace.id)
@@ -434,7 +464,7 @@ export function TaskList({
             </button>
           </div>
           <SidebarGroup id={pinnedListId} collapsed={pinnedCollapsed}>
-            {pinnedTasks.map((task) => renderTask(task, true))}
+            {pinnedTasks.map((task) => renderTask(task, "pinned"))}
             {pinnedProjects.map(renderProject)}
           </SidebarGroup>
         </section>
@@ -521,7 +551,7 @@ export function TaskList({
         </button>
       </div>
       <SidebarGroup id={recentListId} collapsed={recentCollapsed}>
-        {visibleTasks.map((task) => renderTask(task, true))}
+        {visibleTasks.map((task) => renderTask(task, "recent"))}
         {visibleTaskCount === 0 && (
           <p className="task-list-empty">
             {tasks.length > 0 ? t("task.archived_hidden") : t("task.no_tasks")}
@@ -632,7 +662,7 @@ export function TaskList({
         open={menuTask !== null}
         onOpenChange={(open) => {
           if (open) return;
-          setMenuTaskId(null);
+          setMenuRow(null);
         }}
       >
         <Menu.Portal>

@@ -139,16 +139,18 @@ test("MCP credential input clears before awaiting Host and on revision change", 
   view.rerender(installationElement({ ...operation, revision: "3" }, actions));
   await waitFor(() => assert.equal(password.value, ""));
 });
-test("MCP completed installation retains its completed state", () => {
+test("MCP connection without tools never claims tools were authorized", () => {
   render(
-    installationElement({ ...installation, phase: "ready", canCancel: false }),
+    installationElement({
+      ...installation,
+      phase: "no_tools",
+      canCancel: false,
+    }),
   );
-  assert.ok(screen.getByText(/Installation completed/));
-  assert.equal(
-    screen.queryByRole("button", { name: "Cancel installation" }),
-    null,
+  screen.getByText(
+    "Connected. There are currently no tools available to tasks.",
   );
-  assert.equal(screen.queryByText(/Connecting and discovering/), null);
+  assert.equal(screen.queryByText(/were authorized/), null);
 });
 
 const servers = [
