@@ -606,6 +606,11 @@ type TaskContentProps = {
   task: TaskView | null;
   /** Every projected Run of `task`, loaded or not, in Run order. */
   runManifest?: readonly RunManifest[];
+  /**
+   * What other features show under a Run, above its reply's status bar.
+   * Returns null for a Run they show nothing under: the status bar then
+   * stays in the reply's last message.
+   */
   renderRunSupplement?: (props: {
     taskId: string;
     runId: string;
@@ -2052,6 +2057,25 @@ const RunExchange = memo(function RunExchange({
     if (segment.running) runningTool = segment.running;
   }
   const completed = run.phase === "completed";
+  const supplementSlot = renderRunSupplement?.({
+    taskId,
+    runId: run.id,
+    disabled: !synchronized || requestingStop,
+  });
+  const terminalNotice = presentation.showTerminalNotice && terminal !== null;
+  const runOptions = Boolean(prepareInMenu || reportError);
+  const coverageExcluded = run.conversationCoverage === "excluded";
+  // The status bar is the reply's last line: when the supplement shows
+  // something, the bar leaves the reply's last message to read below it.
+  const footerAt =
+    (supplementSlot != null && supplementSlot !== false) ||
+    terminalNotice ||
+    runOptions ||
+    coverageExcluded
+      ? undefined
+      : responseInfoAt;
+  // Hovering the message it left still shows the bar, as it did inside it.
+  const footerLeft = !footerAt && responseFooter ? responseInfoAt : undefined;
   const terminalHeading = !presentation.active && (
     <span className="run-terminal-heading">
       {t(`task.phase.${run.phase}` as MessageId)}
@@ -2066,11 +2090,7 @@ const RunExchange = memo(function RunExchange({
   );
   const supplement = (
     <>
-      {renderRunSupplement?.({
-        taskId,
-        runId: run.id,
-        disabled: !synchronized || requestingStop,
-      })}
+      {supplementSlot}
       {presentation.active && (
         <RunStage
           presentation={presentation}
@@ -2225,8 +2245,7 @@ const RunExchange = memo(function RunExchange({
           </Menu.Root>
         )}
       </div>
-      {!responseInfoAt && responseFooter}
-      {run.conversationCoverage === "excluded" && (
+      {coverageExcluded && (
         <p
           className="projection-notice run-conversation-coverage-notice"
           role="note"
@@ -2234,6 +2253,7 @@ const RunExchange = memo(function RunExchange({
           {t("run.conversation_history_excluded")}
         </p>
       )}
+      {!footerAt && responseFooter}
     </>
   );
   function renderEntry(entry: DisplayEntry): ReactNode {
@@ -2380,6 +2400,9 @@ const RunExchange = memo(function RunExchange({
           role="assistant"
           key={entry.identity}
           data-reading-id={entry.identity}
+          data-response-info={
+            entry.identity === footerLeft ? "below" : undefined
+          }
         >
           <section
             className="run-deliverables"
@@ -2401,14 +2424,20 @@ const RunExchange = memo(function RunExchange({
             />
           </section>
           {entry.identity === lastDeliveryEntry && outputsEntry}
-          {entry.identity === responseInfoAt && responseFooter}
+          {entry.identity === footerAt && responseFooter}
         </Message>
       )
     ) : entry.kind === "supplement" ? (
       <Fragment key={entry.identity}>{supplement}</Fragment>
     ) : entry.parts.some((part) => part.content) || entry.redacted ? (
       <Fragment key={entry.identity}>
-        <Message role="assistant" className="run-assistant-output">
+        <Message
+          role="assistant"
+          className="run-assistant-output"
+          data-response-info={
+            entry.identity === footerLeft ? "below" : undefined
+          }
+        >
           <FileMenuScope resetKey={`${taskId}:${entry.identity}`}>
             {entry.parts
               .filter((part) => part.content)
@@ -2451,7 +2480,7 @@ const RunExchange = memo(function RunExchange({
           {entry.redacted && (
             <p className="projection-note">{t("privacy.sensitive_hidden")}</p>
           )}
-          {entry.identity === responseInfoAt && responseFooter}
+          {entry.identity === footerAt && responseFooter}
         </Message>
       </Fragment>
     ) : null;

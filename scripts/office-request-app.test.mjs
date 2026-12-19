@@ -103,8 +103,40 @@ test.after(async () => {
   dom.window.close();
 });
 
-/** A Task with an earlier and a latest Run; `officeRequest` names the card. */
-async function renderApp(ctx, officeRequest) {
+/** A finished Run's reply, as the Host records it. */
+function finishedReply(response) {
+  return {
+    phase: "completed",
+    activity: null,
+    terminal: {
+      outcome: "completed",
+      cause: null,
+      diagnosticDisposition: "absent",
+      recordingIncomplete: false,
+      feedback: {
+        guidance: "none",
+        reason: null,
+        offerInputPreparation: false,
+      },
+      environmentFault: null,
+      modelError: null,
+    },
+    output: {
+      commentary: [],
+      response,
+      responseKind: "final",
+      provisional: "",
+      redacted: false,
+      provisionalRedacted: false,
+    },
+  };
+}
+
+/**
+ * A Task with an earlier and a latest Run; `officeRequest` names the card.
+ * `finished` ends both Runs with a reply.
+ */
+async function renderApp(ctx, officeRequest, { finished = false } = {}) {
   const snapshot = structuredClone(fixture);
   const latest = structuredClone(fixture.tasks[0].runs[0]);
   latest.input = { ...latest.input, text: "the latest request" };
@@ -115,6 +147,11 @@ async function renderApp(ctx, officeRequest) {
   });
   const task = structuredClone(fixture.tasks[0]);
   Object.assign(task, { title: "Office task", runs: [earlier, latest] });
+  if (finished) {
+    Object.assign(earlier, finishedReply("the earlier reply"));
+    Object.assign(latest, finishedReply("the latest reply"));
+    Object.assign(task, { currentRunPhase: null, activeOperation: null });
+  }
   snapshot.tasks = [task];
   snapshot.officeRequest = officeRequest;
   const settings = {
@@ -174,7 +211,7 @@ async function renderApp(ctx, officeRequest) {
     (await screen.findAllByRole("button", { name: /Office task/ }))[0],
   );
   await screen.findByText("the latest request");
-  return { user, sent, latest };
+  return { user, sent, latest, earlier };
 }
 
 test("a decoded Office request shows its card under the Task's latest Run, and its download names that Run", async (ctx) => {
@@ -207,5 +244,36 @@ test("a snapshot without an Office request shows no card", async (ctx) => {
   assert.ok(screen.getByText("the earlier request"));
   assert.ok(
     screen.queryByRole("region", { name: "Office component" }) === null,
+  );
+});
+
+test("an Office card reads above its Run's status bar, and a Run without one keeps the bar in its reply", async (ctx) => {
+  const { latest, earlier } = await renderApp(
+    ctx,
+    {
+      runId: fixture.tasks[0].runs[0].id,
+      canDecline: true,
+      canContinue: false,
+      continueBlocker: null,
+    },
+    { finished: true },
+  );
+  const card = await screen.findByRole("region", { name: "Office component" });
+  const bar = (run) =>
+    document.querySelector(
+      `[data-run-id="${run.id}"] .message-info-bar[data-role="assistant"]`,
+    );
+  const reply = screen.getByText("the latest reply");
+  assert.ok(
+    reply.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  assert.ok(
+    card.compareDocumentPosition(bar(latest)) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  assert.equal(bar(latest).closest(".ai-message"), null);
+  assert.equal(
+    bar(earlier).closest(".ai-message"),
+    screen.getByText("the earlier reply").closest(".ai-message"),
   );
 });

@@ -3295,7 +3295,7 @@ test("reply typography targets only final and partial Markdown and preserves its
   }
 });
 
-test("reply metadata stays with its response before a later user interjection", () => {
+test("reply metadata closes its reply before a later user interjection", () => {
   for (const responseKind of ["final", "partial"]) {
     const value = task({
       runs: [
@@ -3331,11 +3331,24 @@ test("reply metadata stays with its response before a later user interjection", 
       ".message-info-bar[data-role=assistant]",
     );
     const laterInput = screen.getByText("Generate a starry sky");
-    assert.equal(footer.parentElement, message);
-    assert.equal(message.lastElementChild, footer);
+    const notice = view.container.querySelector(
+      ".run-terminal-feedback .ai-activity",
+    );
+    if (responseKind === "final") {
+      assert.ok(notice === null);
+      assert.ok(footer.parentElement === message, "in the answer's message");
+      assert.ok(message.lastElementChild === footer, "its last line");
+    } else {
+      // A partial answer's notice reads under it, and the bar after both.
+      assert.ok(footer.closest(".ai-message") === null, "below the answer");
+      assert.ok(
+        notice.compareDocumentPosition(footer) &
+          dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+    }
     assert.ok(footer.querySelector("time"));
     assert.equal(
-      within(message).getAllByRole("button", { name: "Copy response" }).length,
+      within(footer).getAllByRole("button", { name: "Copy response" }).length,
       1,
     );
     assert.ok(
@@ -3403,6 +3416,326 @@ test("inline reply files precede the lightweight all-outputs link and reply meta
     "fixture-model",
   );
   assert.equal(metadata.querySelector(".message-info-copy"), null);
+});
+
+/**
+ * A finished reply with a file and the Host's list link, then a message
+ * queued after it and an interjection it never took in.
+ */
+function finishedReplyWithLaterMessages() {
+  const file = {
+    id: "output-1",
+    displayPath: "result.png",
+    redacted: false,
+    sizeBytes: "16",
+    open: "default_app",
+  };
+  const finished = run({
+    outputs: [file],
+    tools: [technicalTool()],
+    finishedAtUnixMs: String(Date.UTC(2026, 8, 11, 10, 25)),
+    additionalInputs: [
+      {
+        id: "1",
+        afterOutputCount: 1,
+        operationId: "not-taken-in",
+        text: "An interjection it never took in",
+        redacted: false,
+        sequence: 1,
+        adoptedTurn: null,
+        order: "6",
+        state: "unadopted",
+      },
+    ],
+  });
+  return task({
+    runs: [finished],
+    conversationOutputs: [{ ...file, runId: finished.id }],
+    inputSubmissions: [
+      {
+        submission: {
+          operationId: "queued-after",
+          receivedAtUnixMs: null,
+          presentationOrder: "5",
+          anchorRunId: finished.id,
+          afterOutputCount: 1,
+        },
+        input: {
+          kind: "text",
+          text: "Queued after the reply",
+          redacted: false,
+        },
+        state: "waiting",
+        reason: null,
+      },
+    ],
+  });
+}
+
+/**
+ * Compares DOM nodes by identity: a failed deep comparison of jsdom nodes
+ * formats whole trees and can run out of memory.
+ */
+function assertNodes(actual, expected, message) {
+  assert.ok(
+    actual.length === expected.length &&
+      actual.every((node, index) => node === expected[index]),
+    message,
+  );
+}
+
+/** Asserts each node reads after the one before it. */
+function assertReadingOrder(...nodes) {
+  for (const [index, node] of nodes.entries()) {
+    assert.ok(node, `reading item ${index}`);
+    if (index > 0)
+      assert.ok(
+        nodes[index - 1].compareDocumentPosition(node) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        `reading item ${index} follows item ${index - 1}`,
+      );
+  }
+}
+
+for (const [card, label] of [
+  ["MCP installation", "Installing GitHub"],
+  ["Office request", "Office component"],
+]) {
+  test(`a finished reply's ${card} card reads above its status bar, and later messages below it`, () => {
+    const value = finishedReplyWithLaterMessages();
+    const renderRunSupplement = ({ runId }) =>
+      runId === "9"
+        ? createElement("section", { "aria-label": label }, label)
+        : null;
+    const view = render(
+      taskContentElement(value, "1", {
+        outputsEnabled: true,
+        onShowOutputs() {},
+        renderRunSupplement,
+      }),
+    );
+    const flow = view.container.querySelector(
+      '[data-run-id="9"] .run-reading-flow',
+    );
+    const bar = flow.querySelector('.message-info-bar[data-role="assistant"]');
+    assertReadingOrder(
+      flow.querySelector(".agent-response"),
+      flow.querySelector("[data-output-id]"),
+      flow.querySelector(".run-outputs-link"),
+      screen.getByRole("region", { name: label }),
+      bar,
+      screen.getByText("Queued after the reply"),
+      screen.getByText("An interjection it never took in"),
+    );
+    // The bar left the reply's last message and still names its finish.
+    assertNodes([bar.parentElement], [flow], "the bar reads in the flow");
+    assert.ok(bar.closest(".ai-message") === null, "outside every message");
+    const reply = flow
+      .querySelector(".run-outputs-link")
+      .closest(".ai-message");
+    assert.equal(reply.dataset.responseInfo, "below");
+    assert.ok(reply.querySelector(".message-info-bar") === null);
+    assert.ok(bar.querySelector(".message-info-copy"));
+    assert.ok(bar.querySelector("time"));
+    assert.equal(
+      bar.querySelector(".message-info-model").textContent,
+      "fixture-model",
+    );
+    // Nothing of this reply reads after its bar.
+    for (const node of flow.querySelectorAll(
+      ".agent-response, [data-output-id], .run-outputs-link, section[aria-label]",
+    ))
+      assert.ok(
+        node.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+  });
+}
+
+test("a finished reply with nothing supplementing it keeps its status bar in its last message", () => {
+  const value = finishedReplyWithLaterMessages();
+  const options = { outputsEnabled: true, onShowOutputs() {} };
+  const without = render(taskContentElement(value, "1", options)).container
+    .innerHTML;
+  cleanup();
+  const view = render(
+    taskContentElement(value, "1", {
+      ...options,
+      renderRunSupplement: () => null,
+    }),
+  );
+  // React numbers the ids it generates across roots.
+  const ids = (html) => html.replace(/_r_[0-9a-z]+_/g, "_r_");
+  assert.equal(ids(view.container.innerHTML), ids(without));
+  const flow = view.container.querySelector(".run-reading-flow");
+  const bar = flow.querySelector('.message-info-bar[data-role="assistant"]');
+  const link = flow.querySelector(".run-outputs-link");
+  assertNodes(
+    [bar.previousElementSibling, bar.parentElement],
+    [link, link.closest(".ai-message")],
+    "the bar stays under the link, in the reply's last message",
+  );
+  assert.ok(flow.querySelector("[data-response-info]") === null);
+  assertReadingOrder(bar, screen.getByText("Queued after the reply"));
+});
+
+test("a failed reply reads its partial answer, then the failure, then its status bar", () => {
+  const value = task({
+    runs: [
+      run({
+        phase: "failed",
+        terminal: terminal("failed", "provider_failure"),
+        output: {
+          ...run().output,
+          response: "The partial answer",
+          responseKind: "partial",
+        },
+        finishedAtUnixMs: String(Date.UTC(2026, 8, 11, 10, 25)),
+      }),
+    ],
+  });
+  const view = render(taskContentElement(value));
+  const flow = view.container.querySelector(".run-reading-flow");
+  const notice = flow.querySelector(".run-terminal-feedback");
+  const bar = flow.querySelector('.message-info-bar[data-role="assistant"]');
+  assertReadingOrder(
+    screen.getByText("The partial answer"),
+    notice.querySelector(".ai-activity"),
+    bar,
+  );
+  assertNodes(
+    [bar.parentElement, bar.previousElementSibling, bar.nextElementSibling],
+    [flow, notice, null],
+    "the bar closes the flow, right under the failure",
+  );
+  assert.ok(bar.querySelector(".message-info-copy"));
+  const answer = screen.getByText("The partial answer").closest(".ai-message");
+  assert.equal(answer.dataset.responseInfo, "below");
+  assert.ok(answer.querySelector(".message-info-bar") === null);
+});
+
+test("a reply left out of the restored context reads that note above its status bar", () => {
+  const value = task({
+    runs: [
+      run({
+        phase: "failed",
+        terminal: terminal("failed", "provider_failure"),
+        conversationCoverage: "excluded",
+        output: { ...run().output, response: "", responseKind: null },
+      }),
+    ],
+  });
+  const view = render(taskContentElement(value));
+  const flow = view.container.querySelector(".run-reading-flow");
+  const bar = flow.querySelector('.message-info-bar[data-role="assistant"]');
+  assertReadingOrder(
+    flow.querySelector(".run-terminal-feedback .ai-activity"),
+    flow.querySelector(".run-conversation-coverage-notice"),
+    bar,
+  );
+  assert.ok(bar.nextElementSibling === null, "the bar closes the flow");
+});
+
+/**
+ * The status bar's hover and focus rules from the stylesheet, with each
+ * state as an attribute the test sets on a node and its ancestors.
+ */
+async function infoBarRevealSelectors() {
+  const stylesheet = await readFile("frontend/src/index.css", "utf8");
+  const rule = stylesheet.match(
+    /(\.message-info-bar\[data-latest="true"\][^{}]+)\{\s*opacity: 1;/,
+  );
+  assert.ok(rule);
+  return rule[1]
+    .split(/,\n(?=\S)/)
+    .filter((selector) => /:hover|:focus-within/.test(selector))
+    .join(",")
+    .replaceAll(":hover", "[data-test-hover]")
+    .replaceAll(":focus-within", "[data-test-focus]");
+}
+
+function revealedBy(container, selectors, target, attribute) {
+  const marked = [];
+  for (
+    let node = target;
+    node && node !== container;
+    node = node.parentElement
+  ) {
+    node.setAttribute(attribute, "");
+    marked.push(node);
+  }
+  const revealed = [...container.querySelectorAll(selectors)];
+  for (const node of marked) node.removeAttribute(attribute);
+  return revealed;
+}
+
+test("a status bar below the supplement shows while its reply, its notice or itself is hovered", async () => {
+  const selectors = await infoBarRevealSelectors();
+  const label = "Installing GitHub";
+  const finished = render(
+    taskContentElement(finishedReplyWithLaterMessages(), "1", {
+      outputsEnabled: true,
+      onShowOutputs() {},
+      renderRunSupplement: () =>
+        createElement("section", { "aria-label": label }, label),
+    }),
+  );
+  const bar = finished.container.querySelector(
+    '.message-info-bar[data-role="assistant"]',
+  );
+  const reply = finished.container.querySelector(
+    '.ai-message[data-response-info="below"]',
+  );
+  const queued = screen
+    .getByText("Queued after the reply")
+    .closest(".ai-message");
+  for (const attribute of ["data-test-hover", "data-test-focus"]) {
+    const reveals = (target) =>
+      revealedBy(finished.container, selectors, target, attribute);
+    assertNodes(reveals(reply), [bar], `${attribute} on the reply`);
+    assertNodes(reveals(bar), [bar], `${attribute} on the bar`);
+    assertNodes(
+      reveals(screen.getByRole("region", { name: label })),
+      [],
+      `${attribute} on the card`,
+    );
+    assert.ok(
+      !reveals(queued).includes(bar),
+      `${attribute} on a later message`,
+    );
+  }
+  cleanup();
+
+  const failed = render(
+    taskContentElement(
+      task({
+        runs: [
+          run({
+            phase: "failed",
+            terminal: terminal("failed", "provider_failure"),
+            conversationCoverage: "excluded",
+            output: {
+              ...run().output,
+              response: "The partial answer",
+              responseKind: "partial",
+            },
+          }),
+        ],
+      }),
+    ),
+  );
+  const failedBar = failed.container.querySelector(
+    '.message-info-bar[data-role="assistant"]',
+  );
+  for (const attribute of ["data-test-hover", "data-test-focus"])
+    for (const target of [
+      screen.getByText("The partial answer").closest(".ai-message"),
+      failed.container.querySelector(".run-terminal-feedback"),
+    ])
+      assertNodes(
+        revealedBy(failed.container, selectors, target, attribute),
+        [failedBar],
+        `${attribute} on ${target.className}`,
+      );
 });
 
 test("a reply whose only outputs are images links the Host's list, and one the list does not name does not", () => {
@@ -4707,9 +5040,10 @@ test("partial output and terminal failure render one composite notice", () => {
   assert.match(markup, /timed out/i);
   assert.equal((markup.match(/class="ai-activity"/g) ?? []).length, 1);
   assert.doesNotMatch(markup, />Work failed</);
+  // The reply's status bar is its last line, under the notice.
   assert.ok(
-    markup.indexOf('class="message-info-bar" data-role="assistant"') <
-      markup.indexOf('class="ai-activity"'),
+    markup.indexOf('class="ai-activity"') <
+      markup.indexOf('class="message-info-bar" data-role="assistant"'),
   );
 });
 
