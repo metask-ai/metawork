@@ -1693,7 +1693,6 @@ export const zhCN: Record<MessageId, string> = {
   "inspector.mcp_selected": "已选择工具",
   "inspector.mcp_none": "可用 · 未选择工具",
   "inspector.mcp_unavailable": "不可用",
-  "inspector.needs_attention": "需要你处理",
   "inspector.work_process": "工作过程",
   "inspector.tool.running": "处理中",
   "inspector.tool.completed": "已完成",

@@ -87,7 +87,6 @@ type TaskPanelProps = {
   onToggleFileTree: () => void;
   fileTree?: ReactNode;
   children: ReactNode;
-  attention: ReactNode;
   actions?: ReactNode;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -115,7 +114,6 @@ function TaskPanelFrame({
   onToggleFileTree,
   fileTree,
   children,
-  attention,
   actions,
   onSelectTab,
   onCloseTab,
@@ -322,7 +320,6 @@ function TaskPanelFrame({
           <div className="task-panel-header-spacer" />
         )}
         <div className="task-panel-header-actions">
-          {tabs.length > 0 && attention}
           {!listOnly && tabs.length > 0 && (
             <span className="task-panel-context-action-slot">{actions}</span>
           )}

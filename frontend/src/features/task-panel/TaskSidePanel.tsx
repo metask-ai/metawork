@@ -15,18 +15,15 @@ import { WorkspaceFileTree } from "./WorkspaceFileTree.tsx";
  * The Task panel's content, from the App's one instance of useTaskPanel:
  * its tabs, the file tree, and the active tab's preview, review or
  * outputs. The outputs list is the Task content's own view, so the App
- * hands it in; `attention` is the App's locator of a request that needs
- * the person.
+ * hands it in.
  */
 export function TaskSidePanel({
   panel,
-  attention,
   webLink,
   outputs,
   listSearch,
 }: {
   panel: TaskPanelControl;
-  attention: ReactNode;
   webLink: MarkdownWebLink;
   /** Every output of the Task, one kind of row whatever made it. */
   outputs: ReactNode;
@@ -106,7 +103,6 @@ export function TaskSidePanel({
       fileOf={taskPanelFile}
       tabs={target.session.tabs}
       activeTabId={target.session.activeTabId}
-      attention={attention}
       actions={
         !target.waitingForRun &&
         previewMatchesTarget &&

@@ -1899,7 +1899,6 @@ export const enUS = {
   "inspector.mcp_selected": "Tools selected",
   "inspector.mcp_none": "Ready · no tools selected",
   "inspector.mcp_unavailable": "Unavailable",
-  "inspector.needs_attention": "Needs your attention",
   "inspector.work_process": "Work process",
   "inspector.tool.running": "In progress",
   "inspector.tool.completed": "Completed",

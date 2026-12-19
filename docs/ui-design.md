@@ -131,7 +131,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 | Plan                 | 计划            | 只在有真实结构化计划时显示            |
 | Outputs              | 结果文件        | 用户关心的最终交付，不称 Artifacts    |
 | Files changed        | 文件变更        | Agent 实际修改过的文件集合            |
-| Needs your attention | 需要你处理      | 权限审批或计划确认                    |
+| Needs approval       | 等你确认        | Task 在等用户批准、回答或确认计划     |
 | Allow once           | 允许一次        | 仅批准当前请求                        |
 | Stop task            | 停止任务        | 停止当前执行，不删除任务              |
 | Stopping             | 正在停止        | 等待真实停止结果                      |
@@ -209,14 +209,14 @@ Project（可空归属；Manual Workspace 提供默认目录）
 - 命令栏与一级导航共用背景色。左上角使用横版品牌组合（标志加字标），保持原稿比例和颜色；无系统窗口按钮安全区冲突时，其中的环形标志与左侧导航图标共用水平中心线；标志与操作图标组拉开适度间距，左栏开关和搜索之间沿用4 px按钮间距。品牌标志在命令栏中垂直居中，并保留系统窗口按钮安全区。左侧按钮组右侧的标题栏空白可拖动窗口。任务列表和中央工作区的上沿由同色细线相接，侧栏与工作区的竖分隔线及其交互高亮均从命令栏下沿开始。
 - macOS 保留系统交通灯；Windows 由 Renderer 绘制最小化、最大化/还原与关闭按钮。Host 只发布 `rendererControls` capability、`maximized` 真值和安全 inset，browser-side Bridge 将它们转换为 document dataset/CSS variables；React 不读取平台名或调用 transport，最大化与还原使用互斥的可访问按钮，由 Host 真值控制显隐；
 - 产品 header 默认视觉基线为 52 px；Windows Renderer header 沿用历史实现的 40 px 高度，每个 window control 使用 46 px 命中宽度并贴齐窗口右缘。关闭 hover/focus 使用系统危险红色，其余按钮保持中性色。macOS 交通灯与可拖动 top band 的真实安全区以 Host geometry 为准；
-- MetaWork 品牌标志位于命令栏左端、左栏开关之前，避开系统窗口按钮的安全区。命令栏另承载全局搜索、只读任务信息、Task Panel 常驻开关和按需异常/审批定位入口；不在 Task 名称前重复 Workspace，`左栏开关` 只控制能力与 Task 导航，不兼任 Task Panel 开关；
+- MetaWork 品牌标志位于命令栏左端、左栏开关之前，避开系统窗口按钮的安全区。命令栏另承载全局搜索、只读任务信息、Task Panel 常驻开关和按需异常入口；不在 Task 名称前重复 Workspace，`左栏开关` 只控制能力与 Task 导航，不兼任 Task Panel 开关；
 - 主窗口启用 SDK `window_drag_regions`，`WindowTitlebar` 仅在真实 header 声明 `data-native-window-drag`。标题栏内按钮（含 disabled 与 SVG 子节点）、输入、选择框、标签、链接、disclosure、可编辑/可聚焦内容及其他交互子树必须自身或由可命中的外层显式声明 `data-native-window-drag-exclude`；SDK 不自动推断产品控件语义。动态动作与菜单沿同一规则。inert 子树的可命中外层仍保留排除标记，避免浏览器跳过 inert 内容后命中可拖动 header。菜单、popover、tooltip、select/combobox、dialog/drawer 及其 backdrop 的实际 portal 根统一显式排除：Windows 原生区域不会因任意 DOM 遮挡自动消失，浮层即使挂在 header 之外也必须声明 no-drag。不维护几何镜像。命令栏内的普通标题文字保持可拖动。对话区标题在拖拽范围外。业务控件保留点击、编辑和键盘行为，不因原生拖拽取消或移动窗口；
 - 窗口 resize/maximize/restore 由 Native SDK/OS 执行，browser-side Bridge 由 SDK 正式 resize event、动作受理后和重新获得焦点时触发同 generation 的 `refresh`。窗口状态只从 `connect/refresh` 响应投影；动作确认不代表原生交互完成。刷新最多一个在途请求并合并后续需求，新动作和原生变化使旧读取失效；卸载后迟到响应不得恢复 UI 或覆盖新文档。不得因 resize、layout 或 command failure 重新 `connect`。React 只由 Host 的 `maximized` 真值选择互斥按钮；
 - SDK/OS 独占原生按下、命中、拖动循环、双击时间/距离与系统偏好；Windows 使用 SDK 正式 WebView2 非客户区支持，macOS 使用 SDK/AppKit 原生事件。应用不监听拖拽 pointerdown/mousedown、不选择浏览器点击计数动作、不实现双击计时，不通过 Bridge 发起手势或模拟窗口位移。声明区域按实际呈现位置与缩放参与 SDK 命中，不再由应用额外裁剪到固定 native top-band；React 不注册标题栏 double-click 或 context-menu handler；
 - window-chrome bootstrap capability 不依赖 ProductDelivery connection，仅接受同文档的 connect/refresh/disconnect 与 `minimize | toggle_maximize | close` 固定按钮动作；不接受手势、window id 或任意 action。SDK 拖拽独立于这两种连接，登录/连接失败页仍保留系统窗口交互；
 - 正常连接、恢复成功和普通操作成功不持续占据命令栏；只有同步失败、命令失败或其他确实需要用户行动的异常才显示状态入口；
 - 异常反馈由唯一 Renderer 协调层按来源及对象协调；并行 Task 的结果不得互相覆盖。命令栏突出当前上下文的首要问题，并保留查看其他适用问题的入口；账号操作结果的完整说明位于账号操作上下文，命令栏只提供导航，生命周期遵守 §4.4；
-- 打开已有 Task 后，命令栏提供键盘可达的“任务信息”纯图标只读入口，所有宽度均保留图标、完整 accessible name、tooltip 和可见焦点，不常驻文字标签；左栏折叠时仍可用，New task 与无 Task 时隐藏。右侧栏开关由应用外壳提供，在主工作界面的各内容页面常驻，使用匹配实际显隐的 accessible name 和 aria-expanded；无 Task 或无内容时仍可操作，不因任务暂无文件而隐藏或禁用。设置仍使用覆盖层，底层开关与工作面共同 inert，不丢失先前显隐选择。窄窗将命令栏审批定位收为有完整 accessible name 的图标按钮，保证两侧栏开关与搜索不会被长标签遮挡；
+- 打开已有 Task 后，命令栏提供键盘可达的“任务信息”纯图标只读入口，所有宽度均保留图标、完整 accessible name、tooltip 和可见焦点，不常驻文字标签；左栏折叠时仍可用，New task 与无 Task 时隐藏。右侧栏开关由应用外壳提供，在主工作界面的各内容页面常驻，使用匹配实际显隐的 accessible name 和 aria-expanded；无 Task 或无内容时仍可操作，不因任务暂无文件而隐藏或禁用。设置仍使用覆盖层，底层开关与工作面共同 inert，不丢失先前显隐选择。窄窗时两侧栏开关与搜索不得被长标签遮挡；
 - 根启动或连接失败界面的应用工具栏只保留产品 identity、语言入口与真实窗口控件；语言不能藏进尚不可进入的设置；
 - Renderer 关闭按钮必须进入平台的 user-close 语义并遵循 manifest `close_policy = hide`，后台 Application 与计划任务继续运行；重新打开由 Native SDK 托盘菜单进入 Application 的 `showWindow`/`focusWindow` capability，显式 Quit 才进入应用 shutdown；
 - Windows 上由系统处理任务栏按钮的单击。主窗口在前台时单击可最小化，在后台或已最小化时单击可切回前台。右键单击托盘图标只显示菜单，主窗口保持原有的显示、隐藏或最小化状态；
@@ -280,7 +280,7 @@ Project（可空归属；Manual Workspace 提供默认目录）
 - 返回工作台恢复当前 Task 或草稿。新建任务是任务列表和命令栏内的独立动作；
 - 一个能力可用时只显示一行；后续能力按真实 owner 与使用频率增加，不预留 disabled 占位、不用 `More` 收纳尚不存在的产品；
 - 点击能力入口保留主界面左栏和 Task 选择，只替换中央 route；点击 New task 或 Task 回到对应页面。Settings 覆盖整个 主界面内容区，保留窗口壳层和底层内容的挂载，不重复显示或操作 Task 左栏；
-- 能力页面打开期间后台 Task 继续运行，左栏的 `Needs your attention`、Running 与失败信号继续更新。
+- 能力页面打开期间后台 Task 继续运行，左栏的 `Needs approval`、Running 与失败信号继续更新。
 
 ### 5.3 Skill 中心
 
@@ -430,7 +430,7 @@ Recent
   [Task name]
 ```
 
-- 列表不按状态拆分栏目，不显示 `Needs your attention / Running / Queued / Archived` 等状态标题；
+- 列表不按状态拆分栏目，不显示 `Needs approval / Running / Queued / Archived` 等状态标题；
 - “项目”区始终提供添加项目入口，即使尚无项目。添加失败在入口下方提示。目录摘要的编码字节超限时说明原因，并提示选择已登记的目录。仅有入口的 Manual Workspace 生成分组；目录标题使用文件夹图标与单行名称，文件夹图标和名称分别与上方能力导航的图标、文字对齐；完整安全路径放在 hover title 中，redacted 时不显示路径。项目内任务名称与文件夹名称左对齐，空项目提示沿用同一文字起点；任务行的点击区域、悬停与选中底色占满项目列表可用宽度，不随文字缩进。不在每个任务行重复目录说明；同名目录保留 canonical identity，可通过标题的路径区分；
 - 项目任务默认展开。点击目录标题或用 Enter / Space 激活标题可独立展开或收起该项目，标题通过 `aria-expanded` 提供可访问状态。按 Manual Workspace identity 将收起的项目保存在本机界面偏好中，重启后恢复。收起仅隐藏该项目的任务列表及空态提示，不改变当前 Task、工作面或全局“最近”列表。空项目展开时显示无任务说明；全局与项目列表固定隐藏归档任务，不提供归档显示开关；项目只有隐藏的归档任务时说明归档已隐藏，不误称项目没有任务；全局任务计数只计算唯一 Task，不因项目入口重复计数；
 - 任务标题使用扣除右侧状态与操作区后的可用宽度，超出时在可见区域末端淡出。悬停或键盘聚焦任务行片刻后，溢出标题在同一区域内横向滚动一次，离开后恢复末端淡出。开启减少动效时保留静态淡出；
@@ -544,7 +544,7 @@ Execution binding availability 是下一次 admission 的独立前置事实，�
 | draft page                                   | New task             | 新建任务   | 输入并发送                     |
 | view sync = failed                           | Sync failed          | 同步失败   | 重试同步，禁用依赖 Host 的操作 |
 | waiting_user + permission review = reviewing | Working              | 正在工作   | 可停止，审核在后台进行         |
-| waiting_user + no active permission review   | Needs your attention | 需要你处理 | 回答、批准、拒绝或停止         |
+| waiting_user + no active permission review   | Needs approval       | 等你确认   | 回答、批准、拒绝或停止         |
 | run phase = stopping                         | Stopping             | 正在停止   | 等待真实结果                   |
 | run phase = running                          | Working              | 正在工作   | 草拟、发送文本插话或停止       |
 | run phase = queued                           | Queued               | 排队中     | 草拟或停止                     |
@@ -924,7 +924,7 @@ Host 确认创建后，若用户仍在原 New task，则以 canonical Snapshot �
 - Plan approval：`Request changes / Start work`；
 - 应用级危险操作：使用原生确认窗口或应用级 sheet。
 
-待处理请求是当前 wait state，不是历史：它显示在当前 Assistant 回复之后、Composer 之前；响应完成后从主内容移除。左栏与当前 Task 的“需要处理”入口只负责提醒；顶部与右栏头部均可提供定位入口以保证全宽 overlay 可达，点击后定位原请求，不在多个位置重复生成可操作按钮。
+待处理请求是当前 wait state，不是历史：它显示在当前 Assistant 回复之后、Composer 之前；响应完成后从主内容移除。提醒只在任务列表那一行的「等你确认」和工作台导航项的角标；标题栏和右栏头部不另设定位入口，不在多个位置重复生成可操作按钮。
 
 权限请求只在当前 Task authority 未覆盖、用户决定确有必要、界面能准确说明 effect 且执行层能兑现该决定时出现。原生 Workspace picker、已选 PermissionProfile、当前 Task 已取得的 Workspace/Skill/MCP authority 和操作系统自己的授权都不得被 Renderer 再包装成“信任此工作区”或重复批准。当前 AgentCore payload 只能支撑 compatibility permission 时，卡片忠实显示其 typed tool/request 事实，不从命令文本猜测风险等级、安全性或持久作用域。
 
@@ -1050,7 +1050,7 @@ Renderer 只显示 Host capability projection 声明的模式，不独立审核�
 - Run 的 input/output/cache read/cache creation 统计不进入对话、任务信息或右栏，也不保留空 disclosure、隐藏组件或兼容入口；Host/Bridge 的统计、持久化和数据合同不变。不合并为 Task 用量，也不推算总运行耗时；
 - Composer 仅在当前 attached Conversation 有 Host pressure 观测时显示对应 warning/critical 的可读提醒；只有用户打开后才展示最近观测说明和 current/auto-compact/blocking token 数。没有 pressure 时整块隐藏，即使存在 lastAutoCompact 历史也不创建入口；不展示压缩前后 token、dropped/kept、伪百分比、连续实时用量、raw source Run identity 或跨 attachment 历史。Host 清除 pressure 后提醒与已展开详情同步卸载，不由 Renderer 计时或历史推断恢复；
 - 命令栏的“任务信息”使用独立 info 图标，仅在用户打开后展示已绑定的 Manual 工作目录名称、实际执行模型、固定 permission profile（受 capability gate 控制）与最近一轮的 MCP 三态（没有 Run 时为创建时；本进程没有该事实时不显示）。工作目录行仅在目录名称可公开时显示，并提供打开目录的图标按钮。按钮复用项目菜单的打开资格与失败反馈，长名称可以换行。模型取当前 Run 的冻结 execution；没有当前 Run 时取最近一轮 Run，并标明“最近一轮模型”；没有 Run 时不展示执行模型，不用 Composer 选择或 global default 伪造执行事实。MCP 不是实时连接状态。用户指令同样跟随当前轮或最近一轮 Run，分两行显示：“全局指令”给出已使用（截断时注明截断到 32 KiB）、未设置、文件为空、读取失败及原因、被拒绝、本轮未能更新（沿用之前装入的版本，或这一轮没有带上这份指令）或没有用户主目录；“项目指令”先给出这一轮实际打开的工作目录根部 `AGENTS.md` 的路径，再给出同一套状态，Automatic 工作目录不显示这一行。该 Run 没有指令记录（当前 Host 进程之前的历史）时两行都不显示，不按当前文件或设置补写。不增加通用设置页或第二个概览；
-- pendingUi 派生“需要处理”定位入口，不存已读或自动展开记忆；只有原始主区审批提供操作按钮。用户点击定位时，overlay 先关闭再滚动/聚焦原请求；停靠面板保持。新请求自身不触发滚动、焦点移动或面板开合，全宽覆盖时定位入口仍可达。
+- pendingUi 不派生定位入口，不存已读或自动展开记忆；只有原始主区审批提供操作按钮。新请求自身不触发滚动、焦点移动或面板开合。
 
 右栏显隐不属于内容目标。内容是当前 Task 内的对象标签会话：可以同时保留多个精确文件预览，File Changes Review 最多保留一个；未打开对象时显示可用的文件列表，没有成果时呈现空态。文件预览可从对话内联引用、普通文件卡片、右栏文件列表或工作区文件树进入，工作过程不重复文件入口；记录审查保留所属 Run 的入口；文件树只按用户展开读取当前目录，不递归扫描、不自动读取正文。Review 是按文件首次出现顺序纵向展开的连续差异文档，同一 `displayPath` 的稳定顺序记录汇入一个文件区块；Review 不建立记录列表、单条详情页、返回层级或旧概览兼容开关。
 
@@ -1591,7 +1591,7 @@ Account 错误必须保留本地 Workspace、Task 和草稿。凭据库失败在
 - New task；
 - Queued；
 - Working；
-- Needs your attention；
+- Needs approval；
 - Stopping；
 - Completed；
 - Stopped；
@@ -1665,7 +1665,7 @@ Account 错误必须保留本地 Workspace、Task 和草稿。凭据库失败在
 - 状态在无颜色条件下仍可识别；
 - 长英文、中文和 pseudo-locale 不溢出；
 - `queued / running / waiting_user` 的可见 Stop 只出现在 Composer 发送位置；顶部命令栏不重复出现，`stopping` 阻止重复请求并等待真实 terminal；
-- 右侧栏常驻开关可由键盘操作，无 Task 时也能独立开合；Task 切换、删除、目标失效不改变布局显隐或保存比例；任务信息纯图标、上下文压力提醒与审批定位入口可由键盘操作，缺少 pressure 时不显示上下文入口；Run 用量和历史 auto compact 不独立展示；
+- 右侧栏常驻开关可由键盘操作，无 Task 时也能独立开合；Task 切换、删除、目标失效不改变布局显隐或保存比例；任务信息纯图标与上下文压力提醒可由键盘操作，缺少 pressure 时不显示上下文入口；Run 用量和历史 auto compact 不独立展示；
 - 右侧只挂载活动标签的成果列表、文件预览或同 Run File Changes Review，非活动内容退出 DOM 并保留有效资源与视图状态；列表入口只显示图标且没有关闭按钮。关闭最后一个文件或审查标签时，已有的文件列表恢复为无标签布局。若没有列表则隐藏面板。顶部只保留任务信息和侧栏开关，文件树仅从侧栏内部入口按需展开；Review 保持明确 Task + Run 身份并直接呈现连续差异；Escape 隐藏侧栏并回到有效 opener；
 - 文件菜单在图片、视频、文件卡片、正文链接、文件树、文件预览标签和右栏图片上都是同样五项，显示出来的图片最上面另有复制图片，菜单里的按键与滚轮不翻动它所在的对话；右键、菜单键与 Shift+F10 均可打开，弹出前没有请求，Esc 返回焦点；不可点击的卡片可聚焦、读出文件名与大小、不读成按钮；置灰原因、断连、取消与迟到结果分别验证；长文件名、200% 缩放与约 390 px 窄窗换行不溢出，粗指针下卡片不低于 44 px；
 - 普通 Run start/terminal、新 pendingUi 和 usage revision 不自动开合右栏、不抢焦点；切换 Task 或对象失效不泄漏旧详情和已读取 bytes，晚到 Promise 不覆盖新对象；隐藏右栏保留当前 Task 会话，切换 Task 清空会话；

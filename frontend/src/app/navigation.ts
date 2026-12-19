@@ -9,7 +9,7 @@ import {
   type Dispatch,
   type RefObject,
 } from "react";
-import type { AppSnapshot, TaskView } from "../contracts/contracts.ts";
+import type { AppSnapshot } from "../contracts/contracts.ts";
 import type { ModelSetup } from "../features/models/hooks.ts";
 import { useHostConnection, useHostSession } from "../services/react/host.tsx";
 import { attentionStatus, observeFeedback } from "../stores/feedback-state.ts";
@@ -79,8 +79,6 @@ function notificationUnavailable() {
 export type NavigationInput = {
   /** The snapshot the App renders: an archived Task opens the archive. */
   snapshot: AppSnapshot;
-  /** The Task the workbench shows. */
-  activeTask: TaskView | null;
   activeTaskId: string | null;
   /** The App's Task selection (stores/store.ts). */
   dispatch: Dispatch<AppAction>;
@@ -129,7 +127,6 @@ export type NavigationInput = {
 export function useNavigation(input: NavigationInput) {
   const {
     snapshot,
-    activeTask,
     activeTaskId,
     dispatch,
     composer,
@@ -444,15 +441,6 @@ export function useNavigation(input: NavigationInput) {
     [],
   );
 
-  /** Takes the person to the open Task's request that needs them. */
-  function focusPendingRequest() {
-    const requestId = activeTask?.pendingUi?.requestId;
-    if (!requestId) return;
-    const target = document.getElementById(`ui-request-${requestId}`);
-    target?.scrollIntoView({ block: "center", behavior: "smooth" });
-    window.requestAnimationFrame(() => target?.focus());
-  }
-
   const actions = useMemo<NavigationActions>(
     () => ({
       openTask: (taskId) => latest.current.openTask(taskId),
@@ -486,6 +474,5 @@ export function useNavigation(input: NavigationInput) {
     forgetPendingTask,
     taskPending,
     openListedTask,
-    focusPendingRequest,
   };
 }

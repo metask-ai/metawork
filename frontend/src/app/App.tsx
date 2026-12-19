@@ -537,7 +537,6 @@ function AppContent() {
   // Where the person goes, and what that settles (app/navigation.ts).
   const navigation = useNavigation({
     snapshot,
-    activeTask,
     activeTaskId: appState.activeTaskId,
     dispatch: dispatchApp,
     composer,
@@ -792,12 +791,6 @@ function AppContent() {
     snapshot.newTaskAdmission.available,
     appState.draftOpen,
   ]);
-  function focusPendingFromTaskPanel() {
-    const panel = document.getElementById("task-panel");
-    if (panel && window.getComputedStyle(panel).position === "fixed")
-      taskPanel.dismiss(false);
-    window.requestAnimationFrame(navigation.focusPendingRequest);
-  }
   // Shows an inbox handoff's draft in the workbench: the Composer takes it,
   // and the inbox's Task closes, in one render (plan §10.19.4).
   function showHandoffDraft(draft: HandoffDraft) {
@@ -964,19 +957,6 @@ function AppContent() {
       }
     />
   );
-  const pendingLocator =
-    taskPanel.task?.pendingUi && taskPanel.task.signal === "attention" ? (
-      <button
-        type="button"
-        className="task-attention-locator focus-ring"
-        aria-label={t("inspector.needs_attention")}
-        title={t("inspector.needs_attention")}
-        onClick={focusPendingFromTaskPanel}
-      >
-        <Icon name="warning" />
-        <span>{t("inspector.needs_attention")}</span>
-      </button>
-    ) : null;
   const panelTask = taskPanel.task;
   const panelTab = taskPanel.target.activeTab;
   const outputTab = panelTab?.kind === "outputs" ? panelTab : null;
@@ -1019,7 +999,6 @@ function AppContent() {
       headerActions={
         !settingsOpen && route === "workbench" ? (
           <>
-            {pendingLocator}
             {activeTask && (
               <button
                 type="button"
@@ -1377,7 +1356,6 @@ function AppContent() {
         !settingsOpen && !inboxOpen && !failedTask ? (
           <TaskSidePanel
             panel={taskPanel}
-            attention={pendingLocator}
             webLink={markdownWebLink}
             listSearch={listSearch}
             outputs={

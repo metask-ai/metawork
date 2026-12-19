@@ -722,7 +722,7 @@ test("the inbox page leaves in the very commit whose snapshot ends the inbox", a
   );
 });
 
-test("the request that needs attention gets focus from the Task's locator", async (ctx) => {
+test("a request that needs the person is shown where it waits, with nothing else pointing at it", async (ctx) => {
   const request = {
     requestId: "11",
     runId: "7",
@@ -753,13 +753,25 @@ test("the request that needs attention gets focus from the Task's locator", asyn
     ],
   });
   await openTask(app, "3");
-  const locator = screen.getAllByRole("button", {
-    name: t("inspector.needs_attention"),
-  })[0];
-  await act(async () => fireEvent.click(locator));
-  await waitForFocus(
-    document.getElementById("ui-request-11"),
-    "the request that needs attention",
+  // The list row says so, in the words the Workbench count uses.
+  await waitFor(() =>
+    assert.equal(
+      taskRow("3")
+        ?.querySelector('.task-signal[data-signal="attention"]')
+        ?.getAttribute("aria-label"),
+      t("task.signal.attention"),
+    ),
+  );
+  // The request is in the conversation, where it is answered.
+  await waitFor(() => assert.ok(document.getElementById("ui-request-11")));
+  // Nothing else points at it: not the title bar, not the Task panel.
+  await act(async () =>
+    fireEvent.click(document.querySelector(".commandbar-task-panel-toggle")),
+  );
+  assert.equal(document.querySelector(".task-attention-locator"), null);
+  assert.equal(
+    screen.queryByRole("button", { name: "Needs your attention" }),
+    null,
   );
 });
 

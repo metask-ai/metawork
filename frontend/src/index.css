@@ -4388,8 +4388,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
     width: 32px;
   }
 
-  .app-commandbar
-    :is(.icon-button, .commandbar-alert summary, .task-attention-locator) {
+  .app-commandbar :is(.icon-button, .commandbar-alert summary) {
     width: var(--commandbar-action-width);
   }
 }
@@ -10656,17 +10655,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .task-panel-header-action:not(:disabled):hover {
   background: var(--ui-action-hover-surface);
 }
-.task-attention-locator {
-  flex: 0 0 auto;
-  white-space: nowrap;
-  min-height: 32px;
-  padding: 4px 8px;
-  border: 1px solid var(--ui-border);
-  border-radius: 7px;
-  background: var(--ui-surface-panel);
-  color: var(--ui-content-warning);
-  font-size: var(--text-micro);
-}
 .task-information,
 .conversation-context-detail {
   width: min(340px, calc(100vw - 32px));
@@ -10702,10 +10690,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 .task-information > .projection-note {
   margin: 10px 0 0;
-}
-
-.task-attention-locator > svg {
-  display: none;
 }
 .composer-context {
   display: flex;
@@ -11598,22 +11582,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 @media (max-width: 560px) {
-  .commandbar-alert-slot .task-attention-locator {
-    display: grid;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    place-items: center;
-  }
-
-  .commandbar-alert-slot .task-attention-locator > svg {
-    display: block;
-  }
-
-  .commandbar-alert-slot .task-attention-locator > span {
-    display: none;
-  }
-
   .connection-failure-toolbar
     .locale-control
     .connection-failure-locale-trigger {

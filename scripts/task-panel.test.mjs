@@ -7821,7 +7821,6 @@ test("Task Panel tabs use manual keyboard activation and one tab stop", async ()
             onToggleFileTree() {},
             tabs,
             activeTabId,
-            attention: null,
             onSelectTab: setActiveTabId,
             onCloseTab() {},
             onClose() {},
@@ -8588,7 +8587,6 @@ test("empty detail pane keeps the file tree control without unrelated header act
           onToggleFileTree() {},
           tabs: [],
           activeTabId: null,
-          attention: createElement("button", null, "Needs your attention"),
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -8610,7 +8608,6 @@ test("empty detail pane keeps the file tree control without unrelated header act
           onToggleFileTree() {},
           tabs: [],
           activeTabId: null,
-          attention: null,
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -8744,7 +8741,6 @@ test("file tree keyboard toggle preserves the active preview DOM and tab selecti
           activeTabId: tab.tabId,
           fileTreeOpen,
           onToggleFileTree: () => setFileTreeOpen((open) => !open),
-          attention: null,
           onSelectTab() {},
           onCloseTab() {},
           onClose() {},
@@ -8801,7 +8797,6 @@ test("file tree resizes by pointer and keyboard, clamps to its panel and restore
         activeTabId: null,
         fileTreeOpen,
         onToggleFileTree: () => setFileTreeOpen((open) => !open),
-        attention: null,
         children: createElement("p", null, "Preview"),
         onSelectTab() {},
         onCloseTab() {},
@@ -11381,7 +11376,7 @@ test("App returns from Messages to the selected task and restores its panels on 
   );
 });
 
-test("App attention only locates the original approval in docked and overlay layouts", async (ctx) => {
+test("App shows a waiting approval only in the conversation, in docked and overlay layouts", async (ctx) => {
   for (const width of [1440, 390]) {
     const { snapshot, previews, publish } = await renderAppFixture(ctx, width);
     // A small-window sidebar is explicitly opened only to select the Task.
@@ -11432,8 +11427,9 @@ test("App attention only locates the original approval in docked and overlay lay
     snapshot.tasks[0].permissionReviewState = "needs_user";
     snapshot.revision = String(BigInt(snapshot.revision) + 1n);
     await act(async () => publish());
-    await screen.findByRole("button", { name: "Needs your attention" });
-    assert.ok(document.querySelector("#ui-request-request-1"));
+    await waitFor(() =>
+      assert.ok(document.querySelector("#ui-request-request-1")),
+    );
     assert.equal(screen.getByRole("button", { name: "Deny" }).disabled, false);
     assert.equal(
       screen.getByRole("button", { name: "Allow once" }).disabled,
@@ -11447,53 +11443,28 @@ test("App attention only locates the original approval in docked and overlay lay
       document.querySelector(".app-window").dataset.rightPanelDocked,
       String(width === 1440),
     );
-    // JSDOM has no layout. Bind only the computed layout branch; browser acceptance
-    // separately checks that the real stylesheet actually chooses fixed overlay.
-    const style = window.getComputedStyle.bind(window);
-    const styleMock = ctx.mock.method(
-      window,
-      "getComputedStyle",
-      (element, ...args) =>
-        element === panel
-          ? { position: width === 1440 ? "relative" : "fixed" }
-          : style(element, ...args),
-    );
-    const locator = within(panel).getByRole("button", {
-      name: "Needs your attention",
-    });
-    assert.equal(
-      within(panel).queryByRole("button", { name: "Allow once" }),
-      null,
-    );
-    fireEvent.click(locator);
-    await act(
-      async () =>
-        new Promise((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(resolve)),
-        ),
-    );
-    const pending = document.querySelector("#ui-request-request-1");
-    assert.ok(document.activeElement === pending);
-    assert.equal(
-      document.querySelector("#task-panel").getAttribute("aria-hidden"),
-      String(width !== 1440),
-    );
-    if (width === 1440)
-      fireEvent.click(
-        screen.getByRole("button", {
-          name: "Hide side panel",
-        }),
-      );
     await act(async () =>
       previews[0].resolve({
         state: "ready",
-        content: "late approval read",
+        content: "approval read",
         redacted: false,
         truncated: false,
       }),
     );
-    assert.ok(screen.queryByText("late approval read") === null);
-    styleMock.mock.restore();
+    await within(panel).findByText("approval read");
+    // The panel neither answers the request nor points at it: the
+    // conversation holds the one request, and the Task list row says it
+    // waits.
+    assert.equal(
+      within(panel).queryByRole("button", { name: "Allow once" }),
+      null,
+    );
+    assert.equal(document.querySelector(".task-attention-locator"), null);
+    assert.equal(
+      screen.queryByRole("button", { name: "Needs your attention" }),
+      null,
+    );
+    assert.equal(document.querySelectorAll("#ui-request-request-1").length, 1);
     cleanup();
     ctx.mock.restoreAll();
   }
