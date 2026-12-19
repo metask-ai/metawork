@@ -178,7 +178,7 @@ function hasViewport() {
 export function AppShell({
   taskTitle,
   contextVisible,
-  headerActions,
+  titlebarActions,
   announcement,
   revealTaskList,
   onSearch,
@@ -201,7 +201,7 @@ export function AppShell({
 }: {
   taskTitle: string;
   contextVisible: boolean;
-  headerActions?: ReactNode;
+  titlebarActions?: ReactNode;
   /**
    * What the window reads out, once per key: the live region at the root of
    * the shell, outside the overlay's inert content, always mounted.
@@ -523,14 +523,14 @@ export function AppShell({
       >
         <span key={announcement?.key ?? 0}>{announcement?.text ?? ""}</span>
       </span>
-      <WindowTitlebar ref={bindWindowTitlebar} className="app-commandbar">
+      <WindowTitlebar ref={bindWindowTitlebar} className="window-titlebar">
         <div
-          className="commandbar-leading-actions"
+          className="titlebar-leading-actions"
           data-native-window-drag-exclude=""
         >
           {navigation && <BrandLogo label={t("app.name")} />}
           <div
-            className="commandbar-inert-content"
+            className="titlebar-inert-content"
             inert={overlay ? true : undefined}
           >
             {sidebarToggleAvailable && (
@@ -585,30 +585,30 @@ export function AppShell({
           </div>
         </div>
         <div
-          className="commandbar-context"
+          className="titlebar-context"
           data-visible={contextVisible && !titleInStage}
           data-native-window-drag-exclude={overlay ? "" : undefined}
         >
           <div
-            className="commandbar-inert-content"
+            className="titlebar-inert-content"
             inert={overlay ? true : undefined}
           >
             {contextVisible && !titleInStage && (
-              <span className="commandbar-task">{taskTitle}</span>
+              <span className="titlebar-task">{taskTitle}</span>
             )}
           </div>
         </div>
-        <div className="commandbar-actions" data-native-window-drag-exclude="">
+        <div className="titlebar-actions" data-native-window-drag-exclude="">
           <div
-            className="commandbar-inert-content"
+            className="titlebar-inert-content"
             inert={overlay ? true : undefined}
           >
-            <div className="commandbar-context-actions">{headerActions}</div>
+            <div className="titlebar-context-actions">{titlebarActions}</div>
             {!showingConversations && (
               <button
                 type="button"
                 ref={rightPanelToggleRef}
-                className="icon-button commandbar-task-panel-toggle focus-ring"
+                className="icon-button titlebar-task-panel-toggle focus-ring"
                 aria-controls="task-panel"
                 aria-expanded={effectiveRightPanelOpen}
                 aria-label={t(

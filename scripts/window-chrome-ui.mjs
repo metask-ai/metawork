@@ -112,7 +112,7 @@ export async function probeWindowChromeUi({
   }
   try {
     await until(
-      "document.querySelector('.app-commandbar') && document.documentElement.dataset.metaworkWindowChrome === 'ready'",
+      "document.querySelector('.window-titlebar') && document.documentElement.dataset.metaworkWindowChrome === 'ready'",
     );
     const missingExclusions = await webview.evaluate(
       `Array.from(document.querySelectorAll('header[data-native-window-drag] :is(button,input,select,textarea,label,details,summary,a,[contenteditable]:not([contenteditable="false"]),[tabindex],[inert],[role="button"],[role="link"],[role="textbox"])')).filter(e => !e.closest('[data-native-window-drag-exclude]')).map(e => e.outerHTML)`,
@@ -230,7 +230,7 @@ export async function probeWindowChromeUi({
       const free = await webview.evaluate(`(() => {
         for (let x=160;x<600;x+=10) {
           const e = document.elementFromPoint(x,20);
-          if(e?.closest('.app-commandbar') && !e.closest('button,input,[tabindex],[data-native-window-drag-exclude]')) return {x,y:20};
+          if(e?.closest('.window-titlebar') && !e.closest('button,input,[tabindex],[data-native-window-drag-exclude]')) return {x,y:20};
         }
         throw new Error('No real noninteractive titlebar point');
       })()`);
@@ -249,7 +249,7 @@ export async function probeWindowChromeUi({
         (record) => assert.notEqual(record.after.rect.Left, 100),
         { browserInput: false },
       );
-      const panel = ".commandbar-task-panel-toggle";
+      const panel = ".titlebar-task-panel-toggle";
       const expanded = await webview.evaluate(
         `document.querySelector('${panel}').getAttribute('aria-expanded')`,
       );
@@ -275,7 +275,7 @@ export async function probeWindowChromeUi({
       );
       await check(
         "app-settings-inert-titlebar",
-        () => click(".commandbar-leading-actions"),
+        () => click(".titlebar-leading-actions"),
         [],
         (record) => assert.deepEqual(record.after.rect, record.before.rect),
       );

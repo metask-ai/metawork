@@ -366,7 +366,7 @@ test("a restored sign-out reason shows in Account settings without being read ou
   assert.equal(live.textContent, "");
   assert.ok(
     document.querySelector(
-      ".app-commandbar :is(details, [role=alert], [role=status])",
+      ".window-titlebar :is(details, [role=alert], [role=status])",
     ) === null,
   );
   const user = await app.openAccount();
@@ -462,7 +462,7 @@ test("an accepted command with failed sync has only connection sync feedback; re
   );
   assert.ok(
     document.querySelector(
-      ".app-commandbar :is(details, [role=alert], [role=status])",
+      ".window-titlebar :is(details, [role=alert], [role=status])",
     ) === null,
   );
   assert.equal(accountNotices().length, 0);
@@ -483,7 +483,7 @@ test("an accepted command with failed sync has only connection sync feedback; re
   assert.ok(document.querySelector(".connection-notice") === null);
   assert.ok(
     document.querySelector(
-      ".app-commandbar :is(details, [role=alert], [role=status])",
+      ".window-titlebar :is(details, [role=alert], [role=status])",
     ) === null,
   );
   assert.equal(app.controls.attempts, 1);
@@ -566,7 +566,7 @@ test("a lost sync takes the sign-in notice's place under the input, and gives it
   assert.ok(signIn() === null);
   assert.ok(
     document.querySelector(
-      ".app-commandbar :is(details, [role=alert], [role=status])",
+      ".window-titlebar :is(details, [role=alert], [role=status])",
     ) === null,
   );
   app.controls.failRead = false;
@@ -616,7 +616,7 @@ test("a new authoritative recent result removes the old account error without de
   );
   assert.ok(
     !document.querySelector(
-      ".app-commandbar :is(details, [role=alert], [role=status])",
+      ".window-titlebar :is(details, [role=alert], [role=status])",
     ),
     "global marker must be absent",
   );
@@ -729,7 +729,7 @@ test("the window reads out from the shell's root, with Settings open too, and th
   assert.ok(live.parentElement.matches("main.app-window"));
   const noFeedback = () =>
     document.querySelector(
-      ".app-commandbar :is(details, [role=alert], [role=status])",
+      ".window-titlebar :is(details, [role=alert], [role=status])",
     ) === null;
   assert.ok(noFeedback());
   await app.openAccount();

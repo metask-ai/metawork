@@ -564,11 +564,11 @@ test("model selection keeps its exact identity when display metadata is absent",
 
 test("App places the brand before the sidebar and Search controls", () => {
   const markup = renderShell(null);
-  const leading = markup.indexOf('class="commandbar-leading-actions"');
+  const leading = markup.indexOf('class="titlebar-leading-actions"');
   const brand = markup.indexOf('aria-label="MetaWork"');
   const sidebar = markup.indexOf('aria-label="Toggle task sidebar"');
   const search = markup.indexOf('aria-label="Search"');
-  const context = markup.indexOf('class="commandbar-context"');
+  const context = markup.indexOf('class="titlebar-context"');
   assert.ok(leading >= 0 && brand > leading && sidebar > brand);
   assert.ok(search > sidebar && context > search);
   assert.equal(markup.match(/aria-label="MetaWork"/g)?.length, 1);

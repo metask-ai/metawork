@@ -329,7 +329,7 @@ summary::-webkit-details-marker {
 }
 
 .primary-sidebar,
-.app-commandbar {
+.window-titlebar {
   background: var(--ui-surface-panel-2);
 }
 
@@ -4204,11 +4204,11 @@ button.run-process-tool:hover {
   isolation: isolate;
 }
 
-.app-commandbar {
-  --commandbar-action-width: 32px;
-  --commandbar-left-inset: max(
+.window-titlebar {
+  --titlebar-action-width: 32px;
+  --titlebar-left-inset: max(
     10px + var(--metawork-window-chrome-leading),
-    (var(--docked-navigation-width) - var(--commandbar-action-width)) / 2
+    (var(--docked-navigation-width) - var(--titlebar-action-width)) / 2
   );
   position: relative;
   z-index: 50;
@@ -4216,28 +4216,28 @@ button.run-process-tool:hover {
   grid-template-columns:
     minmax(
       max-content,
-      max(72px, calc(var(--left-column) - var(--commandbar-left-inset)))
+      max(72px, calc(var(--left-column) - var(--titlebar-left-inset)))
     )
     minmax(0, 1fr) auto auto;
   align-items: center;
   min-height: var(--window-bar-height);
   padding: 8px calc(10px + var(--metawork-window-chrome-trailing)) 8px
-    var(--commandbar-left-inset);
+    var(--titlebar-left-inset);
   gap: 8px;
   user-select: none;
 }
 
-.app-commandbar > * {
+.window-titlebar > * {
   position: relative;
   z-index: 1;
 }
 
-/* Keep a non-inert hit target around disabled commandbar content. */
-.commandbar-inert-content {
+/* Keep a non-inert hit target around disabled titlebar content. */
+.titlebar-inert-content {
   display: contents;
 }
 
-.commandbar-leading-actions {
+.titlebar-leading-actions {
   display: flex;
   justify-self: start;
   min-width: 0;
@@ -4245,15 +4245,15 @@ button.run-process-tool:hover {
   gap: 4px;
 }
 
-.commandbar-leading-actions .icon-button:disabled {
+.titlebar-leading-actions .icon-button:disabled {
   opacity: 0.35;
   cursor: default;
   background: transparent;
 }
 
-.commandbar-leading-actions .brand-logo {
+.titlebar-leading-actions .brand-logo {
   /* Center the 28px symbol on the same 32px track as the navigation icons. */
-  margin-inline-start: calc((var(--commandbar-action-width) - 28px) / 2);
+  margin-inline-start: calc((var(--titlebar-action-width) - 28px) / 2);
   margin-inline-end: 20px;
 }
 
@@ -4267,19 +4267,19 @@ html[data-metawork-renderer-window-controls="true"] .window-controls {
   display: flex;
 }
 
-.app-commandbar > .window-controls {
+.window-titlebar > .window-controls {
   align-self: center;
   margin: -8px calc(-10px - var(--metawork-window-chrome-trailing)) -8px 0;
 }
 
-html[data-metawork-renderer-window-controls="true"] .app-commandbar {
+html[data-metawork-renderer-window-controls="true"] .window-titlebar {
   padding-top: 0;
   padding-right: 0;
   padding-bottom: 0;
 }
 
 html[data-metawork-renderer-window-controls="true"]
-  .app-commandbar
+  .window-titlebar
   > .window-controls {
   margin-top: 0;
   margin-right: 0;
@@ -4358,7 +4358,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .icon-button {
   display: grid;
-  width: var(--commandbar-action-width, 32px);
+  width: var(--titlebar-action-width, 32px);
   height: 32px;
   padding: 0;
   place-items: center;
@@ -4375,42 +4375,42 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 @media (max-width: 414px) {
-  .app-commandbar {
+  .window-titlebar {
     /* Reserve room for the mark, window controls and all seven app actions. */
-    --commandbar-action-width: clamp(24px, (100vw - 150px) / 7, 32px);
-    --commandbar-left-inset: calc(8px + var(--metawork-window-chrome-leading));
+    --titlebar-action-width: clamp(24px, (100vw - 150px) / 7, 32px);
+    --titlebar-left-inset: calc(8px + var(--metawork-window-chrome-leading));
     gap: 4px;
   }
 
-  .app-commandbar
+  .window-titlebar
     :is(
-      .commandbar-leading-actions,
-      .commandbar-actions,
-      .commandbar-context-actions
+      .titlebar-leading-actions,
+      .titlebar-actions,
+      .titlebar-context-actions
     ) {
     gap: 2px;
   }
 
   html[data-metawork-renderer-window-controls="true"]
-    .app-commandbar
+    .window-titlebar
     .window-controls
     button {
     width: 32px;
   }
 
-  .app-commandbar .icon-button {
-    width: var(--commandbar-action-width);
+  .window-titlebar .icon-button {
+    width: var(--titlebar-action-width);
   }
 }
 
-.commandbar-context {
+.titlebar-context {
   display: flex;
   min-width: 0;
   align-items: center;
   gap: 7px;
 }
 
-.commandbar-task {
+.titlebar-task {
   overflow: hidden;
   color: var(--ui-content-primary);
   font-size: var(--text-reading);
@@ -4419,7 +4419,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   white-space: nowrap;
 }
 
-.commandbar-actions {
+.titlebar-actions {
   display: flex;
   min-width: 0;
   flex: 0 0 auto;
@@ -4429,33 +4429,33 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   grid-column: 3;
 }
 
-.commandbar-context-actions {
+.titlebar-context-actions {
   display: flex;
   min-width: 0;
   align-items: center;
   gap: 4px;
 }
-.commandbar-context-actions > .icon-button {
+.titlebar-context-actions > .icon-button {
   height: 32px;
   border-radius: 7px;
   font-size: 16px;
   cursor: pointer;
 }
-.commandbar-context-actions > .icon-button:hover,
-.commandbar-context-actions > .icon-button[aria-expanded="true"] {
+.titlebar-context-actions > .icon-button:hover,
+.titlebar-context-actions > .icon-button[aria-expanded="true"] {
   background: var(--ui-action-hover-surface);
   color: var(--ui-content-primary);
 }
-.commandbar-context-actions > .icon-button > svg {
+.titlebar-context-actions > .icon-button > svg {
   width: 16px;
   height: 16px;
 }
-.commandbar-task-panel-toggle {
+.titlebar-task-panel-toggle {
   flex: 0 0 auto;
 }
 
 @media (pointer: coarse) {
-  .commandbar-context-actions > .icon-button {
+  .titlebar-context-actions > .icon-button {
     width: 44px;
     height: 44px;
   }
@@ -11564,7 +11564,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
     background: var(--ui-overlay-scrim);
   }
 
-  .commandbar-actions {
+  .titlebar-actions {
     justify-self: end;
   }
 

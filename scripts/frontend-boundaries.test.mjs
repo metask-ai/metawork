@@ -1124,33 +1124,33 @@ test("Settings is a full content overlay that preserves the App mount", async ()
   assert.doesNotMatch(navigation, /export type ShellRoute\s*=[^;]*"settings"/);
   assert.match(
     shell,
-    /className="commandbar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-leading-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /className="commandbar-context"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-context"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /className="commandbar-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
+    /className="titlebar-actions"[\s\S]*?inert=\{overlay \? true : undefined\}/,
   );
   assert.match(
     shell,
-    /className="commandbar-actions"[\s\S]*?<\/div>\s*<WindowControls/,
+    /className="titlebar-actions"[\s\S]*?<\/div>\s*<WindowControls/,
   );
   for (const group of [
-    "commandbar-leading-actions",
-    "commandbar-context",
-    "commandbar-actions",
+    "titlebar-leading-actions",
+    "titlebar-context",
+    "titlebar-actions",
   ]) {
     assert.match(
       shell,
       new RegExp(
-        `className="${group}"[^>]*data-native-window-drag-exclude[\\s\\S]*?className="commandbar-inert-content"[\\s\\S]*?inert=\\{overlay \\? true : undefined\\}`,
+        `className="${group}"[^>]*data-native-window-drag-exclude[\\s\\S]*?className="titlebar-inert-content"[\\s\\S]*?inert=\\{overlay \\? true : undefined\\}`,
       ),
     );
   }
-  assert.match(css, /\.commandbar-inert-content\s*\{\s*display: contents;/);
+  assert.match(css, /\.titlebar-inert-content\s*\{\s*display: contents;/);
 
   assert.match(
     shell,
@@ -1291,8 +1291,8 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
     "utf8",
   );
 
-  assert.match(shell, /app-commandbar/);
-  assert.match(shell, /commandbar-actions/);
+  assert.match(shell, /window-titlebar/);
+  assert.match(shell, /titlebar-actions/);
   // The live region is the shell root's first child, outside the title bar
   // and the overlay's inert content, so it reads out with Settings open.
   assert.match(
@@ -1331,12 +1331,12 @@ test("Renderer draws declarative titlebar controls while Bridge and Host own nat
   assert.match(css, /--window-bar-height: 52px/);
   assert.doesNotMatch(
     css,
-    /\.app-commandbar::before\s*\{[^}]*border-right:/,
+    /\.window-titlebar::before\s*\{[^}]*border-right:/,
     "the resting sidebar divider starts below the titlebar",
   );
   assert.match(
     css,
-    /\.commandbar-leading-actions\s*\{[^}]*justify-self: start;/,
+    /\.titlebar-leading-actions\s*\{[^}]*justify-self: start;/,
     "the leading controls leave the rest of their titlebar column draggable",
   );
   assert.match(
@@ -1443,7 +1443,7 @@ test("feedback has no way back into the title bar", async () => {
   assert.doesNotMatch(feedback, /\blocal\?: boolean/);
   // The shell takes no feedback to show and draws no popover for it.
   assert.doesNotMatch(shell, /attention(Notice|Content|Busy|Announcement)/);
-  assert.doesNotMatch(shell, /<details\b|commandbar-alert/);
+  assert.doesNotMatch(shell, /<details\b|(?:commandbar|titlebar)-alert/);
 });
 
 test("overlay popups stay mounted while their root can animate closed", async () => {

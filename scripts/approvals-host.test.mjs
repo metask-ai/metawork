@@ -364,7 +364,7 @@ test("an accepted change updates its request before it waits for the committed v
   await app.publish();
   assert.equal(modeStatus(), t("permission.change.failure.budget_required"));
   assert.equal(modeTrigger().disabled, false);
-  // The menu shows the Host's failure; the command bar repeats nothing.
+  // The menu shows the Host's failure; the title bar repeats nothing.
   assert.equal(feedbackStore.get().entries["permission:3"], undefined);
   await act(async () => app.refreshes[0].resolve());
   assert.equal(app.refreshes.length, 1);
@@ -516,7 +516,7 @@ test("a request is observed as its snapshot is accepted, before the commit that 
   assert.equal(modeStatus(), t("permission.change.pending"));
   const renamed = () =>
     /Renamed approval task/.test(
-      document.querySelector(".commandbar-task")?.textContent ?? "",
+      document.querySelector(".titlebar-task")?.textContent ?? "",
     );
   let observed = null;
   const stop = feedbackStore.subscribe(() => {

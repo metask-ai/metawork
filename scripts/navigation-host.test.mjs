@@ -604,7 +604,7 @@ test("a notification for a Task the committed view does not list opens the Task 
   );
   assert.ok(
     document.querySelector(
-      ".app-commandbar :is(details, [role=alert], [role=status])",
+      ".window-titlebar :is(details, [role=alert], [role=status])",
     ) === null,
   );
   // A later view that lists it opens nothing: the wait has ended.
@@ -824,7 +824,7 @@ test("a request that needs the person is shown where it waits, with nothing else
   await waitFor(() => assert.ok(document.getElementById("ui-request-11")));
   // Nothing else points at it: not the title bar, not the Task panel.
   await act(async () =>
-    fireEvent.click(document.querySelector(".commandbar-task-panel-toggle")),
+    fireEvent.click(document.querySelector(".titlebar-task-panel-toggle")),
   );
   assert.ok(document.querySelector(".task-attention-locator") === null);
   assert.ok(

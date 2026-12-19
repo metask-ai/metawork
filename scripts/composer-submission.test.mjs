@@ -2061,9 +2061,7 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
   });
   await renderSubmissionApp(ctx);
   const user = userEvent.setup({ document });
-  const titlebar = within(
-    document.querySelector(".commandbar-leading-actions"),
-  );
+  const titlebar = within(document.querySelector(".titlebar-leading-actions"));
   const sidebar = within(document.getElementById("workspace-sidebar"));
   const toggle = titlebar.getByRole("button", { name: "Toggle task sidebar" });
   const shortcut = { name: "New task", exact: true };
@@ -5075,7 +5073,7 @@ test("the reply links to all outputs beneath its files while the header remains 
   assert.ok(
     opener.previousElementSibling?.classList.contains("run-deliverables"),
   );
-  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const toggle = document.querySelector(".titlebar-task-panel-toggle");
   assert.equal(toggle.textContent.trim(), "");
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   fireEvent.click(toggle);

@@ -1072,7 +1072,7 @@ function AppContent() {
       contextVisible={
         !settingsOpen && route === "workbench" && activeTask !== null
       }
-      headerActions={
+      titlebarActions={
         !settingsOpen && route === "workbench" ? (
           <>
             {activeTask && (

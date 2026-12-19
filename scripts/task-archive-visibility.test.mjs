@@ -355,7 +355,7 @@ test("the collapsed sidebar exposes New task after Search and focuses the new dr
     window.innerWidth = initialWidth;
   });
   const { user, snapshot } = await renderApp(ctx);
-  const leading = within(document.querySelector(".commandbar-leading-actions"));
+  const leading = within(document.querySelector(".titlebar-leading-actions"));
   const sidebar = leading.getByRole("button", { name: "Toggle task sidebar" });
   const newTask = { name: "New task", exact: true };
 
@@ -669,10 +669,7 @@ for (const activation of [
     await app.settleRename();
     await waitFor(() => {
       assert.ok(screen.queryByRole("textbox", { name: "Task name" }) === null);
-      assert.equal(
-        document.querySelector(".commandbar-task").textContent,
-        title,
-      );
+      assert.equal(document.querySelector(".titlebar-task").textContent, title);
       assert.equal(taskRows("3").length, 2);
       for (const row of taskRows("3")) assert.equal(row.textContent, title);
     });
@@ -752,10 +749,10 @@ test("rename Dialog traps focus and leaves the task title as display text", asyn
   const app = await renderApp(ctx);
   await app.openRename();
   assert.equal(
-    document.querySelector(".commandbar-task").textContent,
+    document.querySelector(".titlebar-task").textContent,
     "Archive target",
   );
-  assert.equal(document.querySelector(".commandbar-context input"), null);
+  assert.equal(document.querySelector(".titlebar-context input"), null);
   assert.ok(
     screen.getByRole("dialog").closest("[data-native-window-drag-exclude]"),
   );
@@ -831,7 +828,7 @@ for (const committed of [true, false]) {
     if (committed) {
       await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
       assert.equal(
-        document.querySelector(".commandbar-task").textContent,
+        document.querySelector(".titlebar-task").textContent,
         "Uncertain rename",
       );
     } else {
@@ -850,9 +847,9 @@ for (const committed of [true, false]) {
     assert.equal(app.renames.length, 1);
     assert.ok(
       !document.querySelector(
-        ".app-commandbar :is(details, [role=alert], [role=status])",
+        ".window-titlebar :is(details, [role=alert], [role=status])",
       ),
-      "a legacy timeout stops occupying the command bar after trusted synchronization",
+      "a legacy timeout stops occupying the title bar after trusted synchronization",
     );
   });
 }
@@ -884,7 +881,7 @@ test("legacy timeout synchronization failure belongs only to connection feedback
   assert.equal(document.querySelectorAll(".connection-notice").length, 1);
   assert.ok(
     document.querySelector(
-      ".app-commandbar :is(details, [role=alert], [role=status])",
+      ".window-titlebar :is(details, [role=alert], [role=status])",
     ) === null,
   );
 });

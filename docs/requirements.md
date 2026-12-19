@@ -55,7 +55,7 @@ Task 是用户可持续补充的产品工作上下文，绑定实际 Workspace �
 
 当前 Agent Session 因运行失败进入 poisoned 后，Host 必须在本轮 terminal、checkpoint 与资源引用全部收口后关闭并释放该 Session，再把同一 Task 转为可恢复的 detached 历史；用户后续发送消息沿既有 Conversation restore/fresh attach 路径继续，不要求结束 Task 或创建新 Task。Session close 或资源 release 失败时必须保留真实的 attached/closing 状态并拒绝伪恢复，不能丢弃 owner、泄漏资源或自动无限重试。Host 确认可重试时允许用户在原 Task 重试关闭，完成后按普通会话恢复资格继续，失败消息仍需显式重发。
 
-MCP 不可用不得阻止普通 Text Task 创建。每轮 Run 开始前，Task 的 MCP 工具集合按此刻新建 Task 会得到的集合重新确定；进行中的 Run 不变。命令栏中的只读任务信息显示最近一轮开始时（尚无 Run 时为创建时）的 MCP 状态，区分有可用工具、MCP 已就绪但没有放行的工具，以及 MCP 不可用；本进程内没有该事实时不显示。该信息不能包含 server、tool 或 credential 细节。
+MCP 不可用不得阻止普通 Text Task 创建。每轮 Run 开始前，Task 的 MCP 工具集合按此刻新建 Task 会得到的集合重新确定；进行中的 Run 不变。标题栏中的只读任务信息显示最近一轮开始时（尚无 Run 时为创建时）的 MCP 状态，区分有可用工具、MCP 已就绪但没有放行的工具，以及 MCP 不可用；本进程内没有该事实时不显示。该信息不能包含 server、tool 或 credential 细节。
 
 ### Turn / Run
 

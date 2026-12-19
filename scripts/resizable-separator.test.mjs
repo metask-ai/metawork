@@ -594,7 +594,7 @@ for (const [platform, size] of [
 
     const taskTitle = "A long title for the active conversation";
     const { root, resizeViewport } = renderTaskPanelShell(1200, { taskTitle });
-    const titles = ".commandbar-task, .task-stage-title";
+    const titles = ".titlebar-task, .task-stage-title";
     assert.equal(root.querySelectorAll(titles).length, 1);
     const title = root.querySelector(titles);
     assert.equal(title.textContent, taskTitle);
@@ -604,7 +604,7 @@ for (const [platform, size] of [
       assert.equal(title.title, taskTitle);
       assert.equal(title.closest("[data-native-window-drag]"), null);
     } else {
-      assert.ok(title.matches(".commandbar-context .commandbar-task"));
+      assert.ok(title.matches(".titlebar-context .titlebar-task"));
     }
     resizeViewport(390);
     assert.equal(root.querySelector(titles), title);
@@ -629,12 +629,12 @@ test("native titlebar declarations exclude controls and the hittable inert outer
     return header;
   };
   renderTaskPanelShell(1200, {
-    headerActions: createElement("button", null, "Dynamic task action"),
+    titlebarActions: createElement("button", null, "Dynamic task action"),
   });
   const header = audit();
   assert.equal(
     header
-      .querySelector(".commandbar-task")
+      .querySelector(".titlebar-task")
       .closest("[data-native-window-drag-exclude]"),
     null,
     "ordinary title text must remain draggable",

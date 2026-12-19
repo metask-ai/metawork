@@ -3980,7 +3980,7 @@ test("Shell composition latch ends with focus leaving the composing field", () =
   });
   composer.textarea.focus();
   fireEvent.compositionStart(composer.textarea);
-  const toggle = document.querySelector(".commandbar-task-panel-toggle");
+  const toggle = document.querySelector(".titlebar-task-panel-toggle");
   act(() => toggle.focus());
   fireEvent.keyDown(toggle, { key: "Escape" });
   assert.equal(closed, 1);
