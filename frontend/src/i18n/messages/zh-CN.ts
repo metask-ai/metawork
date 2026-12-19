@@ -79,7 +79,6 @@ export const zhCN: Record<MessageId, string> = {
     "定时任务更新结果尚未确认，请先在定时任务页恢复后再重试。",
   "feedback.details": "技术详情",
   "feedback.dismiss": "关闭这条提示",
-  "feedback.open": "查看反馈（{count}）",
   "account.feedback.rate_limited": "Metask 暂时限制了登录请求，请稍后再试。",
   "account.feedback.service_unavailable": "Metask 服务暂时不可用，请稍后再试。",
   "account.feedback.credential_read":
@@ -656,6 +655,8 @@ export const zhCN: Record<MessageId, string> = {
   "workspace.remove_close_failed": "上次关闭任务未完成，目录访问权限已保留。",
   "workspace.removing_short": "正在移除",
   "task.list": "任务",
+  "tasks.notification_task_missing":
+    "找不到通知里的任务，它可能已被删除或归档。",
   "task.expand_projects": "展开项目",
   "task.collapse_projects": "收起项目",
   "task.pinned": "置顶",
@@ -2660,8 +2661,6 @@ export const zhCN: Record<MessageId, string> = {
     "绑定的是另一个 Metask 账号；切回该账号，或编辑换成当前账号的模型。",
   "scheduled.admission.model_unavailable":
     "所选模型已不可用，到时不会运行；请编辑换一个模型。",
-  "scheduled.notification_unavailable":
-    "通知中的任务当前不可用，请刷新并查看任务列表。",
   "notification.schedule.completed": "定时任务已完成",
   "notification.schedule.completed_unapproved":
     "定时任务已完成，有步骤未获批准",

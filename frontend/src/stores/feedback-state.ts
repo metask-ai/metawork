@@ -16,7 +16,6 @@ export type ShellStatus = {
   values?: Record<string, string>;
   diagnostic?: string;
   sourceId?: MessageId;
-  local?: boolean;
 };
 
 export type FeedbackEntry = ShellStatus & {
@@ -92,7 +91,6 @@ function sameStatus(left: ShellStatus, right: ShellStatus): boolean {
     statusKey(left.audience) === statusKey(right.audience) &&
     left.diagnostic === right.diagnostic &&
     left.sourceId === right.sourceId &&
-    left.local === right.local &&
     JSON.stringify(left.values) === JSON.stringify(right.values)
   );
 }
@@ -204,28 +202,6 @@ export function dismissFeedback(
     ...state,
     entries: { ...state.entries, [key]: { ...entry, dismissed: true } },
   };
-}
-
-/**
- * Task history and local business results never enter the global collection,
- * and neither does the connection: its notice is by the input. The
- * account's results are its own operations', shown where they began.
- */
-export function statusVisibleInCommandBar(status: ShellStatus): boolean {
-  return (
-    status.tone === "attention" &&
-    !status.local &&
-    status.audience.scope === "execution"
-  );
-}
-
-export function selectCommandBarFeedback(
-  state: ShellStatusState,
-): FeedbackEntry[] {
-  return Object.values(state.entries).filter(
-    (entry): entry is FeedbackEntry =>
-      !!entry && !entry.dismissed && statusVisibleInCommandBar(entry),
-  );
 }
 
 /**

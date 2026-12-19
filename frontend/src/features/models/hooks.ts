@@ -43,7 +43,7 @@ import { snapshotStore } from "../../stores/snapshot.ts";
 import { editCustomModel } from "./edit-custom-model.ts";
 
 /**
- * The command bar's operation feedback: an operation begins pending and
+ * The operation feedback: an operation begins pending and
  * settles with its result. The feedback store's writer, which only the app
  * layer holds (R8), is handed in.
  */
@@ -73,7 +73,7 @@ type ModelsHost = Pick<BridgeClient, "models">;
  * security epoch the Host answered in.
  */
 export type ModelConfiguration = {
-  /** Asks for the catalog again, with its command bar feedback. */
+  /** Asks for the catalog again, with its feedback. */
   refreshCatalog(): void;
   resetStore(expectedRevision: string): Promise<boolean>;
   createCustomProvider: (
@@ -225,7 +225,7 @@ type EffortModel = Pick<
 
 /**
  * The reasoning effort of the model the composer shows: one choice at a
- * time in a generation, with its command bar feedback. A result or a
+ * time in a generation, with its feedback. A result or a
  * failure awaits the committed view in its generation before it shows; one
  * that ends in a newer generation shows nothing, and a choice can be made
  * at once in the new one.

@@ -54,7 +54,6 @@ test("begin shows the operation pending; settle shows its result, announced in v
   const token = feedbackWriter.begin("task-archive:task-1", task);
   assert.deepEqual(feedbackStore.get().entries["task-archive:task-1"], {
     ...quietStatus("feedback.pending", task),
-    local: true,
     key: "task-archive:task-1",
     lifecycle: "result",
     cycle: 1,
@@ -69,7 +68,6 @@ test("begin shows the operation pending; settle shows its result, announced in v
     state.entries["task-archive:task-1"].id,
     "task.project_change_failed",
   );
-  assert.equal(state.entries["task-archive:task-1"].local, true);
   assert.equal(state.announcement.status.id, "task.project_change_failed");
 
   // Out of view (another Task), the result is kept but not announced.
@@ -121,7 +119,10 @@ test("observeLocal records a local result, announced only in view", () => {
     "permission:task-1",
     attentionStatus("permission.change.not_confirmed", task),
   );
-  assert.equal(feedbackStore.get().entries["permission:task-1"].local, true);
+  assert.equal(
+    feedbackStore.get().entries["permission:task-1"].id,
+    "permission.change.not_confirmed",
+  );
   assert.equal(feedbackStore.get().announcement, null);
   feedbackWriter.setContext(inView);
   feedbackWriter.observeLocal(

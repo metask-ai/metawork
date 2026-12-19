@@ -613,9 +613,7 @@ test("the approval step follows the account's: its announcement is the one read"
     "account.error.metask_access",
     "permission.change.not_confirmed",
   ]);
-  const announced = document.querySelector(
-    ".commandbar-alert-slot [role=status]",
-  );
+  const announced = document.querySelector(".app-window > [role=status]");
   assert.equal(announced?.textContent, t("permission.change.not_confirmed"));
 });
 

@@ -89,7 +89,6 @@ export const enUS = {
     "The schedule update could not be confirmed. Open Scheduled tasks to recover it before trying again.",
   "feedback.details": "Technical details",
   "feedback.dismiss": "Dismiss this notice",
-  "feedback.open": "View feedback ({count})",
   "account.feedback.rate_limited":
     "Metask is limiting sign-in requests right now. Try again later.",
   "account.feedback.service_unavailable":
@@ -736,6 +735,8 @@ export const enUS = {
     "Some tasks could not be closed. Folder access has been retained.",
   "workspace.removing_short": "Removing",
   "task.list": "Tasks",
+  "tasks.notification_task_missing":
+    "Couldn't find the task from that notification. It may have been deleted or archived.",
   "task.expand_projects": "Expand projects",
   "task.collapse_projects": "Collapse projects",
   "task.pinned": "Pinned",
@@ -3008,8 +3009,6 @@ export const enUS = {
     "Bound to another Metask account. Switch back to it, or edit it to use a model from this account.",
   "scheduled.admission.model_unavailable":
     "The selected model is no longer available, so it will not run. Edit it to choose another model.",
-  "scheduled.notification_unavailable":
-    "The task from this notification is unavailable. Refresh and check your tasks.",
   "notification.schedule.completed": "Scheduled task completed",
   "notification.schedule.completed_unapproved":
     "Scheduled task finished; some steps were not approved",

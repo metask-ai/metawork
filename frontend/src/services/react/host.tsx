@@ -119,7 +119,7 @@ function useHostContext() {
 /**
  * Holds the BridgeClient and the lifetime of its AppConnection, and provides
  * the session they report, and the shared pending registry. `client` is for
- * tests; the Renderer makes its own. `feedback` is the command bar the app
+ * tests; the Renderer makes its own. `feedback` is the feedback port the app
  * layer wires in for useHostCommand; without it, no feedback is shown.
  */
 export function HostProvider(props: {

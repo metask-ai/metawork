@@ -403,7 +403,6 @@ test("an accepted sign-out shows its result by its control once its attempt ends
     result("account:logout")?.id,
     "account.feedback.credential_delete",
   );
-  assert.equal(result("account:logout")?.local, true);
   await act(async () => app.refreshes[0].resolve());
   assert.equal(app.view.result.current.busy, false);
   // A sign-out is not a sign-in that failed: nothing is read out for it

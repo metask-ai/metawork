@@ -9746,7 +9746,11 @@ test("App Workspace selection failure stays by its draft with source diagnostics
     "The workspace could not be opened. Choose it again.",
     { selector: ".composer-workspace-notice > p" },
   );
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   const disclosure = notice.parentElement.querySelector("details");
   assert.ok(disclosure);
   assert.equal(disclosure.open, false);
@@ -9799,7 +9803,11 @@ test("App compact errors stay local and their diagnostics survive dismissing the
       /Context compaction could not be started/,
     ),
   );
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   fireEvent.click(screen.getByRole("button", { name: "Dismiss this notice" }));
   await waitFor(() =>
     assert.ok(document.querySelector(".feedback-notice") === null),
@@ -10345,7 +10353,11 @@ test("App stop uncertainty survives successful reads and a new Run until its tar
   await selectRecentTask(/First task/);
   fireEvent.click(screen.getByRole("button", { name: "Stop task" }));
   await screen.findByText("Stop result not yet confirmed");
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   const source = f.snapshot.tasks[0];
   const stopped = structuredClone(source.runs[0]);
   source.runs = [{ ...structuredClone(stopped), id: "99" }];
@@ -10617,7 +10629,11 @@ test("App balance prompt never replays a historical failure and respects an in-f
   // one's nor the title bar's.
   const result = () => document.querySelector(".run-terminal-action-result");
   assert.ok(result() === null);
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   await selectRecentTask(/First task/);
   await waitFor(() =>
     assert.equal(
@@ -10630,7 +10646,11 @@ test("App balance prompt never replays a historical failure and respects an in-f
       .closest(".run-terminal-actions")
       .querySelector(".ai-activity-external"),
   );
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   assert.equal(requests.mock.callCount(), 1);
 });
 
@@ -13185,7 +13205,11 @@ test("App shows a lost sync by the input with one retry, keeps the draft and nev
   // One notice, by the input, and nothing in the title bar.
   assert.ok(notice().closest(".composer-bar"));
   assert.equal(document.querySelectorAll(".connection-notice").length, 1);
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   assert.equal(document.querySelector(".task-sync-failure"), null);
   assert.match(notice().textContent, /Retrying automatically/);
   assert.equal(draft.value, "Keep this local draft");
@@ -13241,11 +13265,15 @@ test("a lost sync stays quiet while it retries, then its notice is read out once
   // The bounded reads end after about 1.9 s; the notice waits 3 s more.
   await act(async () => new Promise((resolve) => setTimeout(resolve, 2600)));
   assert.ok(document.querySelector(".connection-notice") === null);
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
     timeout: 8000,
   });
-  const live = document.querySelector(".commandbar-alert-slot > [role=status]");
+  const live = document.querySelector(".app-window > [role=status]");
   await waitFor(() => assert.match(live.textContent, /Can.t sync right now/));
 });
 

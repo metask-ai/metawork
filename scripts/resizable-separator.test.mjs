@@ -119,7 +119,6 @@ function renderTaskPanelShell(viewportWidth, overrides = {}) {
         {
           taskTitle: "Task",
           contextVisible: true,
-          attentionNotice: null,
           onSearch() {},
           navigation: (dismissDrawer) =>
             createElement(
@@ -631,7 +630,6 @@ test("native titlebar declarations exclude controls and the hittable inert outer
   };
   renderTaskPanelShell(1200, {
     headerActions: createElement("button", null, "Dynamic task action"),
-    attentionNotice: "Connection failed",
   });
   const header = audit();
   assert.equal(
@@ -644,7 +642,6 @@ test("native titlebar declarations exclude controls and the hittable inert outer
   cleanup();
   renderTaskPanelShell(390, {
     overlayOpen: true,
-    attentionNotice: "Connection failed",
   });
   audit();
   for (const element of document.querySelectorAll("header [inert]")) {

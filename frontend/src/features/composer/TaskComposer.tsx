@@ -190,7 +190,7 @@ export function TaskComposer({
     statuses.entries[`workspace:selection:${composerDraftScope}`];
   const taskOperationFeedback = Object.values(statuses.entries).filter(
     (entry) =>
-      entry?.local &&
+      entry &&
       !entry.key.startsWith("task:project:") &&
       // A recharge page a Run's card asked for answers on that card.
       !entry.key.startsWith("account:recharge:run:") &&

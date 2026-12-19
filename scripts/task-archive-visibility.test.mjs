@@ -849,7 +849,9 @@ for (const committed of [true, false]) {
     }
     assert.equal(app.renames.length, 1);
     assert.ok(
-      !document.querySelector(".commandbar-alert"),
+      !document.querySelector(
+        ".app-commandbar :is(details, [role=alert], [role=status])",
+      ),
       "a legacy timeout stops occupying the command bar after trusted synchronization",
     );
   });
@@ -880,7 +882,11 @@ test("legacy timeout synchronization failure belongs only to connection feedback
   // The lost sync is the connection's to say, once, by the input; nothing
   // about it reaches the title bar.
   assert.equal(document.querySelectorAll(".connection-notice").length, 1);
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
 });
 
 for (const patch of [

@@ -253,8 +253,7 @@ async function setup(
 
 const text = (id, values) => translate("en-US", id, values);
 /** The window's one live region, which reads out what it is given once. */
-const liveRegion = () =>
-  document.querySelector(".commandbar-alert-slot > [role=status]");
+const liveRegion = () => document.querySelector(".app-window > [role=status]");
 const accountNotices = () =>
   document.querySelectorAll(".settings-page .feedback-notice");
 
@@ -365,7 +364,11 @@ test("a restored sign-out reason shows in Account settings without being read ou
   const app = await setup(ctx);
   const live = liveRegion();
   assert.equal(live.textContent, "");
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   const user = await app.openAccount();
   const reason = text("account.feedback.service_unavailable");
   assert.equal(accountNotices()[0]?.textContent, reason);
@@ -457,7 +460,11 @@ test("an accepted command with failed sync has only connection sync feedback; re
       ),
     { timeout: 7000 },
   );
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   assert.equal(accountNotices().length, 0);
   assert.doesNotMatch(
     document.querySelector(".settings-page").textContent,
@@ -474,7 +481,11 @@ test("an accepted command with failed sync has only connection sync feedback; re
     ),
   );
   assert.ok(document.querySelector(".connection-notice") === null);
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   assert.equal(app.controls.attempts, 1);
   await app.openAccount();
   assert.ok(accountNotices()[0].textContent.includes(reason));
@@ -553,7 +564,11 @@ test("a lost sync takes the sign-in notice's place under the input, and gives it
     timeout: 7000,
   });
   assert.ok(signIn() === null);
-  assert.ok(document.querySelector(".commandbar-alert") === null);
+  assert.ok(
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null,
+  );
   app.controls.failRead = false;
   const retry = screen.getByRole("button", { name: "Retry syncing" });
   act(() => retry.focus());
@@ -600,7 +615,9 @@ test("a new authoritative recent result removes the old account error without de
     assert.equal(accountNotices().length, 0, "account notice must be absent"),
   );
   assert.ok(
-    !document.querySelector(".commandbar-alert"),
+    !document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ),
     "global marker must be absent",
   );
   assert.equal(liveRegion().textContent, "");
@@ -703,6 +720,29 @@ test("the account observes a snapshot as it is accepted, before the commit that 
     revision: app.snapshot.revision,
     shown: false,
   });
+});
+
+test("the window reads out from the shell's root, with Settings open too, and the title bar holds no feedback", async (ctx) => {
+  const app = await setup(ctx, "none");
+  const live = liveRegion();
+  assert.ok(live, "the live region is mounted from the start");
+  assert.ok(live.parentElement.matches("main.app-window"));
+  const noFeedback = () =>
+    document.querySelector(
+      ".app-commandbar :is(details, [role=alert], [role=status])",
+    ) === null;
+  assert.ok(noFeedback());
+  await app.openAccount();
+  assert.ok(liveRegion() === live, "the same region, not a new one");
+  assert.ok(live.closest("[inert]") === null);
+  assert.ok(noFeedback());
+  // Metask ends the login while Settings is open: it is read out there.
+  app.snapshot.account.errorCode = "metask_unauthorized";
+  await app.publish();
+  await waitFor(() =>
+    assert.equal(live.textContent, text("account.error.metask_access")),
+  );
+  assert.ok(noFeedback());
 });
 
 test("opening Account settings sends no account command", async (ctx) => {

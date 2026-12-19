@@ -47,7 +47,6 @@ import {
   dismissFeedback,
   observeFeedback,
   resetFeedback,
-  selectCommandBarFeedback,
   type ShellStatus,
 } from "../stores/feedback-state.ts";
 import { feedbackStore } from "../stores/feedback.ts";
@@ -64,7 +63,6 @@ import {
   type ConnectionOutage,
 } from "./ConnectionNotice.tsx";
 import { Icon } from "../components/ui/Icon.tsx";
-import { FeedbackNotice } from "../components/ui/FeedbackNotice.tsx";
 import { DiagnosticDisclosure } from "../components/ui/DiagnosticDisclosure.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
@@ -144,6 +142,7 @@ import {
   useHostCommandPending,
   useHostCommandsPending,
 } from "../services/react/host-command.ts";
+import { reportRendererError } from "../services/renderer-errors.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
@@ -183,6 +182,7 @@ function AppContent() {
   const {
     place: { route, settingsOpen, searchOpen },
     settingsFocus,
+    notificationTaskMissing,
   } = useStore(navigationStore);
   const inboxAvailable = appState.snapshot.inbox.state !== "unavailable";
   const inboxOpen = route === "inbox";
@@ -432,7 +432,6 @@ function AppContent() {
         const audience = entry?.audience;
         const removedTask =
           snapshotLoaded &&
-          entry?.local &&
           audience?.scope === "task" &&
           !snapshot.taskIndex.some((task) => task.id === audience.taskId);
         if (staleDraft || removedTask) {
@@ -684,10 +683,11 @@ function AppContent() {
   // Subscribe before connection bootstrap, including a queued native click.
   useEffect(() => {
     if (!client.available()) return;
-    return client.onTaskOpen(
-      navigation.taskOpenRequested,
-      navigation.notificationUnavailable,
-    );
+    return client.onTaskOpen(navigation.taskOpenRequested, (error) => {
+      // An event the Renderer cannot read is a fault of its own.
+      reportRendererError("error", error);
+      navigation.notificationTaskMissing();
+    });
   }, [client, navigation.taskOpenRequested]);
   // System notifications are written here and shown by the Host, which does
   // not know the language. Register before connection bootstrap, so the first
@@ -905,8 +905,6 @@ function AppContent() {
     ? activeTask.title || t("task.item", { id: activeTask.id })
     : selectedTaskSummary?.title ||
       t(newTaskDraftActive ? "task.new" : "task.open");
-  const commandBarFeedback = selectCommandBarFeedback(statuses);
-  const commandBarStatus = commandBarFeedback[0] ?? null;
   // The connection's notice, where the person works: by the input on the
   // workbench, at the top of a page without one (and of Settings).
   const connectionNotice = (placement: "composer" | "page") =>
@@ -943,7 +941,7 @@ function AppContent() {
   const currentStopFeedback = composerState.submission.stopFeedback;
   const taskOperationFeedback = Object.values(statuses.entries).filter(
     (entry) =>
-      entry?.local &&
+      entry &&
       !entry.key.startsWith("task:project:") &&
       // A recharge page a Run's card asked for answers on that card.
       !entry.key.startsWith("account:recharge:run:") &&
@@ -1146,14 +1144,7 @@ function AppContent() {
           ? activeTaskTitle
           : undefined
       }
-      attentionNotice={
-        commandBarFeedback.length > 1
-          ? t("feedback.open", { count: String(commandBarFeedback.length) })
-          : commandBarStatus
-            ? t(commandBarStatus.id, commandBarStatus.values)
-            : null
-      }
-      attentionAnnouncement={
+      announcement={
         statuses.announcement
           ? {
               key: statuses.announcement.sequence,
@@ -1164,18 +1155,7 @@ function AppContent() {
             }
           : null
       }
-      attentionContent={
-        <div className="feedback-list">
-          {commandBarFeedback.map((entry) => (
-            <FeedbackNotice
-              key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
-              title={t(entry.id, entry.values)}
-              diagnostic={entry.diagnostic}
-              detailsLabel={t("feedback.details")}
-            />
-          ))}
-        </div>
-      }
+      revealTaskList={notificationTaskMissing}
       navigation={(dismissDrawer) => (
         <div className="primary-sidebar">
           <nav className="primary-navigation" aria-label={t("app.navigation")}>
@@ -1328,6 +1308,24 @@ function AppContent() {
                         // flight, the button would do nothing.
                         addProjectDisabled={workspaceChoosing}
                         addProjectNotice={<AddProjectNotice />}
+                        notice={
+                          notificationTaskMissing !== null ? (
+                            <div className="task-list-notice">
+                              <p>{t("tasks.notification_task_missing")}</p>
+                              <button
+                                type="button"
+                                className="icon-button focus-ring"
+                                aria-label={t("feedback.dismiss")}
+                                title={t("feedback.dismiss")}
+                                onClick={
+                                  navigation.dismissNotificationTaskMissing
+                                }
+                              >
+                                <Icon name="close" />
+                              </button>
+                            </div>
+                          ) : undefined
+                        }
                         renderWorkspaceHeading={(workspace, heading) => (
                           <ProjectHeading
                             workspace={workspace}

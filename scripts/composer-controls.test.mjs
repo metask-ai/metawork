@@ -3886,7 +3886,7 @@ test("Composer menu Escape closes only the menu before stopping can be armed", a
       { selectionId: "alpha", displayName: "Alpha" },
       { selectionId: "beta", displayName: "Beta" },
     ],
-    shell: composerShell({ attentionNotice: null }),
+    shell: composerShell(),
   });
   const user = userEvent.setup({ document });
   const trigger = screen.getByRole("combobox", { name: "Model" });
@@ -3903,34 +3903,20 @@ test("Composer menu Escape closes only the menu before stopping can be armed", a
   assert.equal(stops, 1);
 });
 
-for (const action of ["submit", "feedback"]) {
-  test(`changing draft kind in the same editor keeps IME protected before ${action}`, () => {
-    const composer = renderSkillComposer({ shell: composerShell() });
-    const details = document.querySelector(".commandbar-alert");
-    if (action === "feedback")
-      fireEvent.click(details.querySelector("summary"));
-    composer.input.focus();
-    fireEvent.compositionStart(composer.input);
-    act(() => composer.setDraft({ kind: "text", text: "next draft" }));
-    const input = screen.getByRole("combobox", { name: "" });
-    assert.equal(composer.input, input);
-    assert.equal(document.activeElement, input);
-    if (action === "submit") {
-      fireEvent.keyDown(input, { key: "Enter" });
-      assert.equal(composer.submissions(), 0);
-      fireEvent.compositionEnd(input);
-      fireEvent.keyDown(input, { key: "Enter" });
-      assert.equal(composer.submissions(), 1);
-    } else {
-      fireEvent.keyDown(input, { key: "Escape", isComposing: true });
-      assert.equal(details.open, true);
-      fireEvent.compositionEnd(input);
-      fireEvent.keyDown(input, { key: "Escape" });
-      assert.equal(details.open, false);
-      assert.equal(composer.submissions(), 0);
-    }
-  });
-}
+test("changing draft kind in the same editor keeps IME protected before submit", () => {
+  const composer = renderSkillComposer({ shell: composerShell() });
+  composer.input.focus();
+  fireEvent.compositionStart(composer.input);
+  act(() => composer.setDraft({ kind: "text", text: "next draft" }));
+  const input = screen.getByRole("combobox", { name: "" });
+  assert.equal(composer.input, input);
+  assert.equal(document.activeElement, input);
+  fireEvent.keyDown(input, { key: "Enter" });
+  assert.equal(composer.submissions(), 0);
+  fireEvent.compositionEnd(input);
+  fireEvent.keyDown(input, { key: "Enter" });
+  assert.equal(composer.submissions(), 1);
+});
 
 test("Composer buttons retain native Enter activation without a duplicate submit", async () => {
   const composer = renderComposer();
@@ -3944,8 +3930,6 @@ function composerShell(overrides = {}) {
   return {
     taskTitle: "Keyboard test",
     contextVisible: true,
-    attentionNotice: "Earlier stop failed",
-    attentionContent: createElement("button", null, "Retry stop"),
     onSearch() {},
     left: null,
     rightPanel: createElement("div", null, "Task details"),
@@ -3957,82 +3941,40 @@ function composerShell(overrides = {}) {
   };
 }
 
-test("Shell closes feedback before Composer can arm Escape and preserves right-panel handling", () => {
+test("Shell preserves IME Escape and native confirmation", () => {
   let stops = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
     stopAction: "run",
     onStop: () => stops++,
     shell: composerShell(),
   });
-  const details = document.querySelector(".commandbar-alert");
-  const summary = details.querySelector("summary");
-  fireEvent.click(summary);
-  assert.equal(details.open, true);
   composer.textarea.focus();
-  let preventedAtEditor = false;
-  composer.textarea.addEventListener(
-    "keydown",
-    (event) => {
-      preventedAtEditor = event.defaultPrevented;
-    },
-    { once: true },
-  );
-  fireEvent.keyDown(composer.textarea, { key: "Escape" });
-  assert.equal(preventedAtEditor, true);
-  assert.equal(details.open, false);
-  assert.equal(document.activeElement, summary);
-  assert.ok(screen.getByRole("button", { name: "Stop task" }));
-  composer.textarea.focus();
-  fireEvent.keyDown(composer.textarea, { key: "Escape" });
-  assert.equal(stops, 0);
-  assert.ok(screen.getByRole("button", { name: "Press Esc again to stop" }));
-  fireEvent.keyDown(composer.textarea, { key: "Escape" });
-  assert.equal(stops, 1);
-});
-
-for (const feedbackOpen of [false, true]) {
-  test(`Shell preserves IME Escape and native confirmation with feedback ${feedbackOpen ? "open" : "closed"}`, () => {
-    let stops = 0;
-    const composer = renderComposer({
-      stopAction: "run",
-      onStop: () => stops++,
-      shell: composerShell(),
-    });
-    const details = document.querySelector(".commandbar-alert");
-    if (feedbackOpen) fireEvent.click(details.querySelector("summary"));
-    composer.textarea.focus();
-    const original = composer.textarea.value;
-    for (const marker of [{ isComposing: true }, { keyCode: 229 }]) {
-      for (const key of ["Escape", "Enter"]) {
-        assert.equal(
-          fireEvent.keyDown(composer.textarea, { key, ...marker }),
-          true,
-        );
-        assert.equal(details.open, feedbackOpen);
-        assert.equal(document.activeElement, composer.textarea);
-      }
-    }
-    fireEvent.compositionStart(composer.textarea);
+  const original = composer.textarea.value;
+  for (const marker of [{ isComposing: true }, { keyCode: 229 }]) {
     for (const key of ["Escape", "Enter"]) {
       assert.equal(
-        fireEvent.keyDown(composer.textarea, { key, isComposing: false }),
+        fireEvent.keyDown(composer.textarea, { key, ...marker }),
         true,
       );
-      assert.equal(details.open, feedbackOpen);
+      assert.ok(document.activeElement === composer.textarea);
     }
-    fireEvent.compositionEnd(composer.textarea);
-    assert.equal(composer.textarea.value, original);
-    assert.equal(composer.submissions(), 0);
-    assert.equal(stops, 0);
-  });
-}
+  }
+  fireEvent.compositionStart(composer.textarea);
+  for (const key of ["Escape", "Enter"])
+    assert.equal(
+      fireEvent.keyDown(composer.textarea, { key, isComposing: false }),
+      true,
+    );
+  fireEvent.compositionEnd(composer.textarea);
+  assert.equal(composer.textarea.value, original);
+  assert.equal(composer.submissions(), 0);
+  assert.equal(stops, 0);
+});
 
 test("Shell composition latch ends with focus leaving the composing field", () => {
   let closed = 0;
   const composer = renderComposer({
     shell: composerShell({
-      attentionNotice: null,
       onDismissRightPanel: () => closed++,
     }),
   });

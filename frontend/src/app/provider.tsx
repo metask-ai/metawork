@@ -15,8 +15,8 @@ declare module "../services/react/host-command.ts" {
   }
 }
 
-/** The command bar, as useHostCommand begins and settles its feedback. */
-const commandBar: HostFeedbackPort = {
+/** The feedback port, as useHostCommand begins and settles its feedback. */
+const feedbackPort: HostFeedbackPort = {
   begin(source, audience) {
     const token = feedbackWriter.begin(source, audience);
     return (status, securityEpoch) =>
@@ -25,7 +25,7 @@ const commandBar: HostFeedbackPort = {
 };
 
 /**
- * What the App composes around itself: the Host session, the command bar it
+ * What the App composes around itself: the Host session, the feedback it
  * reports to, and the lifetime of the stores the app layer writes. The
  * stores are module state, so they start and end empty with this provider,
  * the way the App's own state did.
@@ -41,5 +41,5 @@ export function AppProvider(props: { children: ReactNode }) {
       navigationWriter.reset();
     };
   }, []);
-  return <HostProvider feedback={commandBar}>{props.children}</HostProvider>;
+  return <HostProvider feedback={feedbackPort}>{props.children}</HostProvider>;
 }

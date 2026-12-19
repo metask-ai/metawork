@@ -886,7 +886,7 @@ test("a sign-in the store refused says why under the input, read out once (#653)
   await waitFor(() => assert.ok(notice()?.textContent.includes(reason)));
   assert.ok(notice().textContent.includes(text("account.sign_in_incomplete")));
   assert.ok(!notice().textContent.includes(text("model_setup.sign_in")));
-  const live = document.querySelector(".commandbar-alert-slot > [role=status]");
+  const live = document.querySelector(".app-window > [role=status]");
   assert.equal(
     live.textContent,
     translate("en-US", "account.sign_in_incomplete_because", { reason }),

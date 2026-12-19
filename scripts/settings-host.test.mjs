@@ -122,8 +122,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-/** The command bar, wired to the feedback store as app/provider.tsx does. */
-const commandBar = {
+/** The feedback port, wired to the feedback store as app/provider.tsx does. */
+const feedbackPort = {
   begin(source, audience) {
     const token = feedbackWriter.begin(source, audience);
     return (status, securityEpoch) =>
@@ -206,7 +206,7 @@ function hostHarness(ctx) {
           t: (id, values) => translate("en-US", id, values),
         },
       },
-      createElement(HostProvider, { client, feedback: commandBar }, children),
+      createElement(HostProvider, { client, feedback: feedbackPort }, children),
     );
   const raise = (name, ...values) =>
     act(() => connections.at(-1).callbacks[name](...values));
@@ -865,10 +865,12 @@ test("the user-added models form belongs to its generation: a new one closes wha
 /** The result of a sign-out of the person's, as the account settles it. */
 function writeAccountFeedback(key, id, details = {}) {
   feedbackWriter.update((current) =>
-    observeFeedback(current, key, "result", {
-      ...attentionStatus(id, { scope: "account" }, details),
-      local: true,
-    }),
+    observeFeedback(
+      current,
+      key,
+      "result",
+      attentionStatus(id, { scope: "account" }, details),
+    ),
   );
 }
 
@@ -1005,7 +1007,7 @@ test("the Account section's cancel waits for a cancellation in flight", async (c
   assert.equal(cancel().disabled, true);
 });
 
-test("an archived task shows the diagnostics of its own local feedback only", async (ctx) => {
+test("an archived task shows the diagnostics of its own feedback only", async (ctx) => {
   await renderSettings(ctx, {
     taskIndex: [archivedTask("t1", "Report"), archivedTask("t2", "Draft")],
   });
@@ -1018,17 +1020,13 @@ test("an archived task shows the diagnostics of its own local feedback only", as
         { diagnostic: "disk full" },
       ),
     );
-    feedbackWriter.update((current) =>
-      observeFeedback(
-        current,
-        "task:t2",
-        "result",
-        attentionStatus(
-          "permission.change.not_confirmed",
-          { scope: "task", taskId: "t2" },
-          { diagnostic: "not ours" },
-        ),
-      ),
+    // Another Task's result, with nothing to diagnose.
+    feedbackWriter.observeLocal(
+      "task:t2",
+      attentionStatus("permission.change.not_confirmed", {
+        scope: "task",
+        taskId: "t2",
+      }),
     );
   });
   openSection("settings.archived_tasks");

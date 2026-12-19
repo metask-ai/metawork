@@ -3,15 +3,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  attentionStatus,
-  createFeedbackState,
-  observeFeedback,
-  quietStatus,
-  selectCommandBarFeedback,
-  statusVisibleInCommandBar,
-} from "../frontend/src/stores/feedback-state.ts";
-
-import {
   newTaskDraftMoveDecision,
   newTaskDraftStorageId,
   unscopedNewTaskDraftId,
@@ -302,70 +293,6 @@ test("a new Task draft is not mistaken for an in-flight Run", () => {
   assert.equal(isRunInFlight(null), false);
   assert.equal(isRunInFlight(task({ currentRunPhase: null })), false);
   assert.equal(isRunInFlight(task({ currentRunPhase: "queued" })), true);
-});
-
-test("global attention keeps only what has no place of its own: the connection, the account and business failures stay by their work", () => {
-  const workspace = attentionStatus("workspace.selection_failed", {
-    scope: "workspace",
-    workspaceId: "ws-1",
-  });
-  const taskFailure = attentionStatus("task.archive_failed", {
-    scope: "task",
-    taskId: "task-a",
-  });
-  assert.equal(statusVisibleInCommandBar(workspace), false);
-  assert.equal(statusVisibleInCommandBar(taskFailure), false);
-  assert.equal(
-    statusVisibleInCommandBar(
-      quietStatus("connection.connected", { scope: "connection" }),
-    ),
-    false,
-  );
-  // The connection's notice is by the input, never in the command bar.
-  assert.equal(
-    statusVisibleInCommandBar(
-      attentionStatus("connection.notice.sync_failed", { scope: "connection" }),
-    ),
-    false,
-  );
-  let state = observeFeedback(
-    createFeedbackState(),
-    "task-archive:task-a",
-    "result",
-    { ...taskFailure, local: true },
-  );
-  // The account says why where the person signs in, and its operations'
-  // results by their controls.
-  assert.equal(
-    statusVisibleInCommandBar(
-      attentionStatus("account.recharge_open_failed", { scope: "account" }),
-    ),
-    false,
-  );
-  state = observeFeedback(
-    state,
-    "notification:navigation",
-    "result",
-    attentionStatus("scheduled.notification_unavailable", {
-      scope: "execution",
-    }),
-  );
-  state = observeFeedback(
-    state,
-    "connection",
-    "condition",
-    attentionStatus("connection.notice.sync_failed", { scope: "connection" }),
-  );
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["notification:navigation"],
-  );
-  state = observeFeedback(state, "connection", "condition", null);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["notification:navigation"],
-  );
-  assert.equal(state.entries["task-archive:task-a"].id, "task.archive_failed");
 });
 
 test("global search consumes only the current Host page and drops stale queries", () => {

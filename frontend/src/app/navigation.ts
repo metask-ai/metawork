@@ -12,7 +12,7 @@ import {
 import type { AppSnapshot } from "../contracts/contracts.ts";
 import type { ModelSetup } from "../features/models/hooks.ts";
 import { useHostConnection, useHostSession } from "../services/react/host.tsx";
-import { attentionStatus, observeFeedback } from "../stores/feedback-state.ts";
+import { announceFeedback, attentionStatus } from "../stores/feedback-state.ts";
 import { feedbackWriter } from "../stores/feedback-writer.ts";
 import {
   navigationStore,
@@ -57,13 +57,20 @@ function focusTarget(...targets: (HTMLElement | null)[]) {
   );
 }
 
-function notificationUnavailable() {
+/**
+ * A system notification asked for a Task the window cannot find (deleted
+ * or archived since), or for one its event did not name readably: the
+ * workbench shows with its Task list open, which says so at its top, and
+ * the window reads it out once (app/AppShell.tsx, features/tasks/TaskList).
+ */
+function notificationTaskMissing() {
+  navigationWriter.closeSettings();
+  showPage("workbench");
+  navigationWriter.notificationTaskMissing();
   feedbackWriter.update((current) =>
-    observeFeedback(
+    announceFeedback(
       current,
-      "notification:navigation",
-      "result",
-      attentionStatus("scheduled.notification_unavailable", {
+      attentionStatus("tasks.notification_task_missing", {
         scope: "execution",
       }),
     ),
@@ -168,6 +175,7 @@ export function useNavigation(input: NavigationInput) {
     }
     leaveHandoff();
     pendingTaskSelection.current = null;
+    navigationWriter.clearNotificationTaskMissing();
     showPage("workbench");
     dispatch({ type: "task.selected", taskId });
   }
@@ -207,6 +215,7 @@ export function useNavigation(input: NavigationInput) {
     (projectId: string | null) => {
       const created = prepareNewTaskDraft(projectId);
       pendingTaskSelection.current = null;
+      navigationWriter.clearNotificationTaskMissing();
       showPage("workbench");
       dispatch({ type: "task.draft.opened", projectId });
       if (created) {
@@ -365,11 +374,9 @@ export function useNavigation(input: NavigationInput) {
             ?.taskIndex.some((task) => task.id === target.taskId)
         ) {
           pendingTaskSelection.current = null;
-          notificationUnavailable();
+          notificationTaskMissing();
         } else {
-          feedbackWriter.update((current) =>
-            observeFeedback(current, "notification:navigation", "result", null),
-          );
+          navigationWriter.clearNotificationTaskMissing();
         }
       })
       .catch(() => {
@@ -469,7 +476,9 @@ export function useNavigation(input: NavigationInput) {
     restoreSearchFocus,
     settingsShortcut,
     taskOpenRequested,
-    notificationUnavailable,
+    notificationTaskMissing,
+    dismissNotificationTaskMissing:
+      navigationWriter.clearNotificationTaskMissing,
     selectTaskWhenListed,
     forgetPendingTask,
     taskPending,
