@@ -134,6 +134,7 @@ const Host = struct {
     revision: []const u8,
     scenarios: []const *const evaluation.Scenario,
     scenario_names: []const []const u8,
+    steps: evaluation.Steps,
     model_ids: [evaluation.max_models][]const u8 = undefined,
     model_count: usize = 0,
     secret_storage: [48]u8 = undefined,
@@ -357,7 +358,7 @@ const Host = struct {
             try line(self.init.io, .{ .kind = "memory_model", .model = found.id, .display_name = found.display_name });
         }
         if (self.model_count == 0) return error.InvalidEvaluationConfiguration;
-        const planned = evaluation.plan(self.model_count, self.scenarios, self.scenario_names, self.revision);
+        const planned = evaluation.plan(self.model_count, self.scenarios, self.scenario_names, self.revision, self.steps);
         try line(self.init.io, planned);
         if (planned.request_ceiling > evaluation.max_planned_requests) return error.PlannedCallsOverLimit;
 
@@ -404,6 +405,7 @@ const Host = struct {
             .secret = self.secret,
             .stop = &side.cancelled,
             .out = &output.interface,
+            .steps = self.steps,
         };
         try evaluation_run.runAll();
         try line(self.init.io, .{ .kind = "memory_evaluation_complete", .samples = evaluation_run.serial });
@@ -444,7 +446,8 @@ pub fn run(init: std.process.Init, link: Link) !void {
     var names_storage: [evaluation.scenarios.len][]const u8 = undefined;
     for (selected, 0..) |scenario, index| names_storage[index] = scenario.id;
     const names = names_storage[0..selected.len];
-    try line(init.io, .{ .kind = "memory_evaluation_stage", .stage = "starting", .revision = revision, .scenarios = names });
+    const steps = evaluation.Steps.parse(init.environ_map.get("METAWORK_MEMORY_EVAL_STEPS")) orelse return error.InvalidEvaluationConfiguration;
+    try line(init.io, .{ .kind = "memory_evaluation_stage", .stage = "starting", .revision = revision, .scenarios = names, .steps = steps });
 
     var paths: Paths = undefined;
     try paths.init(init.io, init.gpa, init.environ_map, null);
@@ -523,6 +526,7 @@ pub fn run(init: std.process.Init, link: Link) !void {
         .revision = revision,
         .scenarios = selected,
         .scenario_names = names,
+        .steps = steps,
         .view = view,
         .phase_start_ms = control_side.nowMs(init.io),
     };
