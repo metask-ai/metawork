@@ -8725,10 +8725,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   margin-top: auto;
 }
 
-.new-task-content .composer-model-context {
-  max-width: 200px;
-}
-
 .new-task-content
   :is(
     .task-approval-trigger,
