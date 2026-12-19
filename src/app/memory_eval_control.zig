@@ -342,7 +342,7 @@ pub const Side = struct {
     fn stopRun(self: *Side, active: *Active, reason: evaluation.Stopped) void {
         if (active.stopped != null) return;
         active.stopped = reason;
-        self.control.stopTask(active.task) catch |failure| self.report.say("memory_run_stop_failed", @errorName(failure));
+        self.control.stopTask(active.task, .keep) catch |failure| self.report.say("memory_run_stop_failed", @errorName(failure));
     }
 
     const View = struct {

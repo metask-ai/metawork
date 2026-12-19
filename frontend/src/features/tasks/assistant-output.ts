@@ -505,6 +505,7 @@ export function deriveTaskReadingPlan(
               input: run.input,
               state: "interrupted" as const,
               reason: null,
+              queue: null,
             },
           ]
         : [],

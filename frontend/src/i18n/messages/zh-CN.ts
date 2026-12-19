@@ -1302,6 +1302,8 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.rewind_failed": "对话回退失败，未作任何改动。",
   "mutation.reason.checkpoint_failed": "本轮收尾未成功，未继续处理消息。",
   "mutation.reason.schedule_failed": "定时执行结果未能确认，未继续处理消息。",
+  "mutation.reason.previous_run_ended":
+    "上一轮没有正常结束，这条消息没有发送。",
   "mutation.reason.run_changed": "目标轮次已变化，请核对后重新发送。",
   "mutation.reason.run_not_ready": "本轮尚未开放输入，消息未发送。",
   "mutation.reason.run_stopping": "本轮正在停止，消息未发送。",

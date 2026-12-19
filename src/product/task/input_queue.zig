@@ -770,7 +770,7 @@ pub fn stopInputs(self: *Runtime, task_id: u64, queued: QueuedOnStop, effects: R
         var index = task.input_submissions.items.len;
         while (index > 0) {
             index -= 1;
-            if (!queuedItem(&task.input_submissions.items[index])) continue;
+            if (!task_policy.inQueue(&task.input_submissions.items[index])) continue;
             removeQueuedInput(self, task_id, index, effects);
             changed = true;
         }
@@ -784,15 +784,9 @@ pub fn stopInputs(self: *Runtime, task_id: u64, queued: QueuedOnStop, effects: R
     return changed or continuation_changed;
 }
 
-/// A message in the queue: one the user may still insert, edit or
-/// withdraw. An edited earlier message waiting for its rewind is not one.
-pub fn queuedItem(record: *const InputSubmission) bool {
-    return record.state == .waiting and record.payload != null and record.rewind_to_position == null;
-}
-
 fn queuedIndexOf(task: *const task_state.Task, operation_id: []const u8) ?usize {
     for (task.input_submissions.items, 0..) |*record, index| {
-        if (queuedItem(record) and std.mem.eql(u8, record.submission.operationId(), operation_id)) return index;
+        if (task_policy.inQueue(record) and std.mem.eql(u8, record.submission.operationId(), operation_id)) return index;
     }
     return null;
 }

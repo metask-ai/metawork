@@ -1174,6 +1174,12 @@ pub fn insertBlocker(task: *const task_state.Task, record: *const task_state.Inp
     return .capacity_reached;
 }
 
+/// A message in the queue: one the user may still insert, edit or
+/// withdraw. An edited message waiting for its rewind is not one.
+pub fn inQueue(record: *const task_state.InputSubmission) bool {
+    return record.state == .waiting and record.payload != null and record.rewind_to_position == null;
+}
+
 /// Whether this queued message is starting its Run: the Session restore it
 /// asked for is under way. It can no longer be withdrawn.
 pub fn queuedInputStarting(task: *const task_state.Task, record: *const task_state.InputSubmission) bool {

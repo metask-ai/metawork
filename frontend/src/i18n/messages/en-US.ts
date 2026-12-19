@@ -1465,6 +1465,8 @@ export const enUS = {
     "Run cleanup failed; messages were not continued.",
   "mutation.reason.schedule_failed":
     "The scheduled result could not be confirmed; messages were not continued.",
+  "mutation.reason.previous_run_ended":
+    "The previous run did not finish normally, so this message was not sent.",
   "mutation.reason.run_changed":
     "The target run has changed. Check it before sending again.",
   "mutation.reason.run_not_ready":
