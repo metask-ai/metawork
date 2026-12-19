@@ -280,6 +280,9 @@ pub const InputAction = union(enum) {
     wait: ?struct { index: usize, reason: InputWaitReason },
     continuation: u64,
     submit: struct { index: usize, run_id: u64 },
+    /// An insert the Run it named can no longer take: the message keeps
+    /// its place in the queue for a Run of its own.
+    drop_insert: usize,
     start: usize,
     fail: struct { index: usize, reason: SendInputReason, blocking_task_id: ?u64 = null },
 };
@@ -2173,8 +2176,22 @@ pub const Runtime = struct {
         return input_queue.dropWaitingInputsExcept(self, task_id, keep, effects);
     }
 
-    pub fn stopInputs(self: *Runtime, task_id: u64) bool {
-        return input_queue.stopInputs(self, task_id);
+    pub const QueuedOnStop = input_queue.QueuedOnStop;
+
+    pub fn stopInputs(self: *Runtime, task_id: u64, queued: QueuedOnStop, effects: ReleaseEffects) bool {
+        return input_queue.stopInputs(self, task_id, queued, effects);
+    }
+
+    pub const InsertOutcome = input_queue.InsertOutcome;
+
+    pub fn requestInsert(self: *Runtime, task_id: u64, operation_id: []const u8) InsertOutcome {
+        return input_queue.requestInsert(self, task_id, operation_id);
+    }
+
+    pub const WithdrawOutcome = input_queue.WithdrawOutcome;
+
+    pub fn withdrawInput(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) WithdrawOutcome {
+        return input_queue.withdrawInput(self, task_id, operation_id, effects);
     }
 
     pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
@@ -3438,14 +3455,16 @@ pub const Runtime = struct {
             // the Run that was announced, so compare by order rather than by
             // difference: a shorter history must not re-announce.
             if (terminal) |value| {
-                if (value.run_id > marks.terminal_run_id and
-                    !schedule_owns_terminal(schedule_context, task.durable.id))
-                    _ = notifier.notify(.{
-                        .task_id = task.durable.id,
-                        .run_id = value.run_id,
-                        .title = task.durable.title,
-                        .kind = value.kind,
-                    });
+                if (value.kind) |kind| {
+                    if (value.run_id > marks.terminal_run_id and
+                        !schedule_owns_terminal(schedule_context, task.durable.id))
+                        _ = notifier.notify(.{
+                            .task_id = task.durable.id,
+                            .run_id = value.run_id,
+                            .title = task.durable.title,
+                            .kind = kind,
+                        });
+                }
             }
             // Request ids restart with each agent session, so here any change
             // away from the announced one is a new request for the user.
@@ -3462,20 +3481,34 @@ pub const Runtime = struct {
 
     /// The latest terminal Run whose outcome is worth announcing, with the
     /// reason, so the caller never has to resolve the outcome a second time.
+    /// A completed Run the Task goes straight on from is marked without a
+    /// reason: it is not announced now, and never later either. The user
+    /// hears once, when the Task stops to wait for them.
     fn announceableTerminal(
         task: *const task_state.Task,
-    ) ?struct { run_id: u64, kind: RunNotificationKind } {
+    ) ?struct { run_id: u64, kind: ?RunNotificationKind } {
         const run = task_policy.latestTerminalRun(task) orelse return null;
         return .{
             .run_id = run.id,
             .kind = switch (task_state.productTerminalFacts(run).?.outcome) {
-                .completed => .completed,
+                .completed => if (workFollows(task, run.id)) null else .completed,
                 .failed, .dependency_contract_failure => .failed,
                 // The user ended these themselves, or the process died
                 // mid-Run: neither is a result to announce.
                 .stopped, .cancelled, .interrupted => return null,
             },
         };
+    }
+
+    /// Whether the Task goes on after this Run without the user: a later Run
+    /// already started, a message waits for its own Run, or a continuation
+    /// is pending.
+    fn workFollows(task: *const task_state.Task, run_id: u64) bool {
+        switch (task.runtime.active_operation) {
+            .run => |id| if (id != run_id) return true,
+            .none, .compact, .restore => {},
+        }
+        return hasWaitingInputs(task) or inputContinuationSlot(task) != null;
     }
 
     /// The pending UI request that is waiting on the user, if any. A request
@@ -5890,8 +5923,12 @@ pub const Runtime = struct {
                 // A Run this Task stopped to make room for an edited message
                 // does not retire that message: it is the reason the Run
                 // stopped, and it is still waiting for the rewind it carries.
-                _ = self.cancelWaitingInputs(task.durable.id, .admission_failed, .{ .except_rewinds = run });
+                _ = self.cancelWaitingInputs(task.durable.id, .previous_run_ended, .{ .except_rewinds = run });
             }
+            // An insert lasts only as long as the Run it named.
+            for (task.input_submissions.items) |*record| if (record.delivery.insertsInto(run.id)) {
+                record.delivery = .next_run;
+            };
             for (run.additional_inputs) |*entry| if (entry.*) |*record| {
                 if (record.state != .adopted and record.state != .transferred) {
                     record.state = .unknown;
@@ -7591,6 +7628,14 @@ pub fn hasWaitingInputs(task: *const task_state.Task) bool {
     return false;
 }
 
+/// A message the user inserted into this Run that has not joined it yet:
+/// it may still change what the Run does. A message queued for the next Run
+/// does not (docs/product-architecture.md §2.2).
+pub fn hasInsertingInputs(task: *const task_state.Task, run_id: u64) bool {
+    for (task.input_submissions.items) |record| if (record.state == .waiting and record.delivery.insertsInto(run_id)) return true;
+    return false;
+}
+
 const latestReviewContext = task_permission.latestReviewContext;
 
 const currentReviewIntent = task_permission.currentReviewIntent;
@@ -9186,7 +9231,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqualStrings("message A", task.input_submissions.items[0].input.text.value);
     try std.testing.expectEqual(@as(?u64, 1000), task.input_submissions.items[0].submission.received_at_unix_ms);
     try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = .session_recovering } }, runtime.inputAction(1));
-    try std.testing.expect(runtime.stopInputs(1));
+    try std.testing.expect(runtime.stopInputs(1, .keep, effects.release));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
     _ = try runtime.receiveInput(1, "C", .{ .text = "after stop" }, effects);
     try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
@@ -9289,7 +9334,7 @@ test "Task message acceptance rejects real limits atomically without depending o
     try std.testing.expectError(error.TaskClosing, runtime.receiveInput(1, "archived", .{ .text = "third" }, effects));
     runtime.find(1).?.durable.archived = false;
     runtime.find(1).?.skill_preparation = .{ .generation = 7, .binding_epoch = 1 };
-    _ = runtime.stopInputs(1);
+    _ = runtime.stopInputs(1, .keep, effects.release);
     try std.testing.expect(runtime.find(1).?.skill_preparation == null);
     _ = try runtime.receiveInput(1, "after-stop", .{ .text = "new intent" }, effects);
     try std.testing.expectEqual(@as(usize, 1), runtime.find(1).?.input_submissions.items.len);
@@ -9898,12 +9943,242 @@ test "Task names why the queue head waits behind other work" {
     try expectWait(&runtime, .run_stopping);
     task.runtime.cancel_requested = false;
     task.runtime.active_operation = .{ .run = 9 };
-    task.input_submissions.items[0].force_new_run = true;
+    // A message sent during a Run waits for a Run of its own.
     try expectWait(&runtime, .run_active);
-    task.input_submissions.items[0].force_new_run = false;
-    try expectWait(&runtime, .run_changed);
+    // An insert into a Run that cannot take it ends at once.
+    task.input_submissions.items[0].delivery = .{ .current_run = 9 };
+    try std.testing.expectEqual(InputAction{ .drop_insert = 0 }, runtime.inputAction(1));
+    task.input_submissions.items[0].delivery = .next_run;
     task.runtime.active_operation = .none;
     try std.testing.expectEqual(InputAction{ .start = 0 }, runtime.inputAction(1));
+}
+
+test "A message sent during a Run waits for a Run of its own unless the user inserts it" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const task = runtime.find(1).?;
+    var slots: [2]?task_state.AdditionalInput = @splat(null);
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "running")};
+    runs[0].?.additional_inputs = &slots;
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    task.runtime.active_operation = .{ .run = 9 };
+    _ = try runtime.receiveInput(1, "A", .{ .text = "first" }, effects);
+    _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, effects);
+    // Neither joins the Run in flight on its own.
+    try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = .run_active } }, runtime.inputAction(1));
+    // The one the user inserts goes ahead of the queue head, once the Run
+    // is ready for it.
+    try std.testing.expectEqual(Runtime.InsertOutcome.accepted, runtime.requestInsert(1, "B"));
+    try std.testing.expectEqual(task_state.InputDelivery{ .current_run = 9 }, task.input_submissions.items[1].delivery);
+    try std.testing.expectEqual(InputAction{ .wait = .{ .index = 1, .reason = .run_not_ready } }, runtime.inputAction(1));
+    // Asking again changes nothing.
+    try std.testing.expectEqual(Runtime.InsertOutcome.accepted, runtime.requestInsert(1, "B"));
+    try std.testing.expectEqual(Runtime.InsertOutcome{ .blocked = .not_waiting }, runtime.requestInsert(1, "missing"));
+    // The insert ends with the Run it named; the message keeps its place.
+    task.runtime.active_operation = .none;
+    try std.testing.expectEqual(InputAction{ .drop_insert = 1 }, runtime.inputAction(1));
+}
+
+test "Whether a queued message can be inserted has one answer for the command, the queue and the view" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const task = runtime.find(1).?;
+    var slots: [1]?task_state.AdditionalInput = @splat(null);
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "running")};
+    runs[0].?.additional_inputs = &slots;
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    task.runtime.active_operation = .{ .run = 9 };
+    _ = try runtime.receiveInput(1, "A", .{ .text = "insert me" }, projection.effects());
+    const Check = struct {
+        fn blocked(runtime_: *Runtime, task_: *task_state.Task, expected: ?task_state.InsertBlocker) !void {
+            const record = &task_.input_submissions.items[0];
+            try std.testing.expectEqual(expected, task_policy.insertBlocker(task_, record));
+            if (expected) |reason| {
+                try std.testing.expectEqual(Runtime.InsertOutcome{ .blocked = reason }, runtime_.requestInsert(1, "A"));
+                try std.testing.expectEqual(task_state.InputDelivery.next_run, record.delivery);
+                // An insert asked for earlier ends the moment this holds.
+                record.delivery = .{ .current_run = 9 };
+                try std.testing.expectEqual(InputAction{ .drop_insert = 0 }, runtime_.inputAction(1));
+            } else {
+                try std.testing.expectEqual(Runtime.InsertOutcome.accepted, runtime_.requestInsert(1, "A"));
+            }
+            record.delivery = .next_run;
+        }
+    };
+    try Check.blocked(&runtime, task, null);
+    task.runtime.active_operation = .none;
+    try Check.blocked(&runtime, task, .no_run);
+    task.runtime.active_operation = .{ .run = 9 };
+    var name = "skill".*;
+    runs[0].?.input = .{ .skill = .{ .skill_id = &name, .catalog_revision = &name, .invocation_name = &name, .display_name = &name, .argument_values = &.{} } };
+    try Check.blocked(&runtime, task, .skill_run);
+    runs[0].?.input = .{ .text = .{ .value = &.{} } };
+    task.runtime.cancel_requested = true;
+    try Check.blocked(&runtime, task, .run_stopping);
+    task.runtime.cancel_requested = false;
+    runs[0].?.agent_handoff.store(.finishing, .release);
+    try Check.blocked(&runtime, task, .run_finishing);
+    runs[0].?.agent_handoff.store(.queued, .release);
+    slots[0] = .{ .id = 1, .after_output_count = 0, .operation_id_len = 0, .text = &.{}, .redacted = false };
+    try Check.blocked(&runtime, task, .capacity_reached);
+    slots[0] = null;
+    // What the message is decides too: an edited message, input Core
+    // cannot insert, and one no longer in the queue.
+    var copy = task.input_submissions.items[0];
+    copy.rewind_to_position = 3;
+    try std.testing.expectEqual(@as(?task_state.InsertBlocker, .rewind), task_policy.insertBlocker(task, &copy));
+    copy = task.input_submissions.items[0];
+    copy.payload.?.input = .{ .skill = .{ .skill_id = "s", .catalog_revision = "r", .selection_revision = 1, .argument_values = &.{} } };
+    try std.testing.expectEqual(@as(?task_state.InsertBlocker, .unsupported_input), task_policy.insertBlocker(task, &copy));
+    copy = task.input_submissions.items[0];
+    copy.state = .failed;
+    try std.testing.expectEqual(@as(?task_state.InsertBlocker, .not_waiting), task_policy.insertBlocker(task, &copy));
+}
+
+test "A message the user takes back leaves the queue without a trace, unless it already started" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const task = runtime.find(1).?;
+    _ = try runtime.receiveInput(1, "A", .{ .text = "first" }, effects);
+    const charged = projection.charged;
+    const pending = runtime.pending_input_bytes;
+    _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, effects);
+    try std.testing.expectEqual(Runtime.WithdrawOutcome.withdrawn, runtime.withdrawInput(1, "B", effects.release));
+    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
+    try std.testing.expectEqual(charged, projection.charged);
+    try std.testing.expectEqual(pending, runtime.pending_input_bytes);
+    try std.testing.expectEqual(Runtime.WithdrawOutcome.not_waiting, runtime.withdrawInput(1, "B", effects.release));
+    try std.testing.expectEqual(Runtime.WithdrawOutcome.task_unavailable, runtime.withdrawInput(2, "A", effects.release));
+    // The head that asked for a Session restore under way is starting.
+    task.input_submissions.items[0].preparation_attempted = true;
+    task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
+    try std.testing.expectEqual(Runtime.WithdrawOutcome.starting, runtime.withdrawInput(1, "A", effects.release));
+    task.runtime.active_operation = .none;
+    // A message that failed is no longer in the queue.
+    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
+    try std.testing.expectEqual(Runtime.WithdrawOutcome.not_waiting, runtime.withdrawInput(1, "A", effects.release));
+}
+
+test "Stop hands the queue back to the draft, or keeps it in the record as stopped" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const task = runtime.find(1).?;
+    _ = try runtime.receiveInput(1, "A", .{ .text = "first" }, effects);
+    _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, effects);
+    _ = try runtime.receiveInput(1, "edit", .{ .text = "edited" }, effects);
+    task.input_submissions.items[2].rewind_to_position = 4;
+    try std.testing.expect(runtime.stopInputs(1, .return_to_draft, effects.release));
+    // The queue went back to the draft; the edited message is no queue
+    // item and stops as before.
+    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
+    try std.testing.expectEqualStrings("edit", task.input_submissions.items[0].submission.operationId());
+    try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
+    _ = try runtime.receiveInput(1, "C", .{ .text = "third" }, effects);
+    try std.testing.expect(runtime.stopInputs(1, .keep, effects.release));
+    try std.testing.expectEqual(@as(usize, 2), task.input_submissions.items.len);
+    try std.testing.expectEqual(.cancelled, task.input_submissions.items[1].state);
+    try std.testing.expect(task.input_submissions.items[1].retry_payload == null);
+    try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
+}
+
+test "A Run that ended badly keeps one resend for each message queued behind it" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const task = runtime.find(1).?;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "failing")};
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    _ = try runtime.receiveInput(1, "A", .{ .text = "queued" }, effects);
+    _ = try runtime.receiveInput(1, "edit", .{ .text = "edited" }, effects);
+    task.input_submissions.items[1].rewind_to_position = 2;
+    const later = task.input_submissions.items[1].submission.presentation_order.?;
+    _ = runtime.cancelWaitingInputs(1, .previous_run_ended, .{ .except_rewinds = &runs[0].? });
+    const record = task.input_submissions.items[0];
+    try std.testing.expectEqual(.failed, record.state);
+    try std.testing.expectEqual(SendInputReason.previous_run_ended, record.reason.?);
+    try std.testing.expect(record.retry_payload != null);
+    // It is shown where the Conversation ended when it failed.
+    try std.testing.expectEqual(@as(?u64, 9), record.submission.anchor_run_id);
+    try std.testing.expect(record.submission.presentation_order.? > later);
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[1].state);
+}
+
+test "A queued message takes its place in the Conversation when it leaves the queue" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const task = runtime.find(1).?;
+    var slots: [1]?task_state.AdditionalInput = @splat(null);
+    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(9, "running"), null };
+    runs[0].?.additional_inputs = &slots;
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    _ = try runtime.receiveInput(1, "A", .{ .text = "own run" }, effects);
+    _ = try runtime.receiveInput(1, "B", .{ .text = "inserted" }, effects);
+    const received = task.input_submissions.items[1].submission.presentation_order.?;
+    try std.testing.expectEqual(@as(?u64, 9), task.input_submissions.items[0].submission.anchor_run_id);
+    // A opens Run 10 and is shown at its start, not inside Run 9.
+    runs[1] = reviewHistoryTestRun(10, "next");
+    runtime.finishWaitingInput(1, 0, 10, null, effects.release);
+    const root = runs[1].?.submission.?;
+    try std.testing.expectEqualStrings("A", root.operationId());
+    try std.testing.expectEqual(@as(?u64, null), root.anchor_run_id);
+    try std.testing.expect(root.presentation_order.? > received);
+    // B joined Run 9 after its second output: shown there, in that order.
+    slots[0] = .{ .id = 4, .after_output_count = 2, .operation_id_len = 0, .text = &.{}, .redacted = false };
+    runtime.finishWaitingInput(1, 0, 9, 4, effects.release);
+    const inserted = slots[0].?.submission.?;
+    try std.testing.expectEqualStrings("B", inserted.operationId());
+    try std.testing.expectEqual(@as(?u64, 9), inserted.anchor_run_id);
+    try std.testing.expectEqual(@as(u32, 2), inserted.after_output_count);
+    try std.testing.expect(inserted.presentation_order.? > root.presentation_order.?);
+    // The Run took over the charge the queued message held.
+    projection.charged -= task_state.additional_input_projection_bytes;
+}
+
+test "Automatic approval waits for a person only for a message being inserted into this Run" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const task = runtime.find(1).?;
+    _ = try runtime.receiveInput(1, "A", .{ .text = "for the next Run" }, projection.effects());
+    try std.testing.expect(!hasInsertingInputs(task, 9));
+    task.input_submissions.items[0].delivery = .{ .current_run = 9 };
+    try std.testing.expect(hasInsertingInputs(task, 9));
+    try std.testing.expect(!hasInsertingInputs(task, 10));
 }
 
 test "a Session that could not close is recorded with where it stopped and why" {
@@ -10915,6 +11190,50 @@ fn publishTerminalTestRun(run: *task_state.RunRecord, outcome: task_state.RunOut
     };
     run.terminal_publication.store(.published, .release);
     run.terminal_observed = true;
+}
+
+test "A completed Run the Task goes straight on from is not announced, then or later" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const task = runtime.find(1).?;
+    var runs = [_]?task_state.RunRecord{ null, null, null };
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    var spy: RunNotificationSpy = .{};
+    const context: u8 = 0;
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    // Run 1 completes with a message queued behind it: not news yet.
+    _ = try runtime.receiveInput(1, "next", .{ .text = "queued" }, effects);
+    runs[0] = reviewHistoryTestRun(1, "first");
+    publishTerminalTestRun(&runs[0].?, .completed);
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(@as(usize, 0), spy.count);
+    // The message starts Run 2; Run 1 stays unannounced.
+    try std.testing.expectEqual(Runtime.WithdrawOutcome.withdrawn, runtime.withdrawInput(1, "next", effects.release));
+    runs[1] = reviewHistoryTestRun(2, "second");
+    task.runtime.active_operation = .{ .run = 2 };
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(@as(usize, 0), spy.count);
+    // Run 2 completes and the Task stops for the user: announced once.
+    publishTerminalTestRun(&runs[1].?, .completed);
+    task.runtime.active_operation = .none;
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(@as(usize, 1), spy.count);
+    try std.testing.expectEqual(@as(u64, 2), spy.take()[0].run_id);
+    // A failure is announced even with work behind it.
+    spy.reset();
+    _ = try runtime.receiveInput(1, "after", .{ .text = "queued again" }, effects);
+    runs[2] = reviewHistoryTestRun(3, "failing");
+    publishTerminalTestRun(&runs[2].?, .failed);
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(@as(usize, 1), spy.count);
+    try std.testing.expectEqual(RunNotificationKind.failed, spy.take()[0].kind);
 }
 
 test "Run announcements adopt restored history silently and then follow new terminal Runs" {

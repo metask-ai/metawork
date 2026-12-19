@@ -1478,7 +1478,7 @@ test "Product ownership: a review whose arguments name a known credential is not
     });
 }
 
-test "queued input skips permission review and keeps the request available for the user" {
+test "an inserted message skips permission review and keeps the request available for the user" {
     var records: product_control.TestSupport.RunLog = .{};
     var configuration = productControlConfiguration();
     configuration.log_sink = records.sink();
@@ -1490,6 +1490,9 @@ test "queued input skips permission review and keeps the request available for t
     try std.testing.expect(task.durable.recent_order > order_before);
     try std.testing.expectEqual(.accepted, result.outcome);
     try std.testing.expectEqual(.waiting, findSubmission(task, "follow-up").?.state);
+    // Queued for the next Run, it would not change this one; inserted, it
+    // may, so the request waits for a person.
+    try std.testing.expect(scenario.control.task_runtime.requestInsert(scenario.task_id, "follow-up") == .accepted);
     _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
     scenario.control.syncLifecycle();
     scenario.control.syncLifecycle();
@@ -11193,7 +11196,9 @@ test "Run terminal classification follows each waiting message when retiring the
         for (messages) |message| {
             const record = findSubmission(task, message).?;
             try std.testing.expectEqual(.failed, record.state);
-            try std.testing.expectEqual(.admission_failed, record.reason.?);
+            try std.testing.expectEqual(.previous_run_ended, record.reason.?);
+            // The message did not start on its own; one resend is kept.
+            try std.testing.expect(record.retry_payload != null);
         }
         const level: @TypeOf(records.entries[0].level) = if (plan == .controlled) .info else .@"error";
         const origin: []const u8 = switch (plan) {
@@ -11210,7 +11215,7 @@ test "Run terminal classification follows each waiting message when retiring the
                 runs += 1;
             },
             .@"input.failed" => {
-                try records.expect(index, entry.event, level, .{ .task_id = id, .run_id = run.id, .reason = "admission_failed", .origin = origin });
+                try records.expect(index, entry.event, level, .{ .task_id = id, .run_id = run.id, .reason = "previous_run_ended", .origin = origin });
                 failures += 1;
             },
             else => {},
@@ -14778,6 +14783,13 @@ fn findSubmission(task: *task_state.Task, operation_id: []const u8) ?*task_state
     return null;
 }
 
+/// The user inserts a queued message into the Run in flight; the queue
+/// submits it in the pass that follows.
+fn insertQueued(control: *product_control.Runtime, task_id: u64, operation_id: []const u8) !void {
+    try std.testing.expect(control.task_runtime.requestInsert(task_id, operation_id) == .accepted);
+    control.syncLifecycle();
+}
+
 fn expectFakeConversation(index: usize, message_count: usize) !void {
     const session = &fake_core.sessions[index];
     session.lock();
@@ -16130,7 +16142,7 @@ test "ProductDelivery reads do not advance worker lifecycle" {
     }
 }
 
-test "Task message acceptance synchronously submits ready text without duplicating owned input" {
+test "Task message acceptance queues text for the next Run and submits it to a ready Run once inserted, without duplicating owned input" {
     const scenario = try ReviewScenario.initForInput(.controlled);
     defer scenario.deinit();
     fake_core.adopt_input_before_receipt = true;
@@ -16141,6 +16153,10 @@ test "Task message acceptance synchronously submits ready text without duplicati
     try std.testing.expect(task.durable.recent_order > order_before);
     try std.testing.expectEqual(.accepted, accepted.outcome);
     try std.testing.expect(accepted.reason == null);
+    // The Run is ready, and still the message waits for a Run of its own.
+    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
+    try std.testing.expect(task.durable.runs[0].?.additional_inputs[0] == null);
+    try insertQueued(&scenario.control, scenario.task_id, "accepted-ready");
     try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
     const record = &task.durable.runs[0].?.additional_inputs[0].?;
     try std.testing.expectEqualStrings("accepted-ready", record.submission.?.operationId());
@@ -16897,6 +16913,7 @@ test "a follow-up's Skill step and the Run admission after it each give back the
     try waitControlSnapshot(&control, "\"inputReady\":true");
     const sent = try control.sendInput("skill-follow-up", task_id, .{ .text = "follow up" });
     try std.testing.expectEqual(.accepted, sent.outcome);
+    try insertQueued(&control, task_id, "skill-follow-up");
     fake_core.releaseControlled();
     const task = control.testTask(task_id).?;
     var next_settled = beginControlWait(&control);
@@ -16927,6 +16944,7 @@ test "image Run follow-up resolves the next configuration and admission rollback
     try waitControlSnapshot(&scenario.control, "\"inputReady\":true");
     const sent = try scenario.control.sendInput("image-follow-up", scenario.task_id, .{ .text = "new instruction run-image-secret-a" });
     try std.testing.expectEqual(.accepted, sent.outcome);
+    try insertQueued(&scenario.control, scenario.task_id, "image-follow-up");
     try std.testing.expect(std.mem.indexOf(u8, task.durable.runs[1].?.additional_inputs[0].?.text, "run-image-secret-a") == null);
     image.available = false;
     fake_core.releaseControlled();

@@ -4986,7 +4986,7 @@ pub const Runtime = struct {
         _ = self.syncLifecycleFacts();
         try self.task_runtime.checkStopInputs(task_id);
         defer self.reconcileMcpInstallation(null);
-        _ = self.task_runtime.stopInputs(task_id);
+        _ = self.task_runtime.stopInputs(task_id, .keep, self.taskRuntimeReleaseEffects());
         try self.task_runtime.stopOperation(task_id, self.taskRuntimeOperationEffects());
         self.reapTaskInputResources();
         self.history_writer.commitProjection();
@@ -27812,12 +27812,13 @@ test "Product view queued recovery failure preserves the shared Session blocker 
     defer control.deinit();
     const index = control.testTask(3).?.input_submissions.items.len;
     _ = try control.task_runtime.receiveInput(3, "pressure-send", .{ .text = "Keep my draft" }, control.taskRuntimeOperationEffects());
+    control.task_runtime.failWaitingInput(3, index, .{ .reason = task_policy_testing.refusalReason(error.SessionReleaseFailed), .blocking_task_id = 7 });
+    // The shared fixture is a record from before positions were kept.
     const record = &control.testTask(3).?.input_submissions.items[index];
     record.submission.received_at_unix_ms = null;
     record.submission.presentation_order = null;
     record.submission.anchor_run_id = null;
     record.submission.after_output_count = 0;
-    control.task_runtime.failWaitingInput(3, index, .{ .reason = task_policy_testing.refusalReason(error.SessionReleaseFailed), .blocking_task_id = 7 });
     try records.expect(0, .@"input.failed", .@"error", .{ .task_id = 3, .reason = "session_close_failed", .origin = "internal", .blocking_task_id = 7 });
     var output: [96 * 1024]u8 = undefined;
     const encoded = try control.writeViewFixture(&output, .{ .task_id = 3 });
