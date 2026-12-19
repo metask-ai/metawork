@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type {
   AppSnapshot,
   ApprovalMode,
+  InputDelivery,
   InputSizeLimit,
   NewTaskModelSelectionIntent,
   SendInputReason,
@@ -39,6 +40,7 @@ import {
   TaskStopFeedbackController,
   type TaskStopFeedback,
 } from "../task-stop-feedback.ts";
+import { queuedStopPlan, returnedQueuedTexts } from "../message-queue.ts";
 import type { DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 
@@ -152,6 +154,8 @@ export type ComposerSubmissionInput = {
   readingAnchor(task: TaskView | null, sequence: number): LocalSubmissionAnchor;
   /** The Run's: keeps a Task's history back to `runId` (features/tasks). */
   retainHistory(taskId: string, runId: string): void;
+  /** Puts the text of queued messages a Stop took out back in the draft. */
+  returnQueuedText(taskId: string, texts: readonly string[]): void;
 };
 
 /** One message for `send`, after its draft was admitted. */
@@ -164,6 +168,8 @@ export type SubmissionSend = {
   taskId: string | null;
   submitted: ComposerDraft;
   input: TaskRunInput;
+  /** Wait for the next Run, or be inserted into the one in flight. */
+  delivery: InputDelivery;
   /** What a new task's creation takes, for its first message. */
   workspace: WorkspaceView | undefined;
   intent: NewTaskModelSelectionIntent | null;
@@ -652,6 +658,26 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     pendingTaskDraftRetention.current.add(taskId);
   }
 
+  /**
+   * Stops `taskId`. Its queued messages go back to the draft when all of
+   * them fit there as text (D1); the text comes back for each message the
+   * Host then no longer has, whatever became of the acknowledgement.
+   */
+  async function stopTask(taskId: string) {
+    const taskOf = () =>
+      snapshotStore.get()?.tasks.find((task) => task.id === taskId);
+    const plan = queuedStopPlan(taskOf(), taskDrafts.getDraft(taskId));
+    try {
+      await client.tasks.stop(taskId, plan.queuedInputs);
+    } finally {
+      if (plan.messages.length !== 0) {
+        await refreshSnapshot().catch(() => undefined);
+        const texts = returnedQueuedTexts(plan.messages, taskOf());
+        if (texts.length !== 0) input.returnQueuedText(taskId, texts);
+      }
+    }
+  }
+
   async function send(request: SubmissionSend) {
     const {
       scope,
@@ -673,8 +699,9 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
       session = new TaskSubmissionSession({
         taskId,
         current: () => bridgeGenerationRef.current === generation,
-        send: (id, target, value) => client.tasks.sendInput(id, target, value),
-        stop: (target) => client.tasks.stop(target),
+        send: (id, target, value, delivery) =>
+          client.tasks.sendInput(id, target, value, delivery),
+        stop: stopTask,
         create: () =>
           client.tasks.create(
             composerWorkspace
@@ -772,6 +799,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
           ),
         );
       },
+      request.delivery,
     );
     if (draftId)
       newTaskDrafts.releaseSubmitted(draftId, result.kind === "accepted");
@@ -875,7 +903,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
       try {
         if (session) ({ localOnly } = await session.stop(target));
         else if (taskId) {
-          await client.tasks.stop(taskId);
+          await stopTask(taskId);
         }
       } catch (error) {
         if (!current()) return;

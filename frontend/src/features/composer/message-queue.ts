@@ -1,0 +1,130 @@
+import type {
+  QueuedInputsOnStop,
+  TaskView,
+  WaitingInputQueue,
+  WaitingInputView,
+} from "../../contracts/contracts.ts";
+import type { MessageId } from "../../i18n/context.ts";
+import { taskHasSubmission } from "./submitTaskInstruction.ts";
+import {
+  composerDraftHasContent,
+  composerDraftWithinLimits,
+  type ComposerDraft,
+} from "./slash.ts";
+
+/**
+ * One message in a Task's queue, as the Host published it. The queue is the
+ * Task's (docs/product-architecture.md §2.2): the Renderer only shows it and
+ * sends commands that name a message by its operation id.
+ */
+export type QueuedMessage = WaitingInputView & { queue: WaitingInputQueue };
+
+/** The Task's queued messages, in the order they will run. */
+export function queuedMessages(
+  task: TaskView | null | undefined,
+): QueuedMessage[] {
+  return (task?.inputSubmissions ?? []).filter(
+    (record): record is QueuedMessage => Boolean(record.queue),
+  );
+}
+
+/** What a queue row shows of its message. */
+export function queuedMessageSummary(message: QueuedMessage) {
+  const input = message.input;
+  switch (input.kind) {
+    case "text":
+      return { text: input.text, attachments: 0, skill: null };
+    case "skill":
+      return {
+        text: input.argumentValues.join(" "),
+        attachments: 0,
+        skill: input.displayName,
+      };
+    case "multimodal":
+      return {
+        text: input.text ?? "",
+        attachments: input.attachments.length,
+        skill: input.skill?.displayName ?? null,
+      };
+  }
+}
+
+/** Why "insert now" is unavailable for this row, or null when it is. */
+export function insertUnavailable(message: QueuedMessage): MessageId | null {
+  if (message.queue.phase !== "queued") return null;
+  const blocker = message.queue.insertBlocker;
+  return blocker === null ? null : `queue.insert_blocker.${blocker}`;
+}
+
+/**
+ * The draft editing this message leaves in the composer, or why it cannot
+ * be taken back now. The message goes back above what the user is writing;
+ * a Skill or attachment draft is the user's own composition and is never
+ * merged into.
+ */
+export function queuedMessageEdit(
+  message: QueuedMessage,
+  draft: ComposerDraft,
+  draftOf: (message: QueuedMessage) => ComposerDraft | null,
+): { draft: ComposerDraft } | { blocked: MessageId } {
+  if (message.queue.phase === "starting")
+    return { blocked: "queue.edit_blocked.starting" };
+  const restored = draftOf(message);
+  if (!restored) return { blocked: "queue.edit_blocked.redacted" };
+  if (!composerDraftHasContent(draft)) return { draft: restored };
+  if (draft.kind !== "text" || restored.kind !== "text")
+    return { blocked: "queue.edit_blocked.draft" };
+  const merged: ComposerDraft = {
+    ...restored,
+    text: [restored.text, draft.text].join("\n\n"),
+  };
+  return composerDraftWithinLimits(merged)
+    ? { draft: merged }
+    : { blocked: "queue.edit_blocked.draft" };
+}
+
+/**
+ * Where Stop sends the queue. Back to the draft only when all of it fits
+ * there as text, so nothing the user wrote is dropped on the way; otherwise
+ * it stays in the conversation as stopped, where the input history still
+ * recalls it.
+ */
+export function queuedStopPlan(
+  task: TaskView | null | undefined,
+  draft: ComposerDraft,
+): { queuedInputs: QueuedInputsOnStop; messages: QueuedMessage[] } {
+  const messages = queuedMessages(task);
+  if (messages.length === 0 || draft.kind !== "text")
+    return { queuedInputs: "keep", messages: [] };
+  const texts: string[] = [];
+  for (const message of messages) {
+    if (message.input.kind !== "text" || message.input.redacted)
+      return { queuedInputs: "keep", messages: [] };
+    texts.push(message.input.text);
+  }
+  const merged = [...texts, draft.text].filter(
+    (part) => part.trim().length !== 0,
+  );
+  return composerDraftWithinLimits({ kind: "text", text: merged.join("\n\n") })
+    ? { queuedInputs: "return_to_draft", messages }
+    : { queuedInputs: "keep", messages: [] };
+}
+
+/**
+ * The text of the queued messages a Stop took out of the Task, read from
+ * what the Host published afterwards: a message that is nowhere in the Task
+ * any more went back to the draft. Reading the result rather than the
+ * acknowledgement means an answer lost on the way loses no text either.
+ */
+export function returnedQueuedTexts(
+  messages: readonly QueuedMessage[],
+  task: TaskView | undefined,
+): string[] {
+  if (!task) return [];
+  return messages.flatMap((message) =>
+    message.input.kind === "text" &&
+    !taskHasSubmission(task, message.submission.operationId)
+      ? [message.input.text]
+      : [],
+  );
+}

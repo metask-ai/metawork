@@ -1153,13 +1153,18 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
   });
   const input = { kind: "text", text: "follow up" };
   assert.deepEqual(
-    await client.tasks.sendInput("input-1", "1", input),
+    await client.tasks.sendInput("input-1", "1", input, "current_run"),
     receipt,
   );
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.sendInput",
-      payload: { operationId: "input-1", taskId: "1", input },
+      payload: {
+        operationId: "input-1",
+        taskId: "1",
+        input,
+        delivery: "current_run",
+      },
     },
   ]);
   for (const change of [
@@ -1170,9 +1175,62 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
   ]) {
     const original = { ...receipt };
     Object.assign(receipt, change);
-    await assert.rejects(client.tasks.sendInput("input-1", "1", input));
+    await assert.rejects(
+      client.tasks.sendInput("input-1", "1", input, "next_run"),
+    );
     Object.assign(receipt, original);
   }
+});
+
+test("queued message commands name the message, and Stop says where the queue goes", async () => {
+  const calls = [];
+  const answers = {
+    "metawork.tasks.insertInput": {
+      taskId: "1",
+      operationId: "input-1",
+      accepted: false,
+      reason: "skill_run",
+    },
+    "metawork.tasks.withdrawInput": {
+      taskId: "1",
+      operationId: "input-1",
+      withdrawn: true,
+      reason: null,
+    },
+    "metawork.tasks.stop": { taskId: "1", stopRequested: true },
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return answers[command];
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.insertInput("1", "input-1"),
+    answers["metawork.tasks.insertInput"],
+  );
+  assert.deepEqual(
+    await client.tasks.withdrawInput("1", "input-1"),
+    answers["metawork.tasks.withdrawInput"],
+  );
+  await client.tasks.stop("1", "return_to_draft");
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.insertInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.withdrawInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.stop",
+      payload: { taskId: "1", queuedInputs: "return_to_draft" },
+    },
+  ]);
+  // An answer about another message is not this one's.
+  answers["metawork.tasks.withdrawInput"].operationId = "input-2";
+  await assert.rejects(client.tasks.withdrawInput("1", "input-1"));
 });
 
 test("editInput decodes a busy Task refusal without sending Stop", async () => {

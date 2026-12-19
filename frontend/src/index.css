@@ -2960,6 +2960,10 @@ summary::-webkit-details-marker {
   overflow-wrap: anywhere;
 }
 
+.message-info-note {
+  white-space: nowrap;
+}
+
 .message-info-copy,
 .message-info-edit {
   width: 32px;
@@ -8793,6 +8797,88 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   position: relative;
   width: min(100%, var(--content-measure));
   margin: 0 auto;
+}
+
+/* The Task's queue, right above the composer and as wide as it. */
+.composer-queue {
+  display: flex;
+  width: min(100%, var(--content-measure));
+  max-height: 232px;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 auto 6px;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.composer-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  background: var(--ui-surface-panel);
+}
+
+.composer-queue-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.composer-queue-text {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--text-body);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.composer-queue-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0 0;
+}
+
+.composer-queue-tag {
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--ui-action-selected-surface);
+  color: var(--ui-content-muted);
+  font-size: var(--text-micro);
+  line-height: 1.6;
+}
+
+.composer-queue-notice,
+.composer-queue-status {
+  margin: 2px 0 0;
+  color: var(--ui-content-muted);
+  font-size: var(--text-micro);
+  line-height: 1.4;
+}
+
+.composer-queue-status {
+  margin: 0 4px;
+  white-space: nowrap;
+}
+
+.composer-queue-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.composer-queue-actions > button {
+  width: 28px;
+  height: 28px;
+  color: var(--ui-content-muted);
 }
 
 .composer-file-drop {

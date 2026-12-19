@@ -1431,6 +1431,40 @@ export const enUS = {
     "This run is not accepting input. Your draft is preserved.",
   "input.submitting": "Submitting…",
   "input.waiting": "Waiting",
+  "queue.label": "Queued messages",
+  "queue.insert_now": "Insert now",
+  "queue.inserting": "Inserting…",
+  "queue.starting": "Starting…",
+  "queue.edit": "Edit",
+  "queue.remove": "Delete",
+  "queue.attachments": "Attachments ×{count}",
+  "queue.insert_blocker.not_waiting": "This message is no longer queued",
+  "queue.insert_blocker.rewind": "An edited message cannot be inserted",
+  "queue.insert_blocker.unsupported_input":
+    "Messages with attachments or a skill go with the next run",
+  "queue.insert_blocker.no_run":
+    "No run is in progress; this message starts the next one",
+  "queue.insert_blocker.skill_run": "A skill is running and takes no messages",
+  "queue.insert_blocker.run_finishing": "This run is finishing",
+  "queue.insert_blocker.run_stopping": "This run is stopping",
+  "queue.insert_blocker.capacity_reached":
+    "This run has taken as many messages as it can",
+  "queue.notice.combined_input_too_large":
+    "This run cannot fit this message; it goes with the next run",
+  "queue.notice.checkpoint_budget_required":
+    "This run has no room left to save it; it goes with the next run",
+  "queue.notice.resource_limit":
+    "This run cannot take this message now; it goes with the next run",
+  "queue.edit_blocked.starting": "This message is starting",
+  "queue.edit_blocked.redacted":
+    "This message has hidden content and cannot be taken back",
+  "queue.edit_blocked.draft": "The composer has unsent content",
+  "queue.withdraw.not_waiting":
+    "This message was already sent and can no longer change",
+  "queue.withdraw.starting": "This message is starting",
+  "queue.withdraw.task_unavailable": "The task is unavailable",
+  "run.submit_queued": "Queue for after this run · {shortcut} to insert now",
+  "input.inserted": "Sent during run",
   "input.cancelled": "Stopped",
   "input.unexecuted": "Not executed",
   "input.edit": "Edit",

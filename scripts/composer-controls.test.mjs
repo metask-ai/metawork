@@ -5239,7 +5239,7 @@ test("unavailable content keeps disabled Send until the draft is cleared", () =>
   assert.equal(stops, 1);
 });
 
-test("all interjection states render the same ordinary message with copy only", async () => {
+test("all interjection states render the same message, marked as sent during the run, with copy only", async () => {
   const { AdditionalInput } = await vite.ssrLoadModule(
     "/src/features/tasks/AdditionalInput.tsx",
   );
@@ -5297,9 +5297,11 @@ test("all interjection states render the same ordinary message with copy only", 
       );
       ordinaryMarkup ??= message.outerHTML;
       assert.equal(message.outerHTML, ordinaryMarkup);
+      // The user inserted it into a running Run: its info bar says so,
+      // and nothing about adoption.
       assert.equal(
         view.container.textContent,
-        `safe preview${translate(locale, "copy.input")}`,
+        `safe preview${translate(locale, "input.inserted")}${translate(locale, "copy.input")}`,
       );
       view.unmount();
     }

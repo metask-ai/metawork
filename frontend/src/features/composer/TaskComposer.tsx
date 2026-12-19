@@ -23,6 +23,8 @@ import type { Composer } from "./hooks/composer.ts";
 import type { ComposerDrafts } from "./hooks/drafts.ts";
 import type { ModelMenuActions } from "./ModelSelector.tsx";
 import { automaticWorkspaceOptionId } from "./WorkspaceContextSelector.tsx";
+import { MessageQueue } from "./MessageQueue.tsx";
+import { queuedMessages } from "./message-queue.ts";
 
 function taskModelSelectionMessageId(
   availability: TaskModelSelectionAvailability | undefined,
@@ -170,6 +172,8 @@ export function TaskComposer({
     composerLocked,
     outgoingDraft,
     submitRun,
+    queueAction,
+    queuedMessageDraft,
     submission,
     handoff: handoffState,
   } = state;
@@ -489,6 +493,21 @@ export function TaskComposer({
             : null
         }
         stopDisabled={submission.stopDisabled}
+        queue={
+          activeTask && !newTaskDraftActive ? (
+            <MessageQueue
+              messages={queuedMessages(activeTask)}
+              draft={currentComposerDraft}
+              draftOf={queuedMessageDraft}
+              onAction={(message, action) =>
+                void queueAction(activeTask.id, message, action)
+              }
+            />
+          ) : null
+        }
+        queueing={Boolean(
+          activeTask && !newTaskDraftActive && taskOperationInFlight,
+        )}
         onDraftChange={updateComposerDraft}
         onChooseAttachments={() => void addAttachments()}
         onDropFiles={(files) => {
@@ -518,7 +537,7 @@ export function TaskComposer({
         loadAttachmentThumbnail={loadAttachmentThumbnail}
         securityEpoch={snapshot.securityEpoch}
         onOpenAttachment={onOpenAttachment}
-        onSubmit={() => void submitRun()}
+        onSubmit={(delivery) => void submitRun(delivery)}
         onStop={() => void submission.cancelRun()}
         onSlashCommand={runSlashCommand}
         onRefreshSkillCatalog={() => void refreshComposerSkillCatalog()}

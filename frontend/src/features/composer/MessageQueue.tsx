@@ -1,0 +1,119 @@
+import { Button } from "../../components/ui/button.tsx";
+import { Icon } from "../../components/ui/Icon.tsx";
+import { useI18n } from "../../i18n/context.ts";
+import {
+  insertUnavailable,
+  queuedMessageEdit,
+  queuedMessageSummary,
+  type QueuedMessage,
+} from "./message-queue.ts";
+import type { ComposerDraft } from "./slash.ts";
+
+export type QueueAction = "insert" | "edit" | "remove";
+
+/**
+ * The Task's queue, right above the composer: the messages that wait for a
+ * Run of their own, in the order they will run. The list is the state; it
+ * has no heading of its own.
+ */
+export function MessageQueue({
+  messages,
+  draft,
+  draftOf,
+  onAction,
+}: {
+  messages: readonly QueuedMessage[];
+  /** The draft an edit would go into. */
+  draft: ComposerDraft;
+  draftOf: (message: QueuedMessage) => ComposerDraft | null;
+  onAction: (message: QueuedMessage, action: QueueAction) => void;
+}) {
+  const { t } = useI18n();
+  if (messages.length === 0) return null;
+  return (
+    <ol className="composer-queue" aria-label={t("queue.label")}>
+      {messages.map((message) => {
+        const summary = queuedMessageSummary(message);
+        const phase = message.queue.phase;
+        const insertBlocked = insertUnavailable(message);
+        const edit = queuedMessageEdit(message, draft, draftOf);
+        const editBlocked = "blocked" in edit ? edit.blocked : null;
+        return (
+          <li
+            key={message.submission.operationId}
+            className="composer-queue-item"
+            data-phase={phase}
+          >
+            <div className="composer-queue-copy">
+              {summary.text && (
+                <p className="composer-queue-text">{summary.text}</p>
+              )}
+              {(summary.skill !== null || summary.attachments > 0) && (
+                <p className="composer-queue-tags">
+                  {summary.skill !== null && (
+                    <span className="composer-queue-tag">{summary.skill}</span>
+                  )}
+                  {summary.attachments > 0 && (
+                    <span className="composer-queue-tag">
+                      {t("queue.attachments", { count: summary.attachments })}
+                    </span>
+                  )}
+                </p>
+              )}
+              {message.queue.insertNotice && (
+                <p className="composer-queue-notice">
+                  {t(`queue.notice.${message.queue.insertNotice}`)}
+                </p>
+              )}
+            </div>
+            <div className="composer-queue-actions">
+              {phase === "queued" ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={t("queue.insert_now")}
+                  title={t(insertBlocked ?? "queue.insert_now")}
+                  disabled={insertBlocked !== null}
+                  onClick={() => onAction(message, "insert")}
+                >
+                  <Icon name="arrow-down" />
+                </Button>
+              ) : (
+                <span className="composer-queue-status" role="status">
+                  {t(
+                    phase === "inserting"
+                      ? "queue.inserting"
+                      : "queue.starting",
+                  )}
+                </span>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t("queue.edit")}
+                title={t(editBlocked ?? "queue.edit")}
+                disabled={editBlocked !== null}
+                onClick={() => onAction(message, "edit")}
+              >
+                <Icon name="edit" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t("queue.remove")}
+                title={t("queue.remove")}
+                disabled={phase === "starting"}
+                onClick={() => onAction(message, "remove")}
+              >
+                <Icon name="trash" />
+              </Button>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}

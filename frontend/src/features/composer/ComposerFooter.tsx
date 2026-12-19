@@ -11,6 +11,7 @@ import {
 } from "react";
 
 import type {
+  InputDelivery,
   MediaTarget,
   ReasoningEffort,
   SkillCatalogView,
@@ -59,6 +60,7 @@ import {
 } from "./slash.ts";
 import { WorkspaceContextSelector } from "./WorkspaceContextSelector.tsx";
 import { useComposerKeyboard } from "./useComposerKeyboard.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
 
 export type ComposerInputHistory = {
   load: () => Promise<readonly string[]>;
@@ -182,6 +184,8 @@ export function ComposerFooter({
   onCancelAttachments,
   onRemoveAttachment,
   onSubmit,
+  queue,
+  queueing = false,
   sendDisabledReason,
   onStop,
   onSlashCommand,
@@ -270,7 +274,11 @@ export function ComposerFooter({
     attachment: ComposerAttachment,
     opener: HTMLButtonElement,
   ) => void;
-  onSubmit: () => void;
+  onSubmit: (delivery: InputDelivery) => void;
+  /** The Task's queue, shown right above the composer. */
+  queue?: ReactNode;
+  /** A Run is running: Enter queues the message for the next one. */
+  queueing?: boolean;
   sendDisabledReason?: MessageId;
   onStop: () => void;
   onSlashCommand: (command: SlashCommandName) => void;
@@ -391,10 +399,10 @@ export function ComposerFooter({
   const sendEnabled =
     canSubmit && !attachmentBusy && slashInput === null && draftWithinLimits;
   const hasDraft = composerDraftHasContent(draft);
-  const submitPrimary = () => {
+  const submitPrimary = (delivery: InputDelivery = "next_run") => {
     const input = textareaRef.current;
     if (input && !input.disabled) input.focus({ preventScroll: true });
-    onSubmit();
+    onSubmit(delivery);
   };
   const removeSkill = () => {
     onDraftChange(draftWithoutSkill(draft));
@@ -735,6 +743,7 @@ export function ComposerFooter({
       onPointerDownCapture={keyboard.onPointerDownCapture}
       onChangeCapture={keyboard.onChangeCapture}
     >
+      {queue}
       <div
         ref={composerShellRef}
         className="composer-shell"
@@ -1195,9 +1204,20 @@ export function ComposerFooter({
                   size="icon"
                   className="composer-send"
                   aria-label={t("run.submit")}
-                  title={t(sendDisabledReason ?? "run.submit")}
+                  title={
+                    sendDisabledReason
+                      ? t(sendDisabledReason)
+                      : queueing
+                        ? t("run.submit_queued", {
+                            shortcut:
+                              desktopPlatform() === "macos"
+                                ? "⌘+Enter"
+                                : "Ctrl+Enter",
+                          })
+                        : t("run.submit")
+                  }
                   disabled={!sendEnabled}
-                  onClick={submitPrimary}
+                  onClick={() => submitPrimary()}
                 >
                   <Icon name="send" />
                 </Button>
