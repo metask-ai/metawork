@@ -17,6 +17,7 @@ import { JSDOM } from "jsdom";
 import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { holdSyncFailures } from "./test-support/sync-failures.mjs";
 
 import { shouldDismissSidePanelForEscape } from "../frontend/src/app/side-panel-interaction.ts";
 import { sidePanelFocusReturnTarget } from "../frontend/src/features/task-panel/focus-return.ts";
@@ -71,6 +72,7 @@ const vite = await createServer({
   logLevel: "silent",
   server: { middlewareMode: true },
 });
+const syncTiming = await holdSyncFailures(vite);
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
 );
@@ -12532,7 +12534,7 @@ test("automatic review hands a sensitive location or an unverifiable target to t
   }
 });
 
-test("App exposes one compact sync recovery, retains draft and never marks a pending recovery ready", async (ctx) => {
+test("App shows a lost sync by the input with one retry, keeps the draft and never marks a pending recovery ready", async (ctx) => {
   const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(
     ctx,
     390,
@@ -12546,15 +12548,20 @@ test("App exposes one compact sync recovery, retains draft and never marks a pen
   setSnapshotFailure(true);
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
     timeout: 3500,
   });
-  const notice = document.querySelector(".commandbar-alert");
+  const notice = () => document.querySelector(".connection-notice");
+  // One notice, by the input, and nothing in the title bar.
+  assert.ok(notice().closest(".composer-bar"));
+  assert.equal(document.querySelectorAll(".connection-notice").length, 1);
+  assert.ok(document.querySelector(".commandbar-alert") === null);
   assert.equal(document.querySelector(".task-sync-failure"), null);
-  assert.equal(document.querySelectorAll(".commandbar-alert").length, 1);
+  assert.match(notice().textContent, /Retrying automatically/);
   assert.equal(draft.value, "Keep this local draft");
-  fireEvent.click(notice.querySelector("summary"));
-  const retry = screen.getByRole("button", { name: "Retry syncing" });
+  const retry = within(notice()).getByRole("button", {
+    name: "Retry syncing",
+  });
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let release;
   ctx.mock.method(
@@ -12569,29 +12576,47 @@ test("App exposes one compact sync recovery, retains draft and never marks a pen
   fireEvent.click(retry);
   await waitFor(() =>
     assert.equal(
-      document.querySelector(".commandbar-alert").dataset.recovering,
+      notice().querySelector("button").getAttribute("aria-busy"),
       "true",
     ),
   );
-  assert.equal(
-    document
-      .querySelector(".commandbar-alert")
-      .textContent.includes("Restoring sync"),
-    true,
-  );
+  assert.match(notice().textContent, /Restoring sync/);
+  // Busy, the retry keeps the focus and takes no second press.
+  const busy = notice().querySelector("button");
+  assert.equal(busy.getAttribute("aria-disabled"), "true");
+  assert.ok(document.activeElement === busy);
   assert.equal(draft.value, "Keep this local draft");
   const newTask = document.querySelector(".sidebar-new-task");
   assert.equal(newTask.disabled, true);
   await act(async () => release(structuredClone(snapshot)));
   await waitFor(() =>
-    assert.equal(document.querySelector(".commandbar-alert"), null),
+    assert.ok(document.querySelector(".connection-notice") === null),
   );
   assert.equal(newTask.disabled, false);
   assert.equal(draft.value, "Keep this local draft");
-  assert.equal(
-    document.activeElement,
-    screen.getByRole("button", { name: "Search" }),
-  );
+  // The focus that was on the retry goes back to the input.
+  await waitFor(() => assert.ok(document.activeElement === draft));
+});
+
+test("a lost sync stays quiet while it retries, then its notice is read out once it lasts", async (ctx) => {
+  syncTiming.connectionNoticeTiming.delayMs = 3000;
+  ctx.after(() => {
+    syncTiming.connectionNoticeTiming.delayMs = 0;
+  });
+  const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(ctx);
+  await selectRecentTask(/First task/);
+  setSnapshotFailure(true);
+  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+  await act(async () => publish());
+  // The bounded reads end after about 1.9 s; the notice waits 3 s more.
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 2600)));
+  assert.ok(document.querySelector(".connection-notice") === null);
+  assert.ok(document.querySelector(".commandbar-alert") === null);
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
+    timeout: 8000,
+  });
+  const live = document.querySelector(".commandbar-alert-slot > [role=status]");
+  await waitFor(() => assert.match(live.textContent, /Can.t sync right now/));
 });
 
 test("a committed Skill mutation is not reported as failed when the follow-up refresh fails", async (ctx) => {
@@ -12675,7 +12700,7 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
   setSnapshotFailure(true);
   fireEvent.click(await screen.findByRole("button", { name: "Uninstall" }));
   // The connection owner reports the sync failure once the bounded reads end.
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
+  await waitFor(() => assert.ok(document.querySelector(".connection-notice")), {
     timeout: 3500,
   });
   await act(async () => {});
@@ -12684,30 +12709,6 @@ test("a committed Skill mutation is not reported as failed when the follow-up re
     document.body.textContent,
     /The Skill change could not be completed/,
   );
-});
-
-test("connection details close with Escape and return focus to their summary", async (ctx) => {
-  const { snapshot, publish, setSnapshotFailure } = await renderAppFixture(ctx);
-  const sidebarToggle = screen.getByRole("button", {
-    name: "Toggle task sidebar",
-  });
-  if (sidebarToggle.getAttribute("aria-expanded") === "false")
-    fireEvent.click(sidebarToggle);
-  await findRecentTaskButton(/First task/);
-  setSnapshotFailure(true);
-  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
-  await act(async () => publish());
-  await waitFor(() => assert.ok(document.querySelector(".commandbar-alert")), {
-    timeout: 3500,
-  });
-  const details = document.querySelector(".commandbar-alert"),
-    summary = details.querySelector("summary");
-  fireEvent.click(summary);
-  const retry = screen.getByRole("button", { name: "Retry syncing" });
-  retry.focus();
-  fireEvent.keyDown(retry, { key: "Escape" });
-  assert.equal(details.open, false);
-  assert.equal(document.activeElement, summary);
 });
 
 test("bootstrap retry retains the root failure screen until fresh data and ping confirm readiness", async (ctx) => {
@@ -12782,7 +12783,7 @@ for (const outcome of ["committed", "timeout"]) {
     f.snapshot.revision = String(BigInt(f.snapshot.revision) + 1n);
     await act(async () => f.publish());
     await waitFor(
-      () => assert.ok(document.querySelector(".commandbar-alert")),
+      () => assert.ok(document.querySelector(".connection-notice")),
       { timeout: 3500 },
     );
     assert.equal(reads, 5);
@@ -12794,14 +12795,13 @@ for (const outcome of ["committed", "timeout"]) {
           ),
     );
     assert.equal(reads, 5);
-    assert.ok(document.querySelector(".commandbar-alert"));
+    assert.ok(document.querySelector(".connection-notice"));
     ctx.mock.method(BridgeClient.prototype, "fetchSnapshot", async (scope) =>
       productStateFixture(f.snapshot, scope),
     );
-    fireEvent.click(document.querySelector(".commandbar-alert > summary"));
     fireEvent.click(screen.getByRole("button", { name: "Retry syncing" }));
     await waitFor(() =>
-      assert.ok(document.querySelector(".commandbar-alert") === null),
+      assert.ok(document.querySelector(".connection-notice") === null),
     );
     const notice = screen.getByText(
       outcome === "committed"

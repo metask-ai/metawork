@@ -167,6 +167,7 @@ export function ComposerFooter({
   modelSelectionPending,
   modelContextTitle,
   modelNotice,
+  connectionNotice,
   actionDisabled,
   stopAction,
   stopDisabled,
@@ -241,6 +242,11 @@ export function ComposerFooter({
   modelSelectionPending: boolean;
   modelContextTitle?: string;
   modelNotice?: ReactNode;
+  /**
+   * The connection's notice. While it shows, nothing else here can be acted
+   * on, so it takes the model notice's place.
+   */
+  connectionNotice?: ReactNode;
   actionDisabled: boolean;
   stopAction: "run" | "compact" | null;
   stopDisabled: boolean;
@@ -1209,8 +1215,9 @@ export function ComposerFooter({
           </p>
         )}
       </div>
+      {connectionNotice}
       {workspaceNotice}
-      {modelNotice}
+      {!connectionNotice && modelNotice}
       {sendDisabledReason && (
         <p className="composer-draft-note" role="status">
           {t(sendDisabledReason)}

@@ -10035,6 +10035,56 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   color: var(--ui-action-primary);
 }
 
+/* The connection's notice: by the input it reads like the model notice it
+   stands in for; over a page it is that page's first line. */
+.connection-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-top: 8px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
+.connection-notice > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--ui-content-warning);
+}
+
+.connection-notice > span {
+  min-width: 0;
+  flex: 1 1 240px;
+  overflow-wrap: anywhere;
+}
+
+.connection-notice > button {
+  color: var(--ui-action-primary);
+}
+
+.connection-notice[data-placement="page"] {
+  flex: none;
+  margin: 0;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-surface-panel);
+}
+
+.page-with-notice {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.page-with-notice > :last-child {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .composer-workspace-notice {
   display: flex;
   flex-wrap: wrap;

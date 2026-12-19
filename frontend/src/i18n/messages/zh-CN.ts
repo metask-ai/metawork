@@ -563,7 +563,9 @@ export const zhCN: Record<MessageId, string> = {
   "connection.source.revision": "产品状态更新",
   "connection.source.host_signal_ack": "Host 确认",
   "connection.source.host_signal": "Host 信号",
-  "connection.refresh_failed": "同步失败",
+  "connection.notice.sync_failed":
+    "暂时无法同步，正在自动重试。已显示的内容可以继续阅读，恢复前无法操作。",
+  "connection.notice.reopen": "需要重新打开 MetaWork。",
   "account.label": "Metask 账号",
   "account.provider": "Metask",
   "account.signed_in": "已登录",

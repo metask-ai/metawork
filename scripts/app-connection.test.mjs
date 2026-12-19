@@ -510,7 +510,8 @@ function fixture(fetchSnapshot = async () => snapshot("1")) {
     ready = [],
     failures = [],
     generations = [],
-    disconnected = [];
+    disconnected = [],
+    faults = [];
   let notify,
     rejectNotification,
     signal,
@@ -557,10 +558,12 @@ function fixture(fetchSnapshot = async () => snapshot("1")) {
     onTaskFailure: (failure) => taskFailures.push(failure),
     onSecurityInvalidated: (epoch) => invalidated.push(epoch),
     onGeneration: (value) => generations.push(value),
+    onFault: (fault) => faults.push(fault),
   });
   return {
     client,
     connection,
+    faults,
     statuses,
     taskFailures,
     invalidated,
@@ -1038,8 +1041,8 @@ test("waiters before a transient failure and during backoff share the same succe
   await f.connection.stop();
 });
 
-test("exhausted reads reject zero-read refresh and passive notifications until explicit same-generation recovery", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("exhausted reads reject their waiters, then recover on their own after the first wait, saying nothing until they do", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   let healthy = true;
   let revision = "9";
   const f = fixture(async () => {
@@ -1057,17 +1060,111 @@ test("exhausted reads reject zero-read refresh and passive notifications until e
   }
   await rejected;
   assert.equal(f.reads(), 6);
+  assert.equal(f.statuses.at(-1).kind, "refresh_failed");
+  // The fault goes to the log once, for the whole outage.
+  assert.equal(f.faults.length, 1);
+  assert.match(String(f.faults[0]), /read unavailable/);
+  // Meanwhile a refresh is refused without reading, and a notification so
+  // soon after the failure does not hurry the first wait.
   await assert.rejects(f.connection.refresh(), /unavailable/);
   f.notify("10");
-  t.mock.timers.tick(10000);
+  t.mock.timers.tick(1999);
   await flush();
   assert.equal(f.reads(), 6);
   healthy = true;
   revision = "10";
-  await f.connection.retry();
+  t.mock.timers.tick(1);
+  await flush();
+  await flush();
   assert.equal(f.reads(), 7);
   assert.deepEqual(f.generations, ["1"]);
   assert.equal(f.ready.at(-1), true);
+  assert.equal(f.failures.at(-1), false);
+  assert.equal(
+    f.statuses.some((x) => x.kind === "recovering"),
+    false,
+  );
+  assert.deepEqual(f.statuses.at(-1), { kind: "connected", recovered: true });
+  assert.equal(f.faults.length, 1);
+  await f.connection.stop();
+});
+
+test("a lasting outage tries again after 2, 5, 10 and then every 30 seconds, and sooner when the person returns", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let healthy = true;
+  const f = fixture(async () => {
+    if (!healthy) throw new Error("read unavailable");
+    return snapshot("1");
+  });
+  await f.connection.start();
+  healthy = false;
+  void f.connection.refresh().catch(() => undefined);
+  let now = 0;
+  const connects = [];
+  const failed = [];
+  const advance = async (ms) => {
+    for (let step = 0; step < ms; step += 50) {
+      t.mock.timers.tick(50);
+      now += 50;
+      await flush();
+      const established = f.generations.filter((x) => x !== "0").length;
+      while (connects.length < established - 1) connects.push(now);
+      const failures = f.statuses.filter((x) => x.kind.endsWith("failed"));
+      while (failed.length < failures.length) failed.push(now);
+    }
+  };
+  await advance(1850 + 2000 + 1850 + 1850);
+  // The first wait, then the old generation's reads, then a rebuild. Times
+  // are read every 50 ms, after the step that made them.
+  assert.equal(connects.length, 1);
+  assert.ok(connects[0] >= 5700 && connects[0] <= 5750, String(connects));
+  await advance(5000 + 10000 + 30000 + 30000 + 4 * 1850 + 1000);
+  // Each later attempt rebuilds at once; the waits run from its failure.
+  const waits = connects
+    .slice(1)
+    .map((at, index) => at - failed[failed.length - connects.length + index]);
+  assert.deepEqual(
+    waits.map((wait) => Math.round(wait / 1000)),
+    [5, 10, 30, 30],
+    `${connects} / ${failed}`,
+  );
+  assert.equal(
+    f.statuses.some((x) => x.kind === "recovering"),
+    false,
+    "an outage's own attempts say nothing",
+  );
+  assert.equal(f.faults.length, 1);
+  // Back at the window during a wait: it tries now, and the waits start over.
+  const before = connects.length;
+  await advance(3000);
+  assert.equal(connects.length, before);
+  f.connection.resume();
+  await advance(50);
+  assert.equal(connects.length, before + 1);
+  healthy = true;
+  await advance(2000 + 1850);
+  assert.equal(f.ready.at(-1), true);
+  assert.equal(f.statuses.at(-1).kind, "connected");
+  const settled = connects.length;
+  await advance(60000);
+  assert.equal(connects.length, settled, "a recovered view stops retrying");
+  await f.connection.stop();
+});
+
+test("a contract failure goes to the log and is not retried", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const f = fixture();
+  await f.connection.start();
+  f.rejectNotification(
+    new RendererBridgeContractError("invalid_response", "malformed revision"),
+  );
+  await flush();
+  assert.equal(f.statuses.at(-1).kind, "contract_failed");
+  assert.equal(f.faults.length, 1);
+  assert.match(String(f.faults[0]), /malformed revision/);
+  t.mock.timers.tick(120000);
+  await flush();
+  assert.deepEqual(f.generations, ["1"]);
   await f.connection.stop();
 });
 

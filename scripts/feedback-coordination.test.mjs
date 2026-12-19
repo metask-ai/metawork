@@ -16,7 +16,7 @@ import {
 } from "../frontend/src/stores/feedback-state.ts";
 
 const account = attentionStatus("account.command_failed", { scope: "account" });
-const connection = attentionStatus("connection.refresh_failed", {
+const connection = attentionStatus("connection.notice.sync_failed", {
   scope: "connection",
 });
 
@@ -63,7 +63,7 @@ test("independent Task operation results coexist and one success cannot retire t
   assert.equal(selectCommandBarFeedback(state).length, 0);
 });
 
-test("global ranking keeps connection first and rejects local scopes without route-dependent fallbacks", () => {
+test("global ranking leaves out the connection and local scopes without route-dependent fallbacks", () => {
   let state = observeFeedback(
     createFeedbackState(),
     "account",
@@ -88,7 +88,7 @@ test("global ranking keeps connection first and rejects local scopes without rou
   state = observeFeedback(state, "connection", "condition", connection);
   assert.deepEqual(
     selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["connection", "account"],
+    ["account"],
   );
 });
 
@@ -100,11 +100,12 @@ test("connection recovery retires only its condition, not an independent account
     account,
   );
   state = observeFeedback(state, "connection", "condition", connection);
-  assert.deepEqual(
-    selectCommandBarFeedback(state).map((e) => e.key),
-    ["connection", "account"],
-  );
+  assert.deepEqual(Object.keys(state.entries).sort(), [
+    "account",
+    "connection",
+  ]);
   state = observeFeedback(state, "connection", "condition", null);
+  assert.deepEqual(Object.keys(state.entries), ["account"]);
   assert.deepEqual(
     selectCommandBarFeedback(state).map((e) => e.key),
     ["account"],

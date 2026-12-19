@@ -28,6 +28,12 @@ export type AppConnectionCallbacks = {
   onViewSyncFailed: (failed: boolean) => void;
   onTaskFailure?: (failure: TaskFailure | null) => void;
   onGeneration?: (generation: string) => void;
+  /**
+   * A fault for the log, which the window does not detail: the one that
+   * began an outage of a trusted view (once per outage), and a contract
+   * failure.
+   */
+  onFault?: (fault: unknown) => void;
   onSecurityInvalidated?: (securityEpoch: string, generation: string) => void;
 };
 
@@ -97,6 +103,13 @@ type ConnectionReadState = {
 };
 
 const retryDelays = [100, 250, 500, 1000];
+/**
+ * Once a trusted view's sync failed, the connection recovers on its own:
+ * after these waits, then every last one. Coming back to the window, or a
+ * Host notification, tries again sooner. Renderer tests that drive a lost
+ * sync by hand empty the list, which leaves an outage to explicit retries.
+ */
+export const outageRetryDelays: number[] = [2000, 5000, 10000, 30000];
 
 export class AppConnection {
   private scope: ViewScope = { ...initialViewScope };
@@ -113,6 +126,12 @@ export class AppConnection {
   private securityEpoch = 0n;
   private removeApp: (() => void) | null = null;
   private removeHostSignal: (() => void) | null = null;
+  // A trusted view that lost its sync, until a recovery confirms it again.
+  private outage: {
+    step: number;
+    timer: number | null;
+    startedAt: number;
+  } | null = null;
 
   private readonly client: BridgeClient;
   private readonly callbacks: AppConnectionCallbacks;
@@ -181,6 +200,27 @@ export class AppConnection {
 
   retry(options: { replaceConnection?: boolean } = {}) {
     return this.recover(true, options.replaceConnection ?? false);
+  }
+
+  /**
+   * The person is back, or the Host spoke: an outage tries again now rather
+   * than at its next wait, unless an attempt began within the first wait.
+   */
+  resume() {
+    const outage = this.outage;
+    if (
+      !outage ||
+      !outageRetryDelays.length ||
+      this.stopped ||
+      this.contractFault ||
+      this.recovery
+    )
+      return;
+    if (Date.now() - outage.startedAt < outageRetryDelays[0]) return;
+    if (outage.timer !== null) window.clearTimeout(outage.timer);
+    outage.timer = null;
+    outage.step = 0;
+    this.recoverQuietly();
   }
 
   retryTask(taskId: string) {
@@ -252,6 +292,7 @@ export class AppConnection {
     if (this.stopped) return;
     this.stopped = true;
     this.operation++;
+    this.endOutage();
     this.removeApp?.();
     this.removeHostSignal?.();
     this.removeApp = this.removeHostSignal = null;
@@ -290,6 +331,7 @@ export class AppConnection {
     if (this.contractFault) return;
     const value = BigInt(revision);
     if (value > this.pendingRevision) this.pendingRevision = value;
+    if (this.outage) this.resume();
     const state = this.state;
     if (!state) return;
     if (value > state.requested) state.requested = value;
@@ -452,15 +494,20 @@ export class AppConnection {
     }
   }
 
-  private recover(recovered: boolean, replace: boolean): Promise<void> {
+  private recover(
+    recovered: boolean,
+    replace: boolean,
+    quiet = false,
+  ): Promise<void> {
     if (this.stopped)
       return Promise.reject(new Error("App connection is stopped"));
     if (this.recovery) return this.recovery;
     const operation = ++this.operation;
     const pending = Promise.resolve().then(async () => {
       this.checkOperation(operation);
-      // Startup is connecting, not recovering an existing view.
-      if (recovered) this.callbacks.onStatus({ kind: "recovering" });
+      // Startup is connecting, not recovering an existing view; an outage's
+      // own attempts say nothing until they succeed.
+      if (recovered && !quiet) this.callbacks.onStatus({ kind: "recovering" });
       this.callbacks.onReady(false);
       if (!replace && this.state && !this.contractFault) {
         const state = this.state;
@@ -472,6 +519,7 @@ export class AppConnection {
           // A retained generation is already confirmed; an unconfirmed one needs ping.
           if (!state.confirmed) await this.confirm(state, operation, recovered);
           else {
+            this.endOutage();
             this.callbacks.onViewSyncFailed(false);
             this.callbacks.onReady(true);
             this.callbacks.onStatus({ kind: "connected", recovered });
@@ -540,9 +588,52 @@ export class AppConnection {
     void pending
       .finally(() => {
         if (this.recovery === pending) this.recovery = null;
+        // A recovery that failed, the person's or the outage's own, leaves
+        // the outage waiting for its next attempt.
+        if (this.outage) this.scheduleOutageRetry();
       })
       .catch(() => undefined);
     return pending;
+  }
+
+  /** A trusted view lost its sync: it recovers on its own from now on. */
+  private beginOutage(fault: unknown) {
+    if (this.stopped || this.contractFault || !this.trusted) return;
+    if (!this.outage) {
+      this.outage = { step: 0, timer: null, startedAt: Date.now() };
+      this.callbacks.onFault?.(fault);
+    }
+    this.scheduleOutageRetry();
+  }
+
+  private scheduleOutageRetry() {
+    const outage = this.outage;
+    if (
+      !outage ||
+      !outageRetryDelays.length ||
+      outage.timer !== null ||
+      this.recovery ||
+      this.stopped ||
+      this.contractFault
+    )
+      return;
+    const delay =
+      outageRetryDelays[Math.min(outage.step, outageRetryDelays.length - 1)];
+    outage.step++;
+    outage.timer = window.setTimeout(() => {
+      outage.timer = null;
+      if (this.outage === outage) this.recoverQuietly();
+    }, delay);
+  }
+
+  private recoverQuietly() {
+    if (this.outage) this.outage.startedAt = Date.now();
+    void this.recover(true, false, true).catch(() => undefined);
+  }
+
+  private endOutage() {
+    if (this.outage?.timer != null) window.clearTimeout(this.outage.timer);
+    this.outage = null;
   }
 
   private checkOperation(operation: number) {
@@ -573,6 +664,7 @@ export class AppConnection {
       );
     state.confirmed = true;
     this.trusted = true;
+    this.endOutage();
     this.callbacks.onViewSyncFailed(false);
     this.callbacks.onReady(true);
     this.callbacks.onStatus({ kind: "connected", recovered });
@@ -611,6 +703,8 @@ export class AppConnection {
         ? error
         : new RendererBridgeContractError("invalid_response", errorText(error));
     this.contractFault = fault;
+    this.endOutage();
+    this.callbacks.onFault?.(fault);
     if (this.state) {
       this.state.fault = fault;
       this.rejectWaiters(this.state, fault);
@@ -638,6 +732,7 @@ export class AppConnection {
       failure: "snapshot_sync_failed",
       diagnostic: errorText(error),
     });
+    this.beginOutage(error);
   }
 
   private failConnection(
@@ -652,5 +747,6 @@ export class AppConnection {
       failure,
       diagnostic: errorText(error),
     });
+    if (failure === "connection_unavailable") this.beginOutage(error);
   }
 }
