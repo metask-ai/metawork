@@ -1,3 +1,4 @@
+import { isInputMethodKey } from "../../platform/keyboard.ts";
 import { useEventCallback } from "../../components/ui/useEventCallback.ts";
 import {
   runDiagnostics,
@@ -105,6 +106,9 @@ import {
   responseCopyEligible,
   runInputCopyAction,
 } from "./response-copy.ts";
+const interactiveEnterSelector =
+  'button, a[href], summary, input, textarea, select, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="dialog"], [role="menu"], [role="alertdialog"]';
+
 type ReadingState = {
   scrollTop: number;
   followingLatest: boolean;
@@ -1599,6 +1603,53 @@ export function TaskContent({
       }}
       onViewportTouchStart={stopSmoothScroll}
       onViewportKeyDown={(event) => {
+        const visiblePendingApproval =
+          task?.pendingUi &&
+          plan?.runs.some(
+            (runPlan) =>
+              runPlan.run.id === currentRun?.id &&
+              runPlan.pendingOrder !== null,
+          )
+            ? task.pendingUi
+            : null;
+        if (
+          !event.defaultPrevented &&
+          event.key === "Enter" &&
+          !event.repeat &&
+          !event.altKey &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          !isInputMethodKey(event.nativeEvent) &&
+          visiblePendingApproval?.kind === "permission" &&
+          visiblePendingApproval.availableChoices.includes("allow_once") &&
+          !responseDisabled &&
+          !(
+            event.target instanceof Element &&
+            event.target.closest(interactiveEnterSelector)
+          )
+        ) {
+          const requestNode = document.getElementById(
+            `ui-request-${visiblePendingApproval.requestId}`,
+          );
+          const mountedCard =
+            requestNode && viewport.current?.contains(requestNode)
+              ? requestNode
+              : null;
+          const allowOnceButton = mountedCard?.querySelector<HTMLButtonElement>(
+            'button[data-choice="allow_once"]',
+          );
+          const cardBusy =
+            mountedCard?.getAttribute("aria-busy") === "true" ||
+            allowOnceButton?.disabled === true;
+          if (!cardBusy) {
+            event.preventDefault();
+            if (mountedCard && document.activeElement === mountedCard)
+              mountedCard.blur();
+            onRespond({ kind: "permission", permission: "allow_once" });
+            return;
+          }
+        }
         const editable =
           event.target instanceof Element &&
           event.target.closest(
