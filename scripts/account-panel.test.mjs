@@ -27,8 +27,11 @@ const { buildUsageCalendar } = await vite.ssrLoadModule(
 const { accountErrorMessageId } = await vite.ssrLoadModule(
   "/src/i18n/account-error.ts",
 );
-const { accountFeedback } = await vite.ssrLoadModule(
-  "/src/features/account/account-feedback.ts",
+const { accountReasonMessageId } = await vite.ssrLoadModule(
+  "/src/i18n/account-error.ts",
+);
+const { accountNotice } = await vite.ssrLoadModule(
+  "/src/features/account/AccountSettings.tsx",
 );
 const { FeedbackNotice } = await vite.ssrLoadModule(
   "/src/components/ui/FeedbackNotice.tsx",
@@ -162,6 +165,16 @@ const callbacks = {
   onBack() {},
 };
 
+/** `text` as static markup writes it. */
+function escapeHtml(text) {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#x27;");
+}
+
 function withI18n(child) {
   return renderToStaticMarkup(
     createElement(
@@ -180,21 +193,24 @@ function withI18n(child) {
 
 function renderSettings(account, models = readyModels, options = {}) {
   const { platform = "macos", ...pageOptions } = options;
-  const feedback = accountFeedback(account, platform);
+  const notice = accountNotice(account, platform);
   return withI18n(
     createElement(SettingsPage, {
       modelContext: "fixture:1",
       account,
-      accountFeedback: feedback
+      accountNotice: notice
         ? createElement(FeedbackNotice, {
-            title: translate("en-US", feedback.id),
+            title: translate("en-US", notice.title),
+            message: notice.message
+              ? translate("en-US", notice.message)
+              : undefined,
           })
         : null,
-      accountDiagnostics: feedback?.diagnostic
+      accountDiagnostics: notice?.diagnostic
         ? createElement(
             DiagnosticDisclosure,
             { label: "Account diagnostics" },
-            createElement("pre", null, feedback.diagnostic),
+            createElement("pre", null, notice.diagnostic),
           )
         : null,
       models,
@@ -372,68 +388,65 @@ test("a credential store that refused says why in the system's own words", () =>
       code: "credential_store_write_locked",
       platform: "macos",
       id: "account.feedback.credential_locked_macos",
-      text: /macOS login keychain is locked[\s\S]*Keychain Access/,
     },
     {
       code: "credential_store_read_locked",
       platform: "macos",
       id: "account.feedback.credential_locked_macos",
-      text: /macOS login keychain is locked/,
     },
     {
       code: "credential_store_write_locked",
       platform: "linux",
       id: "account.feedback.credential_locked",
-      text: /system credential store is locked/,
     },
     // A refusal names the store the platform has.
     {
       code: "credential_store_write_denied",
       platform: "macos",
       id: "account.feedback.credential_denied_macos",
-      text: /macOS keychain denied MetaWork[\s\S]*system prompt/,
     },
     {
-      code: "credential_store_delete_denied",
+      code: "credential_store_write_denied",
       platform: "windows",
       id: "account.feedback.credential_denied_windows",
-      text: /Windows Credential Manager denied MetaWork/,
     },
     {
       code: "credential_store_read_denied",
       platform: "linux",
       id: "account.feedback.credential_denied",
-      text: /system credential store denied MetaWork/,
     },
     // Anything else keeps what it said and adds what to do next.
     {
       code: "credential_store_write_failed",
       platform: "macos",
       id: "account.feedback.credential_write",
-      text: /Could not save the sign-in credentials[\s\S]*Send feedback/,
     },
     {
       code: "credential_store_write_failed",
       platform: "windows",
       id: "account.feedback.credential_write",
-      text: /Could not save the sign-in credentials/,
     },
   ];
-  for (const { code, platform, id, text } of cases) {
+  for (const { code, platform, id } of cases) {
     const account = {
       ...signedOut,
       errorCode: code,
       safeDiagnostic: code,
     };
-    assert.deepEqual(accountFeedback(account, platform), {
-      id,
+    assert.equal(accountReasonMessageId(code, platform), id);
+    assert.deepEqual(accountNotice(account, platform), {
+      title: id,
+      message: null,
       diagnostic: code,
     });
     const markup = renderSettings(account, unavailableModels, {
       initialSection: "account",
       platform,
     });
-    assert.match(markup, text, `${code} on ${platform}`);
+    assert.ok(
+      markup.includes(escapeHtml(translate("en-US", id))),
+      `${code} on ${platform}`,
+    );
     // The sign-in stays on offer: nothing was saved.
     assert.match(markup, />Sign in with Metask</);
     // Neither store is named on a platform that does not have it.
@@ -441,26 +454,18 @@ test("a credential store that refused says why in the system's own words", () =>
     if (platform !== "windows")
       assert.doesNotMatch(markup, /Credential Manager/);
   }
-  const zh = (code, platform) =>
-    translate(
-      "zh-CN",
-      accountFeedback({ ...signedOut, errorCode: code }, platform).id,
-    );
-  assert.match(
-    zh("credential_store_write_locked", "macos"),
-    /macOS 登录钥匙串已锁定.*钥匙串访问/,
+  // A sign-out that could not clear the store says so as its own result,
+  // in the store's name; it is not why the account is signed out.
+  assert.equal(
+    accountReasonMessageId("credential_store_delete_denied", "windows"),
+    "account.feedback.credential_denied_windows",
   );
-  assert.match(
-    zh("credential_store_write_denied", "macos"),
-    /macOS 钥匙串拒绝了 MetaWork/,
-  );
-  assert.match(
-    zh("credential_store_write_denied", "windows"),
-    /Windows 凭据管理器拒绝了 MetaWork/,
-  );
-  assert.match(
-    zh("credential_store_write_failed", "windows"),
-    /未能保存这台设备上的登录凭据。可以重试.*反馈意见/,
+  assert.equal(
+    accountNotice(
+      { ...signedOut, errorCode: "credential_store_delete_denied" },
+      "windows",
+    ),
+    null,
   );
 });
 

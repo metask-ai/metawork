@@ -645,8 +645,17 @@ type TaskContentProps = {
   onOpenConnectors?: () => void;
   /** The display name of the connector with this MCP namespace, if known. */
   connectorName?: (namespace: string) => string | null;
-  /** Current Account recharge eligibility; never inherited from Run history. */
-  recharge?: { available: boolean; busy: boolean; onOpen: () => void };
+  /**
+   * Current Account recharge eligibility; never inherited from Run history.
+   * The page opens for the Run whose card asked; one that did not open says
+   * so on that card.
+   */
+  recharge?: {
+    available: boolean;
+    busy: boolean;
+    onOpen: (runId: string) => void;
+    failedRunId: string | null;
+  };
   loadFilePreview?: FilePreviewLoader;
   /** The Host's reduced image of a picture a reply shows in place. */
   loadFileThumbnail?: FileThumbnailLoader;
@@ -1519,6 +1528,7 @@ export function TaskContent({
               }
               rechargeAvailable={recharge?.available}
               rechargeBusy={recharge?.busy}
+              rechargeFailed={recharge?.failedRunId === run.id}
               onReport={report}
               localNodes={runPlan.local.length ? localNodes : undefined}
               synchronized={synchronized}
@@ -1631,7 +1641,9 @@ type RunExchangeProps = Pick<
   retryDisabled: boolean;
   rechargeAvailable?: boolean;
   rechargeBusy?: boolean;
-  onRecharge?: () => void;
+  /** The recharge page this card asked for did not open. */
+  rechargeFailed?: boolean;
+  onRecharge?: (runId: string) => void;
   renderRunInput: (run: ReturnType<typeof readingInputRun>) => ReactNode;
   renderSubmission: (record: ReadingSubmission) => ReactNode;
   localNodes?: ReadonlyMap<string, ReactNode>;
@@ -1683,6 +1695,7 @@ const RunExchange = memo(function RunExchange({
   retryDisabled,
   rechargeAvailable,
   rechargeBusy,
+  rechargeFailed,
   onRecharge,
   onReport,
   snapshotReceivedAt,
@@ -1983,7 +1996,7 @@ const RunExchange = memo(function RunExchange({
                         responseDisabled || !synchronized || rechargeBusy
                       }
                       title={t("settings.account_recharge_browser_hint")}
-                      onClick={onRecharge}
+                      onClick={() => onRecharge(run.id)}
                     >
                       <Icon name="external-link" />
                       {t("settings.account_recharge")}
@@ -2028,6 +2041,11 @@ const RunExchange = memo(function RunExchange({
                       )}
                     </button>
                   ) : null}
+                  {rechargeAction && rechargeFailed && (
+                    <span className="run-terminal-action-result">
+                      {t("account.recharge_open_failed")}
+                    </span>
+                  )}
                 </div>
               ) : undefined
             }

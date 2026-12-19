@@ -287,7 +287,7 @@ function snapshotWith(patch = {}) {
  * starts.
  */
 function AppSettings({ snapshot, held = {} }) {
-  const account = useAccountCommands(feedbackWriter.update);
+  const account = useAccountCommands(feedbackWriter);
   const modelConfiguration = useModelConfiguration(feedbackWriter);
   held.models = modelConfiguration;
   const taskList = useTaskList({
@@ -862,23 +862,26 @@ test("the user-added models form belongs to its generation: a new one closes wha
   await waitFor(() => assert.equal(open(), false));
 });
 
+/** The result of a sign-out of the person's, as the account settles it. */
 function writeAccountFeedback(key, id, details = {}) {
   feedbackWriter.update((current) =>
-    observeFeedback(
-      current,
-      key,
-      "result",
-      attentionStatus(id, { scope: "account" }, details),
-    ),
+    observeFeedback(current, key, "result", {
+      ...attentionStatus(id, { scope: "account" }, details),
+      local: true,
+    }),
   );
 }
 
-test("the Account section shows the account's own feedback until dismissed, then focuses its heading", async (ctx) => {
+test("the Account section shows the result of an operation asked for here until dismissed, then focuses its heading", async (ctx) => {
   await renderSettings(ctx);
   await act(async () => {
-    writeAccountFeedback("account:result", "account.feedback.unknown", {
-      diagnostic: "account trace",
-    });
+    writeAccountFeedback(
+      "account:logout",
+      "account.feedback.credential_delete",
+      {
+        diagnostic: "account trace",
+      },
+    );
     feedbackWriter.update((current) =>
       observeFeedback(
         current,
@@ -894,7 +897,7 @@ test("the Account section shows the account's own feedback until dismissed, then
   });
   openSection("settings.account");
   const section = document.getElementById("settings-account");
-  const title = text("account.feedback.unknown");
+  const title = text("account.feedback.credential_delete");
   assert.equal(section.textContent.includes(title), true);
   assert.equal(
     section.textContent.includes(text("model_setup.catalog_failed")),
@@ -917,10 +920,13 @@ test("the Account section shows the account's own feedback until dismissed, then
   await waitFor(() => assert.equal(document.activeElement === heading, true));
 });
 
-test("the Account section shows no diagnostics when the account's feedback has none", async (ctx) => {
+test("the Account section shows no diagnostics when the account's results have none", async (ctx) => {
   await renderSettings(ctx);
   await act(async () => {
-    writeAccountFeedback("account:result", "account.feedback.unknown");
+    writeAccountFeedback(
+      "account:logout",
+      "account.feedback.credential_delete",
+    );
     feedbackWriter.update((current) =>
       observeFeedback(
         current,
@@ -937,7 +943,7 @@ test("the Account section shows no diagnostics when the account's feedback has n
   openSection("settings.account");
   const section = document.getElementById("settings-account");
   assert.equal(
-    section.textContent.includes(text("account.feedback.unknown")),
+    section.textContent.includes(text("account.feedback.credential_delete")),
     true,
   );
   assert.equal(

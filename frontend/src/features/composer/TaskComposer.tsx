@@ -192,6 +192,8 @@ export function TaskComposer({
     (entry) =>
       entry?.local &&
       !entry.key.startsWith("task:project:") &&
+      // A recharge page a Run's card asked for answers on that card.
+      !entry.key.startsWith("account:recharge:run:") &&
       entry.audience.scope === "task" &&
       entry.audience.taskId === activeTask?.id,
   );

@@ -136,7 +136,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 登录无效即进入 `signed_out`。已验证会话的续期结果不确定，或被服务端明确拒绝时，同样进入 `signed_out`，与重启后的结果一致；能证明续期请求没有发出的失败，保持已登录并自动重试。没能确认的登录（启动时请求没有发出，或 token 已换好但身份暂时取不到，重新登录换完 token 之后也一样）不算未登录：停在 `checking` 并自动重试，联网后无需重新登录；用户可以立即重试，也可以重新登录或换账号，登录期间排队的消息继续等，登录未完成则回到原来的确认。已登录时不能直接重新登录，换账号先退出。登录入口在 `signed_out` 和这种没能确认时提供，Renderer 只提供 Host `actions` 里为真的动作，不从错误码推断需要重新登录；读不到凭据库时可以立即重试，已验证会话续期失败后也可以立即重试，退出没删干净时提供“再清一次”。用户自己命令的结果按回执号认，不从错误码变化猜。授权页上用户拒绝才算取消，授权服务器的其他拒绝带原因显示为失败。Renderer 对建立 identity 只提供统一的 `beginLogin`，每次都开始新的 OAuth，不保留“重新认证”“重新打开登录页”“匹配上次账号”或重用 retained refresh token 的分支；retained refresh 只供冷启动 restore。已验证会话出现 `refresh_schedule_failed` 时提供独立的 `retryRefresh`，它只恢复 Host refresh 调度，不建立第二条登录路径；
 - authenticated时，账户信息提供唯一“充值”动作，但不显示当前 OAuth 合同无法取得的余额。Renderer 只发送空 payload 的 typed command；Account Host 只在执行时构造并通过系统浏览器打开固定 Metask充值页，不接受 Renderer 提交 URL、token、account id或query，且该动作不改变 Account/Product状态。账户区之外，只有 Product 识别为 Metask 余额/额度不足的失败 Run 提示可以复用同一 typed command，资格同样取当前 authenticated 状态；
 - OAuth 浏览器授权、identity 提交和执行目录准备不得暴露内部 C1/C2、operation、generation 或凭据存储步骤；
-- 系统凭据库读、写或删除登录凭据失败时，账号操作结果说明原因和下一步：凭据库已锁定、拒绝了 MetaWork 访问，或其他原因。凭据库按所在平台称呼（macOS 的钥匙串、Windows 的凭据管理器）；其他原因保留原说明，并提示可以重试或通过反馈入口提交带日志的报告。不为此新增界面状态或动作；
+- 系统凭据库读、写或删除登录凭据失败时，说明原因和下一步：凭据库已锁定、拒绝访问，或其他原因。登录时写不进、启动时读不出，原因显示在「未登录」提示和设置 → 账号；退出登录时删不掉，显示在设置 → 账号。说明不提 MetaWork，凭据库按所在平台称呼（macOS 的钥匙串、Windows 的凭据管理器）；macOS 拒绝访问且系统没有弹出对话框时，先提示改过登录密码后还没有重启过的 Mac 重启后重试；其他原因保留原说明，并提示可以重试或通过反馈入口提交带日志的报告。不为此新增界面状态或动作；
 - 登录确认后 Models 为这个账号加载一次目录；起始偏好照旧——有就用，没有就要求用户选择，不自动选；
 - 目录加载失败不改变登录状态，也不能根据显示名称、列表顺序或模型名猜测 source identity、protocol 或 target；
 - 没有可用模型时必须保持已登录状态，说明目录不可用并提供 `重试`；只有 Host 拥有固定、安全的 Metask 管理入口时才显示 `在 Metask 中管理`，Renderer 不拼接外部 URL；

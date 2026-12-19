@@ -208,30 +208,24 @@ export function dismissFeedback(
 
 /**
  * Task history and local business results never enter the global collection,
- * and neither does the connection: its notice is by the input.
+ * and neither does the connection: its notice is by the input. The
+ * account's results are its own operations', shown where they began.
  */
 export function statusVisibleInCommandBar(status: ShellStatus): boolean {
   return (
     status.tone === "attention" &&
     !status.local &&
-    ["account", "execution"].includes(status.audience.scope)
+    status.audience.scope === "execution"
   );
 }
 
 export function selectCommandBarFeedback(
   state: ShellStatusState,
 ): FeedbackEntry[] {
-  const scopes = ["execution", "account"];
-  return Object.values(state.entries)
-    .filter(
-      (entry): entry is FeedbackEntry =>
-        !!entry && !entry.dismissed && statusVisibleInCommandBar(entry),
-    )
-    .sort(
-      (left, right) =>
-        scopes.indexOf(left.audience.scope) -
-        scopes.indexOf(right.audience.scope),
-    );
+  return Object.values(state.entries).filter(
+    (entry): entry is FeedbackEntry =>
+      !!entry && !entry.dismissed && statusVisibleInCommandBar(entry),
+  );
 }
 
 /**
@@ -243,6 +237,10 @@ export type FeedbackContext = {
   scope: string;
   route: ShellRoute;
   settingsOpen: boolean;
+  /** The Settings section shown while Settings is open. */
+  settingsSection: string | null;
+  /** The sign-in notice shows under the input. */
+  signInBanner: boolean;
 };
 
 export const initialFeedbackContext: FeedbackContext = {
@@ -250,6 +248,8 @@ export const initialFeedbackContext: FeedbackContext = {
   scope: "",
   route: "workbench",
   settingsOpen: false,
+  settingsSection: null,
+  signInBanner: false,
 };
 
 /** Whether a local result for `audience`, from `source`, is in view. */
@@ -258,6 +258,12 @@ export function localFeedbackApplicable(
   source: string,
   audience: StatusAudience,
 ): boolean {
+  // The account's results show in Account settings; the sign-in notice
+  // under the input speaks for the account too.
+  if (audience.scope === "account")
+    return context.settingsOpen
+      ? context.settingsSection === "account"
+      : context.route === "workbench" && context.signInBanner;
   if (context.settingsOpen || context.route !== "workbench") return false;
   if (audience.scope === "task") return audience.taskId === context.taskId;
   if (audience.scope === "workspace")

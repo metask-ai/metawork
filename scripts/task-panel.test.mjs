@@ -9999,10 +9999,24 @@ test("App balance prompt never replays a historical failure and respects an in-f
   await publishAppFixture(fixture);
   assert.ok(screen.queryByRole("dialog") === null, "the dialog is shown");
   assert.ok(screen.getByRole("button", { name: "Recharge" }));
-  assert.match(
-    document.querySelector(".commandbar-alert").textContent,
-    /View account operation result/,
+  // The page that did not open is the first task's card's to say, not this
+  // one's nor the title bar's.
+  const result = () => document.querySelector(".run-terminal-action-result");
+  assert.ok(result() === null);
+  assert.ok(document.querySelector(".commandbar-alert") === null);
+  await selectRecentTask(/First task/);
+  await waitFor(() =>
+    assert.equal(
+      result()?.textContent,
+      translate("en-US", "account.recharge_open_failed"),
+    ),
   );
+  assert.ok(
+    result()
+      .closest(".run-terminal-actions")
+      .querySelector(".ai-activity-external"),
+  );
+  assert.ok(document.querySelector(".commandbar-alert") === null);
   assert.equal(requests.mock.callCount(), 1);
 });
 

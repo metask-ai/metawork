@@ -3606,6 +3606,14 @@ button.run-process-tool:hover {
   gap: 8px;
 }
 
+/* The result of an action this card asked for, under its buttons. */
+.run-terminal-action-result {
+  flex-basis: 100%;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
 .run-terminal-activity {
   grid-template-columns: 10px minmax(0, 1fr);
 }
@@ -10033,6 +10041,28 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .composer-model-notice > button {
   color: var(--ui-action-primary);
+}
+
+/* The sign-in notice: the model notice it stands in for, with the account's
+   mark; a failed sign-in says so first, then why. */
+.composer-sign-in-notice > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.composer-sign-in-notice > span {
+  flex: 1 1 240px;
+}
+
+.composer-sign-in-title {
+  margin-inline-end: 0.35em;
+  color: var(--ui-content-primary);
+  font-weight: 600;
+}
+
+.composer-model-notice > .composer-sign-in-dismiss {
+  color: var(--ui-content-muted);
 }
 
 /* The connection's notice: by the input it reads like the model notice it

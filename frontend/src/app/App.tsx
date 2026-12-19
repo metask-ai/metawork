@@ -195,7 +195,7 @@ function AppContent() {
   const statuses = useStore(feedbackStore);
   // The account's operations and their feedback; other features observe
   // them in flight through the shared keys.
-  const account = useAccountCommands(feedbackWriter.update);
+  const account = useAccountCommands(feedbackWriter);
   const accountBusy = useHostCommandPending("account");
   const accountCancelBusy = useHostCommandPending("account.cancel");
   // A directory choice or Add project in flight holds the new task's draft:
@@ -430,12 +430,6 @@ function AppContent() {
       return changed ? { ...current, entries } : current;
     });
   }, [composerDraftScope, snapshot.taskIndex, snapshotLoaded]);
-  feedbackWriter.setContext({
-    taskId: newTaskDraftActive ? null : (activeTask?.id ?? null),
-    scope: composerDraftScope,
-    route,
-    settingsOpen,
-  });
   const inboxPage = useInbox(
     client,
     snapshot.inbox,
@@ -561,6 +555,17 @@ function AppContent() {
     recordIntroduction: () =>
       void hostSettings.update({ modelSetupIntroduced: true }).catch(() => {}),
     composer,
+  });
+  // The Settings section shown, while Settings is open.
+  const [settingsSection, setSettingsSection] = useState<string | null>(null);
+  feedbackWriter.setContext({
+    taskId: newTaskDraftActive ? null : (activeTask?.id ?? null),
+    scope: composerDraftScope,
+    route,
+    settingsOpen,
+    settingsSection: settingsOpen ? settingsSection : null,
+    // The connection's notice takes the sign-in notice's place.
+    signInBanner: modelSetup.signInBanner !== null && !connectionNoticeKind,
   });
   // Where the person goes, and what that settles (app/navigation.ts).
   const navigation = useNavigation({
@@ -927,11 +932,26 @@ function AppContent() {
     (entry) =>
       entry?.local &&
       !entry.key.startsWith("task:project:") &&
+      // A recharge page a Run's card asked for answers on that card.
+      !entry.key.startsWith("account:recharge:run:") &&
       entry.audience.scope === "task" &&
       entry.audience.taskId === activeTask?.id,
   );
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
+  // The Run of the shown Task whose card asked for the recharge page that
+  // did not open, the latest one if several did (features/account).
+  const rechargeFailedRunId =
+    Object.values(statuses.entries)
+      .filter(
+        (entry) =>
+          entry?.tone === "attention" &&
+          entry.key.startsWith("account:recharge:run:") &&
+          entry.audience.scope === "task" &&
+          entry.audience.taskId === activeTask?.id,
+      )
+      .sort((left, right) => (right?.cycle ?? 0) - (left?.cycle ?? 0))[0]
+      ?.key.slice("account:recharge:run:".length) ?? null;
   // The Composer as the workbench shows it (features/composer), with what
   // other features give it.
   const composerFooter = (
@@ -1117,9 +1137,7 @@ function AppContent() {
         commandBarFeedback.length > 1
           ? t("feedback.open", { count: String(commandBarFeedback.length) })
           : commandBarStatus
-            ? commandBarStatus.audience.scope === "account"
-              ? t("feedback.account")
-              : t(commandBarStatus.id, commandBarStatus.values)
+            ? t(commandBarStatus.id, commandBarStatus.values)
             : null
       }
       attentionAnnouncement={
@@ -1135,26 +1153,14 @@ function AppContent() {
       }
       attentionContent={
         <div className="feedback-list">
-          {commandBarFeedback.map((entry) =>
-            entry.audience.scope === "account" ? (
-              <Button
-                key={entry.key}
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => navigation.openSettings("account")}
-              >
-                {t("feedback.account")}
-              </Button>
-            ) : (
-              <FeedbackNotice
-                key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
-                title={t(entry.id, entry.values)}
-                diagnostic={entry.diagnostic}
-                detailsLabel={t("feedback.details")}
-              />
-            ),
-          )}
+          {commandBarFeedback.map((entry) => (
+            <FeedbackNotice
+              key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
+              title={t(entry.id, entry.values)}
+              diagnostic={entry.diagnostic}
+              detailsLabel={t("feedback.details")}
+            />
+          ))}
         </div>
       }
       navigation={(dismissDrawer) => (
@@ -1380,6 +1386,7 @@ function AppContent() {
             <Settings
               snapshot={snapshot}
               focusTarget={settingsFocus}
+              onSectionChange={setSettingsSection}
               onBack={navigation.closeSettings}
               legacyImport={
                 <LegacyImportSettingsRow
@@ -1539,7 +1546,11 @@ function AppContent() {
                 recharge={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,
-                  onOpen: account.openRecharge,
+                  onOpen: (runId) => {
+                    if (activeTask)
+                      account.openRecharge({ taskId: activeTask.id, runId });
+                  },
+                  failedRunId: rechargeFailedRunId,
                 }}
                 onPreviewFile={taskPanel.openFilePreview}
                 workspaceRoot={

@@ -90,17 +90,10 @@ export const enUS = {
   "feedback.details": "Technical details",
   "feedback.dismiss": "Dismiss this notice",
   "feedback.open": "View feedback ({count})",
-  "feedback.account": "View account operation result",
-  "account.feedback.title": "Latest account operation result",
-  "account.feedback.sending": "Sending account request…",
-  "account.feedback.received":
-    "Account request received. Its outcome is awaiting current state confirmation.",
-  "account.feedback.unknown":
-    "The account operation outcome is not confirmed. Check the current account state before deciding what to do next.",
   "account.feedback.rate_limited":
-    "The latest account request was rate limited. Try again later.",
+    "Metask is limiting sign-in requests right now. Try again later.",
   "account.feedback.service_unavailable":
-    "The latest account request could not finish because Metask was unavailable at the time.",
+    "Metask is unavailable right now. Try again later.",
   "account.feedback.credential_read":
     "Could not read the sign-in credentials saved on this device. Try again; if it keeps failing, send a report from Send feedback, which includes the logs.",
   "account.feedback.credential_write":
@@ -642,6 +635,8 @@ export const enUS = {
   "account.sign_in_required.title": "Sign in to MetaWork",
   "account.sign_in_required.body":
     "Use your Metask account to load the models available to you.",
+  "account.sign_in_incomplete": "Sign-in didn't finish.",
+  "account.sign_in_incomplete_because": "Sign-in didn't finish. {reason}",
   "account.authorizing.title": "Finishing Metask sign-in",
   "account.authorizing.body":
     "Complete authorization in your browser if it is still open. MetaWork will continue automatically.",
@@ -650,10 +645,11 @@ export const enUS = {
     "No conversation models are available for this Metask account. Refresh the catalog or check the account in Metask and retry.",
   "account.error.deadline":
     "Metask did not respond in time. Check your connection.",
-  "account.error.browser":
-    "MetaWork could not open the sign-in page. Try opening it again.",
+  "account.error.bind":
+    "Couldn't receive the sign-in result on this device. Try again.",
+  "account.error.browser": "Couldn't open the sign-in page. Try again.",
   "account.error.authorization":
-    "The Metask sign-in could not be completed. Start sign-in again.",
+    "This authorization didn't go through. Sign in again.",
   "account.error.refresh":
     "Sign-in refresh could not be completed. Sign in again.",
   "account.error.service":
@@ -664,9 +660,7 @@ export const enUS = {
     "MetaWork could not confirm the credential update on this device.",
   "account.error.refresh_schedule":
     "Automatic sign-in refresh could not be scheduled. Retry now to restore it.",
-  "account.error.local":
-    "MetaWork could not finish preparing this task on this device. Try again.",
-  "account.error.generic": "MetaWork could not finish preparing this account.",
+  "account.error.generic": "Something unexpected went wrong. Try again.",
   "account.cancelled": "The account action was cancelled.",
   "account.operation.loading_keys": "Loading API Keys",
   "account.operation.selecting_key": "Choose an API Key",
@@ -689,14 +683,12 @@ export const enUS = {
     "{count} task is using Metask models and will stop when you sign out.",
   "account.logout_stops_tasks.other":
     "{count} tasks are using Metask models and will stop when you sign out.",
-  "account.command_rejected":
-    "That account action is no longer available. MetaWork kept the latest account state.",
   "account.command_failed":
     "MetaWork could not complete that account action. Use the recovery action shown here.",
   "account.recharge_open_failed":
-    "MetaWork could not open the Metask recharge page. Try again shortly.",
+    "Couldn't open the Metask recharge page. Try again shortly.",
   "account.account_page_open_failed":
-    "MetaWork could not open the Metask account page. Try again shortly.",
+    "Couldn't open the Metask account page. Try again shortly.",
   "execution.command_rejected":
     "The model settings were not updated. Refresh and try again.",
   "execution.command_failed": "Model configuration result not yet confirmed",
@@ -2663,8 +2655,6 @@ export const enUS = {
     "The run could not continue without the required permission",
   "workspace.selection_unavailable":
     "That workspace is no longer available. Refresh and choose another one.",
-  "account.options_updated":
-    "Available options were updated. Review them and choose again.",
   "mutation.transport_failed": "MetaWork could not confirm the change.",
   "mutation.reason.session_releasing":
     "Releasing an idle session. Please retry shortly.",

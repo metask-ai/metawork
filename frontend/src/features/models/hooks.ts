@@ -28,8 +28,10 @@ import {
 import {
   customModelsUnavailableNotice,
   modelSetupNotice,
+  signInBanner,
   supportsCustomProviders,
   type ModelSetupNotice,
+  type SignInBanner,
 } from "../../stores/model-setup.ts";
 import type { ShellRoute } from "../../stores/navigation.ts";
 import {
@@ -304,6 +306,13 @@ export type ModelSetup = {
   /** Why the New task draft cannot use a model yet, and what to do. */
   notice: ModelSetupNotice | null;
   noticeDisabled: boolean;
+  /**
+   * The sign-in notice, in place of the sign-in and authorizing notices,
+   * or after the person's own sign-in failed with no Metask model needed.
+   */
+  signInBanner: SignInBanner | null;
+  /** Hides the sign-in notice of the failed sign-in it names, this session. */
+  dismissSignInBanner(attemptId: string): void;
   /** Why user-added models are unavailable, when they are. */
   customModelsNotice: ModelSetupNotice | null;
   customModelsNoticeDisabled: boolean;
@@ -341,6 +350,8 @@ export function useModelSetup<Draft>(
   const accountCancelBusy = useHostCommandPending("account.cancel");
   const configurationBusy = useHostCommandPending("models.configuration");
   const [open, setOpen] = useState(false);
+  // The failed sign-in whose notice the person dismissed, this session.
+  const [dismissedAttempt, setDismissedAttempt] = useState<string | null>(null);
   // Handled in this window before the Host has recorded it.
   const [dismissed, setDismissed] = useState(false);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -383,6 +394,9 @@ export function useModelSetup<Draft>(
     unavailable || !newTaskDraftActive || notice?.reason === "persistence"
       ? null
       : customModelsUnavailableNotice(snapshot.models);
+  const banner = unavailable
+    ? null
+    : signInBanner(snapshot.account, notice, dismissedAttempt);
   function remember() {
     if (handled) return;
     setDismissed(true);
@@ -487,6 +501,8 @@ export function useModelSetup<Draft>(
       (notice?.action === "confirm" && !snapshot.account.actions.retry),
     customModelsNotice,
     customModelsNoticeDisabled: unavailable || configurationBusy,
+    signInBanner: banner,
+    dismissSignInBanner: setDismissedAttempt,
     openSetup,
     finish,
     hide: () => setOpen(false),

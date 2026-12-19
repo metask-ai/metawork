@@ -304,7 +304,7 @@ test("a new Task draft is not mistaken for an in-flight Run", () => {
   assert.equal(isRunInFlight(task({ currentRunPhase: "queued" })), true);
 });
 
-test("global attention keeps account context while the connection and business failures stay by their work", () => {
+test("global attention keeps only what has no place of its own: the connection, the account and business failures stay by their work", () => {
   const workspace = attentionStatus("workspace.selection_failed", {
     scope: "workspace",
     workspaceId: "ws-1",
@@ -334,11 +334,21 @@ test("global attention keeps account context while the connection and business f
     "result",
     { ...taskFailure, local: true },
   );
+  // The account says why where the person signs in, and its operations'
+  // results by their controls.
+  assert.equal(
+    statusVisibleInCommandBar(
+      attentionStatus("account.recharge_open_failed", { scope: "account" }),
+    ),
+    false,
+  );
   state = observeFeedback(
     state,
-    "account:operation",
+    "notification:navigation",
     "result",
-    attentionStatus("account.command_failed", { scope: "account" }),
+    attentionStatus("scheduled.notification_unavailable", {
+      scope: "execution",
+    }),
   );
   state = observeFeedback(
     state,
@@ -348,12 +358,12 @@ test("global attention keeps account context while the connection and business f
   );
   assert.deepEqual(
     selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["account:operation"],
+    ["notification:navigation"],
   );
   state = observeFeedback(state, "connection", "condition", null);
   assert.deepEqual(
     selectCommandBarFeedback(state).map((entry) => entry.key),
-    ["account:operation"],
+    ["notification:navigation"],
   );
   assert.equal(state.entries["task-archive:task-a"].id, "task.archive_failed");
 });
