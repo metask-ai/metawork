@@ -1,8 +1,10 @@
-import type {
-  HTMLAttributes,
-  ReactNode,
-  RefObject,
-  SyntheticEvent,
+import {
+  useEffect,
+  useRef,
+  type HTMLAttributes,
+  type ReactNode,
+  type RefObject,
+  type SyntheticEvent,
 } from "react";
 
 import { Button } from "../ui/button.tsx";
@@ -51,6 +53,16 @@ export function Conversation({
   /** Navigation overlaid on the left edge, outside the scrolling content. */
   rail?: ReactNode;
 }) {
+  const pointerFocus = useRef(false);
+  const pointerFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPointerFocus = () => {
+    pointerFocus.current = false;
+    if (pointerFocusTimer.current !== null) {
+      clearTimeout(pointerFocusTimer.current);
+      pointerFocusTimer.current = null;
+    }
+  };
+  useEffect(() => clearPointerFocus, []);
   return (
     <section className={cn("ai-conversation", className)} {...props}>
       <div
@@ -59,8 +71,38 @@ export function Conversation({
         onScroll={onViewportScroll}
         onScrollEnd={onViewportScrollEnd}
         onWheel={inside(onViewportWheel)}
-        onKeyDown={inside(onViewportKeyDown)}
-        onPointerDown={inside(onViewportPointerDown)}
+        onKeyDown={inside((event) => {
+          clearPointerFocus();
+          onViewportKeyDown?.(event);
+        })}
+        onPointerDown={inside((event) => {
+          if (document.activeElement === event.currentTarget) {
+            event.currentTarget.dataset.pointerFocus = "true";
+            clearPointerFocus();
+          } else {
+            clearPointerFocus();
+            pointerFocus.current = true;
+            pointerFocusTimer.current = setTimeout(() => {
+              pointerFocus.current = false;
+              pointerFocusTimer.current = null;
+            }, 0);
+          }
+          onViewportPointerDown?.(event);
+        })}
+        onFocus={inside((event) => {
+          const fromPointer = pointerFocus.current;
+          clearPointerFocus();
+          if (event.target === event.currentTarget) {
+            if (fromPointer) event.currentTarget.dataset.pointerFocus = "true";
+            else delete event.currentTarget.dataset.pointerFocus;
+          }
+        })}
+        onBlur={(event) => {
+          if (event.target === event.currentTarget) {
+            delete event.currentTarget.dataset.pointerFocus;
+            clearPointerFocus();
+          }
+        }}
         onTouchStart={inside(onViewportTouchStart)}
         tabIndex={0}
       >

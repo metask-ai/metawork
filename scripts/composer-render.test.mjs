@@ -1732,6 +1732,26 @@ test("Account identity and its menu stay compact without shrinking the hit targe
   );
 });
 
+test("New task Composer shares the conversation model trigger width budget", async () => {
+  const stylesheet = await readFile(
+    new URL("../frontend/src/index.css", import.meta.url),
+    "utf8",
+  );
+
+  assert.doesNotMatch(
+    stylesheet,
+    /\.new-task-content\s+\.composer-model-context\s*\{[^}]*max-width:/s,
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-model-trigger\s*\{[^}]*max-width:\s*min\(280px,\s*100%\);/s,
+  );
+  assert.match(
+    stylesheet,
+    /\.composer-model-actions\s*\{[^}]*max-width:\s*50%;/s,
+  );
+});
+
 test("Task list keeps compact row density without group-owned spacing", async () => {
   const stylesheet = await readFile(
     new URL("../frontend/src/index.css", import.meta.url),
