@@ -868,6 +868,22 @@ test("a follow-up moved to a new Run reads after the previous answer", () => {
   );
 });
 
+test("a finished Run's supplement reads above a message it never took in, even with its work after that message", () => {
+  // Sent after the answer, and the Run still worked after it: the reply,
+  // its supplement and its status bar end above the message.
+  const unread = { ...positionedInput("1", 3, "4"), state: "unadopted" };
+  const value = workedRun({ additionalInputs: [unread] });
+  value.process.segments.push(processSegment("5", 3));
+  const { flow } = deriveTaskReadingPlan({
+    runs: [value],
+    inputSubmissions: [],
+  }).runs[0];
+  assert.deepEqual(
+    flow.map((entry) => entry.kind),
+    ["fold", "assistant", "supplement", "input", "group"],
+  );
+});
+
 test("an interjection the Run took in stays where it happened", () => {
   const adopted = { ...positionedInput("1", 1, "2"), state: "adopted" };
   const { flow } = deriveTaskReadingPlan({
