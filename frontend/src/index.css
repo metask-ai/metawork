@@ -2875,7 +2875,7 @@ summary::-webkit-details-marker {
   margin-top: 32px;
 }
 
-.ai-conversation-viewport:focus-visible {
+.ai-conversation-viewport:focus-visible:not([data-pointer-focus="true"]) {
   outline: 2px solid var(--ui-content-muted);
   outline-offset: -2px;
 }
