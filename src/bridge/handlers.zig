@@ -619,8 +619,15 @@ pub const TaskRun = struct {
     expectedBindingEpoch: []const u8,
     input: std.json.Value,
 };
-pub const TaskStop = struct { taskId: []const u8 };
-pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value };
+/// `queuedInputs` says whether the Renderer takes the queued messages back
+/// into the draft or leaves them in the record as stopped.
+pub const TaskStop = struct { taskId: []const u8, queuedInputs: product_control.Runtime.QueuedOnStop };
+/// What the user chose for this message while a Run is running: wait for
+/// the next Run, or be inserted into the Run in flight.
+pub const InputDelivery = enum { next_run, current_run };
+pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value, delivery: InputDelivery };
+/// A queued message, by identity only: insert it, or take it back.
+pub const TaskQueuedInput = struct { taskId: []const u8, operationId: []const u8 };
 pub const TaskRetryInput = struct { operationId: []const u8, originalOperationId: []const u8, taskId: []const u8 };
 /// `runId` is the Run whose own input is being replaced. Product reads the
 /// Conversation position it recorded for that Run; the Renderer never sends
@@ -1861,6 +1868,42 @@ test "Task approval mode payload is typed and requires both exact CAS identities
     };
     for (invalid) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskApprovalMode, payload));
     try std.testing.expectError(error.InvalidBridgeId, parseWireId("01"));
+}
+
+test "queued message payloads name a delivery, an identity or a place for the queue, exactly" {
+    var sent = try parsePayload(TaskSendInput,
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"current_run"}
+    );
+    defer sent.deinit();
+    try std.testing.expectEqual(InputDelivery.current_run, sent.value.delivery);
+    var queued = try parsePayload(TaskQueuedInput,
+        \\{"taskId":"3","operationId":"op-1"}
+    );
+    defer queued.deinit();
+    try std.testing.expectEqualStrings("op-1", queued.value.operationId);
+    var stop = try parsePayload(TaskStop,
+        \\{"taskId":"3","queuedInputs":"return_to_draft"}
+    );
+    defer stop.deinit();
+    try std.testing.expectEqual(product_control.Runtime.QueuedOnStop.return_to_draft, stop.value.queuedInputs);
+    const invalid_sends = [_][]const u8{
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"}},
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"now"},
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"next_run","runId":"4"},
+    };
+    for (invalid_sends) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskSendInput, payload));
+    const invalid_queued = [_][]const u8{
+        \\{"taskId":"3"},
+        \\{"taskId":"3","operationId":"op-1","runId":"4"},
+        \\{"taskId":"3","operationId":"op-1","text":"edited"},
+    };
+    for (invalid_queued) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskQueuedInput, payload));
+    const invalid_stops = [_][]const u8{
+        \\{"taskId":"3"},
+        \\{"taskId":"3","queuedInputs":"drop"},
+        \\{"taskId":"3","queuedInputs":"keep","runId":"4"},
+    };
+    for (invalid_stops) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskStop, payload));
 }
 
 test "Task model selection payload uses independent intent revision and exact source-qualified target" {

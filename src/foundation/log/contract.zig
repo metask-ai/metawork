@@ -107,6 +107,8 @@ pub const Event = enum {
     @"task.approval_change_failed",
     @"input.rejected",
     @"input.waiting",
+    @"input.insert_requested",
+    @"input.withdrawn",
     @"input.failed",
     @"task.compact_finished",
     @"task.recovery_started",

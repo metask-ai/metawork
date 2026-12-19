@@ -1325,13 +1325,15 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             try std.testing.expectEqual(@as(usize, 1), fake_core.session_created);
             try std.testing.expectEqualStrings(renewed_token, old.runtime.executionConst().?.secret);
             if (continuation) {
+                // The user inserts it into the Run in flight.
+                try std.testing.expect(control.insertTaskInput(old_id, "queued-after-rotation") == .accepted);
                 for (0..1000) |_| {
                     try wake_loop.drain(&control);
                     if (old.durable.runs[1].?.additional_inputs[0] != null) break;
                     try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
                 } else return error.AdditionalInputNotSubmitted;
             }
-            if (scenario == .continuation_cancelled) try control.stopTask(old_id);
+            if (scenario == .continuation_cancelled) try control.stopTask(old_id, .keep);
             if (scenario == .continuation_stale_auth) try relogin(&accounts);
             if (scenario == .continuation_expired) platform.now_unix_seconds = 4000;
             fake_core.releaseControlled();

@@ -8,7 +8,11 @@ import {
   decodeProductStateFixture as decodeAppSnapshot,
   decodeRunToolsFixture,
 } from "./test-support/decode-product-state-fixture.mjs";
-import { decodeSendInputResult } from "../frontend/src/contracts/decode-contracts.ts";
+import {
+  decodeInsertInputResult,
+  decodeSendInputResult,
+  decodeWithdrawInputResult,
+} from "../frontend/src/contracts/decode-contracts.ts";
 import {
   decodeScheduledTasksPermissionPresentation,
   decodeScheduledTasksToolResult,
@@ -5150,10 +5154,22 @@ test("Task waiting input and reception metadata are strict safe projections", ()
       input: { kind: "text", text: "waiting", redacted: false },
       state: "waiting",
       reason: null,
+      queue: { phase: "queued", insertBlocker: "no_run", insertNotice: null },
     },
   ];
   assert.deepEqual(decodeAppSnapshot(value), value);
   for (const change of [
+    (t) => delete t.inputSubmissions[0].queue,
+    (t) => (t.inputSubmissions[0].queue.phase = "paused"),
+    (t) => (t.inputSubmissions[0].queue.insertBlocker = "busy"),
+    (t) => (t.inputSubmissions[0].queue.insertNotice = "too_late"),
+    (t) => {
+      // A notice belongs to a message back in the queue, not one being
+      // inserted.
+      t.inputSubmissions[0].queue.phase = "inserting";
+      t.inputSubmissions[0].queue.insertNotice = "resource_limit";
+    },
+    (t) => (t.inputSubmissions[0].state = "interrupted"),
     (t) => (t.inputAcceptance.reason = "task_busy"),
     (t) => (t.inputSubmissions[0].state = "submitting"),
     (t) => (t.inputSubmissions[0].reason = "capacity_reached"),
@@ -5169,7 +5185,10 @@ test("Task waiting input and reception metadata are strict safe projections", ()
     change(invalid.tasks[0]);
     assert.throws(() => decodeAppSnapshot(invalid));
   }
+  task.inputSubmissions[0].queue.insertNotice = "combined_input_too_large";
+  assert.deepEqual(decodeAppSnapshot(value), value);
   task.inputSubmissions[0].state = "interrupted";
+  task.inputSubmissions[0].queue = null;
   assert.deepEqual(decodeAppSnapshot(value), value);
 });
 
@@ -6023,4 +6042,45 @@ test("handoff contracts distinguish an empty confirmed history, ambiguous defaul
     existing: true,
   };
   assert.deepEqual(decodeTaskCreateResult(result), result);
+});
+
+test("insert and withdraw results name the queued message and say why not", () => {
+  const identity = { taskId: "3", operationId: "op-1" };
+  assert.deepEqual(
+    decodeInsertInputResult(
+      { ...identity, accepted: true, reason: null },
+      "3",
+      "op-1",
+    ),
+    { ...identity, accepted: true, reason: null },
+  );
+  for (const reason of ["skill_run", "not_waiting", "task_unavailable"])
+    assert.equal(
+      decodeInsertInputResult(
+        { ...identity, accepted: false, reason },
+        "3",
+        "op-1",
+      ).reason,
+      reason,
+    );
+  assert.equal(
+    decodeWithdrawInputResult(
+      { ...identity, withdrawn: false, reason: "starting" },
+      "3",
+      "op-1",
+    ).reason,
+    "starting",
+  );
+  for (const [decode, done, reason] of [
+    [decodeInsertInputResult, "accepted", "skill_run"],
+    [decodeWithdrawInputResult, "withdrawn", "starting"],
+  ])
+    for (const invalid of [
+      { ...identity, [done]: true, reason },
+      { ...identity, [done]: false, reason: null },
+      { ...identity, [done]: false, reason: "too_late" },
+      { ...identity, operationId: "op-2", [done]: true, reason: null },
+      { ...identity, [done]: true, reason: null, runId: "4" },
+    ])
+      assert.throws(() => decode(invalid, "3", "op-1"));
 });

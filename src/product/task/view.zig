@@ -560,6 +560,23 @@ pub fn writeRunManifest(writer: *std.Io.Writer, text: TextProjection, task: *con
     writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
 
+/// `queue`: where a message stands in the Task's queue, and what an insert
+/// would meet now (docs/renderer-bridge-contract.md). Null once it left.
+fn writeInputQueue(writer: *std.Io.Writer, task: *const task_state.Task, record: *const task_state.InputSubmission) Error!void {
+    writer.writeAll(",\"queue\":") catch return error.SnapshotTooLarge;
+    if (!task_policy.inQueue(record)) return writer.writeAll("null") catch error.SnapshotTooLarge;
+    const phase: []const u8 = if (task_policy.queuedInputStarting(task, record)) "starting" else switch (record.delivery) {
+        .next_run => "queued",
+        .current_run => "inserting",
+    };
+    writer.print("{{\"phase\":\"{s}\",\"insertBlocker\":", .{phase}) catch return error.SnapshotTooLarge;
+    if (task_policy.insertBlocker(task, record)) |blocker| jsonValue(writer, @tagName(blocker)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"insertNotice\":") catch return error.SnapshotTooLarge;
+    const notice = if (std.mem.eql(u8, phase, "queued")) record.insert_notice else null;
+    if (notice) |value| jsonValue(writer, @tagName(value)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
 pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
     const task = input.task;
     const approval_mode = task_state.ApprovalMode.fromFacts(task.durable.permission_profile, task.durable.permission_review_delegated);
@@ -618,7 +635,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         writer.writeAll(",\"sessionCloseRetryAvailable\":true") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"inputSubmissions\":[") catch return error.SnapshotTooLarge;
     var first_submission = true;
-    for (task.input_submissions.items) |record| {
+    for (task.input_submissions.items) |*record| {
         if (task_state.submissionHasExecution(task, record.submission.operationId())) continue;
         if (!first_submission) writer.writeByte(',') catch return error.SnapshotTooLarge;
         first_submission = false;
@@ -628,6 +645,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         try writeInput(writer, input.text, record.input, null);
         writer.print(",\"state\":\"{s}\",\"reason\":", .{@tagName(record.state)}) catch return error.SnapshotTooLarge;
         if (record.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        try writeInputQueue(writer, task, record);
         if (record.size_limit) |size| try writeInputSize(writer, size);
         if (record.retry_payload != null and resendAdmitted(task, input.shutting_down))
             writer.writeAll(",\"retryAvailable\":true") catch return error.SnapshotTooLarge;
@@ -1497,7 +1515,10 @@ pub const ProcessEntry = union(enum) {
             try items.append(scratch, .{ .boundary = anchor.presentation_order });
         for (run.thinking.items) |*block| try items.append(scratch, .{ .thinking = block });
         if (task) |owner| {
-            for (owner.input_submissions.items) |message| try addSubmissionBoundary(&items, scratch, run.id, message.submission);
+            // A queued message is not in the Conversation yet: it divides
+            // no process until it leaves the queue.
+            for (owner.input_submissions.items) |*message| if (!task_policy.inQueue(message))
+                try addSubmissionBoundary(&items, scratch, run.id, message.submission);
             for (run.additional_inputs) |message| if (message) |input| {
                 if (input.submission) |sub| try addSubmissionBoundary(&items, scratch, run.id, sub) else if (input.order) |order_value| try items.append(scratch, .{ .boundary = order_value });
             };

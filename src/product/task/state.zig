@@ -735,7 +735,13 @@ pub const InputSubmission = struct {
     payload: ?OwnedRunInput,
     retry_payload: ?OwnedRunInput = null,
     retried_as: ?Submission = null,
-    force_new_run: bool = false,
+    /// Where the user asked this message to go. Every message waits for a
+    /// Run of its own; only an explicit insert names the Run in flight, and
+    /// that intent ends with that Run. Runtime-only.
+    delivery: InputDelivery = .next_run,
+    /// Why the insert this message last asked for could not take place in
+    /// that Run, for the queue. Runtime-only.
+    insert_notice: ?InsertNotice = null,
     /// An edited earlier message: the Conversation rewinds to this position
     /// before this submission starts its Run, so the rerun takes the place of
     /// the turn being replaced. Set only by edit-and-rerun, which is why such
@@ -757,6 +763,46 @@ pub const InputSubmission = struct {
     /// message waited: the message does not ask for that restore again
     /// (PA §4.6, no implicit retry). Runtime-only.
     restore_failed_revision: ?u64 = null,
+};
+
+/// Where a waiting message goes: a Run of its own, or the Run in flight the
+/// user explicitly inserted it into.
+pub const InputDelivery = union(enum) {
+    next_run,
+    current_run: u64,
+
+    pub fn insertsInto(self: InputDelivery, run_id: u64) bool {
+        return switch (self) {
+            .next_run => false,
+            .current_run => |id| id == run_id,
+        };
+    }
+};
+
+/// Why a waiting message cannot be inserted into the Run in flight now.
+/// Task answers this once (`task_policy.insertBlocker`) for the command,
+/// for its queue and for the view.
+pub const InsertBlocker = enum {
+    /// It already left the queue: it started, joined, failed, stopped or
+    /// was withdrawn.
+    not_waiting,
+    /// An edited earlier message, which needs its own rewind.
+    rewind,
+    /// Core takes inserted input as text only.
+    unsupported_input,
+    no_run,
+    skill_run,
+    run_finishing,
+    run_stopping,
+    capacity_reached,
+};
+
+/// Why an insert the user asked for did not fit the Run it named. The
+/// message stays in the queue for its own Run.
+pub const InsertNotice = enum {
+    combined_input_too_large,
+    checkpoint_budget_required,
+    resource_limit,
 };
 
 /// Why an accepted message has neither started a Run nor joined one yet.
@@ -883,6 +929,10 @@ pub const SendInputReason = enum {
     combined_input_too_large,
     checkpoint_failed,
     schedule_failed,
+    /// The Run before this queued message ended without completing, so the
+    /// message did not start on its own; its text is kept for one explicit
+    /// resend. Runtime-only.
+    previous_run_ended,
 };
 
 pub const SendInputResult = struct {

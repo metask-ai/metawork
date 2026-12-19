@@ -32,7 +32,7 @@ const ReleaseEffects = runtime_module.ReleaseEffects;
 const ExecutorPort = runtime_module.ExecutorPort;
 const DurableCommit = runtime_module.DurableCommit;
 const ControlError = runtime_module.ControlError;
-const hasWaitingInputs = runtime_module.hasWaitingInputs;
+const hasInsertingInputs = runtime_module.hasInsertingInputs;
 const growHistory = runtime_module.growHistory;
 const takeActivityOrder = runtime_module.takeActivityOrder;
 const PreparedUiResponse = runtime_module.PreparedUiResponse;
@@ -457,7 +457,7 @@ pub fn preparePermissionReview(
     task.runtime.permission_review.identity = identity;
     task.runtime.permission_review.phase = .reviewing;
     review.observation.tool_namespace = request.tool.namespace;
-    if (hasWaitingInputs(task) or inputBlocksAutomaticAllow(run)) {
+    if (hasInsertingInputs(task, run.id) or inputBlocksAutomaticAllow(run)) {
         _ = finishPermissionReview(self, identity, .{ .cause = .input_changed });
         return null;
     }
@@ -641,7 +641,7 @@ pub fn acceptPermissionReview(
     const allows = switch (suggestion.decision) {
         .needs_user, .deny => false,
         .allow_once => blk: {
-            if (hasWaitingInputs(task) or inputBlocksAutomaticAllow(run)) {
+            if (hasInsertingInputs(task, run.id) or inputBlocksAutomaticAllow(run)) {
                 _ = finishPermissionReview(self, identity, .{ .cause = .input_changed, .usage = spent });
                 return false;
             }

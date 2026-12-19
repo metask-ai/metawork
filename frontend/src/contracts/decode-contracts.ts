@@ -75,9 +75,15 @@ import {
 import {
   sendInputReasons,
   modelInputBlockers,
+  insertBlockers,
+  insertNotices,
+  withdrawInputReasons,
   type SendInputResult,
   type InputSubmission,
   type WaitingInputView,
+  type WaitingInputQueue,
+  type InsertInputResult,
+  type WithdrawInputResult,
   type AdditionalInputView,
 } from "./contracts.ts";
 import {
@@ -5229,6 +5235,7 @@ function decodeTask(
         "input",
         "state",
         "reason",
+        "queue",
         ...(Object.hasOwn(record(raw, p), "inputSize") ? ["inputSize"] : []),
         ...(record(raw, p).reason === "session_close_failed"
           ? ["blockingTaskId"]
@@ -5270,6 +5277,7 @@ function decodeTask(
         input: decodeRunInput(entry.input, `${p}.input`),
         state,
         reason,
+        queue: decodeWaitingInputQueue(entry.queue, `${p}.queue`, state),
       };
     },
   );
@@ -9748,6 +9756,103 @@ function decodeInputSize(
   if (BigInt(measured) <= BigInt(limit))
     fail(path, "Input must exceed its limit");
   return { inputSize: { measured, limit } };
+}
+
+function decodeWaitingInputQueue(
+  value: unknown,
+  path: string,
+  state: WaitingInputView["state"],
+): WaitingInputQueue | null {
+  if (value === null) return null;
+  if (state !== "waiting") fail(path, "only a waiting input is queued");
+  const item = object(value, path, ["phase", "insertBlocker", "insertNotice"]);
+  const phase = enumValue(item.phase, `${path}.phase`, [
+    "queued",
+    "inserting",
+    "starting",
+  ] as const);
+  const insertBlocker =
+    item.insertBlocker === null
+      ? null
+      : enumValue(item.insertBlocker, `${path}.insertBlocker`, insertBlockers);
+  const insertNotice =
+    item.insertNotice === null
+      ? null
+      : enumValue(item.insertNotice, `${path}.insertNotice`, insertNotices);
+  if (insertNotice !== null && phase !== "queued")
+    fail(path, "only a queued input carries an insert notice");
+  return { phase, insertBlocker, insertNotice };
+}
+
+/** `{ taskId, operationId, accepted, reason }` of `tasks.insertInput`. */
+export function decodeInsertInputResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): InsertInputResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "accepted",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.accepted, "$.accepted")) {
+    if (item.reason !== null) fail("$", "an accepted insert has no reason");
+    return { ...identity, accepted: true, reason: null };
+  }
+  return {
+    ...identity,
+    accepted: false,
+    reason: enumValue(item.reason, "$.reason", [
+      ...insertBlockers,
+      "task_unavailable",
+    ] as const),
+  };
+}
+
+/** `{ taskId, operationId, withdrawn, reason }` of `tasks.withdrawInput`. */
+export function decodeWithdrawInputResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): WithdrawInputResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "withdrawn",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.withdrawn, "$.withdrawn")) {
+    if (item.reason !== null) fail("$", "a withdrawn input has no reason");
+    return { ...identity, withdrawn: true, reason: null };
+  }
+  return {
+    ...identity,
+    withdrawn: false,
+    reason: enumValue(item.reason, "$.reason", withdrawInputReasons),
+  };
+}
+
+function queuedInputIdentity(
+  item: Record<string, unknown>,
+  expectedTaskId: string,
+  expectedOperationId: string,
+) {
+  const taskId = positiveU64WireId(item.taskId, "$.taskId");
+  const operationId = inputOperationId(item.operationId, "$.operationId");
+  if (taskId !== expectedTaskId || operationId !== expectedOperationId)
+    fail("$", "queued input identity mismatch");
+  return { taskId, operationId };
 }
 
 export function decodeSendInputResult(

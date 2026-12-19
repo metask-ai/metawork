@@ -10422,7 +10422,8 @@ test("App stop request remains bound to its Task and never fabricates a terminal
   });
   await selectRecentTask(/First task/);
   fireEvent.click(screen.getByRole("button", { name: "Stop task" }));
-  assert.deepEqual(calls, [["3"]]);
+  // Nothing is queued, so nothing goes back to the draft.
+  assert.deepEqual(calls, [["3", "keep"]]);
   assert.ok(screen.getByText("Requesting stop…"));
   assert.equal(
     screen.getByRole("button", { name: "Stop task" }).disabled,

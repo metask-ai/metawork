@@ -489,8 +489,11 @@ export function deriveTaskReadingPlan(
     ),
   );
   const submissions: ReadingSubmission[] = [
+    // A queued message is not in the conversation until it leaves the
+    // queue: the queue above the composer shows it meanwhile.
     ...task.inputSubmissions.filter(
       (input) =>
+        !input.queue &&
         !rootOperations.has(input.submission.operationId) &&
         !additional.has(input.submission.operationId),
     ),
@@ -505,6 +508,7 @@ export function deriveTaskReadingPlan(
               input: run.input,
               state: "interrupted" as const,
               reason: null,
+              queue: null,
             },
           ]
         : [],

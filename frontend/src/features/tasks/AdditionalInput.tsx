@@ -43,6 +43,7 @@ export function AdditionalInput({
         <MessageInfoBar
           role="user"
           time={submittedTime}
+          note={t("input.inserted")}
           latest={latest}
           onCopy={runInputCopyAction(textInput)}
         />

@@ -4726,6 +4726,37 @@ pub const Runtime = struct {
         return result;
     }
 
+    pub const InsertOutcome = task_runtime.Runtime.InsertOutcome;
+
+    /// The user asks for a queued message to join the Run in flight. Task
+    /// records the intent; the queue inserts it once that Run is ready,
+    /// within this command when it already is.
+    // guard: reentry-root
+    pub fn insertTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) InsertOutcome {
+        const mcp_refresh_needed = self.syncLifecycleFacts();
+        defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+        const outcome = self.task_runtime.requestInsert(task_id, operation_id);
+        if (outcome != .accepted) return outcome;
+        self.advanceTaskInputs();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return outcome;
+    }
+
+    pub const WithdrawOutcome = task_runtime.Runtime.WithdrawOutcome;
+
+    /// The user takes a queued message back, to edit or delete it.
+    // guard: reentry-root
+    pub fn withdrawTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) WithdrawOutcome {
+        _ = self.syncLifecycleFacts();
+        const outcome = self.task_runtime.withdrawInput(task_id, operation_id, self.taskRuntimeReleaseEffects());
+        if (outcome != .withdrawn) return outcome;
+        self.reapTaskInputResources();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return outcome;
+    }
+
     /// Accepts an edited earlier message when the Task is idle and reruns
     /// the conversation from it.
     // guard: reentry-root
@@ -4981,12 +5012,17 @@ pub const Runtime = struct {
         if (original) |id| self.task_runtime.finishRetrySubmission(task_id, id, submission);
     }
 
+    pub const QueuedOnStop = task_runtime.Runtime.QueuedOnStop;
+
+    /// `queued` says where the messages queued behind the Run go: back to
+    /// the Renderer's draft, or into the record as stopped. Only the
+    /// Renderer, which holds the draft, can say the first.
     // guard: reentry-root
-    pub fn stopTask(self: *Runtime, task_id: u64) Error!void {
+    pub fn stopTask(self: *Runtime, task_id: u64, queued: QueuedOnStop) Error!void {
         _ = self.syncLifecycleFacts();
         try self.task_runtime.checkStopInputs(task_id);
         defer self.reconcileMcpInstallation(null);
-        _ = self.task_runtime.stopInputs(task_id);
+        _ = self.task_runtime.stopInputs(task_id, queued, self.taskRuntimeReleaseEffects());
         try self.task_runtime.stopOperation(task_id, self.taskRuntimeOperationEffects());
         self.reapTaskInputResources();
         self.history_writer.commitProjection();
@@ -27812,12 +27848,13 @@ test "Product view queued recovery failure preserves the shared Session blocker 
     defer control.deinit();
     const index = control.testTask(3).?.input_submissions.items.len;
     _ = try control.task_runtime.receiveInput(3, "pressure-send", .{ .text = "Keep my draft" }, control.taskRuntimeOperationEffects());
+    control.task_runtime.failWaitingInput(3, index, .{ .reason = task_policy_testing.refusalReason(error.SessionReleaseFailed), .blocking_task_id = 7 });
+    // The shared fixture is a record from before positions were kept.
     const record = &control.testTask(3).?.input_submissions.items[index];
     record.submission.received_at_unix_ms = null;
     record.submission.presentation_order = null;
     record.submission.anchor_run_id = null;
     record.submission.after_output_count = 0;
-    control.task_runtime.failWaitingInput(3, index, .{ .reason = task_policy_testing.refusalReason(error.SessionReleaseFailed), .blocking_task_id = 7 });
     try records.expect(0, .@"input.failed", .@"error", .{ .task_id = 3, .reason = "session_close_failed", .origin = "internal", .blocking_task_id = 7 });
     var output: [96 * 1024]u8 = undefined;
     const encoded = try control.writeViewFixture(&output, .{ .task_id = 3 });
@@ -27833,6 +27870,47 @@ test "Product view queued recovery failure preserves the shared Session blocker 
     try std.testing.expectEqualStrings(wanted, writer.buffered());
     try std.testing.expectEqual(.session_releasing, task_policy_testing.refusalReason(error.SessionReleasing));
     try std.testing.expectEqual(.session_capacity, task_policy_testing.refusalReason(error.SessionCapacity));
+}
+
+test "Product view says where each queued message stands and what an insert would meet" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const effects = control.taskRuntimeOperationEffects();
+    _ = try control.task_runtime.receiveInput(3, "queued", .{ .text = "for later" }, effects);
+    _ = try control.task_runtime.receiveInput(3, "noticed", .{ .text = "did not fit" }, effects);
+    _ = try control.task_runtime.receiveInput(3, "failed", .{ .text = "fails" }, effects);
+    const task = control.testTask(3).?;
+    task.runtime.active_operation = .none;
+    for (task.input_submissions.items, 0..) |*record, index| {
+        if (std.mem.eql(u8, record.submission.operationId(), "noticed")) record.insert_notice = .resource_limit;
+        if (std.mem.eql(u8, record.submission.operationId(), "failed")) control.task_runtime.failWaitingInput(3, index, .{ .reason = .admission_failed });
+    }
+    const Expect = struct {
+        fn queue(control_: *Runtime, operation_id: []const u8, expected: []const u8) !void {
+            var output: [96 * 1024]u8 = undefined;
+            const encoded = try control_.writeViewFixture(&output, .{ .task_id = 3 });
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded, .{});
+            defer parsed.deinit();
+            const records = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("inputSubmissions").?.array.items;
+            for (records) |record| {
+                if (!std.mem.eql(u8, record.object.get("submission").?.object.get("operationId").?.string, operation_id)) continue;
+                const actual = try std.json.Stringify.valueAlloc(std.testing.allocator, record.object.get("queue").?, .{});
+                defer std.testing.allocator.free(actual);
+                return std.testing.expectEqualStrings(expected, actual);
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    // No Run is in flight: each queued message would start its own.
+    try Expect.queue(&control, "queued", "{\"phase\":\"queued\",\"insertBlocker\":\"no_run\",\"insertNotice\":null}");
+    try Expect.queue(&control, "noticed", "{\"phase\":\"queued\",\"insertBlocker\":\"no_run\",\"insertNotice\":\"resource_limit\"}");
+    try Expect.queue(&control, "failed", "null");
+    // An insert under way says so, and a notice belongs to the queue only.
+    for (task.input_submissions.items) |*record| {
+        if (std.mem.eql(u8, record.submission.operationId(), "noticed")) record.delivery = .{ .current_run = 9 };
+    }
+    control.bumpRevision();
+    try Expect.queue(&control, "noticed", "{\"phase\":\"inserting\",\"insertBlocker\":\"no_run\",\"insertNotice\":null}");
 }
 
 test "history allowance admits more than sixteen Runs beyond the old shared projection budget" {

@@ -126,7 +126,7 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     // continuation work so additional messages cannot restart its query.
     if (!hasWaitingInputs(task) and inputContinuation(self, task_id) == null)
         task.skill_preparation = null;
-    task.input_submissions.appendAssumeCapacity(.{ .submission = submission, .input = safe, .payload = payload, .force_new_run = original != null });
+    task.input_submissions.appendAssumeCapacity(.{ .submission = submission, .input = safe, .payload = payload });
     if (task.initial_personal_catalog) |catalog| self.allocator.free(catalog.revision);
     task.initial_personal_catalog = null;
     self.pending_input_bytes += payload.bytes.len;
@@ -182,10 +182,10 @@ pub fn receiveEditedInput(
     const index = task.input_submissions.items.len - 1;
     const record = &task.input_submissions.items[index];
     std.debug.assert(std.mem.eql(u8, record.submission.operationId(), submission.operationId()));
+    // Never joins a Run already in flight (`insertBlocker` says `rewind`):
+    // adoption would put the edited text into the very turn the rewind is
+    // about to drop.
     record.rewind_to_position = position;
-    // Never joins a Run already in flight: adoption would put the edited
-    // text into the very turn the rewind is about to drop.
-    record.force_new_run = true;
     // The declared impact of this mutation, applied to the half of the
     // queue Core already adopted: those messages went into the turn this
     // rewind removes, and their text comes back for an explicit resend
@@ -211,6 +211,18 @@ pub fn inputAction(self: *Runtime, task_id: u64) InputAction {
         break;
     };
     const index = next orelse return .none;
+    // An insert lasts as long as the Run it named can take it. Every other
+    // message waits for a Run of its own (#73).
+    for (task.input_submissions.items, 0..) |*record, position| switch (record.delivery) {
+        .next_run => {},
+        .current_run => |run_id| if (record.state == .waiting and record.payload != null) {
+            const current = switch (task.runtime.active_operation) {
+                .run => |id| id == run_id,
+                .none, .compact, .restore => false,
+            };
+            if (!current or task_policy.insertBlocker(task, record) != null) return .{ .drop_insert = position };
+        },
+    };
     const wait = struct {
         fn at(position: usize, reason: InputWaitReason) InputAction {
             return .{ .wait = .{ .index = position, .reason = reason } };
@@ -239,26 +251,25 @@ pub fn inputAction(self: *Runtime, task_id: u64) InputAction {
             return .{ .start = index };
         },
         .run => |id| {
-            if (task.input_submissions.items[index].force_new_run) return wait(index, .run_active);
-            if (task.input_submissions.items[index].payload.?.input != .text) return wait(index, .run_active);
-            const run = task_state.findRun(task.durable.runs, id) orelse return wait(index, .run_changed);
-            if (run.input == .skill) return wait(index, .run_active);
-            if (task_state.terminalPayload(run) != null) return wait(index, .run_finishing);
-            if (run.pending_termination.load(.acquire) != .none) return wait(index, .run_stopping);
-            if (run.agent_handoff.load(.acquire) != .running) return wait(index, .run_not_ready);
-            var has_slot = false;
-            for (run.additional_inputs) |entry| if (entry == null) {
-                has_slot = true;
+            // Only a message the user inserted joins the Run in flight, in
+            // the order they were sent, ahead of the queue head if need be.
+            var inserted: ?usize = null;
+            for (task.input_submissions.items, 0..) |record, position| if (record.state == .waiting and record.payload != null and record.delivery.insertsInto(id)) {
+                inserted = position;
                 break;
             };
-            if (!has_slot) return wait(index, .run_active);
-            var lease = run.execution.?.run_control.tryAcquireLease() orelse return wait(index, .run_not_ready);
+            const insert = inserted orelse return wait(index, .run_active);
+            // `insertBlocker` cleared everything that ends this insert; what
+            // is left here is readiness, which the insert waits for.
+            const run = task_state.findRun(task.durable.runs, id) orelse return wait(insert, .run_changed);
+            if (run.agent_handoff.load(.acquire) != .running) return wait(insert, .run_not_ready);
+            var lease = run.execution.?.run_control.tryAcquireLease() orelse return wait(insert, .run_not_ready);
             defer lease.deinit();
             // No answer is not readiness, which is the same choice the
             // lease acquisition one line up already makes.
-            const observation = lease.inputObservation() orelse return wait(index, .run_not_ready);
-            if (!observation.ready) return wait(index, .run_not_ready);
-            return .{ .submit = .{ .index = index, .run_id = id } };
+            const observation = lease.inputObservation() orelse return wait(insert, .run_not_ready);
+            if (!observation.ready) return wait(insert, .run_not_ready);
+            return .{ .submit = .{ .index = insert, .run_id = id } };
         },
     }
 }
@@ -334,6 +345,10 @@ pub fn queueStep(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts,
         },
         .fail => |action| {
             failWaitingInput(self, task_id, action.index, .{ .reason = action.reason, .blocking_task_id = action.blocking_task_id });
+            return .{ .progressed = .{} };
+        },
+        .drop_insert => |index| {
+            dropInsert(self, task_id, index, null);
             return .{ .progressed = .{} };
         },
         .continuation => switch (inspectInputContinuation(self, task_id)) {
@@ -693,10 +708,15 @@ pub fn cancelWaitingInputs(self: *Runtime, task_id: u64, reason: SendInputReason
         if (record.state != .waiting) continue;
         record.state = if (reason == .continuation_cancelled) .cancelled else .failed;
         record.reason = reason;
+        record.delivery = .next_run;
+        anchorAtTail(task, &record.submission);
         if (record.state == .failed) self.recordInputFailed(task_id, .{ .reason = reason }, switch (scope) {
             .all => null,
             .except_rewinds => |run| run,
         });
+        // The Run before it ended badly: the message did not start on its
+        // own, and one explicit resend is still the user's to make.
+        if (reason == .previous_run_ended) self.retainRetryInput(record);
         self.releaseSubmissionPayload(record);
         changed = true;
     }
@@ -736,15 +756,144 @@ pub fn dropWaitingInputsExcept(self: *Runtime, task_id: u64, keep: usize, effect
     }
 }
 
-pub fn stopInputs(self: *Runtime, task_id: u64) bool {
+/// What Stop does with the messages queued behind the Run: the Renderer
+/// takes them back into the draft, or they stay in the record as stopped
+/// (docs/product-architecture.md §2.2).
+pub const QueuedOnStop = enum { return_to_draft, keep };
+
+pub fn stopInputs(self: *Runtime, task_id: u64, queued: QueuedOnStop, effects: ReleaseEffects) bool {
     const task = find(self, task_id) orelse return false;
-    const changed = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
+    var changed = false;
+    if (queued == .return_to_draft) {
+        // They never ran, and their text is back in the draft: they leave
+        // the record as a withdrawn message does, without a trace.
+        var index = task.input_submissions.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!task_policy.inQueue(&task.input_submissions.items[index])) continue;
+            removeQueuedInput(self, task_id, index, effects);
+            changed = true;
+        }
+    }
+    changed = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all) or changed;
     const continuation_changed = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
     if (task.runtime.active_operation == .run) {
         if (task_state.findRun(task.durable.runs, task.runtime.active_operation.run)) |run|
             run.input_stop_requested = true;
     }
     return changed or continuation_changed;
+}
+
+fn queuedIndexOf(task: *const task_state.Task, operation_id: []const u8) ?usize {
+    for (task.input_submissions.items, 0..) |*record, index| {
+        if (task_policy.inQueue(record) and std.mem.eql(u8, record.submission.operationId(), operation_id)) return index;
+    }
+    return null;
+}
+
+/// A queued message leaves the record entirely: it never ran, so nothing
+/// about it stays in the Conversation.
+fn removeQueuedInput(self: *Runtime, task_id: u64, index: usize, effects: ReleaseEffects) void {
+    const task = find(self, task_id) orelse return;
+    // Its preparation ticket, if it was the head, belongs to no one now.
+    for (task.input_submissions.items, 0..) |record, position| if (record.state == .waiting and record.payload != null) {
+        if (position == index) task.skill_preparation = null;
+        break;
+    };
+    var record = task.input_submissions.orderedRemove(index);
+    invalidateSubmissionBoundary(task, record.submission);
+    self.releaseSubmissionPayload(&record);
+    self.releaseRetryInput(task_id, &record, effects);
+    deinitRunInput(self, effects, &record.input);
+    effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
+}
+
+/// What an insert command found (docs/renderer-bridge-contract.md).
+pub const InsertOutcome = union(enum) {
+    accepted,
+    blocked: task_state.InsertBlocker,
+    task_unavailable,
+};
+
+/// The user asks for this queued message to join the Run in flight. Only
+/// the intent is recorded here; the queue inserts it once the Run is
+/// ready, in the same pass when it already is.
+pub fn requestInsert(self: *Runtime, task_id: u64, operation_id: []const u8) InsertOutcome {
+    const task = find(self, task_id) orelse return .task_unavailable;
+    if (!acceptsOrdinaryInput(task)) return .task_unavailable;
+    const index = queuedIndexOf(task, operation_id) orelse return .{ .blocked = .not_waiting };
+    const record = &task.input_submissions.items[index];
+    if (task_policy.insertBlocker(task, record)) |blocker| return .{ .blocked = blocker };
+    const run_id = task.runtime.active_operation.run;
+    if (record.delivery.insertsInto(run_id)) return .accepted;
+    record.delivery = .{ .current_run = run_id };
+    record.insert_notice = null;
+    if (self.log_sink) |sink| sink.record(.info, .@"input.insert_requested", .{
+        .task_id = task_id,
+        .run_id = run_id,
+        .input_order = record.submission.presentation_order,
+        .origin = log.Origin.user,
+    });
+    return .accepted;
+}
+
+/// The Run an insert named will not take it: the message keeps its place
+/// in the queue for a Run of its own. `notice` says why when the message
+/// itself did not fit.
+fn dropInsert(self: *Runtime, task_id: u64, index: usize, notice: ?task_state.InsertNotice) void {
+    const record = pendingInput(self, task_id, index) orelse return;
+    if (record.state != .waiting) return;
+    record.delivery = .next_run;
+    record.insert_notice = notice;
+    // A size measured against that Run says nothing about the next one.
+    record.size_limit = null;
+}
+
+/// What a withdraw command found (docs/renderer-bridge-contract.md).
+pub const WithdrawOutcome = enum { withdrawn, not_waiting, starting, task_unavailable };
+
+/// The user takes a queued message back, to edit it or to delete it. Only
+/// a message still in the queue can be: once it started or joined a Run,
+/// Core has it and nothing can take it back.
+pub fn withdrawInput(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) WithdrawOutcome {
+    const task = find(self, task_id) orelse return .task_unavailable;
+    const index = queuedIndexOf(task, operation_id) orelse return .not_waiting;
+    if (task_policy.queuedInputStarting(task, &task.input_submissions.items[index])) return .starting;
+    const order = task.input_submissions.items[index].submission.presentation_order;
+    removeQueuedInput(self, task_id, index, effects);
+    if (self.log_sink) |sink| sink.record(.info, .@"input.withdrawn", .{
+        .task_id = task_id,
+        .input_order = order,
+        .origin = log.Origin.user,
+    });
+    return .withdrawn;
+}
+
+/// The next presentation order after everything the Conversation shows
+/// now, in the Task's clock and every Run's.
+fn takeTailPresentationOrder(task: *task_state.Task) error{ProjectionCapacity}!u64 {
+    for (task.durable.runs) |entry| if (entry) |run| {
+        task.durable.next_presentation_order = @max(task.durable.next_presentation_order, run.next_activity_order);
+    };
+    return task.durable.takePresentationOrder();
+}
+
+/// A message that leaves the queue without a Run of its own is shown where
+/// the Conversation ends at that moment, not where it was sent from.
+fn anchorAtTail(task: *task_state.Task, submission: *Submission) void {
+    var latest: ?*task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (latest == null or run.id > latest.?.id) latest = run;
+    };
+    const order = if (latest) |run|
+        takeRunPresentationOrder(task, run) catch return
+    else
+        task.durable.takePresentationOrder() catch return;
+    invalidateSubmissionBoundary(task, submission.*);
+    submission.anchor_run_id = if (latest) |run| run.id else null;
+    submission.after_output_count = if (latest) |run| run.outputPartCount() else 0;
+    submission.presentation_order = order;
+    invalidateSubmissionBoundary(task, submission.*);
 }
 
 /// What an `admission_failed` was, for the log. The wire keeps that one
@@ -771,7 +920,7 @@ pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
         .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
         .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
         .session_capacity, .binding_changed, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit => .info,
-        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .info,
+        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .previous_run_ended => .info,
     };
 }
 
@@ -783,6 +932,8 @@ pub fn inputFailureOrigin(reason: SendInputReason, cause: ?anyerror) log.Origin 
         .workspace_unavailable, .metask_connection_unavailable => .environment,
         .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
         .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .user,
+        // Follows the Run that ended; the Run's own record says why.
+        .previous_run_ended => .internal,
     };
 }
 
@@ -842,10 +993,13 @@ pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: Inp
     std.debug.assert(blocking_task_id == null or blocking_task_id.? != 0);
     const record = pendingInput(self, task_id, index) orelse return;
     if (record.state != .waiting) return;
-    find(self, task_id).?.skill_preparation = null;
+    const task = find(self, task_id).?;
+    task.skill_preparation = null;
     record.state = .failed;
     self.input_failure_changed = true;
     record.reason = reason;
+    record.delivery = .next_run;
+    anchorAtTail(task, &record.submission);
     record.blocking_task_id = blocking_task_id;
     self.recordInputFailed(task_id, failure, null);
     if (reason != .shutting_down and reason != .continuation_cancelled) self.retainRetryInput(record);
@@ -866,10 +1020,27 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
     const record = &task.input_submissions.items[index];
     if (input_id) |id| {
         for (run.additional_inputs) |*entry| if (entry.*) |*additional| {
-            if (additional.id == id) additional.submission = record.submission;
+            if (additional.id != id) continue;
+            // Shown where it joined the Run, not where it was sent from.
+            if (takeRunPresentationOrder(task, run)) |order| {
+                invalidateSubmissionBoundary(task, record.submission);
+                record.submission.anchor_run_id = run_id;
+                record.submission.after_output_count = additional.after_output_count;
+                record.submission.presentation_order = order;
+            } else |_| {}
+            additional.submission = record.submission;
         };
     } else {
         invalidateSubmissionBoundary(task, record.submission);
+        // A queued message opens its own Run and is shown at its start.
+        // An edited message keeps the place of the turn it replaces.
+        if (record.rewind_to_position == null) {
+            if (takeTailPresentationOrder(task)) |order| {
+                record.submission.anchor_run_id = null;
+                record.submission.after_output_count = 0;
+                record.submission.presentation_order = order;
+            } else |_| {}
+        }
         run.submission = record.submission;
         // Messages accepted before the first Run existed keep their
         // relative position after this root and before its first output.
@@ -924,8 +1095,15 @@ pub fn submitWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
     switch (result.outcome) {
         .submitted, .unknown => self.finishWaitingInput(task_id, index, run_id, result.input_id, effects.release),
         .rejected => switch (result.reason orelse .invalid_input) {
-            .run_changed, .run_not_ready, .run_stopping, .too_late, .task_busy => {},
-            else => self.failWaitingInput(task_id, index, .{ .reason = result.reason orelse .invalid_input }),
+            .run_changed, .run_not_ready, .task_busy => {},
+            // This Run takes no more input; the message keeps its place in
+            // the queue for a Run of its own.
+            .run_stopping, .too_late => dropInsert(self, task_id, index, null),
+            // It does not fit this Run, and the queue row says why.
+            .combined_input_too_large => dropInsert(self, task_id, index, .combined_input_too_large),
+            .checkpoint_budget_required => dropInsert(self, task_id, index, .checkpoint_budget_required),
+            .resource_limit => dropInsert(self, task_id, index, .resource_limit),
+            else => |reason| self.failWaitingInput(task_id, index, .{ .reason = reason }),
         },
         .started => unreachable,
     }
