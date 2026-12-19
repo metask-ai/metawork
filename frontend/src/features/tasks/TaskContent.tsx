@@ -799,6 +799,12 @@ export function TaskContent({
   const placedTop = useRef<number | null>(null);
   /** Runs while the reader's scrolling waits to settle. */
   const readerScroll = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * How far above the bottom the reader's latest scroll event left them.
+   * Output that arrives while their scrolling settles moves the bottom away,
+   * and that distance is not theirs.
+   */
+  const readerDistance = useRef<number | null>(null);
   /** Destination of a smooth scroll this view started, until it ends. */
   const smoothTarget = useRef<number | null>(null);
   /** Records a position this view set; it replaces any smooth scroll. */
@@ -809,6 +815,7 @@ export function TaskContent({
   function cancelReaderScroll() {
     if (readerScroll.current !== null) clearTimeout(readerScroll.current);
     readerScroll.current = null;
+    readerDistance.current = null;
   }
 
   const previousTaskId = useRef<string | null>(null);
@@ -1284,6 +1291,7 @@ export function TaskContent({
       setShowJumpLatest(false);
       return;
     }
+    readerDistance.current = floor - node.scrollTop;
     readerScroll.current ??= setTimeout(
       settleReaderScroll,
       readerScrollSettleMs,
@@ -1303,31 +1311,44 @@ export function TaskContent({
   }
   const settleReaderScroll = useEventCallback(() => {
     if (readerScroll.current === null) return;
+    const distance = readerDistance.current;
     cancelReaderScroll();
     const node = viewport.current;
     if (node && task && restoringTask.current === null)
-      settleReading(node, task.id);
+      settleReading(node, task.id, distance ?? undefined);
   });
   /**
-   * Where scrolling stopped decides following: near the bottom it goes on,
-   * further up it stops and the reading place is kept.
+   * How far above the bottom scrolling stopped decides following: near the
+   * bottom it goes on and the view returns to the bottom, further up it
+   * stops and the reading place is kept.
    */
-  function settleReading(node: HTMLDivElement, taskId: string) {
+  function settleReading(
+    node: HTMLDivElement,
+    taskId: string,
+    distance = scrollFloor(node) - node.scrollTop,
+  ) {
+    if (distance <= followDistance) {
+      node.scrollTop = node.scrollHeight;
+      placed(node);
+      reading.set(taskId, {
+        scrollTop: node.scrollTop,
+        followingLatest: true,
+      });
+      railPosition.set(railCurrentRun(rail, null, true));
+      setShowJumpLatest(false);
+      return;
+    }
     const scrolledUp = node.scrollTop < (placedTop.current ?? node.scrollTop);
     placedTop.current = node.scrollTop;
-    const followingLatest =
-      scrollFloor(node) - node.scrollTop <= followDistance;
-    const anchor = followingLatest ? undefined : readingAnchor(node);
+    const anchor = readingAnchor(node);
     reading.set(taskId, {
       scrollTop: node.scrollTop,
-      followingLatest,
+      followingLatest: false,
       anchor,
     });
-    railPosition.set(
-      railCurrentRun(rail, anchor?.runId ?? null, followingLatest),
-    );
-    setShowJumpLatest(!followingLatest);
-    if (!followingLatest && scrolledUp) loadEarlierHistory();
+    railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
+    setShowJumpLatest(true);
+    if (scrolledUp) loadEarlierHistory();
   }
   /** A smooth scroll this view started has ended; short of its target, the reader stopped it. */
   function endSmoothScroll(node: HTMLDivElement, target: number) {

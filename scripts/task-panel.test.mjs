@@ -4271,17 +4271,25 @@ test("stopping a scroll 10px above the bottom keeps following once it settles", 
   assert.equal(jumpToLatestShown(), false);
   act(() => t.mock.timers.tick(1));
   assert.equal(jumpToLatestShown(), false);
+  assert.equal(viewport.scrollTop, 600);
   output();
   assert.equal(viewport.scrollTop, 800);
+});
 
-  // Output that streams in while a small scroll settles does not pull the
-  // view back down; by the time it settles the bottom is 210px away.
-  viewport.scrollTop = 790;
+test("a 10px scroll while output streams in keeps following and returns to the bottom once it settles", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { viewport, output } = followingConversation();
+  viewport.scrollTop = 590;
   fireEvent.scroll(viewport);
+  // Output that arrives while the scroll settles does not pull the view down.
   output();
-  assert.equal(viewport.scrollTop, 790);
+  assert.equal(viewport.scrollTop, 590);
+  // The bottom is now 210px away, but the reader left it only 10px behind.
   act(() => t.mock.timers.tick(500));
-  assert.equal(jumpToLatestShown(), true);
+  assert.equal(jumpToLatestShown(), false);
+  assert.equal(viewport.scrollTop, 800);
+  output();
+  assert.equal(viewport.scrollTop, 1000);
 });
 
 test("scrolling 100px up holds the view through new output and stops following once it settles", (t) => {
