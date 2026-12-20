@@ -212,6 +212,7 @@ const PermissionRules = struct {
 };
 
 const max_mcp_configuration_applies: usize = 128;
+const stall_gate_run_policy_json = "{\"stall_gate\":{\"mode\":\"enforce\"}}";
 
 fn wireBudget(profile: SessionOpenOptions.DurableBudget) wire.DurableBudgetProfileV1 {
     var budget = std.mem.zeroes(wire.DurableBudgetProfileV1);
@@ -1130,13 +1131,14 @@ pub const Runtime = struct {
             ) catch return error.InvalidSkillPolicy
         else
             undefined;
+        var session_installed = false;
         const skill_restore_inputs = if (options.skill_catalog) |lease|
             try root.SkillRestoreInputs.init(self, lease, options.skill_policy.?)
         else
             null;
         // The caller still owns its synchronous borrow, so this reference
         // cannot be the last one on a failed create.
-        errdefer if (skill_restore_inputs) |inputs| inputs.deinit() catch unreachable;
+        defer if (!session_installed) if (skill_restore_inputs) |inputs| inputs.deinit() catch unreachable;
 
         self.sessions_mutex.lockUncancelable(self.io);
         defer self.sessions_mutex.unlock(self.io);
@@ -1150,7 +1152,7 @@ pub const Runtime = struct {
                 return error.StaleMcpSelection;
         }
         var mcp_tools = try self.mcpSessionToolsLocked(options.mcp_selection);
-        errdefer mcp_tools.deinit();
+        defer if (!session_installed) mcp_tools.deinit();
         var slot: ?usize = null;
         for (self.sessions, self.session_reservations, 0..) |entry, reserved, index| {
             if (entry == null and !reserved) {
@@ -1164,23 +1166,23 @@ pub const Runtime = struct {
         const session_id = self.next_session_id;
 
         const session = try self.allocator.create(Session);
-        errdefer self.allocator.destroy(session);
+        defer if (!session_installed) self.allocator.destroy(session);
         const control_block = try self.allocator.create(SessionControlBlock);
-        errdefer self.allocator.destroy(control_block);
+        defer if (!session_installed) self.allocator.destroy(control_block);
         const provider_id = try self.allocator.dupe(u8, binding.target.provider_id);
-        errdefer self.allocator.free(provider_id);
+        defer if (!session_installed) self.allocator.free(provider_id);
         const workspace_root = try self.allocator.dupe(u8, options.workspace.canonical_root);
-        errdefer self.allocator.free(workspace_root);
+        defer if (!session_installed) self.allocator.free(workspace_root);
         const workspace_home = try self.allocator.dupe(
             u8,
             options.canonical_user_home,
         );
-        errdefer self.allocator.free(workspace_home);
+        defer if (!session_installed) self.allocator.free(workspace_home);
         const workspace_epoch = try self.allocator.dupe(
             u8,
             options.workspace_epoch,
         );
-        errdefer self.allocator.free(workspace_epoch);
+        defer if (!session_installed) self.allocator.free(workspace_epoch);
         session.* = .{
             .agent_runtime = self,
             .id = session_id,
@@ -1281,9 +1283,23 @@ pub const Runtime = struct {
                 else => error.CoreCallFailed,
             };
         }
-        if (raw_session == null) return error.CoreCallFailed;
-        session.raw = raw_session;
+        const created_raw = raw_session orelse return error.CoreCallFailed;
+        applyCreateRunPolicy(self.api, created_raw) catch |err| {
+            if (!checkpoint_restore.destroyCandidate(self.api, created_raw)) {
+                // A non-OK destroy status keeps the raw handle valid with
+                // `callbacks.ctx = session`. Retain the poisoned candidate so
+                // Runtime.shutdown owns the final retry without freeing
+                // `session` while Core still holds the pointer.
+                session.raw = created_raw;
+                session.state = .poisoned;
+                self.sessions[session_slot] = session;
+                session_installed = true;
+            }
+            return err;
+        };
+        session.raw = created_raw;
         self.sessions[session_slot] = session;
+        session_installed = true;
         return .{ .id = session_id, .session = session };
     }
 
@@ -1531,11 +1547,13 @@ pub const Runtime = struct {
         var metadata_live = true;
         defer if (metadata_live) success.deinitMetadata();
 
-        // Updating the prompt profile is part of restore admission. Keep the
-        // candidate unpublished and the Runtime fenced until mutation and
-        // cleanup finish.
-        const profile_error: ?Error = blk: {
+        // Updating the prompt profile and run policy are part of restore
+        // admission. Keep the candidate unpublished and the Runtime fenced
+        // until mutation and cleanup finish.
+        const setup_error: ?Error = blk: {
             prompt_profile.apply(self.api, success.raw_session) catch |err|
+                break :blk err;
+            applyRestoreRunPolicy(self.api, success.raw_session) catch |err|
                 break :blk err;
             break :blk null;
         };
@@ -1543,7 +1561,7 @@ pub const Runtime = struct {
         std.debug.assert(self.active_restore_calls > 0);
         std.debug.assert(self.session_reservations[session_slot]);
         std.debug.assert(self.sessions[session_slot] == null);
-        const reject = profile_error != null or self.shutting_down.load(.acquire) or self.runtime != raw_runtime;
+        const reject = setup_error != null or self.shutting_down.load(.acquire) or self.runtime != raw_runtime;
         if (!reject) {
             session.raw = success.raw_session;
             self.sessions[session_slot] = session;
@@ -1577,7 +1595,7 @@ pub const Runtime = struct {
             self.finishRestoreReservation(session_slot);
         }
         if (!destroyed) return error.RestoreContractFailed;
-        return profile_error orelse error.RuntimeShuttingDown;
+        return setup_error orelse error.RuntimeShuttingDown;
     }
 
     fn retainFailedRestoreCandidate(
@@ -1926,6 +1944,48 @@ fn allocateMcpOwnerId() Error!u64 {
 
 fn secureZero(bytes: []u8) void {
     std.crypto.secureZero(u8, bytes);
+}
+
+const RunPolicyStatus = union(enum) {
+    status: sdk.Status,
+    contract_violation,
+};
+
+fn setRunPolicy(api: sdk.Api, handle: *wire.SessionHandle, request_json: []const u8) RunPolicyStatus {
+    var result = emptyOwnedBytes();
+    var diagnostic = emptyOwnedBytes();
+    const code = api.sessionControl().setRunPolicy()(
+        handle,
+        sdk.bytesView(request_json),
+        &result,
+        &diagnostic,
+    );
+    defer releaseOwned(api, &result);
+    defer releaseOwned(api, &diagnostic);
+    _ = sdk.borrowedBytes(.{ .ptr = result.ptr, .len = result.len }) catch
+        return .contract_violation;
+    _ = sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch
+        return .contract_violation;
+    return .{ .status = sdk.Status.fromCode(code) catch return .contract_violation };
+}
+
+fn applyCreateRunPolicy(api: sdk.Api, handle: *wire.SessionHandle) Error!void {
+    switch (setRunPolicy(api, handle, stall_gate_run_policy_json)) {
+        .status => |status| if (status == .ok) return,
+        .contract_violation => {},
+    }
+    return error.CoreCallFailed;
+}
+
+fn applyRestoreRunPolicy(api: sdk.Api, candidate: *wire.SessionHandle) error{ RestoreFailed, RestoreContractFailed }!void {
+    switch (setRunPolicy(api, candidate, stall_gate_run_policy_json)) {
+        .contract_violation => return error.RestoreContractFailed,
+        .status => |status| switch (status) {
+            .ok => {},
+            .invalid_argument, .out_of_memory, .busy, .invalid_state, .core_error, .internal_error, .resource_limit, .checkpoint_budget_required => return error.RestoreFailed,
+            else => return error.RestoreContractFailed,
+        },
+    }
 }
 
 fn emptyOwnedBytes() wire.OwnedBytesV1 {

@@ -154,6 +154,8 @@ export const enUS = {
     "Review the original instruction before sending again.",
   "run.guidance.review_changes":
     "Review any resulting changes before continuing.",
+  "run.guidance.tool_loop":
+    "Review any resulting changes, then send a message to continue.",
   "run.guidance.review_permissions": "Check the permissions before continuing.",
   "run.guidance.review_image_input":
     "Confirm that the selected model supports image input, then add the images again.",
@@ -2601,6 +2603,8 @@ export const enUS = {
   "cause.agent_failure": "Agent execution failed",
   "cause.provider_failure": "Model service request failed",
   "cause.tool_failure": "The tool process could not complete",
+  "run.stopped.tool_loop":
+    "Stopped automatically because repeated tool calls made no progress",
   "cause.environment_unavailable": "The runtime environment is unavailable",
   "cause.image_input_unsupported":
     "The current model could not accept this image input",

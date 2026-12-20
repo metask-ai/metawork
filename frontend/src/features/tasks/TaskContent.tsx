@@ -326,9 +326,11 @@ function terminalNoticeLabel(
         )
       : terminal.cause === "environment_unavailable" && environmentFault
         ? environmentFaultLabel(environmentFault, t, connectorName)
-        : terminal.cause
-          ? t(`cause.${terminal.cause}`)
-          : null;
+        : terminal.outcome === "stopped" && terminal.cause === "tool_failure"
+          ? t("run.stopped.tool_loop")
+          : terminal.cause
+            ? t(`cause.${terminal.cause}`)
+            : null;
   const outcomeLabel = reason
     ? run.output.responseKind === "partial"
       ? t("run.terminal.partial_reason", { reason })
@@ -1968,7 +1970,11 @@ const RunExchange = memo(function RunExchange({
         ? t("run.guidance.review_connector", {
             name: faultConnectorName(terminal.environmentFault, connectorName),
           })
-        : t(`run.guidance.${guidance}`)
+        : terminal?.outcome === "stopped" &&
+            terminal.cause === "tool_failure" &&
+            guidance === "review_changes"
+          ? t("run.guidance.tool_loop")
+          : t(`run.guidance.${guidance}`)
       : undefined;
   const summary = terminalNoticeLabel(run, t, connectorName);
   const modelError =
