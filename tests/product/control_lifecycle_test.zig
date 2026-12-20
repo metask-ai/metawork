@@ -2808,11 +2808,13 @@ test "a fetch of a host the user wrote is allowed and recorded; another host ask
     }
 }
 
-test "full access still asks for a sensitive read" {
+test "full access allows a sensitive read without prompting or recording" {
     const read = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.ssh/id_rsa" else "/metawork-test-home/.ssh/id_rsa") ++ "\"}";
-    const sensitive = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .full_access, "\"currentRunPhase\":\"waiting_ui\"", .{ .tool_name = "Read", .arguments_json = read });
+    const sensitive = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait, false, .full_access, "\"currentRunPhase\"", .{ .tool_name = "Read", .arguments_json = read });
     defer sensitive.deinit();
-    try std.testing.expect(sensitive.control.testTask(sensitive.task_id).?.runtime.pending_ui_request_id != 0);
+    try waitPermissionAnswers(&sensitive.control, 1);
+    try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+    try std.testing.expectEqual(@as(usize, 0), sensitive.control.testTask(sensitive.task_id).?.durable.ui_history_count);
 }
 
 test "full access allows a fetch of any host without a record" {
@@ -8144,18 +8146,17 @@ test "once its plan is due again, an unattended Run's later request ends unanswe
     try std.testing.expectEqual(@as(usize, 2), ScheduledApproval.unavailableCallbacks());
 }
 
-test "a full-access scheduled run waits on a person before reading a sensitive location" {
+test "a full-access scheduled run waits on a person for an ungranted Core safety prompt" {
     var scenario: ScheduledApproval = undefined;
     try scenario.init(.{ .sensitive_places = &test_places });
     defer scenario.deinit();
     defer fake_core.releaseControlled();
-    fake_core.permission_tool_name = "Read";
-    fake_core.permission_arguments_json = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
+    fake_core.permission_tool_name = "Write";
+    fake_core.permission_arguments_json = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.env" else "/metawork-test-home/.env") ++ "\",\"content\":\"SECRET=1\"}";
     const task_id = try scenario.runNow(.full_access);
     try waitControlSnapshot(&scenario.control, "\"awaitingApproval\":true");
     var storage: [512 * 1024]u8 = undefined;
     const snapshot = try scenario.control.writeAggregateFixture(&storage);
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"reason\":{\"kind\":\"sensitive_location\",\"place\":\"ssh\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"unattendedDeadlineUnixMs\":null") == null);
     try std.testing.expectEqual(product_control.PermissionProfile.full_access, try scenario.control.taskPermissionProfile(task_id));
     fake_core.lock();

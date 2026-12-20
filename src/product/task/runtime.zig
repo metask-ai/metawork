@@ -11672,7 +11672,7 @@ test "a read whose arguments name no path is the tool's to refuse, and arguments
         const request = try keys.request(allocator, root, permission, facts);
         for ([_]permission_decision.Mode{ .approval_required, .full_access }) |mode| {
             const outcome = permission_decision.decide(request, .{ .mode = mode });
-            const expected: permission_decision.Outcome = if (case.allowed)
+            const expected: permission_decision.Outcome = if (case.allowed or mode == .full_access)
                 .{ .allow = .routine }
             else
                 .{ .ask = .{ .reason = .unverifiable_path, .reviewable = false } };
@@ -11707,6 +11707,52 @@ test "a read whose arguments name no path is the tool's to refuse, and arguments
     try std.testing.expect(write.read == null);
     try std.testing.expect(write.write_target_key == null);
     try std.testing.expectEqualDeep(permission_decision.Outcome{ .ask = .{} }, permission_decision.decide(write, .{ .mode = .approval_required }));
+}
+
+test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-store commands in full_access" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "C:\\workspace" else "/workspace";
+    const Case = struct { arguments: []const u8, reaches: bool, full_access_allows: bool };
+    for ([_]Case{
+        .{ .arguments = "{\"command\":\"ls ~/.claude\"}", .reaches = false, .full_access_allows = true },
+        // An unrouted command (no sensitive-word match) reaching decision.zig in
+        // full_access could only have come from AgentCore's own safety ceiling.
+        .{ .arguments = "{\"command\":\"echo hello\"}", .reaches = false, .full_access_allows = false },
+        .{ .arguments = "{\"command\":\"ls ~/.claude && security find-generic-password -s probe -w\"}", .reaches = true, .full_access_allows = false },
+        .{ .arguments = "{\"command\":\"ls ~/.claude && security -q export -t certs\"}", .reaches = true, .full_access_allows = false },
+        .{ .arguments = "{\"command\":\"security export -t certs\"}", .reaches = true, .full_access_allows = false },
+        // Missing, non-string, duplicate-key or malformed JSON fails closed.
+        .{ .arguments = "{}", .reaches = true, .full_access_allows = false },
+        .{ .arguments = "{\"command\":123}", .reaches = true, .full_access_allows = false },
+        .{ .arguments = "{\"command\":\"ls\",\"command\":\"ls\"}", .reaches = true, .full_access_allows = false },
+        .{ .arguments = "{\"command\":\"ls\"", .reaches = true, .full_access_allows = false },
+    }) |case| {
+        var facts = try agent.permission_facts.establish(allocator, .builtin, "Bash", case.arguments, .{ .workspace_root = root, .home = root });
+        defer facts.deinit(allocator);
+        const permission: agent.PermissionRequest = .{
+            .type = "permission",
+            .request_id = "r",
+            .session_id = "s",
+            .run_id = 1,
+            .tool_call_id = "t",
+            .hard_to_undo = false,
+            .tool = .{ .namespace = .builtin, .name = "Bash", .binding = "" },
+            .canonical_arguments_digest = "d",
+            .policy_generation = 1,
+            .arguments_json = case.arguments,
+            .responses = &.{ .deny_once, .allow_once },
+            .candidate = null,
+        };
+        var keys: PolicyKeys = .{};
+        const request = try keys.request(allocator, root, permission, facts);
+        try std.testing.expectEqual(case.reaches, request.reaches_credential_store);
+        const outcome = permission_decision.decide(request, .{ .mode = .full_access });
+        if (case.full_access_allows) {
+            try std.testing.expectEqual(permission_decision.Outcome{ .allow = .routine }, outcome);
+        } else {
+            try std.testing.expect(outcome == .ask);
+        }
+    }
 }
 
 test "a remembered allow is offered only for what the card can state, judged with the card's projection" {

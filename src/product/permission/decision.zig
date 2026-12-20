@@ -14,28 +14,35 @@
 //!   2. Remembered denials of this Task, in every mode.
 //!   3. MetaWork's own routine tools (`routine_host_tools`), in every mode:
 //!      allowed. GenerateVideo and ManageMcp's add and remove still ask.
-//!   4. Reads (Read, Grep, Glob, ViewImage, ReadOffice), in every mode: a
-//!      read whose arguments name no path is allowed, and the tool refuses
-//!      it; a target MetaWork cannot verify goes to a person; a target in a
-//!      sensitive place (or a search reaching one) is allowed by a remembered
-//!      allow for that path or goes to a person; any other read is allowed.
+//!   4. Reads (Read, Grep, Glob, ViewImage, ReadOffice): allowed in full access;
+//!      otherwise a read whose arguments name no path is allowed (and the tool
+//!      refuses it), a target MetaWork cannot verify goes to a person, a target
+//!      in a sensitive place (or a search reaching one) is allowed by a
+//!      remembered allow for that path or goes to a person, and any other read
+//!      is allowed.
 //!   5. Fetches: allowed in full access; a URL MetaWork and curl might read
 //!      differently goes to a person; a host the user wrote in this Task, or
 //!      one this Task remembered, is allowed; others go to the reviewer or a
 //!      person, who may remember the host for the Task.
-//!   6. Full access: what still asks is Core's own safety ceiling or a
-//!      command naming a sensitive place, and both stay a person's call.
-//!   7. MCP tools, by what their server's last complete listing declared: a
-//!      tool declared read-only, and declared not destructive or not at all,
-//!      is allowed when AgentCore asked by its own mode and the arguments
-//!      name no sensitive place; one declared destructive is hard to undo.
-//!      Anything else asks as before.
+//!   6. Built-in Bash in full access: allowed when routed by MetaWork's own
+//!      sensitive-word rule (`command_place != null`) and it does not reach an
+//!      OS credential store; commands without a sensitive-word match (raised by
+//!      AgentCore's own safety ceiling) or reaching a credential store (or whose
+//!      arguments cannot be inspected) fall through so AgentCore's safety
+//!      ceiling still asks a person.
+//!   7. MCP tools, by what their server's last complete listing declared: one
+//!      declared destructive is hard to undo and never remembered; outside full
+//!      access, one declared read-only (and not destructive) is allowed when
+//!      AgentCore asked by its own mode and the arguments name no sensitive
+//!      place.
 //!   8. Hard to undo, or a write whose file cannot be keyed: never answered
-//!      from a remembered allow; one a server declared destructive is not
-//!      remembered either.
-//!   9. Remembered allows of this Task.
-//!  10. Otherwise a person (or the reviewer) decides; a command naming a
-//!      sensitive place always goes to a person.
+//!      from a remembered allow.
+//!   9. Remembered allows of this Task, in every mode.
+//!  10. Otherwise a person (or the reviewer) decides; in full access, what
+//!      still reaches here is AgentCore's own safety ceiling (protected file
+//!      writes or credential-store commands) or costlier host tools, which stay
+//!      a person's call; outside full access, a command or MCP arguments naming
+//!      a sensitive place always goes to a person.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -43,6 +50,8 @@ const agent = @import("metawork_agent_contract");
 pub const sensitive = @import("sensitive.zig");
 /// Commands whose remembered allow the card cannot state in full.
 pub const command_programs = @import("command_programs.zig");
+/// Shell commands reaching OS credential stores (mirroring AgentCore's safety ceiling).
+pub const credential_store = @import("credential_store.zig");
 
 pub const Mode = enum { approval_required, full_access };
 pub const Effect = enum { allow, deny };
@@ -225,6 +234,9 @@ pub const Request = struct {
     fetch: ?Fetch = null,
     /// The sensitive place a Bash command names in its text.
     command_place: ?sensitive.Id = null,
+    /// True when a built-in Bash command reaches an OS credential store or
+    /// its arguments could not be inspected (fail closed).
+    reaches_credential_store: bool = false,
     /// An MCP tool.
     mcp: ?Mcp = null,
     /// What a ManageMcp call does, when its arguments decode.
@@ -351,8 +363,22 @@ pub fn decide(request: Request, facts: Facts) Outcome {
         .add => {},
     };
     if (request.fetch) |fetch| return decideFetch(fetch, facts);
-    // A person decides, in every mode, what a command or an MCP tool's
-    // arguments name.
+    // In full access, AgentCore still routes Bash commands matching MetaWork's
+    // fixed sensitive-word rules so a live mid-Run switch back to manual takes
+    // effect on the very next call. Auto-allow only those routed commands
+    // (`command_place != null`) unless they also reach an OS credential store
+    // (AgentCore's safety ceiling) or could not be inspected; an unrouted Bash
+    // request (`command_place == null`) in full access could only have come
+    // from AgentCore's own safety ceiling and stays a person's call.
+    if (facts.mode == .full_access and
+        request.tool_namespace == .builtin and
+        std.mem.eql(u8, request.tool_name, "Bash") and
+        request.command_place != null and
+        !request.reaches_credential_store)
+    {
+        return .{ .allow = .routine };
+    }
+    // A person decides what a command or an MCP tool's arguments name.
     const command: Ask = if (request.command_place) |place|
         .{ .reason = .{ .sensitive_command = place }, .reviewable = false }
     else if (request.mcp) |mcp| switch (mcp.arguments) {
@@ -360,7 +386,6 @@ pub fn decide(request: Request, facts: Facts) Outcome {
         .place => |place| .{ .reason = .{ .sensitive_location = place }, .reviewable = false },
         .unreadable => .{ .reviewable = false },
     } else .{};
-    if (facts.mode == .full_access) return .{ .ask = command };
     if (request.mcp) |mcp| if (mcp.observed) {
         // A tool declared both read-only and destructive says nothing
         // MetaWork can rely on, and is asked about as declared destructive.
@@ -370,7 +395,7 @@ pub fn decide(request: Request, facts: Facts) Outcome {
             return .{ .ask = ask };
         }
         const not_destructive = mcp.destructive == .absent or mcp.destructive == .no;
-        if (mcp.read_only == .yes and not_destructive and mcp.asked_by_mode and mcp.arguments == .none)
+        if (facts.mode != .full_access and mcp.read_only == .yes and not_destructive and mcp.asked_by_mode and mcp.arguments == .none)
             return .{ .allow = .read_only_tool };
     };
     if (request.hard_to_undo) return .{ .ask = command };
@@ -382,6 +407,7 @@ pub fn decide(request: Request, facts: Facts) Outcome {
 }
 
 fn decideRead(read: Read, facts: Facts) Outcome {
+    if (facts.mode == .full_access) return .{ .allow = .routine };
     if (read.artifact or read.no_path) return .{ .allow = .routine };
     if (!read.resolved) return .{ .ask = .{ .reason = .unverifiable_path, .reviewable = false } };
     const place = readPlace(read, facts.places) orelse return .{ .allow = .routine };
@@ -712,15 +738,22 @@ test "hard to undo is never answered from a remembered allow, but a denial still
     try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(request, .{ .mode = .approval_required, .grants = &deny }));
 }
 
-test "full access leaves Core's safety ceiling to a person and keeps hard limits" {
+test "full access leaves ungranted Core safety prompts to a person, honors remembered grants, and keeps hard limits" {
     const grants = [_]Grant{testGrant(1, .allow, .exact_call, "Write", "aa")};
     var request = testRequest("Write", "aa");
     request.writes_file = true;
     request.write_target_key = "c:/w/a.txt";
+    // Without a grant, Core's safety ceiling still asks a person.
+    try testing.expectEqual(asked, decide(request, .{ .mode = .full_access }));
+    // A remembered non-hard-to-undo Task grant answers in full_access too.
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .full_access, .grants = &grants }));
+    // Hard-to-undo never uses a remembered allow in full_access either.
+    request.hard_to_undo = true;
     try testing.expectEqual(asked, decide(request, .{ .mode = .full_access, .grants = &grants }));
+    request.hard_to_undo = false;
     request.write_target_key = "c:/data/workbench/x";
     const roots = [_][]const u8{"c:/data"};
-    try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .full_access, .protected_roots = &roots }));
+    try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .full_access, .protected_roots = &roots, .grants = &grants }));
     try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .approval_required, .protected_roots = &roots, .grants = &grants }));
     request.write_target_key = "c:/database/x";
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .approval_required, .protected_roots = &roots, .grants = &grants }));
@@ -730,9 +763,10 @@ test "full access leaves Core's safety ceiling to a person and keeps hard limits
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .approval_required, .protected_roots = &roots, .writable_roots = &writable, .grants = &grants }));
     request.write_target_key = "c:/data/workspaces-old/a.txt";
     try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .approval_required, .protected_roots = &roots, .writable_roots = &writable, .grants = &grants }));
-    // A write whose file cannot be keyed is left to a person.
+    // A write whose file cannot be keyed is left to a person in every mode.
     request.write_target_key = null;
     try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required, .protected_roots = &roots, .grants = &grants }));
+    try testing.expectEqual(asked, decide(request, .{ .mode = .full_access, .protected_roots = &roots, .grants = &grants }));
 }
 
 test "under a root means the root itself or past one of its separators" {
@@ -805,14 +839,13 @@ test "a read outside every place is allowed in every mode, a place goes to a per
     // A path as opened into a place counts even when the OS names it elsewhere.
     const opened = decide(readRequest(.{ .resolved = true, .opened_key = "c:/users/me/.ssh/config", .final_key = "d:/keys/config" }), facts);
     try testing.expectEqual(sensitive.Id.ssh, opened.ask.reason.?.sensitive_location);
-    // Full access leaves sensitive places and unverifiable paths to a person too.
+    // Full access allows reads directly (including during a mid-Run switch
+    // before rules sync), while remembered denials still win.
     var full = facts;
     full.mode = .full_access;
-    try testing.expectEqual(sensitive.Id.ssh, decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/x" }), full).ask.reason.?.sensitive_location);
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = true, .final_key = "c:/users/me/.ssh/x" }), full));
     try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = true, .final_key = "c:/w/a.txt" }), full));
-    const odd = decide(readRequest(.{ .resolved = false }), full);
-    try testing.expect(odd.ask.reason.? == .unverifiable_path);
-    try testing.expect(odd.ask.remember == null);
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = false }), full));
     try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .resolved = false, .artifact = true }), facts));
 }
 
@@ -822,11 +855,16 @@ test "a read that names no path is the tool's to refuse in every mode, and a rem
         var facts: Facts = .{ .mode = mode, .places = .{ .roots = &test_places } };
         for ([_]ReadAccess{ .read, .list, .search }) |access|
             try testing.expectEqual(Outcome{ .allow = .routine }, decide(readRequest(.{ .access = access, .resolved = false, .no_path = true }), facts));
-        // A path MetaWork cannot verify still goes to a person.
+        // A path MetaWork cannot verify goes to a person in approval_required,
+        // and runs directly in full_access.
         const odd = decide(readRequest(.{ .resolved = false }), facts);
-        try testing.expect(odd.ask.reason.? == .unverifiable_path);
-        try testing.expect(!odd.ask.reviewable);
-        try testing.expect(odd.ask.remember == null);
+        if (mode == .approval_required) {
+            try testing.expect(odd.ask.reason.? == .unverifiable_path);
+            try testing.expect(!odd.ask.reviewable);
+            try testing.expect(odd.ask.remember == null);
+        } else {
+            try testing.expectEqual(Outcome{ .allow = .routine }, odd);
+        }
         facts.grants = &grants;
         try testing.expectEqual(Outcome{ .deny = .{ .grant = 6 } }, decide(readRequest(.{ .resolved = false, .no_path = true }), facts));
     }
@@ -894,16 +932,37 @@ test "a fetch is allowed for hosts the user wrote or the Task remembered, and in
     try testing.expectEqual(Outcome{ .allow = .routine }, decide(fetchRequest(null), full));
 }
 
-test "a command naming a place goes to a person, in every mode" {
+test "a command naming a place asks in approval_required, runs as routine in full_access unless it reaches a credential store" {
     var request = testRequest("Bash", "aa");
     request.command_place = .aws;
     const grants = [_]Grant{testGrant(1, .allow, .exact_call, "Bash", "aa")};
-    const reasoned = decide(request, .{ .mode = .full_access, .grants = &grants });
+    const deny_grants = [_]Grant{testGrant(2, .deny, .exact_call, "Bash", "aa")};
+
+    // Outside full access, a sensitive-word command goes to a person unless remembered.
+    const reasoned = decide(request, .{ .mode = .approval_required });
     try testing.expectEqual(sensitive.Id.aws, reasoned.ask.reason.?.sensitive_command);
     try testing.expect(!reasoned.ask.reviewable);
-    // The same command remembered for the Task still answers outside full access.
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .approval_required, .grants = &grants }));
-    try testing.expect(!decide(request, .{ .mode = .approval_required }).ask.reviewable);
+
+    // In full access, a non-credential-store Bash command runs as routine (after remembered denials).
+    try testing.expectEqual(Outcome{ .allow = .routine }, decide(request, .{ .mode = .full_access }));
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(request, .{ .mode = .full_access, .grants = &deny_grants }));
+
+    // A compound command that also reaches an OS credential store never auto-allows as routine.
+    request.reaches_credential_store = true;
+    const cred_ask = decide(request, .{ .mode = .full_access });
+    try testing.expectEqual(sensitive.Id.aws, cred_ask.ask.reason.?.sensitive_command);
+    try testing.expect(!cred_ask.ask.reviewable);
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .full_access, .grants = &grants }));
+    request.hard_to_undo = true;
+    try testing.expect(decide(request, .{ .mode = .full_access, .grants = &grants }) == .ask);
+
+    // An unrouted Bash request (command_place == null) in full_access could
+    // only have come from AgentCore's own safety ceiling: never auto-allow as
+    // routine even when reaches_credential_store is false.
+    const ceiling_bash = testRequest("Bash", "aa");
+    try testing.expectEqual(asked, decide(ceiling_bash, .{ .mode = .full_access }));
+    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(ceiling_bash, .{ .mode = .full_access, .grants = &grants }));
 }
 
 fn testMcp(mcp: ?Mcp) Request {
@@ -944,8 +1003,9 @@ test "a read-only MCP tool whose arguments name a sensitive place goes to a pers
     const destructive = decide(testMcp(.{ .observed = true, .read_only = .yes, .destructive = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = .approval_required });
     try testing.expect(!destructive.ask.reviewable);
     try testing.expect(!destructive.ask.rememberable);
-    // The same call remembered for the Task still answers outside full access.
-    try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = .approval_required, .grants = &grants }));
+    // The same call remembered for the Task answers in both modes.
+    for ([_]Mode{ .approval_required, .full_access }) |mode|
+        try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(testMcp(.{ .observed = true, .read_only = .yes, .asked_by_mode = true, .arguments = .{ .place = .ssh } }), .{ .mode = mode, .grants = &grants }));
 }
 
 test "an MCP request is observed only with a definition digest MetaWork can key by" {
@@ -1032,4 +1092,5 @@ test "a write is held to the hard limit by its final path too" {
 
 test {
     _ = command_programs;
+    _ = credential_store;
 }
