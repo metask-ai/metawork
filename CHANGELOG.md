@@ -6,6 +6,29 @@
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-20
+
+### Added
+
+- 记忆：说「记住……」就会记下你的偏好，之后的任务自动带上；查看、修改、删除直接在对话里说，设置里可以关掉。
+- 任务运行中发的消息默认排到这一轮之后，也可以立即插入、取回编辑或删除。
+- 账号显示你在 Metask 上的头像。
+
+### Changed
+
+- 交付和生成的文件、图片、视频统一按类型和位置显示，同一个文件不再出现两次，大图也能预览。
+- 「检查更新」对话框显示当前版本、新版本和下载进度。
+- 标题栏不再弹提醒；同步断开时先自动重试，持续失败才提示。
+- 换个写法去写受保护的位置时也会先问你。
+
+### Fixed
+
+- 定时任务「立即运行」后的任务不再打不开。
+- 模型一次并行发出不带路径的读取时，任务不再中途失败。
+- 输出时往上滚动，画面不再跳动。
+- MCP 测试连接失败、登录凭据保存失败时会说明原因。
+- 自动生成的任务标题不再变成对任务的回答。
+
 ## [0.3.9] - 2026-12-16
 
 ### Changed
@@ -891,7 +914,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.9...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.10...HEAD
+[0.3.10]: https://github.com/metask-ai/metawork/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/metask-ai/metawork/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/metask-ai/metawork/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/metask-ai/metawork/compare/v0.3.6...v0.3.7
