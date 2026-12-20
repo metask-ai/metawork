@@ -821,11 +821,11 @@ Task 授权保存的是用户在审批卡片上选择「记住」的结果（判
     - `grant`：带 `grant_id`；
     - `hard_limit`：只会是 deny，不带 `grant_id`；
     - `user_named_host`：只会是 allow，不带 `grant_id`；
-  - 普通读取和完全访问下的 WebFetch 直接放行，不写记录，这和 AgentCore 自行放行时一样；
+  - 普通读取，以及完全访问下直接放行的读取、WebFetch 和不涉及系统凭据库的 Bash 命令，不写记录，这和 AgentCore 自行放行时一样；
   - 以上记录都不带审核理由。
 - **解码**：严格解码。被凭据扫描遮盖过的 digest 仍是合法历史，但不再命中任何请求。
 - **数据根搬迁**：历史跟着数据根搬迁时（见上文），授权的键不改写。键是判断时比较用的，不是记下的路径：`exact_call` 是参数摘要；路径键经过规范化，在 macOS 和 Windows 上折叠大小写，`sensitive_read` 取 OS 解析出的最终路径。macOS 上的路径键全是小写，而记下的旧根含大写（`/Users/…/Library/Application Support/…`），所以不会被当成旧根下的路径改写，只读 payload 里的也一样。旧根下的授权（自动 Workspace 里的文件、MetaWork 数据目录里的路径）搬迁后不再命中，同一操作按没有记住过处理：敏感位置的读取交给人，写入按 Task 的审批方式交给审核或卡片。记住的允许因此失效，记住的拒绝也不再自动拒绝。数据目录以外的授权不受影响。
-- **切换模式**：不清除授权。完全访问模式下，记住的允许不起作用，记住的拒绝照样生效。
+- **切换模式**：不清除授权。Task 记住的拒绝在所有模式下生效；记住的允许在所有模式下对非 hard-to-undo 且可键控的请求均生效。
 - **一次性硬切换**：MetaWork 从此不再把 Session 授权交给 AgentCore，Host 规则也随之改变。从旧 checkpoint 恢复的 Core Session 授权会被 Core 判为失效，用户以前的「记住」选择要再确认一次。不做迁移。
 
 Host 重启从通过校验的 store 重建 durable history 和 detached attachment。没有 live owner 的 non-terminal Run/compact 保守收口为 interrupted，不重放输入、工具、permission 或结果不确定 mutation；所有在进程终止时仍为 `pending` 的 Run/compact 都原子转为 `excluded`，terminal operation 保留原 phase/outcome，non-terminal operation 再收口为 interrupted。其 File Changes `collecting` 若存在必须收口为 `incomplete` 并保留已记录项。旧历史缺少 Run 提交时间或 File Changes 字段时恢复为 `null`，不能伪造时间或空观测。未完成 Tool 不进入恢复 projection，已经 durable 完成的 Tool result 保留。

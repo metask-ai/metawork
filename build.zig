@@ -470,6 +470,20 @@ pub fn build(b: *std.Build) void {
         bundle.link_libc,
         &artifacts.tests.step,
     );
+    const full_access_options = b.addOptions();
+    full_access_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the full_access provider fixture"));
+    full_access_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/full_access_provider.mjs"));
+    const full_access_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/full_access_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    full_access_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    full_access_cases.addOptions("full_access_options", full_access_options);
+    const full_access_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-full-access", .root_module = full_access_cases }));
+    b.step("test-full-access", "Run canonical Core and Product full_access permission policy against a local provider").dependOn(&full_access_tests.step);
+    artifacts.tests.step.dependOn(&full_access_tests.step);
     const multimodal_probe = b.addExecutable(.{
         .name = "metawork-agent-multimodal-test",
         .root_module = b.createModule(.{

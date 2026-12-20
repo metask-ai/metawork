@@ -1248,8 +1248,11 @@ pub const PolicyKeys = struct {
                 else => {},
             },
         };
-        if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash"))
-            result.command_place = try commandPlace(allocator, permission.arguments_json);
+        if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash")) {
+            const bash = try bashCommandFacts(allocator, permission.arguments_json);
+            result.command_place = bash.place;
+            result.reaches_credential_store = bash.reaches_credential_store;
+        }
         if (permission.tool.namespace == .host and std.mem.eql(u8, permission.tool.name, agent.mcp_manage.name)) {
             var problem: agent.mcp_manage.Problem = .malformed;
             if (agent.mcp_manage.parse(allocator, permission.arguments_json, &problem)) |parsed| {
@@ -1307,26 +1310,46 @@ pub const PolicyKeys = struct {
     }
 };
 
-/// The sensitive place a Bash command names in its text, by the same words
-/// that made AgentCore ask.
-pub fn commandPlace(allocator: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error!?permission_decision.sensitive.Id {
-    const platform = permission_decision.sensitive.currentPlatform() orelse return null;
+const BashCommandFacts = struct {
+    place: ?permission_decision.sensitive.Id = null,
+    /// Fail closed: unparseable JSON or a missing/non-string `command` field
+    /// is treated as reaching the credential store so `full_access` never
+    /// auto-allows a command it could not inspect.
+    reaches_credential_store: bool = true,
+};
+
+fn bashCommandFacts(allocator: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error!BashCommandFacts {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{
         .duplicate_field_behavior = .@"error",
         .parse_numbers = false,
     }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => null,
+        else => .{},
     };
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |object| object,
-        else => return null,
+        else => return .{},
     };
-    return switch (object.get("command") orelse return null) {
-        .string => |command| permission_decision.sensitive.commandPlace(platform, command),
-        else => null,
+    const command = switch (object.get("command") orelse return .{}) {
+        .string => |value| value,
+        else => return .{},
     };
+    const place = if (permission_decision.sensitive.currentPlatform()) |platform|
+        permission_decision.sensitive.commandPlace(platform, command)
+    else
+        null;
+    const reaches = try permission_decision.credential_store.mentions(allocator, command);
+    return .{
+        .place = place,
+        .reaches_credential_store = reaches,
+    };
+}
+
+/// The sensitive place a Bash command names in its text, by the same words
+/// that made AgentCore ask.
+pub fn commandPlace(allocator: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error!?permission_decision.sensitive.Id {
+    return (try bashCommandFacts(allocator, arguments_json)).place;
 }
 
 /// Hosts the user wrote in this Task's own messages: every `http://` or

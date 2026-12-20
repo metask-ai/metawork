@@ -1,0 +1,628 @@
+//! Full-access permission verification through canonical AgentCore and Product
+//! Control against a local Anthropic Messages provider (#670):
+//! 1. In `full_access`, reading `.claude` and running `Bash` mentioning `.claude`
+//!    execute without approval prompts or UI history records, writes into
+//!    `<MetaWork Data>` are still hard-denied without prompting, and AgentCore
+//!    `core_safety` requests (`.env` writes, OS credential store commands, AND
+//!    compound `ls ~/.claude && security find-generic-password` commands) still
+//!    display approval cards.
+//! 2. In `manual` mode, reading `.claude` and running `Bash` mentioning `.claude`
+//!    still prompt the user with sensitive-location / sensitive-command reasons,
+//!    and idle mode switches work both ways.
+//! 3. Live mid-Run expansion (`manual` -> `full_access`) allows subsequent
+//!    `Read` and `Bash` immediately within the same Run.
+//! 4. Live mid-Run tightening (`full_access` -> `manual`) IMMEDIATELY prompts
+//!    on subsequent `Read ~/.claude`, `WebFetch`, and `Bash ls ~/.claude`
+//!    within that same active Run (zero mid-Run security gap).
+//! 5. Cold-restart checkpoint restore in `full_access` has zero invalidated
+//!    permission rules and runs `.claude` reads and Bash without prompts.
+const f = @import("lifecycle_fixture");
+const std = f.std;
+const control_api = f.product_control;
+const task_api = f.product_task;
+const state = task_api.testing.state_module;
+const options = @import("full_access_options");
+
+const allocator = std.testing.allocator;
+const io = std.testing.io;
+
+const Provider = struct {
+    child: std.process.Child,
+    endpoint: []u8,
+
+    fn start(
+        claude_file: []const u8,
+        claude_dir: []const u8,
+        protected_file: []const u8,
+        env_file: []const u8,
+    ) !Provider {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ options.node_path, options.fixture_path, claude_file, claude_dir, protected_file, env_file },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+            .create_no_window = true,
+        });
+        errdefer child.kill(io);
+        var storage: [1024]u8 = undefined;
+        var reader = child.stdout.?.readerStreaming(io, &storage);
+        const line = try reader.interface.takeDelimiterExclusive('\n');
+        if (try reader.interface.takeByte() != '\n') return error.InvalidFixtureHandshake;
+        const ready = try std.json.parseFromSlice(struct { endpoint: []const u8 }, allocator, line, .{});
+        defer ready.deinit();
+        return .{ .child = child, .endpoint = try allocator.dupe(u8, ready.value.endpoint) };
+    }
+
+    fn deinit(self: *Provider) void {
+        self.child.kill(io);
+        allocator.free(self.endpoint);
+    }
+};
+
+const Vault = struct {
+    key: [64]u8 = @splat(0),
+    len: usize = 0,
+    fn generate(_: *anyopaque, slot: *[f.models_ports.credential_slot_bytes]u8) anyerror!void {
+        @memcpy(slot, f.models_ports.credential_slot_prefix ++ ("4" ** 32));
+    }
+    fn store(context: *anyopaque, _: []const u8, value: []const u8) anyerror!void {
+        const self: *Vault = @ptrCast(@alignCast(context));
+        if (value.len > self.key.len) return error.CapacityReached;
+        @memcpy(self.key[0..value.len], value);
+        self.len = value.len;
+    }
+    fn get(context: *anyopaque, _: []const u8, output: []u8) anyerror!?[]const u8 {
+        const self: *Vault = @ptrCast(@alignCast(context));
+        if (self.len == 0) return null;
+        @memcpy(output[0..self.len], self.key[0..self.len]);
+        return output[0..self.len];
+    }
+    fn delete(context: *anyopaque, _: []const u8) anyerror!void {
+        const self: *Vault = @ptrCast(@alignCast(context));
+        std.crypto.secureZero(u8, &self.key);
+        self.len = 0;
+    }
+    fn capability(self: *Vault) f.models_ports.CredentialVault {
+        return .{ .context = self, .generate_slot_fn = generate, .store_fn = store, .get_fn = get, .delete_fn = delete };
+    }
+};
+
+fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void {
+    try std.testing.expect(control.createCustomProviderWithCredential("full-access-synthetic-key", .{
+        .display_name = "Full access local provider fixture",
+        .protocol = .anthropic_messages,
+        .normalized_base_url = endpoint,
+    }).accepted);
+    const created = control.modelsView().custom_providers[0];
+    const id = try allocator.dupe(u8, created.id);
+    defer allocator.free(id);
+    const model = "claude-sonnet-4-20250514";
+    try std.testing.expect(control.submitCustomProviderCommand(.{ .add_custom_model = .{
+        .source_id = id,
+        .expected_provider_revision = created.provider_revision,
+        .expected_catalog_generation = created.catalog_generation,
+        .model = .{ .id = model },
+    } }).accepted);
+    const configured = control.modelsView().custom_providers[0];
+    const command: f.models_contract.CustomModelTestCommand = .{
+        .model = .{ .source_id = id, .model_id = model },
+        .expected_provider_revision = configured.provider_revision,
+        .expected_source_generation = configured.source_generation,
+        .expected_catalog_generation = configured.catalog_generation,
+    };
+    var candidate = switch (control.beginCustomProviderProbe(command)) {
+        .ready => |value| value,
+        .rejected => return error.FixtureProviderRejected,
+    };
+    candidate.deinit();
+    try std.testing.expect(control.completeCustomModelTest(command, .connected).accepted);
+    try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
+}
+
+const Rig = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    home: [:0]u8,
+    workspace: [:0]u8,
+    protected_dir: [:0]u8,
+    protected_pattern: []u8,
+    protected_file: []u8,
+    env_file: []u8,
+    claude_dir: []u8,
+    claude_file: []u8,
+    places: [1]control_api.SensitivePlace = undefined,
+    provider: Provider,
+    runtime: *f.lifecycle.Runtime,
+    vault: Vault = .{},
+    history: task_api.history.FileStore,
+    typed_history: f.TypedHistory,
+    checkpoints: task_api.checkpoint_store.FileStore,
+    automatic_root: control_api.AutomaticWorkspaceRoot,
+    control: control_api.Runtime,
+    wakes: f.ControlWakes = .{},
+
+    fn init(self: *Rig) !void {
+        self.wakes = .{};
+        self.vault = .{};
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        for ([_][]const u8{ "home/.claude", "workspace", "protected", "automatic", "store" }) |name|
+            try self.tmp.dir.createDirPath(io, name);
+        try self.tmp.dir.writeFile(io, .{
+            .sub_path = "home/.claude/settings.json",
+            .data = "{\"theme\":\"dark\"}",
+        });
+        self.root = try self.tmp.dir.realPathFileAlloc(io, ".", allocator);
+        errdefer allocator.free(self.root);
+        self.home = try self.tmp.dir.realPathFileAlloc(io, "home", allocator);
+        errdefer allocator.free(self.home);
+        self.workspace = try self.tmp.dir.realPathFileAlloc(io, "workspace", allocator);
+        errdefer allocator.free(self.workspace);
+        self.protected_dir = try self.tmp.dir.realPathFileAlloc(io, "protected", allocator);
+        errdefer allocator.free(self.protected_dir);
+        self.protected_pattern = try std.fmt.allocPrint(allocator, "{s}/**", .{self.protected_dir});
+        errdefer allocator.free(self.protected_pattern);
+        self.protected_file = try std.fs.path.join(allocator, &.{ self.protected_dir, "secret.txt" });
+        errdefer allocator.free(self.protected_file);
+        self.env_file = try std.fs.path.join(allocator, &.{ self.workspace, ".env" });
+        errdefer allocator.free(self.env_file);
+        self.claude_dir = try std.fs.path.join(allocator, &.{ self.home, ".claude" });
+        errdefer allocator.free(self.claude_dir);
+        self.claude_file = try std.fs.path.join(allocator, &.{ self.claude_dir, "settings.json" });
+        errdefer allocator.free(self.claude_file);
+
+        self.places = .{.{ .id = .ai_tools, .path = self.claude_dir }};
+
+        self.provider = try Provider.start(self.claude_file, self.claude_dir, self.protected_file, self.env_file);
+        errdefer self.provider.deinit();
+        const protected_patterns = [_][]const u8{self.protected_pattern};
+        const command_words = [_][]const u8{ ".claude", ".codex", ".ssh" };
+        self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
+            .max_sessions = 4,
+            .protected_write_patterns = &protected_patterns,
+            .sensitive_command_words = &command_words,
+            .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = f.ControlWakes.eventReady },
+        });
+        errdefer {
+            self.runtime.shutdown() catch unreachable;
+            self.runtime.deinit();
+        }
+        const store = try std.fs.path.join(allocator, &.{ self.root, "store" });
+        defer allocator.free(store);
+        self.history = try task_api.history.FileStore.init(io, store);
+        errdefer self.history.deinit();
+        self.typed_history = .{ .file_store = &self.history };
+        errdefer self.typed_history.deinit();
+        self.checkpoints = try task_api.checkpoint_store.FileStore.init(io, store);
+        errdefer self.checkpoints.deinit();
+        const automatic = try std.fs.path.join(allocator, &.{ self.root, "automatic" });
+        defer allocator.free(automatic);
+        self.automatic_root = try control_api.AutomaticWorkspaceRoot.open(io, allocator, automatic);
+        errdefer self.automatic_root.deinit();
+        var configuration = f.productControlConfiguration();
+        configuration.change_notifier = .{ .context = &self.wakes, .wake = f.ControlWakes.changed };
+        configuration.directories.canonical_user_home = self.home;
+        configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
+        configuration.directories.sensitive_places = &self.places;
+        configuration.task_persistence = self.typed_history.capability();
+        configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
+        self.control = try control_api.Runtime.init(allocator, io, self.runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 4,
+            .max_runs_per_task = 8,
+        }, configuration);
+        errdefer self.control.deinit();
+        try self.control.startCustomProviders(store, self.vault.capability());
+        errdefer self.control.stopCustomProviders();
+        try configureProvider(&self.control, self.provider.endpoint);
+    }
+
+    fn deinit(self: *Rig) void {
+        self.control.stopCustomProviders();
+        self.control.shutdownExecutor();
+        self.control.deinit();
+        self.automatic_root.deinit();
+        self.checkpoints.deinit();
+        self.typed_history.deinit();
+        self.history.deinit();
+        self.runtime.shutdown() catch unreachable;
+        self.runtime.deinit();
+        std.crypto.secureZero(u8, &self.vault.key);
+        self.provider.deinit();
+        allocator.free(self.claude_file);
+        allocator.free(self.claude_dir);
+        allocator.free(self.env_file);
+        allocator.free(self.protected_file);
+        allocator.free(self.protected_pattern);
+        allocator.free(self.protected_dir);
+        allocator.free(self.workspace);
+        allocator.free(self.home);
+        allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn restart(self: *Rig) !void {
+        self.control.stopCustomProviders();
+        self.control.shutdownExecutor();
+        self.control.deinit();
+        self.automatic_root.deinit();
+        self.checkpoints.deinit();
+        self.typed_history.deinit();
+        self.history.deinit();
+        self.runtime.shutdown() catch unreachable;
+        self.runtime.deinit();
+
+        self.wakes = .{};
+        const protected_patterns = [_][]const u8{self.protected_pattern};
+        const command_words = [_][]const u8{ ".claude", ".codex", ".ssh" };
+        self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
+            .max_sessions = 4,
+            .protected_write_patterns = &protected_patterns,
+            .sensitive_command_words = &command_words,
+            .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = f.ControlWakes.eventReady },
+        });
+        const store = try std.fs.path.join(allocator, &.{ self.root, "store" });
+        defer allocator.free(store);
+        self.history = try task_api.history.FileStore.init(io, store);
+        const persisted = try self.history.loadAlloc(allocator);
+        defer if (persisted) |bytes| allocator.free(bytes);
+        self.typed_history = .{ .file_store = &self.history, .fixture_restore = persisted };
+        self.checkpoints = try task_api.checkpoint_store.FileStore.init(io, store);
+        const automatic = try std.fs.path.join(allocator, &.{ self.root, "automatic" });
+        defer allocator.free(automatic);
+        self.automatic_root = try control_api.AutomaticWorkspaceRoot.open(io, allocator, automatic);
+        var configuration = f.productControlConfiguration();
+        configuration.change_notifier = .{ .context = &self.wakes, .wake = f.ControlWakes.changed };
+        configuration.directories.canonical_user_home = self.home;
+        configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
+        configuration.directories.sensitive_places = &self.places;
+        configuration.task_persistence = self.typed_history.capability();
+        configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
+        self.control = try control_api.Runtime.init(allocator, io, self.runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 4,
+            .max_runs_per_task = 8,
+        }, configuration);
+        self.typed_history.fixture_restore = null;
+        try self.control.startCustomProviders(store, self.vault.capability());
+    }
+
+    fn turn(self: *Rig) !void {
+        try self.control.drainAgentEvents();
+        self.control.syncLifecycle();
+    }
+
+    fn awaitPrompt(self: *Rig, task_id: u64, previous: u64) !u64 {
+        const task = self.control.testTask(task_id).?;
+        var wait = self.wakes.begin();
+        while (true) : (try wait.next()) {
+            try self.turn();
+            if (task.runtime.pending_ui_request_id > previous)
+                return task.runtime.pending_ui_request_id;
+        }
+    }
+
+    fn settle(self: *Rig, task_id: u64, run_id: u64) !*state.RunRecord {
+        const task = self.control.testTask(task_id).?;
+        var wait = self.wakes.begin();
+        while (true) : (try wait.next()) {
+            try self.turn();
+            const run = state.findRun(task.durable.runs, run_id).?;
+            if (state.productTerminalFacts(run) != null and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive())
+                return run;
+        }
+    }
+
+    fn switchMode(self: *Rig, task_id: u64, target: control_api.ApprovalMode, live: bool) !void {
+        const task = self.control.testTask(task_id).?;
+        _ = try self.control.setApprovalMode(task_id, target, task.durable.binding_epoch, task.durable.approval_revision);
+        var wait = self.wakes.begin();
+        while (true) : (try wait.next()) {
+            try self.turn();
+            if (task.approval_change == null) {
+                const expected: @TypeOf(task.approval_result.?.outcome) = if (live) .verifying else .completed;
+                try std.testing.expectEqual(expected, task.approval_result.?.outcome);
+                return;
+            }
+        }
+    }
+};
+
+test "full_access executes .claude read and Bash without prompts while keeping protected writes denied and core_safety prompted" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .full_access,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const task = rig.control.testTask(task_id).?;
+
+    // 1. Read ~/.claude/settings.json and Bash `ls ~/.claude` complete with zero approval prompts or UI records.
+    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list claude." });
+    const done1 = try rig.settle(task_id, run1);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done1).?.outcome);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(u32, 0), done1.permission_asks);
+
+    // 2. Writing into protected MetaWork data directory is denied by fixed deny rule without prompting.
+    const run2 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Protected write." });
+    const done2 = try rig.settle(task_id, run2);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done2).?.outcome);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectError(error.FileNotFound, rig.tmp.dir.statFile(io, "protected/secret.txt", .{}));
+
+    // 3. AgentCore core_safety write to .env STILL triggers an approval card in full_access.
+    const run3 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Protected env write." });
+    const req3 = try rig.awaitPrompt(task_id, 0);
+    try rig.control.respondUi(task_id, run3, req3, .{ .permission = .deny_once });
+    const done3 = try rig.settle(task_id, run3);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done3).?.outcome);
+    try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+    try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[0].?.state);
+
+    // 4. AgentCore core_safety credential-store command STILL triggers an approval card in full_access.
+    const run4 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Core safety bash." });
+    const req4 = try rig.awaitPrompt(task_id, req3);
+    try rig.control.respondUi(task_id, run4, req4, .{ .permission = .deny_once });
+    const done4 = try rig.settle(task_id, run4);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done4).?.outcome);
+    try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+
+    // 5. Compound command matching BOTH `.claude` routing rule AND OS credential store STILL triggers an approval card.
+    const run5 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Compound core safety bash." });
+    const req5 = try rig.awaitPrompt(task_id, req4);
+    try rig.control.respondUi(task_id, run5, req5, .{ .permission = .deny_once });
+    const done5 = try rig.settle(task_id, run5);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done5).?.outcome);
+    try std.testing.expectEqual(@as(usize, 3), task.durable.ui_history_count);
+    try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[2].?.state);
+}
+
+test "manual mode still prompts on .claude read and Bash, and idle switches work both ways" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .manual,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const task = rig.control.testTask(task_id).?;
+
+    // 1. In manual mode, both Read ~/.claude and Bash ls ~/.claude prompt the user.
+    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list claude." });
+    const req1 = try rig.awaitPrompt(task_id, 0);
+    var output: [512 * 1024]u8 = undefined;
+    const card1 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
+    try std.testing.expect(std.mem.indexOf(u8, card1, "\"kind\":\"sensitive_location\",\"place\":\"ai_tools\"") != null);
+    try rig.control.respondUi(task_id, run1, req1, .{ .permission = .allow_once });
+
+    const req2 = try rig.awaitPrompt(task_id, req1);
+    const card2 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
+    try std.testing.expect(std.mem.indexOf(u8, card2, "\"kind\":\"sensitive_command\",\"place\":\"ai_tools\"") != null);
+    try rig.control.respondUi(task_id, run1, req2, .{ .permission = .allow_once });
+
+    const done1 = try rig.settle(task_id, run1);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done1).?.outcome);
+    try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+
+    // 2. Idle switch manual -> full_access: no prompts or new UI records.
+    try rig.switchMode(task_id, .full_access, false);
+    const run2 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list claude." });
+    const done2 = try rig.settle(task_id, run2);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done2).?.outcome);
+    try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(u32, 0), done2.permission_asks);
+
+    // 3. Idle switch full_access -> manual: prompts again.
+    try rig.switchMode(task_id, .manual, false);
+    const run3 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Bash claude." });
+    const req3 = try rig.awaitPrompt(task_id, req2);
+    try rig.control.respondUi(task_id, run3, req3, .{ .permission = .allow_once });
+    const done3 = try rig.settle(task_id, run3);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done3).?.outcome);
+    try std.testing.expectEqual(@as(usize, 3), task.durable.ui_history_count);
+}
+
+test "live mid-Run switch manual -> full_access allows subsequent Read and Bash immediately in the same Run" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .manual,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const task = rig.control.testTask(task_id).?;
+
+    // Start in manual mode; step 0 pauses on Bash approval card.
+    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Live switch expand." });
+    const req1 = try rig.awaitPrompt(task_id, 0);
+
+    // Switch live to full_access while the Run is waiting on the first card.
+    try rig.switchMode(task_id, .full_access, true);
+
+    // Answer the prior-policy card; steps 1 (Read ~/.claude) and 2 (Bash ls ~/.claude) both run unasked in the same Run.
+    try rig.control.respondUi(task_id, run1, req1, .{ .permission = .allow_once });
+    const done1 = try rig.settle(task_id, run1);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done1).?.outcome);
+    try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+    try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+
+    // Next Run on the same Session also runs Bash mentioning .claude unasked.
+    const run2 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Bash claude." });
+    const done2 = try rig.settle(task_id, run2);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done2).?.outcome);
+    try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+}
+
+test "live mid-Run tightening full_access -> manual immediately prompts on Read, WebFetch, and Bash in the same Run" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .full_access,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const task = rig.control.testTask(task_id).?;
+
+    // Start in full_access; step 0 pauses on AgentCore core_safety credential-store prompt.
+    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Live switch tighten." });
+    const req0 = try rig.awaitPrompt(task_id, 0);
+
+    // Tighten live mid-Run from full_access -> manual while waiting on step 0.
+    try rig.switchMode(task_id, .manual, true);
+
+    // Answer step 0 (deny_once); the next 3 tool calls in THIS SAME RUN must ALL prompt!
+    try rig.control.respondUi(task_id, run1, req0, .{ .permission = .deny_once });
+
+    var output: [512 * 1024]u8 = undefined;
+
+    // Step 1: Read ~/.claude/settings.json MUST prompt with sensitive_location: ai_tools.
+    const req1 = try rig.awaitPrompt(task_id, req0);
+    const card1 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
+    try std.testing.expect(std.mem.indexOf(u8, card1, "\"kind\":\"sensitive_location\",\"place\":\"ai_tools\"") != null);
+    try rig.control.respondUi(task_id, run1, req1, .{ .permission = .allow_once });
+
+    // Step 2: WebFetch https://unapproved.example/ MUST prompt.
+    const req2 = try rig.awaitPrompt(task_id, req1);
+    const card2 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
+    try std.testing.expect(std.mem.indexOf(u8, card2, "\"WebFetch\"") != null);
+    try rig.control.respondUi(task_id, run1, req2, .{ .permission = .deny_once });
+
+    // Step 3: Bash ls ~/.claude MUST prompt with sensitive_command: ai_tools.
+    const req3 = try rig.awaitPrompt(task_id, req2);
+    const card3 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
+    try std.testing.expect(std.mem.indexOf(u8, card3, "\"kind\":\"sensitive_command\",\"place\":\"ai_tools\"") != null);
+    try rig.control.respondUi(task_id, run1, req3, .{ .permission = .allow_once });
+
+    const done1 = try rig.settle(task_id, run1);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done1).?.outcome);
+    try std.testing.expectEqual(@as(usize, 4), task.durable.ui_history_count);
+    try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
+}
+
+test "cold-restart checkpoint restore in full_access has zero invalidated permission rules and executes .claude read and Bash without prompts" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .full_access,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list claude." });
+    const done1 = try rig.settle(task_id, run1);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done1).?.outcome);
+
+    const task = rig.control.testTask(task_id).?;
+    const checkpoint = task.durable.checkpoint orelse return error.MissingCheckpoint;
+    const saved_blob = checkpoint.blob;
+    const saved_session_id = try allocator.dupe(u8, checkpoint.session.logical_session_id);
+    defer allocator.free(saved_session_id);
+    const saved_model = try allocator.dupe(u8, checkpoint.session.model);
+    defer allocator.free(saved_model);
+    const saved_last_run_id = checkpoint.session.last_run_id;
+    const saved_last_compact_id = checkpoint.session.last_compact_id;
+    const saved_binding_epoch = task.durable.binding_epoch;
+
+    // 1. Verify checkpoint restore into a fresh Runtime produces zero invalidated permission rules.
+    const protected_patterns = [_][]const u8{rig.protected_pattern};
+    const command_words = [_][]const u8{ ".claude", ".codex", ".ssh" };
+    const probe_runtime = try f.lifecycle.Runtime.init(io, allocator, .{
+        .max_sessions = 2,
+        .protected_write_patterns = &protected_patterns,
+        .sensitive_command_words = &command_words,
+    });
+    defer {
+        probe_runtime.shutdown() catch unreachable;
+        probe_runtime.deinit();
+    }
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var reader = try rig.checkpoints.openVerified(saved_blob, &cancelled);
+    defer reader.deinit();
+    const Reader = @TypeOf(reader);
+    const ReaderAdapter = struct {
+        fn read(context: ?*anyopaque, destination: []u8) f.lifecycle.CheckpointSourceReadResult {
+            const self: *Reader = @ptrCast(@alignCast(context.?));
+            return switch (self.read(destination)) {
+                .bytes => |n| .{ .bytes = n },
+                .eof => .eof,
+                .cancelled => .cancelled,
+                .io_failed => .io_failed,
+            };
+        }
+    };
+    const restored_route = try probe_runtime.restoreSessionRoute(.{
+        .session = .{
+            .task_id = task_id,
+            .binding_epoch = saved_binding_epoch,
+            .model_binding = .{
+                .target = .{
+                    .provider_id = "custom-full-access",
+                    .protocol = .anthropic_messages,
+                    .base_url = rig.provider.endpoint,
+                    .model = saved_model,
+                },
+                .credential = "full-access-synthetic-key",
+            },
+            .permission_mode = .full_access,
+            .shell_policy = .unrestricted,
+            .workspace = .{ .canonical_root = rig.workspace, .trust = .explicitly_trusted },
+            .canonical_user_home = rig.home,
+            .operation_id_floor = .{
+                .last_run_id = saved_last_run_id,
+                .last_compact_id = saved_last_compact_id,
+            },
+        },
+        .checkpoint_limits = .{
+            .hard_bytes = 8 * 1024 * 1024,
+            .max_section_bytes = 4 * 1024 * 1024,
+            .max_string_bytes = 2 * 1024 * 1024,
+            .max_messages = 1024,
+            .max_blocks_per_message = 256,
+            .chunk_bytes = 64 * 1024,
+        },
+        .source = .{ .context = &reader, .read_fn = ReaderAdapter.read },
+        .expectation = .{
+            .logical_session_id = saved_session_id,
+            .checkpoint_generation = saved_blob.generation,
+            .last_run_id = saved_last_run_id,
+            .last_compact_id = saved_last_compact_id,
+            .model = saved_model,
+        },
+    });
+    try std.testing.expectEqual(@as(u32, 0), restored_route.report.invalidated_permission_rules);
+    try restored_route.session.close(.session_close);
+    try probe_runtime.releaseClosedSession(restored_route.session);
+
+    // 2. Full cold restart of Product Control + Agent Runtime from the persisted history and checkpoint store.
+    try rig.restart();
+    const restored_task = rig.control.testTask(task_id).?;
+    try std.testing.expectEqual(control_api.PermissionProfile.full_access, restored_task.durable.permission_profile);
+    const submitted = try rig.control.sendInput("after-cold-restart", task_id, .{ .text = "Read and list claude." });
+    try std.testing.expectEqual(.accepted, submitted.outcome);
+    const run2 = blk: {
+        var wait = rig.wakes.begin();
+        while (true) : (try wait.next()) {
+            try rig.turn();
+            for (restored_task.durable.runs) |entry| {
+                if (entry) |run| if (run.id > run1) break :blk run.id;
+            }
+        }
+    };
+    const done2 = try rig.settle(task_id, run2);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done2).?.outcome);
+    try std.testing.expectEqual(@as(usize, 0), restored_task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(u32, 0), done2.permission_asks);
+}
