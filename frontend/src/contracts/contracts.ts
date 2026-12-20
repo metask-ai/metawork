@@ -1657,9 +1657,6 @@ export type WithdrawInputResult = { taskId: string; operationId: string } & (
   | { withdrawn: true; reason: null }
   | { withdrawn: false; reason: (typeof withdrawInputReasons)[number] }
 );
-/** Where Stop sends the queued messages: back to the draft, or into the
- * record as stopped. */
-export type QueuedInputsOnStop = "return_to_draft" | "keep";
 export type InputSizeLimit = { measured: string; limit: string };
 export type SendInputResult = {
   operationId: string;

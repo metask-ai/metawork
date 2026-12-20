@@ -237,7 +237,7 @@ Task Snapshot 必填 `inputReady`、`inputAcceptance:{ available, reason }` 和 
 
 `tasks.run` 精确返回 `{ accepted, taskId, runId, reason }`，保留显式新 Run 准入语义；待处理消息或 continuing 预留阻止其抢先。正常未采纳后缀仍由 Task 复用原有一次接续，compact/restore 与实际 Run 继续遵守 Session/worker/checkpoint 门禁。
 
-`metawork.tasks.stop` payload 精确为 `{ taskId, queuedInputs }`，返回 `{ taskId, stopRequested:true }`。`queuedInputs` 取 `return_to_draft | keep`：Renderer 在命令前读出排队消息的文字，能整批放回输入框时（全部是未脱敏的纯文字、当前草稿是文字草稿、合并后不超限）传 `return_to_draft`，Host 把队列项整条移出、不留记录，Renderer 在 ack 后放回草稿；否则传 `keep`，队列项留在记录里标为 cancelled，可从输入框历史召回。编辑重跑的消息两种情况都照旧取消。Task 在同一次主线程处理里取消当时已有等待项/接续，并停止当时实际 operation（含准备），之后接收的消息不受迟到停止终态追溯取消。ack 只表示请求已处理，最终执行状态取 Snapshot。创建期间 Stop 取消之前尚未交付的本地提交；真实 Task 已创建则保留该对象，后来的发送属于新意图。
+`metawork.tasks.stop` payload 精确为 `{ taskId, returnToDraft }`，返回 `{ taskId, stopRequested:true }`。`returnToDraft` 是要放回输入框的排队消息的 operationId 列表，至多 64 项，每项按输入 operationId 规则校验；空列表表示全部保留。Renderer 在命令前从快照读出排队消息，能整批放回输入框时（全部是未脱敏的纯文字、当前草稿是文字草稿、合并后不超限）列出它们全部，否则传空列表。Host 只把列表里、此刻仍可撤回的消息（仍在队列里、不在开始中，与 `withdrawInput` 的范围相同）整条移出、不留记录；其余排队消息，包括不在列表里的（例如 Renderer 读快照之后才到的）和列表里已开始或已插入的，都留在记录里标为 cancelled，可从输入框历史召回。Renderer 在命令后刷新快照，只放回已不在 Task 里的那些消息的文字，回执丢失也不丢文字。编辑重跑的消息照旧取消。Host 自己发起的停止传空列表。Task 在同一次主线程处理里取消当时已有等待项/接续，并停止当时实际 operation（含准备），之后接收的消息不受迟到停止终态追溯取消。ack 只表示请求已处理，最终执行状态取 Snapshot。创建期间 Stop 取消之前尚未交付的本地提交；真实 Task 已创建则保留该对象，后来的发送属于新意图。
 
 `metawork.tasks.cancel` 保留 `{ taskId, runId }` 和 `{ taskId, runId, cancelRequested:true }` 的指定 Run 合同：来源 terminal 但仍有接续时可取消该预留，目标已接纳后旧 Run cancel 不影响后续 Run。Composer Stop 使用 Task stop，不拼接多条底层命令。具体 execution failure reason 枚举复用 Task typed `SendInputReason`，接收原因不包含内部阶段的暂态忙碌；malformed/source/connection 错误仍是 command failure。
 

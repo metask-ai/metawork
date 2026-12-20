@@ -1894,7 +1894,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
         if (std.mem.indexOf(u8, events, "vision_hold") != null) break;
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.VisionRequestNotStarted;
-    try control.stopTask(task_id, .keep);
+    try control.stopTask(task_id, &.{});
     try expectVisionRun(&control, task_id, held, .cancelled);
     _ = try control.selectTaskModel(task_id, .{
         .expected_selection_revision = task.durable.model_intent.?.revision,

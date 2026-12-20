@@ -577,6 +577,53 @@ test("an isolated Task's receipt cannot trigger history reads or Stop in another
   assert.equal(fixture.inputs.length, 1);
 });
 
+test("Stop names the queued messages this window read, and only the text of those the Host took back returns", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  const message = (operationId, text, state = "waiting") => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text, redacted: false },
+    state,
+    reason: null,
+    queue:
+      state === "waiting"
+        ? { phase: "queued", insertBlocker: null, insertNotice: null }
+        : null,
+  });
+  fixture.task.inputSubmissions = [
+    message("queued-a", "first"),
+    message("queued-b", "second"),
+  ];
+  await fixture.publish();
+  await screen.findByText("second");
+  const stops = [];
+  ctx.mock.method(TaskRequests.prototype, "stop", async (...args) => {
+    stops.push(args);
+    // The Host took back the first; the second had started meanwhile, so
+    // it stayed in the record as stopped.
+    fixture.task.inputSubmissions = [
+      message("queued-b", "second", "cancelled"),
+    ];
+    fixture.snapshot.revision = String(BigInt(fixture.snapshot.revision) + 1n);
+    return { taskId: args[0], stopRequested: true };
+  });
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Stop task" })),
+  );
+  assert.deepEqual(stops, [[fixture.task.id, ["queued-a", "queued-b"]]]);
+  await waitFor(() =>
+    assert.equal(
+      document.querySelector(".composer-bar textarea").value,
+      "first",
+    ),
+  );
+});
+
 test("a sent draft stays on the Host until its input is accepted", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
   const slot = `task:${fixture.task.id}`;

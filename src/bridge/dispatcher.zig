@@ -6650,11 +6650,11 @@ pub const Dispatcher = struct {
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
         _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
-        var parsed = try handlers.parsePayload(handlers.TaskStop, invocation.request.payload);
+        var parsed = try handlers.parseTaskStop(invocation.request.payload);
         defer parsed.deinit();
         const task_id = try handlers.parseWireId(parsed.value.taskId);
         if (task_id == 0) return error.InvalidBridgePayload;
-        try (try self.requireProductControl()).stopTask(task_id, parsed.value.queuedInputs);
+        try (try self.requireProductControl()).stopTask(task_id, parsed.value.returnToDraft);
         self.notifyCommitted();
         return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"stopRequested\":true}}", .{task_id});
     }

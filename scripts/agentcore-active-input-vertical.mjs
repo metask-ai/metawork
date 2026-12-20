@@ -553,7 +553,10 @@ export async function runActiveInputVertical({
       waiting.inputSubmissions.map((record) => record.submission.operationId),
       ["title-A", "title-B", "title-C"],
     );
-    await invoke("metawork.tasks.stop", { taskId: titleTask.id });
+    await invoke("metawork.tasks.stop", {
+      taskId: titleTask.id,
+      returnToDraft: [],
+    });
     assert.ok(
       (await read(titleTask.id)).inputSubmissions.every(
         (record) => record.state === "cancelled",

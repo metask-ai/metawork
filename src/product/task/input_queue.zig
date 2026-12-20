@@ -756,24 +756,21 @@ pub fn dropWaitingInputsExcept(self: *Runtime, task_id: u64, keep: usize, effect
     }
 }
 
-/// What Stop does with the messages queued behind the Run: the Renderer
-/// takes them back into the draft, or they stay in the record as stopped
-/// (docs/product-architecture.md §2.2).
-pub const QueuedOnStop = enum { return_to_draft, keep };
-
-pub fn stopInputs(self: *Runtime, task_id: u64, queued: QueuedOnStop, effects: ReleaseEffects) bool {
+/// Stop ends what the Task had waiting. `return_to_draft` names, by
+/// operation id, the queued messages the Renderer takes back into its
+/// draft: each one still in the queue leaves the record as a withdrawn
+/// message does, without a trace. Every other message stays in the record
+/// as stopped, including one the Renderer named that already started
+/// (docs/product-architecture.md §2.2). Only the Renderer, which holds the
+/// draft, can name any; a stop the Host starts names none.
+pub fn stopInputs(self: *Runtime, task_id: u64, return_to_draft: []const []const u8, effects: ReleaseEffects) bool {
     const task = find(self, task_id) orelse return false;
     var changed = false;
-    if (queued == .return_to_draft) {
-        // They never ran, and their text is back in the draft: they leave
-        // the record as a withdrawn message does, without a trace.
-        var index = task.input_submissions.items.len;
-        while (index > 0) {
-            index -= 1;
-            if (!task_policy.inQueue(&task.input_submissions.items[index])) continue;
-            removeQueuedInput(self, task_id, index, effects);
-            changed = true;
-        }
+    for (return_to_draft) |operation_id| {
+        const index = queuedIndexOf(task, operation_id) orelse continue;
+        if (task_policy.queuedInputStarting(task, &task.input_submissions.items[index])) continue;
+        removeQueuedInput(self, task_id, index, effects);
+        changed = true;
     }
     changed = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all) or changed;
     const continuation_changed = self.cancelInputContinuation(task_id, null, .continuation_cancelled);

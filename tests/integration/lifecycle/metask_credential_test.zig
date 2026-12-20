@@ -1333,7 +1333,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
                     try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
                 } else return error.AdditionalInputNotSubmitted;
             }
-            if (scenario == .continuation_cancelled) try control.stopTask(old_id, .keep);
+            if (scenario == .continuation_cancelled) try control.stopTask(old_id, &.{});
             if (scenario == .continuation_stale_auth) try relogin(&accounts);
             if (scenario == .continuation_expired) platform.now_unix_seconds = 4000;
             fake_core.releaseControlled();

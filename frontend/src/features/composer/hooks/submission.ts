@@ -656,15 +656,16 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
 
   /**
    * Stops `taskId`. Its queued messages go back to the draft when all of
-   * them fit there as text (D1); the text comes back for each message the
-   * Host then no longer has, whatever became of the acknowledgement.
+   * them fit there as text (D1): the Host takes back the ones this window
+   * read, by id, and the text comes back for each of them the Host then no
+   * longer has, whatever became of the acknowledgement.
    */
   async function stopTask(taskId: string) {
     const taskOf = () =>
       snapshotStore.get()?.tasks.find((task) => task.id === taskId);
     const plan = queuedStopPlan(taskOf(), taskDrafts.getDraft(taskId));
     try {
-      await client.tasks.stop(taskId, plan.queuedInputs);
+      await client.tasks.stop(taskId, plan.returnToDraft);
     } finally {
       if (plan.messages.length !== 0) {
         await refreshSnapshot().catch(() => undefined);

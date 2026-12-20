@@ -1,5 +1,4 @@
 import type {
-  QueuedInputsOnStop,
   TaskView,
   WaitingInputQueue,
   WaitingInputView,
@@ -127,30 +126,36 @@ export function queuedMessageEdit(
 }
 
 /**
- * Where Stop sends the queue. Back to the draft only when all of it fits
- * there as text, so nothing the user wrote is dropped on the way; otherwise
- * it stays in the conversation as stopped, where the input history still
- * recalls it.
+ * Which queued messages Stop takes back into the draft, as the Task
+ * shows them now. All of them when all of them fit there as text, so
+ * nothing the user wrote is dropped on the way; otherwise none, and they
+ * stay in the conversation as stopped, where the input history still
+ * recalls them. The Host takes back only the messages named here: one it
+ * accepted after this reading stays in the record as stopped too.
  */
 export function queuedStopPlan(
   task: TaskView | null | undefined,
   draft: ComposerDraft,
-): { queuedInputs: QueuedInputsOnStop; messages: QueuedMessage[] } {
+): { returnToDraft: string[]; messages: QueuedMessage[] } {
+  const none = { returnToDraft: [], messages: [] };
   const messages = queuedMessages(task);
-  if (messages.length === 0 || draft.kind !== "text")
-    return { queuedInputs: "keep", messages: [] };
+  if (messages.length === 0 || draft.kind !== "text") return none;
   const texts: string[] = [];
   for (const message of messages) {
-    if (message.input.kind !== "text" || message.input.redacted)
-      return { queuedInputs: "keep", messages: [] };
+    if (message.input.kind !== "text" || message.input.redacted) return none;
     texts.push(message.input.text);
   }
   const merged = [...texts, draft.text].filter(
     (part) => part.trim().length !== 0,
   );
   return composerDraftWithinLimits({ kind: "text", text: merged.join("\n\n") })
-    ? { queuedInputs: "return_to_draft", messages }
-    : { queuedInputs: "keep", messages: [] };
+    ? {
+        returnToDraft: messages.map(
+          (message) => message.submission.operationId,
+        ),
+        messages,
+      }
+    : none;
 }
 
 /**

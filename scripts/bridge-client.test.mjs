@@ -1213,7 +1213,7 @@ test("queued message commands name the message, and Stop says where the queue go
     await client.tasks.withdrawInput("1", "input-1"),
     answers["metawork.tasks.withdrawInput"],
   );
-  await client.tasks.stop("1", "return_to_draft");
+  await client.tasks.stop("1", ["input-1"]);
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.insertInput",
@@ -1225,7 +1225,7 @@ test("queued message commands name the message, and Stop says where the queue go
     },
     {
       command: "metawork.tasks.stop",
-      payload: { taskId: "1", queuedInputs: "return_to_draft" },
+      payload: { taskId: "1", returnToDraft: ["input-1"] },
     },
   ]);
   // An answer about another message is not this one's.

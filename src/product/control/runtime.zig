@@ -5012,17 +5012,16 @@ pub const Runtime = struct {
         if (original) |id| self.task_runtime.finishRetrySubmission(task_id, id, submission);
     }
 
-    pub const QueuedOnStop = task_runtime.Runtime.QueuedOnStop;
-
-    /// `queued` says where the messages queued behind the Run go: back to
-    /// the Renderer's draft, or into the record as stopped. Only the
-    /// Renderer, which holds the draft, can say the first.
+    /// `return_to_draft` names, by operation id, the queued messages the
+    /// Renderer takes back into its draft; every other one stays in the
+    /// record as stopped. Only the Renderer, which holds the draft, can name
+    /// any: a stop the Host starts passes none.
     // guard: reentry-root
-    pub fn stopTask(self: *Runtime, task_id: u64, queued: QueuedOnStop) Error!void {
+    pub fn stopTask(self: *Runtime, task_id: u64, return_to_draft: []const []const u8) Error!void {
         _ = self.syncLifecycleFacts();
         try self.task_runtime.checkStopInputs(task_id);
         defer self.reconcileMcpInstallation(null);
-        _ = self.task_runtime.stopInputs(task_id, queued, self.taskRuntimeReleaseEffects());
+        _ = self.task_runtime.stopInputs(task_id, return_to_draft, self.taskRuntimeReleaseEffects());
         try self.task_runtime.stopOperation(task_id, self.taskRuntimeOperationEffects());
         self.reapTaskInputResources();
         self.history_writer.commitProjection();

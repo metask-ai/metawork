@@ -8,7 +8,6 @@ import type {
   HandoffSource,
   InputDelivery,
   NewTaskModelSelectionIntent,
-  QueuedInputsOnStop,
   RunProcessPage,
   TaskRunInput,
   TaskWorkspaceIntent,
@@ -335,9 +334,13 @@ export class TaskRequests {
       operationId,
     );
   }
-  async stop(taskId: string, queuedInputs: QueuedInputsOnStop) {
+  /**
+   * Stops `taskId`. `returnToDraft` names the queued messages the draft
+   * takes back; every other queued message stays in the record as stopped.
+   */
+  async stop(taskId: string, returnToDraft: string[]) {
     const item = object(
-      await this.#invoke(commands.stop, { taskId, queuedInputs }),
+      await this.#invoke(commands.stop, { taskId, returnToDraft }),
       "$",
       ["taskId", "stopRequested"],
     );

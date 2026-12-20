@@ -143,11 +143,9 @@ test("editing takes a message back above the draft, never into a Skill or attach
 test("Stop returns the queue to the draft only when all of it fits there as text", () => {
   const queued = task([record("a", text("one")), record("b", text("two"))]);
   const returned = queuedStopPlan(queued, { kind: "text", text: "draft" });
-  assert.equal(returned.queuedInputs, "return_to_draft");
-  assert.deepEqual(
-    returned.messages.map((message) => message.submission.operationId),
-    ["a", "b"],
-  );
+  // The Host takes back these messages, by id, and no other.
+  assert.deepEqual(returned.returnToDraft, ["a", "b"]);
+  assert.deepEqual(returned.messages, queuedMessages(queued));
   for (const [value, draft] of [
     // An attachment or Skill draft is the user's own composition.
     [queued, { kind: "multimodal", text: "", attachments: [{}] }],
@@ -168,7 +166,7 @@ test("Stop returns the queue to the draft only when all of it fits there as text
     [task([]), { kind: "text", text: "" }],
   ])
     assert.deepEqual(queuedStopPlan(value, draft), {
-      queuedInputs: "keep",
+      returnToDraft: [],
       messages: [],
     });
 });
